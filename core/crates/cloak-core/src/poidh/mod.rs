@@ -8,6 +8,7 @@
 pub mod mcp;
 pub mod rpc;
 
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
@@ -16,7 +17,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::app_platform::reject_symlink_path;
-use crate::storage::write_owner_only_atomically;
+use crate::storage::set_owner_only_file_permissions;
 use crate::taskmarket::{
     ArtifactLeakScan, MetadataScrubReport, TaskmarketError,
     collect_private_corpus_from_data_dir, is_blocked_sensitive_path, read_safe_mcp_staging_bytes,
@@ -467,6 +468,17 @@ fn validate_export_destination(data_dir: &Path, dest: &Path) -> Result<PathBuf, 
     Ok(resolved)
 }
 
+// Unlike internal storage, a user-selected folder must retain its permissions.
+fn save_proof_copy(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    let folder = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut copy = tempfile::NamedTempFile::new_in(folder)?;
+    set_owner_only_file_permissions(copy.path())?;
+    copy.write_all(bytes)?;
+    copy.as_file().sync_all()?;
+    copy.persist_noclobber(destination).map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Safely reads a local proof file via Cloak's staging guard (`reject_symlink_path` +
 /// `read_safe_mcp_staging_bytes` with `O_NOFOLLOW | O_NONBLOCK` + `fstat` regular-file check,
 /// refusing `~/.ssh`, `~/.aws`, `~/.gnupg`, `*.seal`, `data_dir/taskmarket/`, and >25 MiB),
@@ -477,6 +489,18 @@ pub fn preflight_proof_file(
     private_terms: &[String],
     private_corpus: &[(String, String)],
     export_path: Option<&Path>,
+) -> Result<PoidhProofPreflightReport, PoidhError> {
+    preflight_proof_file_with_review(data_dir, source_path, private_terms, private_corpus, export_path, None)
+}
+
+/// A reviewed export compares the digest of the same buffer used to create the copy.
+pub fn preflight_proof_file_with_review(
+    data_dir: &Path,
+    source_path: &Path,
+    private_terms: &[String],
+    private_corpus: &[(String, String)],
+    export_path: Option<&Path>,
+    reviewed_sha256: Option<&str>,
 ) -> Result<PoidhProofPreflightReport, PoidhError> {
     reject_symlink_path(source_path).map_err(|e| PoidhError::UnsafePath(e.to_string()))?;
     let (canon, buf) = read_safe_mcp_staging_bytes(data_dir, source_path, MAX_PROOF_PREFLIGHT_BYTES, false)
@@ -494,14 +518,25 @@ pub fn preflight_proof_file(
     let (scrubbed, mut report) =
         preflight_proof_bytes(&buf, infer_mime(&file_name), &file_name, private_terms, &enriched_corpus)?;
     if let Some(dest) = export_path {
+        if reviewed_sha256.is_some_and(|digest| digest != report.original_sha256) {
+            return Err(PoidhError::Blocked("The original changed. Check the file again before saving.".into()));
+        }
         if !report.ready {
             return Err(PoidhError::Blocked(
                 "Refused to export proof copy while disclosure blockers remain.".into(),
             ));
         }
         let resolved_dest = validate_export_destination(data_dir, dest)?;
-        write_owner_only_atomically(&resolved_dest, &scrubbed)
-            .map_err(|e| PoidhError::UnsafePath(format!("Failed saving scrubbed copy: {e}")))?;
+        if resolved_dest == canon {
+            return Err(PoidhError::UnsafePath("That is the original. Use Check Proof File again, then choose a new name in Save Copy.".into()));
+        }
+        save_proof_copy(&resolved_dest, &scrubbed).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                PoidhError::UnsafePath("A file already exists there. Use Check Proof File again, then choose a new name in Save Copy.".into())
+            } else {
+                PoidhError::UnsafePath(format!("Could not save the copy: {e}"))
+            }
+        })?;
         report.exported_path = Some(resolved_dest.display().to_string());
     }
     Ok(report)

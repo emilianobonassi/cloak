@@ -13,7 +13,7 @@ import SwiftUI
 struct LocalWorkWorkspaceView: View {
     let settings: AppSettings, supervisor: Supervisor, door: Door; @Bindable var selection: MainWindowSelection
     @State private var imd = IMDStore()
-    @State private var poidh = PoidhStore()
+    @State private var poidh: PoidhStore
     @State private var yukon = YukonStore()
     @State private var antseedNavByProject: [UUID?: AntseedView.Navigation] = [:]
     @State private var taskmarket: TaskmarketStore
@@ -40,6 +40,7 @@ struct LocalWorkWorkspaceView: View {
         self.antseed = antseed
         self.darkbloom = darkbloom
         self.openNotebook = openNotebook
+        _poidh = State(initialValue: PoidhStore(saves: selection.poidhSaves))
         _taskmarket = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor))
     }
     #else
@@ -57,6 +58,7 @@ struct LocalWorkWorkspaceView: View {
         self.selection = selection
         self.antseed = antseed
         self.openNotebook = openNotebook
+        _poidh = State(initialValue: PoidhStore(saves: selection.poidhSaves))
         _taskmarket = State(initialValue: TaskmarketStore(settings: settings, supervisor: supervisor))
     }
     #endif
@@ -233,6 +235,7 @@ struct LocalWorkWorkspaceView: View {
             #endif
             PoidhWorkspaceView(
                 store: resolvedPoidh,
+                projectID: settings.activeProjectProfileID,
                 connection: poidhRoute,
                 policy: poidhPolicy,
                 chatAvailable: chatAvailable,
@@ -1078,7 +1081,7 @@ struct TaskmarketView: View {
                     let postReason: String? = store.isBusy ? "Working…" : (descCount == 0 ? "Enter a task description first." : (descCount > 32_000 ? "Description exceeds 32,000 characters." : (tagCount > 12 ? "Use at most 12 tags." : (rewardMicro == 0 ? "Enter a valid positive reward (e.g. 1.00)." : (durSecs == nil ? "Enter a valid positive duration in hours." : nil)))))
                     Button {
                         ShieldedWallet.shared.pendingPrivateFund = .init(network: .base, target: "taskmarket_requester")
-                        AppDelegate.current?.showShieldedWallet()
+                        AppDelegate.current?.showShieldedWallet(rail: .evm)
                     } label: { Label("Fund Privately…", systemImage: "lock.shield") }
                         .controlSize(.small).fixedSize().disabled(net != .base).tip(fundPrivatelyTip)
                     Button("Post a Task…") { store.postChain = net; Task { await store.submitPostTaskDraft() } }

@@ -4,6 +4,7 @@ import SwiftUI
 
 struct PoidhWorkspaceView: View {
     let store: PoidhStore
+    let projectID: UUID?
     let connection: WorkReadConnection
     let policy: PoidhPolicyContext
     let chatAvailable: Bool
@@ -19,6 +20,7 @@ struct PoidhWorkspaceView: View {
         let activeRead = connection.canRead ? store.pending : nil
         PoidhBrowser(
             store: store,
+            projectID: projectID,
             connection: connection,
             policy: policy,
             networkNotice: networkNotice,
@@ -26,6 +28,7 @@ struct PoidhWorkspaceView: View {
             onExternalURL: onExternalURL,
             openChat: openChat
         )
+            .onChange(of: projectID, initial: true) { _, id in store.proofProjectID = id }
             .onChange(of: connection, initial: true) { _, next in store.connect(next) }
             .task(id: activeRead) {
                 if let activeRead { await store.load(activeRead) }
@@ -36,6 +39,7 @@ struct PoidhWorkspaceView: View {
 
 struct PoidhBrowser: View {
     @Bindable var store: PoidhStore
+    let projectID: UUID?
     let connection: WorkReadConnection
     let policy: PoidhPolicyContext
     let networkNotice: String?
@@ -95,7 +99,11 @@ struct PoidhBrowser: View {
         .buttonStyle(.cloakPush)
         .onChange(of: store.query) { _, _ in visibleLimit = 50 }
         .onChange(of: store.network) { _, _ in visibleLimit = 50 }
-        .onChange(of: store.focus) { _, _ in compactCompareIndex = 0 }
+        .onChange(of: store.focus) { _, _ in
+            compactCompareIndex = 0
+            store.clearProof()
+        }
+        .onChange(of: policy) { _, _ in store.clearProof() }
     }
 
     private func header(_ review: [PoidhBounty], compact: Bool, now: Date) -> some View {
@@ -115,7 +123,8 @@ struct PoidhBrowser: View {
                 HStack(spacing: 8) {
                     if busy {
                         ProgressView().controlSize(.small)
-                        Button("Cancel") { store.cancel() }.fixedSize()
+                        Button("Cancel read") { store.cancel() }.fixedSize()
+                            .accessibilityHint("Stops the public read. Any file save continues.")
                     } else if count == 0 && networkNotice == nil && !store.isLink {
                         Button(store.page == nil ? "Load bounties" : "Refresh list") { store.start(.recent) }
                             .fixedSize().accessibilityIdentifier("cloak.poidh.load")
@@ -123,6 +132,33 @@ struct PoidhBrowser: View {
                 }
             }
             if compact { provenance(now: now, review: review) }
+            if let save = store.saves.notice(for: projectID) {
+                let status = switch save.state {
+                case .preparing: "Preparing copy…"
+                case .saving: "Saving copy…"
+                case .finished(let message): message
+                }
+                AdaptiveSplitRow(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(save.bounty.label) · \(status)")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(verbatim: save.destination).lineLimit(1).truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight).help(save.destination)
+                    }.font(.caption).accessibilityElement(children: .combine)
+                } trailing: {
+                    if store.savingProof {
+                        ProgressView().controlSize(.small).accessibilityLabel("\(status) \(save.bounty.label)")
+                    } else {
+                        Button("Dismiss save result") { store.saves.dismiss(for: projectID) }
+                            .controlSize(.small).accessibilityLabel("Dismiss save result for \(save.bounty.label)")
+                    }
+                }
+            } else if store.savingProof {
+                Text("A proof copy is being saved in another project.").font(.caption)
+            }
+            if store.proofProjectID == projectID, store.checkingProof, !store.savingProof, let id = store.proofBountyID {
+                Text("Checking proof for \(id.label)…").font(.caption)
+            }
             if connection == .needsTor {
                 InlineStartTorBanner(message: "Start Tor to read public POIDH data.")
             } else if case .blocked(let offline, let disallowed, _) = connection, let reason = connection.blockMessage {
@@ -135,9 +171,13 @@ struct PoidhBrowser: View {
                     Label("\(failure.read.label) · \(failure.reason.rawValue)", systemImage: "exclamationmark.triangle")
                         .fixedSize(horizontal: false, vertical: true)
                 } trailing: {
-                    HStack(spacing: 6) {
-                        if failure.reason != .oversized { Button("Retry") { store.start(failure.read) }.fixedSize() }
-                        Button("Dismiss") { store.failure = nil }.fixedSize()
+                    TMFlowLayout(spacing: 6) {
+                        if failure.reason != .oversized {
+                            Button("Retry read") { store.start(failure.read) }.fixedSize()
+                                .accessibilityLabel("Retry read for \(failure.read.label)")
+                        }
+                        Button("Dismiss read error") { store.failure = nil }.fixedSize()
+                            .accessibilityLabel("Dismiss read error for \(failure.read.label)")
                     }.controlSize(.small)
                 }
             } else {
@@ -353,8 +393,8 @@ struct PoidhBrowser: View {
                     else if let err = store.verificationErrors[bounty.id] {
                         Text(verbatim: "Chain check failed: \(err)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
-                    if store.proofBountyID == bounty.id {
-                        if let report = store.proofPreflight { proofPreflightBanner(report, bountyID: bounty.id) }
+                    if store.proofProjectID == projectID, store.proofBountyID == bounty.id {
+                        if let proof = store.proofReview { proofPreflightBanner(proof.report, bounty: bounty, sourcePath: proof.sourcePath) }
                         else if let err = store.proofError { Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     VStack(alignment: .leading, spacing: 4) {
@@ -405,9 +445,13 @@ struct PoidhBrowser: View {
                         .buttonStyle(.cloakProminent).disabled(busy)
                         .accessibilityIdentifier("cloak.poidh.brief.\(bounty.id.network.slug).\(bounty.id.number)")
                         .accessibilityLabel("Open unsent \(bounty.id.label) proof brief in local Chat")
-                    Button(store.checkingProof ? "Checking…" : "Check Proof File…") { pickProofFile(for: bounty.id) }
-                        .disabled(store.checkingProof)
-                        .help("Runs local EXIF/metadata scrubbing and secret/PII disclosure checks. Nothing is uploaded.")
+                    let checking = store.proofProjectID == projectID && store.checkingProof && !store.savingProof && store.proofBountyID == bounty.id
+                    Button(checking ? "Checking…" : "Check Proof File…") {
+                        pickProofFile(for: bounty)
+                    }
+                    .disabled(busy || store.checkingProof)
+                    .accessibilityLabel(checking ? "Checking proof for \(bounty.id.label)" : "Check proof file for \(bounty.id.label)")
+                    .help("Checks supported metadata and readable text locally. Nothing is uploaded.")
                 }
                 if !chatAvailable {
                     TMFlowLayout(spacing: 8) {
@@ -481,30 +525,36 @@ struct PoidhBrowser: View {
     }
 
     @ViewBuilder
-    private func proofPreflightBanner(_ report: PoidhProofFileReportDTO, bountyID: PoidhID) -> some View {
+    private func proofPreflightBanner(_ report: PoidhProofFileReportDTO, bounty: PoidhBounty, sourcePath: String) -> some View {
         let fields = report.metadataReport.removedFields
         VStack(alignment: .leading, spacing: 4) {
             TMFlowLayout(spacing: 6) {
-                StatusPill(report.ready ? "Proof clean" : "Disclosure blocked", report.ready ? .ready : .blocked).fixedSize()
+                if !report.ready {
+                    StatusPill("Save blocked", .blocked)
+                } else if report.leakScan.binaryUnscanned {
+                    StatusPill("Manual review needed", .attention)
+                } else {
+                    StatusPill("Checked locally", .off)
+                }
                 Text(verbatim: "\(report.fileName) (\(report.format))")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     .help(report.fileName).environment(\.layoutDirection, .leftToRight)
                 Text(verbatim: "SHA-256 \(report.scrubbedSha256.prefix(12))…")
                     .font(.caption.monospaced()).foregroundStyle(.secondary)
                     .help(report.scrubbedSha256).environment(\.layoutDirection, .leftToRight)
-                if report.ready, let src = store.proofSourcePath {
-                    Button("Save Scrubbed Copy…") { saveScrubbedProofCopy(for: bountyID, sourcePath: src, suggestedName: report.fileName) }
-                        .controlSize(.small).fixedSize()
-                }
             }
+            Text(verbatim: report.checkSummary)
+                .font(.caption).fixedSize(horizontal: false, vertical: true)
             if !fields.isEmpty {
                 let extra = fields.count > 8 ? " +\((fields.count - 8).formatted()) more" : ""
                 Text(verbatim: "Stripped metadata: \(fields.prefix(8).joined(separator: ", "))\(extra)")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if let exported = report.exportedPath {
-                Text(verbatim: "Saved scrubbed copy: \(exported)").font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true).environment(\.layoutDirection, .leftToRight)
+            if report.ready {
+                Button("Save Copy…") { saveProofCopy(for: bounty, sourcePath: sourcePath, suggestedName: report.fileName) }
+                    .controlSize(.small).disabled(busy || store.checkingProof)
+                    .accessibilityLabel("Save a copy of \(report.fileName) for \(bounty.id.label)")
+                    .help("Saves the reviewed file under a new name. Existing files stay untouched.")
             }
             ForEach(Array(report.blockers.enumerated()), id: \.offset) { _, blocker in
                 Text(verbatim: blocker).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -512,22 +562,42 @@ struct PoidhBrowser: View {
         }
     }
 
-    private func pickProofFile(for bountyID: PoidhID) {
+    private func pickProofFile(for bounty: PoidhBounty) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            Task { await store.preflightProofFile(for: bountyID, sourcePath: url.path, policy: policy) }
+            Task { [store, projectID, policy] in
+                await store.preflightProofFile(for: bounty, projectID: projectID, sourcePath: url.path, policy: policy)
+            }
         }
     }
 
-    private func saveScrubbedProofCopy(for bountyID: PoidhID, sourcePath: String, suggestedName: String) {
+    private func saveProofCopy(for bounty: PoidhBounty, sourcePath: String, suggestedName: String) {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "scrubbed-\(suggestedName)"
+        panel.message = "Choose a new name. Cloak won’t replace an existing file or save an edited original."
+        panel.nameFieldStringValue = "copy-\(suggestedName)"
         if panel.runModal() == .OK, let dest = panel.url {
-            Task { await store.preflightProofFile(for: bountyID, sourcePath: sourcePath, exportPath: dest.path, policy: policy) }
+            Task { [store, projectID, policy] in
+                await store.preflightProofFile(for: bounty, projectID: projectID, sourcePath: sourcePath, exportPath: dest.path, policy: policy)
+            }
         }
+    }
+}
+
+private extension PoidhProofFileReportDTO {
+    var checkSummary: String {
+        let text = leakScan.binaryUnscanned
+            ? "Text scan skipped. Inspect the contents yourself."
+            : (leakScan.passed && ready ? "Text scan found no matches." : "Text scan completed.")
+        let metadata = switch metadataReport.format {
+        case "text", "binary": "Metadata removal skipped for this format."
+        case _ where metadataReport.warning != nil: "Metadata check incomplete."
+        default: metadataReport.scrubbed ? "Selected metadata removed." : "No metadata removed."
+        }
+        let change = originalSha256 == scrubbedSha256 ? "No bytes removed from this copy." : "Metadata processing changed the copy."
+        return "\(text) \(metadata) \(change)"
     }
 }
 

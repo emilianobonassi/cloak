@@ -53,9 +53,10 @@ extension AppDelegate {
     func showCredits() { mainWindow.show(); mainSelection.activeSheet = .credits }
     func showTrustProofs() { mainWindow.show(); mainSelection.activeSheet = .trustProofs }
     func showShieldedWallet() { showShieldedWallet(rail: nil) }
-    func showShieldedWallet(rail: PrivateFundsRail?) {
-        if let rail { mainSelection.privateRail = rail }
-        showMain(sphere: .privateFunds)
+    func showShieldedWallet(rail: PrivateFundsRail?, tab: ShieldedWalletTab? = nil) {
+        mainSelection.navigate(to: .privateFunds, privateRail: rail ?? .defaultRail)
+        mainSelection.requestedEVMTab = tab
+        mainWindow.show()
         PrivateFundsLifecycle.shared.handleSphereChange(
             sphere: .privateFunds,
             activeRail: mainSelection.privateRail,

@@ -4,36 +4,29 @@ import CloakControl
 import Foundation
 
 enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
-    #if CLOAK_DEV_PRIVATE_FUNDS
     case overview = "Overview"
     case evm = "EVM Shielded"
     case zcash = "Zcash (ZEC)"
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     case aztec = "Aztec (Dev)"
     #endif
+    #if CLOAK_DEV_PRIVATE_FUNDS
     case tacit = "Tacit & STARFISH"
     case seal = "SEAL (Sepolia)"
-    static let defaultRail: Self = .overview
-    #else
-    case evm = "EVM Shielded"
-    case zcash = "Zcash (ZEC)"
-    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-    case aztec = "Aztec (Dev)"
-    #endif
-    static let defaultRail: Self = .evm
     #endif
 
+    static let defaultRail: Self = .overview
     var id: Self { self }
 
     var adapterID: String? {
         switch self {
+        case .overview: nil
         case .evm: "evm"
         case .zcash: "zcash"
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec: "aztec"
         #endif
         #if CLOAK_DEV_PRIVATE_FUNDS
-        case .overview: nil
         case .tacit: "tacit"
         case .seal: "seal"
         #endif

@@ -2,6 +2,7 @@
 
 > **Normative Requirements vs. Observed Status:** This guidebook defines **normative engineering contracts and architectural boundaries** for coding agents working on `regents-ai/cloak`, `regents.sh/cloak`, and Regents Mobile (`ios` / `android`).
 > For **release-specific, platform-specific observed capability status**, always read the machine-generated [reference/capability-manifest.v1.json](../reference/capability-manifest.v1.json) (verified by `python3 scripts/generate_capability_manifest.py --check`) and [formal/STATUS.md](../formal/STATUS.md). Never treat `documented`, `source_observed`, `implemented`, `released`, `active`, and `enforced` as interchangeable.
+> For a download, use the tag under `releases` for that platform. `sourceTargets` lists build targets. A capability with `release: "source"` describes the code reviewed. Check `releasedArtifactAvailability` and `behavioralVerification` before attributing it to a published build.
 
 ---
 

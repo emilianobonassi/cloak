@@ -8,6 +8,7 @@ struct ShieldedWalletView: View {
     static var isAvailable: Bool { true }
     var embeddedInSettings = true; var anonFundsTermsAccepted: Binding<Bool> = .constant(true); var anonFundsTermsAcceptedAt: Date? = nil; var onAcceptAnonFundsTerms: (() -> Void)? = nil
     @Binding var rail: PrivateFundsRail
+    @Binding var requestedEVMTab: ShieldedWalletTab?
     #if CLOAK_DEV_PRIVATE_FUNDS
     @State private var sidebarOpen = true
     @State private var confirmExternalURL: URL?
@@ -63,14 +64,15 @@ struct ShieldedWalletView: View {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) {
                             railPicker
-                                .frame(maxWidth: 420)
-                                .layoutPriority(1)
+                                .pickerStyle(.segmented)
+                                .fixedSize()
                             Spacer()
                             RegentsAgentsButton()
                             NetworkTrafficSigil()
                         }
                         VStack(alignment: .leading, spacing: 8) {
                             railPicker
+                                .pickerStyle(.menu)
                             HStack {
                                 RegentsAgentsButton()
                                 Spacer()
@@ -98,21 +100,25 @@ struct ShieldedWalletView: View {
     @ViewBuilder
     private var privateRailContent: some View {
         switch rail {
+        case .overview:
+            #if CLOAK_DEV_PRIVATE_FUNDS
+            PrivateFundsOverviewView(
+                onSelect: { rail = $0 },
+                onExternalURL: { confirmExternalURL = $0 }
+            )
+            #else
+            walletChooser
+            #endif
         case .zcash:
             ZcashWalletView()
         case .evm:
-            WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt)
+            WalletScreens(wallet: .shared, termsAcceptedAt: anonFundsTermsAcceptedAt, requestedTab: $requestedEVMTab)
                 .id(ShieldedWallet.shared.visit)
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         case .aztec:
             AztecWalletView()
         #endif
         #if CLOAK_DEV_PRIVATE_FUNDS
-        case .overview:
-            PrivateFundsOverviewView(
-                onSelect: { rail = $0 },
-                onExternalURL: { confirmExternalURL = $0 }
-            )
         case .tacit:
             TacitWorkspaceView()
         case .seal:
@@ -173,13 +179,54 @@ struct ShieldedWalletView: View {
     }
     #else
     private var railPicker: some View {
-        Picker("Private Funds Wallet Rail", selection: $rail) {
+        Picker("Private Funds", selection: $rail) {
             ForEach(PrivateFundsRail.allCases) { item in
                 Text(item.rawValue).tag(item)
             }
         }
-        .pickerStyle(.segmented)
         .labelsHidden()
+    }
+
+    private var walletChooser: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Choose a wallet")
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
+                    walletButton(.evm, symbol: "lock.shield.fill", detail: "RAILGUN and Privacy Pools v2")
+                    walletButton(.zcash, symbol: "shield.lefthalf.filled", detail: "Shielded ZEC on the Zcash testnet")
+                }
+            }
+            .frame(maxWidth: 640, alignment: .leading)
+            .padding(16)
+        }
+    }
+
+    private func walletButton(_ destination: PrivateFundsRail, symbol: String, detail: String) -> some View {
+        Button {
+            rail = destination
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Image(systemName: symbol).foregroundStyle(.tint)
+                    Spacer()
+                    Image(systemName: "chevron.forward").foregroundStyle(.secondary)
+                }
+                .accessibilityHidden(true)
+                Text(destination.rawValue).font(.headline)
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(14)
+            .frame(maxWidth: .infinity, minHeight: 124, alignment: .topLeading)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.tactile(RoundedRectangle(cornerRadius: 12)))
+        .accessibilityLabel(destination.rawValue)
+        .accessibilityHint(detail)
     }
     #endif
 }
@@ -436,11 +483,17 @@ private struct PrivateRailCatalogCard: View {
     }
 }
 #endif
-private enum WalletTab: String, CaseIterable, Identifiable { case overview = "Overview", privacyPools = "Privacy Pools", poolAndNotes = "Pool & Notes", swap = "Swap", fundAI = "Fund AI"; var id: Self { self } }
+enum ShieldedWalletTab: String, CaseIterable, Identifiable { case overview = "Overview", privacyPools = "Privacy Pools", poolAndNotes = "Pool & Notes", swap = "Swap", fundAI = "Fund AI"; var id: Self { self } }
 private struct WalletScreens: View {
     private enum NoWalletSheet: String, Identifiable { case add, hardware; var id: String { rawValue } }
     let wallet: ShieldedWallet; var termsAcceptedAt: Date? = nil
-    @State private var selectedTab: WalletTab = .overview; @State private var creating = false; @State private var noWalletSheet: NoWalletSheet?
+    @Binding var requestedTab: ShieldedWalletTab?
+    @State private var selectedTab: ShieldedWalletTab = .overview; @State private var creating = false; @State private var noWalletSheet: NoWalletSheet?
+    // Render a search destination immediately. Overview starts its own refresh on appearance.
+    private var visibleTab: Binding<ShieldedWalletTab> {
+        Binding(get: { requestedTab ?? selectedTab }, set: { selectedTab = $0 })
+    }
+
     var body: some View {
         switch wallet.phase {
         case .closed, .opening:
@@ -499,7 +552,14 @@ private struct WalletScreens: View {
                     }.frame(maxWidth: .infinity).padding(.vertical, 28)
                 }
             }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
-        case .ready(let opened): WalletForm(wallet: wallet, opened: opened, termsAcceptedAt: termsAcceptedAt, selectedTab: $selectedTab)
+        case .ready(let opened):
+            WalletForm(wallet: wallet, opened: opened, termsAcceptedAt: termsAcceptedAt, selectedTab: visibleTab)
+                .onChange(of: requestedTab, initial: true) {
+                    if let tab = requestedTab {
+                        selectedTab = tab
+                        requestedTab = nil
+                    }
+                }
         case .failed(let message):
             Form {
                 ShieldedNetworkSection(wallet: wallet)
@@ -552,7 +612,7 @@ private struct WalletForm: View {
     @Bindable var wallet: ShieldedWallet
     let opened: ShieldedWalletOpened
     var termsAcceptedAt: Date? = nil
-    @Binding var selectedTab: WalletTab
+    @Binding var selectedTab: ShieldedWalletTab
     @State private var activeSheet: ActiveSheet?
     @State private var advisoryExpanded = false
     @State private var loadingPhrase = false
@@ -560,7 +620,7 @@ private struct WalletForm: View {
     @State private var ephemeralVaultsError: String?
     var body: some View {
         VStack(spacing: 0) {
-            SettingsSubTabBar(tabs: WalletTab.allCases, selection: $selectedTab, title: \.rawValue, showsTrafficSigil: false)
+            SettingsSubTabBar(tabs: ShieldedWalletTab.allCases, selection: $selectedTab, title: \.rawValue, showsTrafficSigil: false)
             switch selectedTab {
             case .overview: overviewForm
             case .privacyPools: ShieldedPrivacyPoolsTabView(wallet: wallet, opened: opened)

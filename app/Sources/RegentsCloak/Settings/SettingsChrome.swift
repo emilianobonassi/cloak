@@ -140,6 +140,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         case cloud(SettingsView.CloudProviderTab)
         case work(LocalWorkTab)
         case privateFunds
+        case evm(ShieldedWalletTab)
+        case zcash
 
         var sectionTitle: String {
             switch self {
@@ -147,7 +149,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             case .localSwarm: "Local · Swarm"
             case .cloud: "Cloud AI"
             case .work: "Work"
-            case .privateFunds: "Private Funds"
+            case .privateFunds, .evm, .zcash: "Private Funds"
             }
         }
         var symbol: String {
@@ -156,7 +158,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             case .localSwarm: "network"
             case .cloud(let provider): provider.symbol
             case .work(let tab): tab.button.symbol
-            case .privateFunds: "lock.shield.fill"
+            case .privateFunds, .evm, .zcash: "lock.shield.fill"
             }
         }
         var iconColors: (Color, Color) {
@@ -165,7 +167,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             case .localSwarm: (.teal, .blue)
             case .cloud: (.blue, .indigo)
             case .work: (.orange, .pink)
-            case .privateFunds: (.purple, .indigo)
+            case .privateFunds, .evm, .zcash: (.purple, .indigo)
             }
         }
     }
@@ -257,9 +259,9 @@ enum SettingsSearchIndex {
             .init(id: "cloud.relay_bridge", title: "Relay Cross-Rail Bridge", subtitle: "Bridge between Arc USDC, Venice Base USDC, Boundless Tempo USDC.e, and Ethereum ETH", destination: .cloud(.wallets), keywords: ["relay", "bridge", "arc", "base", "tempo", "mpp", "x402", "permit2", "usdc"]),
         ]
         let privateFundsBase: [SettingsSearchEntry] = [
-            .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .privateFunds, keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
-            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .privateFunds, keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
-            .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .privateFunds, keywords: ["zcash", "zec", "orchard", "shielded"]),
+            .init(id: "priv.ppv2", title: "Privacy Pools v2", subtitle: "Association-set ZK shielding and withdrawals over Tor in Private Funds", destination: .evm(.privacyPools), keywords: ["privacy pools", "ppv2", "0xbow", "eth", "shield", "asp", "tor"]),
+            .init(id: "priv.railgun", title: "RAILGUN Shielded Wallet (Kohaku)", subtitle: "Private ERC-20 and ETH balances with local Kohaku ZK proving in Private Funds", destination: .evm(.overview), keywords: ["railgun", "kohaku", "0zk", "erc20", "private", "shield"]),
+            .init(id: "priv.zcash", title: "Zcash Shielded (Orchard)", subtitle: "Orchard shielded ZEC wallet over Tor in Private Funds", destination: .zcash, keywords: ["zcash", "zec", "orchard", "shielded"]),
             .init(id: "priv.hardware", title: "Ledger & Trezor Hardware Custody", subtitle: "USB-only hardware-derived shielded wallet custody and firmware gates", destination: .privateFunds, keywords: ["ledger", "trezor", "hardware", "usb", "hid", "custody"]),
             .init(id: "priv.chainlink", title: "Chainlink Price Oracles", subtitle: "On-chain quorum ETH/USD and USDC/USD sanity checks for private swaps and broadcaster fees", destination: .privateFunds, keywords: ["chainlink", "oracle", "feed", "price", "quorum"]),
             .init(id: "priv.ens", title: "ENS (.eth over Tor)", subtitle: "Mainnet ENS and CCIP-Read name resolution strictly over isolated Tor in Private Funds", destination: .privateFunds, keywords: ["ens", ".eth", "ccip", "naming", "tor", "base"]),

@@ -97,6 +97,50 @@ public struct PoidhPendingRead: Hashable, Sendable {
     public init(read: PoidhRead) { self.read = read }
 }
 
+/// Owned by the app's main selection. No card, source file or window is retained here.
+@MainActor @Observable
+public final class PoidhSaveSession {
+    public enum State { case preparing, saving, finished(String) }
+    public typealias Notice = (projectID: UUID?, bounty: PoidhID, destination: String, state: State)
+    private var active: Notice?
+    private var last: Notice?
+    private var token: UUID?
+
+    public init() {}
+    public var busy: Bool { active != nil }
+
+    public func notice(for projectID: UUID?) -> Notice? {
+        guard let notice = active ?? last, notice.projectID == projectID else { return nil }
+        return notice
+    }
+
+    public func dismiss(for projectID: UUID?) {
+        if !busy, last?.projectID == projectID { last = nil }
+    }
+
+    fileprivate func prepare(_ id: UUID, projectID: UUID?, bounty: PoidhID, destination: String) {
+        token = id
+        active = (projectID, bounty, destination, .preparing)
+    }
+
+    fileprivate func cancelPreparation(_ id: UUID) {
+        if case .preparing = active?.state { finish(id, "Save cancelled before writing.") }
+    }
+
+    fileprivate func writing(_ id: UUID) {
+        if token == id { active?.state = .saving }
+    }
+
+    fileprivate func finish(_ id: UUID, _ message: String, path: String? = nil) {
+        guard token == id, var notice = active else { return }
+        if let path { notice.destination = path }
+        notice.state = .finished(message)
+        last = notice
+        active = nil
+        token = nil
+    }
+}
+
 @MainActor @Observable
 public final class PoidhStore {
     public private(set) var page: PoidhPage?
@@ -124,10 +168,14 @@ public final class PoidhStore {
     public private(set) var withdrawalCheck: PoidhPendingWithdrawalDTO?
     public private(set) var checkingWithdrawal = false
     public var withdrawalError: String?
-    public private(set) var proofPreflight: PoidhProofFileReportDTO?
+    public private(set) var proofReview: (report: PoidhProofFileReportDTO, sourcePath: String)?
     public private(set) var proofBountyID: PoidhID?
-    public private(set) var proofSourcePath: String?
-    public private(set) var checkingProof = false
+    public let saves: PoidhSaveSession
+    public var proofProjectID: UUID? {
+        didSet { if proofProjectID != oldValue { clearProof() } }
+    }
+    public var savingProof: Bool { saves.busy }
+    public var checkingProof: Bool { proofToken != nil || savingProof }
     public var proofError: String?
     private var verifyTokens: [PoidhID: UUID] = [:]
     private var withdrawalToken: UUID?
@@ -144,7 +192,7 @@ public final class PoidhStore {
     }
     #endif
 
-    public init() {}
+    public init(saves: PoidhSaveSession = .init()) { self.saves = saves }
 
     public func start(_ read: PoidhRead) {
         removedPin = nil
@@ -160,6 +208,7 @@ public final class PoidhStore {
         guard connection != next else { return }
         connection = next
         pending = nil
+        if next == .hidden { clearProof() }
         if !next.canRead {
             verifyTokens.removeAll()
             verifyingIDs.removeAll()
@@ -191,6 +240,14 @@ public final class PoidhStore {
         return [current]
     }
 
+    private func invalidateChecks(for id: PoidhID) {
+        verifyTokens[id] = nil
+        verifyingIDs.remove(id)
+        verifications[id] = nil
+        verificationErrors[id] = nil
+        if proofBountyID == id { clearProof() }
+    }
+
     public func load(_ item: PoidhPendingRead, using session: URLSession? = nil) async {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { pending = nil; return }
@@ -213,14 +270,12 @@ public final class PoidhStore {
                     case nil: break
                     }
                 }
+                for row in page?.rows ?? [] { invalidateChecks(for: row.id) }
                 page = recent
                 if let current = focus, !recent.rows.contains(where: { $0.id == current }) { focus = nil }
             case .detail(let bounty):
                 details[bounty.id] = .success(bounty)
-                verifyTokens[bounty.id] = nil
-                verifyingIDs.remove(bounty.id)
-                verifications[bounty.id] = nil
-                verificationErrors[bounty.id] = nil
+                invalidateChecks(for: bounty.id)
                 if page == nil { page = PoidhPage() }
                 if let index = page?.rows.firstIndex(where: { $0.id == bounty.id }) {
                     page?.rows[index] = bounty
@@ -241,6 +296,7 @@ public final class PoidhStore {
             let reason = (error as? PoidhError) ?? (error is DecodingError ? .invalid : .unavailable)
             failure = (read, reason)
             if case .detail(let id) = read {
+                invalidateChecks(for: id)
                 if reason == .unavailable, let index = page?.rows.firstIndex(where: { $0.id == id }) {
                     page?.rows[index].detailUnavailable = true
                     if case .success(var cached) = details[id] {
@@ -264,11 +320,16 @@ public final class PoidhStore {
         (error as? CloakFFIError)?.message ?? error.localizedDescription
     }
 
+    private func isCurrent(_ bounty: PoidhBounty) -> Bool {
+        review.contains { $0.id == bounty.id && $0.received == bounty.received && $0.detailUnavailable == bounty.detailUnavailable }
+    }
+
     public func verifyOnChain(_ bounty: PoidhBounty, policy: PoidhPolicyContext) async {
-        guard connection.canRead else { return }
+        guard connection.canRead, isCurrent(bounty) else { return }
         let token = UUID()
         verifyTokens[bounty.id] = token
         verifyingIDs.insert(bounty.id)
+        verifications[bounty.id] = nil
         verificationErrors[bounty.id] = nil
         struct VerifyParams: Encodable, Sendable {
             let url, securityProfile, expectedIssuer, expectedAmountWei, expectedStage: String
@@ -320,21 +381,37 @@ public final class PoidhStore {
         if withdrawalToken == token { checkingWithdrawal = false }
     }
 
+    public func clearProof() {
+        if let proofToken { saves.cancelPreparation(proofToken) }
+        proofToken = nil
+        proofReview = nil
+        proofBountyID = nil
+        proofError = nil
+    }
+
     public func preflightProofFile(
-        for bountyID: PoidhID? = nil,
+        for bounty: PoidhBounty,
+        projectID: UUID?,
         sourcePath: String,
         exportPath: String? = nil,
         policy: PoidhPolicyContext = .init()
     ) async {
+        guard projectID == proofProjectID, !savingProof, !Task.isCancelled,
+              connection != .hidden, isCurrent(bounty), !bounty.detailUnavailable else { return }
+        let reviewedSha256 = proofReview?.report.originalSha256
+        if exportPath != nil {
+            guard proofBountyID == bounty.id, proofReview?.sourcePath == sourcePath, proofReview?.report.ready == true else { return }
+        }
+        clearProof()
         let token = UUID()
+        if let exportPath { saves.prepare(token, projectID: projectID, bounty: bounty.id, destination: exportPath) }
         proofToken = token
-        proofBountyID = bountyID
-        checkingProof = true
-        proofError = nil
+        proofBountyID = bounty.id
+        defer { if proofToken == token { proofToken = nil } }
         struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
         struct ProbeRes: Decodable, Sendable { let text: String }
         struct Params: Encodable, Sendable {
-            let dataDir, exportPath: String?
+            let dataDir, exportPath, reviewedSha256: String?
             let filePath: String
             let privateTerms: [String]
             let privateCorpus: [[String]]
@@ -348,20 +425,40 @@ public final class PoidhStore {
             )
         }.value
         guard proofToken == token else { return }
+        if Task.isCancelled { clearProof(); return }
         let params = Params(
-            dataDir: policy.dataDir, exportPath: exportPath, filePath: sourcePath,
+            dataDir: policy.dataDir, exportPath: exportPath, reviewedSha256: exportPath == nil ? nil : reviewedSha256,
+            filePath: sourcePath,
             privateTerms: policy.privateTerms, privateCorpus: corpus
         )
+        let uncertain = "Save unconfirmed. Check the destination before trying again."
+        if exportPath != nil { saves.writing(token) }
         do {
             let resp: PoidhProofPreflightResponseDTO = try await CloakFFI.invokeDetached("poidh.preflight_proof", params: params)
-            guard proofToken == token else { return }
-            proofSourcePath = sourcePath
-            proofPreflight = resp.fileReport
+            if exportPath != nil {
+                if let path = resp.fileReport?.exportedPath {
+                    saves.finish(token, "Copy saved.", path: path)
+                } else {
+                    saves.finish(token, uncertain)
+                    return
+                }
+            }
+            guard proofToken == token, !Task.isCancelled else { return }
+            guard let report = resp.fileReport else {
+                proofError = "No file report returned. Check the file again."
+                return
+            }
+            proofReview = (report, sourcePath)
         } catch {
-            guard proofToken == token else { return }
-            proofPreflight = nil
-            proofError = Self.ffiErrorMessage(error)
+            if exportPath != nil {
+                if let error = error as? CloakFFIError, ["poidh_blocked", "unsafe_path", "poidh_oversized_file"].contains(error.code) {
+                    saves.finish(token, "Copy not saved. \(error.message)")
+                } else {
+                    saves.finish(token, uncertain)
+                }
+            } else if proofToken == token, !Task.isCancelled {
+                proofError = Self.ffiErrorMessage(error)
+            }
         }
-        if proofToken == token { checkingProof = false }
     }
 }

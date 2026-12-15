@@ -173,7 +173,7 @@ struct GeneralPane: View {
             LabeledContent {
                 HStack(spacing: 8) {
                     StatusPill(evmShielded.0, evmShielded.1)
-                    Button("Open…") { AppDelegate.current?.showShieldedWallet() }.controlSize(.small)
+                    Button("Open…") { AppDelegate.current?.showShieldedWallet(rail: .evm) }.controlSize(.small)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 1) {
@@ -184,7 +184,7 @@ struct GeneralPane: View {
             LabeledContent {
                 HStack(spacing: 8) {
                     StatusPill(zcashActive ? "Active · 24-word" : "Not created", zcashActive ? .attention : .off)
-                    Button("Open…") { AppDelegate.current?.showShieldedWallet() }.controlSize(.small)
+                    Button("Open…") { AppDelegate.current?.showShieldedWallet(rail: .zcash) }.controlSize(.small)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 1) {

@@ -3,6 +3,12 @@ import CloakControl
 import CloakSupervisor
 import SwiftUI
 
+private extension ZcashWallet {
+    var showsCurrentBalance: Bool {
+        balanceIsCurrent && displayedBalance != nil && displayedBalance == balances
+    }
+}
+
 private func zcashEndpointText(_ ep: ShieldedWalletEndpoint) -> String { "\(ep.host):\(String(ep.port))" }
 private func zcashHumanToken(_ raw: String) -> String {
     let l = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -90,16 +96,24 @@ struct ZcashWalletView: View {
                 }
             }
             if let err = wallet.lastError { Section { ShieldedWalletProblemText(message: err) } }
-            if let notice = wallet.lastBroadcastNotice { Section { InlineNoticeBanner(notice, tone: .ready, onDismiss: { wallet.clearBroadcastNotice() }) } }
-            if case .networkDisagreement(let detail) = wallet.state { Section { InlineNoticeBanner("The configured Zcash server disagreed with expected chain state (\(detail)). Verify your endpoint in Transport & Server before retrying.", title: "Network Disagreement", tone: .attention, symbol: "exclamationmark.triangle.fill") } }
+            if wallet.showsWalletDetails, let notice = wallet.lastBroadcastNotice { Section { InlineNoticeBanner(notice, tone: .ready, onDismiss: { wallet.clearBroadcastNotice() }) } }
+            if wallet.showsWalletDetails, let detail = wallet.readDisagreement {
+                Section {
+                    InlineNoticeBanner("The configured Zcash server disagreed with expected chain state (\(detail)). Verify your endpoint in Transport & Server before retrying.", title: "Network Disagreement", tone: .attention, symbol: "exclamationmark.triangle.fill")
+                }
+            }
             if case .migrationRequired(let detail) = wallet.state { Section { InlineNoticeBanner("Local Zcash vault requires migration before continuing: \(detail)", title: "Migration Required", tone: .attention, symbol: "arrow.triangle.2.circlepath.circle.fill") } }
-            if case .outcomeUnknown(let txids) = wallet.state {
+            if wallet.showsWalletDetails, case .outcomeUnknown(let txids) = wallet.state {
                 let n = txids.count, visible = showAllPendingTxids ? txids : Array(txids.prefix(3))
                 Section("Post-Broadcast Reconciliation Required") {
                     InlineNoticeBanner("\(n == 1 ? "1 signed transaction was" : "\(n.formatted()) signed transactions were") persisted locally, but chain confirmation is unknown. Reconcile before sending again to prevent accidental double-spends.", title: n == 1 ? "Check pending transaction before retrying" : "Check \(n.formatted()) pending transactions before retrying", tone: .attention, symbol: "exclamationmark.triangle.fill")
                     Button(wallet.busy ? "Reconciling…" : "Reconcile Pending (\(n.formatted()))") { Task { await wallet.reconcilePending() } }.buttonStyle(.cloakProminent).disabled(!wallet.online || wallet.busy)
                     ForEach(visible, id: \.self) { txid in HStack(spacing: 8) { Text(verbatim: txid).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle); Spacer(minLength: 4); ShieldedCopyButton(text: txid, sensitive: false, accessibilityCopyLabel: "Copy pending transaction ID") } }
                     if n > 3 { Button(showAllPendingTxids ? "Show fewer pending IDs" : "Show all \(n.formatted()) pending IDs") { showAllPendingTxids.toggle() }.buttonStyle(.borderless).font(.caption) }
+                }
+            } else if wallet.showsWalletDetails, !wallet.pendingTxids.isEmpty {
+                Section {
+                    InlineNoticeBanner("Confirmation is still pending. Reconcile before sending again.", title: "Check pending transactions", tone: .attention, symbol: "exclamationmark.triangle.fill")
                 }
             }
             if !wallet.hasWallet { onboardingSection(packUnavailable: packUnavailable, helperMissing: helperMissing) } else if wallet.opened == nil { lockedSection(packUnavailable: packUnavailable, helperMissing: helperMissing) } else { balanceSection; receiveSection; historySection; privacySection; recoverySection }
@@ -133,7 +147,18 @@ struct ZcashWalletView: View {
     private var stateColor: Color { switch activeWallet.state { case .ready: .green; case .synchronizing, .pendingIncoming, .pendingOutgoing: .blue; case .outcomeUnknown, .migrationRequired, .networkDisagreement: .orange; case .locked, .offline: .gray } }
     private var hasUnknownOutcome: Bool { if case .outcomeUnknown = activeWallet.state { return true }; return false }
     @ViewBuilder private func statusPills(_ wallet: ZcashWallet) -> some View {
-        ShieldedWalletPill(words: "Zcash Testnet Beta", color: .purple, flexible: true); ShieldedWalletPill(words: wallet.state.label, color: stateColor, flexible: true)
+        ShieldedWalletPill(words: "Zcash Testnet Beta", color: .purple, flexible: true)
+        if !wallet.showsWalletDetails {
+            ShieldedWalletPill(words: wallet.state == .offline ? "Offline" : "Locked", color: .gray, flexible: true)
+        } else if case .synchronizing = wallet.state {
+            ShieldedWalletPill(words: "Synchronizing…", color: stateColor, flexible: true)
+        } else if case .pendingIncoming = wallet.state, !wallet.showsCurrentBalance || wallet.displayedBalance?.pendingZatoshis == 0 {
+            ShieldedWalletPill(words: "Open", color: .secondary, flexible: true)
+        } else if case .ready = wallet.state, !wallet.showsCurrentBalance || wallet.historyStatus != .current {
+            ShieldedWalletPill(words: "Open", color: .secondary, flexible: true)
+        } else {
+            ShieldedWalletPill(words: wallet.state.label, color: stateColor, flexible: true)
+        }
         if !(wallet.state == .offline && wallet.transportDecision == .offline) { transportPill }
     }
     @ViewBuilder private func headerActions(_ wallet: ZcashWallet) -> some View {
@@ -180,24 +205,56 @@ struct ZcashWalletView: View {
             }.frame(maxWidth: .infinity).padding(.vertical, 18)
         }
     }
+    private var sendTip: String {
+        let wallet = activeWallet
+        if hasUnknownOutcome { return "Reconcile pending broadcast before sending again." }
+        if !wallet.online { return "Switch Connections out of Local only to send." }
+        if !wallet.showsCurrentBalance { return "Check the balance before sending." }
+        return wallet.displayedBalance?.availableZatoshis == 0 ? "Receive Testnet ZEC first (0 spendable)." : ""
+    }
+
     @ViewBuilder private var balanceSection: some View {
-        let wallet = activeWallet, b = wallet.balances, avail = b?.availableZatoshis ?? 0, total = b?.totalZatoshis ?? 0, pend = b?.pendingZatoshis ?? 0, locked = b?.lockedZatoshis ?? 0
+        let wallet = activeWallet, b = wallet.balances, avail = b?.availableZatoshis ?? 0, total = b?.totalZatoshis ?? 0, pend = b?.pendingZatoshis ?? 0
         Section("Shielded Balance") {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) { Text("Spendable").font(.caption.weight(.medium)).foregroundStyle(.secondary); InfoButton("Exact zatoshis", note: "All Zcash balances, sends, and fees use exact integer zatoshis (1 ZEC = 100,000,000 zatoshis) with zero floating-point rounding.") }
-                Text(ZcashZatoshis.format(avail)).font(.largeTitle.weight(.semibold)).fontDesign(.rounded).monospacedDigit().lineLimit(1).minimumScaleFactor(0.55).privacySensitive()
-                TMFlowLayout(spacing: 12, lineSpacing: 4) {
-                    Text("Total \(ZcashZatoshis.format(total))").foregroundStyle(.secondary)
-                    if pend > 0 { HStack(spacing: 4) { Circle().fill(.orange).frame(width: 6, height: 6); Text("Pending \(ZcashZatoshis.format(pend))") }.foregroundStyle(.orange) }
-                    if locked > 0 { Text("Locked \(ZcashZatoshis.format(locked))").foregroundStyle(.secondary) }
-                }.font(.caption).monospacedDigit()
-                if let s = wallet.syncState, s.chainTipHeight > 0 {
-                    let tip = max(s.syncedHeight, s.chainTipHeight), pct = min(1.0, max(0.0, Double(s.syncedHeight) / Double(tip)))
-                    VStack(alignment: .leading, spacing: 3) { if case .synchronizing = wallet.state { ProgressView(value: pct).progressViewStyle(.linear) }; Text("Synced height \(s.syncedHeight.formatted()) / \(tip.formatted()) (\(Int((pct * 100).rounded()))%)").font(.caption2).monospacedDigit().foregroundStyle(.secondary) }
-                } else { Text("Not synced yet — click Sync to scan shielded blocks over Tor.").font(.caption2).foregroundStyle(.secondary) }
-            }.padding(.vertical, 2)
+            if let reading = wallet.displayedBalance {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(wallet.showsCurrentBalance ? "Spendable" : "Last known spendable balance")
+                            .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        InfoButton("Exact zatoshis", note: "All Zcash balances, sends, and fees use exact integer zatoshis (1 ZEC = 100,000,000 zatoshis) with zero floating-point rounding.")
+                    }
+                    Text(ZcashZatoshis.format(reading.availableZatoshis)).font(.largeTitle.weight(.semibold)).fontDesign(.rounded).monospacedDigit().lineLimit(1).minimumScaleFactor(0.55).privacySensitive()
+                    TMFlowLayout(spacing: 12, lineSpacing: 4) {
+                        Text("Total \(ZcashZatoshis.format(reading.totalZatoshis))").foregroundStyle(.secondary)
+                        if reading.pendingZatoshis > 0 {
+                            HStack(spacing: 4) {
+                                Circle().fill(.orange).frame(width: 6, height: 6)
+                                Text("Pending \(ZcashZatoshis.format(reading.pendingZatoshis))")
+                            }.foregroundStyle(.orange)
+                        }
+                        if reading.lockedZatoshis > 0 {
+                            Text("Locked \(ZcashZatoshis.format(reading.lockedZatoshis))").foregroundStyle(.secondary)
+                        }
+                    }.font(.caption).monospacedDigit()
+                    if !wallet.showsCurrentBalance {
+                        Text("These amounts may be out of date.").font(.caption).foregroundStyle(.secondary)
+                    } else if reading.chainTipHeight > 0, reading.syncedHeight <= reading.chainTipHeight {
+                        let percent = Int(UInt128(reading.syncedHeight) * 100 / UInt128(reading.chainTipHeight))
+                        Text("Last sync height \(reading.syncedHeight.formatted()) / \(reading.chainTipHeight.formatted()) (\(percent)%)")
+                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                    } else if reading.syncedHeight > 0 {
+                        Text("Last sync height \(reading.syncedHeight.formatted())")
+                            .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                    } else {
+                        Text("Sync to scan").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }.padding(.vertical, 2)
+            } else {
+                Text(wallet.isReading ? "Reading balance…" : "Balance unavailable").foregroundStyle(.secondary)
+            }
             TMFlowLayout(spacing: 10, lineSpacing: 8) {
-                Button { activeSheet = .send } label: { Label("Send ZEC", systemImage: "paperplane.fill") }.buttonStyle(.cloakProminent).disabled(!wallet.online || hasUnknownOutcome || avail == 0).tip(hasUnknownOutcome ? "Reconcile pending broadcast before sending again." : (!wallet.online ? "Switch Connections out of Local only to send." : (avail == 0 ? "Receive Testnet ZEC first (0 spendable)." : "")))
+                Button { activeSheet = .send } label: { Label("Send ZEC", systemImage: "paperplane.fill") }
+                    .buttonStyle(.cloakProminent).disabled(!wallet.online || hasUnknownOutcome || avail == 0).tip(sendTip)
                 if case .synchronizing = wallet.state { HStack(spacing: 6) { ProgressView().controlSize(.small); Button("Pause Sync") { Task { await wallet.pauseSync() } } } }
                 else { Button { Task { await wallet.startSync() } } label: { Label("Sync", systemImage: "arrow.clockwise") }.disabled(!wallet.online) }
                 if wallet.network == .testnet && total == 0 && pend == 0 && (wallet.receiveAddress?.unifiedAddress ?? wallet.opened?.unifiedAddress) != nil {
@@ -227,9 +284,15 @@ struct ZcashWalletView: View {
     @ViewBuilder private var historySection: some View {
         let wallet = activeWallet
         Section("Shielded Activity") {
-            if wallet.history.isEmpty {
+            if wallet.historyStatus == .lastKnown {
+                Text(wallet.history.isEmpty ? "The last check found no activity. Recent activity is unavailable." : "Last known activity. Recent transactions may be missing.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if wallet.historyStatus == .unavailable {
+                Text(wallet.isReading ? "Reading activity…" : "Activity unavailable").foregroundStyle(.secondary)
+            } else if wallet.historyStatus == .current && wallet.history.isEmpty {
                 VStack(alignment: .leading, spacing: 4) { Text("No shielded Zcash transactions synced yet.").font(.callout).foregroundStyle(.secondary); Text("Share your shielded Unified Address above to receive Testnet ZEC, then click Sync.").font(.caption).foregroundStyle(.tertiary) }.padding(.vertical, 4)
-            } else {
+            } else if !wallet.history.isEmpty {
                 let shown = Array(wallet.history.prefix(historyLimit))
                 ForEach(shown) { item in
                     let isIn = item.direction.lowercased() == "incoming" || item.direction.lowercased() == "received", expanded = expandedMemos.contains(item.id)
@@ -496,6 +559,13 @@ private struct ZcashSendSheet: View {
     #endif
     private var memoBytes: Int { memo.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count }
     private var routeLabel: String { switch wallet.transportDecision { case .torRequired: "Isolated Tor circuit"; case .directClearnetOptIn: "Direct clearnet (no Tor)"; case .offline: "Offline" } }
+    private var balanceLabel: String {
+        if let reading = wallet.displayedBalance {
+            let label = wallet.showsCurrentBalance ? "Available" : "Last known available"
+            return "\(label) \(ZcashZatoshis.format(reading.availableZatoshis))"
+        }
+        return wallet.isReading ? "Reading balance…" : "Balance unavailable"
+    }
     var body: some View {
         let cancelBtn = Button(wallet.proving ? "Cancel Send" : "Cancel") { wallet.cancelPreparedOrProving(); dismiss() }.keyboardShortcut(.cancelAction).fixedSize()
         let backBtn = Group { if prepared != nil && !wallet.proving { Button("Back") { prepared = nil; error = nil }.fixedSize().disabled(busy) } }
@@ -514,7 +584,7 @@ private struct ZcashSendSheet: View {
         }
         ActionSheetChrome(
             title: prepared == nil ? "Send Zcash (ZEC)" : "Review Exact Zcash Send",
-            subtitle: prepared == nil ? "Available: \(ZcashZatoshis.format(wallet.balances?.availableZatoshis ?? 0)) · \(routeLabel)" : "Verify every field before signing with Touch ID.",
+            subtitle: prepared == nil ? "\(balanceLabel) · \(routeLabel)" : "Verify every field before signing with Touch ID.",
             symbol: "paperplane.fill", width: 540,
             onDismissRequest: { if !(busy || wallet.proving || prepared != nil) { dismiss() } }
         ) {

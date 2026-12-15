@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownLeft, ArrowLeftRight, ArrowUpRight, BarChart3, Clock, Download,
   Eye, EyeOff, History, KeyRound, Layers, Loader2, Send, Shield,
@@ -90,18 +90,62 @@ function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onF
   );
 }
 
-export function ShieldedWalletView({
-  platform, secretBacking, termsAccepted, termsAcceptedAt, requestedRail, onStateUpdated, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce,
-}: {
-  platform: CloakPlatform; secretBacking?: SecretBackingDto | null; termsAccepted: boolean; termsAcceptedAt: string | null;
-  requestedRail?: { rail: "evm" | "zcash"; seq: number } | null;
-  onStateUpdated: (next: AppStateSnapshot) => void; onOpenPrivateCloud: () => void; onStartTor?: () => void; onOpenGeneral: () => void; onAnnounce: (msg: string) => void;
+type WalletProps = {
+  platform: CloakPlatform;
+  secretBacking?: SecretBackingDto | null;
+  termsAcceptedAt: string | null;
+  onOpenPrivateCloud: () => void;
+  onStartTor?: () => void;
+  onOpenGeneral: () => void;
+  onAnnounce: (msg: string) => void;
+};
+
+type FundsRail = "evm" | "zcash";
+
+export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateUpdated, ...wallet }: WalletProps & {
+  rail: FundsRail | null;
+  onSelectRail: (rail: FundsRail) => void;
+  termsAccepted: boolean;
+  onStateUpdated: (next: AppStateSnapshot) => void;
 }) {
+  const { platform, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce } = wallet;
+  if (!termsAccepted) return (
+    <div className="mx-auto max-w-[880px] space-y-5 pb-16">
+      <header className="space-y-1"><div className="flex flex-wrap items-center gap-2"><h1 className="text-[22px] font-semibold tracking-tight">Cloak Private Funds</h1><StatusPill tone="amber">Beta</StatusPill></div><p className="text-[12.5px] text-sec" title="RAILGUN v2 and Privacy Pools v2">Self-custodial private balances over Tor.</p></header>
+      <AnonFundsTermsGateCard platform={platform} onAccepted={onStateUpdated} onAnnounce={onAnnounce} />
+    </div>
+  );
+
+  return (
+    <div className="mx-auto max-w-[880px] space-y-5 pb-16">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="text-[22px] font-semibold tracking-tight">Cloak Private Funds</h1>
+          <StatusPill tone="amber">Beta</StatusPill>
+        </div>
+        <SegmentedControl ariaLabel="Private Funds rail" value={rail} onChange={onSelectRail} options={RAIL_OPTIONS} />
+      </header>
+      {rail === null && <p className="text-sm text-sec"><span dir="auto">Choose a wallet to view its status.</span></p>}
+      {rail === "evm" && <EvmWalletView {...wallet} />}
+      {rail === "zcash" && (
+        <Suspense fallback={<p role="status">Loading Zcash Private Funds…</p>}>
+          <ZcashWalletView onOpenPrivateCloud={onOpenPrivateCloud} onStartTor={onStartTor} onOpenGeneral={onOpenGeneral} onAnnounce={onAnnounce} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+
+function EvmWalletView({ platform, secretBacking, termsAcceptedAt, onOpenPrivateCloud, onStartTor, onOpenGeneral, onAnnounce: announce }: WalletProps) {
+  const active = useRef(false);
+  const onAnnounce = useCallback((message: string) => {
+    if (active.current) announce(message);
+  }, [announce]);
   const [status, setStatus] = useState<ShieldedWalletStatusDto | null>(null);
   const [phase2, setPhase2] = useState<{ pool: PoolStatsResponseDto | null; notes: NotesAndUtxosResponseDto | null; activity: ActivityHistoryResponseDto | null; chains: SupportedChainsResponseDto | null }>({ pool: null, notes: null, activity: null, chains: null });
   const [stealth, setStealth] = useState<StealthAddressInfoDto | null>(null), [advisory, setAdvisory] = useState<Bn254AdvisoryDto | null>(null), [advisoryOpen, setAdvisoryOpen] = useState(false), [proverOpen, setProverOpen] = useState(false);
-  const [subTab, setSubTab] = useState<SubTab>("overview"), [fundsRail, setFundsRail] = useState<"evm" | "zcash">(() => requestedRail?.rail ?? (import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).get("rail") === "zcash" ? "zcash" : "evm")), [syncing, setSyncing] = useState(false), [syncSeq, setSyncSeq] = useState(0);
-  useEffect(() => { if (requestedRail) setFundsRail(requestedRail.rail); }, [requestedRail]);
+  const [subTab, setSubTab] = useState<SubTab>("overview");
+  const [syncing, setSyncing] = useState(false), [syncSeq, setSyncSeq] = useState(0);
   const [syncProg, setSyncProg] = useState<{ block: number; target: number } | null>(null), [artifactProg, setArtifactProg] = useState<{ circuit: string; done: number; total: number } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null), [notesOpen, setNotesOpen] = useState(false), [modal, setModal] = useState<ActiveModal>(null);
   const [actionModal, setActionModal] = useState<{ kind: ShieldedActionKind; initialAmount?: string } | null>(null);
@@ -109,12 +153,13 @@ export function ShieldedWalletView({
   const [revealedPhrase, setRevealedPhrase] = useState<string | null>(null), [revealedViewingKey, setRevealedViewingKey] = useState<string | null>(null), [activityFilter, setActivityFilter] = useState<"all" | "deposit" | "send" | "withdraw">("all");
   const [fundedWallets, setFundedWallets] = useState<CloakBaseWalletDto[]>([]), [depositModalKind, setDepositModalKind] = useState<CloakBaseWalletDto["kind"] | null>(null);
   const loadFundedWallets = useCallback(() => { void cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[] }>("cloak_base_wallets", {}).then((r) => setFundedWallets((r.wallets ?? []).filter((w) => w.stableMicroUsd > 0 || (w.nativeWei && w.nativeWei !== "0"))), () => {}); }, []);
-  useEffect(() => { if (termsAccepted && status?.transportMode === "tor") loadFundedWallets(); }, [termsAccepted, status?.transportMode, loadFundedWallets]);
+  useEffect(() => { if (status?.transportMode === "tor") loadFundedWallets(); }, [status?.transportMode, loadFundedWallets]);
   const statusSeq = useSeqGuard(), netSwitchRef = useRef(false), [switchingNet, setSwitchingNet] = useState(false);
   const dev = deviceNoun(platform), sb = status?.secretBacking ?? secretBacking ?? null, vaultDegraded = Boolean(sb?.degradedFallback);
   const vaultName = sb?.backingLabel || secretBackingName(platform), acctLabel = vaultDegraded ? vaultName : secretAccountLabel(platform);
 
   const phase2Act = useGuardedAsync(async (isCurrent) => {
+    if (!active.current || !isCurrent()) return;
     const stealthPromise: Promise<StealthAddressInfoDto | null> = import.meta.env.DEV ? shieldedWalletIpc.stealthAddress() : Promise.resolve(null);
     const { values: [pool, notes, activity, chains, st, adv], errors } = await settleAll([
       ["Pool stats", shieldedWalletIpc.poolStats()], ["Notes", shieldedWalletIpc.notesAndUtxos()],
@@ -143,7 +188,7 @@ export function ShieldedWalletView({
   }, [applyStatus, statusSeq]);
 
   const refreshStatus = useCallback(async (autoOpen = true) => {
-    if (!termsAccepted) return;
+    if (!active.current) return;
     const seq = statusSeq.next();
     try {
       setErrorMsg(null);
@@ -151,9 +196,19 @@ export function ShieldedWalletView({
       if (!statusSeq.isCurrent(seq)) return;
       if (autoOpen) await openAndSync(next, seq); else setStatus(next);
     } catch (err) { if (statusSeq.isCurrent(seq)) setErrorMsg(errText(err)); }
-  }, [termsAccepted, openAndSync, statusSeq]);
+  }, [openAndSync, statusSeq]);
 
-  useEffect(() => { if (termsAccepted) void refreshStatus(); return () => { setRevealedPhrase(null); setRevealedViewingKey(null); void shieldedWalletIpc.clearClipboard().catch(() => {}); }; }, [termsAccepted, refreshStatus]);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      statusSeq.invalidate();
+    };
+  }, [statusSeq]);
+  useEffect(() => {
+    void refreshStatus();
+    return () => { void shieldedWalletIpc.clearClipboard().catch(() => {}); };
+  }, [refreshStatus]);
   useTauriEvent(shieldedWalletIpc.onProgress, (e) => {
     if (e.kind === "block") setSyncProg({ block: e.block, target: e.target });
     if (e.kind === "artifact") setArtifactProg({ circuit: e.circuit, done: e.done, total: e.total });
@@ -193,7 +248,7 @@ export function ShieldedWalletView({
     });
   };
   const handleSync = async () => {
-    if (syncing || netSwitchRef.current) return;
+    if (!active.current || syncing || netSwitchRef.current) return;
     const seq = statusSeq.next(); setSyncing(true); setSyncProg(null);
     try {
       await runSafe(async () => {
@@ -212,22 +267,18 @@ export function ShieldedWalletView({
 
   const lockedNotes = useMemo(() => (phase2.notes?.notes ?? []).filter((n) => n.lockState !== "spendable").length, [phase2.notes]);
   const filteredActivity = useMemo(() => { const all = phase2.activity?.entries ?? []; return activityFilter === "all" ? all : all.filter((e) => e.kind === activityFilter); }, [phase2.activity, activityFilter]);
-  const railSwitcher = <SegmentedControl<"evm" | "zcash"> ariaLabel="Private Funds rail" value={fundsRail} onChange={setFundsRail} options={RAIL_OPTIONS} />;
 
-  if (!termsAccepted) return (
-    <div className="mx-auto max-w-[880px] space-y-5 pb-16">
-      <header className="space-y-1"><div className="flex flex-wrap items-center gap-2"><h1 className="text-[22px] font-semibold tracking-tight">Cloak Private Funds</h1><StatusPill tone="amber">Beta</StatusPill></div><p className="text-[12.5px] text-sec" title="RAILGUN v2 and Privacy Pools v2">Self-custodial private balances over Tor.</p></header>
-      <AnonFundsTermsGateCard platform={platform} onAccepted={onStateUpdated} onAnnounce={onAnnounce} />
+  if (!status) return errorMsg ? (
+    <div className="space-y-2">
+      <TechnicalErrorBanner error={errorMsg} />
+      <button type="button" className="cloak-btn-secondary" onClick={() => void refreshStatus()}>Retry EVM Shielded</button>
+    </div>
+  ) : (
+    <div role="status" className="flex items-center gap-2 py-8 text-sec">
+      <Loader2 aria-hidden="true" className="h-4 w-4 motion-safe:animate-spin" />
+      Loading EVM Shielded…
     </div>
   );
-  if (!status && fundsRail === "evm") return <div role="status" className="mx-auto flex max-w-[880px] items-center gap-2 py-12 text-[13px] text-sec"><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /><span>Loading Cloak Private Funds…</span></div>;
-  if (fundsRail === "zcash") return (
-    <div className="mx-auto max-w-[880px] space-y-5 pb-16">
-      <header className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><h1 className="text-[22px] font-semibold tracking-tight">Cloak Private Funds</h1><StatusPill tone="amber">Beta</StatusPill></div>{railSwitcher}</header>
-      <Suspense fallback={null}><ZcashWalletView onOpenPrivateCloud={onOpenPrivateCloud} onStartTor={onStartTor} onOpenGeneral={onOpenGeneral} onAnnounce={onAnnounce} /></Suspense>
-    </div>
-  );
-  if (!status) return null;
   if (status.locked) return (
     <div className="mx-auto max-w-[640px] space-y-4 py-8">
       <WalletEmptyOrLockedCard mode="locked" title="Private Funds Locked" subtitle={status.lockReason ?? "Locked after sleep or 60 minutes of inactivity."} primaryLabel={platform === "windows" ? "Unlock with Windows Hello" : "Unlock with System Authentication"} busy={unlockAct.busy} onPrimary={() => void unlockAct.run()}>
@@ -249,17 +300,26 @@ export function ShieldedWalletView({
   ];
 
   return (
-    <div className="mx-auto max-w-[880px] space-y-5 pb-16">
-      <header className="flex flex-wrap items-start justify-between gap-3">
+    <div className="space-y-5">
+      <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2"><h1 className="text-[22px] font-semibold tracking-tight">Cloak Private Funds</h1><StatusPill tone="amber">Beta</StatusPill>{status.network === "testChain" && <StatusPill tone="amber">Test funds</StatusPill>}</div>
+          {status.network === "testChain" && <StatusPill tone="amber">Test funds</StatusPill>}
           <p className="text-[12.5px] text-sec" title="RAILGUN v2 & Privacy Pools v2">{status.transportMode === "tor" ? "Private balances routed through Tor." : `Private balances sealed locally in ${vaultName}.`}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {railSwitcher}
           <button type="button" className="cloak-btn-secondary text-[12px]" onClick={() => setModal("terms")}>Beta Terms…</button>
           {status.hasWallet && (syncing
-            ? <button type="button" className="cloak-btn-secondary" onClick={async () => { const seq = statusSeq.next(); setSyncing(false); setSyncProg(null); const closed = await shieldedWalletIpc.close().catch(() => null); onAnnounce("Paused sync (checkpoint preserved)"); if (closed && statusSeq.isCurrent(seq)) setStatus(closed); else void refreshStatus(false); }}>Pause sync</button>
+            ? <button type="button" className="cloak-btn-secondary" onClick={async () => {
+                const seq = statusSeq.next();
+                setSyncing(false);
+                setSyncProg(null);
+                const closed = await shieldedWalletIpc.close().catch(() => null);
+                if (!statusSeq.isCurrent(seq)) return;
+                if (closed) {
+                  setStatus(closed);
+                  onAnnounce("Paused sync (checkpoint preserved)");
+                } else void refreshStatus(false);
+              }}>Pause sync</button>
             : <RefreshButton disabled={!onlineAllowed || !status.sidecarVerified || switchingNet} label={hasPaused ? "Resume" : "Sync"} className="cloak-btn-primary" onClick={() => void handleSync()} />)}
         </div>
       </header>
@@ -391,7 +451,13 @@ export function ShieldedWalletView({
 
       {modal && modal !== "terms" && <WalletModals key={modal} modal={modal} vaultName={vaultName} dev={dev} entries={phase2.activity?.entries ?? []} onClose={() => setModal(null)} onImported={(n) => { statusSeq.invalidate(); applyStatus(n); }} onForget={() => { const seq = statusSeq.next(); phase2Act.invalidate(); setModal(null); setRevealedPhrase(null); setRevealedViewingKey(null); setStealth(null); setSyncing(false); setSyncProg(null); return runSafe(async () => { const next = await shieldedWalletIpc.forget(); if (!statusSeq.isCurrent(seq)) return; setStatus(next); setPhase2((p) => ({ ...p, pool: null, notes: null, activity: null })); onAnnounce(`Wallet removed from this ${dev}`); }); }} onError={setErrorMsg} onAnnounce={onAnnounce} />}
       <AnonFundsTermsModal open={modal === "terms"} platform={platform} acceptedAt={termsAcceptedAt} onClose={() => setModal(null)} />
-      <SendToPrivateModal open={depositModalKind !== null} initialSourceKind={depositModalKind ?? "taskmarket"} initialDest={status.opened?.publicAddress} torRunning={status.transportMode === "tor"} securityProfile={status.transportMode === "offline" ? "localOnly" : "privateCloud"} onClose={() => setDepositModalKind(null)} onStartTor={onOpenPrivateCloud} onOpenGeneral={onOpenGeneral} onCompleted={({ rail, network, amount }) => { loadFundedWallets(); void handleSelectNet(network); if (rail === "ppv2") setSubTab("privacyPools"); else setActionModal({ kind: "deposit", initialAmount: amount }); }} onAnnounce={onAnnounce} />
+      {depositModalKind !== null && <SendToPrivateModal open initialSourceKind={depositModalKind} initialDest={status.opened?.publicAddress} torRunning={status.transportMode === "tor"} securityProfile={status.transportMode === "offline" ? "localOnly" : "privateCloud"} onClose={() => setDepositModalKind(null)} onStartTor={onOpenPrivateCloud} onOpenGeneral={onOpenGeneral} onCompleted={({ rail, network, amount }) => {
+        if (!active.current) return;
+        loadFundedWallets();
+        handleSelectNet(network);
+        if (rail === "ppv2") setSubTab("privacyPools");
+        else setActionModal({ kind: "deposit", initialAmount: amount });
+      }} onAnnounce={onAnnounce} />}
     </div>
   );
 }

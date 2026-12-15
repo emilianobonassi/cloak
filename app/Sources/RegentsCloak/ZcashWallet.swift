@@ -24,7 +24,26 @@ final class ZcashWallet {
         }
     }
     private(set) var state: State = .locked; private(set) var hasWallet = false; private(set) var network: ZcashNetwork = .testnet
-    private(set) var opened: ZcashWalletOpened?; private(set) var balances: ZcashBalances?; private(set) var syncState: ZcashSyncState?
+    private(set) var opened: ZcashWalletOpened? {
+        didSet { clearReadings() }
+    }
+    private(set) var balances: ZcashBalances?
+    private(set) var syncState: ZcashSyncState?
+    // Keep the last displayable reading separate from the balance used by wallet actions.
+    private(set) var displayedBalance: ZcashBalances?
+    private(set) var balanceIsCurrent = false
+    enum ReadStatus { case unavailable, lastKnown, current }
+    private(set) var historyStatus: ReadStatus = .unavailable
+    // A new display request can supersede another without replacing the open wallet.
+    @ObservationIgnored private var readSession = UUID()
+    @ObservationIgnored private var readingID = UUID()
+    private(set) var isReading = false
+    var showsWalletDetails: Bool { hasWallet && opened != nil && state != .locked }
+    var readDisagreement: String? {
+        if case .networkDisagreement(let detail) = state { return detail }
+        if let detail = syncState?.networkDisagreement, !detail.isEmpty { return detail }
+        return nil
+    }
     private(set) var receiveAddress: ZcashReceiveAddress?; private(set) var history: [ZcashHistoryItem] = []; private(set) var pendingReview: ZcashPreparedPayment?; private(set) var pendingTxids: [String] = []
     private(set) var proving = false; private(set) var busy = false; private(set) var torBootstrapping = false; var lastError: String?; private(set) var lastBroadcastNotice: String?
     @ObservationIgnored private let vault = ZcashWalletVault(); @ObservationIgnored private let torLauncher = SingleFlightTorLauncher()
@@ -43,6 +62,10 @@ final class ZcashWallet {
     init(breakUIFixture: Bool) { _ = breakUIFixture }
     func applyBreakUIFixture(hasWallet: Bool, state: State, opened: ZcashWalletOpened?, balances: ZcashBalances?, syncState: ZcashSyncState?, receiveAddress: ZcashReceiveAddress?, history: [ZcashHistoryItem], pendingTxids: [String] = [], transport: ShieldedWalletTransportDecision = .torRequired, endpoint: ShieldedWalletEndpoint? = nil, torBootstrapping: Bool = false, proving: Bool = false, hasHelper: Bool = true, lastError: String? = nil, lastBroadcastNotice: String? = nil) {
         self.hasWallet = hasWallet; self.state = state; self.opened = opened; self.balances = balances; self.syncState = syncState; self.receiveAddress = receiveAddress; self.history = history; self.pendingTxids = pendingTxids
+        displayedBalance = balances
+        balanceIsCurrent = balances != nil
+        historyStatus = opened == nil ? .unavailable : .current
+        if readDisagreement != nil { markReadingsStale() }
         breakUITransportOverride = transport; breakUIEndpointOverride = endpoint; self.torBootstrapping = torBootstrapping; self.proving = proving; breakUIHasHelperOverride = hasHelper; self.lastError = lastError; self.lastBroadcastNotice = lastBroadcastNotice
     }
     #endif
@@ -160,8 +183,13 @@ final class ZcashWallet {
     func clearBroadcastNotice() { lastBroadcastNotice = nil }
     func generateFreshReceiveAddress() async {
         guard let eng = engine else { return }; idleSleepMonitor.touchActivity(); lastError = nil
-        do { let addr = try await eng.newReceiveAddress(); if addr.shieldedOnly { receiveAddress = addr } }
-        catch { lastError = error.localizedDescription }
+        let session = readSession
+        do {
+            let addr = try await eng.newReceiveAddress()
+            if session == readSession, addr.shieldedOnly { receiveAddress = addr }
+        } catch {
+            if session == readSession { lastError = error.localizedDescription }
+        }
     }
     private func resolvedHelperBinary() throws -> (url: URL, sha256: String) {
         if let pin = Launch.supervisor.manifest.pin(for: .zcashWallet) { let url = Launch.layout.url(pin); if FileManager.default.isReadableFile(atPath: url.path) { return (url, pin.sha256) } }
@@ -203,6 +231,7 @@ final class ZcashWallet {
         do {
             let transport = try SandboxedZcashTransport(binaryURL: binURL, expectedSHA256: sha256, tunnel: tunnel, dataDirectory: dataDirectory); sessionGen += 1
             let eng = ZcashWalletEngine(transport: transport, network: network, sessionGeneration: sessionGen) { await MainActor.run { if Launch.supervisor.loadedLocalModel != nil { Launch.supervisor.unloadLocalModels() } } }
+            clearReadings()
             engine = eng; return eng
         } catch { tunnel?.stop(); throw error }
     }
@@ -265,27 +294,37 @@ final class ZcashWallet {
         idleSleepMonitor.touchActivity()
         activeTask?.cancel()
         let taskID = UUID()
+        markReadingsStale()
+        let displayID = readingID
         let task = Task { [weak self] in
             guard let self else { return }
             defer { if self.activeTaskID == taskID { self.activeTask = nil; self.activeTaskID = nil } }
             self.lastError = nil
             self.state = .synchronizing(height: self.syncState?.syncedHeight ?? 0, tip: self.syncState?.chainTipHeight ?? 0)
+            var session = self.readSession
             do {
                 let eng = try await self.startEngine(online: true)
                 let gen = self.sessionGen
+                session = self.readSession
                 try Task.checkCancellation()
                 let st = try await eng.startSync()
-                guard ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: self.sessionGen, isLocked: self.state == .locked) else { return }
-                self.syncState = st
-                if let diag = st.networkDisagreement, !diag.isEmpty { self.state = .networkDisagreement(diag); return }
-                await self.refreshBalancesAndHistory()
-                guard ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: self.sessionGen, isLocked: self.state == .locked) else { return }
+                guard session == self.readSession,
+                      ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: self.sessionGen, isLocked: self.state == .locked) else { return }
+                if self.readingID == displayID, !Task.isCancelled { self.syncState = st }
+                if let diag = st.networkDisagreement, !diag.isEmpty {
+                    self.markReadingsStale()
+                    self.state = .networkDisagreement(diag)
+                    return
+                }
+                await self.refreshBalancesAndHistory(syncID: displayID)
+                guard session == self.readSession,
+                      ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: self.sessionGen, isLocked: self.state == .locked) else { return }
                 self.state = !self.pendingTxids.isEmpty ? .outcomeUnknown(txids: self.pendingTxids) : ((self.balances?.pendingZatoshis ?? 0) > 0 ? .pendingIncoming : .ready)
             } catch is CancellationError {
-                guard self.state != .locked else { return }
+                guard session == self.readSession, self.state != .locked else { return }
                 self.state = self.idleState
             } catch {
-                guard self.state != .locked else { return }
+                guard session == self.readSession, self.state != .locked else { return }
                 self.lastError = error.localizedDescription
                 self.state = self.idleState
             }
@@ -298,19 +337,69 @@ final class ZcashWallet {
         guard let eng = engine, state != .locked else { return }
         idleSleepMonitor.touchActivity()
         let gen = sessionGen
+        let session = readSession
+        markReadingsStale()
+        let displayID = readingID
         do {
             let st = try await eng.pauseSync()
-            guard ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: sessionGen, isLocked: state == .locked) else { return }
-            syncState = st
+            guard session == readSession,
+                  ZcashSessionStateReducer.shouldApplySyncResult(startedGen: gen, currentGen: sessionGen, isLocked: state == .locked) else { return }
+            if readingID == displayID, !Task.isCancelled { syncState = st }
             state = idleState
         } catch {
-            if sessionGen == gen, state != .locked { lastError = error.localizedDescription }
+            if session == readSession, sessionGen == gen, state != .locked { lastError = error.localizedDescription }
         }
     }
-    func refreshBalancesAndHistory() async {
+    private func clearReadings() {
+        readSession = UUID()
+        isReading = false
+        displayedBalance = nil
+        history = []
+        syncState = nil
+        balanceIsCurrent = false
+        historyStatus = .unavailable
+    }
+
+    private func markReadingsStale(_ id: UUID = UUID()) {
+        readingID = id
+        isReading = false
+        balanceIsCurrent = false
+        if historyStatus == .current { historyStatus = .lastKnown }
+    }
+
+    func refreshBalancesAndHistory(syncID: UUID? = nil) async {
         guard let eng = engine else { return }
-        if let b = try? await eng.getBalances() { balances = b }; if receiveAddress == nil, let a = try? await eng.newReceiveAddress(), a.shieldedOnly { receiveAddress = a }
-        if let h = try? await eng.getHistory(limit: 50) { history = h.items }; if let s = try? await eng.getSyncState() { syncState = s }
+        let session = readSession
+        let id = syncID ?? UUID()
+        if syncID == nil, !Task.isCancelled { markReadingsStale(id) }
+        if readingID == id, !Task.isCancelled { isReading = true }
+        defer { if session == readSession, readingID == id { isReading = false } }
+
+        // Preserve completion order for action inputs, even across Sync and Pause.
+        let nextBalance = try? await eng.getBalances()
+        if session != readSession { return }
+        if let nextBalance { balances = nextBalance }
+        if receiveAddress == nil {
+            let address = try? await eng.newReceiveAddress()
+            if session != readSession { return }
+            if let address, address.shieldedOnly { receiveAddress = address }
+        }
+        let nextHistory = try? await eng.getHistory(limit: 50)
+        if session != readSession { return }
+        let nextSync = try? await eng.getSyncState()
+
+        // Only this presentation decision depends on the newest request.
+        if session != readSession || readingID != id || Task.isCancelled { return }
+        if let nextSync { syncState = nextSync }
+        if readDisagreement != nil { return }
+        if let nextBalance {
+            displayedBalance = nextBalance
+            balanceIsCurrent = true
+        }
+        if let nextHistory {
+            history = nextHistory.items
+            historyStatus = .current
+        }
     }
     func prepareSend(recipient: String, amountText: String, memo: String?) async throws -> ZcashPreparedPayment {
         guard online else { throw ZcashWalletError.offline }

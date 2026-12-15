@@ -7,7 +7,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -265,11 +265,14 @@ pub async fn fetch_imd_route<F>(
     route: &ImdRoute,
     initial_policy: &ImdNetworkPolicy,
     live_policy: F,
-    now: DateTime<Utc>,
+    started_at: DateTime<Utc>,
 ) -> Result<ImdFetchResult, ImdClientError>
 where
     F: Fn() -> ImdNetworkPolicy + Send + Sync,
 {
+    // Advance the supplied UTC origin across all subrequests, including optional reads.
+    let start = Instant::now();
+    let now = || started_at + start.elapsed();
     initial_policy.check_allowed()?;
     let check = || -> Result<(), ImdClientError> {
         let cur = live_policy();
@@ -333,12 +336,13 @@ where
         }
     };
 
-    let received_at = now.to_rfc3339();
+    let received = now();
+    let received_at = received.to_rfc3339();
     let as_of = page
         .observed_at
         .as_deref()
         .and_then(parse_valid_rfc3339)
-        .map(|obs| obs.min(now).to_rfc3339())
+        .map(|obs| obs.min(received).to_rfc3339())
         .unwrap_or_else(|| received_at.clone());
     Ok(ImdFetchResult { protocol_version, version_commit, capabilities, page, received_at, as_of })
 }
@@ -347,7 +351,7 @@ async fn get_json<F: Fn() -> Result<(), ImdClientError>>(
     transport: &dyn ImdHttpTransport,
     path: &str,
     check_policy: &F,
-    now: DateTime<Utc>,
+    now: impl Fn() -> DateTime<Utc>,
 ) -> Result<Value, ImdClientError> {
     check_policy()?;
     let raw = transport.get(path).await?;
@@ -359,7 +363,7 @@ async fn get_json<F: Fn() -> Result<(), ImdClientError>>(
         200 => serde_json::from_slice(&raw.body).map_err(|e| bad(&format!("decode {path}: {e}"))),
         404 => Err(ImdClientError::NotFound),
         429 | 503 if raw.status == 429 || raw.retry_after.is_some() => {
-            let (secs, until) = parse_clamped_retry_after(raw.retry_after.as_deref(), now);
+            let (secs, until) = parse_clamped_retry_after(raw.retry_after.as_deref(), now());
             Err(ImdClientError::RateLimited {
                 retry_after_secs: secs,
                 retry_after_rfc3339: until.to_rfc3339(),
@@ -373,7 +377,7 @@ async fn get_opt_json<F: Fn() -> Result<(), ImdClientError>>(
     transport: &dyn ImdHttpTransport,
     path: &str,
     check_policy: &F,
-    now: DateTime<Utc>,
+    now: impl Fn() -> DateTime<Utc>,
 ) -> Result<Option<Value>, ImdClientError> {
     match get_json(transport, path, check_policy, now).await {
         Ok(val) => Ok(Some(val)),

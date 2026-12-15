@@ -7,7 +7,7 @@ import { chainDisplayName, classifySettlementStatus, evaluatePrivacyAuditChecks,
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
 import { formatBytes, formatDateTime, formatInt } from "../lib/format";
 import { plural } from "../lib/ipc";
-import { useAsyncAction, useKeyedAsync } from "../lib/hooks";
+import { useAsyncAction, useGuardedAsync, useKeyedAsync } from "../lib/hooks";
 import { humanizeSlug, settleAll } from "../lib/uiHelpers";
 
 export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onlineAllowed, canSend, onCopyAddress, onCompleted, onAnnounce }: {
@@ -19,11 +19,13 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
   const [advCryptoOpen, setAdvCryptoOpen] = useState(false);
   const id = useId(), sweepAct = useKeyedAsync();
 
-  const loadAct = useAsyncAction(async () => {
+  const loadAct = useGuardedAsync(async (isCurrent) => {
+    if (!isCurrent()) return;
     const { values: [vaults, audit], errors } = await settleAll([
       ["Ephemeral vaults", shieldedWalletIpc.ephemeralVaults()],
       ["Privacy audit", shieldedWalletIpc.privacyAudit()],
     ] as const);
+    if (!isCurrent()) return;
     if (vaults) setVaultsData(vaults);
     if (audit) setAuditData(audit);
     if (errors.length) throw new Error(errors.join(" · "));

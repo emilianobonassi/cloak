@@ -5,7 +5,6 @@ import { formatBytes } from "../lib/format";
 import { useAppVersion, useAsyncAction } from "../lib/hooks";
 import { updatesPausedTitle } from "../lib/navigation";
 import { deviceNoun, updatesCheckingLabel, updatesHeading, type CloakPlatform } from "../lib/platform";
-import { CopySnippet } from "./Controls";
 import { StatusNote, SubtlePanel, ToggleRow } from "./primitives";
 import { OutsideLink } from "./Feedback";
 import type { AppStateSnapshot, SecurityProfile } from "../types/cloak";
@@ -36,9 +35,9 @@ export default function WindowsUpdates(props: UpdateProps) {
         <div dir="auto" className="space-y-2 text-[13px] text-sec [overflow-wrap:anywhere]">
           <p>Linux updates are manual. Download the latest Linux package for your processor from GitHub Releases, then quit Cloak.</p>
           <OutsideLink href={releasesUrl} label="Download on GitHub" />
-          <p><strong>.deb or .rpm</strong> — Install the downloaded package with your package manager, then reopen Cloak.</p>
-          <p><strong>AppImage (x64)</strong> — Replace the old file, mark the new one executable and open it.</p>
-          <CopySnippet label="Make AppImage executable" value="chmod +x Cloak*.AppImage" />
+          <p><strong>.deb or .rpm (x64 and ARM64)</strong> — Install the downloaded package with your package manager, then reopen Cloak.</p>
+          <p><strong>AppImage (x64 only)</strong> — Save the new file separately. In your file manager, select only the new AppImage and open its properties. Under Permissions, allow it to run as a program.</p>
+          <p>Replace the old copy only after the new AppImage opens. If the new file won’t open, reopen the old copy.</p>
         </div>
       ) : <AutomaticUpdates {...props} />}
     </section>

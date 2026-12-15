@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowRight, CheckCircle2 } from "lucide-react";
 import { cloakIpc } from "../lib/ipc";
 import { shieldedWalletIpc } from "../lib/shieldedWalletIpc";
@@ -38,8 +38,18 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
   const needsGasless = Boolean(!isDarkbloom && rail === "ppv2" && active && !hasGas(active.nativeWei)), useRelay = !isDarkbloom && (rail === "railgun" || (needsGasless && useGaslessEth));
   const bucketHint = snapToCleanBucket(Number(amount.trim().replace(/[$,]/g, "")), "USDC"), gateOk = torRunning && securityProfile !== "localOnly";
 
-  const loadDbVaults = async () => { const r = await shieldedWalletIpc.ephemeralVaults().catch(() => null); if (r?.vaults) setDbVaults(r.vaults.filter((v) => v.target.toLowerCase().includes("darkbloom") && v.status !== "swept")); };
+  const visible = useRef(false);
+  useLayoutEffect(() => {
+    visible.current = open;
+    return () => { visible.current = false; };
+  }, [open]);
+  const loadDbVaults = async () => {
+    if (!visible.current) return;
+    const r = await shieldedWalletIpc.ephemeralVaults().catch(() => null);
+    if (r?.vaults) setDbVaults(r.vaults.filter((v) => v.target.toLowerCase().includes("darkbloom") && v.status !== "swept"));
+  };
   const loadSources = () => op.run("load", async () => {
+    if (!visible.current) return;
     const [baseRes, shRes] = await Promise.all([cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[]; policyEpoch?: number }>("cloak_base_wallets", {}).catch(() => ({ wallets: [] as CloakBaseWalletDto[], policyEpoch: undefined })), shieldedWalletIpc.status().catch(() => null)]);
     const list = baseRes.wallets ?? [];
     setWallets(list);

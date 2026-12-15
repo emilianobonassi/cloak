@@ -304,6 +304,10 @@ struct SettingsView: View {
             AppDelegate.current?.showLocalWork(tab: tab)
         case .privateFunds:
             AppDelegate.current?.showShieldedWallet()
+        case .evm(let tab):
+            AppDelegate.current?.showShieldedWallet(rail: .evm, tab: tab)
+        case .zcash:
+            AppDelegate.current?.showShieldedWallet(rail: .zcash)
         }
     }
 

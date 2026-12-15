@@ -354,7 +354,7 @@ async function run(exe, proofDir) {
     // The save destination dialog follows decryption, after the source dialog closes.
     await openRestore(archive);
     await chooseNative(current.app, async () => {}, parent, "Choose restore destination");
-    await page().getByRole("status").filter({hasText: /^Restored Cloak Library /}).waitFor();
+    await page().locator("#main-content").getByRole("status").filter({hasText: /^Restored Cloak Library /}).waitFor();
   }
   const registeredCollections = () => page().getByRole("combobox", {name: "Collection", exact: true}).locator("option").allTextContents();
   async function restoreOutputs() {
@@ -425,7 +425,7 @@ async function run(exe, proofDir) {
     await setPassphrase(qaPassphrase);
     const originalArchives = new Set((await fs.readdir(input.fixtureDir)).filter(name => name.endsWith(".cloaklibrary")));
     await chooseNative(current.app, () => button("Export collection…").click(), "Collection.cloaklibrary", "Export encrypted collection", "accept-default");
-    await page().getByRole("status").filter({hasText: /^Encrypted collection saved\./}).waitFor();
+    await page().locator("#main-content").getByRole("status").filter({hasText: /^Encrypted collection saved\./}).waitFor();
     const created = (await fs.readdir(input.fixtureDir)).filter(name => name.endsWith(".cloaklibrary") && !originalArchives.has(name));
     assert.deepEqual(created, ["Collection.cloaklibrary"], "Saving with the displayed filename must create just that archive");
     await fs.copyFile(path.join(input.fixtureDir, created[0]), exported);
@@ -459,7 +459,7 @@ async function run(exe, proofDir) {
     await page().getByRole("button", {name: /Elm\.txt/i}).click();
     await page().getByRole("region", {name: "Original passage"}).getByText(/41 days/i).waitFor();
     await search("Quarry");
-    await page().getByRole("status").filter({hasText: /^No matching passages/}).waitFor();
+    await page().locator("#main-content").getByRole("status").filter({hasText: /^No matching passages/}).waitFor();
     record("Imported Mac passages were searchable; a term unique to another approved folder produced no results");
     record("Windows restored the macOS-produced archive with identical nested paths and file contents");
     await current.close();
@@ -530,7 +530,7 @@ async function run(exe, proofDir) {
     await openFilesSearch();
     await chooseAgreements();
     await button("Ask local model").click();
-    await page().getByRole("status").filter({hasText:"SmolLM2 uses Library text search. Showing matching passages."}).waitFor();
+    await page().locator("#main-content").getByRole("status").filter({hasText:"SmolLM2 uses Library text search. Showing matching passages."}).waitFor();
     await page().getByRole("button",{name:/Elm\.md/i}).first().waitFor();
     record("The starter model showed ordinary Library text matches and identified how to enable model selection");
     await require("./verify-win11-history.cjs").verifyHistory({
@@ -560,7 +560,7 @@ async function run(exe, proofDir) {
     await openFilesSearch();
     await chooseAgreements();
     await button("Ask local model").click();
-    await page().getByRole("status").filter({hasText:"The local model selected these original passages."}).waitFor({timeout:150000});
+    await page().locator("#main-content").getByRole("status").filter({hasText:"The local model selected these original passages."}).waitFor({timeout:150000});
     await page().getByRole("button",{name:/Elm\.md/i}).first().click();
     await page().getByRole("region",{name:"Original passage"}).getByText(/60 days of written notice/).waitFor();
     record("The installed Nanocode helper selected the original Elm agreement using the downloaded Qwen3 4B model and bundled engine");

@@ -243,9 +243,56 @@ impl ZcashWorkerTransport for ChildZcashTransport {
     fn stop(&mut self) { self.0.stop(); }
     fn child_pid(&self) -> Option<u32> { self.0.child_pid() }
 }
-pub struct ZcashEngineClient { transport: Box<dyn ZcashWorkerTransport>, pub wallet_id: String, pub network: ZcashNetwork, pub session_generation: u64 }
+camel_enum!(pub enum ZcashReadState { Unavailable, LastKnown, Current });
+
+pub struct ZcashEngineClient {
+    transport: Box<dyn ZcashWorkerTransport>,
+    pub wallet_id: String,
+    pub network: ZcashNetwork,
+    pub session_generation: u64,
+    balance_read: ZcashReadState,
+    last_good_balances: Option<Value>,
+    history_read: ZcashReadState,
+}
 impl ZcashEngineClient {
-    pub fn new(transport: Box<dyn ZcashWorkerTransport>, network: ZcashNetwork, wallet_id: impl Into<String>, session_generation: u64) -> Self { Self { transport, wallet_id: wallet_id.into(), network, session_generation } }
+    pub fn new(transport: Box<dyn ZcashWorkerTransport>, network: ZcashNetwork, wallet_id: impl Into<String>, session_generation: u64) -> Self {
+        Self {
+            transport, wallet_id: wallet_id.into(), network, session_generation,
+            balance_read: ZcashReadState::Unavailable,
+            last_good_balances: None,
+            history_read: ZcashReadState::Unavailable,
+        }
+    }
+
+    fn read_balances(&mut self) -> Option<Value> {
+        let balances = self.call("GetBalances", json!({})).ok()?;
+        // Keep the original reply for action eligibility, even if incomplete.
+        let fields = ["totalZatoshis", "availableZatoshis", "pendingZatoshis", "lockedZatoshis", "syncedHeight", "chainTipHeight"];
+        if fields.iter().all(|field| balances[*field].is_u64()) {
+            self.last_good_balances = Some(balances.clone());
+            self.balance_read = ZcashReadState::Current;
+        }
+        Some(balances)
+    }
+
+    fn read_history(&mut self) -> Option<Vec<Value>> {
+        let mut reply = self.call("GetHistory", json!({ "limit": 50 })).ok()?;
+        let Value::Array(items) = reply.get_mut("items")?.take() else { return None };
+        for item in &items {
+            for field in ["id", "txid", "direction", "status"] {
+                item.get(field)?.as_str()?;
+            }
+            item.get("amountZatoshis")?.as_u64()?;
+            for field in ["memoUntrusted", "pool"] {
+                if !item[field].is_null() { item[field].as_str()?; }
+            }
+            for field in ["height", "feeZatoshis"] {
+                if !item[field].is_null() { item[field].as_u64()?; }
+            }
+        }
+        self.history_read = ZcashReadState::Current;
+        Some(items)
+    }
     pub fn is_alive(&mut self) -> bool { self.transport.is_alive() }
     pub fn stop(&mut self) { self.transport.stop(); }
     pub fn child_pid(&self) -> Option<u32> { self.transport.child_pid() }
@@ -266,6 +313,9 @@ struct LiveZcashSession { client: ZcashEngineClient, network: ZcashNetwork, tran
 camel_struct!(@plain pub struct ZcashWalletStatusDto {
     pub network: ZcashNetwork, pub mainnet_enabled: bool, pub has_wallet: bool, pub is_open: bool, pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub network_disagreement: Option<String>,
+    pub balance_read: Option<ZcashReadState>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub last_known_balances: Option<Value>,
+    pub history_read: Option<ZcashReadState>,
     pub transport_mode: TransportModeDto, pub zcash_allow_direct_without_tor: bool, pub endpoint: String, pub secret_backing: ZcashSecretBackingDto,
     pub sidecar_present: bool, pub sidecar_verified: bool, pub sidecar_message: Option<String>,
     pub opened: Option<Value>, pub balances: Option<Value>, pub sync_state: Option<Value>, pub receive_address: Option<Value>, pub history: Vec<Value>, pub pending_txids: Vec<String>,
@@ -358,18 +408,14 @@ impl ZcashWalletManager {
         let opened_res = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
             let opened = client.call(rpc_op, params)?;
             if let Some(id) = opened.get("walletId").and_then(Value::as_str) { client.wallet_id = id.to_string(); }
-            let b = client.call("GetBalances", json!({})).ok();
+            let b = client.read_balances();
             let r = initial_receive_address(&opened).or_else(|| {
                 client
                     .call("NewReceiveAddress", json!({}))
                     .ok()
                     .filter(|v| v.get("shieldedOnly").and_then(Value::as_bool) != Some(false))
             });
-            let h = client
-                .call("GetHistory", json!({ "limit": 50 }))
-                .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
+            let h = client.read_history().unwrap_or_default();
             let s = client.call("GetSyncState", json!({})).ok();
             Ok((client, opened, b, r, h, s))
         }).await?;
@@ -429,7 +475,12 @@ impl ZcashWalletManager {
             }
             None => (false, "locked".into(), None, None, None, None, None, Vec::new(), Vec::new()),
         };
-        Ok(ZcashWalletStatusDto { network: net, mainnet_enabled: ZcashNetwork::is_mainnet_enabled(), has_wallet, is_open, state, network_disagreement, transport_mode: mode, zcash_allow_direct_without_tor: self.allow_direct_without_tor(), endpoint: format!("{}:{}", ep.host, ep.port), secret_backing: ZcashWalletVault::new(&self.data_dir, net).probe_secret_backing_for(SecretStore::is_secret_service_available()), sidecar_present, sidecar_verified, sidecar_message, opened, balances, sync_state, receive_address, history, pending_txids })
+        let balance_read = guard.as_ref().map(|live| live.client.balance_read);
+        let last_known_balances = guard.as_ref()
+            .filter(|live| live.client.last_good_balances != live.balances)
+            .and_then(|live| live.client.last_good_balances.clone());
+        let history_read = guard.as_ref().map(|live| live.client.history_read);
+        Ok(ZcashWalletStatusDto { network: net, mainnet_enabled: ZcashNetwork::is_mainnet_enabled(), has_wallet, is_open, state, network_disagreement, balance_read, last_known_balances, history_read, transport_mode: mode, zcash_allow_direct_without_tor: self.allow_direct_without_tor(), endpoint: format!("{}:{}", ep.host, ep.port), secret_backing: ZcashWalletVault::new(&self.data_dir, net).probe_secret_backing_for(SecretStore::is_secret_service_available()), sidecar_present, sidecar_verified, sidecar_message, opened, balances, sync_state, receive_address, history, pending_txids })
     }
     async fn spawn_client(&self, rt: &CloakRuntime, net: ZcashNetwork, online: bool) -> Result<(ZcashEngineClient, TransportModeDto, String), AppError> {
         let bin = locate_zcash_sidecar().ok_or_else(|| AppError::Runtime("cloak-zcash-wallet sidecar binary is not installed.".into()))?;
@@ -499,12 +550,16 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                     let cur_mode = w.require_online_mode(rt)?;
                     let rpc = if op == "sync" { "StartSync" } else { "PauseSync" };
                     w.with_live(Some(cur_mode), move |live| {
+                        // A failed sync or disagreement can skip both reads. Keep any prior snapshot.
+                        for read in [&mut live.client.balance_read, &mut live.client.history_read] {
+                            if *read == ZcashReadState::Current { *read = ZcashReadState::LastKnown; }
+                        }
                         let s = live.client.call(rpc, json!({}))?;
                         let has_diag = extract_network_disagreement(Some(&s)).is_some();
                         live.sync_state = Some(s);
                         if !has_diag {
-                            if let Ok(b) = live.client.call("GetBalances", json!({})) { live.balances = Some(b); }
-                            if let Ok(h) = live.client.call("GetHistory", json!({ "limit": 50 })) && let Some(a) = h.get("items").and_then(Value::as_array) { live.history = a.clone(); }
+                            if let Some(b) = live.client.read_balances() { live.balances = Some(b); }
+                            if let Some(h) = live.client.read_history() { live.history = h; }
                         }
                         Ok(())
                     }).await?;

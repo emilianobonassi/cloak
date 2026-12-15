@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Clock, Download, Loader2, Lock, Send, ShieldCheck, Wrench } from "lucide-react";
 import { CopySnippet, StatusPill } from "./Controls";
 import { OutsideLink } from "./Feedback";
@@ -103,6 +103,10 @@ export function PrivacyPoolsPanel({
     }
   }, [onlineAllowed]);
 
+  useLayoutEffect(() => {
+    const refreshLock = refreshLockRef.current;
+    return () => { refreshLock.bump(); };
+  }, []);
   useEffect(() => { setPlan(null); setExecuted(null); setForm((f) => ({ ...f, ragequitAck: false })); prepareAct.clearError(); execAct.clearError(); setOpModal((p) => (execAct.busy ? p : null)); void refreshAll(true); }, [network, refreshAll]);
   useEffect(() => { if (syncSeq > 0) void refreshAll(); }, [syncSeq, refreshAll]);
   useTauriEvent(shieldedWalletIpc.onProgress, (e) => { if (e.kind === "artifact") setArtifactProg({ circuit: e.circuit, done: e.done, total: e.total }); if (e.kind === "step") setStepLabel(e.step); });

@@ -2737,7 +2737,7 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
     use cloak_core::poidh::{
         PoidhCanonicalId, PoidhError, PoidhExpectedSnapshot, PoidhMcpContext, PoidhNetwork,
         PoidhRpcPolicy, dispatch_poidh_mcp_tool, evaluate_poidh_egress,
-        poidh_v3_contract_registry, preflight_proof_file, query_pending_withdrawals,
+        poidh_v3_contract_registry, preflight_proof_file_with_review, query_pending_withdrawals,
         validate_proof_url, verify_bounty_on_chain,
     };
     let map_err = |e: PoidhError| FfiError::new(e.code(), e.to_string());
@@ -2785,6 +2785,7 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
         "poidh.preflight_proof" => {
             let p = ffi_params!(default params;
                 data_dir: Option<PathBuf>, file_path: Option<PathBuf>, export_path: Option<PathBuf>,
+                reviewed_sha256: Option<String>,
                 proof_url: Option<String>, #[serde(default)] private_terms: Vec<String>,
                 #[serde(default)] private_corpus: Vec<[String; 2]>,
             );
@@ -2794,8 +2795,13 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
                 Some(u) => Some(validate_proof_url(u).map_err(map_err)?),
                 None => None,
             };
+            if p.export_path.is_some() && (p.file_path.is_none() || p.reviewed_sha256.is_none()) {
+                return Err(FfiError::invalid("Check the file before saving a proof copy."));
+            }
             let file_report = match p.file_path.as_deref() {
-                Some(fp) => Some(preflight_proof_file(&dir, fp, &p.private_terms, &corpus, p.export_path.as_deref()).map_err(map_err)?),
+                Some(fp) => Some(preflight_proof_file_with_review(
+                    &dir, fp, &p.private_terms, &corpus, p.export_path.as_deref(), p.reviewed_sha256.as_deref(),
+                ).map_err(map_err)?),
                 None => None,
             };
             if url_report.is_none() && file_report.is_none() {

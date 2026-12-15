@@ -127,6 +127,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
 
 @MainActor @Observable
 final class MainWindowSelection {
+    let poidhSaves = PoidhSaveSession()
     var nav: CloakNavigationState
     var connectedAppsTab: ConnectedAppsTab = .apps { didSet { if connectedAppsTab != oldValue { Speed.untilDrawn("connected apps tab") } } }
     var selectedAgentHomeProposalID: String?
@@ -135,9 +136,11 @@ final class MainWindowSelection {
             if localWorkTab != oldValue { Speed.untilDrawn("local work tab") }
         }
     }
+    var requestedEVMTab: ShieldedWalletTab?
     var privateRail: PrivateFundsRail = .defaultRail {
         didSet {
             if privateRail != oldValue {
+                requestedEVMTab = nil
                 let name = privateRail.rawValue
                 Speed.untilDrawn("private rail \(name)")
             }
@@ -160,7 +163,8 @@ final class MainWindowSelection {
     var returnLink: CloakReturnLink? { get { nav.returnLink } set { nav.returnLink = newValue } }
     var poppedOutConversationID: UUID? { get { nav.poppedOutConversationID } set { nav.poppedOutConversationID = newValue } }
     var chatDrawerOpen: Bool { get { nav.chatDrawerOpen } set { nav.chatDrawerOpen = newValue } }
-    func navigate(to destination: CloakSphere, returnTo: CloakReturnLink? = nil) {
+    func navigate(to destination: CloakSphere, returnTo: CloakReturnLink? = nil, privateRail rail: PrivateFundsRail = .defaultRail) {
+        if destination == .privateFunds { privateRail = rail }
         if nav.sphere != destination { Speed.untilDrawn("main sphere \(destination.rawValue)") }
         nav.navigate(to: destination, returnTo: returnTo)
     }
@@ -173,6 +177,7 @@ final class MainWindowSelection {
         nav.handleChatRailClick(isDoubleClick: isDoubleClick, enteredChatOnFirstClick: &enteredChatOnFirstClick)
     }
     @discardableResult func followReturnLink() -> CloakReturnLink? {
+        if nav.returnLink?.sphere == .privateFunds { privateRail = .defaultRail }
         let link = nav.followReturnLink(); if let link { Speed.untilDrawn("return to \(link.sphere.rawValue)") }; return link
     }
     func toggleChatDrawer() { chatDrawerOpen.toggle() }
@@ -220,12 +225,10 @@ struct MainWorkspaceView: View {
                 if selection.followReturnLink() != nil { return true }
                 if selection.sphere == .cloudAndCredits, AppDelegate.current?.settingsSelection.cloudProvider != .wallets { AppDelegate.current?.settingsSelection.cloudProvider = .wallets; return true }
                 if selection.sphere == .localWork, selection.localWorkTab != .overview { selection.localWorkTab = .overview; return true }
-                #if CLOAK_DEV_PRIVATE_FUNDS
                 if selection.sphere == .privateFunds, selection.privateRail != .overview {
                     selection.privateRail = .overview
                     return true
                 }
-                #endif
             }
             if flags == [.command, .shift], key == "p", selection.sphere == .chat, let id = chat.selection {
                 if selection.poppedOutConversationID == id { AppDelegate.current?.dockPoppedOutConversation() } else { AppDelegate.current?.popOutConversation(id) }; return true
@@ -275,6 +278,7 @@ struct MainWorkspaceView: View {
                         #endif
                     }) { AnyView(sphereContent(for: $0)) }.frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                         .padding(.leading, narrowCollapse && selection.sphere == .localWork && selection.returnLink == nil ? 32 : 0)
+                        .padding(.leading, narrowCollapse && selection.sphere == .privateFunds && selection.returnLink == nil ? 32 : 0)
                 }
                 .overlay(alignment: .topLeading) {
                     if narrowCollapse {
@@ -330,7 +334,7 @@ struct MainWorkspaceView: View {
         case .connectedApps:
             ConnectedAppsWorkspaceView(door: door, supervisor: supervisor, settings: settings, download: download, openDoor: openDoor, showDetails: showDetails, showDoorSettings: showAdvancedSettings, showFunds: { AppDelegate.current?.showCloudAndFunds() }, selection: selection, settingsSelection: settingsSelection)
         case .privateFunds:
-            ShieldedWalletView(embeddedInSettings: true, anonFundsTermsAccepted: Binding(get: { settings.anonFundsTermsAccepted }, set: { if $0 { settings.acceptAnonFundsTerms() } }), anonFundsTermsAcceptedAt: settings.anonFundsTermsAcceptedAt, rail: $selection.privateRail)
+            ShieldedWalletView(embeddedInSettings: true, anonFundsTermsAccepted: Binding(get: { settings.anonFundsTermsAccepted }, set: { if $0 { settings.acceptAnonFundsTerms() } }), anonFundsTermsAcceptedAt: settings.anonFundsTermsAcceptedAt, rail: $selection.privateRail, requestedEVMTab: $selection.requestedEVMTab)
                 .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent).textSelection(.enabled).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .regents:
             RegentsWorkspaceView(settings: settings, selection: selection)
