@@ -405,6 +405,7 @@ struct YukonReceiptProvenanceView: View {
 struct YukonProposalsSection: View {
     let store: YukonStore
     let track: YukonTrack
+    let now: Date
     let defaultHarness: String
     let observedModel: String?
     let privateTerms: [String]
@@ -423,12 +424,17 @@ struct YukonProposalsSection: View {
         if !ops.isEmpty {
             Section("Staged candidates & frozen review") {
                 ForEach(ops.prefix(10)) { op in
+                    let busy = store.busyOpIDs.contains(op.opId)
+                    let expired = op.isApprovalExpired(at: now)
                     VStack(alignment: .leading, spacing: 6) {
                         AdaptiveSplitRow(spacing: 6) {
                             Text(verbatim: "\(op.scopeLabel) · \(op.files.count.formatted()) files · \(ByteCountFormatter.string(fromByteCount: Int64(op.totalBytes), countStyle: .file))")
                                 .font(.subheadline.weight(.semibold))
                         } trailing: {
-                            StatusPill(op.phaseLabel, op.phase == "approved" || op.phase == "promoted" ? .ok : op.phase == "needsAttention" ? .attention : .off)
+                            StatusPill(
+                                expired ? "Approval expired" : op.phaseLabel,
+                                expired || op.phase == "needsAttention" ? .attention : (op.phase == "approved" || op.phase == "promoted" ? .ready : .off)
+                            )
                         }
                         Text(verbatim: "Digest · \(op.candidateSha256)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
                         if let m = op.model, let h = op.harness {
@@ -453,7 +459,7 @@ struct YukonProposalsSection: View {
                                             noteDrafts.removeValue(forKey: op.opId)
                                         }
                                     }
-                                }.controlSize(.small)
+                                }.controlSize(.small).disabled(busy)
                                 Button("Withdraw", role: .destructive) {
                                     Task { @MainActor in
                                         await store.withdrawProposal(opId: op.opId)
@@ -461,22 +467,29 @@ struct YukonProposalsSection: View {
                                         harnessDrafts.removeValue(forKey: op.opId)
                                         noteDrafts.removeValue(forKey: op.opId)
                                     }
-                                }.controlSize(.small)
+                                }.controlSize(.small).disabled(busy)
                             }
                         } else if op.phase == "pendingOwnerApproval" {
                             TMFlowLayout(spacing: 8) {
-                                Button("Approve frozen plan") { Task { @MainActor in _ = await store.approveSubmission(opId: op.opId) } }.controlSize(.small)
-                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small)
+                                Button("Approve frozen plan") { Task { @MainActor in _ = await store.approveSubmission(opId: op.opId) } }.controlSize(.small).disabled(busy)
+                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small).disabled(busy)
                             }
                         } else if op.phase == "approved" {
                             if let d = op.approvalDigest { Text(verbatim: "ApprovalBindingV3 · \(d)").font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
-                            Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small)
+                            TMFlowLayout(spacing: 8) {
+                                if expired, let m = op.model, let h = op.harness {
+                                    Button("Re-open for review") {
+                                        Task { @MainActor in _ = await store.proposeSubmission(opId: op.opId, model: m, harness: h, publicNote: op.publicNote, privateTerms: privateTerms) }
+                                    }.controlSize(.small).disabled(busy)
+                                }
+                                Button("Withdraw", role: .destructive) { Task { @MainActor in await store.withdrawProposal(opId: op.opId) } }.controlSize(.small).disabled(busy)
+                            }
                         } else if op.phase == "needsAttention" {
                             let parsedRemote = UUID(uuidString: (remoteIdDrafts[op.opId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
                             TextField("Remote submission UUID (if found on Yukon)", text: draftBinding($remoteIdDrafts, id: op.opId, max: 64)).textFieldStyle(.roundedBorder).font(.caption).environment(\.layoutDirection, .leftToRight)
                             TextField("Manual resolution note (optional)", text: draftBinding($resolutionNoteDrafts, id: op.opId, max: 240)).textFieldStyle(.roundedBorder).font(.caption)
                             TMFlowLayout(spacing: 8) {
-                                Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small)
+                                Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small).disabled(busy)
                                 Button("Link remote ID") {
                                     guard let rid = parsedRemote else { return }
                                     let note = resolutionNoteDrafts[op.opId] ?? ""
@@ -486,7 +499,7 @@ struct YukonProposalsSection: View {
                                             resolutionNoteDrafts.removeValue(forKey: op.opId)
                                         }
                                     }
-                                }.controlSize(.small).disabled(parsedRemote == nil)
+                                }.controlSize(.small).disabled(busy || parsedRemote == nil)
                                 Button("Mark not submitted", role: .destructive) {
                                     let note = resolutionNoteDrafts[op.opId] ?? ""
                                     Task { @MainActor in
@@ -495,10 +508,10 @@ struct YukonProposalsSection: View {
                                             resolutionNoteDrafts.removeValue(forKey: op.opId)
                                         }
                                     }
-                                }.controlSize(.small)
+                                }.controlSize(.small).disabled(busy)
                             }
                         } else if ["dispatched", "checkingSubmission"].contains(op.phase) {
-                            Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small)
+                            Button("Reconcile with history") { Task { @MainActor in await store.reconcileSubmission(opId: op.opId) } }.controlSize(.small).disabled(busy)
                         }
                     }.padding(.vertical, 3)
                 }

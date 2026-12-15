@@ -84,6 +84,7 @@ struct YukonFrontierChartView: View {
                 }
             }
         }
+        .onChange(of: pts.count) { _, _ in hoveredIndex = nil }
     }
 }
 
@@ -140,6 +141,7 @@ struct YukonParetoChartView: View {
                 }
             }
         }
+        .onChange(of: pts.count) { _, _ in hoveredIndex = nil }
     }
 }
 

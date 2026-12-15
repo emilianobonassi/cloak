@@ -273,6 +273,21 @@
       "notClaimed": "Does not prove on-chain POIDH v3 smart contract security or network-layer Tor anonymity outside the confirmed link gate"
     },
     {
+      "id": "CLOAK-YUKON-01",
+      "model": "formal/models/YukonPublishFSM.tla",
+      "layer": "bounded_tla_state_machine",
+      "property": "NoDoubleDispatch, NoDispatchWithoutValidBinding, NoDispatchOnTamperedArtifact, NoDispatchWithTraceOrEpochDrift, NoWithdrawAfterDispatch",
+      "plantedBugConfig": "YukonPublishUnsafeDoubleDispatch.cfg",
+      "conformanceBugTrace": "formal/conformance/yukon-publish-double-dispatch-bug.jsonl",
+      "codeMapped": [
+        "core/crates/cloak-core/src/yukon_ops.rs",
+        "app/Sources/CloakChat/YukonStore.swift",
+        "windows/src/views/YukonView.tsx"
+      ],
+      "bounds": "Single Yukon submission lifecycle across Staged -> PendingOwnerApproval -> Approved -> Dispatched -> CheckingSubmission -> NeedsAttention/Accepted/Rejected/Promoted/Cancelled/Withdrawn with PolicyEpoch drift, artifact digest tampering, trace-capture guard, and at-most-once dispatch counter",
+      "notClaimed": "Does not execute the external yukon CLI, prove Yukon remote API behavior, or verify cryptographic SHA-256 collision resistance"
+    },
+    {
       "id": "CLOAK-PP-LEAN-01",
       "model": "formal/lean/CloakPPv2/ValueConservation.lean",
       "layer": "lean4_machine_checked_protocol_property",

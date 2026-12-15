@@ -890,9 +890,9 @@ fn yukon_ops_approval_binding_single_dispatch_reconcile_and_cli_parsers() {
     assert_eq!(parse_yukon_cli_version("yukon v0.4.2\n").unwrap(), "0.4.2");
     assert!(parse_yukon_trace_policy("yukon 0.4.2", "{}").is_err());
     let dry_ok = format!(r#"{{"files":[{{"path":"solution-arm/lib.rs","sha256":"{}"}}]}}"#, "a".repeat(64));
-    assert!(parse_yukon_dry_run_manifest(&dry_ok, &[file_entry.clone()]).is_ok());
+    assert!(parse_yukon_dry_run_manifest(&dry_ok, std::slice::from_ref(&file_entry)).is_ok());
     let dry_bad = format!(r#"{{"files":[{{"path":"solution-arm/lib.rs","sha256":"{}"}}]}}"#, "f".repeat(64));
-    assert_eq!(parse_yukon_dry_run_manifest(&dry_bad, &[file_entry]).unwrap_err().code(), "yukon_dry_run_mismatch");
+    assert_eq!(parse_yukon_dry_run_manifest(&dry_bad, std::slice::from_ref(&file_entry)).unwrap_err().code(), "yukon_dry_run_mismatch");
     assert_eq!(parse_yukon_submit_receipt_id(&format!(r#"{{"submissionId":"{remote_id}"}}"#)).unwrap(), remote_id);
 }
 
@@ -1074,4 +1074,239 @@ fn yukon_ops_enforces_recomputed_size_cap_privacy_corpus_and_monotonic_accepted_
     };
     let prom = reconcile_submission(data, approved.op_id, &[promoted_row], None).unwrap();
     assert_eq!(prom.phase, YukonOpPhase::Promoted);
+}
+
+#[test]
+fn yukon_ops_resolve_rejects_malformed_remote_submission_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let track_id = Uuid::new_v4();
+    let staged = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "Holindauer/labinius-fast/arm".into(),
+            track_title: Some("labinius.fast · ARM".into()),
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: Some("rev-resolve-1".into()),
+            max_submission_bytes: Some(4096),
+            inspection: YukonCheckoutInspectReply {
+                inspected_at: "2026-12-14T12:00:00Z".into(),
+                scope_label: "solution-arm".into(),
+                manifest_sha256: None,
+                manifest_verified: false,
+                total_bytes: 64,
+                files: vec![YukonCheckoutEntry {
+                    id: "solution-arm/lib.rs".into(),
+                    digest: "bb".repeat(32),
+                    bytes: 64,
+                    binary: false,
+                    executable: Some(false),
+                }],
+                preflight_findings: vec![],
+            },
+        },
+        None,
+    )
+    .unwrap();
+    let proposed = propose_submission(
+        data,
+        YukonProposeSubmissionInput {
+            op_id: staged.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Check manual recovery input validation".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        &[],
+        None,
+    )
+    .unwrap();
+    let now = Utc::now();
+    let cloud = policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 1, now).unwrap();
+    let approved = approve_proposal(data, proposed.op_id, &cloud, Uuid::new_v4(), "mac-1", 300, now).unwrap();
+    let trace_off = parse_yukon_trace_policy("yukon 0.4.2", r#"{"traceCapture": false}"#).unwrap();
+    let _ = begin_single_dispatch(data, approved.op_id, &cloud, &approved.candidate_sha256, Some(&trace_off), now).unwrap();
+    let _ = record_dispatch_outcome(data, approved.op_id, None, Some("network timeout".to_string())).unwrap();
+    let stuck = reconcile_submission(data, approved.op_id, &[], None).unwrap();
+    assert_eq!(stuck.phase, YukonOpPhase::NeedsAttention);
+
+    // Malformed non-empty string MUST reject with invalid_params instead of silently cancelling.
+    let bad_str = cloak_core::yukon_ops::dispatch_yukon_ops_action(
+        data,
+        "resolve",
+        json!({
+            "opId": approved.op_id,
+            "remoteSubmissionId": "not-a-valid-uuid",
+            "resolutionNote": "typo"
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(bad_str.code(), "invalid_params");
+
+    // Non-string / non-null remoteSubmissionId MUST reject with invalid_params.
+    let bad_type = cloak_core::yukon_ops::dispatch_yukon_ops_action(
+        data,
+        "resolve",
+        json!({
+            "opId": approved.op_id,
+            "remoteSubmissionId": 12345,
+            "resolutionNote": "wrong type"
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(bad_type.code(), "invalid_params");
+
+    // Op MUST remain in NeedsAttention untouched after both rejected calls.
+    let still_stuck = cloak_core::yukon_ops::list_ops(data, Some(track_id)).unwrap();
+    assert_eq!(still_stuck[0].phase, YukonOpPhase::NeedsAttention);
+    assert_eq!(still_stuck[0].remote_submission_id, None);
+
+    // Valid UUID links the remote submission and transitions to CheckingSubmission.
+    let linked_id = Uuid::new_v4();
+    let linked_val = cloak_core::yukon_ops::dispatch_yukon_ops_action(
+        data,
+        "resolve",
+        json!({
+            "opId": approved.op_id,
+            "remoteSubmissionId": linked_id,
+            "resolutionNote": "Found on public Yukon history"
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(linked_val["op"]["phase"], "checkingSubmission");
+    assert_eq!(
+        linked_val["op"]["remoteSubmissionId"],
+        linked_id.to_string()
+    );
+}
+
+#[test]
+fn yukon_ops_sm7_sm9_deadline_contradictory_promo_and_clear_local_preserve_dispatched() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let track_id = Uuid::new_v4();
+    let mk_insp = || YukonCheckoutInspectReply {
+        inspected_at: "2026-12-14T12:00:00Z".into(),
+        scope_label: "solution-arm".into(),
+        manifest_sha256: None,
+        manifest_verified: false,
+        total_bytes: 32,
+        files: vec![YukonCheckoutEntry {
+            id: "solution-arm/lib.rs".into(),
+            digest: "dd".repeat(32),
+            bytes: 32,
+            binary: false,
+            executable: Some(false),
+        }],
+        preflight_findings: vec![],
+    };
+
+    // SM-7a: Unparseable non-empty closesAt MUST reject approval with yukon_deadline_unknown.
+    let bad_deadline = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "bench/bad-deadline".into(),
+            track_title: None,
+            evaluation_id: None,
+            closes_at: Some("not-a-timestamp".into()),
+            base_rev: None,
+            max_submission_bytes: Some(4096),
+            inspection: mk_insp(),
+        },
+        None,
+    )
+    .unwrap();
+    let _ = propose_submission(
+        data,
+        YukonProposeSubmissionInput {
+            op_id: bad_deadline.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Deadline check".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        &[],
+        None,
+    )
+    .unwrap();
+    let now = Utc::now();
+    let cloud = policy_snapshot_from_posture(SecurityProfile::PrivateCloud, false, 1, now).unwrap();
+    let dl_err = approve_proposal(data, bad_deadline.op_id, &cloud, Uuid::new_v4(), "mac-1", 300, now).unwrap_err();
+    assert_eq!(dl_err.code(), "yukon_deadline_unknown");
+
+    // SM-7b: Contradictory rejected + promoted receipt MUST route to NeedsAttention (never Promoted).
+    let good = stage_candidate(
+        data,
+        YukonStageCandidateInput {
+            track_id,
+            track_name: "bench/promo-check".into(),
+            track_title: None,
+            evaluation_id: None,
+            closes_at: None,
+            base_rev: None,
+            max_submission_bytes: Some(4096),
+            inspection: mk_insp(),
+        },
+        None,
+    )
+    .unwrap();
+    let _ = propose_submission(
+        data,
+        YukonProposeSubmissionInput {
+            op_id: good.op_id,
+            model: "claude-sonnet-4".into(),
+            harness: "claude".into(),
+            public_note: "Check contradictory promotion".into(),
+            reused_submission_ids: vec![],
+            coauthors: vec![],
+            disclosures: vec![],
+        },
+        &[],
+        &[],
+        None,
+    )
+    .unwrap();
+    let approved = approve_proposal(data, good.op_id, &cloud, Uuid::new_v4(), "mac-1", 300, now).unwrap();
+    let trace_off = parse_yukon_trace_policy("yukon 0.4.2", r#"{"traceCapture": false}"#).unwrap();
+    let _ = begin_single_dispatch(data, approved.op_id, &cloud, &approved.candidate_sha256, Some(&trace_off), now).unwrap();
+    let remote_id = Uuid::new_v4();
+    let _ = record_dispatch_outcome(data, approved.op_id, Some(remote_id), None).unwrap();
+    let contradictory = YukonReceipt {
+        id: remote_id,
+        benchmark_id: track_id,
+        status: Some("rejected".into()),
+        decision: "Rejected".into(),
+        promotion_status: Some("promoted".into()),
+        ..YukonReceipt::default()
+    };
+    let rec = reconcile_submission(data, approved.op_id, &[contradictory], None).unwrap();
+    assert_eq!(rec.phase, YukonOpPhase::NeedsAttention);
+
+    // SM-9: clear_local removes non-dispatched ops while preserving dispatched/NeedsAttention locks.
+    let cleared = cloak_core::yukon_ops::clear_local_ops(data).unwrap();
+    assert_eq!(cleared, 1);
+    let remaining = cloak_core::yukon_ops::list_ops(data, Some(track_id)).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].op_id, approved.op_id);
 }

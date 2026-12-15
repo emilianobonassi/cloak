@@ -487,6 +487,15 @@ MODEL_META: dict[str, tuple[str, str, list[str], str, str, bool, str | None]] = 
         False,
         None,
     ),
+    "YukonPublishFSM": (
+        "Yukon supervised submission & reconcile",
+        "Both apps",
+        ALL_PLATFORMS,
+        "core/crates/cloak-core/src/yukon_ops.rs · app/Sources/CloakChat/YukonStore.swift · windows/src/views/YukonView.tsx",
+        "Enforces exact-effect ApprovalBindingV3 digests, blocks dispatch on tampered artifacts or trace/epoch drift, guarantees at-most-once dispatch, and keeps post-dispatch reconciliation honest.",
+        False,
+        None,
+    ),
 }
 
 

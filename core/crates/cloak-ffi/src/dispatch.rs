@@ -246,16 +246,15 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             let (profile, offline) = effective_regents_policy(p.security_profile.unwrap_or(policy_state.security_profile), p.offline_session_enforced);
             let persisted_epoch = cloak_core::PolicyEpochStore::open(&dir)
                 .current(Utc::now())
-                .ok()
-                .flatten()
+                .map_err(|e| FfiError::new("policy_epoch_corrupt", e.to_string()))?
                 .map(|s| s.policy_epoch)
                 .unwrap_or(0);
             let live_epoch = policy_state.policy_epoch.max(persisted_epoch);
             let epoch = match p.policy_epoch.filter(|&e| e > 0) {
-                Some(req_epoch) if persisted_epoch > 0 && req_epoch != persisted_epoch => {
+                Some(req_epoch) if live_epoch > 0 && req_epoch != live_epoch => {
                     return Err(FfiError::new(
                         "policy_epoch_drift",
-                        format!("policy_epoch_drift: expected epoch {req_epoch}, live epoch is {persisted_epoch}"),
+                        format!("policy_epoch_drift: expected epoch {req_epoch}, live epoch is {live_epoch}"),
                     ));
                 }
                 Some(req_epoch) => req_epoch,

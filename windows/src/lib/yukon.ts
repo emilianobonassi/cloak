@@ -65,6 +65,7 @@ export interface YukonSubmissionOp {
   harness?: string | null;
   publicNote: string;
   candidateSha256: string;
+  approval?: { expiresAtRfc3339: string } | null;
   approvalDigest?: string | null;
   dispatchCount: number;
   remoteSubmissionId?: string | null;

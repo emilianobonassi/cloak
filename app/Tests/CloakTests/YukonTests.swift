@@ -652,7 +652,8 @@ struct YukonTests {
         let store = YukonStore(
             directory: tmp.appending(path: "state"),
             opsDataDir: tmp.appending(path: "data"),
-            invokeRead: { _, _ in YukonFFIReply(kind: "catalog", tracks: [track], fetchedAt: Date.now.ISO8601Format()) }
+            invokeRead: { _, _ in YukonFFIReply(kind: "catalog", tracks: [track], fetchedAt: Date.now.ISO8601Format()) },
+            authenticateOwner: { _ in }
         )
         store.connect(Self.onlinePolicy)
         await store.waitForIdle()
@@ -692,5 +693,16 @@ struct YukonTests {
 
         await store.withdrawProposal(opId: staged.opId)
         #expect(store.stagedOps.first(where: { $0.opId == staged.opId })?.phase == "withdrawn")
+
+        // SM-1: Unscanned candidate (preflightFindings == nil) MUST refuse to freeze.
+        let unscanned: YukonCandidate = try Self.decode([
+            "date": 300.0,
+            "files": [["id": "solution-arm/lib.rs", "digest": String(repeating: "b", count: 64), "bytes": 64, "binary": false]],
+            "manifest": "unpinned",
+            "folder": "solution-arm",
+            "manifestVerified": false,
+        ])
+        #expect(await store.stageCandidate(unscanned, for: track) == nil)
+        #expect(store.notice?.contains("pre-flight") == true)
     }
 }

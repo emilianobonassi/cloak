@@ -63,7 +63,7 @@ struct YukonView: View {
                     switch store.page {
                     case .challenges: challenges(at: clock.date)
                     case .runs: runs
-                    case .submissions: submissions
+                    case .submissions: submissions(at: clock.date)
                     case .settings: preferences(at: clock.date)
                     }
                 }
@@ -248,7 +248,7 @@ struct YukonView: View {
             YukonParetoChartView(points: board.paretoPoints, objectives: track.objectives ?? []) { id in
                 store.resultQuery = id.uuidString
                 store.page = .submissions
-            }
+            }.id(track.id)
         } else if !board.frontier.isEmpty {
             YukonFrontierChartView(
                 points: board.frontier,
@@ -258,7 +258,7 @@ struct YukonView: View {
             ) { id in
                 store.resultQuery = id.uuidString
                 store.page = .submissions
-            }
+            }.id(track.id)
         }
     }
 
@@ -324,10 +324,10 @@ struct YukonView: View {
                     } else {
                         YukonLine(text: "Historical inventory only. Review unavailable for this catalog entry.")
                     }
-                    if (current.preflightFindings ?? []).isEmpty {
+                    if let findings = current.preflightFindings, findings.isEmpty {
                         Button("Freeze candidate for review") {
                             Task { @MainActor in _ = await store.stageCandidate(current, for: track) }
-                        }.disabled(store.isBusy || store.pickingFolder)
+                        }.disabled(store.isBusy || store.pickingFolder || store.stagingOp)
                     }
                 }
             }
@@ -350,7 +350,7 @@ struct YukonView: View {
         )
     }
 
-    @ViewBuilder private var submissions: some View {
+    @ViewBuilder private func submissions(at now: Date) -> some View {
         Section {
             YukonLine(text: "Review only. Publishing is unavailable. Each exact submission needs separate owner approval. If the outcome is unknown, check history and do not resubmit.")
         }
@@ -360,9 +360,10 @@ struct YukonView: View {
             YukonProposalsSection(
                 store: store,
                 track: track,
+                now: now,
                 defaultHarness: settings.yukonRunnerConfig.agentCLI,
                 observedModel: observedAttribution.models.first,
-                privateTerms: privateTermsList
+                privateTerms: YukonDraftPrivacy(settings).terms
             ).task(id: track.id) { await store.refreshOps(for: track.id) }
             if let pinned = state.savedReceipt {
                 let saved = pinned.receipt
@@ -445,14 +446,18 @@ struct YukonView: View {
         Section("Yukon access") {
             YukonLine(text: "Solver and CLI version unverified. Public browsing needs no sign-in.")
             Group {
-                if let tools {
-                    YukonLine(text: "Yukon CLI · \(tools.yukonPath ?? "Not found")", ltr: tools.yukonPath != nil)
-                    YukonLine(text: "Regents CLI · \(tools.regentsPath ?? "Not found")", ltr: tools.regentsPath != nil)
-                    Button("Recheck paths") { toolCheckToken &+= 1 }.controlSize(.small)
+                if let detected = tools {
+                    YukonLine(text: "Yukon CLI · \(detected.yukonPath ?? "Not found")", ltr: detected.yukonPath != nil)
+                    YukonLine(text: "Regents CLI · \(detected.regentsPath ?? "Not found")", ltr: detected.regentsPath != nil)
+                    Button("Recheck paths") { tools = nil; toolCheckToken &+= 1 }.controlSize(.small)
                 } else {
                     YukonLine(text: "Checking CLI locations…", secondary: true)
                 }
-            }.task(id: toolCheckToken) { tools = await Task.detached(priority: .utility) { YukonRunner.detectTools() }.value }
+            }.task(id: toolCheckToken) {
+                let detected = await Self.detectToolsAsync()
+                guard !Task.isCancelled else { return }
+                tools = detected
+            }
             LabeledContent("Trace capture", value: "Unknown")
             LabeledContent("CLI telemetry", value: "Unknown")
             YukonLine(text: "Trace capture can be on even if telemetry is off or no transcript is present. Cloak skips the CLI status check because it can sync transcripts in the background.", secondary: true)
@@ -476,7 +481,7 @@ struct YukonView: View {
             }
         }
         Section("Offline storage") {
-            YukonLine(text: "Cloak stores the dated catalog, per-track results, pinned receipts, research ledger, and local file inventories on this Mac. Clearing removes only saved Yukon data.", secondary: true)
+            YukonLine(text: "Cloak stores the dated catalog, per-track results, pinned receipts, research ledger, and local file inventories on this Mac. Clearing removes cached Yukon data and non-dispatched drafts while preserving active submission recovery records.", secondary: true)
             if store.confirmingClear {
                 TMFlowLayout(spacing: 8) {
                     Button("Confirm clear", role: .destructive) { store.clearSavedData() }.disabled(store.isBusy)
@@ -516,6 +521,10 @@ struct YukonView: View {
         if showID { YukonLine(text: receipt.id.uuidString, mono: true) }
         YukonLine(text: "\(receipt.displaySolver) · \(receipt.decision)", headline: !showID)
         YukonLine(text: "Official score · \(receipt.score ?? "Unavailable") · Promotion · \(receipt.promotionStatus ?? "Unreported")", digits: true)
+    }
+
+    @concurrent private static func detectToolsAsync() async -> YukonToolStatus {
+        YukonRunner.detectTools()
     }
 
     private func inspectButton(_ track: YukonTrack, reviewing: YukonCandidate? = nil, label: String? = nil) -> some View {

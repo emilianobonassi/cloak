@@ -3319,7 +3319,10 @@ async fn yukon_ops(action: String, payload: Value, app: AppHandle, window: Webvi
     let (profile, offline, _, _) = regents_ctx(&runtime);
     let private_terms = cloak_core::PrivacyShieldPolicy::parse_private_terms(&runtime.door_state.config().effective_private_words(None));
     let epoch = cloak_core::agent_home::PolicyEpochStore::open(&dir)
-        .current(Utc::now()).ok().flatten().map(|s| s.policy_epoch).unwrap_or(0);
+        .current(Utc::now())
+        .map_err(|e| format!("Policy epoch store unavailable: {e}"))?
+        .map(|s| s.policy_epoch)
+        .unwrap_or(0);
     tokio::task::spawn_blocking(move || {
         cloak_core::yukon_ops::dispatch_yukon_ops_action(&dir, &action, payload, profile, offline, epoch, &private_terms)
     })
