@@ -143,6 +143,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "poidh-m2"
+    },
+    {
+      "domainId": "darkbloom",
+      "prefixes": ["cloak_darkbloom_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "darkbloom-10x"
     }
   ]
 }

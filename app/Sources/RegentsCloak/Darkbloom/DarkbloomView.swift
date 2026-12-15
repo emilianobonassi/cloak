@@ -19,16 +19,26 @@ struct DarkbloomView: View {
         return window
     }
 
+    enum Tab: String, CaseIterable, Identifiable {
+        case serve = "Serve", models = "Models", activity = "Activity", hardware = "Hardware"
+        var id: Self { self }
+    }
+
     let mode: DarkbloomMode
     @Bindable var settings: AppSettings = .standard
     var embedded = false
     var isVisible = true
+    @State private var tab: Tab = .serve
     @State private var confirmingStart = false
     @State private var pendingMode: DarkbloomMode.ServingMode?
     @State private var cancellingOp: String?
     @State private var removingModel: DarkbloomSnapshot.Model?
     @State private var flashDownload = false
     @State private var flashTask: Task<Void, Never>?
+
+    private var networkServingAllowed: Bool {
+        settings.securityProfile.allowsNetworkServing && !settings.offlineSessionEnforced
+    }
 
     var body: some View {
         Group {
@@ -56,20 +66,42 @@ struct DarkbloomView: View {
                         }
                     }
                     if mode.connected {
-                        DarkbloomServingSection(mode: mode, settings: settings, onSelectMode: selectServingMode)
-                        if !mode.changes.isEmpty { DarkbloomCurrentSetupSection(changes: mode.changes) }
-                        DarkbloomModelsSection(mode: mode, idleMaxRAMGB: settings.servingIdleMaxRAMGB, flashDownload: flashDownload,
-                                               onRequestSwitch: requestModelSwitch, onRequestCancelDownload: { cancellingOp = $0 })
-                        DarkbloomResourceLimitsSection(settings: settings, mode: mode)
-                        DarkbloomMonitorSection(mode: mode, idleMaxRAMGB: settings.servingIdleMaxRAMGB)
-                        DarkbloomQoSSection(settings: settings, mode: mode)
-                        if let endpoint = mode.snapshot?.endpoint { DarkbloomLocalAPISection(mode: mode, endpoint: endpoint) }
-                        DarkbloomDetailsSection(mode: mode, settings: settings, onRequestRemoveModel: { removingModel = $0 })
+                        Section {
+                            AdaptiveSegmentedPicker(title: "View", selection: $tab, fixedSegmented: false) {
+                                ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+                            }
+                            .accessibilityIdentifier("darkbloom.tabs")
+                        }
+                        switch tab {
+                        case .serve:
+                            DarkbloomHardwareStrip(topology: mode.hardwareTopology, sample: mode.hardwareSample)
+                            DarkbloomServingSection(mode: mode, settings: settings, onSelectMode: selectServingMode, onOpenModels: { tab = .models })
+                            if !mode.changes.isEmpty { DarkbloomCurrentSetupSection(changes: mode.changes) }
+                            DarkbloomNetworksSection()
+                        case .models:
+                            DarkbloomModelsSection(
+                                mode: mode,
+                                idleMaxRAMGB: settings.servingIdleMaxRAMGB,
+                                networkServingAllowed: networkServingAllowed,
+                                flashDownload: flashDownload,
+                                onRequestSwitch: requestModelSwitch,
+                                onRequestCancelDownload: { cancellingOp = $0 }
+                            )
+                        case .activity:
+                            DarkbloomActivitySection(mode: mode, idleMaxRAMGB: settings.servingIdleMaxRAMGB, networkServingAllowed: networkServingAllowed)
+                        case .hardware:
+                            DarkbloomHardwareStrip(topology: mode.hardwareTopology, sample: mode.hardwareSample)
+                            DarkbloomHardwareControlsSection(mode: mode)
+                            DarkbloomResourceLimitsSection(settings: settings, mode: mode)
+                            DarkbloomQoSSection(settings: settings, mode: mode)
+                            if let endpoint = mode.snapshot?.endpoint { DarkbloomLocalAPISection(mode: mode, endpoint: endpoint) }
+                            DarkbloomDetailsSection(mode: mode, settings: settings, onRequestRemoveModel: { removingModel = $0 })
+                        }
                     } else {
-                        DarkbloomSetupSection(mode: mode)
+                        DarkbloomSetupSection(mode: mode, networkServingAllowed: networkServingAllowed)
                         DarkbloomResourceLimitsSection(settings: settings, mode: mode)
+                        DarkbloomNetworksSection()
                     }
-                    DarkbloomNetworksSection()
                 }
                 .formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
             }
@@ -77,10 +109,25 @@ struct DarkbloomView: View {
         .frame(minWidth: embedded ? nil : 500, minHeight: embedded ? nil : 520)
         .textSelection(.enabled)
         .onChange(of: isVisible, initial: true) { _, visible in
-            guard embedded else { return }
-            if visible { mode.open() } else { flashTask?.cancel(); mode.close() }
+            if embedded {
+                if visible {
+                    mode.open()
+                } else {
+                    flashTask?.cancel()
+                    mode.close()
+                }
+            }
+            syncTabTelemetry()
         }
-        .onDisappear { flashTask?.cancel(); if embedded { mode.close() } }
+        .onChange(of: tab, initial: true) { _, _ in syncTabTelemetry() }
+        .onChange(of: mode.connected) { _, _ in syncTabTelemetry() }
+        .onDisappear {
+            flashTask?.cancel()
+            mode.setHardwareTelemetryActive(false)
+            if embedded {
+                mode.close()
+            }
+        }
         .confirmationDialog("Change Serving", isPresented: $confirmingStart) {
             Button(pendingMode == nil ? "Switch Model" : "Apply") {
                 if let target = pendingMode { mode.setServingMode(target) } else { mode.start() }
@@ -111,9 +158,29 @@ struct DarkbloomView: View {
         if mode.changes.isEmpty { mode.switchModel() } else { confirmingStart = true }
     }
 
+    private func syncTabTelemetry() {
+        let liveHW = isVisible && mode.connected && (tab == .serve || tab == .hardware)
+        mode.setHardwareTelemetryActive(liveHW)
+        guard isVisible, mode.connected else { return }
+        switch tab {
+        case .serve, .models:
+            mode.refreshNetwork()
+        case .activity:
+            mode.refreshInsights()
+            mode.refreshRequestHistory()
+        case .hardware:
+            mode.refreshCooling()
+        }
+    }
+
     private func selectServingMode(_ target: DarkbloomMode.ServingMode) {
         guard target != mode.servingMode else { return }
-        if target != .off, mode.recommended?.downloaded != true { mode.setServingMode(target); pulseDownloadButton(); return }
+        if target != .off, mode.recommended?.downloaded != true {
+            mode.setServingMode(target)
+            tab = .models
+            pulseDownloadButton()
+            return
+        }
         if target == .off { mode.setServingMode(.off); return }
         pendingMode = target
         if mode.isOn, !confirmed.isEmpty { confirmingStart = true } else { pendingMode = nil; mode.setServingMode(target) }
@@ -124,9 +191,10 @@ struct DarkbloomView: View {
 
 private struct DarkbloomSetupSection: View {
     let mode: DarkbloomMode
+    var networkServingAllowed: Bool = true
     private static let downloadURL = URL(string: "https://darkbloom.dev")!
     private static let runtimeBullets = [
-        "Download and install the official Apple-signed Darkbloom app manually from darkbloom.dev. Cloak verifies the installed binary is signed by developer team SLDQ2GJ6TL before connecting.",
+        "Cloak downloads the official Apple-signed Darkbloom app bundle directly, verifies SHA-256 checksums and developer team SLDQ2GJ6TL, and never runs remote shell scripts.",
         "Starts Darkbloom's local control service, but serves nothing until you choose My apps or Earn.",
     ]
     private static let connectBullets = [
@@ -143,38 +211,99 @@ private struct DarkbloomSetupSection: View {
                 }
             } trailing: {
                 TMFlowLayout(spacing: 6) {
-                    switch mode.state {
-                    case .notSetUp:
-                        StatusPill("Not installed", .off)
-                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                    case .needsUpdate(let version):
-                        let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
-                        StatusPill("Update needed", .attention).tip("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; Cloak requires 0.10.16 or later.")
-                        Button("Check Again") { mode.open() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                    case .notConnected:
-                        StatusPill("Not connected", .off)
-                        InfoButton("About Connect", hint: Self.connectBullets.joined(separator: " ")) { BulletNote(bullets: Self.connectBullets) }
-                        Button("Connect") { mode.connect() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                    case .failed(let failure):
-                        DarkbloomFailureBadge(failure: failure)
-                        SymbolButton("Try Again", symbol: "arrow.clockwise") { mode.open() }.overhanging()
-                    default: StatusPill("Checking", .working)
+                    if let progress = mode.installProgress {
+                        installStatusPill(progress)
+                    } else {
+                        switch mode.state {
+                        case .notSetUp:
+                            StatusPill("Not installed", .off)
+                            if networkServingAllowed {
+                                Button("Install Verified Darkbloom") { mode.installVerifiedRuntime() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                            }
+                            Button("Check Again") { mode.open() }.controlSize(.small).fixedSize()
+                        case .needsUpdate(let version):
+                            let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
+                            StatusPill("Update needed", .attention).tip("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; Cloak requires 0.10.16 or later.")
+                            if networkServingAllowed {
+                                Button("Install Update") { mode.installVerifiedRuntime() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                            }
+                            Button("Check Again") { mode.open() }.controlSize(.small).fixedSize()
+                        case .notConnected:
+                            StatusPill("Not connected", .off)
+                            InfoButton("About Connect", hint: Self.connectBullets.joined(separator: " ")) { BulletNote(bullets: Self.connectBullets) }
+                            Button("Connect") { mode.connect() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        case .failed(let failure):
+                            DarkbloomFailureBadge(failure: failure)
+                            SymbolButton("Try Again", symbol: "arrow.clockwise") { mode.open() }.overhanging()
+                        default: StatusPill("Checking", .working)
+                        }
                     }
                 }
             }
-            if case .notSetUp = mode.state {
+            if let progress = mode.installProgress {
+                installProgressDetail(progress)
+            } else if case .notSetUp = mode.state {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Install the Apple-signed Darkbloom app manually, then click Check Again. Cloak verifies team SLDQ2GJ6TL before connecting.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(networkServingAllowed
+                         ? "Install with one click above (SHA-256 + Apple Developer ID SLDQ2GJ6TL verified, zero shell scripts), or download manually from darkbloom.dev."
+                         : "Install the Apple-signed Darkbloom app manually, then click Check Again. Cloak verifies team SLDQ2GJ6TL before connecting.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
                 }
             } else if case .needsUpdate(let version) = mode.state {
                 let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; run `darkbloom update` in Terminal or download the latest release manually, then click Check Again.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; update with one click above, run `darkbloom update` in Terminal, or download manually.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func installStatusPill(_ progress: DarkbloomInstallProgress) -> some View {
+        switch progress {
+        case .checking: StatusPill("Checking release", .working)
+        case .downloading(let p):
+            let pct = p.flatMap { $0.isFinite ? min(max($0, 0), 1).formatted(.percent.precision(.fractionLength(0))) : nil }
+            StatusPill(pct.map { "Downloading \($0)" } ?? "Downloading", .working)
+        case .verifying: StatusPill("Verifying signature", .working)
+        case .staging: StatusPill("Installing", .working)
+        case .installed(let v): StatusPill("Installed \(v)", .ready)
+        }
+    }
+
+    @ViewBuilder
+    private func installProgressDetail(_ progress: DarkbloomInstallProgress) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch progress {
+            case .downloading(let p):
+                if let p, p.isFinite {
+                    ProgressView(value: min(max(p, 0), 1)).accessibilityLabel("Downloading Darkbloom")
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text("Downloading signed Darkbloom bundle from darkbloom.dev…").font(.caption).foregroundStyle(.secondary)
+            case .checking:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Fetching latest Darkbloom release manifest…").font(.caption).foregroundStyle(.secondary)
+                }
+            case .verifying:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Verifying SHA-256 digests and Apple Developer ID SLDQ2GJ6TL…").font(.caption).foregroundStyle(.secondary)
+                }
+            case .staging:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Staging verified Darkbloom.app into ~/.darkbloom…").font(.caption).foregroundStyle(.secondary)
+                }
+            case .installed(let v):
+                Label("Installed verified Darkbloom \(v). Connecting…", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+            }
+        }.padding(.vertical, 2)
     }
 }
 

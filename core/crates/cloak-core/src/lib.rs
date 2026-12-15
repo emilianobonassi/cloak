@@ -37,6 +37,7 @@ pub mod bridge;
 pub mod cloud_usage;
 pub mod control;
 pub mod credentials;
+pub mod darkbloom_mcp;
 pub mod diagnostics;
 pub mod encrypted_kv_cache;
 pub mod firewall;

@@ -218,7 +218,22 @@ extension BreakUIStore {
                 email: isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "researcher@regents.sh",
                 displayName: isW ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى" : "Sean"
             ),
-            machine: DarkbloomSnapshot.Machine(name: isW ? "Mac-Studio-Benachrichtigungseinstellungen-01.local" : "MacBook Pro"),
+            machine: DarkbloomSnapshot.Machine(
+                id: "this-mac",
+                name: isW ? "Mac-Studio-Benachrichtigungseinstellungen-01.local" : "MacBook Pro",
+                chip: isW ? "Apple M4 Max · Super Ultra Mega Long Chip Name" : "Apple M4 Max",
+                memoryGb: 128,
+                status: "online",
+                version: "0.10.25"
+            ),
+            settings: mode == .empty ? nil : DarkbloomSnapshot.Settings(
+                revision: "rev-breakui-42",
+                name: isW ? "Mac-Studio-Benachrichtigungseinstellungen-01" : "Sean's MacBook Pro",
+                autoUpdate: true,
+                idleMinutes: isW ? 45 : 60,
+                schedule: DarkbloomSchedule(enabled: true, windows: [DarkbloomSchedule.Window(days: ["mon", "tue", "wed", "thu", "fri"], start: "22:00", end: "07:00")]),
+                startupPreload: true
+            ),
             activity: mode == .empty ? nil : DarkbloomSnapshot.Activity(
                 startedAt: Date.now.timeIntervalSince1970 - (isW ? 86_400 : 1_800),
                 requests: mode == .one ? 1 : (isW ? 1_284_000 : 42),
@@ -230,11 +245,34 @@ extension BreakUIStore {
                 requestsServed: mode == .one ? 1 : (isW ? 1_284_000 : 42),
                 activeRequests: mode == .one ? 1 : (isW ? 999 : 2),
                 uptimeSeconds: mode == .one ? 1 : (isW ? 999_999 : 3_600)
+            ),
+            autopilot: mode == .empty ? nil : DarkbloomSnapshot.Autopilot(
+                enabled: true,
+                paused: mode == .one,
+                selected: models.prefix(4).map(\.id),
+                pinned: models.prefix(mode == .one ? 1 : 2).map(\.id),
+                phase: isW ? "rebalancing_benachrichtigungseinstellungen_extreme_phase_name" : "serving"
             )
         )
         let prices = DarkbloomPricing(prices: models.prefix(10).map {
             DarkbloomPricing.Price(model: $0.id, inputPrice: isW ? 99_999_000 : 150_000, outputPrice: isW ? 199_999_000 : 450_000)
         })
+        let fleetCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 50 : (isW ? 4 : 2)))
+        let fleetMachines: [DarkbloomSnapshot.Machine] = (0..<fleetCount).map { i in
+            DarkbloomSnapshot.Machine(
+                id: "mac-\(i)",
+                name: isW && i == 0 ? "Aleksandra-Benachrichtigungseinstellungen-Mac-Studio-01.local" : (isW && i == 1 ? "" : "MacBook Pro #\(i + 1)"),
+                chip: isW && i == 0 ? "Apple M4 Max · 40-core GPU · 128 GB" : "Apple M4 Max",
+                memoryGb: 128,
+                status: i == 0 ? "online" : (i == 1 && isW ? "untrusted" : "idle"),
+                version: "0.10.25",
+                models: models.first.map { [$0.id] } ?? [],
+                lifetimeMicroUsd: mode == .one ? 100 : (isW ? 9_876_543_210_000 : 12_450_000),
+                dayMicroUsd: mode == .one ? 100 : (isW ? 1_234_567_890_000 : 3_420_000),
+                requests24h: mode == .one ? 1 : (isW ? 987_654 : 180),
+                hourlyTokens: (0..<24).map { h in isW ? (h == 12 ? 9_999_999 : (h % 3 == 0 ? -5 : 42_000)) : ((h + i) % 5 == 0 ? 12_500 : 2_400) }
+            )
+        }
         let earnings: DarkbloomCloudEarnings? = mode == .empty ? nil : DarkbloomCloudEarnings(
             linked: true,
             balanceMicroUsd: mode == .one ? 100 : (isW ? 12_345_678_900_000 : 14_820_000),
@@ -243,7 +281,8 @@ extension BreakUIStore {
             localDayMicroUsd: mode == .one ? 100 : (isW ? 987_654_321_000 : 2_100_000),
             settledRecords: mode == .one ? 1 : (isW ? 1_284_000 : 38),
             earningsComplete: !isW,
-            error: isW ? "Partial cloud ledger sync (<script>alert(1)</script>)" : nil
+            error: isW ? "Partial cloud ledger sync (<script>alert(1)</script>)" : nil,
+            machines: fleetMachines
         )
         let setup = DarkbloomSetup(
             job: mode == .empty ? nil : DarkbloomSetup.Job(
@@ -261,6 +300,89 @@ extension BreakUIStore {
             version: "0.10.25",
             flags: ["--me-first", "--compute-percent"]
         )
+        let hwTopology: DarkbloomHardware.Topology? = mode == .empty ? nil : DarkbloomHardware.Topology(
+            chip: isW ? "Apple M4 Max · Benachrichtigungseinstellungen · نور الهدى" : "Apple M4 Max",
+            model: "Mac16,5",
+            gpu: DarkbloomHardware.Topology.GPU(cores: isW ? -1 : 40, groups: [20, 20], maxMhz: 1578),
+            ane: DarkbloomHardware.Topology.ANE(present: true),
+            memory: DarkbloomHardware.Topology.Memory(totalGb: isW ? Double.nan : 128, peakBandwidthGbps: isW ? 99_999.5 : 546)
+        )
+        let hwSample: DarkbloomHardware.Sample? = mode == .empty ? nil : DarkbloomHardware.Sample(
+            sampledAt: Date.now.timeIntervalSince1970,
+            intervalMs: 1000,
+            cpu: DarkbloomHardware.Sample.CPU(load: mode == .one ? [0.42] : (isW ? [1.42, -0.5, .nan, 0.88] : [0.18, 0.25, 0.40, 0.31, 0.12, 0.09, 0.22, 0.65, 0.44, 0.30, 0.15, 0.11, 0.08, 0.05, 0.04, 0.03])),
+            gpu: DarkbloomHardware.Sample.GPU(utilization: isW ? 1.42 : 0.64, frequencyMhz: isW ? 99_999 : 1398, powerW: isW ? 9_999.9 : 28.4, providerShare: isW ? 1.5 : 0.58, memoryInUseGb: isW ? -4.2 : 24.6),
+            ane: DarkbloomHardware.Sample.ANE(active: isW ? .nan : 0.12, bandwidthGbps: 4.1, powerW: isW ? -1 : 0.8),
+            memory: DarkbloomHardware.Sample.Memory(usedGb: 46.2, wiredGb: 26.8, pressure: isW ? "critical_benachrichtigungseinstellungen_overflow_test" : "normal", bandwidthGbps: isW ? 99_999.9 : 312.4),
+            thermal: DarkbloomHardware.Sample.Thermal(state: isW ? "serious_benachrichtigungseinstellungen_overflow" : "nominal"),
+            provider: DarkbloomHardware.Sample.Provider(running: true)
+        )
+        let networkData: DarkbloomNetwork? = mode == .empty ? nil : DarkbloomNetwork(
+            totalTokens: 1_807_771_542_332,
+            totalRequests: 4_820_000,
+            totalMacs: 1_420,
+            modelEarnings: DarkbloomNetwork.ModelEarnings(models: models.prefix(4).enumerated().map { idx, mod in
+                DarkbloomNetwork.ModelEarning(
+                    id: mod.id,
+                    earningsMicroUsd: UInt64(max(1, 5 - idx)) * 12_000_000,
+                    byChip: [DarkbloomNetwork.ChipEarning(
+                        chip: snap.machine?.chip ?? "Apple M4 Max",
+                        machines: mode == .one ? 1 : (isW ? 999 : 48),
+                        medianMicroUsdPerMachineDay: isW ? 987_654_321_000 : UInt64(max(1, 5 - idx)) * 2_450_000
+                    )]
+                )
+            })
+        )
+        let dayCount = mode == .empty ? 0 : (mode == .one ? 1 : (isW ? 35 : 7))
+        let insightsData: DarkbloomInsights? = mode == .empty ? nil : DarkbloomInsights(
+            window: dayCount > 7 ? "30d" : "7d",
+            days: (0..<dayCount).map { d in
+                DarkbloomInsights.Day(
+                    id: String(format: "2026-12-%02d", (d % 28) + 1),
+                    workMicroUsd: isW ? 123_456_789_000 : UInt64((d + 1) * 420_000),
+                    baseRewardMicroUsd: isW ? 99_000_000 : 120_000,
+                    jobs: mode == .one ? 1 : UInt64((d + 1) * 14),
+                    promptTokens: UInt64((d + 1) * 45_000),
+                    completionTokens: UInt64((d + 1) * 18_000)
+                )
+            }
+        )
+        let reqCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 6)))
+        let historyData: DarkbloomRequestHistory? = mode == .empty ? nil : DarkbloomRequestHistory(
+            observedAt: Date.now.timeIntervalSince1970,
+            records: (0..<reqCount).map { i in
+                DarkbloomRequestHistory.Record(
+                    id: "req-\(i)",
+                    model: isW && i == 0 ? "bartholomew-fitzgerald/Qwen3.8-235B-A22B-UD-Q4_K_XL-FINAL-v12 <script>alert(1)</script>" : (isW && i == 1 ? "" : "darkbloom/qwen3-1"),
+                    outcome: isW && i == 1 ? "" : (i % 4 == 3 ? "failed" : (i % 2 == 0 ? "settled" : "completed")),
+                    startedAt: Date.now.timeIntervalSince1970 - Double(i * 120),
+                    completedAt: Date.now.timeIntervalSince1970 - Double(i * 120) + 2.4,
+                    settledAt: i % 2 == 0 ? Date.now.timeIntervalSince1970 - Double(i * 120) + 5.0 : nil,
+                    inputTokens: isW ? (i == 1 ? -10 : 987_654) : 1_420,
+                    outputTokens: isW ? (i == 1 ? -5 : 432_100) : 640,
+                    durationMs: isW ? (i == 1 ? -100 : 987_654) : 1_840,
+                    earningsMicroUsd: i % 4 == 3 ? nil : (isW ? 12_345_678_900 : 42_500)
+                )
+            }
+        )
+        let coolingData: DarkbloomCooling? = mode == .empty ? nil : DarkbloomCooling(
+            supported: true,
+            enabled: isW,
+            controlAvailable: true,
+            mode: isW ? "custom_benachrichtigungseinstellungen_extreme_fan_profile" : "automatic",
+            temperature: isW ? 98.6 : 64.2,
+            speed: 75,
+            threshold: 55,
+            fans: isW
+                ? [
+                    DarkbloomCooling.Fan(name: "Left Exhaust Benachrichtigungseinstellungen <script>alert(1)</script>", rpm: 6_200, maxRpm: .nan),
+                    DarkbloomCooling.Fan(name: "", rpm: -50, maxRpm: 5_777),
+                ]
+                : [
+                    DarkbloomCooling.Fan(name: "Left Fan", rpm: 1_820, maxRpm: 5_777),
+                    DarkbloomCooling.Fan(name: "Right Fan", rpm: 1_810, maxRpm: 5_777),
+                ]
+        )
         m.applyBreakUIFixture(
             found: found,
             snapshot: snap,
@@ -271,7 +393,14 @@ extension BreakUIStore {
             lastHeartbeat: isW ? Date.now.addingTimeInterval(-7_200) : .now,
             connectedSince: mode == .empty ? nil : Date.now.addingTimeInterval(-3_600),
             diagnosticTitle: isW ? "darkbloom doctor" : nil,
-            diagnosticOutput: isW ? String(repeating: "CHECK OK · Benachrichtigungseinstellungen · 0x71C7656EC7ab88b098defB751B7401B5f6d8976F\n", count: 16) : nil
+            diagnosticOutput: isW ? String(repeating: "CHECK OK · Benachrichtigungseinstellungen · 0x71C7656EC7ab88b098defB751B7401B5f6d8976F\n", count: 16) : nil,
+            hardwareTopology: hwTopology,
+            hardwareSample: hwSample,
+            network: networkData,
+            insights: insightsData,
+            requestHistory: historyData,
+            cooling: coolingData,
+            latestRelease: isW ? DarkbloomRelease(version: "0.10.26", publishedAt: "2026-12-14T20:00:00Z") : nil
         )
         cache.darkbloom = m
         return m

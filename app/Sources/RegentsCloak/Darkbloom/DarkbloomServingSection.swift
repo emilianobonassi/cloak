@@ -9,7 +9,9 @@ struct DarkbloomServingSection: View {
     let mode: DarkbloomMode
     @Bindable var settings: AppSettings = .standard
     let onSelectMode: (DarkbloomMode.ServingMode) -> Void
+    var onOpenModels: (() -> Void)? = nil
     @State private var confirmExternalURL: URL?
+    @State private var visibleMachines = 10
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @State private var showSendToPrivate = false
     #endif
@@ -62,6 +64,32 @@ struct DarkbloomServingSection: View {
                 }
             }
 
+            if let activeModel = activeChatModel {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Active Model").font(.callout.weight(.medium))
+                        Text(verbatim: activeModel.displayName).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            .frame(minWidth: 0, alignment: .leading).environment(\.layoutDirection, .leftToRight).help(activeModel.id)
+                    }.frame(minWidth: 0, alignment: .leading)
+                } trailing: {
+                    TMFlowLayout(spacing: 6) {
+                        if let endpointURL = mode.localEndpointURL, mode.isOn {
+                            Button {
+                                settings.darkbloomLocalHandoff = true
+                                settings.selectExternalLocal(DiscoveredLocalModel(server: .darkbloomLocal, baseURL: endpointURL, modelID: activeModel.id))
+                                AppDelegate.current?.openNewChat(mode: .llama)
+                            } label: { Label("Chat with Active Model", systemImage: "bubble.left.and.bubble.right.fill") }
+                                .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        }
+                        Button { AppDelegate.current?.showAgents() } label: { Label("Connected Apps", systemImage: "app.connected.to.app.below.fill") }
+                            .controlSize(.small).fixedSize()
+                        if let onOpenModels {
+                            Button("Models", action: onOpenModels).controlSize(.small).fixedSize()
+                        }
+                    }
+                }
+            }
+
             if mode.isUpdating {
                 BannerBox(symbol: "arrow.down.circle.fill", tint: .accentColor, detail: "Updating Darkbloom to the latest verified release. Cloak reconnects automatically when it finishes.")
             } else if networkServingAllowed, let latest = mode.updateAvailableVersion {
@@ -91,9 +119,19 @@ struct DarkbloomServingSection: View {
             if case .pause(let reason) = mode.qosDecision { BannerBox(symbol: "shield.lefthalf.filled", tint: .orange, detail: reason.summary) }
 
             if mode.needsModelNotice {
-                BannerBox(symbol: "arrow.down.circle.fill", tint: .orange, detail: "Download a model below first to start serving.") {
-                    if let target = mode.recommended {
-                        Button("Download Model") { mode.downloadModel(target.id) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().help("Download \(target.resolvedDisplayName)")
+                BannerBox(
+                    symbol: "arrow.down.circle.fill",
+                    tint: .orange,
+                    detail: networkServingAllowed
+                        ? "Download a model on the Models tab first to start serving."
+                        : "No downloaded model is available on this Mac. Switch to All modes in Settings to download models."
+                ) {
+                    if networkServingAllowed, let target = mode.recommended {
+                        Button("Download Model") { mode.downloadModel(target.id) }
+                            .buttonStyle(.cloakProminent)
+                            .controlSize(.small)
+                            .fixedSize()
+                            .help("Download \(target.resolvedDisplayName)")
                     }
                 }
             }
@@ -124,14 +162,15 @@ struct DarkbloomServingSection: View {
                 if mode.alsoServe, snapshot.linked { LabeledContent("Network") { networkStatus(snapshot) } }
                 if let pairSummary = mode.pairSummary {
                     LabeledContent("Cluster") {
-                        Text(verbatim: pairSummary).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        Text(verbatim: pairSummary).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).help(pairSummary)
                     }
                 }
                 if let autopilot = snapshot.autopilot, autopilot.enabled {
                     AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Autopilot") } trailing: {
                         HStack(spacing: 6) {
-                            let label = autopilot.paused ? "Paused" : (autopilot.phase?.replacingOccurrences(of: "_", with: " ").capitalized ?? "Active")
-                            StatusPill(label, autopilot.paused ? .off : .ready, truncatable: false)
+                            let phaseClean = autopilot.phase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            let label = autopilot.paused ? "Paused" : (phaseClean.isEmpty ? "Active" : phaseClean.replacingOccurrences(of: "_", with: " ").capitalized)
+                            StatusPill(label, autopilot.paused ? .off : .ready, truncatable: label.count > 18)
                             if !autopilot.paused || networkServingAllowed {
                                 Button(autopilot.paused ? "Resume" : "Pause") { mode.setAutopilotPaused(!autopilot.paused) }
                                     .controlSize(.small).fixedSize()
@@ -141,34 +180,40 @@ struct DarkbloomServingSection: View {
                 }
             }
 
-            if let earnings = mode.cloudEarnings, earnings.linked {
-                if let balance = earnings.balanceMicroUsd {
-                    LabeledContent("Payout Balance") {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text(DarkbloomCloudEarnings.formatMicroUSD(balance)).font(.callout.weight(.semibold)).foregroundStyle(.green).monospacedDigit()
-                                if mode.refreshingEarnings { ProgressView().controlSize(.mini) }
-                                else {
-                                    SymbolButton("Refresh Earnings", symbol: "arrow.clockwise") { mode.refreshEarnings(force: true) }
-                                        .overhanging()
-                                        .tip(mode.earningsUpdatedAt.map { "Updated \($0.formatted(date: .omitted, time: .standard)). Click to refresh." } ?? "Refresh live payout balance.")
-                                }
-                            }
-                            if let caption = ServingQoS.earnToSpendCaption(microUSD: balance) { Text(caption).font(.caption2).foregroundStyle(.secondary) }
+            if let earnings = mode.cloudEarnings, earnings.linked,
+               (earnings.balanceMicroUsd != nil || earnings.weekMicroUsd != nil || earnings.lifetimeMicroUsd != nil || earnings.localDayMicroUsd != nil) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text("Earnings (USD)").font(.subheadline.weight(.semibold))
+                        Spacer(minLength: 0)
+                        if mode.refreshingEarnings { ProgressView().controlSize(.mini) }
+                        else {
+                            SymbolButton("Refresh Earnings", symbol: "arrow.clockwise") { mode.refreshEarnings(force: true) }
+                                .overhanging()
+                                .tip(mode.earningsUpdatedAt.map { "Updated \($0.formatted(date: .omitted, time: .standard)). Click to refresh." } ?? "Refresh live payout balance.")
                         }
                     }
-                }
-                if let lifetime = earnings.lifetimeMicroUsd {
-                    LabeledContent("Settled Earnings") {
-                        VStack(alignment: .trailing, spacing: 1) {
-                            let jobs = earnings.settledRecords.flatMap { $0 >= 0 ? " · \($0.formatted()) \($0 == 1 ? "job" : "jobs")" : nil } ?? ""
-                            Text("\(DarkbloomCloudEarnings.formatMicroUSD(lifetime)) lifetime\(jobs)").font(.callout).monospacedDigit()
-                            if let week = earnings.weekMicroUsd { Text("\(DarkbloomCloudEarnings.formatMicroUSD(week)) last 7d").font(.caption2).foregroundStyle(.secondary).monospacedDigit() }
-                            if (earnings.balanceMicroUsd ?? 0) == 0, let caption = ServingQoS.earnToSpendCaption(microUSD: lifetime) { Text(caption).font(.caption2).foregroundStyle(.secondary) }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 8)], spacing: 8) {
+                        if let balance = earnings.balanceMicroUsd {
+                            earningsTile("Payout Balance", DarkbloomCloudEarnings.formatMicroUSD(balance), detail: nil, accent: balance > 0)
+                        }
+                        if let week = earnings.weekMicroUsd {
+                            earningsTile("Last 7 Days", DarkbloomCloudEarnings.formatMicroUSD(week), detail: nil)
+                        }
+                        if let lifetime = earnings.lifetimeMicroUsd {
+                            let jobs = earnings.settledRecords.flatMap { $0 >= 0 ? "\($0.formatted()) \($0 == 1 ? "job" : "jobs")" : nil }
+                            earningsTile("Lifetime", DarkbloomCloudEarnings.formatMicroUSD(lifetime), detail: jobs)
+                        }
+                        if let day = earnings.localDayMicroUsd {
+                            earningsTile("This Mac (24h)", DarkbloomCloudEarnings.formatMicroUSD(day), detail: nil)
                         }
                     }
-                }
-            } else if let err = mode.cloudEarningsError, mode.snapshot?.linked == true {
+                    let captionBasis = (earnings.balanceMicroUsd ?? 0) > 0 ? (earnings.balanceMicroUsd ?? 0) : (earnings.lifetimeMicroUsd ?? 0)
+                    if let caption = ServingQoS.earnToSpendCaption(microUSD: captionBasis) {
+                        Text(caption).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }.padding(.vertical, 2)
+            } else if networkServingAllowed, let err = mode.cloudEarningsError, mode.snapshot?.linked == true {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Account Earnings")
@@ -190,7 +235,7 @@ struct DarkbloomServingSection: View {
                 }.frame(minWidth: 0, alignment: .leading)
             } trailing: {
                 TMFlowLayout(spacing: 8) {
-                    if mode.snapshot?.linked == true, mode.snapshot?.account?.signedIn == false, mode.linking == nil {
+                    if networkServingAllowed, mode.snapshot?.linked == true, mode.snapshot?.account?.signedIn == false, mode.linking == nil {
                         Button("Sign In") { mode.signInAccount() }.controlSize(.small).fixedSize().tip("Sign into your Darkbloom dashboard account to keep email and earnings synced.")
                     }
                     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -205,6 +250,115 @@ struct DarkbloomServingSection: View {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         .sheet(isPresented: $showSendToPrivate) { SendToPrivateWalletSheet(initialSourceKind: .darkbloom).applyBreakUILayoutDirection() }
         #endif
+
+        if let machines = mode.cloudEarnings?.machines, !machines.isEmpty {
+            fleetSection(machines)
+        }
+    }
+
+    private var activeChatModel: (id: String, displayName: String)? {
+        if let activeID = mode.activeServingModelIDs.first {
+            let name = mode.snapshot?.models.first(where: { $0.id == activeID })?.resolvedDisplayName ?? activeID
+            return (activeID, name)
+        }
+        if let rec = mode.recommended { return (rec.id, rec.resolvedDisplayName) }
+        return nil
+    }
+
+    private func earningsTile(_ label: String, _ value: String, detail: String?, accent: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(verbatim: value).font(.callout.weight(.semibold)).foregroundStyle(accent ? .green : .primary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
+            if let detail, !detail.isEmpty {
+                Text(verbatim: detail).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func fleetSection(_ machines: [DarkbloomSnapshot.Machine]) -> some View {
+        Section {
+            ForEach(Array(machines.prefix(visibleMachines).enumerated()), id: \.offset) { _, mac in
+                fleetRow(mac)
+            }
+            PagedListFooter(total: machines.count, visible: $visibleMachines, step: 10, noun: "Macs")
+        } header: {
+            HStack(spacing: 6) {
+                Text("My Darkbloom Fleet")
+                MetricPill(machines.count.formatted())
+            }
+        }
+    }
+
+    private func fleetRow(_ mac: DarkbloomSnapshot.Machine) -> some View {
+        let name = mac.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let displayName = name.isEmpty ? "Unnamed Mac" : name
+        let statusRaw = mac.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let dotColor: Color = (statusRaw == "online" || statusRaw == "serving" || statusRaw == "trusted") ? .green : (statusRaw == "untrusted" ? .orange : .secondary)
+        let loadedModels = (mac.models ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let subParts = [
+            mac.chip?.trimmingCharacters(in: .whitespacesAndNewlines),
+            loadedModels.isEmpty ? nil : "\(loadedModels.count) \(loadedModels.count == 1 ? "model" : "models")",
+            statusRaw.isEmpty ? nil : statusRaw.replacingOccurrences(of: "_", with: " ").capitalized,
+        ].compactMap { s in s.flatMap { $0.isEmpty ? nil : $0 } }.joined(separator: " · ")
+        let hourly = (mac.hourlyTokens ?? []).suffix(24).map { max(0, $0 ?? 0) }
+        let peakHour = max(1, hourly.max() ?? 1)
+        let totalHourlyTokens = hourly.reduce(UInt64(0)) { acc, v in
+            let (s, ov) = acc.addingReportingOverflow(UInt64(max(0, v)))
+            return ov ? .max : s
+        }
+        return VStack(alignment: .leading, spacing: 5) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                HStack(spacing: 7) {
+                    Circle().fill(dotColor).frame(width: 7, height: 7).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: displayName).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                            .frame(minWidth: 0, alignment: .leading).environment(\.layoutDirection, .leftToRight).help(displayName)
+                        if !subParts.isEmpty {
+                            Text(verbatim: subParts).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                        }
+                    }.frame(minWidth: 0, alignment: .leading)
+                }
+            } trailing: {
+                VStack(alignment: .trailing, spacing: 1) {
+                    if let earned = mac.dayMicroUsd {
+                        Text("\(DarkbloomCloudEarnings.formatMicroUSD(earned)) / 24h")
+                            .font(.callout.weight(.medium)).foregroundStyle(earned > 0 ? .green : .secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                    } else if let life = mac.lifetimeMicroUsd {
+                        Text("\(DarkbloomCloudEarnings.formatMicroUSD(life)) lifetime")
+                            .font(.callout.weight(.medium)).foregroundStyle(life > 0 ? .green : .secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                    let reqText = mac.requests24h.flatMap { $0 > 0 ? "\($0.formatted()) \($0 == 1 ? "req" : "reqs")" : nil }
+                    let tokText = totalHourlyTokens > 0 ? "\(Self.compactTokens(totalHourlyTokens)) tok" : nil
+                    let stat = [reqText, tokText].compactMap(\.self).joined(separator: " · ")
+                    if !stat.isEmpty {
+                        Text(verbatim: stat).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                    }
+                }
+            }
+            if !hourly.isEmpty {
+                HStack(alignment: .bottom, spacing: 2) {
+                    ForEach(Array(hourly.enumerated()), id: \.offset) { _, tokens in
+                        let ratio = min(max(Double(tokens) / Double(peakHour), 0), 1)
+                        RoundedRectangle(cornerRadius: 1, style: .continuous)
+                            .fill(tokens > 0 ? Color.accentColor.opacity(0.28 + 0.68 * ratio) : Color.primary.opacity(0.08))
+                            .frame(maxWidth: .infinity, minHeight: 2, maxHeight: max(2, 14 * ratio))
+                    }
+                }
+                .frame(height: 14, alignment: .bottom)
+                .accessibilityHidden(true)
+            }
+        }.padding(.vertical, 2)
+    }
+
+    private static func compactTokens(_ count: UInt64) -> String {
+        if count >= 1_000_000_000 { return "\((Double(count) / 1_000_000_000).formatted(.number.precision(.fractionLength(1))))B" }
+        if count >= 1_000_000 { return "\((Double(count) / 1_000_000).formatted(.number.precision(.fractionLength(1))))M" }
+        if count >= 1_000 { return "\((Double(count) / 1_000).formatted(.number.precision(.fractionLength(1))))K" }
+        return count.formatted()
     }
 
     @ViewBuilder private var status: some View {

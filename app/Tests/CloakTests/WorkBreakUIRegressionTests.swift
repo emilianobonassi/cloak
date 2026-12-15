@@ -70,6 +70,18 @@ struct WorkBreakUIRegressionTests {
         #expect(brief.contains("USD\u{00A0}30.00"))
     }
 
+    @Test("DarkbloomCooling.Fan.id and DarkbloomInsights totals never trap or wrap on NaN/UInt64.max")
+    func darkbloomBreakUINaNAndOverflowSafety() {
+        let nanFan = DarkbloomCooling.Fan(name: "Left Exhaust", rpm: .nan, maxRpm: .nan)
+        #expect(nanFan.id == "Left Exhaust-0")
+        let infFan = DarkbloomCooling.Fan(name: "Right", rpm: .infinity, maxRpm: .infinity)
+        #expect(infFan.id == "Right-0")
+        let maxedDay = DarkbloomInsights.Day(id: "2026-12-14", workMicroUsd: .max, baseRewardMicroUsd: 500)
+        #expect(maxedDay.totalMicroUsd == .max)
+        let maxedTotals = DarkbloomInsights.Totals(workMicroUsd: .max, baseRewardMicroUsd: 1)
+        #expect(maxedTotals.totalMicroUsd == .max)
+    }
+
     @Test("PearlFormatting formats 1M+ context windows and handles 0/1/many counts")
     func pearlContextAndCountFormatting() {
         #expect(PearlFormatting.formatContextWindow(1_500_000)?.hasSuffix("M ctx") == true)

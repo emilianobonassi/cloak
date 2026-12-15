@@ -139,7 +139,7 @@ struct DarkbloomDetailsSection: View {
                     ForEach(Self.cliCommands, id: \.cmd) { item in
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) {
                             HStack(spacing: 6) {
-                                Text(verbatim: item.cmd).font(.caption.monospaced()).textSelection(.enabled).fixedSize().environment(\.layoutDirection, .leftToRight)
+                                Text(verbatim: item.cmd).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).environment(\.layoutDirection, .leftToRight)
                                 CopyButton(text: item.cmd)
                             }
                         } trailing: {

@@ -86,6 +86,13 @@ struct DarkbloomTests {
                 case .switchModels: DarkbloomSnapshot.Operation(id: "op-switch", action: "switch", state: "running")
                 case .autopilotPause: DarkbloomSnapshot.Operation(id: "op-ap-pause", action: "autopilot_pause", state: "running")
                 case .autopilotResume: DarkbloomSnapshot.Operation(id: "op-ap-resume", action: "autopilot_resume", state: "running")
+                case .autopilot: DarkbloomSnapshot.Operation(id: "op-ap", action: "autopilot", state: "running")
+                case .autopilotPin: DarkbloomSnapshot.Operation(id: "op-ap-pin", action: "autopilot_pin", state: "running")
+                case .autopilotUnpin: DarkbloomSnapshot.Operation(id: "op-ap-unpin", action: "autopilot_unpin", state: "running")
+                case .autopilotDisable: DarkbloomSnapshot.Operation(id: "op-ap-disable", action: "autopilot_disable", state: "running")
+                case .autopilotModels: DarkbloomSnapshot.Operation(id: "op-ap-models", action: "autopilot_models", state: "running")
+                case .settings: DarkbloomSnapshot.Operation(id: "op-settings", action: "settings", state: "running")
+                case .cooling: DarkbloomSnapshot.Operation(id: "op-cooling", action: "cooling", state: "running")
                 case .cancel: DarkbloomSnapshot.Operation(id: "op-cancel", action: "cancel", state: "running")
                 case .accountSignIn: DarkbloomSnapshot.Operation(id: "op-signin", action: "account-signin", state: "running")
                 case .download(let m): DarkbloomSnapshot.Operation(id: "op-dl", action: "download", state: "running", model: m)
@@ -581,6 +588,250 @@ struct DarkbloomTests {
             return false
         }
         #expect(mode.connected == false)
+    }
+
+    @Test("Decodes hardware, network by_chip, insights, request history, cooling, and snake_case action payloads")
+    func sprintContractsAndSnakeCaseActionPayloads() throws {
+        let hwJSON = Data(#"{"protocol":1,"topology":{"chip":"Apple M4 Max","model":"Mac16,5","cpu":{"tiers":[{"level":0,"name":"P","kind":"performance","cores":12}],"clusters":[{"id":0,"kind":"performance","cpus":[0,1]}]},"gpu":{"cores":40,"groups":[20,20],"max_mhz":1578},"ane":{"present":true},"memory":{"total_gb":128,"peak_bandwidth_gbps":546}},"sample":{"sampled_at":1795742000,"interval_ms":1000,"cpu":{"load":[0.2,0.5]},"gpu":{"utilization":0.68,"frequency_mhz":1398,"power_w":31.4,"provider_share":0.61,"memory_in_use_gb":22.5},"ane":{"active":0.1,"bandwidth_gbps":1.2,"power_w":0.4},"memory":{"used_gb":48.2,"wired_gb":24.0,"pressure":"normal","bandwidth_gbps":310.5},"thermal":{"state":"nominal"},"provider":{"running":true}}}"#.utf8)
+        let hw = try JSONDecoder.darkbloom.decode(DarkbloomHardware.self, from: hwJSON)
+        #expect(hw.topology.chip == "Apple M4 Max")
+        #expect(hw.topology.gpu.cores == 40)
+        #expect(hw.sample?.gpu.providerShare == 0.61)
+
+        let netJSON = Data(#"{"total_tokens":"1807771542332","total_requests":"4820000","total_macs":1420,"model_earnings":{"window":"7d","by_chip_window":"24h","models":[{"id":"qwen3-30b","earnings_micro_usd":"82000000","by_chip":[{"chip":"Apple M4 Max","machines":24,"median_micro_usd_per_machine_day":"5200000"}]},{"id":"gemma4-26b","earnings_micro_usd":"45000000","by_chip":[{"chip":"Apple M4 Max","machines":18,"median_micro_usd_per_machine_day":"1800000"}]}]}}"#.utf8)
+        let net = try JSONDecoder.darkbloom.decode(DarkbloomNetwork.self, from: netJSON)
+        #expect(net.totalTokens == 1_807_771_542_332)
+        #expect(net.chipEarning(for: "qwen3-30b", chip: "Apple M4 Max")?.medianMicroUsdPerMachineDay == 5_200_000)
+
+        let insightsJSON = Data(#"{"window":"7d","history_complete":true,"days":[{"id":"2026-12-14","work_micro_usd":"420000","base_reward_micro_usd":"80000","jobs":"12","prompt_tokens":"15000","completion_tokens":"4500","complete":true,"available":true}],"totals":{"work_micro_usd":"420000","base_reward_micro_usd":"80000","jobs":"12","prompt_tokens":"15000","completion_tokens":"4500"}}"#.utf8)
+        let insights = try JSONDecoder.darkbloom.decode(DarkbloomInsights.self, from: insightsJSON)
+        #expect(insights.days.count == 1)
+        #expect(insights.days.first?.totalMicroUsd == 500_000)
+        #expect(insights.totals?.totalMicroUsd == 500_000)
+
+        let histJSON = Data(#"{"observed_at":1795742010,"records":[{"id":"r1","model":"qwen3-30b","outcome":"settled","started_at":1795741000,"input_tokens":"1200","output_tokens":"480","duration_ms":"1420","earnings_micro_usd":"18500"}]}"#.utf8)
+        let hist = try JSONDecoder.darkbloom.decode(DarkbloomRequestHistory.self, from: histJSON)
+        #expect(hist.records.count == 1 && hist.records[0].earningsMicroUsd == 18_500)
+
+        let coolJSON = Data(#"{"supported":true,"enabled":false,"control_available":true,"mode":"automatic","temperature":68.15,"fans":[{"name":"Exhaust","rpm":1850,"max_rpm":5777}]}"#.utf8)
+        let cool = try JSONDecoder.darkbloom.decode(DarkbloomCooling.self, from: coolJSON)
+        #expect(cool.supported && cool.controlAvailable == true && cool.fans.count == 1)
+
+        // Verify exact snake_case keys required by upstream DesktopAction for settings & cooling
+        let sched = DarkbloomSchedule(enabled: true, windows: [.init(days: ["mon", "tue"], start: "22:00", end: "07:00")])
+        let settingsPayload = try JSONSerialization.jsonObject(with: DarkbloomAction.settings(revision: "rev-9", name: "Studio", idleMinutes: 30, autoUpdate: true, schedule: sched, startupPreload: false).body) as? [String: Any]
+        #expect(settingsPayload?["action"] as? String == "settings")
+        #expect(settingsPayload?["revision"] as? String == "rev-9")
+        #expect(settingsPayload?["idle_minutes"] as? Int == 30)
+        #expect(settingsPayload?["auto_update"] as? Bool == true)
+        #expect(settingsPayload?["startup_preload"] as? Bool == false)
+        #expect(settingsPayload?["idleMinutes"] == nil)
+
+        let coolingPayload = try JSONSerialization.jsonObject(with: DarkbloomAction.cooling(enabled: true, speed: 75, temperature: 60).body) as? [String: Any]
+        #expect(coolingPayload?["action"] as? String == "cooling")
+        #expect(coolingPayload?["enabled"] as? Bool == true)
+        #expect(coolingPayload?["speed"] as? Int == 75)
+        #expect(coolingPayload?["temperature"] as? Int == 60)
+    }
+
+    @Test("DarkbloomInstaller validates exact CDN hosts, SHA-256 hex, verbose tar listings, and symlink containment")
+    func installerValidationGuards() throws {
+        #expect(DarkbloomInstaller.isAllowedDownloadURL(URL(string: "https://api.darkbloom.dev/releases/darkbloom.tar.gz")!))
+        #expect(DarkbloomInstaller.isAllowedDownloadURL(URL(string: "https://pub-3d1cb668259340eeb2276e1d375c846d.r2.dev/releases/v0.10.26.tar.gz")!))
+        #expect(DarkbloomInstaller.isAllowedDownloadURL(URL(string: "https://objects.githubusercontent.com/file.tar.gz")!))
+        #expect(!DarkbloomInstaller.isAllowedDownloadURL(URL(string: "https://attacker-bucket.r2.dev/darkbloom.tar.gz")!))
+        #expect(!DarkbloomInstaller.isAllowedDownloadURL(URL(string: "http://api.darkbloom.dev/releases/darkbloom.tar.gz")!))
+        #expect(!DarkbloomInstaller.isAllowedDownloadURL(URL(string: "https://evil.example.com/darkbloom.tar.gz")!))
+        #expect(!DarkbloomInstaller.isAllowedDownloadURL(URL(string: "https://user:pass@api.darkbloom.dev/darkbloom.tar.gz")!))
+
+        #expect(DarkbloomInstaller.isValidSHA256Hex(String(repeating: "a", count: 64)))
+        #expect(!DarkbloomInstaller.isValidSHA256Hex("short"))
+        #expect(!DarkbloomInstaller.isValidSHA256Hex(String(repeating: "z", count: 64)))
+
+        #expect(DarkbloomInstaller.isSafeArchiveMember("Darkbloom.app/Contents/MacOS/darkbloom"))
+        #expect(!DarkbloomInstaller.isSafeArchiveMember("/etc/passwd"))
+        #expect(!DarkbloomInstaller.isSafeArchiveMember("Darkbloom.app/../../../evil"))
+        #expect(!DarkbloomInstaller.isSafeArchiveMember("   "))
+
+        #expect(DarkbloomInstaller.isSafeVerboseTarLine("-rwxr-xr-x  0 root   wheel   1234 Dec 14 12:00 Darkbloom.app/Contents/MacOS/darkbloom"))
+        #expect(DarkbloomInstaller.isSafeVerboseTarLine("lrwxr-xr-x  0 root   wheel      0 Dec 14 12:00 Darkbloom.app/Contents/Frameworks/Foo.framework/Current -> Versions/A"))
+        #expect(!DarkbloomInstaller.isSafeVerboseTarLine("lrwxr-xr-x  0 root   wheel      0 Dec 14 12:00 Darkbloom.app/Contents/MacOS/evil -> /etc/passwd"))
+        #expect(!DarkbloomInstaller.isSafeVerboseTarLine("lrwxr-xr-x  0 root   wheel      0 Dec 14 12:00 Darkbloom.app/Contents/MacOS/evil -> ../../../../tmp/pwn"))
+        #expect(!DarkbloomInstaller.isSafeVerboseTarLine("crw-r--r--  0 root   wheel    0,0 Dec 14 12:00 Darkbloom.app/devnull"))
+        #expect(!DarkbloomInstaller.isSafeVerboseTarLine("Command failed: tar error"))
+
+        // Verify symlink containment walk catches escaping symlinks inside extracted Darkbloom.app
+        let tmp = FileManager.default.temporaryDirectory.appending(path: "db-installer-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let appDir = tmp.appending(path: "Darkbloom.app/Contents/MacOS", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: appDir, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: appDir.appending(path: "darkbloom").path, contents: Data("ok".utf8))
+        try DarkbloomInstaller.verifyExtractedTreeContained(stagedApp: tmp.appending(path: "Darkbloom.app"))
+        try FileManager.default.createSymbolicLink(atPath: appDir.appending(path: "darkbloom-enclave").path, withDestinationPath: "/etc/hosts")
+        var caughtEscape = false
+        do {
+            try DarkbloomInstaller.verifyExtractedTreeContained(stagedApp: tmp.appending(path: "Darkbloom.app"))
+        } catch {
+            caughtEscape = true
+        }
+        #expect(caughtEscape)
+    }
+
+    @Test("Ranks models by real by_chip earnings, streams 1 Hz hardware, and enforces clearnet gating across Sprints 1-3")
+    @MainActor
+    func byChipRankingAutopilotCoolingAndClearnetGating() async {
+        final class Spy: @unchecked Sendable {
+            private let lock = NSLock()
+            var actions: [DarkbloomAction] = []
+            var networkCalls = 0
+            var insightsCalls = 0
+            var cloudCalls = 0
+            var coolingCalls = 0
+            var historyCalls = 0
+
+            func record(_ a: DarkbloomAction) {
+                lock.withLock { actions.append(a) }
+            }
+            func incNet() {
+                lock.withLock { networkCalls += 1 }
+            }
+            func incIns() {
+                lock.withLock { insightsCalls += 1 }
+            }
+            func incCloud() {
+                lock.withLock { cloudCalls += 1 }
+            }
+            func incCool() {
+                lock.withLock { coolingCalls += 1 }
+            }
+            func incHist() {
+                lock.withLock { historyCalls += 1 }
+            }
+            func state() -> (actions: [DarkbloomAction], net: Int, ins: Int, cloud: Int, cool: Int, hist: Int) {
+                lock.withLock { (actions, networkCalls, insightsCalls, cloudCalls, coolingCalls, historyCalls) }
+            }
+        }
+        let spy = Spy()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let (hwEvents, emitHW) = AsyncThrowingStream.makeStream(of: DarkbloomHardware.Sample.self)
+        defer { emitHW.finish() }
+
+        let mLow = DarkbloomSnapshot.Model(id: "m-low-chip", displayName: "Low Chip", sizeGb: 10, memoryGb: 12, downloaded: true, eligible: true, network: true)
+        let mHigh = DarkbloomSnapshot.Model(id: "m-high-chip", displayName: "High Chip", sizeGb: 8, memoryGb: 10, downloaded: true, eligible: true, network: true)
+        let mRemote = DarkbloomSnapshot.Model(id: "m-not-downloaded", displayName: "Remote Model", sizeGb: 6, memoryGb: 8, downloaded: false, eligible: true, network: true)
+        let snap = DarkbloomSnapshot(
+            version: "0.10.25", linked: true, state: "running", providerStatus: "online",
+            models: [mLow, mHigh, mRemote], operations: [], memory: .init(totalGb: 48, pinBudgetGb: 36),
+            machine: .init(id: "mac-1", name: "Studio", chip: "Apple M4 Max"),
+            settings: .init(revision: "rev-42", name: "Studio", autoUpdate: true, idleMinutes: 60),
+            autopilot: .init(enabled: true, paused: false, selected: ["m-high-chip"], pinned: [])
+        )
+        let hw = DarkbloomHardware(
+            topology: .init(chip: "Apple M4 Max", gpu: .init(cores: 40, maxMhz: 1578), memory: .init(totalGb: 128, peakBandwidthGbps: 546)),
+            sample: .init(gpu: .init(utilization: 0.55, powerW: 22.0))
+        )
+        let net = DarkbloomNetwork(modelEarnings: .init(models: [
+            .init(id: "m-low-chip", byChip: [.init(chip: "Apple M4 Max", machines: 10, medianMicroUsdPerMachineDay: 500_000)]),
+            .init(id: "m-high-chip", byChip: [.init(chip: "Apple M4 Max", machines: 10, medianMicroUsdPerMachineDay: 4_500_000)]),
+        ]))
+        let ins = DarkbloomInsights(window: "7d", days: [.init(id: "2026-12-14", workMicroUsd: 900_000, jobs: 4)])
+        let hist = DarkbloomRequestHistory(records: [.init(id: "r1", model: "m-high-chip", outcome: "settled", inputTokens: 100, outputTokens: 50)])
+        let cool = DarkbloomCooling(supported: true, enabled: false, controlAvailable: true, mode: "automatic", temperature: 62.5)
+
+        let client = DarkbloomControlClient(
+            state: { snap },
+            cloud: {
+                spy.incCloud()
+                return DarkbloomCloudEarnings(linked: true, balanceMicroUsd: 1_500_000)
+            },
+            hardware: { hw },
+            hardwareEvents: { hwEvents },
+            network: {
+                spy.incNet()
+                return net
+            },
+            insights: { _ in
+                spy.incIns()
+                return ins
+            },
+            requestHistory: {
+                spy.incHist()
+                return hist
+            },
+            cooling: {
+                spy.incCool()
+                return cool
+            },
+            endpointKey: { nil },
+            act: { a in
+                spy.record(a)
+                return DarkbloomSnapshot.Operation(id: "op-1", action: "ok", state: "running")
+            },
+            events: { events }
+        )
+        let mode = DarkbloomMode(parts: Self.makeParts(client: client, snapshot: { snap }))
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+
+        // 1. Hardware 1 Hz telemetry stream + live sample update
+        mode.setHardwareTelemetryActive(true)
+        await Self.until { mode.hardwareTopology?.chip == "Apple M4 Max" && mode.hardwareSample?.gpu.utilization == 0.55 }
+        emitHW.yield(.init(gpu: .init(utilization: 0.82, powerW: 41.2)))
+        await Self.until { mode.hardwareSample?.gpu.utilization == 0.82 }
+
+        // 2. Network by_chip ranking puts m-high-chip ahead of m-low-chip even though m-low-chip is larger
+        mode.refreshNetwork(force: true)
+        await Self.until { mode.isRankedByChipEarnings }
+        #expect(mode.eligibleModels.first?.id == "m-high-chip")
+
+        // 3. Insights, request history, cooling, pin/unpin, cooling action, and native settings
+        mode.refreshInsights(force: true)
+        mode.refreshRequestHistory(force: true)
+        mode.refreshCooling(force: true)
+        await Self.until { mode.insights?.days.count == 1 && mode.requestHistory?.records.count == 1 && mode.cooling?.temperature == 62.5 }
+
+        mode.toggleAutopilotPin("m-high-chip")
+        mode.applyCooling(enabled: true, speed: 120, temperature: 10)
+        mode.applyNativeSettings(idleMinutes: 30, autoUpdate: false)
+        await Self.until { spy.state().actions.count >= 3 }
+        let recorded = spy.state().actions
+        #expect(recorded.contains(.autopilotPin(["m-high-chip"])))
+        #expect(recorded.contains(.cooling(enabled: true, speed: 90, temperature: 40)))
+        let matchedSettings = recorded.contains { action in
+            if case .settings(let rev, _, let idle, let autoUp, _, _) = action {
+                return rev == "rev-42" && idle == 30 && !autoUp
+            }
+            return false
+        }
+        #expect(matchedSettings)
+
+        // 4. Clearnet gating under LocalOnly / Offline clears cloud/network/insights and blocks clearnet actions
+        let before = spy.state()
+        mode.enforceSecurityProfile(allowsNetworkServing: false)
+        #expect(mode.network == nil)
+        #expect(mode.insights == nil)
+        #expect(mode.cloudEarnings == nil)
+        mode.refreshNetwork(force: true)
+        mode.refreshInsights(force: true)
+        mode.refreshEarnings(force: true)
+        mode.signInAccount()
+        mode.downloadModel("m-not-downloaded")
+        mode.toggleAutopilotPin("m-not-downloaded")
+        mode.refreshAutopilotModels()
+        mode.enrollAutopilot(models: ["m-high-chip"])
+        try? await Task.sleep(for: .milliseconds(50))
+        let afterBlocked = spy.state()
+        #expect(afterBlocked.net == before.net)
+        #expect(afterBlocked.ins == before.ins)
+        #expect(afterBlocked.cloud == before.cloud)
+        #expect(afterBlocked.actions.count == before.actions.count)
+        // Pinning an already-downloaded local model and local cooling/history still work offline
+        mode.toggleAutopilotPin("m-high-chip")
+        mode.refreshCooling(force: true)
+        mode.refreshRequestHistory(force: true)
+        await Self.until { spy.state().cool > before.cool && spy.state().hist > before.hist && spy.state().actions.count > before.actions.count }
     }
 
     private static func until(_ condition: @MainActor () async -> Bool) async {
