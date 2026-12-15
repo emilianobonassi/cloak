@@ -35,6 +35,7 @@ pub mod attachments;
 pub mod benchmarks;
 pub mod bridge;
 pub mod cloud_usage;
+pub mod colony_crypto;
 pub mod control;
 pub mod credentials;
 pub mod darkbloom_mcp;

@@ -1,6 +1,8 @@
+import AppKit
 import CloakAntseed
 import CloakChat
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AntseedColonySection: View {
     let mode: AntseedMode
@@ -12,6 +14,10 @@ struct AntseedColonySection: View {
     @State private var probe: Task<Void, Never>?
     @State private var probeResult: String?
     @State private var chatHandoff: Task<Void, Never>?
+    @State private var joinImportMessage: String?
+    @State private var joinImportIsError = false
+    @State private var payoutWalletInput = ""
+
     private var worker: ColonyWorker { mode.colony }
     private var chosen: AntseedLocalModel? { mode.localModels.first { $0.id == worker.plan.modelID } }
     private var chat: AntseedLocalModel? { mode.localModels.first { $0.id == chatModelID } }
@@ -25,18 +31,18 @@ struct AntseedColonySection: View {
                     TMFlowLayout(spacing: 8) { actions }
                 }
             }
-            if worker.poolContractUnverified {
-                Label { Text("Worker could not verify a pool contract. Payment is uncertain.") } icon: { Image(systemName: "exclamationmark.triangle") }
+            if let verdict = worker.poolCodeVerdict, let notice = verdict.notice {
+                Label { Text(verbatim: notice) } icon: { Image(systemName: "exclamationmark.triangle") }
                     .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if let message = worker.message {
                 Label { Text(verbatim: message) } icon: { Image(systemName: "exclamationmark.triangle") }
-                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
             if !worker.active {
                 if let reason = worker.readiness(model: chosen) { note(reason) }
                 else {
-                    note("Start saves this setup and runs the worker outside Tor and Cloak’s sandbox. The worker creates or reuses its key and signs in to the pool. Sharing continues outside this tab until stopped.")
+                    note("Built directly into Cloak — no Antseed Colony app or Node.js required. Uses direct wss:// outside Tor with end-to-end encryption to this Mac, and pauses automatically if Cloak local AI needs memory.")
                 }
             } else if let session = worker.session, worker.phase != .starting {
                 AntseedKeyValueRow(title: "Service", value: session.plan.service, monospaced: true, ltr: true)
@@ -45,21 +51,36 @@ struct AntseedColonySection: View {
                 if !mode.localModels.contains(session.model) {
                     note("Model missing. Stop sharing, restart your model server and refresh.", warning: true)
                 }
-                if let share = session.share?.trimmingCharacters(in: .whitespacesAndNewlines), !share.isEmpty, worker.phase == .sharing {
+                if let share = session.share?.trimmingCharacters(in: .whitespacesAndNewlines), !share.isEmpty,
+                   worker.phase == .sharing || worker.phase == .paused {
                     let pct = Double(share).flatMap { $0.isFinite ? min(max($0, 0), 100).formatted(.number.precision(.fractionLength(0...2))) : nil } ?? share
                     AntseedKeyValueRow(title: "Worker share", value: "\(pct)% reported by pool").monospacedDigit()
                 }
-                if worker.phase == .retrying { note("The worker is retrying. Stop to edit the pool address.") }
+                if let prot = worker.protection { note(prot.summary) }
+                if worker.phase == .retrying { note("Reconnecting to pool. Stop to edit pool settings.") }
             }
         }.onDisappear { chatHandoff?.cancel() }
-        if !worker.active || worker.installation != nil { setup }
+
+        if let issue = worker.installation {
+            Section("Built-in worker identity") {
+                LabeledContent("Status") {
+                    TMFlowLayout(spacing: 8) {
+                        StatusPill(issue.words, .attention)
+                        Button("Retry") { Task { await worker.checkInstallation() } }
+                            .disabled(worker.checking).fixedSize().accessibilityIdentifier("colony.check")
+                    }
+                }
+                if let detail = issue.detail { note(detail, warning: true) }
+            }
+        }
         if !worker.active {
-            model
             pool
+            model
         }
         if let session = worker.session, worker.phase != .starting {
             activity(session)
             estimates(session)
+            if worker.poolCodeVerdict == .verified { payoutSection }
         }
     }
 
@@ -68,7 +89,15 @@ struct AntseedColonySection: View {
             if worker.phase == .stopping {
                 ProgressView().controlSize(.small).accessibilityLabel("Stopping")
             } else {
-                if worker.phase == .sharing, let chat, worker.session?.model == chat {
+                if worker.phase == .sharing {
+                    Button("Pause") { worker.pause() }
+                        .help("Temporarily stop accepting new requests without dropping the pool connection.")
+                        .fixedSize().accessibilityIdentifier("colony.pause")
+                } else if worker.phase == .paused {
+                    Button("Resume") { worker.resume() }
+                        .buttonStyle(.cloakProminent).fixedSize().accessibilityIdentifier("colony.resume")
+                }
+                if (worker.phase == .sharing || worker.phase == .paused), let chat, worker.session?.model == chat {
                     Button("Stop and Chat") {
                         let activeModelID = worker.session?.model.id
                         chatHandoff?.cancel()
@@ -100,11 +129,12 @@ struct AntseedColonySection: View {
 
     @ViewBuilder private var phase: some View {
         switch worker.phase {
-        case .idle: CalmStatusLabel("Off", .off)
-        case .starting: CalmStatusLabel("Checking setup", .working)
+        case .idle: CalmStatusLabel("Built-in · Off", .off)
+        case .starting: CalmStatusLabel("Starting", .working)
         case .connecting: CalmStatusLabel("Connecting", .working)
-        case .waiting: CalmStatusLabel("Awaiting pool", .working)
-        case .sharing: CalmStatusLabel("Service accepted", .ready)
+        case .waiting: CalmStatusLabel("Handshaking", .working)
+        case .sharing: CalmStatusLabel("Sharing (E2EE)", .ready)
+        case .paused: CalmStatusLabel("Paused", .attention)
         case .retrying: CalmStatusLabel("Reconnecting", .working)
         case .stopping: CalmStatusLabel("Stopping", .working)
         case .stopUnconfirmed: CalmStatusLabel("Stop unconfirmed", .blocked)
@@ -113,21 +143,104 @@ struct AntseedColonySection: View {
         }
     }
 
-    private var setup: some View {
-        Section("Pool worker") {
-            LabeledContent("Antseed") {
+    private var pool: some View {
+        @Bindable var worker = mode.colony
+        return Section("Pool") {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Button("Import Join File (.command)…") { openJoinFilePanel() }
+                        .fixedSize().accessibilityIdentifier("colony.importJoin")
+                    if worker.probingPool {
+                        ProgressView().controlSize(.small).accessibilityLabel("Inspecting pool")
+                        Button("Cancel") { worker.cancelPoolProbe() }.fixedSize()
+                    } else {
+                        Button("Inspect Pool Models") { worker.probePoolOffers() }
+                            .disabled(worker.plan.poolProblem != nil)
+                            .fixedSize().accessibilityIdentifier("colony.inspectPool")
+                    }
+                    Spacer()
+                }
                 TMFlowLayout(spacing: 8) {
-                    if worker.checking { ProgressView().controlSize(.small).accessibilityLabel("Checking worker") }
-                    else if let issue = worker.installation { CalmStatusLabel(issue.words, .attention) }
-                    else if worker.installed { CalmStatusLabel("Installed", .ready) }
-                    Button("Check Again") { Task { await worker.checkInstallation() } }
-                        .disabled(worker.checking).fixedSize().accessibilityIdentifier("colony.check")
+                    Button("Import Join File (.command)…") { openJoinFilePanel() }.fixedSize()
+                    if worker.probingPool {
+                        Button("Cancel") { worker.cancelPoolProbe() }.fixedSize()
+                    } else {
+                        Button("Inspect Pool Models") { worker.probePoolOffers() }
+                            .disabled(worker.plan.poolProblem != nil).fixedSize()
+                    }
                 }
             }
-            if let issue = worker.installation {
-                if let detail = issue.detail { note(detail) }
-                AntseedCopyable(text: Antseed.colonyInstall)
-                DownloadSourceLink(url: Antseed.colonyPackage).environment(\.layoutDirection, .leftToRight)
+            if let msg = joinImportMessage { note(msg, warning: joinImportIsError) }
+            if let err = worker.probePoolError { note(err, warning: true) }
+
+            TextField("Address", text: $worker.plan.pool, prompt: Text("wss://pool.example.org"), axis: .vertical)
+                .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight).accessibilityIdentifier("colony.pool")
+            if !worker.plan.trimmedPool.isEmpty, let prob = worker.plan.poolProblem { note(prob, warning: true) }
+
+            if !worker.poolOffers.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("Models accepted by pool").font(.subheadline.weight(.medium))
+                        if worker.poolIsFreePool { StatusPill("Free pool", .ready) }
+                    }
+                    TMFlowLayout(spacing: 6) {
+                        ForEach(worker.poolOffers) { offer in
+                            let fits = offer.fitsHostMemory()
+                            let selected = worker.plan.trimmedService == offer.service
+                            let hint = offer.estimatedMinMemoryGiB.map { " (\($0)GB+)" } ?? ""
+                            Button {
+                                worker.applyOffer(offer)
+                            } label: {
+                                Label(
+                                    "\(offer.service)\(hint)",
+                                    systemImage: selected ? "checkmark.circle.fill" : (fits ? "cpu" : "exclamationmark.triangle")
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(selected ? .accentColor : (fits ? .secondary : .orange))
+                            .disabled(!fits)
+                            .help(fits ? offer.model : "Needs ~\(offer.estimatedMinMemoryGiB ?? 0) GB unified memory on this Mac.")
+                        }
+                    }
+                }
+            }
+
+            TextField("Service", text: $worker.plan.service, prompt: Text("Name from pool operator (e.g. qwen3.5-9b)"), axis: .vertical)
+                .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight).accessibilityIdentifier("colony.service")
+            if !worker.plan.trimmedService.isEmpty, let prob = worker.plan.serviceProblem { note(prob, warning: true) }
+
+            Picker("Network", selection: $worker.plan.chain) {
+                Text("Base").tag(ColonyPlan.Chain.base)
+                Text("Base Sepolia").tag(ColonyPlan.Chain.test)
+            }
+            Stepper(value: $worker.plan.freePerHour, in: 0...10_000, step: 10) {
+                let value = Text(worker.plan.freePerHour == 0 ? "Off" : "Up to \(worker.plan.freePerHour.formatted()) per hour").monospacedDigit()
+                ViewThatFits(in: .horizontal) {
+                    LabeledContent("Free requests") { value }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Free requests")
+                        value.font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }.accessibilityIdentifier("colony.free")
+            note(
+                worker.plan.freePerHour == 0
+                    ? "Free requests are off — Free pools need a limit > 0 to send traffic."
+                    : "Serves up to \(worker.plan.freePerHour.formatted()) free buyer requests per hour (one at a time). Pool health checks always run.",
+                warning: worker.plan.freePerHour == 0
+            )
+
+            DisclosureGroup("Model revision & custom RPC") {
+                TextField("Pin", text: $worker.plan.pin, prompt: Text("owner/model@40-char-commit"), axis: .vertical)
+                    .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
+                if !worker.plan.trimmedPin.isEmpty, let prob = worker.plan.pinProblem { note(prob, warning: true) }
+                TextField("Custom RPC (optional)", text: $worker.plan.customRPC, prompt: Text("https://base.gateway.tenderly.co"), axis: .vertical)
+                    .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
+                if !worker.plan.trimmedCustomRPC.isEmpty, let prob = worker.plan.rpcProblem { note(prob, warning: true) }
+                TextField("Channels contract (optional)", text: $worker.plan.channelsOverride, prompt: Text("0x…"), axis: .vertical)
+                    .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
+                if !worker.plan.trimmedChannelsOverride.isEmpty, let prob = worker.plan.channelsProblem { note(prob, warning: true) }
+                note("Importing a .command Join file reads flags as plain text — Cloak never executes shell scripts.")
             }
         }
     }
@@ -142,7 +255,7 @@ struct AntseedColonySection: View {
                     ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").tag($0.id) }
                 }.accessibilityIdentifier("colony.model")
             } else {
-                note("Start a chat model in Ollama, LM Studio, llama-server, mlx-serve, Basalt Mac or TensorFold, then refresh.")
+                note("Start a chat model in Cloak’s local mlx-serve / llama-server, Ollama, LM Studio, Basalt Mac, or TensorFold, then refresh.")
             }
             let chatAction: some View = Group {
                 if let chat, chosen != chat {
@@ -176,57 +289,23 @@ struct AntseedColonySection: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) { probeControl; probeNote }
                     VStack(alignment: .leading, spacing: 6) { probeControl; probeNote }
                 }
-                note("This server receives decrypted prompts. Its plugins or remote routes may send them off this Mac.")
+                note("Decrypted buyer prompts are forwarded only to this local loopback server.")
             }
         }
         .onChange(of: chosen) { cancelProbe() }
         .onDisappear { cancelProbe() }
     }
 
-    private var pool: some View {
-        @Bindable var worker = mode.colony
-        return Section("Pool") {
-            TextField("Address", text: $worker.plan.pool, prompt: Text("wss://pool.example.org"), axis: .vertical)
-                .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight).accessibilityIdentifier("colony.pool")
-            if !worker.plan.trimmedPool.isEmpty, let prob = worker.plan.poolProblem { note(prob, warning: true) }
-            TextField("Service", text: $worker.plan.service, prompt: Text("Name from pool operator"), axis: .vertical)
-                .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight).accessibilityIdentifier("colony.service")
-            if !worker.plan.trimmedService.isEmpty, let prob = worker.plan.serviceProblem { note(prob, warning: true) }
-            Picker("Network", selection: $worker.plan.chain) {
-                Text("Base").tag(ColonyPlan.Chain.base)
-                Text("Base Sepolia").tag(ColonyPlan.Chain.test)
-            }
-            Stepper(value: $worker.plan.freePerHour, in: 0...10_000) {
-                let value = Text(worker.plan.freePerHour == 0 ? "Off" : "Up to \(worker.plan.freePerHour.formatted()) per hour").monospacedDigit()
-                ViewThatFits(in: .horizontal) {
-                    LabeledContent("Free requests") { value }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Free requests")
-                        value.font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }.accessibilityIdentifier("colony.free")
-            note(worker.plan.freePerHour == 0 ? "Free requests are off — free pools need a limit > 0 to accept work. The worker takes one request at a time and resets on restart." : "The worker takes one request at a time. Limit resets on restart. Checks can still run.", warning: worker.plan.freePerHour == 0)
-            DisclosureGroup("Model revision") {
-                TextField("Pin", text: $worker.plan.pin, prompt: Text("owner/model@commit"), axis: .vertical)
-                    .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
-                if !worker.plan.trimmedPin.isEmpty, let prob = worker.plan.pinProblem { note(prob, warning: true) }
-                note("Only declare a revision you verified locally. Cloak cannot attest the model or device.")
-            }
-        }
-    }
-
     private func activity(_ session: ColonyWorker.Session) -> some View {
         Section(worker.active ? "Session" : "Last session") {
             let counts = "Channel \(session.metered.formatted()) · Free \(session.free.formatted()) · Checks \(session.checks.formatted())"
             ViewThatFits(in: .horizontal) {
-                LabeledContent("Request starts") { Text(verbatim: counts).monospacedDigit() }
+                LabeledContent("Requests served") { Text(verbatim: counts).monospacedDigit() }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Request starts")
+                    Text("Requests served")
                     Text(verbatim: counts).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            note("The worker reports starts only. It does not report completions, token counts or GPU usage.")
             DisclosureGroup("Activity") {
                 if session.events.isEmpty {
                     note("No events yet.")
@@ -249,7 +328,7 @@ struct AntseedColonySection: View {
     private func estimates(_ session: ColonyWorker.Session) -> some View {
         Section("Pool estimates") {
             AntseedKeyValueRow(title: worker.active ? "Source" : "Last pool", value: session.plan.pool, monospaced: true, ltr: true)
-            if let address = session.address {
+            if let address = session.address ?? worker.workerAddress {
                 LabeledContent("Worker") {
                     HStack(spacing: 4) {
                         Text(verbatim: ShieldedWalletAddress.short(address)).monospaced()
@@ -262,6 +341,9 @@ struct AntseedColonySection: View {
                     LabeledContent("7 days") { Text(verbatim: "\(AntseedFormat.groupDecimalString(report.week)) USDC").monospacedDigit() }
                     LabeledContent("All time") { Text(verbatim: "\(AntseedFormat.groupDecimalString(report.total)) USDC").monospacedDigit() }
                     LabeledContent("Total requests") { Text(verbatim: report.requests.formatted()).monospacedDigit() }
+                    if report.outputTokens > 0 {
+                        LabeledContent("Output tokens") { Text(verbatim: report.outputTokens.formatted()).monospacedDigit() }
+                    }
                     LabeledContent("Last report") { Text(report.readAt, format: .dateTime.month().day().hour().minute().second()).monospacedDigit() }
                 }
                 if let issue = worker.estimateProblem { note(issue, warning: true) }
@@ -276,14 +358,70 @@ struct AntseedColonySection: View {
                             .disabled(worker.cancellingReport).fixedSize().accessibilityIdentifier("colony.cancelReport")
                     }
                 } else if worker.canRequestEstimate {
-                    Button(worker.estimateProblem == nil ? "Get Report" : "Retry Report") { worker.refreshEstimate() }
+                    Button(worker.estimateProblem == nil ? "Refresh Report" : "Retry Report") { worker.refreshEstimate() }
                         .fixedSize().accessibilityIdentifier("colony.report")
                 }
-                if !worker.installed { note("Reinstall the worker to request a report.") }
-                note("Get Report signs a separate request with the worker key. Figures are pool estimates. Payout links, claims and verified balances are unavailable here.")
+                note("Figures are pool-reported estimates; claimable USDC settles on-chain in the verified pool contract.")
             } else {
-                note("The worker has not reported its address.")
+                note("Worker identity not initialized yet.")
             }
+        }
+    }
+
+    private var payoutSection: some View {
+        Section("Payout wallet link") {
+            if let linked = worker.linkedPayoutWallet {
+                LabeledContent("Linked payout wallet") {
+                    HStack(spacing: 4) {
+                        Text(verbatim: ShieldedWalletAddress.short(linked)).monospaced()
+                            .environment(\.layoutDirection, .leftToRight).tip(linked)
+                        CopyButton("Copy Payout Wallet", text: linked)
+                    }
+                }
+            }
+            TextField("Payout wallet (0x…)", text: $payoutWalletInput, prompt: Text("0x…"))
+                .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
+            HStack(spacing: 8) {
+                Button(worker.linkingPayout ? "Signing…" : "Sign Link Code") {
+                    Task { await worker.generatePayoutLink(wallet: payoutWalletInput) }
+                }
+                .disabled(worker.linkingPayout || payoutWalletInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .fixedSize().accessibilityIdentifier("colony.linkPayout")
+                if let link = worker.pendingPayoutLink {
+                    CopyButton("Copy antseed-link Code", text: link.code)
+                }
+            }
+            if let err = worker.payoutLinkError { note(err, warning: true) }
+            if let link = worker.pendingPayoutLink {
+                AntseedKeyValueRow(title: "Link code", value: link.code, monospaced: true, ltr: true)
+                note("Paste this code into the Antseed dashboard (Rewards → Link a Mac) to bind your payout wallet on Base.")
+            } else {
+                note("Requires Touch ID or your Mac password. Cloak only signs links for verified AntseedColonyPool contracts.")
+            }
+        }
+    }
+
+    private func openJoinFilePanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Antseed Colony Join File"
+        panel.message = "Cloak reads pool flags as plain text and never executes the .command script."
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.plainText, .shellScript, .data]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let text = try String(contentsOf: url, encoding: .utf8)
+            if let err = worker.importJoinCommand(text) {
+                joinImportMessage = err
+                joinImportIsError = true
+            } else {
+                joinImportMessage = "Imported pool settings from \(url.lastPathComponent). Click Inspect Pool Models to view accepted models."
+                joinImportIsError = false
+                worker.probePoolOffers()
+            }
+        } catch {
+            joinImportMessage = "Could not read \(url.lastPathComponent): \(error.localizedDescription)"
+            joinImportIsError = true
         }
     }
 
@@ -292,9 +430,7 @@ struct AntseedColonySection: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func cancelProbe() {
-        probe?.cancel(); probe = nil; probeResult = nil
-    }
+    private func cancelProbe() { probe?.cancel(); probe = nil; probeResult = nil }
 
     private func test(_ model: AntseedLocalModel) {
         guard let url = URL(string: model.baseURL) else { return }

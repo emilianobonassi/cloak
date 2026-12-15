@@ -33,6 +33,11 @@ public final class AntseedMode {
         public var releaseWorkLease: @MainActor @Sendable (UInt64) -> Void
 
         var colonyDirectories: [URL] = []
+        public var colonyCrypto: any ColonyCryptoClient = LiveColonyCryptoClient()
+        public var colonyTransport: any ColonyPoolTransport = URLSessionColonyTransport()
+        public var colonyInference: any ColonyLocalInferenceClient = LoopbackColonyInferenceClient()
+        public var colonyKeyLoader: (@Sendable (Bool) throws -> ColonyWorkerKeys)?
+        public var colonyChainFactory: (@Sendable ([URL]) -> ColonyChainClient)?
 
         public init(
             find: @escaping @Sendable () async throws(AntseedFailure) -> Antseed.Lookup,
@@ -139,7 +144,15 @@ public final class AntseedMode {
 
     public init(parts: Parts, colonyDefaults: UserDefaults? = nil) {
         self.parts = parts
-        colony = ColonyWorker(parts: parts, defaults: colonyDefaults)
+        colony = ColonyWorker(
+            parts: parts,
+            defaults: colonyDefaults,
+            crypto: parts.colonyCrypto,
+            transport: parts.colonyTransport,
+            inference: parts.colonyInference,
+            keyLoader: parts.colonyKeyLoader,
+            chainFactory: parts.colonyChainFactory
+        )
         adopt()
         if !procs.isEmpty, !parts.allowsCloud() || !parts.allowsServing() {
             Task { await enforce(allowsCloud: parts.allowsCloud(), allowsServing: parts.allowsServing()) }

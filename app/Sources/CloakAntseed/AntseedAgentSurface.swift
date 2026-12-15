@@ -118,6 +118,7 @@ public struct AntseedOperationalHealthDTO: Codable, Equatable, Sendable {
         case .connecting: "connecting"
         case .waiting: "waiting"
         case .sharing: "sharing"
+        case .paused: "paused"
         case .retrying: "retrying"
         case .stopping: "stopping"
         case .stopUnconfirmed: "stop_unconfirmed"

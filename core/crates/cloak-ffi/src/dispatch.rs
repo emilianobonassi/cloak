@@ -281,6 +281,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         }
         "orbio" => dispatch_orbio(op, params),
         "paranoid" => cloak_core::dispatch_paranoid_action(op, params).map_err(|(c, m)| FfiError::new(c, m)),
+        "colony_crypto" => dispatch_colony_crypto(op, params),
         "starfish" => dispatch_starfish(op, params),
         "seal" => dispatch_seal(op, params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
@@ -4435,5 +4436,51 @@ fn dispatch_zama(op: &str, params: Value) -> FfiResult {
                 .map_err(|(_st, code, msg)| FfiError::new(code, msg))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported zama op: {op}"))),
+    }
+}
+
+#[inline(never)]
+fn dispatch_colony_crypto(op: &str, params: Value) -> FfiResult {
+    use cloak_core::colony_crypto as cc;
+    let map_err = |e: cc::ColonyCryptoError| FfiError::new(e.code(), e.to_string());
+    match op {
+        "colony_crypto.generate_key" => val(cc::generate_worker_key()),
+        "colony_crypto.address_from_key" => {
+            let p = ffi_params!(params; private_key_hex: String);
+            Ok(json!({ "address": cc::address_from_private_key(&p.private_key_hex).map_err(map_err)? }))
+        }
+        "colony_crypto.keccak256" => {
+            let p = ffi_params!(params; data_base64: String);
+            let bytes = b64_decode(&p.data_base64)?;
+            Ok(json!({ "hashHex": cc::keccak256_hex(&bytes) }))
+        }
+        "colony_crypto.personal_sign" => {
+            let p = ffi_params!(params; private_key_hex: String, message: Option<String>, digest_hex: Option<String>);
+            let sig = match (p.message, p.digest_hex) {
+                (Some(msg), None) => cc::personal_sign_utf8(&p.private_key_hex, &msg).map_err(map_err)?,
+                (None, Some(dig)) => cc::personal_sign_digest_hex(&p.private_key_hex, &dig).map_err(map_err)?,
+                _ => return Err(FfiError::invalid("provide exactly one of message or digestHex")),
+            };
+            Ok(json!({ "signatureHex": sig }))
+        }
+        "colony_crypto.verify_buyer_binding" => {
+            let p = ffi_params!(params;
+                workers: Vec<String>, channel_hex: String, exp: u64,
+                ciphertext_base64: String, sig_hex: String, claimed_buyer: String
+            );
+            let ct = b64_decode(&p.ciphertext_base64)?;
+            val(cc::verify_buyer_binding(&p.workers, &p.channel_hex, p.exp, &ct, &p.sig_hex, &p.claimed_buyer))
+        }
+        "colony_crypto.verify_spending_auth" => {
+            let req: cc::SpendingAuthVerifyRequest = serde_json::from_value(params)
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            val(cc::verify_spending_auth(&req).map_err(map_err)?)
+        }
+        "colony_crypto.sign_payout_auth" => {
+            let req: cc::PayoutAuthSignRequest = serde_json::from_value(params)
+                .map_err(|e| FfiError::invalid(e.to_string()))?;
+            val(cc::sign_payout_authorization(&req).map_err(map_err)?)
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported colony_crypto op: {op}"))),
     }
 }

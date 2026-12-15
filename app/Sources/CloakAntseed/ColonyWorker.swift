@@ -1,11 +1,155 @@
+import CloakControl
 import Foundation
 import Observation
 import os
 
+// MARK: - Pool WebSocket Transport
+
+public protocol ColonyPoolConnection: AnyObject, Sendable {
+    func receive() async throws -> String
+    func send(_ text: String) async throws
+    func sendPing() async -> Bool
+    func close()
+}
+
+public protocol ColonyPoolTransport: Sendable {
+    func open(_ url: URL) -> any ColonyPoolConnection
+}
+
+/// Refuses HTTP redirects so a pool cannot bounce the worker to another endpoint.
+private final class ColonyRedirectRefusal: NSObject, URLSessionTaskDelegate, Sendable {
+    static let shared = ColonyRedirectRefusal()
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private final class URLSessionColonyConnection: ColonyPoolConnection, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+    init(task: URLSessionWebSocketTask) {
+        self.task = task
+        task.maximumMessageSize = 16 * 1024 * 1024
+        task.resume()
+    }
+    func receive() async throws -> String {
+        while true {
+            switch try await task.receive() {
+            case .string(let text): return text
+            case .data(let data): if let text = String(data: data, encoding: .utf8) { return text }
+            @unknown default: continue
+            }
+        }
+    }
+    func send(_ text: String) async throws { try await task.send(.string(text)) }
+    func sendPing() async -> Bool {
+        await withCheckedContinuation { cont in
+            task.sendPing { err in cont.resume(returning: err == nil) }
+        }
+    }
+    func close() { task.cancel(with: .goingAway, reason: nil) }
+}
+
+public struct URLSessionColonyTransport: ColonyPoolTransport {
+    private static let session = URLSession(configuration: .ephemeral, delegate: ColonyRedirectRefusal.shared, delegateQueue: nil)
+    public init() {}
+    public func open(_ url: URL) -> any ColonyPoolConnection {
+        URLSessionColonyConnection(task: Self.session.webSocketTask(with: url))
+    }
+}
+
+// MARK: - Loopback Inference Client
+
+public enum ColonyInferenceResult: Sendable {
+    case buffered(status: Int, body: Data, usageJSON: Data?, counts: ColonyUsageParser.Counts)
+    case streamed(status: Int, counts: ColonyUsageParser.Counts)
+}
+
+public protocol ColonyLocalInferenceClient: Sendable {
+    func complete(
+        baseURL: URL,
+        requestBody: Data,
+        stream: Bool,
+        onSSEEvent: @escaping @Sendable (_ eventLine: String, _ usageJSON: Data?) async throws -> Void
+    ) async throws -> ColonyInferenceResult
+}
+
+public struct LoopbackColonyInferenceClient: ColonyLocalInferenceClient {
+    private static let session = URLSession(configuration: .ephemeral, delegate: ColonyRedirectRefusal.shared, delegateQueue: nil)
+    public init() {}
+
+    public func complete(
+        baseURL: URL,
+        requestBody: Data,
+        stream: Bool,
+        onSSEEvent: @escaping @Sendable (_ eventLine: String, _ usageJSON: Data?) async throws -> Void
+    ) async throws -> ColonyInferenceResult {
+        guard let host = baseURL.host, ColonyPlan.isLoopbackHost(host), baseURL.scheme?.lowercased() == "http" else {
+            throw AntseedFailure("Invalid local model URL", detail: "Colony only forwards prompts to a loopback http:// server.")
+        }
+        let endpoint = baseURL.appending(path: "v1/chat/completions")
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 300
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.httpBody = requestBody
+
+        if !stream {
+            let (data, resp) = try await Self.session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 502
+            let (usageJSON, counts) = Self.extractUsage(from: data)
+            return .buffered(status: status, body: data, usageJSON: usageJSON, counts: counts)
+        }
+
+        let (bytes, resp) = try await Self.session.bytes(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 502
+        let contentType = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "content-type")?.lowercased() ?? ""
+        if status != 200 || !contentType.contains("text/event-stream") {
+            var buf = Data()
+            for try await b in bytes {
+                if buf.count < ColonyE2E.maxBufferedAnswerBytes + 1 { buf.append(b) }
+            }
+            let (usageJSON, counts) = Self.extractUsage(from: buf)
+            return .buffered(status: status, body: buf, usageJSON: usageJSON, counts: counts)
+        }
+
+        var latestCounts = ColonyUsageParser.Counts(prompt: 0, cached: 0, completion: 0)
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let payload = trimmed.dropFirst("data:".count).trimmingCharacters(in: .whitespaces)
+            if payload == "[DONE]" {
+                try await onSSEEvent("data: [DONE]", nil)
+                continue
+            }
+            var usageData: Data?
+            if let data = payload.data(using: .utf8) {
+                let (uData, parsed) = Self.extractUsage(from: data)
+                usageData = uData
+                if parsed.prompt > 0 || parsed.completion > 0 { latestCounts = parsed }
+            }
+            try await onSSEEvent("data: " + payload, usageData)
+        }
+        return .streamed(status: status, counts: latestCounts)
+    }
+
+    private static func extractUsage(from data: Data) -> (Data?, ColonyUsageParser.Counts) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let u = obj["usage"] as? [String: Any] else {
+            return (nil, ColonyUsageParser.Counts(prompt: 0, cached: 0, completion: 0))
+        }
+        let uData = try? JSONSerialization.data(withJSONObject: u)
+        return (uData, ColonyUsageParser.counts(u))
+    }
+}
+
+// MARK: - Native Zero-App Colony Worker
+
 @MainActor @Observable
 public final class ColonyWorker {
     public enum Phase: Equatable {
-        case idle, starting, connecting, waiting, sharing, retrying, stopping, stopUnconfirmed, stopped, failed
+        case idle, starting, connecting, waiting, sharing, paused, retrying, stopping, stopUnconfirmed, stopped, failed
     }
     public struct Event: Identifiable {
         public let id = UUID(), date = Date()
@@ -13,54 +157,100 @@ public final class ColonyWorker {
     }
     public struct Session {
         public let plan: ColonyPlan, model: AntseedLocalModel
-        public fileprivate(set) var address: String?, share: String?
+        public fileprivate(set) var address: String?, share: String?, poolSeller: String?
         public fileprivate(set) var checks = 0, free = 0, metered = 0
         public fileprivate(set) var events: [Event] = []
     }
 
     private static let savedPlan = "antseed.colony.plan", savedProcess = "antseed.colony.process"
-    private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "antseed")
+    private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "antseed.colony")
     private let parts: AntseedMode.Parts
     private let defaults: UserDefaults?
-    private var tool: Antseed.Tool?
-    private var process: AntseedProcess?
-    private var identityFile: WorkerIdentityFile?
+    private let crypto: any ColonyCryptoClient
+    private let transport: any ColonyPoolTransport
+    private let inference: any ColonyLocalInferenceClient
+    private let keyLoader: @Sendable (Bool) throws -> ColonyWorkerKeys
+    private let chainFactory: @Sendable ([URL]) -> ColonyChainClient
+
+    private var legacyProcess: AntseedProcess?
+    private var keys: ColonyWorkerKeys?
+    private var connection: (any ColonyPoolConnection)?
+    private var connectionGeneration: UInt64 = 0
+    private var userPaused = false
+    private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var statsPollTask: Task<Void, Never>?
+    private var poolCodeTask: Task<Void, Never>?
+    private var poolProbeTask: Task<Void, Never>?
+    private var activeRequests: [String: Task<Void, Never>] = [:]
+    private var sentOutput = Set<String>()
+    private var startedStreams = Set<String>()
+    private var backoffSeconds: UInt64 = 1
+    private var lastHeard = Date.distantPast
     private var launch: Task<Void, Never>?
     private var inquiry: Task<Void, Never>?
+    private var stopping: Task<Void, Never>?
     private var activeWorkLeaseId: UInt64?
 
-    private func releaseWorkLeaseIfHeld(expectedLeaseId: UInt64? = nil) {
-        guard let leaseId = activeWorkLeaseId else { return }
-        if let expectedLeaseId, expectedLeaseId != leaseId { return }
-        activeWorkLeaseId = nil
-        parts.releaseWorkLease(leaseId)
-    }
-    private var stopping: Task<Void, Never>?
+    @ObservationIgnored private let gate = ColonyRequestGate()
+    @ObservationIgnored private let ledger: ColonyPaymentLedger
+    @ObservationIgnored private var prices: [String: ColonyServicePrice] = [:]
+    @ObservationIgnored private var trustedChainId: UInt64?
+    @ObservationIgnored private var trustedChannels: String?
+    @ObservationIgnored private var channelDeposits: [String: UInt64] = [:]
 
     public var plan: ColonyPlan
     public private(set) var installation: AntseedFailure?
     public private(set) var checking = false
     public private(set) var phase = Phase.idle
     public private(set) var message: String?
-    public private(set) var poolContractUnverified = false
+    public private(set) var poolCodeVerdict: ColonyPoolCodeVerdict?
+    public var poolContractUnverified: Bool { poolCodeVerdict?.isUnverifiedWarning ?? false }
+    public private(set) var poolOffers: [ColonyOffer] = []
+    public private(set) var poolIsFreePool = false
+    public private(set) var probingPool = false
+    public private(set) var probePoolError: String?
+    public private(set) var protection: ColonyProtectionStatus?
+    public private(set) var workerAddress: String?
+    public private(set) var linkedPayoutWallet: String?
+    public private(set) var pendingPayoutLink: ColonyPayoutLink?
+    public private(set) var payoutLinkError: String?
+    public private(set) var linkingPayout = false
     public private(set) var session: Session?
     public private(set) var estimate: ColonyEstimate?
     public private(set) var estimateProblem: String?
     public var reading: Bool { inquiry != nil }
     public private(set) var cancellingReport = false
-    public var active: Bool { launch != nil || process != nil || stopping != nil }
-    public var installed: Bool { tool != nil }
+    public var active: Bool { launch != nil || connection != nil || reconnectTask != nil || legacyProcess != nil || stopping != nil }
+    /// Always true when worker key is ready: built natively into Cloak.app (zero external app / Node.js).
+    public var installed: Bool { installation == nil }
 
-    init(parts: AntseedMode.Parts, defaults: UserDefaults?) {
+    init(
+        parts: AntseedMode.Parts,
+        defaults: UserDefaults?,
+        crypto: any ColonyCryptoClient = LiveColonyCryptoClient(),
+        transport: any ColonyPoolTransport = URLSessionColonyTransport(),
+        inference: any ColonyLocalInferenceClient = LoopbackColonyInferenceClient(),
+        keyLoader: (@Sendable (Bool) throws -> ColonyWorkerKeys)? = nil,
+        chainFactory: (@Sendable ([URL]) -> ColonyChainClient)? = nil
+    ) {
         self.parts = parts
         self.defaults = defaults
+        self.crypto = crypto
+        self.transport = transport
+        self.inference = inference
+        self.keyLoader = keyLoader ?? { signed in try ColonyWorkerKeys.loadOrCreate(signed: signed, crypto: crypto) }
+        self.chainFactory = chainFactory ?? { urls in ColonyChainClient(rpcURLs: urls, timeout: 4, crypto: crypto) }
+        self.ledger = ColonyPaymentLedger(file: defaults != nil ? Self.defaultLedgerURL() : nil)
         plan = defaults?.data(forKey: Self.savedPlan).flatMap { try? JSONDecoder().decode(ColonyPlan.self, from: $0) } ?? ColonyPlan()
+
+        // Reap any legacy Node worker process left from an older Cloak version.
         if let data = defaults?.data(forKey: Self.savedProcess),
            let saved = try? JSONDecoder().decode(AntseedProcess.self, from: data), parts.isAlive(saved) {
-            // We lost the output stream. Stop this exact child instead of guessing its pool state.
-            process = saved
+            legacyProcess = saved
             phase = .stopUnconfirmed
-            Task { await stop(reason: "Cloak reopened. Review your setup to share again.") }
+            Task { await stop(reason: "Stopped legacy external worker from a previous Cloak version.") }
         } else {
             defaults?.removeObject(forKey: Self.savedProcess)
         }
@@ -68,116 +258,227 @@ public final class ColonyWorker {
 
     public static func needsRecovery(in defaults: UserDefaults) -> Bool { defaults.data(forKey: savedProcess) != nil }
 
+    private static func defaultLedgerURL() -> URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appending(path: "RegentsCloak/colony/payments.json")
+    }
+
+    private func releaseWorkLeaseIfHeld(expectedLeaseId: UInt64? = nil) {
+        guard let leaseId = activeWorkLeaseId else { return }
+        if let expectedLeaseId, expectedLeaseId != leaseId { return }
+        activeWorkLeaseId = nil
+        parts.releaseWorkLease(leaseId)
+    }
+
+    /// Initializes or verifies the built-in Colony worker identity (zero external binary checks).
     public func checkInstallation() async {
         guard !checking else { return }
         checking = true
         defer { checking = false }
+        _ = ensureKeysReady()
+    }
+
+    @discardableResult
+    private func ensureKeysReady() -> ColonyWorkerKeys? {
+        if let keys { return keys }
+        let id = ColonyAttestation.codeIdentity()
         do {
-            let found = try await Antseed.colonyTool(in: parts.colonyDirectories)
-            if !Task.isCancelled { tool = found; installation = nil }
+            let loaded = try keyLoader(id.teamId != nil)
+            self.keys = loaded
+            self.workerAddress = loaded.address
+            self.protection = ColonyAttestation.inspectProtection(keyAppBound: loaded.appBound, engineConfidential: false)
+            self.installation = nil
+            return loaded
         } catch {
-            logger.error("colony tool check failed: \(String(describing: error), privacy: .public)")
-            if !Task.isCancelled { tool = nil; installation = error }
+            self.installation = AntseedFailure("Keychain unavailable", detail: error.localizedDescription)
+            return nil
         }
+    }
+
+    /// Imports validated pool settings from an Antseed `.command` Join file without running shell commands.
+    @discardableResult
+    public func importJoinCommand(_ text: String) -> String? {
+        switch ColonyPlan.parseJoinCommand(text) {
+        case .failure(let err):
+            return err.localizedDescription
+        case .success(let imported):
+            if let pool = imported.pool { plan.pool = pool }
+            if let svc = imported.service { plan.service = svc }
+            if let pin = imported.pin { plan.pin = pin }
+            if let rpc = imported.rpcURL { plan.customRPC = rpc }
+            if let ch = imported.channelsOverride { plan.channelsOverride = ch }
+            if let chain = imported.chain { plan.chain = chain }
+            if let free = imported.freePerHour { plan.freePerHour = free }
+            defaults?.set(try? JSONEncoder().encode(plan.trimmed()), forKey: Self.savedPlan)
+            return nil
+        }
+    }
+
+    public func applyOffer(_ offer: ColonyOffer) {
+        plan.service = offer.service
+        plan.pin = offer.model
+        defaults?.set(try? JSONEncoder().encode(plan.trimmed()), forKey: Self.savedPlan)
+    }
+
+    /// Briefly connects with `services: []` to inspect which pinned models and pricing the pool advertises.
+    public func probePoolOffers() {
+        guard !active, !probingPool, plan.poolProblem == nil,
+              parts.allowsCloud(), parts.allowsServing(),
+              let url = URL(string: plan.trimmedPool),
+              let workerKeys = ensureKeysReady() else { return }
+        probingPool = true
+        probePoolError = nil
+        poolProbeTask?.cancel()
+        poolProbeTask = Task { [weak self] in
+            defer { self?.probingPool = false; self?.poolProbeTask = nil }
+            guard let self else { return }
+            let conn = self.transport.open(url)
+            defer { conn.close() }
+            do {
+                let challengeText = try await conn.receive()
+                guard let cData = challengeText.data(using: .utf8),
+                      let cFrame = try? JSONSerialization.jsonObject(with: cData) as? [String: Any],
+                      cFrame["t"] as? String == "challenge",
+                      let pool = cFrame["pool"] as? String,
+                      let nonce = cFrame["nonce"] as? String,
+                      let seller = cFrame["seller"] as? String else {
+                    self.probePoolError = "Pool did not return a valid handshake challenge."
+                    return
+                }
+                let hello = try self.buildHelloFrame(
+                    pool: pool, nonce: nonce, seller: seller,
+                    services: [], pin: "", serveFree: false, keys: workerKeys
+                )
+                guard let encoded = self.encodeJSON(hello) else { return }
+                try await conn.send(encoded)
+                let welcomeText = try await conn.receive()
+                guard !Task.isCancelled,
+                      let wData = welcomeText.data(using: .utf8),
+                      let wFrame = try? JSONSerialization.jsonObject(with: wData) as? [String: Any],
+                      wFrame["t"] as? String == "welcome" else {
+                    self.probePoolError = "Pool did not return a welcome catalog."
+                    return
+                }
+                let pins = wFrame["models"] as? [String: String] ?? [:]
+                let rawPrices = ((wFrame["prices"] as? [String: Any]) ?? [:]).compactMapValues(ColonyServicePrice.init)
+                self.poolOffers = ColonyOffer.offers(from: pins)
+                self.poolIsFreePool = !rawPrices.isEmpty && rawPrices.values.allSatisfy { !$0.isChargeable }
+                if self.poolIsFreePool && self.plan.freePerHour == 0 {
+                    self.plan.freePerHour = 120
+                }
+            } catch {
+                if !Task.isCancelled { self.probePoolError = "Could not inspect pool: \(error.localizedDescription)" }
+            }
+        }
+    }
+
+    public func cancelPoolProbe() {
+        poolProbeTask?.cancel()
+        poolProbeTask = nil
+        probingPool = false
     }
 
     public func readiness(model: AntseedLocalModel?) -> String? {
         if !parts.allowsCloud() || !parts.allowsServing() { return "Choose All modes in Settings to share." }
-        if checking { return "Checking the worker…" }
-        if !installed { return "Install the pool worker and check again." }
+        if checking { return "Preparing built-in Colony identity…" }
+        if let issue = installation { return issue.detail ?? issue.words }
         return plan.problem(model: model)
     }
 
     public func start(model: AntseedLocalModel) {
         guard !active, readiness(model: model) == nil else { return }
         cancelEstimate()
-        let rawPlan = plan
-        let selection = rawPlan.trimmed()
+        cancelPoolProbe()
+        let selection = plan.trimmed()
         plan = selection
-        phase = .starting; message = nil; poolContractUnverified = false
+        phase = .starting
+        userPaused = false
+        message = nil
+        poolCodeVerdict = nil
+        poolIsFreePool = false
+        linkedPayoutWallet = nil
+        payoutLinkError = nil
+
         launch = Task {
             defer { launch = nil }
             await inquiry?.value
             guard !Task.isCancelled else { return }
+            guard let workerKeys = ensureKeysReady() else {
+                fail(installation?.detail ?? "Could not initialize built-in Colony worker key.")
+                return
+            }
             let leaseId: UInt64
             switch await parts.acquireWorkLease(4 * 1_073_741_824) {
             case .success(let id):
-                if Task.isCancelled {
-                    parts.releaseWorkLease(id)
-                    return
-                }
+                if Task.isCancelled { parts.releaseWorkLease(id); return }
                 activeWorkLeaseId = id
                 leaseId = id
             case .failure(let denial):
                 fail(denial.message)
                 return
             }
-            await checkInstallation()
-            guard !Task.isCancelled else {
-                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
-                return
-            }
-            guard let tool else {
-                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
-                fail("Check the worker installation and try again.")
-                return
-            }
             let models = await parts.localModels()
-            guard !Task.isCancelled else {
-                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
-                return
-            }
-            guard parts.allowsCloud(), parts.allowsServing(), selection == plan.trimmed(),
-                  models.contains(model) else {
+            guard !Task.isCancelled else { releaseWorkLeaseIfHeld(expectedLeaseId: leaseId); return }
+            guard parts.allowsCloud(), parts.allowsServing(), selection == plan.trimmed(), models.contains(model) else {
                 releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 fail("Setup changed. Refresh your models and check your privacy mode.")
                 return
             }
-            let (lines, sink) = AsyncStream.makeStream(of: String.self)
-            do {
-                let child = try parts.startNode(tool, selection.arguments(model), [:],
-                                                { sink.yield($0) }, { _ in sink.finish() })
-                process = child
-                defaults?.set(try? JSONEncoder().encode(child), forKey: Self.savedProcess)
-                defaults?.set(try? JSONEncoder().encode(selection), forKey: Self.savedPlan)
-                identityFile = nil
-                session = Session(plan: selection, model: model)
-                estimate = nil; estimateProblem = nil
-                phase = .connecting
-                record("Worker launched. Waiting for the pool.")
-                Task {
-                    for await line in lines {
-                        guard process == child else { return }
-                        if phase != .stopping && phase != .stopUnconfirmed { await receive(line) }
-                    }
-                    if process == child { reap() }
-                }
-            } catch {
-                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
-                logger.error("colony worker start failed: \(String(describing: error), privacy: .public)")
-                fail("The worker could not start. Check its installation and model server.")
-            }
+            defaults?.set(try? JSONEncoder().encode(selection), forKey: Self.savedPlan)
+            gate.reset()
+            prices = [:]
+            trustedChainId = nil
+            trustedChannels = nil
+            channelDeposits = [:]
+            session = Session(plan: selection, model: model, address: workerKeys.address)
+            estimate = nil
+            estimateProblem = nil
+            backoffSeconds = 1
+            record("Built-in Colony worker ready (\(workerKeys.address.prefix(10))…). Connecting to pool.")
+            openPoolSocket()
         }
     }
 
+    public func pause() {
+        guard phase == .sharing, let conn = connection else { return }
+        userPaused = true
+        phase = .paused
+        record("Paused sharing (withdrew service from pool without disconnecting).")
+        let frame = encodeJSON(["t": "services", "services": [String]()])
+        Task { if let frame { try? await conn.send(frame) } }
+    }
+
+    public func resume() {
+        guard phase == .paused, let conn = connection, let session else { return }
+        userPaused = false
+        phase = .sharing
+        record("Resumed sharing \(session.plan.service).")
+        var payload: [String: Any] = ["t": "services", "services": [session.plan.service]]
+        if !session.plan.pin.isEmpty { payload["models"] = [session.plan.service: session.plan.pin] }
+        let frame = encodeJSON(payload)
+        Task { if let frame { try? await conn.send(frame) } }
+    }
+
     public func reap() {
-        guard let process, !parts.isAlive(process) else { return }
-        self.process = nil
+        guard let legacy = legacyProcess, !parts.isAlive(legacy) else { return }
+        legacyProcess = nil
         releaseWorkLeaseIfHeld()
         defaults?.removeObject(forKey: Self.savedProcess)
         if phase == .stopping || phase == .stopUnconfirmed {
             if phase == .stopUnconfirmed { message = nil }
-            phase = .stopped; record("Worker stopped.")
-        } else {
-            fail("The worker exited. Check the pool address, service and model server, then retry.")
+            phase = .stopped
+            record("Legacy worker stopped.")
         }
     }
 
     public func stop(reason: String? = nil) async {
         let pending = inquiry
         cancelEstimate()
+        cancelPoolProbe()
         if active && stopping == nil {
-            phase = .stopping; message = reason
+            phase = .stopping
+            userPaused = false
+            message = reason
             launch?.cancel()
             stopping = Task {
                 defer { stopping = nil }
@@ -188,14 +489,12 @@ public final class ColonyWorker {
         await pending?.value
     }
 
-    /// Stops Colony worker and returns `true` ONLY when no child process remains alive and the
-    /// MemoryGovernor lease has been released; returns `false` on `.stopUnconfirmed` while preserving reservation.
+    /// Stops Colony worker and returns `true` ONLY when every active inference request, WebSocket,
+    /// and any legacy child process have cleanly terminated and the MemoryGovernor lease is released.
     public func stopAndConfirm(reason: String? = nil, expectedLeaseId: UInt64? = nil) async -> Bool {
         await stop(reason: reason)
-        if let child = process, parts.isAlive(child) {
-            return false
-        }
-        if process == nil && !active {
+        if let legacy = legacyProcess, parts.isAlive(legacy) { return false }
+        if !active && activeRequests.isEmpty && connection == nil {
             releaseWorkLeaseIfHeld(expectedLeaseId: expectedLeaseId)
             return true
         }
@@ -204,105 +503,620 @@ public final class ColonyWorker {
 
     private func finishStop() async {
         await launch?.value
-        if let child = process {
-            await parts.stop(child, .seconds(3))
-            guard process == child else { return }
+        if let legacy = legacyProcess {
+            await parts.stop(legacy, .seconds(3))
+            guard legacyProcess == legacy else { return }
             reap()
-            if process != nil {
+            if legacyProcess != nil {
                 phase = .stopUnconfirmed
-                message = "The worker is still running. Retry Stop before leaving Cloak."
+                message = "The legacy worker is still running. Retry Stop before leaving Cloak."
+                return
+            }
+        }
+
+        if let conn = connection, let withdraw = encodeJSON(["t": "services", "services": [String]()]) {
+            try? await conn.send(withdraw)
+        }
+        await teardownConnectionAndDrainRequests()
+        releaseWorkLeaseIfHeld()
+        phase = .stopped
+        record("Worker stopped.")
+    }
+
+    private func teardownConnectionAndDrainRequests() async {
+        connectionGeneration &+= 1
+        reconnectTask?.cancel(); reconnectTask = nil
+        pingTask?.cancel(); pingTask = nil
+        statsPollTask?.cancel(); statsPollTask = nil
+        poolCodeTask?.cancel(); poolCodeTask = nil
+        receiveTask?.cancel(); receiveTask = nil
+
+        let inFlight = Array(activeRequests.values)
+        for t in inFlight { t.cancel() }
+        for t in inFlight { await t.value }
+        activeRequests.removeAll()
+        sentOutput.removeAll()
+        startedStreams.removeAll()
+        ledger.connectionEnded()
+        gate.reset()
+
+        let oldConn = connection
+        connection = nil
+        oldConn?.close()
+    }
+
+    // MARK: - WebSocket Loop
+
+    private func openPoolSocket() {
+        guard let session, let url = URL(string: session.plan.pool) else {
+            fail("Invalid pool URL.")
+            return
+        }
+        reconnectTask?.cancel(); reconnectTask = nil
+        pingTask?.cancel(); pingTask = nil
+        statsPollTask?.cancel(); statsPollTask = nil
+        receiveTask?.cancel(); receiveTask = nil
+        connection?.close()
+
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
+        let conn = transport.open(url)
+        connection = conn
+        lastHeard = .now
+        if phase != .retrying { phase = .connecting }
+
+        receiveTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let text = try await conn.receive()
+                    guard let self, self.connectionGeneration == gen else { return }
+                    self.lastHeard = .now
+                    await self.handleFrame(text, connection: conn, generation: gen)
+                } catch {
+                    guard let self, self.connectionGeneration == gen else { return }
+                    if self.phase != .stopping && self.phase != .stopped {
+                        self.scheduleReconnect(reason: "Connection lost. Retrying…")
+                    }
+                    return
+                }
+            }
+        }
+
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, self.connectionGeneration == gen, self.connection === conn else { return }
+                if Date().timeIntervalSince(self.lastHeard) >= 45 {
+                    self.scheduleReconnect(reason: "Pool silent for 45s. Reconnecting…")
+                    return
+                }
+                if await conn.sendPing(), self.connectionGeneration == gen {
+                    self.lastHeard = .now
+                }
+            }
+        }
+    }
+
+    private func scheduleReconnect(reason: String) {
+        guard phase != .stopping && phase != .stopped else { return }
+        connectionGeneration &+= 1
+        pingTask?.cancel(); pingTask = nil
+        statsPollTask?.cancel(); statsPollTask = nil
+        receiveTask?.cancel(); receiveTask = nil
+        for t in activeRequests.values { t.cancel() }
+        activeRequests.removeAll()
+        sentOutput.removeAll()
+        startedStreams.removeAll()
+        ledger.connectionEnded()
+        gate.reset()
+        connection?.close()
+        connection = nil
+
+        session?.share = nil
+        phase = .retrying
+        record(reason)
+        let delay = backoffSeconds
+        backoffSeconds = min(backoffSeconds * 2, 60)
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self, self.phase == .retrying else { return }
+            self.reconnectTask = nil
+            self.openPoolSocket()
+        }
+    }
+
+    private func send(_ frame: [String: Any], on conn: any ColonyPoolConnection, generation: UInt64) async -> Bool {
+        guard !Task.isCancelled, connectionGeneration == generation, connection === conn,
+              let text = encodeJSON(frame) else { return false }
+        do {
+            try await conn.send(text)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    // MARK: - Protocol Handling
+
+    private func buildHelloFrame(
+        pool: String, nonce: String, seller: String, services: [String],
+        pin: String, serveFree: Bool, keys workerKeys: ColonyWorkerKeys
+    ) throws -> [String: Any] {
+        let report = ColonyAttestation.inspectProtection(keyAppBound: workerKeys.appBound, engineConfidential: false)
+        protection = report
+        let authSig = try crypto.personalSignUTF8(
+            privateKeyHex: workerKeys.privateKeyHex,
+            message: ColonyE2E.workerAuthMessage(pool: pool, nonce: nonce)
+        )
+        let expires = Int(Date().timeIntervalSince1970) + 24 * 3600
+        let certSig = try crypto.personalSignUTF8(
+            privateKeyHex: workerKeys.privateKeyHex,
+            message: ColonyE2E.keyCertificateMessage(
+                pool: seller,
+                keyHex: workerKeys.encryptionKeyHex,
+                expires: expires,
+                attestationKeyHex: workerKeys.attestationKeyHex
+            )
+        )
+        let attestation = try ColonyAttestation.attest(
+            report, nonce: nonce, worker: workerKeys.address,
+            keyHex: workerKeys.encryptionKeyHex, signer: workerKeys.attestation
+        )
+        var hello: [String: Any] = [
+            "t": "hello",
+            "address": workerKeys.address,
+            "signature": authSig,
+            "services": services,
+            "maxConcurrency": ColonyRequestGate.maxConcurrency,
+            "serveFree": serveFree,
+            "encryption": [
+                "key": workerKeys.encryptionKeyHex,
+                "expires": expires,
+                "certificate": certSig,
+                "attestationKey": workerKeys.attestationKeyHex,
+            ],
+            "attestation": attestation,
+            "agent": "regents-cloak/0.11",
+        ]
+        if let first = services.first, !pin.isEmpty {
+            hello["models"] = [first: pin]
+        }
+        return hello
+    }
+
+    private func handleFrame(_ text: String, connection conn: any ColonyPoolConnection, generation gen: UInt64) async {
+        guard let data = text.data(using: .utf8),
+              let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = frame["t"] as? String else { return }
+
+        switch type {
+        case "challenge":
+            guard let pool = frame["pool"] as? String,
+                  let nonce = frame["nonce"] as? String,
+                  let seller = frame["seller"] as? String,
+                  let session, let workerKeys = keys else { return }
+            phase = .waiting
+            self.session?.poolSeller = seller
+            startPoolCodeVerification(poolSeller: seller, rpcs: session.plan.resolvedRPCURLs)
+            do {
+                let offered = userPaused ? [] : [session.plan.service]
+                let hello = try buildHelloFrame(
+                    pool: pool, nonce: nonce, seller: seller,
+                    services: offered, pin: session.plan.pin,
+                    serveFree: session.plan.freePerHour > 0, keys: workerKeys
+                )
+                _ = await send(hello, on: conn, generation: gen)
+            } catch {
+                await stop(reason: "Could not sign pool handshake: \(error.localizedDescription)")
+            }
+
+        case "welcome":
+            guard let session else { return }
+            backoffSeconds = 1
+            let accepted = frame["accepted"] as? [String] ?? []
+            let rejected = frame["rejected"] as? [String] ?? []
+            let bps = frame["workerShareBps"] as? Int ?? 0
+            prices = ((frame["prices"] as? [String: Any]) ?? [:]).compactMapValues(ColonyServicePrice.init)
+            if let pins = frame["models"] as? [String: String] {
+                poolOffers = ColonyOffer.offers(from: pins)
+            }
+            let servicePrice = prices[session.plan.service]
+            poolIsFreePool = servicePrice.map { !$0.isChargeable } ?? false
+            if !userPaused && (rejected.contains(session.plan.service) || (!accepted.isEmpty && !accepted.contains(session.plan.service))) {
+                await stop(reason: "Pool declined \(session.plan.service). Confirm the service name, model revision, and free request limit.")
+                return
+            }
+            let pct = Double(bps) / 100.0
+            let shareText = pct.truncatingRemainder(dividingBy: 1) == 0 ? String(Int(pct)) : String(format: "%.2f", pct)
+            let wasSharing = phase == .sharing
+            self.session?.share = shareText
+            phase = userPaused ? .paused : .sharing
+            if poolIsFreePool && session.plan.freePerHour == 0 {
+                message = "This pool prices \(session.plan.service) at $0 (Free pool), while Free requests is 0/hr. Stop, raise Free requests above 0, and restart to serve buyer traffic."
+            }
+            if !wasSharing { record("Joined pool (\(shareText)% share) · E2EE v3 active.") }
+            _ = await send(["t": "stats-request", "id": UUID().uuidString], on: conn, generation: gen)
+            startStatsPolling(connection: conn, generation: gen)
+
+        case "request":
+            guard let id = frame["id"] as? String else { return }
+            if ledger.awaitingDelivery(id) {
+                _ = await send(["t": "response-error", "id": id, "message": "Duplicate request id"], on: conn, generation: gen)
+                return
+            }
+            if let refusal = gate.reserve(id) {
+                _ = await send(["t": "response-error", "id": id, "message": refusal], on: conn, generation: gen)
+                return
+            }
+            activeRequests[id] = Task { [weak self] in
+                guard let self else { return }
+                await self.serveRequest(frame, id: id, connection: conn, generation: gen)
+                self.gate.release(id)
+                self.activeRequests.removeValue(forKey: id)
+            }
+
+        case "attest":
+            guard let nonce = frame["nonce"] as? String, let workerKeys = keys else { return }
+            let report = ColonyAttestation.inspectProtection(keyAppBound: workerKeys.appBound, engineConfidential: false)
+            protection = report
+            if let att = try? ColonyAttestation.attest(
+                report, nonce: nonce, worker: workerKeys.address, keyHex: workerKeys.encryptionKeyHex, signer: workerKeys.attestation
+            ) {
+                _ = await send(["t": "attestation", "attestation": att], on: conn, generation: gen)
+            }
+
+        case "cancel":
+            if let id = frame["id"] as? String {
+                activeRequests.removeValue(forKey: id)?.cancel()
+                ledger.cancelled(id)
+            }
+
+        case "delivered":
+            if let id = frame["id"] as? String {
+                ledger.delivered(id, running: activeRequests[id] != nil)
+            }
+
+        case "stats":
+            if let raw = frame["stats"] as? [String: Any], let report = ColonyEstimate(poolStats: raw) {
+                estimate = report
+                estimateProblem = nil
+            }
+
+        case "error":
+            let msg = frame["message"] as? String ?? "Pool reported an error."
+            await stop(reason: "Pool error: \(msg)")
+
+        default:
+            break
+        }
+    }
+
+    private func startPoolCodeVerification(poolSeller: String, rpcs: [URL]) {
+        poolCodeTask?.cancel()
+        poolCodeVerdict = .checking
+        let chain = chainFactory(rpcs)
+        let workerAddr = workerAddress
+        poolCodeTask = Task { [weak self] in
+            let verdict = await chain.poolCodeVerdict(pool: poolSeller)
+            guard !Task.isCancelled, let self, self.session?.poolSeller?.lowercased() == poolSeller.lowercased() else { return }
+            self.poolCodeVerdict = verdict
+            if verdict == .verified, let workerAddr, let payout = try? await chain.payoutOf(worker: workerAddr, pool: poolSeller) {
+                self.linkedPayoutWallet = payout
+            } else if verdict.isUnverifiedWarning {
+                self.record(verdict == .noContract ? "Pool has no contract (Free / direct seller mode)." : "Pool contract unverified.")
+            }
+        }
+    }
+
+    private func startStatsPolling(connection conn: any ColonyPoolConnection, generation gen: UInt64) {
+        statsPollTask?.cancel()
+        statsPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard let self, self.connectionGeneration == gen, self.connection === conn else { return }
+                _ = await self.send(["t": "stats-request", "id": UUID().uuidString], on: conn, generation: gen)
+            }
+        }
+    }
+
+    // MARK: - Encrypted Request Serving
+
+    private func serveRequest(
+        _ frame: [String: Any], id: String, connection conn: any ColonyPoolConnection, generation gen: UInt64
+    ) async {
+        func failReq(_ msg: String) async {
+            _ = await send(["t": "response-error", "id": id, "message": msg], on: conn, generation: gen)
+        }
+        guard frame["method"] as? String == ColonyE2E.routeMethod,
+              frame["path"] as? String == ColonyE2E.routePath,
+              let bodyB64 = frame["body"] as? String,
+              let body = Data(base64Encoded: bodyB64) else {
+            await failReq("Unsupported route"); return
+        }
+        guard ColonyE2E.isSealed(body) else { await failReq(ColonyE2E.Failure.notEncrypted.localizedDescription); return }
+        guard let session, let workerKeys = keys, phase == .sharing else {
+            await failReq("Worker is not currently sharing"); return
+        }
+
+        let sealed: ColonyE2E.SealedRequest
+        do {
+            sealed = try ColonyE2E.inspectRequest(body, workerAddress: workerKeys.address, crypto: crypto)
+        } catch {
+            await failReq(error.localizedDescription); return
+        }
+        guard sealed.model == session.plan.service else {
+            await failReq("Not serving \(sealed.model)"); return
+        }
+
+        let isCheck = frame["check"] as? Bool == true
+        var owed: (channel: String, price: ColonyServicePrice)?
+        var answered: ColonyUsageParser.Counts?
+        defer {
+            let hadOutput = sentOutput.remove(id) != nil
+            startedStreams.remove(id)
+            if let owed {
+                if let answered, !Task.isCancelled {
+                    let cost = owed.price.costUnits(promptTokens: answered.prompt, cachedTokens: answered.cached, completionTokens: answered.completion)
+                    ledger.sent(id, channel: owed.channel, cost: cost)
+                } else if answered != nil || hadOutput {
+                    ledger.interrupted(channel: owed.channel)
+                } else {
+                    ledger.released(channel: owed.channel)
+                }
+            }
+            ledger.finished(id)
+        }
+
+        var checkMaxTokens: Int?
+        if let nonChannel = gate.admitNonChannel(
+            buyer: sealed.buyer, channel: sealed.channel, poolCheck: isCheck,
+            bodyBytes: sealed.bodyBytes, price: prices[sealed.model], freePerHour: session.plan.freePerHour
+        ) {
+            switch nonChannel {
+            case .check(let maxTok):
+                checkMaxTokens = maxTok
+                self.session?.checks += 1
+                record("Serving encrypted pool check.")
+            case .free:
+                guard let binding = sealed.bindingHex, let exp = sealed.expires else {
+                    await failReq("Free requests must be signed by the buyer"); return
+                }
+                if let dup = gate.claimOnce(bindingHex: binding, expires: Date(timeIntervalSince1970: TimeInterval(exp))) {
+                    await failReq(dup); return
+                }
+                self.session?.free += 1
+                record("Serving encrypted free request.")
+            case .refused(let reason):
+                await failReq(reason); return
+            case .full:
+                break
             }
         } else {
-            releaseWorkLeaseIfHeld()
-            phase = .stopped
+            guard let channel = sealed.channel, let buyer = sealed.buyer,
+                  let binding = sealed.bindingHex, let exp = sealed.expires,
+                  let price = prices[sealed.model], price.isChargeable,
+                  let poolSeller = session.poolSeller else {
+                await failReq("Missing price, channel, or pool seller for paid request"); return
+            }
+            // Wait briefly for in-flight pool contract verification if still checking.
+            if poolCodeVerdict == .checking, let codeTask = poolCodeTask {
+                await codeTask.value
+            }
+            let chain = chainFactory(session.plan.resolvedRPCURLs)
+            do {
+                if trustedChannels == nil || trustedChainId == nil {
+                    let cid = try await chain.chainId()
+                    guard let chAddr = ColonyContractConfig.trustedChannels(chainId: cid, override: session.plan.channelsOverride) else {
+                        await failReq("No trusted AntseedChannels contract for chain \(cid)"); return
+                    }
+                    trustedChainId = cid
+                    trustedChannels = chAddr
+                }
+                guard let chAddr = trustedChannels, let cid = trustedChainId else {
+                    await failReq("Channels contract unavailable"); return
+                }
+                let state = try await chain.channelState(channel: channel, buyer: buyer, pool: poolSeller, channels: chAddr)
+                if state.closed { ledger.markClosed(channel: channel) }
+                guard state.belongs == true else {
+                    await failReq(state.belongs == false ? "Channel does not belong to this buyer and pool" : "Channel not visible on-chain yet; retry shortly")
+                    return
+                }
+                channelDeposits[channel.lowercased()] = state.deposit
+
+                var attributed: UInt64 = 0
+                var cumulative: UInt64 = 0
+                if let pay = sealed.payment {
+                    let verified = try? crypto.verifySpendingAuth(
+                        channelHex: channel, cumulativeAmount: pay.cumulativeAmount, metadataHex: pay.metadataHex,
+                        signatureHex: pay.signatureHex, buyer: buyer, worker: workerKeys.address,
+                        deposit: state.deposit, chainId: cid, channelsAddress: chAddr
+                    )
+                    if let verified { attributed = verified.attributed; cumulative = verified.cumulative }
+                }
+
+                var credited: UInt64 = 0
+                switch poolCodeVerdict {
+                case .verified?:
+                    if let credit = try await chain.poolCredit(channel: channel, worker: workerKeys.address, pool: poolSeller) {
+                        guard credit.channels?.lowercased() == chAddr.lowercased() else {
+                            await failReq("Pool settles on a different Channels contract"); return
+                        }
+                        ledger.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held)
+                        attributed = ColonyPaymentLedger.redeemable(
+                            attributed: attributed, cumulative: cumulative,
+                            settled: credit.settled, credited: credit.credited, held: credit.held
+                        )
+                        credited = credit.credited
+                    }
+                case .noContract?:
+                    break
+                case .unverified?:
+                    attributed = 0
+                case .checking?, .unreadable?, nil:
+                    await failReq("Could not verify the pool's contract yet; retry shortly"); return
+                }
+
+                if let refused = ledger.admit(channel: channel, attributed: attributed, cumulative: cumulative, credited: credited) {
+                    await failReq(refused); return
+                }
+                if let dup = gate.claimOnce(bindingHex: binding, expires: Date(timeIntervalSince1970: TimeInterval(exp))) {
+                    ledger.released(channel: channel)
+                    await failReq(dup); return
+                }
+                owed = (channel, price)
+                self.session?.metered += 1
+                record("Serving encrypted paid channel request.")
+            } catch {
+                await failReq("On-chain channel check failed: \(error.localizedDescription)"); return
+            }
+        }
+
+        guard !Task.isCancelled, connectionGeneration == gen, connection === conn else { return }
+
+        let opened: ColonyE2E.OpenedRequest
+        do {
+            opened = try ColonyE2E.decrypt(sealed, key: workerKeys.encryption)
+        } catch {
+            await failReq(error.localizedDescription); return
+        }
+        guard var inner = try? JSONSerialization.jsonObject(with: opened.body) as? [String: Any] else {
+            await failReq("Decrypted request is not a JSON object"); return
+        }
+        let stream = inner["stream"] as? Bool ?? false
+        inner["model"] = session.model.model
+        if stream {
+            var streamOpts = (inner["stream_options"] as? [String: Any]) ?? [:]
+            streamOpts["include_usage"] = true
+            inner["stream_options"] = streamOpts
+        }
+        if let maxTok = checkMaxTokens {
+            let current = (inner["max_tokens"] as? Int) ?? maxTok
+            inner["max_tokens"] = max(1, min(current, maxTok))
+            inner["reasoning_effort"] = "none"
+            inner["chat_template_kwargs"] = ["enable_thinking": false]
+        }
+        guard let forwardedBody = try? JSONSerialization.data(withJSONObject: inner),
+              let baseURL = URL(string: session.model.baseURL) else {
+            await failReq("Could not prepare local model request"); return
+        }
+
+        _ = await send(["t": "accepted", "id": id], on: conn, generation: gen)
+
+        do {
+            let result = try await inference.complete(baseURL: baseURL, requestBody: forwardedBody, stream: stream) { [weak self] eventLine, usageJSON in
+                guard let self else { throw CancellationError() }
+                let started = await MainActor.run { self.startedStreams.insert(id).inserted }
+                if started {
+                    let ok = await self.send(["t": "response-start", "id": id, "status": 200, "headers": ["content-type": "text/event-stream"]], on: conn, generation: gen)
+                    if !ok { throw CancellationError() }
+                }
+                let usageObj = usageJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let sealedChunk = try opened.sealer.sealEvent(eventLine, status: 200, usage: usageObj)
+                await MainActor.run { _ = self.sentOutput.insert(id) }
+                let ok = await self.send(["t": "response-chunk", "id": id, "data": sealedChunk.base64EncodedString()], on: conn, generation: gen)
+                if !ok { throw CancellationError() }
+            }
+
+            switch result {
+            case .streamed(let status, let counts):
+                if !startedStreams.contains(id) {
+                    _ = await send(["t": "response-start", "id": id, "status": status, "headers": ["content-type": "text/event-stream"]], on: conn, generation: gen)
+                    startedStreams.insert(id)
+                }
+                let tail = try opened.sealer.finish(status: status)
+                sentOutput.insert(id)
+                let tailOk = await send(["t": "response-chunk", "id": id, "data": tail.base64EncodedString()], on: conn, generation: gen)
+                if tailOk, await send(["t": "response-end", "id": id], on: conn, generation: gen) {
+                    answered = counts
+                }
+
+            case .buffered(let status, let bodyData, let usageJSON, let counts):
+                let usageObj = usageJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let sealedBody = try opened.sealer.sealBody(bodyData, status: status, usage: usageObj)
+                if sealedBody.count > ColonyE2E.maxBufferedAnswerBytes {
+                    let errPayload = Data(#"{"error":{"message":"Response exceeds pool buffered limit","type":"invalid_request_error"}}"#.utf8)
+                    let sealedErr = try opened.sealer.sealBody(errPayload, status: 413, usage: nil)
+                    if await send(["t": "response-start", "id": id, "status": 413, "headers": ["content-type": "application/json"]], on: conn, generation: gen) {
+                        for chunk in ColonyE2E.chunkFrames(sealedErr, id: id) { _ = await send(chunk, on: conn, generation: gen) }
+                        _ = await send(["t": "response-end", "id": id], on: conn, generation: gen)
+                    }
+                    return
+                }
+                guard await send(["t": "response-start", "id": id, "status": status, "headers": ["content-type": "application/json"]], on: conn, generation: gen) else { return }
+                var allSent = true
+                for chunk in ColonyE2E.chunkFrames(sealedBody, id: id) {
+                    sentOutput.insert(id)
+                    if !(await send(chunk, on: conn, generation: gen)) { allSent = false; break }
+                }
+                if allSent, await send(["t": "response-end", "id": id], on: conn, generation: gen) {
+                    answered = counts
+                }
+            }
+        } catch {
+            if !Task.isCancelled {
+                await failReq("Local model server error: \(error.localizedDescription)")
+            }
         }
     }
 
-    private func fail(_ detail: String) {
-        if phase != .starting { record(detail) }
-        phase = .failed; message = detail
-    }
-
-    private func record(_ text: String) {
-        session?.events.insert(Event(text: text), at: 0)
-        if let count = session?.events.count, count > 20 { session?.events.removeLast(count - 20) }
-    }
-
-    // Interpret only known worker messages. Never retain buyer IDs, prompts or raw tool output.
-    private func receive(_ line: String) async {
-        guard let session else { return }
-        if let match = line.wholeMatch(of: /worker address: (0x[0-9a-fA-F]{40}) \(earnings go here until you link a payout wallet with --link-payout\)/),
-           session.address == nil {
-            self.session?.address = String(match.1)
-            identityFile = WorkerIdentityFile()
-        } else if line.hasPrefix("[worker] connected to "),
-                  ColonyPlan.normalizedPoolURL(String(line.dropFirst("[worker] connected to ".count))) == ColonyPlan.normalizedPoolURL(session.plan.pool) {
-            phase = .waiting; message = nil
-            record("Socket open. Waiting for service acceptance.")
-        } else if line.hasPrefix("[worker] joined pool as ") {
-            guard phase == .waiting || phase == .sharing, let address = session.address,
-                  let join = line.wholeMatch(of: /\[worker\] joined pool as (0x[0-9a-fA-F]{40}): serving (.+), ([0-9]+(?:\.[0-9]+)?)% share/),
-                  join.1.lowercased() == address.lowercased() else {
-                await stop(reason: "Worker identity or response changed. Check the worker installation and pool.")
-                return
-            }
-            guard join.2 == session.plan.service, let percent = Double(join.3), (0...100).contains(percent) else {
-                await stop(reason: "Pool declined this service. Check the service, revision and free request limit with the operator.")
-                return
-            }
-            let wasSharing = phase == .sharing
-            self.session?.share = String(join.3)
-            phase = .sharing
-            if !wasSharing { record("Pool accepted \(session.plan.service).") }
-        } else if line.hasPrefix("[worker] disconnected (") || line.hasPrefix("[worker] connection error:") ||
-                    line.hasPrefix("[worker] the pool sent nothing for ") {
-            phase = .retrying; self.session?.share = nil
-            record("Connection lost. The worker will retry.")
-        } else if line.hasPrefix("[worker] pool error:") {
-            await stop(reason: "Pool error. Confirm the address and service with the operator before retrying.")
-        } else if line.hasPrefix("[worker] unverified pool:") || line.hasPrefix("[worker] could not read the pool contract") ||
-                    line.hasPrefix("[worker] pool ") && line.contains("has no pool contract") {
-            poolContractUnverified = true
-            record("Pool contract unverified.")
-        } else if line.hasPrefix("[worker] could not save the payment ledger:") {
-            await stop(reason: "Worker could not save its ledger. Check disk space and worker folder permissions.")
-        } else if phase == .sharing {
-            let service = session.plan.service
-            if line == "[worker] serving a pool check for " + service {
-                self.session?.checks += 1; record("Pool check started.")
-            } else if line.hasPrefix("[worker] serving \(service) free for buyer ") {
-                self.session?.free += 1; record("Free request started.")
-            } else if line.hasPrefix("[worker] serving \(service) for buyer "), line.contains(" on channel ") {
-                self.session?.metered += 1; record("Channel request started.")
-            } else if line.contains("not owed") {
-                record("Worker reported an answer ineligible for payment.")
-            }
-        }
-    }
+    // MARK: - Pool Stats & Payout Wallet Link
 
     public var canRequestEstimate: Bool {
-        installed && !checking && parts.allowsCloud() && parts.allowsServing() && phase != .starting && phase != .stopping && phase != .stopUnconfirmed
+        installed && !checking && parts.allowsCloud() && parts.allowsServing()
+            && phase != .starting && phase != .stopping && phase != .stopUnconfirmed
+            && !(session?.plan.pool ?? plan.trimmedPool).isEmpty
     }
 
     public func refreshEstimate() {
-        guard let address = session?.address, let pool = session?.plan.pool,
-              canRequestEstimate, !reading else { return }
+        let poolRaw = session?.plan.pool ?? plan.trimmedPool
+        guard !poolRaw.isEmpty, canRequestEstimate, !reading else { return }
         estimateProblem = nil
-        inquiry = Task {
-            defer { inquiry = nil; cancellingReport = false }
-            await checkInstallation()
-            guard !Task.isCancelled, let tool, canRequestEstimate else { return }
-            guard let identityFile, WorkerIdentityFile() == identityFile else {
-                estimateProblem = "Worker identity file missing or changed. Restore the original worker setup before requesting a report."
-                return
-            }
-            let output = try? await parts.run(tool, ["--pool", pool, "--stats"], .seconds(15))
-            guard !Task.isCancelled, parts.allowsCloud(), parts.allowsServing(),
-                  self.session?.address == address, self.session?.plan.pool == pool else { return }
-            if let output, let report = ColonyEstimate(output, address: address) {
-                estimate = report
-            } else {
-                estimateProblem = "No matching worker report. Check the pool and retry."
+
+        if let conn = connection, phase == .sharing || phase == .paused || phase == .waiting {
+            let gen = connectionGeneration
+            Task { _ = await self.send(["t": "stats-request", "id": UUID().uuidString], on: conn, generation: gen) }
+            return
+        }
+
+        guard let url = URL(string: poolRaw), let workerKeys = ensureKeysReady() else {
+            estimateProblem = "Could not open pool address or worker key."
+            return
+        }
+        inquiry = Task { [weak self] in
+            defer { self?.inquiry = nil; self?.cancellingReport = false }
+            guard let self else { return }
+            let conn = self.transport.open(url)
+            defer { conn.close() }
+            do {
+                let challengeText = try await conn.receive()
+                guard let data = challengeText.data(using: .utf8),
+                      let frame = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      frame["t"] as? String == "challenge",
+                      let pool = frame["pool"] as? String,
+                      let nonce = frame["nonce"] as? String else {
+                    self.estimateProblem = "Pool did not send a valid handshake challenge."
+                    return
+                }
+                let sig = try self.crypto.personalSignUTF8(
+                    privateKeyHex: workerKeys.privateKeyHex,
+                    message: ColonyE2E.workerAuthMessage(pool: pool, nonce: nonce)
+                )
+                guard let hello = self.encodeJSON(["t": "stats-hello", "address": workerKeys.address, "signature": sig]) else { return }
+                try await conn.send(hello)
+                let statsText = try await conn.receive()
+                guard !Task.isCancelled, self.parts.allowsCloud(), self.parts.allowsServing(),
+                      let sData = statsText.data(using: .utf8),
+                      let sFrame = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
+                      sFrame["t"] as? String == "stats",
+                      let raw = sFrame["stats"] as? [String: Any],
+                      let report = ColonyEstimate(poolStats: raw) else {
+                    self.estimateProblem = "No matching worker report returned by pool."
+                    return
+                }
+                self.estimate = report
+            } catch {
+                if !Task.isCancelled { self.estimateProblem = "Could not fetch pool report: \(error.localizedDescription)" }
             }
         }
     }
@@ -311,20 +1125,71 @@ public final class ColonyWorker {
         cancellingReport = inquiry != nil
         inquiry?.cancel()
     }
-}
 
-// The worker creates a new key even for --stats if its default file is gone.
-// Compare only filesystem metadata in the same home passed to the worker.
-private struct WorkerIdentityFile: Equatable {
-    let inode: UInt64
-    let modified: Date
+    /// Owner-authorized (Touch ID) payout link code (`antseed-link:...`) for verified AntseedColonyPool contracts.
+    public func generatePayoutLink(wallet rawWallet: String) async {
+        let wallet = rawWallet.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard wallet.wholeMatch(of: /0x[A-Fa-f0-9]{40}/) != nil,
+              wallet.lowercased() != "0x" + String(repeating: "0", count: 40) else {
+            payoutLinkError = "Enter a valid non-zero 0x wallet address."
+            return
+        }
+        guard let poolSeller = session?.poolSeller, poolCodeVerdict == .verified else {
+            payoutLinkError = "Payout links require joining a pool with a verified AntseedColonyPool contract."
+            return
+        }
+        guard let workerKeys = ensureKeysReady() else {
+            payoutLinkError = installation?.detail ?? "Worker key unavailable."
+            return
+        }
+        guard !linkingPayout else { return }
+        linkingPayout = true
+        payoutLinkError = nil
+        defer { linkingPayout = false }
 
-    init?() {
-        guard let home = ProcessInfo.processInfo.environment["HOME"],
-              let attributes = try? FileManager.default.attributesOfItem(atPath: home + "/.antseed-worker/key"),
-              let inode = attributes[.systemFileNumber] as? UInt64,
-              let modified = attributes[.modificationDate] as? Date else { return nil }
-        self.inode = inode
-        self.modified = modified
+        let approved = await parts.authorize("Sign Antseed Colony payout wallet link to \(wallet)")
+        guard approved else {
+            payoutLinkError = "Owner authorization cancelled."
+            return
+        }
+        do {
+            let rpcs = (session?.plan ?? plan).resolvedRPCURLs
+            let chain = chainFactory(rpcs)
+            async let cid = chain.chainId()
+            async let nonce = chain.payoutNonce(worker: workerKeys.address, pool: poolSeller)
+            let (chainId, payoutNonce) = try await (cid, nonce)
+            let deadline = UInt64(Date().timeIntervalSince1970) + 7 * 24 * 3600
+            let link = try crypto.signPayoutAuth(
+                privateKeyHex: workerKeys.privateKeyHex,
+                chainId: chainId,
+                pool: poolSeller,
+                worker: workerKeys.address,
+                payout: wallet,
+                nonce: payoutNonce,
+                deadline: deadline
+            )
+            pendingPayoutLink = link
+            record("Signed payout wallet link for \(wallet.prefix(10))…")
+        } catch {
+            payoutLinkError = "Could not sign payout link: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func fail(_ detail: String) {
+        if phase != .starting { record(detail) }
+        phase = .failed
+        message = detail
+    }
+
+    private func record(_ text: String) {
+        session?.events.insert(Event(text: text), at: 0)
+        if let count = session?.events.count, count > 20 { session?.events.removeLast(count - 20) }
+    }
+
+    private func encodeJSON(_ object: [String: Any]) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }

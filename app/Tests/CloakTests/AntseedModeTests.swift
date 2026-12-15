@@ -303,38 +303,48 @@ struct AntseedModeTests {
         #expect(mode.buyer == .off)
     }
 
-    @Test func colonyWorkerNormalizesPoolUrlAndPreservesUnverifiedWarningAcrossReconnect() async {
+    @Test func colonyWorkerNormalizesPoolUrlAndPreservesUnverifiedWarningAcrossReconnect() async throws {
         let stub = Stub()
         let model = AntseedLocalModel(server: "Ollama", baseURL: "http://127.0.0.1:11434", model: "qwen3.5:9b")
-        let dir = FileManager.default.temporaryDirectory.appending(path: "colony-test-\(UUID().uuidString)", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let workerBin = dir.appending(path: "antseed-pool-worker")
-        let helpScript = "#!/bin/sh\necho 'Usage: antseed-pool-worker --pool u --services s --base-url b --chain-id c --models m --concurrency 1 --stats s --no-serve-free n --free-per-hour f'\n"
-        try? Data(helpScript.utf8).write(to: workerBin)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: workerBin.path)
+        let mockTransport = MockColonyTransport()
+        let crypto = LiveColonyCryptoClient()
+        let testKeys = try ColonyWorkerKeys.ephemeral(
+            privateKeyHex: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            crypto: crypto
+        )
         var parts = stub.parts
-        parts.colonyDirectories = [dir]
         parts.localModels = { [model] }
+        parts.colonyCrypto = crypto
+        parts.colonyTransport = mockTransport
+        parts.colonyKeyLoader = { _ in testKeys }
+        parts.colonyChainFactory = { urls in
+            ColonyChainClient(rpcURLs: urls, timeout: 2, crypto: crypto) { _, body, _ in
+                let req = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                let method = req["method"] as? String ?? ""
+                if method == "eth_chainId" { return Data(#"{"jsonrpc":"2.0","id":1,"result":"0x2105"}"#.utf8) }
+                return Data(#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.utf8) // no contract -> unverified warning
+            }
+        }
         let mode = AntseedMode(parts: parts)
         await mode.colony.checkInstallation()
         mode.colony.plan.pool = "wss://pool.example.org"
         mode.colony.plan.service = "qwen3.5-9b"
         mode.colony.plan.modelID = model.id
         mode.colony.start(model: model)
-        await eventually { mode.colony.phase == .connecting }
-        stub.say(101, [
-            "worker address: 0x1111111111111111111111111111111111111111 (earnings go here until you link a payout wallet with --link-payout)",
-            "[worker] unverified pool: no contract",
-            "[worker] connected to wss://POOL.EXAMPLE.ORG:443/",
-            "[worker] joined pool as 0x1111111111111111111111111111111111111111: serving qwen3.5-9b, 85% share",
-            "[worker] joined pool as 0x1111111111111111111111111111111111111111: serving qwen3.5-9b, 90% share",
-        ])
+        await eventually { mockTransport.latestConnection != nil }
+        let conn = try #require(mockTransport.latestConnection)
+        conn.pushIncoming(#"{"t":"challenge","version":1,"pool":"demo-pool","nonce":"n-1","seller":"0x1111111111111111111111111111111111111111"}"#)
+        await eventually { conn.sentFrames.contains { $0["t"] as? String == "hello" } }
+        conn.pushIncoming(#"{"t":"welcome","workerId":"w-1","accepted":["qwen3.5-9b"],"rejected":[],"workerShareBps":8500,"prices":{"qwen3.5-9b":{"inputUsdPerMillion":0,"outputUsdPerMillion":0}}}"#)
+        await eventually { mode.colony.phase == .sharing && mode.colony.poolContractUnverified }
+        #expect(mode.colony.session?.share == "85")
+        conn.pushIncoming(#"{"t":"welcome","workerId":"w-1","accepted":["qwen3.5-9b"],"rejected":[],"workerShareBps":9000,"prices":{"qwen3.5-9b":{"inputUsdPerMillion":0,"outputUsdPerMillion":0}}}"#)
         await eventually { mode.colony.session?.share == "90" }
         #expect(mode.colony.phase == .sharing)
         #expect(mode.colony.poolContractUnverified)
         #expect(mode.colony.session?.share == "90")
-        await mode.colony.stop()
+        let confirmed = await mode.colony.stopAndConfirm()
+        #expect(confirmed)
         #expect(mode.colony.phase == .stopped)
     }
 
