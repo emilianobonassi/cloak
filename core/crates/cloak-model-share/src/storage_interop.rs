@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
@@ -537,32 +537,37 @@ pub struct DiscoveredModelRoot {
 /// Discovers existing, deduplicated AI weight cache roots (Hugging Face, ModelScope, LM Studio,
 /// Ollama blobs, llama.cpp, ComfyUI). Intentionally NEVER touches `~/Documents` or `~/Downloads`
 /// on macOS/Linux.
-pub fn discover_default_model_dirs() -> Vec<DiscoveredModelRoot> {
-    let home = home_dir();
+pub fn discover_default_model_dirs_for_home(home: Option<&Path>, include_env_overrides: bool) -> Vec<DiscoveredModelRoot> {
     let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
 
-    if let Some(hf) = default_hf_hub_cache_dir() {
-        candidates.push(("Hugging Face Hub", hf));
+    if include_env_overrides {
+        if let Some(hf) = default_hf_hub_cache_dir() {
+            candidates.push(("Hugging Face Hub", hf));
+        }
+    } else if let Some(h) = home {
+        candidates.push(("Hugging Face Hub", h.join(".cache/huggingface/hub")));
     }
-    if let Ok(ms) = std::env::var("MODELSCOPE_CACHE")
+    if include_env_overrides
+        && let Ok(ms) = std::env::var("MODELSCOPE_CACHE")
         && !ms.trim().is_empty()
     {
         candidates.push(("ModelScope Hub", PathBuf::from(ms.trim())));
-    } else if let Some(h) = &home {
+    } else if let Some(h) = home {
         candidates.push(("ModelScope Hub", h.join(".cache/modelscope/hub")));
     }
-    if let Some(h) = &home {
+    if let Some(h) = home {
         candidates.push(("LM Studio", h.join(".cache/lm-studio/models")));
         candidates.push(("LM Studio", h.join(".lmstudio/models")));
     }
-    if let Ok(ol) = std::env::var("OLLAMA_MODELS")
+    if include_env_overrides
+        && let Ok(ol) = std::env::var("OLLAMA_MODELS")
         && !ol.trim().is_empty()
     {
         candidates.push(("Ollama Blobs", PathBuf::from(ol.trim()).join("blobs")));
-    } else if let Some(h) = &home {
+    } else if let Some(h) = home {
         candidates.push(("Ollama Blobs", h.join(".ollama/models/blobs")));
     }
-    if let Some(h) = &home {
+    if let Some(h) = home {
         candidates.push(("llama.cpp Cache", h.join("Library/Caches/llama.cpp")));
         candidates.push(("llama.cpp Cache", h.join(".cache/llama.cpp")));
         candidates.push(("ComfyUI Models", h.join("ComfyUI/models")));
@@ -570,7 +575,7 @@ pub fn discover_default_model_dirs() -> Vec<DiscoveredModelRoot> {
     }
 
     #[cfg(windows)]
-    {
+    if include_env_overrides {
         if let Ok(lad) = std::env::var("LOCALAPPDATA")
             && !lad.trim().is_empty()
         {
@@ -599,6 +604,54 @@ pub fn discover_default_model_dirs() -> Vec<DiscoveredModelRoot> {
         }
     }
     out
+}
+
+pub fn discover_default_model_dirs() -> Vec<DiscoveredModelRoot> {
+    discover_default_model_dirs_for_home(home_dir().as_deref(), true)
+}
+
+/// Returns `true` when `canon` falls inside Cloak's entire `data_dir` (credentials, wallet,
+/// science, model-share) or sensitive host credential/system directories (`~/.ssh`, `~/.gnupg`,
+/// `~/.aws`, `~/.kube`, Keychains, `/etc`, etc.).
+pub fn is_protected_dedupe_path(canon: &Path, protected_data_dir: Option<&Path>) -> bool {
+    if protected_data_dir.is_some_and(|p| canon.starts_with(p)) {
+        return true;
+    }
+    let parts: Vec<String> = canon
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if parts.iter().any(|p| {
+        matches!(
+            p.as_str(),
+            ".ssh" | ".gnupg" | ".aws" | ".kube" | ".docker" | ".password-store" | ".gcloud" | ".azure" | "keychains"
+        )
+    }) {
+        return true;
+    }
+    for win in parts.windows(2) {
+        if matches!(
+            (win[0].as_str(), win[1].as_str()),
+            (".config", "gcloud" | "gh")
+                | ("library", "keychains")
+                | ("application support", "regentscloak" | "cloak")
+                | ("microsoft", "protect" | "credentials")
+        ) {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        for sys in ["/etc", "/private/etc", "/var/db", "/private/var/db", "/System", "/proc", "/sys", "/dev", "/root"] {
+            if canon.starts_with(Path::new(sys)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1220,15 +1273,15 @@ pub fn scan_and_dedupe_local_weights(
     let mut seen_roots = BTreeSet::new();
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     let mut files_scanned = 0usize;
-    let protected_share_root = fs::canonicalize(data_dir.join("model-share")).ok();
+    let protected_data_root = fs::canonicalize(data_dir).ok();
 
     for raw in &target_dirs {
         let Ok(meta) = fs::metadata(raw) else { continue };
         if !meta.is_dir() {
             continue;
         }
-        let canon = fs::canonicalize(raw).unwrap_or_else(|_| raw.clone());
-        if protected_share_root.as_ref().is_some_and(|p| canon.starts_with(p)) {
+        let Ok(canon) = fs::canonicalize(raw) else { continue };
+        if is_protected_dedupe_path(&canon, protected_data_root.as_deref()) {
             continue;
         }
         if !seen_roots.insert(canon.clone()) {
@@ -1238,6 +1291,9 @@ pub fn scan_and_dedupe_local_weights(
         let mut files = Vec::new();
         walk_regular_files(&canon, &mut files);
         for fpath in files {
+            if is_protected_dedupe_path(&fpath, protected_data_root.as_deref()) {
+                continue;
+            }
             let Ok(fm) = fs::symlink_metadata(&fpath) else { continue };
             if fm.file_type().is_symlink() || !fm.is_file() {
                 continue;

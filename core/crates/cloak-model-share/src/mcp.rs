@@ -22,7 +22,10 @@ use uuid::Uuid;
 use crate::openface::OpenFaceBrowseQuery;
 use crate::runtime::global_share_runtime;
 use crate::snapshot::{find_in_local_snapshot_by_sha256, search_local_snapshot};
-use crate::storage_interop::{export_install_to_hf_cache, scan_and_dedupe_local_weights};
+use crate::storage_interop::{
+    discover_default_model_dirs_for_home, export_install_to_hf_cache, is_protected_dedupe_path,
+    scan_and_dedupe_local_weights,
+};
 
 const MAX_PENDING_SWARM_PROPOSALS: usize = 64;
 
@@ -79,7 +82,7 @@ pub fn resolve_swarm_proposal(
 /// untrusted-text & secret guards, and zero network egress.
 pub fn dispatch_swarm_mcp_tool(
     data_dir: &Path,
-    _home_dir: &Path,
+    home: &Path,
     name: &str,
     args: &Value,
     ctx: &DomainMcpCallContext,
@@ -261,7 +264,7 @@ pub fn dispatch_swarm_mcp_tool(
             serde_json::to_value(res).map_err(|e| (500, "serialize_error", e.to_string()))
         }
         "cloak_swarm_dedupe_scan" => {
-            let dirs: Vec<PathBuf> = args
+            let requested: Vec<PathBuf> = args
                 .get("dirs")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -273,8 +276,62 @@ pub fn dispatch_swarm_mcp_tool(
                         .collect()
                 })
                 .unwrap_or_default();
+            let protected_data_root = std::fs::canonicalize(data_dir).ok();
+            let real_home = cloak_core::user_home_dir();
+            let include_env = real_home
+                .as_deref()
+                .and_then(|h| std::fs::canonicalize(h).ok())
+                .zip(std::fs::canonicalize(home).ok())
+                .is_some_and(|(a, b)| a == b);
+            let allowed_roots: Vec<PathBuf> = discover_default_model_dirs_for_home(Some(home), include_env)
+                .into_iter()
+                .filter_map(|r| std::fs::canonicalize(PathBuf::from(r.path)).ok())
+                .filter(|p| !is_protected_dedupe_path(p, protected_data_root.as_deref()))
+                .collect();
+            let scan_dirs: Vec<PathBuf> = if requested.is_empty() {
+                if allowed_roots.is_empty() {
+                    return serde_json::to_value(crate::storage_interop::WeightDedupeReport {
+                        dry_run: true,
+                        scanned_dirs: Vec::new(),
+                        files_scanned: 0,
+                        prehash_candidates: 0,
+                        files_hashed: 0,
+                        duplicate_groups: Vec::new(),
+                        duplicate_files: 0,
+                        reclaimable_bytes: 0,
+                        files_deduped: 0,
+                        reclaimed_bytes: 0,
+                        cow_unsupported_skipped: 0,
+                        note: "No discovered local AI model cache directories found on disk.".into(),
+                    })
+                    .map_err(|e| (500, "serialize_error", e.to_string()));
+                }
+                allowed_roots
+            } else {
+                let mut validated = Vec::with_capacity(requested.len());
+                for raw in requested {
+                    let canon = std::fs::canonicalize(&raw).map_err(|_| {
+                        (
+                            403,
+                            "forbidden_dedupe_dir",
+                            "MCP dedupe scan only permits existing discovered AI model cache directories.".into(),
+                        )
+                    })?;
+                    if is_protected_dedupe_path(&canon, protected_data_root.as_deref())
+                        || !allowed_roots.iter().any(|root| canon.starts_with(root))
+                    {
+                        return Err((
+                            403,
+                            "forbidden_dedupe_dir",
+                            "MCP dedupe scan is restricted to discovered AI model cache directories; Cloak data and sensitive host paths are blocked.".into(),
+                        ));
+                    }
+                    validated.push(canon);
+                }
+                validated
+            };
             // Always dry-run from MCP so an agent can never modify user files without explicit click.
-            let report = scan_and_dedupe_local_weights(data_dir, &dirs, false)
+            let report = scan_and_dedupe_local_weights(data_dir, &scan_dirs, false)
                 .map_err(|e| (400, "swarm_dedupe_error", e.to_string()))?;
             serde_json::to_value(report).map_err(|e| (500, "serialize_error", e.to_string()))
         }

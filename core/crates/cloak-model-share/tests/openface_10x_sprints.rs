@@ -510,8 +510,10 @@ async fn sprint2_fastfetch_parallel_ranges_ssrf_and_endangered_slim() {
 #[test]
 fn sprint2_head_tail_prehash_and_cow_dedupe_protects_payloads() {
     let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("cloak-data");
     let cache_a = tmp.path().join("ollama-blobs");
     let cache_b = tmp.path().join("lmstudio");
+    fs::create_dir_all(&data_dir).unwrap();
     fs::create_dir_all(&cache_a).unwrap();
     fs::create_dir_all(&cache_b).unwrap();
 
@@ -534,13 +536,13 @@ fn sprint2_head_tail_prehash_and_cow_dedupe_protects_payloads() {
     assert_eq!(p1, p2);
     assert_ne!(p1, p3);
 
-    let dry = scan_and_dedupe_local_weights(tmp.path(), &[cache_a.clone(), cache_b.clone()], false).unwrap();
+    let dry = scan_and_dedupe_local_weights(&data_dir, &[cache_a.clone(), cache_b.clone()], false).unwrap();
     assert!(dry.dry_run);
     assert_eq!(dry.duplicate_groups.len(), 1);
     assert_eq!(dry.reclaimable_bytes, 96 * 1024);
     assert_eq!(dry.files_deduped, 0);
 
-    let applied = scan_and_dedupe_local_weights(tmp.path(), &[cache_a, cache_b], true).unwrap();
+    let applied = scan_and_dedupe_local_weights(&data_dir, &[cache_a, cache_b], true).unwrap();
     assert!(!applied.dry_run);
     assert_eq!(fs::read(&f2).unwrap(), weight);
     // On macOS APFS `clonefile` succeeds with independent inodes; on ext4/NTFS it skips honestly.
@@ -689,6 +691,50 @@ fn sprint3_swarm_mcp_tools_local_only_proposals_and_bench_model_provenance() {
     assert!(resolve_swarm_proposal(tmp.path(), &prop_id, "dismissed").unwrap());
     let inbox_after = collect_pending_proposals(tmp.path(), SecurityProfile::PrivateCloud, false, 1);
     assert!(!inbox_after.items.iter().any(|i| i.id == prop_id));
+
+    // 4. MCP `cloak_swarm_dedupe_scan` refuses Cloak `data_dir`, `~/.ssh`, and arbitrary non-cache dirs,
+    //    while allowing discovered model caches (e.g., `<home>/.ollama/models/blobs`).
+    let data_dir = tmp.path().join("cloak-data");
+    let fake_home = tmp.path().join("home");
+    let wallet_dir = data_dir.join("wallet");
+    let ssh_dir = fake_home.join(".ssh");
+    let ollama_blobs = fake_home.join(".ollama/models/blobs");
+    let random_dir = fake_home.join("Documents");
+    for d in [&wallet_dir, &ssh_dir, &ollama_blobs, &random_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let blob = vec![0x42u8; 128 * 1024];
+    fs::write(wallet_dir.join("seed1.bin"), &blob).unwrap();
+    fs::write(wallet_dir.join("seed2.bin"), &blob).unwrap();
+    fs::write(ssh_dir.join("id_a"), &blob).unwrap();
+    fs::write(ssh_dir.join("id_b"), &blob).unwrap();
+    fs::write(ollama_blobs.join("sha256-a"), &blob).unwrap();
+    fs::write(ollama_blobs.join("sha256-b"), &blob).unwrap();
+
+    for forbidden in [&data_dir, &wallet_dir, &ssh_dir, &random_dir] {
+        let err = dispatch_swarm_mcp_tool(
+            &data_dir,
+            &fake_home,
+            "cloak_swarm_dedupe_scan",
+            &json!({ "dirs": [forbidden.to_string_lossy()] }),
+            &local_ctx,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, 403, "expected 403 for {}", forbidden.display());
+        assert_eq!(err.1, "forbidden_dedupe_dir");
+    }
+
+    let ok_scan = dispatch_swarm_mcp_tool(
+        &data_dir,
+        &fake_home,
+        "cloak_swarm_dedupe_scan",
+        &json!({ "dirs": [ollama_blobs.to_string_lossy()] }),
+        &local_ctx,
+    )
+    .unwrap();
+    assert_eq!(ok_scan["filesScanned"], 2);
+    assert_eq!(ok_scan["duplicateFiles"], 1);
+    assert_eq!(ok_scan["dryRun"], true);
 }
 
 #[test]
@@ -723,15 +769,22 @@ fn state_machine_audit_bencode_canonical_fts5_sort_and_dedupe_protection() {
     let deep_nest = format!("d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci0e2:szi100e2:tsi{now}e1:vi1e1:z{}{}e", "l".repeat(20), "e".repeat(20));
     assert!(verify_bep44_record(&sign_bep44(deep_nest.as_bytes()), None, &[], now).is_err());
 
-    // 2. Dedupe never touches anything under `data_dir/model-share` (including staging/exports).
+    // 2. Dedupe excludes ALL of `data_dir` (wallet, credentials, science, model-share) and sensitive host dirs (~/.ssh).
     let tmp = tempfile::tempdir().unwrap();
-    let share_sub = tmp.path().join("model-share/ollama-exports/test");
-    fs::create_dir_all(&share_sub).unwrap();
+    let data_root = tmp.path().join("cloak-data");
+    let share_sub = data_root.join("model-share/ollama-exports/test");
+    let wallet_sub = data_root.join("wallet");
+    let ssh_sub = tmp.path().join(".ssh");
+    for d in [&share_sub, &wallet_sub, &ssh_sub] {
+        fs::create_dir_all(d).unwrap();
+    }
     let blob = vec![9u8; 128 * 1024];
-    fs::write(share_sub.join("a.gguf"), &blob).unwrap();
-    fs::write(share_sub.join("b.gguf"), &blob).unwrap();
-    let rep = scan_and_dedupe_local_weights(tmp.path(), &[share_sub], true).unwrap();
-    assert_eq!(rep.files_scanned, 0, "entire data_dir/model-share tree must be skipped by dedupe");
+    for d in [&share_sub, &wallet_sub, &ssh_sub] {
+        fs::write(d.join("a.gguf"), &blob).unwrap();
+        fs::write(d.join("b.gguf"), &blob).unwrap();
+    }
+    let rep = scan_and_dedupe_local_weights(&data_root, &[share_sub, wallet_sub, ssh_sub, tmp.path().to_path_buf()], true).unwrap();
+    assert_eq!(rep.files_scanned, 0, "entire data_dir and sensitive host dirs like .ssh must be skipped by dedupe");
 
     // 3. Explicit `most_seeded` sort is respected even when `query` is non-empty!
     let lines = vec![

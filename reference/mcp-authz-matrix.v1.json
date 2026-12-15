@@ -151,6 +151,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "darkbloom-10x"
+    },
+    {
+      "domainId": "model_swarm",
+      "prefixes": ["cloak_swarm_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "openface-10x-hub"
     }
   ]
 }
