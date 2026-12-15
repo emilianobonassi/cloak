@@ -22,6 +22,9 @@ extension Door {
         if let name = request.senderName, !name.isEmpty { return name }
         return switch request.sender { case .app(let id): apps.first { $0.id == id }?.name ?? "Connection test"; case .agent: "Cloak agent" }
     }
+    var contextMCPConfigSnippet: String {
+        "{\n  \"mcpServers\": {\n    \"cloak-context\": {\n      \"type\": \"http\",\n      \"url\": \"\(contextMCPURL)\",\n      \"headers\": {\n        \"Authorization\": \"Bearer <YOUR_CLOAK_APP_KEY>\"\n      }\n    }\n  }\n}"
+    }
 }
 
 struct RequestRow: View {
@@ -52,10 +55,10 @@ struct RequestRow: View {
     }
     @ViewBuilder private var stage: some View {
         switch request.stage {
-        case .rewording, .sending: StatusPill(stageWords, .working)
-        case .answered: if let charge = chargeLabel { Text(charge).monospacedDigit() } else { StatusPill(stageWords, .ready) }
-        case .stopped(let words): StatusPill("Stopped", .attention).tip(words)
-        case .left(let paid): StatusPill("Disconnected", paid ? .attention : .off).tip(Self.left(paid: paid))
+        case .rewording, .sending: CalmStatusLabel(stageWords, .working)
+        case .answered: if let charge = chargeLabel { Text(charge).monospacedDigit() } else { CalmStatusLabel(stageWords, .ready) }
+        case .stopped(let words): CalmStatusLabel("Stopped", .attention).tip(words)
+        case .left(let paid): CalmStatusLabel("Disconnected", paid ? .attention : .off).tip(Self.left(paid: paid))
         }
     }
     private var chargeLabel: String? {

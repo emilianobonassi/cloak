@@ -373,9 +373,7 @@ private struct Progress: View {
     let chat: Chat; let started: Date
     var body: some View {
         HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            StatusPill("Rewriting", .working)
-            Text(timerInterval: started...Date.distantFuture, countsDown: false).monospacedDigit().foregroundStyle(.secondary)
+            CrownThinkingStrip(mode: .rewriting, rate: 0.65, progress: 0.5, label: "Rewriting prompt locally…", started: started)
             Spacer()
             Button("Cancel", action: chat.cancel).keyboardShortcut(.cancelAction)
         }.accessibilityElement(children: .contain)

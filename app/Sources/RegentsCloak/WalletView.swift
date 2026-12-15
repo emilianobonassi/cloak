@@ -561,30 +561,34 @@ struct StartupProgressView: View {
     @ScaledMetric(relativeTo: .callout) private var markSide: CGFloat = 16
     var body: some View {
         let current = supervisor.startStep ?? .checking, cover = supervisor.cover ?? supervisor.coverPreferred
-        VStack(alignment: .leading, spacing: 7) {
-            ForEach(Supervisor.StartStep.allCases) { step in
-                let isDone = step.rawValue < current.rawValue, isActive = step.rawValue == current.rawValue
-                HStack(alignment: .center, spacing: 8) {
-                    ZStack {
-                        if isDone { Image(systemName: "checkmark.circle.fill").font(.body).foregroundStyle(.green) }
-                        else if isActive { ProgressView().controlSize(.mini) }
-                        else { Image(systemName: "circle").font(.callout).foregroundStyle(.tertiary) }
-                    }.frame(width: markSide, height: markSide).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(stepLabel(step, cover: cover)).font(.callout).fontWeight(isActive ? .medium : .regular).monospacedDigit()
-                            .foregroundStyle(isActive ? .primary : (isDone ? .secondary : .tertiary)).fixedSize(horizontal: false, vertical: true)
-                            .accessibilityValue(isDone ? "Done" : (isActive ? "In progress" : ""))
-                        if isActive && step == .checking, case .downloading(let done, let total) = supervisor.runtimePacks.state(for: .linuxVM), total > 0 {
-                            HStack(spacing: 8) {
-                                ProgressView(value: Double(min(max(0, done), total)), total: Double(total)).controlSize(.small).accessibilityLabel("Download")
-                                Button("Cancel") { supervisor.send(.stop) }.buttonStyle(.borderless).font(.caption2.weight(.medium)).foregroundStyle(.secondary).fixedSize()
+        let frac = Float(current.rawValue + 1) / Float(max(1, Supervisor.StartStep.allCases.count))
+        HStack(alignment: .top, spacing: 10) {
+            CrownStageLoaderBadge(progress: frac, posture: 1)
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(Supervisor.StartStep.allCases) { step in
+                    let isDone = step.rawValue < current.rawValue, isActive = step.rawValue == current.rawValue
+                    HStack(alignment: .center, spacing: 8) {
+                        ZStack {
+                            if isDone { Image(systemName: "checkmark.circle.fill").font(.body).foregroundStyle(.green) }
+                            else if isActive { ProgressView().controlSize(.mini) }
+                            else { Image(systemName: "circle").font(.callout).foregroundStyle(.tertiary) }
+                        }.frame(width: markSide, height: markSide).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(stepLabel(step, cover: cover)).font(.callout).fontWeight(isActive ? .medium : .regular).monospacedDigit()
+                                .foregroundStyle(isActive ? .primary : (isDone ? .secondary : .tertiary)).fixedSize(horizontal: false, vertical: true)
+                                .accessibilityValue(isDone ? "Done" : (isActive ? "In progress" : ""))
+                            if isActive && step == .checking, case .downloading(let done, let total) = supervisor.runtimePacks.state(for: .linuxVM), total > 0 {
+                                HStack(spacing: 8) {
+                                    ProgressView(value: Double(min(max(0, done), total)), total: Double(total)).controlSize(.small).accessibilityLabel("Download")
+                                    Button("Cancel") { supervisor.send(.stop) }.buttonStyle(.borderless).font(.caption2.weight(.medium)).foregroundStyle(.secondary).fixedSize()
+                                }
+                                if let pack = supervisor.manifest.pack(.linuxVM) { DownloadSourceLink(url: pack.archiveURL) }
                             }
-                            if let pack = supervisor.manifest.pack(.linuxVM) { DownloadSourceLink(url: pack.archiveURL) }
                         }
                     }
                 }
-            }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
     private func stepLabel(_ step: Supervisor.StartStep, cover: Bool) -> String {
         if step == .checking {

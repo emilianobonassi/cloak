@@ -26,6 +26,10 @@ struct ActivityDashboardView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 headerRow
+                IncognitoTokenConduitView(
+                    summary: summary, door: door, settings: settings, initiallyExpanded: true,
+                    onInspectReceipt: { inspectingReceipt = $0 }, onTestFirewall: { showingFirewallTest = true }
+                )
                 MetricHairlineStrip(items: [
                     MetricStripItem("Requests", value: "\(summary.totalRequests)", detail: "\(summary.localRequests) local · \(summary.cloudRequests) cloud"),
                     MetricStripItem("Firewall", value: "\(summary.totalEntitiesMasked) masked", detail: "\(summary.totalSecretsBlocked) blocked · \(summary.totalPlaceholdersRestored) restored"),
@@ -52,9 +56,9 @@ struct ActivityDashboardView: View {
         HStack(alignment: .center, spacing: 10) {
             HStack(spacing: 8) {
                 Text("Activity").font(.title.weight(.semibold))
-                if !settings.doorBlockSecrets { StatusPill("Firewall off", .attention) }
-                else if summary.ledgerCorruption != nil { StatusPill("Spending paused", .blocked) }
-                else if summary.totalSecretsBlocked > 0 { StatusPill("\(summary.totalSecretsBlocked) blocked", .attention, symbol: "shield.checkmark.fill") }
+                if !settings.doorBlockSecrets { CalmStatusLabel("Firewall off", .attention, sep: true) }
+                else if summary.ledgerCorruption != nil { CalmStatusLabel("Spending paused", .blocked, sep: true) }
+                else if summary.totalSecretsBlocked > 0 { CalmStatusLabel("\(summary.totalSecretsBlocked) blocked", .attention, symbol: "shield.checkmark.fill", sep: true) }
             }
             Spacer()
             Button("Test firewall…") { showingFirewallTest = true }.buttonStyle(.cloakProminent).arrivalPulse(.activityTimeline, cornerRadius: 7)
@@ -74,7 +78,7 @@ struct ActivityDashboardView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
                                     Text(app.appName).font(.callout.weight(.semibold))
-                                    if app.isPaused { StatusPill("Paused", .attention) } else { Text(app.routeLabel).font(.caption).foregroundStyle(.secondary) }
+                                    if app.isPaused { CalmStatusLabel("Paused", .attention, sep: true) } else { Text(app.routeLabel).font(.caption).foregroundStyle(.secondary) }
                                     if app.activeGrantCount > 0 { Text("· \(app.activeGrantCount) \(app.activeGrantCount == 1 ? "grant" : "grants")").font(.caption).foregroundStyle(.secondary) }
                                 }
                                 Text("\(app.totalRequests) requests (\(app.localRequests) local, \(app.cloudRequests) cloud) · \(app.entitiesMasked) masked · \(app.secretsBlocked) blocked · Context API: \(app.contextAllowed) ok / \(app.contextDenied) denied").font(.caption2).foregroundStyle(.secondary)
@@ -98,7 +102,7 @@ struct ActivityDashboardView: View {
                     ForEach(Array(filteredTimeline.prefix(60).enumerated()), id: \.element.id) { idx, event in
                         if idx > 0 { Divider() }
                         HStack(alignment: .top, spacing: 8) {
-                            StatusPill(event.badgeLabel, pillTone(for: event.badgeTone))
+                            CalmStatusLabel(event.badgeLabel, pillTone(for: event.badgeTone), truncatable: false)
                             VStack(alignment: .leading, spacing: 2) { Text("\(event.appName) · \(event.title)").font(.caption.weight(.semibold)); Text(event.detail).font(.caption2).foregroundStyle(.secondary) }
                             Spacer()
                             if event.hasReceipt, let reqID = event.requestID {
@@ -129,9 +133,9 @@ struct FirewallTestSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     let statusPills = Group {
-                        StatusPill(settings.firewallLevel.title, .off).fixedSize()
-                        StatusPill(settings.doorBlockSecrets ? "Block secrets: On" : "Block secrets: Off", settings.doorBlockSecrets ? .ready : .blocked).fixedSize()
-                        StatusPill(settings.doorMaskEntities ? "Mask details: On" : "Mask details: Off", settings.doorMaskEntities ? .ready : .attention).fixedSize()
+                        CalmStatusLabel(settings.firewallLevel.title, .off, truncatable: false)
+                        CalmStatusLabel(settings.doorBlockSecrets ? "Block secrets: On" : "Block secrets: Off", settings.doorBlockSecrets ? .ready : .blocked, truncatable: false, sep: true)
+                        CalmStatusLabel(settings.doorMaskEntities ? "Mask details: On" : "Mask details: Off", settings.doorMaskEntities ? .ready : .attention, truncatable: false, sep: true)
                     }
                     let settingsBtn = Button("Firewall Settings…", action: onOpenFirewallSettings).controlSize(.small).fixedSize()
                         .tip("Change secret blocking, masking, and private words in Settings → Connected Apps.")
@@ -165,7 +169,7 @@ struct FirewallTestSheet: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(alignment: .top, spacing: 8) {
                                 let blockPill: (String, Tone) = report.secretBlocked ? ("Blocked · 0 B sent", .ready) : (report.detectedSecretKinds.isEmpty ? ("No secret found", .off) : ("Not blocked", .blocked))
-                                StatusPill(blockPill.0, blockPill.1).fixedSize()
+                                CalmStatusLabel(blockPill.0, blockPill.1, truncatable: false)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Secret check").font(.callout.weight(.medium))
                                     Text(report.detectedSecretKinds.isEmpty ? report.secretBlockMessage : "Detected: \(report.detectedSecretKinds.joined(separator: ", ")) — \(report.secretBlockMessage)")
@@ -174,7 +178,7 @@ struct FirewallTestSheet: View {
                             }
                             Divider()
                             HStack(alignment: .top, spacing: 8) {
-                                StatusPill("\(report.maskedEntityCount.formatted()) masked", report.maskedEntityCount > 0 ? .ready : .off).fixedSize()
+                                CalmStatusLabel("\(report.maskedEntityCount.formatted()) masked", report.maskedEntityCount > 0 ? .ready : .off, truncatable: false)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text("Masking & restore").font(.callout.weight(.medium))
                                     clampedOutput(prefix: "Outbound: ", text: report.maskedOutboundPrompt, monospaced: true, expanded: $showFullOutbound)

@@ -538,15 +538,15 @@ struct AgentHomeView: View {
             AdaptiveSplitRow(trailingWrap: .trailing) {
                 VStack(alignment: .leading, spacing: 6) {
                     TMFlowLayout(spacing: 6) {
-                        StatusPill(
+                        CalmStatusLabel(
                             store.livePolicy.map { "Policy epoch #\($0.policyEpoch)" } ?? "Syncing posture…",
                             .ready,
                             symbol: "checkmark.shield"
                         )
-                        StatusPill(settings.effectiveSecurityProfile.title, settings.effectiveSecurityProfile == .localOnly ? .ready : .attention)
-                        if settings.offlineSessionEnforced { StatusPill("Offline session", .blocked) }
-                        if supervisor.phase == .running { StatusPill("Tor active", .ready) }
-                        if settings.doorPaused { StatusPill("Apps paused", .blocked) }
+                        CalmStatusLabel(settings.effectiveSecurityProfile.title, settings.effectiveSecurityProfile == .localOnly ? .ready : .attention)
+                        if settings.offlineSessionEnforced { CalmStatusLabel("Offline session", .blocked) }
+                        if supervisor.phase == .running { CalmStatusLabel("Tor active", .ready) }
+                        if settings.doorPaused { CalmStatusLabel("Apps paused", .blocked) }
                     }
                     if let hash = store.livePolicy?.postureHash, !hash.isEmpty {
                         let shown = hash.count > 26 ? "\(hash.prefix(15))…\(hash.suffix(8))" : hash
@@ -608,8 +608,8 @@ struct AgentHomeView: View {
                             TMFlowLayout(spacing: 6) {
                                 Text(verbatim: "SIWA Grant · \(sp.agentName)")
                                     .font(.callout.weight(.semibold))
-                                StatusPill(siwaStatusLabel(sp, drifted: drifted), siwaStatusTone(sp, drifted: drifted))
-                                if sp.policyEpoch > 0 { StatusPill("Epoch #\(sp.policyEpoch)", .off) }
+                                CalmStatusLabel(siwaStatusLabel(sp, drifted: drifted), siwaStatusTone(sp, drifted: drifted))
+                                if sp.policyEpoch > 0 { CalmStatusLabel("Epoch #\(sp.policyEpoch)", .off) }
                             }
                             Text(verbatim: "Allow \(sp.allowedActions.joined(separator: ", ")) · up to \(sp.maxCalls) call\(sp.maxCalls == 1 ? "" : "s")\(sp.ttlMinutes.map { " · \($0)m TTL" } ?? "")")
                                 .font(.caption)
@@ -643,8 +643,8 @@ struct AgentHomeView: View {
                                     .font(.callout.weight(.semibold))
                                     .lineLimit(2)
                                     .fixedSize(horizontal: false, vertical: true)
-                                StatusPill(statusLabel(prop, drifted: drifted, expired: expired), statusTone(prop, drifted: drifted, expired: expired))
-                                StatusPill("Epoch #\(prop.policyEpoch)", .off)
+                                CalmStatusLabel(statusLabel(prop, drifted: drifted, expired: expired), statusTone(prop, drifted: drifted, expired: expired))
+                                CalmStatusLabel("Epoch #\(prop.policyEpoch)", .off)
                             }
                             Text(verbatim: prop.exactEffect)
                                 .font(.caption)
@@ -681,7 +681,7 @@ struct AgentHomeView: View {
             HStack(spacing: 8) {
                 Text("Proposals Inbox")
                 if totalPendingCount > 0 {
-                    StatusPill(totalPendingCount.formatted(), .attention)
+                    CalmStatusLabel(totalPendingCount.formatted(), .attention)
                         .monospacedDigit()
                         .fixedSize()
                 }
@@ -715,10 +715,10 @@ struct AgentHomeView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 TMFlowLayout(spacing: 6) {
                                     Text(verbatim: pack.name).font(.callout.weight(.semibold))
-                                    StatusPill("v\(pack.packVersion)", .off)
-                                    StatusPill("\(pack.handoffArtifacts.count) handoff\(pack.handoffArtifacts.count == 1 ? "" : "s")", pack.handoffArtifacts.isEmpty ? .off : .ready)
+                                    CalmStatusLabel("v\(pack.packVersion)", .off)
+                                    CalmStatusLabel("\(pack.handoffArtifacts.count) handoff\(pack.handoffArtifacts.count == 1 ? "" : "s")", pack.handoffArtifacts.isEmpty ? .off : .ready)
                                     if !pack.privateTerms.isEmpty {
-                                        StatusPill("\(pack.privateTerms.count) private term\(pack.privateTerms.count == 1 ? "" : "s")", .attention)
+                                        CalmStatusLabel("\(pack.privateTerms.count) private term\(pack.privateTerms.count == 1 ? "" : "s")", .attention)
                                     }
                                 }
                                 Text(verbatim: "ID: \(pack.projectId.uuidString.lowercased())")
@@ -733,7 +733,7 @@ struct AgentHomeView: View {
                                 if !pack.approvedFolders.isEmpty {
                                     TMFlowLayout(spacing: 4) {
                                         ForEach(pack.approvedFolders, id: \.self) { folder in
-                                            StatusPill(CloakByteFormat.folderLabel(for: folder, among: settings.localContextOptions.approvedFolders), .off, symbol: "folder")
+                                            CalmStatusLabel(CloakByteFormat.folderLabel(for: folder, among: settings.localContextOptions.approvedFolders), .off, symbol: "folder")
                                         }
                                     }
                                 }
@@ -811,7 +811,7 @@ struct AgentHomeView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             TMFlowLayout(spacing: 6) {
                                 Text(verbatim: job.opId).font(.caption.weight(.semibold).monospaced())
-                                StatusPill(jobStateLabel(job.state), jobStateTone(job.state))
+                                CalmStatusLabel(jobStateLabel(job.state), jobStateTone(job.state))
                             }
                             if let reason = job.stopUnconfirmedReason, !reason.isEmpty {
                                 Text(verbatim: reason).font(.caption2).foregroundStyle(.orange)
@@ -855,7 +855,7 @@ struct AgentHomeView: View {
                 if !store.receipts.isEmpty {
                     ForEach(store.receipts.prefix(10)) { entry in
                         HStack(spacing: 8) {
-                            StatusPill(entry.verified ? "Ed25519 verified" : "Invalid signature", entry.verified ? .ready : .blocked, symbol: entry.verified ? "checkmark.seal" : "xmark.seal")
+                            CalmStatusLabel(entry.verified ? "Ed25519 verified" : "Invalid signature", entry.verified ? .ready : .blocked, symbol: entry.verified ? "checkmark.seal" : "xmark.seal")
                                 .fixedSize()
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(verbatim: entry.receipt.payload.opId).font(.caption.weight(.medium).monospaced()).lineLimit(1).truncationMode(.middle)
@@ -1015,9 +1015,9 @@ private struct ProposalReviewSheet: View {
             HStack {
                 Text("Review Handoff Proposal").font(.title3.weight(.semibold))
                 Spacer()
-                StatusPill("Rehearsed Epoch #\(proposal.policyEpoch)", .off)
+                CalmStatusLabel("Rehearsed Epoch #\(proposal.policyEpoch)", .off)
                 if let live = livePolicy {
-                    StatusPill("Live Epoch #\(live.policyEpoch)", drifted ? .blocked : .ready)
+                    CalmStatusLabel("Live Epoch #\(live.policyEpoch)", drifted ? .blocked : .ready)
                 }
             }
             Text(verbatim: proposal.plainEnglishSummary).font(.callout)
@@ -1057,11 +1057,11 @@ private struct ProposalReviewSheet: View {
             } else if let preview {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
-                        StatusPill("SHA-256 verified", .ready, symbol: "checkmark.seal")
-                        StatusPill("0 secrets", .ready)
+                        CalmStatusLabel("SHA-256 verified", .ready, symbol: "checkmark.seal")
+                        CalmStatusLabel("0 secrets", .ready)
                         if proposal.redactedTermCount > 0 {
                             let hits = proposal.redactedTermCount
-                            StatusPill("\(hits.formatted()) private term \(hits == 1 ? "hit" : "hits")", .attention)
+                            CalmStatusLabel("\(hits.formatted()) private term \(hits == 1 ? "hit" : "hits")", .attention)
                                 .monospacedDigit()
                                 .fixedSize()
                         }
@@ -1235,7 +1235,7 @@ private struct VerifiedHandoffSheet: View {
             HStack {
                 Text(verbatim: result.artifact.title).font(.title3.weight(.semibold))
                 Spacer()
-                StatusPill("SHA-256 verified", .ready, symbol: "checkmark.seal")
+                CalmStatusLabel("SHA-256 verified", .ready, symbol: "checkmark.seal")
             }
             Text(verbatim: "\(result.artifact.fileName) · \(result.artifact.bytes) bytes · sha256:\(result.verifiedSha256)")
                 .font(.caption2.monospaced())
@@ -1287,9 +1287,9 @@ private struct SiwaProposalReviewSheet: View {
             HStack {
                 Text("Review SIWA Grant Proposal").font(.title3.weight(.semibold))
                 Spacer()
-                StatusPill(proposal.policyEpoch > 0 ? "Staged Epoch #\(proposal.policyEpoch)" : "Missing Epoch", proposal.policyEpoch > 0 ? .off : .blocked)
+                CalmStatusLabel(proposal.policyEpoch > 0 ? "Staged Epoch #\(proposal.policyEpoch)" : "Missing Epoch", proposal.policyEpoch > 0 ? .off : .blocked)
                 if let live = livePolicy {
-                    StatusPill("Live Epoch #\(live.policyEpoch)", drifted ? .blocked : .ready)
+                    CalmStatusLabel("Live Epoch #\(live.policyEpoch)", drifted ? .blocked : .ready)
                 }
             }
             Text(verbatim: "Agent: \(proposal.agentName) (\(proposal.agentId.uuidString.lowercased().prefix(8))…)")

@@ -87,6 +87,15 @@ struct AgentsView: View {
                 if let selection {
                     UnifiedAgentProposalsSection(settings: settings, selection: selection)
                 }
+                Section {
+                    let conduitSummary = ActivityDashboardSummary.build(apps: effectiveApps, requests: effectiveRequests, auditEvents: door.permissionCenter.auditLog, activeGrants: door.permissionCenter.activeGrants, spendSnapshot: snapshot, defaultRoute: settings.doorPayment.macRoute)
+                    IncognitoTokenConduitView(
+                        summary: conduitSummary, door: door, settings: settings, initiallyExpanded: false,
+                        onInspectReceipt: { activeSheet = .inspectReceipt($0) },
+                        onTestFirewall: { activeSheet = .firewallTest },
+                        onOpenActivity: { selection?.connectedAppsTab = .activity }
+                    ).listRowInsets(EdgeInsets())
+                }
                 appsSection(line: line, snapshot: snapshot, dailyLimit: dailyLimit)
                 hermesPrivacySection(line: line); firewallSection(snapshot: snapshot)
                 yukonRunnerSection(line: line); activitySection; advancedConnectionSection(line: line)
@@ -200,7 +209,7 @@ struct AgentsView: View {
                     .buttonStyle(.borderless).padding(.horizontal, 6).padding(.vertical, 3).arrivalPulse(.connectedAppsPrimary, cornerRadius: 6)
             }
             AdaptiveSplitRow {
-                HStack(spacing: 8) { Text("Apps"); StatusPill(state.text, state.tone) }
+                HStack(spacing: 8) { Text("Apps"); CalmStatusLabel(state.text, state.tone, sep: true) }
             } trailing: {
                 actions.fixedSize(horizontal: true, vertical: false)
             }
@@ -224,7 +233,7 @@ struct AgentsView: View {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "terminal").font(.system(size: 13, weight: .medium)).foregroundStyle(.primary).frame(width: 28, height: 28)
                     .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 7, style: .continuous)).accessibilityHidden(true)
-                HStack(spacing: 6) { Text(tool.name).font(.callout.weight(.semibold)); InfoButton("About \(tool.name)", note: tool.path); StatusPill(isBusy ? "Disconnecting" : "Connected", isBusy ? .working : .ready) }
+                HStack(spacing: 6) { Text(tool.name).font(.callout.weight(.semibold)); InfoButton("About \(tool.name)", note: tool.path); CalmStatusLabel(isBusy ? "Disconnecting" : "Connected", isBusy ? .working : .ready, sep: true) }
                 Spacer(minLength: 8)
                 Button(isMCPBusy ? "Updating…" : (isMCPWired ? "Remove MCP" : "Wire Context MCP")) { toggleContextMCP(for: tool, currentlyWired: isMCPWired) }.controlSize(.small).disabled(isBusy || isTesting || isMCPBusy)
                 Button("Disconnect") { disconnectTool(tool, linkedAppID: nil) }.controlSize(.small).disabled(isBusy || isTesting)
@@ -246,7 +255,7 @@ struct AgentsView: View {
                 let isBusy = wiringToolIDs.contains(tool.id)
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "terminal").font(.callout).foregroundStyle(.secondary).frame(width: toolSymbolWidth).accessibilityHidden(true)
-                    HStack(spacing: 6) { Text(tool.name).font(.callout.weight(.medium)); InfoButton("About \(tool.name)", note: tool.path); StatusPill(isBusy ? "Connecting" : "Not connected", isBusy ? .working : .off) }
+                    HStack(spacing: 6) { Text(tool.name).font(.callout.weight(.medium)); InfoButton("About \(tool.name)", note: tool.path); CalmStatusLabel(isBusy ? "Connecting" : "Not connected", isBusy ? .working : .off, sep: true) }
                     Spacer(minLength: 8)
                     Button(isBusy ? "Connecting…" : "Connect") { connectTool(tool) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(isBusy)
                 }.padding(.horizontal, 10).padding(.vertical, 7).background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 8, style: .continuous))

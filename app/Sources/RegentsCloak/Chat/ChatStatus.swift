@@ -24,10 +24,7 @@ private struct Light: View {
 struct Busy: View {
     let title: String; let started: Date
     var body: some View {
-        HStack(spacing: 8) {
-            ProgressView().controlSize(.small).accessibilityLabel(title)
-            Text(timerInterval: started...Date.distantFuture, countsDown: false).monospacedDigit().foregroundStyle(.secondary)
-        }.accessibilityElement(children: .combine).tip(title)
+        CrownThinkingStrip(mode: .cloud, rate: 0.65, progress: 0.6, label: title, started: started).tip(title)
     }
 }
 
@@ -64,12 +61,16 @@ struct LocalBusy: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small).accessibilityHidden(true)
-                Text(statusText).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).id(statusText)
-                    .transition(reduceMotion ? .identity : .opacity).animation(reduceMotion ? nil : Motion.settle, value: statusText)
-                Text(timerInterval: answering.started...Date.distantFuture, countsDown: false).font(.callout).monospacedDigit().foregroundStyle(.tertiary).fixedSize()
-            }
+            CrownThinkingStrip(
+                mode: .local,
+                rate: answering.partial.isEmpty ? 0.35 : 0.85,
+                progress: answering.stage == .startingModel ? 0.2 : (answering.partial.isEmpty ? 0.55 : 1.0),
+                label: statusText,
+                started: answering.started
+            )
+            .id(statusText)
+            .transition(reduceMotion ? .identity : .opacity)
+            .animation(reduceMotion ? nil : Motion.settle, value: statusText)
             if case .downloading(let done, let total) = activeVmlxState, total > 0 {
                 HStack(spacing: 8) {
                     ProgressView(value: Double(done), total: Double(total)).controlSize(.small).frame(maxWidth: 220)

@@ -2,6 +2,19 @@ import CloakChat
 import CloakDoor
 import SwiftUI
 
+struct SelectableToggleChip: View {
+    let title: String; let isSelected: Bool; let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(.caption.weight(.medium)).lineLimit(1).padding(.horizontal, 9).padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(isSelected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.05)))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(isSelected ? Color.accentColor.opacity(0.55) : Color.primary.opacity(0.12), lineWidth: 0.75))
+                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+        }
+        .buttonStyle(.plain).fixedSize().accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
 struct PinAppButton: View {
     let app: AgentApp; let action: () -> Void
     var body: some View {
@@ -50,7 +63,7 @@ struct AppRow: View {
             HStack(spacing: 6) {
                 Text(app.name).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.tail).tip(app.name).layoutPriority(1)
                 if let tool = detectedTool { InfoButton("About \(tool.name)", note: tool.path) }
-                StatusPill(isDisconnecting ? "Disconnecting" : state.text, isDisconnecting ? .working : state.tone).fixedSize()
+                CalmStatusLabel(isDisconnecting ? "Disconnecting" : state.text, isDisconnecting ? .working : state.tone, truncatable: false, sep: true)
             }
         }
     }
@@ -107,9 +120,9 @@ struct AppRow: View {
                 }
             }
             if activeGrantCount > 0 {
-                Button { onOpenPermissions?() } label: { StatusPill("\(activeGrantCount) \(activeGrantCount == 1 ? "grant" : "grants")", .ready) }.buttonStyle(.plain).tip("Active Context API grants for \(app.name). Click to manage in Permissions.")
+                Button { onOpenPermissions?() } label: { CalmStatusLabel("\(activeGrantCount) \(activeGrantCount == 1 ? "grant" : "grants")", .ready, truncatable: false) }.buttonStyle(.plain).tip("Active Context API grants for \(app.name). Click to manage in Permissions.")
             } else if pausedGrantCount > 0 {
-                Button { onOpenPermissions?() } label: { StatusPill("\(pausedGrantCount) \(pausedGrantCount == 1 ? "grant" : "grants") (paused)", .attention) }.buttonStyle(.plain).tip("Grants are inactive while this app or Connected Apps are paused.")
+                Button { onOpenPermissions?() } label: { CalmStatusLabel("\(pausedGrantCount) \(pausedGrantCount == 1 ? "grant" : "grants") (paused)", .attention, truncatable: false) }.buttonStyle(.plain).tip("Grants are inactive while this app or Connected Apps are paused.")
             }
         }
     }
@@ -236,12 +249,9 @@ struct AppPolicySheet: View {
                             TMFlowLayout(spacing: 6) {
                                 ForEach(candidateAlts) { alt in
                                     let on = allowedAlternatives.contains(alt)
-                                    Button { if on { allowedAlternatives.remove(alt) } else { allowedAlternatives.insert(alt) } } label: {
-                                        Text(alt.providerName).font(.caption.weight(.medium)).lineLimit(1).padding(.horizontal, 9).padding(.vertical, 4)
-                                            .background(Capsule().fill(on ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05)))
-                                            .overlay(Capsule().strokeBorder(on ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 0.75))
-                                            .foregroundStyle(on ? Color.primary : Color.secondary)
-                                    }.buttonStyle(.plain).fixedSize().accessibilityAddTraits(on ? .isSelected : [])
+                                    SelectableToggleChip(title: alt.providerName, isSelected: on) {
+                                        if on { allowedAlternatives.remove(alt) } else { allowedAlternatives.insert(alt) }
+                                    }
                                 }
                             }
                         }.disabled(isLocalOnly).opacity(isLocalOnly ? 0.55 : 1)

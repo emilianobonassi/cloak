@@ -23,11 +23,11 @@ extension AgentsView {
 
             if isProtected {
                 HStack(spacing: 6) {
-                    StatusPill(hermesLiveCacheBadge ?? "Prompt cache preserved", .ready)
-                    if profile?.contextMcpWired == true { StatusPill("Context MCP", .ready) }
-                    if profile?.localAuxEnabled == true { StatusPill("Local aux $0", .ready) }
+                    CalmStatusLabel(hermesLiveCacheBadge ?? "Prompt cache preserved", .ready)
+                    if profile?.contextMcpWired == true { CalmStatusLabel("Context MCP", .ready, sep: true) }
+                    if profile?.localAuxEnabled == true { CalmStatusLabel("Local aux $0", .ready, sep: true) }
                     if let activeCount = hermesRemoteMCP?.activeLeases.count, activeCount > 0 {
-                        StatusPill("Remote MCP (\(activeCount))", .ready)
+                        CalmStatusLabel("Remote MCP (\(activeCount))", .ready, sep: true)
                     }
                     Spacer(minLength: 4)
                     if profile?.contextMcpWired == true {
@@ -213,7 +213,7 @@ extension AgentsView {
         } header: {
             HStack(spacing: 8) {
                 Text("Hermes Agent 1.0")
-                StatusPill(pill.text, pill.tone)
+                CalmStatusLabel(pill.text, pill.tone, sep: true)
                 InfoButton(
                     "About Hermes Privacy",
                     note: "Protects local Hermes Desktop & CLI traffic through Cloak Incognito (Private Data Mask, prompt-cache-safe Rewrite + Rehydration, Tor, and spend caps) with a reversible backup of ~/.hermes/config.yaml. Remote Hermes Cloud inference runs on Nous servers — use the Cloud Migration Audit before migrating a profile."

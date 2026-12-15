@@ -33,8 +33,8 @@ struct PermissionsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text("Permissions").font(.title.weight(.semibold))
-                    if door.state == .open { StatusPill("Context API open", .ready, symbol: "checkmark.shield") }
-                    else { StatusPill("Gateway closed", .off) }
+                    if door.state == .open { CalmStatusLabel("Context API open", .ready, symbol: "checkmark.shield") }
+                    else { CalmStatusLabel("Gateway closed", .off) }
                 }
                 Text("Control which connected agents can read your Library files, Portable AI Profile, Memory, and Projects.").font(.caption).foregroundStyle(.secondary)
             }
@@ -47,7 +47,7 @@ struct PermissionsView: View {
 
     private var contextAPISection: some View {
         SectionGroup("Context API") {
-            StatusPill("127.0.0.1 only", .ready, symbol: "lock.fill")
+            CalmStatusLabel("127.0.0.1 only", .ready, symbol: "lock.fill")
             Button("Preview Dialog") { PermissionPromptHUDController.shared.preview() }.controlSize(.small)
             Button("Connected Apps…", action: openConnectedApps).controlSize(.small)
         } content: {
@@ -93,15 +93,15 @@ struct PermissionsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(grant.appName).font(.callout.weight(.semibold))
-                TimelineView(.everyMinute) { StatusPill(grant.expirySummary(at: $0.date), grant.expiresAt == nil ? .attention : .ready) }
-                if door.isPaused || settings.doorPaused { StatusPill("Incognito paused", .attention) }
-                else if door.apps.first(where: { $0.id == grant.appID })?.policy.isPaused == true { StatusPill("App paused", .attention) }
+                TimelineView(.everyMinute) { CalmStatusLabel(grant.expirySummary(at: $0.date), grant.expiresAt == nil ? .attention : .ready) }
+                if door.isPaused || settings.doorPaused { CalmStatusLabel("Incognito paused", .attention) }
+                else if door.apps.first(where: { $0.id == grant.appID })?.policy.isPaused == true { CalmStatusLabel("App paused", .attention) }
                 Spacer()
                 Button("Revoke", role: .destructive) { permissions.revoke(grantID: grant.id) }.controlSize(.small)
             }
             if let purpose = grant.purpose { Text("Purpose: \(purpose)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 185), alignment: .leading)], alignment: .leading, spacing: 6) {
-                ForEach(AgentPermissionScope.grantableContextScopes.filter { grant.scopes.contains($0) }) { StatusPill($0.title, .off, symbol: $0.symbol) }
+                ForEach(AgentPermissionScope.grantableContextScopes.filter { grant.scopes.contains($0) }) { CalmStatusLabel($0.title, .off, symbol: $0.symbol) }
             }
             if grant.scopes.contains(.readAIProfile) {
                 let cats = AIProfileCategory.allCases.filter { grant.allowedProfileCategories.contains($0) }.map(\.title).joined(separator: " · ")
@@ -112,7 +112,7 @@ struct PermissionsView: View {
                 Text("Draft output: \(outputLabel) (new files only)").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).help(grant.allowedOutputFolder ?? "Private Inbox")
             }
             if let cap = grant.inferenceBudgetMicroUSD, let rem = grant.remainingInferenceBudgetMicroUSD {
-                StatusPill(rem > 0 ? "Budget: \(ArcUSDC(microUnits: rem).formattedUSD) of \(ArcUSDC(microUnits: cap).formattedUSD) left" : "Inference budget reached", rem > 0 ? .ready : .blocked, symbol: "creditcard")
+                CalmStatusLabel(rem > 0 ? "Budget: \(ArcUSDC(microUnits: rem).formattedUSD) of \(ArcUSDC(microUnits: cap).formattedUSD) left" : "Inference budget reached", rem > 0 ? .ready : .blocked, symbol: "creditcard")
             }
         }.padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
     }
@@ -123,7 +123,7 @@ struct PermissionsView: View {
                 ForEach(AgentPermissionScope.hardBlockedScopes) { scope in
                     HStack(spacing: 8) {
                         Image(systemName: scope.symbol).foregroundStyle(.secondary).frame(width: 18).accessibilityHidden(true)
-                        Text(scope.title).font(.callout); Spacer(); StatusPill("Not permitted", .blocked)
+                        Text(scope.title).font(.callout); Spacer(); CalmStatusLabel("Not permitted", .blocked)
                     }
                 }
             }.padding(10).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8)).overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.separator))
@@ -142,7 +142,7 @@ struct PermissionsView: View {
                 LazyVStack(spacing: 6) {
                     ForEach(permissions.auditLog.prefix(25)) { event in
                         HStack(alignment: .top, spacing: 8) {
-                            StatusPill(event.verdict.label, event.verdict.isAllowed ? .ready : (event.verdict == .revoked ? .attention : .blocked))
+                            CalmStatusLabel(event.verdict.label, event.verdict.isAllowed ? .ready : (event.verdict == .revoked ? .attention : .blocked))
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(event.appName) · \(event.scope.title)").font(.caption.weight(.semibold))
                                 Text("\(event.endpoint) — \(event.detail)").font(.caption2).foregroundStyle(.secondary)

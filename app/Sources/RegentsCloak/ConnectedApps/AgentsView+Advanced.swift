@@ -39,7 +39,7 @@ extension AgentsView {
                     HStack(spacing: 10) {
                         switch line {
                         case .open:
-                            StatusPill("Open", .ready)
+                            CalmStatusLabel("Open", .ready)
                             Text("Port \(String(door.port))").foregroundStyle(.secondary)
                             Button {
                                 checkingConnection = true; connectionCheck = nil
@@ -48,9 +48,9 @@ extension AgentsView {
                                 if checkingConnection { HStack(spacing: 4) { ProgressView().controlSize(.mini); Text("Testing…") } }
                                 else { Text("Test Connection") }
                             }.disabled(checkingConnection)
-                        case .stopped: StatusPill("Closed", .off)
-                        case .opening: StatusPill("Opening", .working)
-                        case .refused: StatusPill("Can't open", .blocked)
+                        case .stopped: CalmStatusLabel("Closed", .off)
+                        case .opening: CalmStatusLabel("Opening", .working)
+                        case .refused: CalmStatusLabel("Can't open", .blocked)
                         }
                     }
                 }

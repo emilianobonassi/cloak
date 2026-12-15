@@ -92,7 +92,7 @@ extension AgentsView {
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Daily spend cap")
-                    if snapshot.corruption != nil { StatusPill("Blocked", .blocked) }
+                    if snapshot.corruption != nil { CalmStatusLabel("Blocked", .blocked) }
                     else {
                         Text(SpendSnapshot.formatTodayLine(spentMicroUSD: snapshot.spentTodayMicroUSD, limitMicroUSD: settings.spendGuardEnabled ? dailyLimit : nil, pendingMicroUSD: snapshot.reservedMicroUSD))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -102,7 +102,7 @@ extension AgentsView {
 
             DisclosureGroup("Limits & Receipts", isExpanded: Binding(get: { showMoreSpendLimits || !monthlyValid || !perCallValid }, set: { showMoreSpendLimits = $0 })) {
                 LabeledContent("This month") {
-                    if snapshot.corruption != nil { StatusPill("Blocked", .blocked) }
+                    if snapshot.corruption != nil { CalmStatusLabel("Blocked", .blocked) }
                     else {
                         Text(SpendSnapshot.formatMonthLine(spentMicroUSD: snapshot.spentThisMonthMicroUSD, limitMicroUSD: settings.spendGuardEnabled ? monthlyLimit : nil, pendingMicroUSD: snapshot.reservedThisMonthMicroUSD))
                             .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
@@ -119,17 +119,11 @@ extension AgentsView {
                         TMFlowLayout(spacing: 6) {
                             ForEach(PaymentNetwork.all) { net in
                                 let allowed = settings.spendAllowedNetworks.contains(net.id)
-                                Button {
+                                SelectableToggleChip(title: net.name, isSelected: allowed) {
                                     var next = settings.spendAllowedNetworks
                                     if allowed { next.remove(net.id) } else { next.insert(net.id) }
                                     settings.spendAllowedNetworks = next
-                                } label: {
-                                    Text(net.name).font(.caption.weight(.medium)).padding(.horizontal, 9).padding(.vertical, 4)
-                                        .background(Capsule().fill(allowed ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05)))
-                                        .overlay(Capsule().strokeBorder(allowed ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.12), lineWidth: 0.75))
-                                        .foregroundStyle(allowed ? Color.primary : Color.secondary)
                                 }
-                                .buttonStyle(.plain).fixedSize().accessibilityAddTraits(allowed ? .isSelected : [])
                                 .tip("\(net.name) (chain \(net.chainID)\(net.circleDomain.map { ", Circle domain \($0)" } ?? "")): \(net.roleSummary)")
                             }
                         }
@@ -191,13 +185,13 @@ extension AgentsView {
         }
     }
 
-    private static func receiptPill(_ status: SpendReceipt.Status) -> StatusPill {
+    private static func receiptPill(_ status: SpendReceipt.Status) -> CalmStatusLabel {
         switch status {
-        case .reserved: StatusPill("Pending", .working)
-        case .settled: StatusPill("Settled", .ready)
-        case .ambiguous: StatusPill("Ambiguous", .attention)
-        case .released: StatusPill("Released", .off)
-        case .failed: StatusPill("Failed", .off)
+        case .reserved: CalmStatusLabel("Pending", .working)
+        case .settled: CalmStatusLabel("Settled", .ready)
+        case .ambiguous: CalmStatusLabel("Ambiguous", .attention)
+        case .released: CalmStatusLabel("Released", .off)
+        case .failed: CalmStatusLabel("Failed", .off)
         }
     }
 
@@ -253,7 +247,7 @@ extension AgentsView {
             ruleToggle("Cover traffic", subtitle: settings.securityProfile.enforcesTorAndCover ? "Always on under \(settings.securityProfile.title). Visits random public pages over Tor to blur when you send." : "Visits random public pages over Tor while Cloak runs.", isOn: $settings.cover, disabled: settings.securityProfile.enforcesTorAndCover)
         }
         ruleToggle("Clipboard Guard", subtitle: "Watches on this Mac for copied API or private keys, skipping password managers, and offers Scrub or Clear.", isOn: $settings.clipboardSecretGuard)
-        LabeledContent { StatusPill(settings.doorMaskEntities ? "On" : "Off", settings.doorMaskEntities ? .ready : .off) } label: {
+        LabeledContent { CalmStatusLabel(settings.doorMaskEntities ? "On" : "Off", settings.doorMaskEntities ? .ready : .off) } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Restore names")
                 Text("Restores recognized placeholders in replies you see. Secret values and tool-call arguments are never restored.").font(.caption).foregroundStyle(.secondary)
@@ -287,18 +281,18 @@ extension AgentsView {
             HStack(spacing: 8) {
                 switch neural.status {
                 case .notDownloaded:
-                    StatusPill("Not downloaded", .off); Spacer()
+                    CalmStatusLabel("Not downloaded", .off); Spacer()
                     Button("Download \(neural.formattedSize)") { settings.doorNeuralPII = true; neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) }.controlSize(.small).disabled(!settings.regentsOnline)
                 case .installed:
-                    StatusPill("Off", .off); Spacer()
+                    CalmStatusLabel("Off", .off); Spacer()
                     Button("Remove", role: .destructive) { settings.doorNeuralPII = false; neural.removeModel() }.controlSize(.small)
-                case .downloading: StatusPill("Downloading", .working); Spacer()
-                case .loading: StatusPill("Loading", .working); Spacer()
+                case .downloading: CalmStatusLabel("Downloading", .working); Spacer()
+                case .loading: CalmStatusLabel("Loading", .working); Spacer()
                 case .ready:
-                    StatusPill(settings.doorNeuralPII ? "On" : "Off", settings.doorNeuralPII ? .ready : .off); Spacer()
+                    CalmStatusLabel(settings.doorNeuralPII ? "On" : "Off", settings.doorNeuralPII ? .ready : .off); Spacer()
                     Button("Remove", role: .destructive) { settings.doorNeuralPII = false; neural.removeModel() }.controlSize(.small)
                 case .failed(let message):
-                    StatusPill("Failed", .attention)
+                    CalmStatusLabel("Failed", .attention)
                     Text(message).font(.caption).foregroundStyle(.secondary).lineLimit(2); Spacer()
                     Button("Try Again") { settings.doorNeuralPII = true; neural.downloadAndLoad(allowsClearnetDownload: settings.regentsOnline) }.controlSize(.small).disabled(!settings.regentsOnline)
                 }
