@@ -143,11 +143,19 @@ impl ImdTokenCapRule {
         per_request_cap_atomic: &str,
         cumulative_cap_atomic: &str,
     ) -> Result<Self, ImdJournalError> {
+        let per_req = canonicalize_u256_decimal(per_request_cap_atomic)?;
+        let cum = canonicalize_u256_decimal(cumulative_cap_atomic)?;
+        if parse_u256_be(&per_req)? > parse_u256_be(&cum)? {
+            return Err(ImdPaymentError::InvalidUint256(
+                "per-request cap cannot exceed cumulative cap".into(),
+            )
+            .into());
+        }
         Ok(Self {
             chain_id,
             token_address: to_eip55_checksum(&parse_nonzero_address(token_address)?),
-            per_request_cap_atomic: canonicalize_u256_decimal(per_request_cap_atomic)?,
-            cumulative_cap_atomic: canonicalize_u256_decimal(cumulative_cap_atomic)?,
+            per_request_cap_atomic: per_req,
+            cumulative_cap_atomic: cum,
             cumulative_spent_atomic: "0".into(),
         })
     }
@@ -242,7 +250,7 @@ impl ImdTokenSpendPolicy {
         let rule = self
             .rules
             .get(&ImdTokenCapRule::key(chain_id, &token))
-            .ok_or_else(|| ImdJournalError::DisallowedToken { chain_id, token })?;
+            .ok_or(ImdJournalError::DisallowedToken { chain_id, token })?;
         let amt = parse_u256_be(amount_atomic)?;
         if u256_is_zero(&amt) {
             return Err(ImdPaymentError::InvalidUint256("spend amount must be > 0".into()).into());
@@ -322,11 +330,30 @@ pub struct ImdJournalEntry {
 pub struct ImdJournalState {
     pub policy: ImdTokenSpendPolicy,
     pub entries: Vec<ImdJournalEntry>,
+    #[serde(default)]
+    pub cumulative_spent_by_token: BTreeMap<String, String>,
+}
+
+impl ImdJournalState {
+    fn record_spent_and_track(
+        &mut self,
+        chain_id: u64,
+        token_address: &str,
+        amount_atomic: &str,
+    ) -> Result<String, ImdJournalError> {
+        let next = self
+            .policy
+            .record_spent(chain_id, token_address, amount_atomic)?;
+        let key = ImdTokenCapRule::key(chain_id, token_address);
+        self.cumulative_spent_by_token.insert(key, next.clone());
+        Ok(next)
+    }
 }
 
 pub struct BeginImdOperationParams<'a> {
     pub operation_id: &'a str,
     pub request_key: &'a str,
+    pub order_id: Option<&'a str>,
     pub bearer_secret_id: &'a str,
     pub review: &'a ReviewedPaymentInput,
     pub policy_version: &'a str,
@@ -348,6 +375,10 @@ pub enum ImdReconcileSnapshot {
         tx_hash: Option<String>,
         reason: String,
         refund_status: String,
+    },
+    Refunded {
+        order_id: String,
+        tx_hash: Option<String>,
     },
     PaymentFailed {
         reason: String,
@@ -433,27 +464,89 @@ impl ImdOperationJournal {
         Ok(Self::load_store(data_dir)?.data().clone())
     }
 
-    /// Updates policy caps while preserving already-recorded cumulative spend per token.
+    /// Updates policy caps while preserving already-recorded cumulative spend per token
+    /// even if a token rule was temporarily removed and re-added later.
     pub fn set_policy(
         data_dir: &Path,
         mut policy: ImdTokenSpendPolicy,
     ) -> Result<ImdJournalState, ImdJournalError> {
+        for rule in policy.rules.values_mut() {
+            rule.per_request_cap_atomic = canonicalize_u256_decimal(&rule.per_request_cap_atomic)?;
+            rule.cumulative_cap_atomic = canonicalize_u256_decimal(&rule.cumulative_cap_atomic)?;
+            rule.cumulative_spent_atomic =
+                canonicalize_u256_decimal(&rule.cumulative_spent_atomic)?;
+            if parse_u256_be(&rule.per_request_cap_atomic)?
+                > parse_u256_be(&rule.cumulative_cap_atomic)?
+            {
+                return Err(ImdPaymentError::InvalidUint256(
+                    "per-request cap cannot exceed cumulative cap".into(),
+                )
+                .into());
+            }
+        }
         Self::with_store(data_dir, |store| {
             Ok(store.mutate_and_persist("IMD payment journal", |state| {
+                for (key, prev) in &state.policy.rules {
+                    let prev_w = parse_u256_be(&prev.cumulative_spent_atomic).unwrap_or([0; 32]);
+                    let hist_w = state
+                        .cumulative_spent_by_token
+                        .get(key)
+                        .and_then(|s| parse_u256_be(s).ok())
+                        .unwrap_or([0; 32]);
+                    if prev_w > hist_w {
+                        state
+                            .cumulative_spent_by_token
+                            .insert(key.clone(), prev.cumulative_spent_atomic.clone());
+                    }
+                }
                 for (key, new_rule) in &mut policy.rules {
-                    if let Some(prev) = state.policy.rules.get(key) {
-                        let prev_w =
-                            parse_u256_be(&prev.cumulative_spent_atomic).unwrap_or([0; 32]);
-                        let new_w =
-                            parse_u256_be(&new_rule.cumulative_spent_atomic).unwrap_or([0; 32]);
-                        if prev_w > new_w {
-                            new_rule.cumulative_spent_atomic = prev.cumulative_spent_atomic.clone();
-                        }
+                    let hist_str = state.cumulative_spent_by_token.get(key);
+                    let hist_w = hist_str
+                        .and_then(|s| parse_u256_be(s).ok())
+                        .unwrap_or([0; 32]);
+                    let new_w = parse_u256_be(&new_rule.cumulative_spent_atomic).unwrap_or([0; 32]);
+                    if let Some(h) = hist_str
+                        && hist_w > new_w
+                    {
+                        new_rule.cumulative_spent_atomic = h.clone();
+                    } else if new_w > hist_w {
+                        state
+                            .cumulative_spent_by_token
+                            .insert(key.clone(), new_rule.cumulative_spent_atomic.clone());
                     }
                 }
                 state.policy = policy;
                 state.clone()
             })?)
+        })
+    }
+
+    /// Releases never-signed `Quoted` entries whose quote deadline has elapsed so they no
+    /// longer reserve cumulative spend cap. Strictly never touches `SignedPending`/`Uncertain`.
+    pub fn expire_stale_quoted_entries(
+        data_dir: &Path,
+        now_unix_secs: u64,
+    ) -> Result<usize, ImdJournalError> {
+        Self::with_store(data_dir, |store| {
+            let expired = store.try_mutate_and_persist("IMD payment journal", |state| {
+                let now = Utc::now().to_rfc3339();
+                let mut count = 0usize;
+                for e in &mut state.entries {
+                    if matches!(e.payment_track, OrderPaymentTrack::Quoted)
+                        && e.review.expires_at > 0
+                        && e.review.expires_at <= now_unix_secs
+                    {
+                        e.payment_track = OrderPaymentTrack::Failed {
+                            reason: "Quote expired before signing.".into(),
+                        };
+                        e.admission_track = OrderAdmissionTrack::Expired;
+                        e.updated_at = now.clone();
+                        count += 1;
+                    }
+                }
+                (count > 0).then_some(count)
+            })?;
+            Ok(expired.unwrap_or(0))
         })
     }
 
@@ -528,11 +621,16 @@ impl ImdOperationJournal {
                 pending,
                 params.mainnet_opt_in,
             )?;
+            let order_id = params
+                .order_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let now = Utc::now().to_rfc3339();
             let entry = ImdJournalEntry {
                 operation_id: op_id.to_string(),
                 request_key: req_key.to_string(),
-                order_id: None,
+                order_id,
                 bearer_secret_id: bearer_id.to_string(),
                 reviewed_payload_hash: review_hash,
                 review: norm_review,
@@ -558,6 +656,7 @@ impl ImdOperationJournal {
         operation_id: &str,
         order_id: Option<&str>,
         payment_hash_hex: &str,
+        signed_deadline: Option<u64>,
     ) -> Result<ImdJournalEntry, ImdJournalError> {
         Self::mutate_entry(data_dir, operation_id, |state, idx| {
             let e = &mut state.entries[idx];
@@ -568,6 +667,9 @@ impl ImdOperationJournal {
             }
             if let Some(oid) = order_id.map(str::trim).filter(|s| !s.is_empty()) {
                 e.order_id = Some(oid.to_string());
+            }
+            if let Some(dl) = signed_deadline {
+                e.deadline = dl;
             }
             e.payment_hash = Some(payment_hash_hex.to_string());
             e.payment_track = OrderPaymentTrack::SignedPending;
@@ -597,16 +699,94 @@ impl ImdOperationJournal {
 
     /// Reconciles an existing operation from `GET /requests/:id` without double-charging,
     /// regressing terminal payments, or collapsing `RefusedAfterPayment` into a fabricated refund.
+    /// Permits strictly monotone forward enrichments out of `Confirmed` (`Refunded`, updated
+    /// `RefusedAfterPayment` refund status, or attaching late `job_id`/`goal_id`).
     pub fn reconcile_order(
         data_dir: &Path,
         operation_id: &str,
         snapshot: ImdReconcileSnapshot,
     ) -> Result<ImdJournalEntry, ImdJournalError> {
         Self::mutate_entry(data_dir, operation_id, |state, idx| {
-            if state.entries[idx].payment_track.is_terminal() {
-                return Err(ImdJournalError::InvalidStateTransition(
-                    "cannot overwrite terminal Confirmed/Refunded payment state".into(),
-                ));
+            match state.entries[idx].payment_track.clone() {
+                OrderPaymentTrack::Refunded { .. } => {
+                    return Err(ImdJournalError::InvalidStateTransition(
+                        "cannot overwrite terminal Refunded payment state".into(),
+                    ));
+                }
+                OrderPaymentTrack::Confirmed {
+                    tx_hash: existing_tx,
+                    amount_atomic,
+                    payer,
+                } => {
+                    let e = &mut state.entries[idx];
+                    match snapshot {
+                        ImdReconcileSnapshot::Refunded { order_id, tx_hash } => {
+                            e.order_id = Some(order_id);
+                            e.payment_track = OrderPaymentTrack::Refunded {
+                                tx_hash: tx_hash.or(existing_tx),
+                            };
+                            if let OrderAdmissionTrack::RefusedAfterPayment {
+                                refund_status, ..
+                            } = &mut e.admission_track
+                            {
+                                *refund_status = "Refunded".into();
+                            }
+                            return Ok(());
+                        }
+                        ImdReconcileSnapshot::RefusedAfterPayment {
+                            order_id,
+                            tx_hash,
+                            reason,
+                            refund_status,
+                        } if matches!(
+                            e.admission_track,
+                            OrderAdmissionTrack::RefusedAfterPayment { .. }
+                        ) =>
+                        {
+                            e.order_id = Some(order_id);
+                            e.payment_track = OrderPaymentTrack::Confirmed {
+                                tx_hash: tx_hash.or(existing_tx),
+                                amount_atomic,
+                                payer,
+                            };
+                            e.admission_track = OrderAdmissionTrack::RefusedAfterPayment {
+                                reason,
+                                refund_status,
+                            };
+                            return Ok(());
+                        }
+                        ImdReconcileSnapshot::Accepted {
+                            order_id,
+                            tx_hash,
+                            job_id,
+                            goal_id,
+                        } if matches!(e.admission_track, OrderAdmissionTrack::Accepted { .. }) => {
+                            let (cur_job, cur_goal) = match e.admission_track {
+                                OrderAdmissionTrack::Accepted { job_id, goal_id } => {
+                                    (job_id, goal_id)
+                                }
+                                _ => (None, None),
+                            };
+                            e.order_id = Some(order_id);
+                            e.payment_track = OrderPaymentTrack::Confirmed {
+                                tx_hash: tx_hash.or(existing_tx),
+                                amount_atomic,
+                                payer,
+                            };
+                            e.admission_track = OrderAdmissionTrack::Accepted {
+                                job_id: cur_job.or(job_id),
+                                goal_id: cur_goal.or(goal_id),
+                            };
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(ImdJournalError::InvalidStateTransition(
+                                "cannot overwrite terminal Confirmed/Refunded payment state".into(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
             let (cid, tok, amt, payer, accounted) = {
                 let e = &state.entries[idx];
@@ -624,7 +804,7 @@ impl ImdOperationJournal {
                     | ImdReconcileSnapshot::RefusedAfterPayment { .. }
             );
             if settled && !accounted {
-                state.policy.record_spent(cid, &tok, &amt)?;
+                state.record_spent_and_track(cid, &tok, &amt)?;
                 state.entries[idx].spend_accounted = true;
             }
             let e = &mut state.entries[idx];
@@ -660,6 +840,14 @@ impl ImdOperationJournal {
                         refund_status,
                     };
                 }
+                ImdReconcileSnapshot::Refunded { order_id, tx_hash } => {
+                    e.order_id = Some(order_id);
+                    e.payment_track = OrderPaymentTrack::Refunded { tx_hash };
+                    e.admission_track = OrderAdmissionTrack::RefusedAfterPayment {
+                        reason: "Order refunded by IMD.".into(),
+                        refund_status: "Refunded".into(),
+                    };
+                }
                 ImdReconcileSnapshot::PaymentFailed { reason } => {
                     e.payment_track = OrderPaymentTrack::Failed { reason };
                     e.admission_track = OrderAdmissionTrack::NotSubmitted;
@@ -679,22 +867,17 @@ impl ImdOperationJournal {
     }
 
     /// Merges read-only order visibility from `GET /requests/paid-by/:address` after `.cloakvault`
-    /// restore where local sealed bearer tokens are absent.
+    /// restore where local sealed bearer tokens are absent, also resolving matching non-terminal
+    /// `Quoted`/`SignedPending`/`Uncertain` entries to `Confirmed` (unlocking Permit2). Performs
+    /// zero disk writes when no entry changes.
     pub fn merge_paid_by_index(
         data_dir: &Path,
         orders: &[PaidByIndexOrder],
     ) -> Result<usize, ImdJournalError> {
         Self::with_store(data_dir, |store| {
-            Ok(store.mutate_and_persist("IMD payment journal", |state| {
-                let (now, mut added) = (Utc::now().to_rfc3339(), 0usize);
+            let changed = store.try_mutate_and_persist("IMD payment journal", |state| {
+                let (now, mut changed) = (Utc::now().to_rfc3339(), 0usize);
                 for ord in orders {
-                    if state
-                        .entries
-                        .iter()
-                        .any(|e| e.order_id.as_deref() == Some(ord.order_id.as_str()))
-                    {
-                        continue;
-                    }
                     let (Ok(payer), Ok(token), Ok(pay_to), Ok(amount)) = (
                         parse_nonzero_address(&ord.payer).map(|b| to_eip55_checksum(&b)),
                         parse_nonzero_address(&ord.token_address).map(|b| to_eip55_checksum(&b)),
@@ -716,6 +899,35 @@ impl ImdOperationJournal {
                             goal_id: ord.goal_id,
                         },
                     };
+                    if let Some(idx) = state
+                        .entries
+                        .iter()
+                        .position(|e| e.order_id.as_deref() == Some(ord.order_id.as_str()))
+                    {
+                        let can_promote = !state.entries[idx].payment_track.is_terminal()
+                            && state.entries[idx].review.chain_id == ord.chain_id
+                            && state.entries[idx].review.payer.eq_ignore_ascii_case(&payer)
+                            && state.entries[idx]
+                                .review
+                                .token_address
+                                .eq_ignore_ascii_case(&token);
+                        if can_promote {
+                            if !state.entries[idx].spend_accounted {
+                                let _ = state.record_spent_and_track(ord.chain_id, &token, &amount);
+                                state.entries[idx].spend_accounted = true;
+                            }
+                            let e = &mut state.entries[idx];
+                            e.payment_track = OrderPaymentTrack::Confirmed {
+                                tx_hash: ord.tx_hash.clone(),
+                                amount_atomic: amount,
+                                payer,
+                            };
+                            e.admission_track = admission_track;
+                            e.updated_at = now.clone();
+                            changed += 1;
+                        }
+                        continue;
+                    }
                     state.entries.push(ImdJournalEntry {
                         operation_id: format!("recovered:{}", ord.order_id),
                         request_key: format!("recovered:{}", ord.order_id),
@@ -738,7 +950,7 @@ impl ImdOperationJournal {
                         permit2_nonce: "0".into(),
                         deadline: 0,
                         payment_hash: None,
-                        spend_accounted: false,
+                        spend_accounted: true,
                         payment_track: OrderPaymentTrack::Confirmed {
                             tx_hash: ord.tx_hash.clone(),
                             amount_atomic: amount,
@@ -748,10 +960,11 @@ impl ImdOperationJournal {
                         created_at: now.clone(),
                         updated_at: now.clone(),
                     });
-                    added += 1;
+                    changed += 1;
                 }
-                added
-            })?)
+                (changed > 0).then_some(changed)
+            })?;
+            Ok(changed.unwrap_or(0))
         })
     }
 }
@@ -782,7 +995,7 @@ impl ImdBearerCustody {
         let secret_id = Uuid::new_v4().hyphenated().to_string();
         let mut raw = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(&mut *raw);
-        let token = Zeroizing::new(hex::encode(&*raw));
+        let token = Zeroizing::new(hex::encode(*raw));
         store.save_sealed_json(
             &Self::secret_path(data_dir, &secret_id)?,
             &*token,

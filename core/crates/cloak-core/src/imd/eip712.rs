@@ -558,6 +558,7 @@ pub struct SignedImdSubmission {
     pub payment_hash_hex: String,
     pub permit2_digest_hex: String,
     pub quote_approval_digest_hex: String,
+    pub permit2_deadline: u64,
 }
 
 impl fmt::Debug for SignedImdSubmission {
@@ -567,6 +568,7 @@ impl fmt::Debug for SignedImdSubmission {
             .field("payment_hash_hex", &self.payment_hash_hex)
             .field("permit2_digest_hex", &self.permit2_digest_hex)
             .field("quote_approval_digest_hex", &self.quote_approval_digest_hex)
+            .field("permit2_deadline", &self.permit2_deadline)
             .field("payment_signature_header", &"[REDACTED]")
             .field("quote_signature_hex", &"[REDACTED]")
             .finish()
@@ -652,6 +654,7 @@ pub fn sign_imd_paid_submission(
         payment_hash_hex,
         permit2_digest_hex: format!("0x{}", hex::encode(permit2_digest)),
         quote_approval_digest_hex: format!("0x{}", hex::encode(approval_digest)),
+        permit2_deadline: req.deadline,
     })
 }
 

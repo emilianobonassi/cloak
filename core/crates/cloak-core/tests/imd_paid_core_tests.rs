@@ -381,6 +381,7 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
             &BeginImdOperationParams {
                 operation_id: "op-1",
                 request_key: "rk-1",
+                order_id: Some("ord-1"),
                 bearer_secret_id: &bearer_id,
                 review: &review_4,
                 policy_version: "1",
@@ -400,6 +401,7 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
             &BeginImdOperationParams {
                 operation_id: "op-too-big",
                 request_key: "rk-too-big",
+                order_id: Some("ord-too-big"),
                 bearer_secret_id: &bearer_id,
                 review: &review_6,
                 policy_version: "1",
@@ -417,6 +419,7 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
         &BeginImdOperationParams {
             operation_id: "op-1",
             request_key: "rk-1",
+            order_id: Some("ord-1"),
             bearer_secret_id: &bearer_id,
             review: &review_4,
             policy_version: "1",
@@ -433,6 +436,7 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
             &BeginImdOperationParams {
                 operation_id: "op-1-retry",
                 request_key: "rk-1",
+                order_id: Some("ord-1"),
                 bearer_secret_id: &bearer_id,
                 review: &review_4,
                 policy_version: "1",
@@ -452,6 +456,7 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
             &BeginImdOperationParams {
                 operation_id: "op-concurrent-overflow",
                 request_key: "rk-concurrent-overflow",
+                order_id: Some("ord-concurrent-overflow"),
                 bearer_secret_id: &bearer_id,
                 review: &review_5_pending,
                 policy_version: "1",
@@ -468,8 +473,16 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
         std::fs::read_to_string(ImdOperationJournal::journal_path(tmp.path())).unwrap();
     assert!(!raw_journal.contains(raw_bearer.as_str()));
 
-    // SignedPending & Uncertain block Permit2 allowance changes/revokes
-    ImdOperationJournal::mark_signed_pending(tmp.path(), "op-1", Some("ord-1"), ZERO_HASH).unwrap();
+    // SignedPending & Uncertain block Permit2 allowance changes/revokes and sync permit2 deadline (SM-A5)
+    let pending_entry = ImdOperationJournal::mark_signed_pending(
+        tmp.path(),
+        "op-1",
+        Some("ord-1"),
+        ZERO_HASH,
+        Some(1_800_000_250),
+    )
+    .unwrap();
+    assert_eq!(pending_entry.deadline, 1_800_000_250);
     assert_eq!(
         ImdOperationJournal::ensure_permit2_change_allowed(tmp.path()),
         Err(ImdJournalError::Permit2ChangeBlockedWhileUncertain)
@@ -506,7 +519,7 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
     let journal_before_noop =
         std::fs::read_to_string(ImdOperationJournal::journal_path(tmp.path())).unwrap();
     assert!(matches!(
-        ImdOperationJournal::mark_signed_pending(tmp.path(), "op-1", None, ZERO_HASH),
+        ImdOperationJournal::mark_signed_pending(tmp.path(), "op-1", None, ZERO_HASH, None),
         Err(ImdJournalError::InvalidStateTransition(_))
     ));
     assert!(matches!(
@@ -555,6 +568,7 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
             &BeginImdOperationParams {
                 operation_id: "op-2",
                 request_key: "rk-2",
+                order_id: Some("ord-2"),
                 bearer_secret_id: &bearer_id,
                 review: &review_5,
                 policy_version: "1",
@@ -623,5 +637,272 @@ fn journal_enforces_u256_caps_idempotency_permit2_lock_refused_after_payment_and
     assert!(
         validate_imd_secondary_rpc_url(1, Some("https://user:pass@ethereum-rpc.publicnode.com"))
             .is_err()
+    );
+}
+
+#[test]
+fn state_machine_audit_invariants_sm_a1_through_sm_a5() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SecretStore::new(tmp.path());
+    let (bearer_id, _) = ImdBearerCustody::create_and_seal(tmp.path(), &store).unwrap();
+
+    // SM-A4: per-request cap > cumulative cap rejected
+    assert!(
+        ImdTokenSpendPolicy::with_mainnet_imd_caps(
+            IMD_PAY_TO,
+            "10000000000000000000",
+            "5000000000000000000",
+        )
+        .is_err()
+    );
+
+    let policy = ImdTokenSpendPolicy::with_mainnet_imd_caps(
+        IMD_PAY_TO,
+        "5000000000000000000",
+        "8000000000000000000",
+    )
+    .unwrap();
+    ImdOperationJournal::set_policy(tmp.path(), policy.clone()).unwrap();
+
+    // SM-A1: begin_operation persists order_id immediately; expire_stale_quoted_entries releases
+    // expired unsigned Quoted entries (freeing cumulative cap) without touching SignedPending/Uncertain.
+    let review_5 = sample_review("5000000000000000000"); // expires_at = 1_800_000_600
+    let quoted = ImdOperationJournal::begin_operation(
+        tmp.path(),
+        &BeginImdOperationParams {
+            operation_id: "op-quoted-crash",
+            request_key: "rk-quoted-crash",
+            order_id: Some("ord-quoted-crash"),
+            bearer_secret_id: &bearer_id,
+            review: &review_5,
+            policy_version: "1",
+            permit2_nonce: "2001",
+            deadline: 1_800_000_599,
+            mainnet_opt_in: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(quoted.order_id.as_deref(), Some("ord-quoted-crash"));
+
+    let review_3 = sample_review("3000000000000000000");
+    ImdOperationJournal::begin_operation(
+        tmp.path(),
+        &BeginImdOperationParams {
+            operation_id: "op-uncertain-bearer-lost",
+            request_key: "rk-uncertain-bearer-lost",
+            order_id: Some("ord-bearer-lost"),
+            bearer_secret_id: &bearer_id,
+            review: &review_3,
+            policy_version: "1",
+            permit2_nonce: "2002",
+            deadline: 1_800_000_599,
+            mainnet_opt_in: true,
+        },
+    )
+    .unwrap();
+    let sp = ImdOperationJournal::mark_signed_pending(
+        tmp.path(),
+        "op-uncertain-bearer-lost",
+        Some("ord-bearer-lost"),
+        ZERO_HASH,
+        Some(1_800_000_123),
+    )
+    .unwrap();
+    assert_eq!(sp.deadline, 1_800_000_123); // SM-A5
+    ImdOperationJournal::mark_uncertain(tmp.path(), "op-uncertain-bearer-lost", "socket reset")
+        .unwrap();
+
+    // Expiring stale Quoted at t = expires_at releases ONLY op-quoted-crash, never op-uncertain-bearer-lost
+    assert_eq!(
+        ImdOperationJournal::expire_stale_quoted_entries(tmp.path(), 1_800_000_599).unwrap(),
+        0
+    );
+    assert_eq!(
+        ImdOperationJournal::expire_stale_quoted_entries(tmp.path(), 1_800_000_600).unwrap(),
+        1
+    );
+    let st_after_expire = ImdOperationJournal::load_state(tmp.path()).unwrap();
+    let expired_q = st_after_expire
+        .entries
+        .iter()
+        .find(|e| e.operation_id == "op-quoted-crash")
+        .unwrap();
+    assert_eq!(expired_q.admission_track, OrderAdmissionTrack::Expired);
+    assert_eq!(
+        ImdOperationJournal::ensure_permit2_change_allowed(tmp.path()),
+        Err(ImdJournalError::Permit2ChangeBlockedWhileUncertain)
+    );
+
+    // SM-A3: merge_paid_by_index promotes existing Uncertain entry matched by order_id -> Confirmed,
+    // records spend once, unlocks Permit2, marks new historical imports spend_accounted=true, and
+    // performs zero disk writes on subsequent no-op merge!
+    let promoted = ImdOperationJournal::merge_paid_by_index(
+        tmp.path(),
+        &[
+            PaidByIndexOrder {
+                order_id: "ord-bearer-lost".into(),
+                payer: TEST_PAYER.into(),
+                chain_id: 1,
+                token_address: IMD_MAINNET_TOKEN.into(),
+                pay_to: IMD_PAY_TO.into(),
+                amount_atomic: "3000000000000000000".into(),
+                tx_hash: Some("0xaa11".into()),
+                job_id: None,
+                goal_id: None,
+                refused_reason: None,
+                refund_status: None,
+            },
+            PaidByIndexOrder {
+                order_id: "ord-historical-1".into(),
+                payer: TEST_PAYER.into(),
+                chain_id: 1,
+                token_address: IMD_MAINNET_TOKEN.into(),
+                pay_to: IMD_PAY_TO.into(),
+                amount_atomic: "1000000000000000000".into(),
+                tx_hash: Some("0xbb22".into()),
+                job_id: Some(Uuid::new_v4()),
+                goal_id: None,
+                refused_reason: None,
+                refund_status: None,
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(promoted, 2);
+    assert!(ImdOperationJournal::ensure_permit2_change_allowed(tmp.path()).is_ok());
+
+    let st_after_merge = ImdOperationJournal::load_state(tmp.path()).unwrap();
+    let key = format!("1:{}", IMD_MAINNET_TOKEN.to_ascii_lowercase());
+    assert_eq!(
+        st_after_merge.policy.rules[&key].cumulative_spent_atomic,
+        "3000000000000000000"
+    );
+    let hist = st_after_merge
+        .entries
+        .iter()
+        .find(|e| e.order_id.as_deref() == Some("ord-historical-1"))
+        .unwrap();
+    assert!(hist.spend_accounted);
+
+    // Repeating same merge does 0 writes
+    let raw_before_noop =
+        std::fs::read_to_string(ImdOperationJournal::journal_path(tmp.path())).unwrap();
+    let noop_merged = ImdOperationJournal::merge_paid_by_index(
+        tmp.path(),
+        &[PaidByIndexOrder {
+            order_id: "ord-bearer-lost".into(),
+            payer: TEST_PAYER.into(),
+            chain_id: 1,
+            token_address: IMD_MAINNET_TOKEN.into(),
+            pay_to: IMD_PAY_TO.into(),
+            amount_atomic: "3000000000000000000".into(),
+            tx_hash: Some("0xaa11".into()),
+            job_id: None,
+            goal_id: None,
+            refused_reason: None,
+            refund_status: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(noop_merged, 0);
+    assert_eq!(
+        std::fs::read_to_string(ImdOperationJournal::journal_path(tmp.path())).unwrap(),
+        raw_before_noop
+    );
+
+    // SM-A2: Monotone forward enrichment of Confirmed + Accepted (attaching late job_id) without
+    // double-counting spend, AND Confirmed + RefusedAfterPayment -> Refunded (strictly terminal)
+    let late_job = Uuid::new_v4();
+    let enriched = ImdOperationJournal::reconcile_order(
+        tmp.path(),
+        "op-uncertain-bearer-lost",
+        ImdReconcileSnapshot::Accepted {
+            order_id: "ord-bearer-lost".into(),
+            tx_hash: None,
+            job_id: Some(late_job),
+            goal_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        enriched.admission_track,
+        OrderAdmissionTrack::Accepted {
+            job_id: Some(late_job),
+            goal_id: None,
+        }
+    );
+    assert_eq!(
+        ImdOperationJournal::load_state(tmp.path())
+            .unwrap()
+            .policy
+            .rules[&key]
+            .cumulative_spent_atomic,
+        "3000000000000000000"
+    );
+
+    // Begin op-refund, settle as RefusedAfterPayment, then observe Refunded -> terminal
+    let review_2 = sample_review("2000000000000000000");
+    ImdOperationJournal::begin_operation(
+        tmp.path(),
+        &BeginImdOperationParams {
+            operation_id: "op-refund",
+            request_key: "rk-refund",
+            order_id: Some("ord-refund"),
+            bearer_secret_id: &bearer_id,
+            review: &review_2,
+            policy_version: "1",
+            permit2_nonce: "2003",
+            deadline: 1_800_000_500,
+            mainnet_opt_in: true,
+        },
+    )
+    .unwrap();
+    ImdOperationJournal::reconcile_order(
+        tmp.path(),
+        "op-refund",
+        ImdReconcileSnapshot::RefusedAfterPayment {
+            order_id: "ord-refund".into(),
+            tx_hash: Some("0xbeef".into()),
+            reason: "capacity_exceeded".into(),
+            refund_status: "pending".into(),
+        },
+    )
+    .unwrap();
+    let refunded = ImdOperationJournal::reconcile_order(
+        tmp.path(),
+        "op-refund",
+        ImdReconcileSnapshot::Refunded {
+            order_id: "ord-refund".into(),
+            tx_hash: Some("0xfeed".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        refunded.payment_track,
+        OrderPaymentTrack::Refunded {
+            tx_hash: Some("0xfeed".into()),
+        }
+    );
+    assert!(matches!(
+        ImdOperationJournal::reconcile_order(
+            tmp.path(),
+            "op-refund",
+            ImdReconcileSnapshot::Accepted {
+                order_id: "ord-refund".into(),
+                tx_hash: None,
+                job_id: None,
+                goal_id: None,
+            },
+        ),
+        Err(ImdJournalError::InvalidStateTransition(_))
+    ));
+
+    // SM-A4: Dropping token rule in set_policy and re-adding later retains cumulative spent (5 IMD)
+    let empty_policy = ImdTokenSpendPolicy::default();
+    ImdOperationJournal::set_policy(tmp.path(), empty_policy).unwrap();
+    let readded = ImdOperationJournal::set_policy(tmp.path(), policy).unwrap();
+    assert_eq!(
+        readded.policy.rules[&key].cumulative_spent_atomic,
+        "5000000000000000000"
     );
 }
