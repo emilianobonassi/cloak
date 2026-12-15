@@ -161,7 +161,7 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_darkbloom_earnings", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
             "cloak_swarm_search", "cloak_swarm_status", "cloak_swarm_inspect_sha256",
             "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache", "cloak_swarm_dedupe_scan",
-            "cloak_tacit_review",
+            "cloak_tacit_review", "cloak_tacit_registry", "cloak_starfish_verify_archive",
             "cloak_zama_status", "cloak_zama_list_activity",
             "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
         ]
@@ -202,6 +202,20 @@ struct ContextAPIPermissionsAndFMTests {
         #expect(((try JSONSerialization.jsonObject(with: yukonStageDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
         let poidhProposeDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": ["name": "cloak_poidh_propose_tx", "arguments": ["action": ["kind": "withdraw", "network": "base"], "rationale": "Test"]]]))
         #expect(((try JSONSerialization.jsonObject(with: poidhProposeDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
+        // Verify macOS Door exposes offline Tacit/STARFISH registry + actionGraph under .readProjects.
+        let tacitRegBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": ["name": "cloak_tacit_registry", "arguments": [:]],
+        ])
+        let tacitRegRes = try await sendHTTP(
+            method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: tacitRegBody
+        )
+        let tacitRegSC = try #require(
+            (((try JSONSerialization.jsonObject(with: tacitRegRes.data) as? [String: Any])?["result"]
+                as? [String: Any])?["structuredContent"] as? [String: Any])
+        )
+        #expect((tacitRegSC["contracts"] as? [[String: Any]])?.count == 14)
+        #expect((tacitRegSC["actionGraph"] as? [[String: Any]])?.count == 5)
         let mcpCallOK = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "cloak_search_library", "arguments": ["query": "monthly rent", "purpose": "Verify lease cost"]]]))
         let mcpCallOKText = String(decoding: mcpCallOK.data, as: UTF8.self)
         #expect(mcpCallOKText.contains("lease.md")); #expect(mcpCallOKText.contains("$2,800"))

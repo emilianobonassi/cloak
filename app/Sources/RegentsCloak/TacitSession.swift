@@ -362,6 +362,11 @@ final class TacitPreviewSession {
                             )
                         }
                     }
+                    if case .failed = self.liveState { self.liveState = .idle }
+                    if case .failed = self.pqCoverageState { self.pqCoverageState = .idle }
+                    if case .unavailable = self.proverState { self.proverState = .unchecked }
+                    if case .failed = self.managedWorkerState { self.managedWorkerState = .stopped }
+                    self.refreshPreFlight()
                 }
             },
             stopForQuit: { [weak self] in
@@ -387,13 +392,17 @@ final class TacitPreviewSession {
     private var torDataDirectory: URL { Places.support.appending(path: "Tacit Preview/tor") }
     private var managedSwarmRoot: URL { Places.support.appending(path: "Tacit Preview/swarm") }
 
-    func ensureRegistryLoaded() {
+    func ensureRegistryLoaded(forceRetry: Bool = false) {
+        if forceRetry {
+            registryTask?.cancel()
+            registryTask = nil
+        }
         guard registry == nil, registryTask == nil else { return }
         registryTask = Task { [weak self] in
             let loaded: TacitRegistrySnapshotDTO? = try? await CloakFFI.invokeDetached(
                 "starfish.registry"
             )
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
             self.registryTask = nil
             if let loaded { self.registry = loaded }
         }
@@ -453,7 +462,7 @@ final class TacitPreviewSession {
             onStart: onBootstrapping,
             stillValid: { [weak self] in
                 guard let self else { return false }
-                return !self.isNetworkBlocked && stillValid()
+                return !self.isNetworkBlocked && (self.liveState.isBusy || self.pqCoverageState.isBusy)
             },
             onConnected: onConnected,
             onError: { _ in }
@@ -493,7 +502,7 @@ final class TacitPreviewSession {
         let runID = liveRunID
         let reqID = "starfish-live-\(UUID().uuidString)"
         activeLiveRequestID = reqID
-        let profile = AppSettings.standard.securityProfile
+        let profile = AppSettings.standard.effectiveSecurityProfile
         let offline = AppSettings.standard.offlineSessionEnforced
         liveState = torLauncher.isRunning ? .loading : .bootstrappingTor
 
@@ -581,7 +590,7 @@ final class TacitPreviewSession {
         let runID = pqRunID
         let reqID = "starfish-pq-\(UUID().uuidString)"
         activePQRequestID = reqID
-        let profile = AppSettings.standard.securityProfile
+        let profile = AppSettings.standard.effectiveSecurityProfile
         let offline = AppSettings.standard.offlineSessionEnforced
         pqCoverageState = torLauncher.isRunning ? .checking : .bootstrappingTor
 
@@ -699,15 +708,21 @@ final class TacitPreviewSession {
                     self.archiveStatusMessage = "Loaded \(url.lastPathComponent) offline."
                     self.verifyArchive()
                 case .failure(let err):
+                    self.archiveStatusMessage = nil
                     self.archiveState = .failed(err.localizedDescription)
                 }
             }
         }
     }
 
-    func exportVerifiedBookmarks(format: TacitBookmarkExportFormat) {
+    func exportVerifiedBookmarks(format: TacitBookmarkExportFormat, filteredOnly: Bool = true) {
         guard case .verified(let report) = archiveState else { return }
-        let exportMoves = filteredMoves(from: report.moves).map { move in
+        let sourceMoves = filteredOnly ? filteredMoves(from: report.moves) : report.moves
+        guard !sourceMoves.isEmpty else {
+            archiveStatusMessage = "No matching moves to export. Clear the filter or choose Export All."
+            return
+        }
+        let exportMoves = sourceMoves.map { move in
             TacitExportableMove(
                 block: move.block,
                 position: move.position,
@@ -745,8 +760,9 @@ final class TacitPreviewSession {
             guard self.archiveRunID == snapshotRunID else { return }
             switch outcome {
             case .success(let name):
+                let noun = exportMoves.count == 1 ? "bookmark" : "bookmarks"
                 self.archiveStatusMessage =
-                    "Saved \(exportMoves.count.formatted()) bookmarks to \(name) (0600)."
+                    "Saved \(exportMoves.count.formatted()) \(noun) to \(name) (0600)."
             case .failure(let err):
                 self.archiveStatusMessage = "Export failed: \(err.localizedDescription)"
             }
@@ -816,13 +832,27 @@ final class TacitPreviewSession {
         stopVanityMining(clearResult: true)
     }
 
+    func didEditProverConfig() {
+        if case .failed = managedWorkerState {
+            managedWorkerState = .stopped
+        }
+    }
+
+    func disablePoolMiningForLoopback() {
+        proverPoolMiningOptIn = false
+        didEditProverConfig()
+    }
+
     func startVanityMining() {
+        let priorBest = vanityState.bestResult
+        let priorTotal = vanityState.totalIterations
         if let pause = currentQoSPauseReason() {
             stopVanityMining(clearResult: false)
+            refreshPreFlight()
             vanityState = .pausedByQoS(
                 reason: pause,
-                best: vanityState.bestResult,
-                totalIterations: vanityState.totalIterations
+                best: priorBest,
+                totalIterations: priorTotal
             )
             return
         }
@@ -830,15 +860,15 @@ final class TacitPreviewSession {
         let deployerTrimmed = vanityDeployerInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let initTrimmed = vanityInitCodeHashInput.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if !deployerTrimmed.isEmpty && !EthereumAddressValidator.isValidAddress(deployerTrimmed) {
-            vanityState = .failed("Enter a valid 42-character EIP-55 deployer address.")
+        if !deployerTrimmed.isEmpty && !EthereumAddressValidator.isValidAddress(deployerTrimmed, allowZero: false) {
+            vanityState = .failed("Enter a valid non-zero 42-character EIP-55 deployer address.")
             return
         }
         if scheme == .eip1014Create2 && deployerTrimmed.isEmpty {
             vanityState = .failed("EIP-1014 CREATE2 requires a real deployer address.")
             return
         }
-        if scheme.requiresInitCodeHash && initTrimmed.isEmpty {
+        if scheme.requiresInitCodeHash && !TacitActionBlockers.isValidNonZeroBytes32Hex(initTrimmed) {
             vanityState = .failed(
                 "Enter a real non-zero 32-byte keccak256(initCode) hash (0x + 64 hex)."
             )
@@ -848,8 +878,8 @@ final class TacitPreviewSession {
         stopVanityMining(clearResult: false)
         vanityRunID &+= 1
         let runID = vanityRunID
-        let seedNonce = UInt64.random(in: 0..<UInt64.max)
-        vanityState = .mining(best: nil, totalIterations: 0)
+        let seedNonce = priorBest?.nextNonce ?? UInt64.random(in: 0..<UInt64.max)
+        vanityState = .mining(best: priorBest, totalIterations: priorTotal)
 
         struct MineReq: Encodable, Sendable {
             let scheme: VanitySchemeKind
@@ -862,10 +892,11 @@ final class TacitPreviewSession {
         vanityTask = Task { [weak self] in
             guard let self else { return }
             var nextNonce = seedNonce
-            var totalRuns: UInt64 = 0
-            var best: VanityBatchResultDTO?
+            var totalRuns = priorTotal
+            var best = priorBest
             while !Task.isCancelled && self.vanityRunID == runID {
                 if let pause = self.currentQoSPauseReason() {
+                    self.refreshPreFlight()
                     self.vanityState = .pausedByQoS(
                         reason: pause,
                         best: best,
@@ -1037,9 +1068,9 @@ final class TacitPreviewSession {
             return
         }
         let payout = proverPayoutAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        if proverPoolMiningOptIn && !EthereumAddressValidator.isValidAddress(payout) {
+        if proverPoolMiningOptIn && !EthereumAddressValidator.isValidAddress(payout, allowZero: false) {
             managedWorkerState = .failed(
-                "Enter a valid EIP-55 payout address to enable remote pool mining."
+                "Enter a valid non-zero EIP-55 payout address to enable remote pool mining."
             )
             return
         }
@@ -1227,6 +1258,16 @@ final class TacitPreviewSession {
                         usesClearnet: usesClearnet,
                         runID: runID
                     )
+                    if verified.kind == .prover {
+                        Task { @MainActor [weak self] in
+                            try? await Task.sleep(for: .milliseconds(1_200))
+                            guard let self,
+                                  self.workerRunID == runID,
+                                  self.managedWorkerState.isRunning,
+                                  !self.isNetworkBlocked else { return }
+                            self.probeLocalProver()
+                        }
+                    }
                 } catch {
                     self.activeWorkerUsesClearnet = false
                     self.activeWorkerKind = nil
@@ -1267,6 +1308,7 @@ final class TacitPreviewSession {
                 }
                 if let pause = self.currentQoSPauseReason() {
                     self.stopManagedWorker(resetState: false)
+                    self.refreshPreFlight()
                     self.managedWorkerState = .pausedByQoS(kind: kind, reason: pause)
                     return
                 }

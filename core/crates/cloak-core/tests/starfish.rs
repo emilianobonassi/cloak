@@ -65,11 +65,19 @@ fn verify_archive_accepts_consistent_example_and_rejects_duplicates_and_bidi() {
 fn registry_and_review_checklist_invariants() {
     let snap = registry_snapshot();
     assert_eq!(snap.contracts.len(), 14);
+    assert_eq!(snap.action_graph.len(), 5);
     assert!(snap.quantum_status_notice.contains("ML-KEM-768"));
-    assert!(review_checklist("STARFISH").is_ok());
-    let (title, body) = review_checklist("Starfish").expect("Starfish checklist");
-    assert_eq!(title, "Tacit · Starfish V2 review");
-    assert!(body.contains("Private → Tacit → Starfish"));
+    for variant in ["STARFISH", "starfish", "Starfish", "starfish_v2"] {
+        let (title, body) = review_checklist(variant).expect("Starfish checklist");
+        assert_eq!(title, "Tacit · Starfish V2 review");
+        assert!(body.contains("Private → Tacit → Starfish"));
+    }
+    for variant in ["pay", "prove", "swarm", "pq", "erc8810"] {
+        assert!(
+            review_checklist(variant).is_ok(),
+            "expected case-insensitive match for {variant}"
+        );
+    }
     assert!(review_checklist("Invalid").is_err());
 
     let private_catalog =

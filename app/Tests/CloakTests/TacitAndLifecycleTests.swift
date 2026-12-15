@@ -483,8 +483,75 @@ struct TacitAndLifecycleTests {
 
         struct CheckParams: Encodable { let path: String }
         struct CheckRes: Decodable { let title: String; let content: String }
-        let chk: CheckRes = try CloakFFI.invoke("starfish.review_checklist", params: CheckParams(path: "Starfish"))
-        #expect(chk.title == "Tacit · Starfish V2 review")
-        #expect(chk.content.contains("Private → Tacit → Starfish"))
+        for variant in ["Starfish", "starfish", "STARFISH", "starfish_v2"] {
+            let chk: CheckRes = try CloakFFI.invoke("starfish.review_checklist", params: CheckParams(path: variant))
+            #expect(chk.title == "Tacit · Starfish V2 review")
+            #expect(chk.content.contains("Private → Tacit → Starfish"))
+        }
+
+        struct ActionStep: Decodable { let action: String; let preconditions: [String]; let unblockHint: String }
+        struct FullReg: Decodable { let actionGraph: [ActionStep] }
+        let fullReg: FullReg = try CloakFFI.invoke("starfish.registry")
+        #expect(fullReg.actionGraph.count == 5)
+        #expect(fullReg.actionGraph.contains { $0.action == "starfish_verify_archive" })
+    }
+
+    @Test("TacitActionBlockers computes human/agent unblock preconditions and decimal grouping accurately")
+    func actionGraphBlockersAndFormattingInvariants() throws {
+        #expect(TacitActionBlockers.groupedDecimalString("64000") == "64,000")
+        #expect(TacitActionBlockers.groupedDecimalString("999999.999999") == "999,999.999999")
+        #expect(TacitActionBlockers.groupedDecimalString("Uncapped") == "Uncapped")
+
+        #expect(TacitActionBlockers.isValidNonZeroBytes32Hex("0x" + String(repeating: "ab", count: 32)))
+        #expect(!TacitActionBlockers.isValidNonZeroBytes32Hex("0x" + String(repeating: "00", count: 32)))
+        #expect(!TacitActionBlockers.isValidNonZeroBytes32Hex("0x1234"))
+
+        let proverBlocked = TacitActionBlockers.proverBlockers(
+            hasVerifiedBinary: false,
+            networkBlocked: false,
+            clearnetAllowed: false,
+            poolMiningOptIn: true,
+            payoutAddressValid: false,
+            qosPauseReason: "Paused on battery"
+        )
+        #expect(proverBlocked.count == 3)
+        #expect(proverBlocked.contains { $0.contains("uncheck pool mining") })
+
+        let ceremonyPre = TacitCeremonyPreFlight(
+            freeBytes: 5_000_000_000,
+            cpuCores: 2,
+            qosPauseReason: "Paused on battery",
+            transportOptIn: false
+        )
+        let ceremonyBlocked = TacitActionBlockers.ceremonyBlockers(
+            preFlight: ceremonyPre,
+            hasVerifiedBinary: false,
+            clearnetAllowed: false
+        )
+        #expect(ceremonyBlocked.count == 6)
+
+        let pqBad = TacitActionBlockers.pqCheckBlockers(
+            networkBlocked: true,
+            addressTrimmed: "0xdead",
+            addressValid: false
+        )
+        #expect(pqBad.count == 2)
+
+        // Verify zero banned public fail-closed copy across Tacit UI & core Swift files
+        let appRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        for rel in [
+            "Sources/RegentsCloak/TacitWorkspaceView.swift",
+            "Sources/RegentsCloak/TacitSession.swift",
+            "Sources/CloakChat/TacitPreviewCore.swift",
+            "Sources/CloakChat/TacitSwarmSupervisor.swift",
+        ] {
+            let text = try String(contentsOf: appRoot.appendingPathComponent(rel), encoding: .utf8).lowercased()
+            #expect(!text.contains("fail-closed"), "Banned public copy in \(rel)")
+            #expect(!text.contains("fail closed"), "Banned public copy in \(rel)")
+            #expect(!text.contains("failing closed"), "Banned public copy in \(rel)")
+        }
     }
 }

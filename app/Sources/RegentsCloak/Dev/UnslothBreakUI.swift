@@ -1857,6 +1857,11 @@ struct TacitBreakUIFixture: Decodable {
     let payAmount: String?
     let payMemo: String?
     let moveRepeat: Int?
+    let managedWorkerKind: TacitManagedWorkerKind?
+    let managedWorkerPid: pid_t?
+    let managedWorkerSandboxSummary: String?
+    let managedWorkerPauseReason: String?
+    let workerLogLines: [String]?
 }
 struct SealBreakUIFixture {
     let balances: SealBalanceSnapshotDTO?
