@@ -104,9 +104,7 @@ extension AppDelegate {
             switch id {
             case .zcash: try await ZcashWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
             case .privacyPoolsV2: try await ShieldedWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             case .aztec: try await AztecWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
-            #endif
             case .zama: try await ZamaWallet.shared.runtimePackTransport()
             default: .offline
             }
@@ -115,9 +113,7 @@ extension AppDelegate {
             switch id {
             case .privacyPoolsV2: ShieldedWallet.ifInitialized?.stopTemporaryPackTorIfHidden()
             case .zcash: ZcashWallet.ifInitialized?.stopTemporaryPackTorIfIdle()
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             case .aztec: AztecWallet.ifInitialized?.stopTemporaryPackTorIfIdle()
-            #endif
             default: break
             }
         }
@@ -127,9 +123,7 @@ extension AppDelegate {
             switch id {
             case .privacyPoolsV2: return ShieldedWallet.currentTransportDecision == .torRequired
             case .zcash: return ZcashWallet.currentTransportDecision == .torRequired
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             case .aztec: return AztecWallet.currentTransportDecision == .torRequired
-            #endif
             default: return AppSettings.standard.effectiveSecurityProfile == .anonCloud
             }
         }
@@ -183,9 +177,7 @@ extension AppDelegate {
             var torPIDs: Set<pid_t> = []
             if let p = sup.torPID { torPIDs.insert(p) }
             if let p = wallet?.torPID { torPIDs.insert(p) }
-            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if let p = AztecWallet.ifInitialized?.torPID { torPIDs.insert(p) }
-            #endif
             if let p = ZamaWallet.ifInitialized?.torPID { torPIDs.insert(p) }
             let cloudTorStarting: Bool = if case .preparing = sup.phase { sup.startStep == .tor || sup.torPID != nil } else { false }
             let modelDownloading = (self?.downloads.contains(where: \.isUnderWay) ?? false)

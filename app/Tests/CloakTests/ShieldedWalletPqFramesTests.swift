@@ -199,8 +199,8 @@ struct ShieldedWalletPqFramesTests {
         #expect(!noSenderDecision.isAllowed && noSenderDecision.blockCode == "frames_incomplete_intent_review")
     }
 
-    @Test("PqaiEthereumView exposes SEAL (Sepolia) cross-link in PROD while Aztec remains dev-gated")
-    func pqaiSealCrossLinkAvailableInProdAndAztecStaysDevGated() throws {
+    @Test("PqaiEthereumView exposes SEAL (Sepolia) cross-link and Aztec Testnet/Sandbox ships in PROD with Mainnet compile-locked off")
+    func pqaiSealCrossLinkAndAztecTestnetAvailableInProd() throws {
         let appRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -217,7 +217,9 @@ struct ShieldedWalletPqFramesTests {
         #expect(!viewSource.hasPrefix("#if CLOAK_DEV_PRIVATE_FUNDS"))
         #expect(viewSource.contains("PqaiCrossLinkDescriptor.sealSepolia"))
         #expect(viewSource.contains("onSelectRail(.seal)"))
-        #expect(lifecycleSource.contains("#if DEBUG || CLOAK_SHIELDED_WALLET_DEV\n    case aztec"))
+        #expect(lifecycleSource.contains("case aztec = \"Aztec\""))
+        #expect(!lifecycleSource.contains("#if DEBUG || CLOAK_SHIELDED_WALLET_DEV\n    case aztec"))
+        #expect(!AztecNetwork.isMainnetEnabled)
 
         let link = PqaiCrossLinkDescriptor.sealSepolia
         #expect(link.id == "seal")

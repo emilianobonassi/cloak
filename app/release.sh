@@ -125,6 +125,15 @@ if [ -f "app/build/runtime-packs-staging/anon_funds_zcash/cloak-zcash-wallet" ];
 	notarize "$work/cloak-zcash-wallet.zip" zcash &
 	notary_pids="$notary_pids $!"
 fi
+if [ -f "app/build/runtime-packs-staging/anon_funds_aztec/cloak-aztec-helper" ]; then
+	mkdir -p "$work/aztec-notary"
+	cp "app/build/runtime-packs-staging/anon_funds_aztec/cloak-aztec-helper" "$work/aztec-notary/"
+	[ -f "app/build/runtime-packs-staging/anon_funds_aztec/bb" ] && cp "app/build/runtime-packs-staging/anon_funds_aztec/bb" "$work/aztec-notary/"
+	[ -f "app/build/runtime-packs-staging/anon_funds_aztec/node" ] && cp "app/build/runtime-packs-staging/anon_funds_aztec/node" "$work/aztec-notary/"
+	ditto -c -k "$work/aztec-notary" "$work/anon-funds-aztec-notary.zip"
+	notarize "$work/anon-funds-aztec-notary.zip" aztec &
+	notary_pids="$notary_pids $!"
+fi
 notary_failed=0
 for npid in $notary_pids; do
 	wait "$npid" || notary_failed=1

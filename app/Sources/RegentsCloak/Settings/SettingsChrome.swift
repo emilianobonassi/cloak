@@ -308,17 +308,15 @@ enum SettingsSearchIndex {
                 keywords: ["zama", "fhe", "fhevm", "confidential", "erc7984", "shield", "unshield", "sepolia"]
             )
         )
-        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         privateFunds.append(
             .init(
                 id: "priv.aztec",
-                title: "Aztec Private (Dev Alpha)",
-                subtitle: "Sandboxed Aztec v6 private notes and single-use receive requests over Tor in Private Funds",
+                title: "Aztec Private (Testnet & Sandbox)",
+                subtitle: "Native zk.money handles & paylinks, Oxide enclave verification, and sandboxed Aztec v6 private notes over Tor",
                 destination: .privateFunds(.aztec),
-                keywords: ["aztec", "private", "bn254", "ultrahonk", "shielded"]
+                keywords: ["aztec", "zkmoney", "zk.money", "oxide", "private", "bn254", "ultrahonk", "shielded", "testnet", "sandbox"]
             )
         )
-        #endif
         let local: [SettingsSearchEntry] = [
             .init(
                 id: "local.swarm",

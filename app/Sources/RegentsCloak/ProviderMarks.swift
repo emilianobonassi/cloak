@@ -6,11 +6,8 @@ import SwiftUI
 enum BrandLogoAsset: String, CaseIterable {
     case near, phala, boundless, venice, surplus, chutes, orbio, openGradient = "opengradient", prime, openRouter = "openrouter", pearl, engy, deepInfra = "deepinfra", akashMl = "akashml", malibu
     case darkbloom, darkbloomWordmark = "darkbloom-wordmark", antseed, taskmarket, poidh, arkhai, yukon, bio, molecule, imd
-    case privacyPools = "privacy-pools", railgun, zcash, techtree
+    case privacyPools = "privacy-pools", railgun, zcash, aztec, techtree
     case tempo, base, qwen, thinkingMachines = "thinking-machines"
-    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-    case aztec
-    #endif
     case tacit, seal
 
     private static let templates: Set<Self> = [
@@ -30,7 +27,9 @@ enum BrandLogoAsset: String, CaseIterable {
         switch self {
         case .darkbloom: "bolt.fill"; case .antseed: "leaf.fill"; case .malibu: "water.waves"; case .taskmarket: "briefcase.fill"
         case .poidh: "photo.badge.checkmark"; case .arkhai: "server.rack"; case .yukon: "mountain.2"; case .bio, .molecule: "atom"
-        case .imd: "point.3.connected.trianglepath.dotted"; case .privacyPools, .railgun: "lock.shield.fill"; case .zcash: "shield.lefthalf.filled"
+        case .imd: "point.3.connected.trianglepath.dotted"
+        case .privacyPools, .railgun, .aztec: "lock.shield.fill"
+        case .zcash: "shield.lefthalf.filled"
         case .pearl: "sparkles.rectangle.stack.fill"; case .openGradient: "checkmark.shield.fill"; case .techtree: "network"
         default: "circle.grid.2x2"
         }
