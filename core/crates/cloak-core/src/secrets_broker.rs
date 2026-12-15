@@ -533,7 +533,13 @@ fn expand_tilde(s: &str) -> String {
 pub fn default_op_read(op_path: &str, r: &str) -> Result<String, String> {
     let mut cmd = Command::new(op_path); cmd.args(["read", "--no-newline", r]);
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
-    let out = cmd.output().map_err(|_| format!("1Password CLI not found at '{op_path}'. Install 1Password CLI (op) and enable Desktop app integration."))?;
+    let out = cmd.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("1Password CLI not found at '{op_path}'. Install 1Password CLI (op) and enable Desktop app integration.")
+        } else {
+            format!("Failed to run 1Password CLI at '{op_path}': {e}")
+        }
+    })?;
     if !out.status.success() {
         let e = String::from_utf8_lossy(&out.stderr);
         let tail: String = e.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(|| format!("op exit {:?}", out.status.code()), |l| l.trim().into());

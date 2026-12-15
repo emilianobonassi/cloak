@@ -38,12 +38,23 @@ fn default_op_read_classifies_locked_1password_vs_generic_errors() {
         p
     };
 
+    let run_op_retry_etxtbsy = |path: &std::path::Path, secret_ref: &str| -> String {
+        for _ in 0..10 {
+            let err = default_op_read(path.to_str().unwrap(), secret_ref)
+                .expect_err("fake op script must fail");
+            if !err.contains("Text file busy") && !err.contains("os error 26") {
+                return err;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        default_op_read(path.to_str().unwrap(), secret_ref).expect_err("fake op script must fail")
+    };
+
     let locked_bin = write_fake_op(
         "op-locked",
         "[ERROR] 2026/12/14 account is locked or not signed in",
     );
-    let locked_err = default_op_read(locked_bin.to_str().unwrap(), "op://Agents/demo/token")
-        .expect_err("locked op must fail");
+    let locked_err = run_op_retry_etxtbsy(&locked_bin, "op://Agents/demo/token");
     assert!(
         locked_err.contains("1Password is locked or CLI integration is off"),
         "expected actionable unlock guidance, got: {locked_err}"
@@ -57,8 +68,7 @@ fn default_op_read_classifies_locked_1password_vs_generic_errors() {
         "op-item",
         "[ERROR] \"demo\" isn't an item in the \"Agents\" vault",
     );
-    let item_err = default_op_read(missing_item_bin.to_str().unwrap(), "op://Agents/demo/token")
-        .expect_err("missing item must fail");
+    let item_err = run_op_retry_etxtbsy(&missing_item_bin, "op://Agents/demo/token");
     assert!(
         !item_err.contains("1Password is locked"),
         "item lookup error should not be misclassified as locked: {item_err}"

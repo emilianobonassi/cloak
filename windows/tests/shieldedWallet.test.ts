@@ -338,20 +338,21 @@ test("Windows/Linux clear-sign approval gate enforces mainnet opt-in, mutation g
 
 test("Tier A-6 & Tier B-1: PROD builds hide unsweepable ERC-5564 stealth URI and dev-gated Allowances dead-end", () => {
   const repoRoot = resolve(import.meta.dirname, "../..");
-  const winView = readFileSync(resolve(repoRoot, "windows/src/views/ShieldedWalletView.tsx"), "utf8");
+  const readLF = (rel: string) => readFileSync(resolve(repoRoot, rel), "utf8").replace(/\r\n/g, "\n");
+  const winView = readLF("windows/src/views/ShieldedWalletView.tsx");
   assert.match(winView, /const stealthPromise:\s*Promise<StealthAddressInfoDto \| null>\s*=\s*import\.meta\.env\.DEV\s*\?\s*shieldedWalletIpc\.stealthAddress\(\)\s*:\s*Promise\.resolve\(null\)/);
   assert.match(winView, /import\.meta\.env\.DEV\s*&&\s*stealth\?\.stealthMetaAddressUri\s*\?\s*\["Stealth address"/);
 
-  const macShielded = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ShieldedWalletView.swift"), "utf8");
+  const macShielded = readLF("app/Sources/RegentsCloak/ShieldedWalletView.swift");
   assert.match(macShielded, /#if CLOAK_SHIELDED_WALLET_DEV \|\| CLOAK_DEV_PRIVATE_FUNDS\n\s*if let stealth = wallet\.stealthAddressInfo \{ responsiveAddressRow\("Stealth address"[\s\S]*?\n\s*#endif/);
 
-  const macSettings = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/Settings/SettingsChrome.swift"), "utf8");
+  const macSettings = readLF("app/Sources/RegentsCloak/Settings/SettingsChrome.swift");
   assert.match(macSettings, /#if CLOAK_SHIELDED_WALLET_DEV \|\| CLOAK_DEV_PRIVATE_FUNDS\n\s*privateFunds\.append\(\n\s*\.init\(id: "priv\.stealth"[\s\S]*?\n\s*#endif/);
 
-  const macWalletModel = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ShieldedWallet.swift"), "utf8");
+  const macWalletModel = readLF("app/Sources/RegentsCloak/ShieldedWallet.swift");
   assert.match(macWalletModel, /#if CLOAK_SHIELDED_WALLET_DEV \|\| CLOAK_DEV_PRIVATE_FUNDS\n\s*if opened\.canSend[\s\S]*?engine\(\)\.stealthAddress\(\)[\s\S]*?\n\s*#endif/);
 
-  const macWallet = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/WalletView.swift"), "utf8");
+  const macWallet = readLF("app/Sources/RegentsCloak/WalletView.swift");
   assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*case allowances\n\s*#endif/);
   assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*case \.allowances:\n\s*WalletAllowanceView\(wallet: \.shared\)\n\s*#endif/);
   assert.match(macWallet, /#if CLOAK_DEV_PRIVATE_FUNDS\n\s*let allowBtn = Button \{ activeSheet = \.allowances \}[\s\S]*?\n\s*#endif/);
