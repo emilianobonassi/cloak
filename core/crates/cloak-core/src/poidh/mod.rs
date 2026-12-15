@@ -25,9 +25,9 @@ use url::Url;
 use crate::app_platform::reject_symlink_path;
 use crate::storage::set_owner_only_file_permissions;
 use crate::taskmarket::{
-    ArtifactLeakScan, MetadataScrubReport, TaskmarketError,
-    collect_private_corpus_from_data_dir, is_blocked_sensitive_path, read_safe_mcp_staging_bytes,
-    scan_for_disclosure, scrub_deliverable_metadata, sha256_hex_bytes,
+    ArtifactLeakScan, MetadataScrubReport, TaskmarketError, collect_private_corpus_from_data_dir,
+    is_blocked_sensitive_path, read_safe_mcp_staging_bytes, scan_for_disclosure,
+    scrub_deliverable_metadata, sha256_hex_bytes,
 };
 
 pub use feed::{
@@ -40,10 +40,10 @@ pub use mcp::{
 };
 pub use media::{
     MAX_CLAIM_IMAGE_BYTES, MAX_CLAIM_METADATA_BYTES, PoidhClaimMedia, fetch_poidh_claim_media,
-    sniff_safe_raster_mime,
+    sniff_safe_raster_mime, validate_resolved_media_addrs,
 };
 pub use pinning::{
-    PoidhPinnedClaimArtifact, PoidhPinningProvider, PoidhPinningStatus,
+    PoidhPinProofRequest, PoidhPinnedClaimArtifact, PoidhPinningProvider, PoidhPinningStatus,
     clear_poidh_pinning_config, pin_scrubbed_proof_for_claim, poidh_pinning_status,
     save_poidh_pinning_config,
 };
@@ -85,7 +85,15 @@ pub enum PoidhNetwork {
     Arbitrum,
 }
 
-type NetworkMeta = (u64, &'static str, &'static str, u64, &'static str, &'static str, &'static str);
+type NetworkMeta = (
+    u64,
+    &'static str,
+    &'static str,
+    u64,
+    &'static str,
+    &'static str,
+    &'static str,
+);
 
 impl PoidhNetwork {
     pub const ALL: [Self; 3] = [Self::Ethereum, Self::Base, Self::Arbitrum];
@@ -93,19 +101,28 @@ impl PoidhNetwork {
     const fn meta(self) -> NetworkMeta {
         match self {
             Self::Ethereum => (
-                1, "mainnet", "Ethereum", 0,
+                1,
+                "mainnet",
+                "Ethereum",
+                0,
                 "0xE731dFadBFf20542E10D09D26Fc71445C70d4232",
                 "0x9c5f45d5e1382e4058d334d93c6c01442012a4d9",
                 "https://ethereum-rpc.publicnode.com",
             ),
             Self::Base => (
-                8453, "base", "Base", 986,
+                8453,
+                "base",
+                "Base",
+                986,
                 "0x5555Fa783936C260f77385b4E153B9725feF1719",
                 "0x27e117cc9a8da363442e7bd0618939e3eeeacf6a",
                 "https://base-rpc.publicnode.com",
             ),
             Self::Arbitrum => (
-                42161, "arbitrum", "Arbitrum", 180,
+                42161,
+                "arbitrum",
+                "Arbitrum",
+                180,
                 "0x5555Fa783936C260f77385b4E153B9725feF1719",
                 "0x27e117cc9a8da363442e7bd0618939e3eeeacf6a",
                 "https://arbitrum-one-rpc.publicnode.com",
@@ -123,13 +140,27 @@ impl PoidhNetwork {
         }
     }
 
-    pub const fn chain_id(self) -> u64 { self.meta().0 }
-    pub const fn slug(self) -> &'static str { self.meta().1 }
-    pub const fn display_name(self) -> &'static str { self.meta().2 }
-    pub const fn legacy_v2_offset(self) -> u64 { self.meta().3 }
-    pub const fn v3_core_contract(self) -> &'static str { self.meta().4 }
-    pub const fn v3_nft_contract(self) -> &'static str { self.meta().5 }
-    pub const fn default_rpc_url(self) -> &'static str { self.meta().6 }
+    pub const fn chain_id(self) -> u64 {
+        self.meta().0
+    }
+    pub const fn slug(self) -> &'static str {
+        self.meta().1
+    }
+    pub const fn display_name(self) -> &'static str {
+        self.meta().2
+    }
+    pub const fn legacy_v2_offset(self) -> u64 {
+        self.meta().3
+    }
+    pub const fn v3_core_contract(self) -> &'static str {
+        self.meta().4
+    }
+    pub const fn v3_nft_contract(self) -> &'static str {
+        self.meta().5
+    }
+    pub const fn default_rpc_url(self) -> &'static str {
+        self.meta().6
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -163,7 +194,9 @@ impl PoidhCanonicalId {
         {
             return Err(PoidhError::InvalidLink);
         }
-        let number = num_str.parse::<u64>().map_err(|_| PoidhError::InvalidLink)?;
+        let number = num_str
+            .parse::<u64>()
+            .map_err(|_| PoidhError::InvalidLink)?;
         let network = match slug {
             "mainnet" => PoidhNetwork::Ethereum,
             "base" => PoidhNetwork::Base,
@@ -339,15 +372,21 @@ pub struct PoidhProofUrlReport {
 pub fn validate_proof_url(raw: &str) -> Result<PoidhProofUrlReport, PoidhError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PROOF_URL_CHARS {
-        return Err(PoidhError::UnsafeProofUrl("Proof URL must be between 1 and 2,048 characters.".into()));
+        return Err(PoidhError::UnsafeProofUrl(
+            "Proof URL must be between 1 and 2,048 characters.".into(),
+        ));
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(PoidhError::UnsafeProofUrl("Proof URL must not contain whitespace or control characters.".into()));
+        return Err(PoidhError::UnsafeProofUrl(
+            "Proof URL must not contain whitespace or control characters.".into(),
+        ));
     }
     if let Some(rest) = trimmed.strip_prefix("ipfs://") {
         let cid = rest.split('/').next().unwrap_or("");
         if cid.len() < 16 || !cid.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(PoidhError::UnsafeProofUrl("IPFS proof URI must start with ipfs://<CID>.".into()));
+            return Err(PoidhError::UnsafeProofUrl(
+                "IPFS proof URI must start with ipfs://<CID>.".into(),
+            ));
         }
         return Ok(PoidhProofUrlReport {
             allowed: true,
@@ -356,8 +395,9 @@ pub fn validate_proof_url(raw: &str) -> Result<PoidhProofUrlReport, PoidhError> 
             warnings: vec!["Public IPFS CIDs are permanent and publicly readable; scrub metadata before pinning.".into()],
         });
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|_| PoidhError::UnsafeProofUrl("Proof URL must be a valid https:// or ipfs:// URI.".into()))?;
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        PoidhError::UnsafeProofUrl("Proof URL must be a valid https:// or ipfs:// URI.".into())
+    })?;
     if parsed.scheme() != "https" {
         return Err(PoidhError::UnsafeProofUrl(format!(
             "Unsupported proof URI scheme '{}'. Use https:// or ipfs://.",
@@ -365,16 +405,22 @@ pub fn validate_proof_url(raw: &str) -> Result<PoidhProofUrlReport, PoidhError> 
         )));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(PoidhError::UnsafeProofUrl("Proof URL must not embed credentials.".into()));
+        return Err(PoidhError::UnsafeProofUrl(
+            "Proof URL must not embed credentials.".into(),
+        ));
     }
     if is_private_or_loopback_host(parsed.host_str().unwrap_or("")) {
-        return Err(PoidhError::UnsafeProofUrl("Proof URL cannot target loopback or private network hosts.".into()));
+        return Err(PoidhError::UnsafeProofUrl(
+            "Proof URL cannot target loopback or private network hosts.".into(),
+        ));
     }
     Ok(PoidhProofUrlReport {
         allowed: true,
         scheme: "https".into(),
         normalized_url: parsed.as_str().to_string(),
-        warnings: vec!["External HTTPS proof links are public once submitted and treated as untrusted.".into()],
+        warnings: vec![
+            "External HTTPS proof links are public once submitted and treated as untrusted.".into(),
+        ],
     })
 }
 
@@ -482,7 +528,13 @@ pub fn preflight_proof_bytes(
 }
 
 fn infer_mime(file_name: &str) -> &'static str {
-    match Path::new(file_name).extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+    match Path::new(file_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
@@ -499,9 +551,13 @@ fn validate_export_destination(data_dir: &Path, dest: &Path) -> Result<PathBuf, 
         .file_name()
         .filter(|n| !n.is_empty())
         .ok_or_else(|| PoidhError::UnsafePath("Export path must include a file name.".into()))?;
-    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let canon_parent = std::fs::canonicalize(parent)
-        .map_err(|e| PoidhError::UnsafePath(format!("Export destination parent unavailable: {e}")))?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+        PoidhError::UnsafePath(format!("Export destination parent unavailable: {e}"))
+    })?;
     let resolved = canon_parent.join(file_name);
     if is_blocked_sensitive_path(data_dir, &resolved) {
         return Err(PoidhError::UnsafePath(
@@ -540,7 +596,14 @@ pub fn preflight_proof_file(
     private_corpus: &[(String, String)],
     export_path: Option<&Path>,
 ) -> Result<PoidhProofPreflightReport, PoidhError> {
-    preflight_proof_file_with_review(data_dir, source_path, private_terms, private_corpus, export_path, None)
+    preflight_proof_file_with_review(
+        data_dir,
+        source_path,
+        private_terms,
+        private_corpus,
+        export_path,
+        None,
+    )
 }
 
 fn preflight_proof_file_canonical(
@@ -550,12 +613,19 @@ fn preflight_proof_file_canonical(
     private_corpus: &[(String, String)],
 ) -> Result<(PathBuf, Vec<u8>, &'static str, PoidhProofPreflightReport), PoidhError> {
     reject_symlink_path(source_path).map_err(|e| PoidhError::UnsafePath(e.to_string()))?;
-    let (canon, buf) = read_safe_mcp_staging_bytes(data_dir, source_path, MAX_PROOF_PREFLIGHT_BYTES, false)
-        .map_err(|e| match e {
-            TaskmarketError::InvalidState(m) if m.contains("exceeds maximum") => PoidhError::OversizedFile,
-            other => PoidhError::UnsafePath(other.to_string()),
-        })?;
-    let file_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("proof").to_string();
+    let (canon, buf) =
+        read_safe_mcp_staging_bytes(data_dir, source_path, MAX_PROOF_PREFLIGHT_BYTES, false)
+            .map_err(|e| match e {
+                TaskmarketError::InvalidState(m) if m.contains("exceeds maximum") => {
+                    PoidhError::OversizedFile
+                }
+                other => PoidhError::UnsafePath(other.to_string()),
+            })?;
+    let file_name = canon
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("proof")
+        .to_string();
     let mime = infer_mime(&file_name);
     let enriched_corpus = if let Ok(text) = std::str::from_utf8(&buf) {
         let probe: String = text.chars().take(8_000).collect();
@@ -563,7 +633,8 @@ fn preflight_proof_file_canonical(
     } else {
         private_corpus.to_vec()
     };
-    let (scrubbed, report) = preflight_proof_bytes(&buf, mime, &file_name, private_terms, &enriched_corpus)?;
+    let (scrubbed, report) =
+        preflight_proof_bytes(&buf, mime, &file_name, private_terms, &enriched_corpus)?;
     Ok((canon, scrubbed, mime, report))
 }
 
@@ -591,7 +662,9 @@ pub fn preflight_proof_file_with_review(
         preflight_proof_file_canonical(data_dir, source_path, private_terms, private_corpus)?;
     if let Some(dest) = export_path {
         if reviewed_sha256.is_some_and(|digest| digest != report.original_sha256) {
-            return Err(PoidhError::Blocked("The original changed. Check the file again before saving.".into()));
+            return Err(PoidhError::Blocked(
+                "The original changed. Check the file again before saving.".into(),
+            ));
         }
         if !report.ready {
             return Err(PoidhError::Blocked(

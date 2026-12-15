@@ -92,6 +92,10 @@ struct PoidhTransactionReviewSheet: View {
         store.walletStatus?.configured == true
     }
 
+    private var livePolicyEpoch: UInt64? {
+        AgentHomeStore.shared.livePolicy?.policyEpoch ?? store.walletStatus?.livePolicyEpoch
+    }
+
     private var parsedJoinWei: String? {
         Ether.wei(eth: contributionEth.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -410,7 +414,11 @@ struct PoidhTransactionReviewSheet: View {
                 }
 
                 if let filePath = droppedFilePath {
-                    if store.proofReview?.sourcePath == filePath, let rep = store.proofReview?.report {
+                    let reviewMatchesFile = store.proofReview?.sourcePath == filePath
+                    let reviewedSha: String? = (reviewMatchesFile && store.proofReview?.report.ready == true)
+                        ? store.proofReview?.report.originalSha256
+                        : nil
+                    if reviewMatchesFile, let rep = store.proofReview?.report {
                         TMFlowLayout(spacing: 6) {
                             StatusPill(rep.ready ? "Clean · EXIF stripped" : "Blocked", rep.ready ? .ready : .blocked).fixedSize()
                             if !rep.metadataReport.removedFields.isEmpty {
@@ -423,6 +431,32 @@ struct PoidhTransactionReviewSheet: View {
                         ForEach(Array(rep.blockers.enumerated()), id: \.offset) { _, blocker in
                             Text(verbatim: blocker).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                         }
+                    } else if store.checkingProof {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text("Inspecting file for EXIF/GPS & private data…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        if let err = store.proofError {
+                            Text(verbatim: err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Button("Inspect Proof File Before Pinning") {
+                            Task {
+                                await store.preflightProofFile(
+                                    forID: bountyID,
+                                    projectID: projectID,
+                                    sourcePath: filePath,
+                                    policy: readLiveContext().policy
+                                )
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(busy)
                     }
 
                     AdaptiveSplitRow(spacing: 8) {
@@ -439,6 +473,10 @@ struct PoidhTransactionReviewSheet: View {
                             }
                             .buttonStyle(.link)
                             .font(.caption)
+                        } else if reviewedSha == nil {
+                            Text("Pass local privacy & metadata inspection before pinning.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         } else {
                             Text("Enter title & description below, then pin.")
                                 .font(.caption)
@@ -446,11 +484,10 @@ struct PoidhTransactionReviewSheet: View {
                         }
                     } trailing: {
                         if store.pinningStatus?.configured == true {
-                            let hasBlocker = store.proofReview?.sourcePath == filePath && store.proofReview?.report.ready != true
                             Button(store.pinningProof ? "Pinning…" : "Pin to IPFS & Fill Link") {
+                                guard let sha = reviewedSha else { return }
                                 Task {
                                     let live = readLiveContext()
-                                    let sha = store.proofReview?.sourcePath == filePath ? store.proofReview?.report.originalSha256 : nil
                                     if let art = await store.pinReviewedProof(
                                         sourcePath: filePath,
                                         reviewedSha256: sha,
@@ -464,7 +501,7 @@ struct PoidhTransactionReviewSheet: View {
                             }
                             .buttonStyle(.cloakProminent)
                             .controlSize(.small)
-                            .disabled(busy || hasBlocker || claimTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || claimDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(busy || reviewedSha == nil || claimTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || claimDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             .fixedSize()
                         }
                     }
@@ -480,12 +517,21 @@ struct PoidhTransactionReviewSheet: View {
         let feeUSD = PoidhMoney.usdLabel(amountWei: op.estimatedMaxFeeWei, indexedPriceUsd: nil, ethUsdRate: rate)
         let gasWarn = PoidhMoney.gasSanityWarning(valueWei: op.valueWei, estimatedFeeWei: op.estimatedMaxFeeWei, ethUsdRate: rate)
 
+        let liveEpoch = livePolicyEpoch
+        let epochDrifted = op.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch)
+
         if let proposer = op.proposedBy, !proposer.isEmpty {
             Section("Agent Proposal") {
                 VStack(alignment: .leading, spacing: 4) {
                     TMFlowLayout(spacing: 6) {
                         StatusPill("Proposed by \(proposer)", .attention, symbol: "sparkles").fixedSize()
                         StatusPill("Unsigned", .off).fixedSize()
+                        if let recorded = op.policyEpoch, recorded > 0 {
+                            StatusPill("Epoch #\(recorded)", .off).fixedSize()
+                        }
+                        if let live = liveEpoch, live > 0 {
+                            StatusPill("Live #\(live)", epochDrifted ? .blocked : .ready).fixedSize()
+                        }
                     }
                     if let rationale = op.proposalRationale, !rationale.isEmpty {
                         Text(verbatim: rationale)
@@ -493,6 +539,15 @@ struct PoidhTransactionReviewSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+            }
+        }
+
+        if epochDrifted {
+            Section {
+                InlineNoticeBanner(
+                    "Security posture changed since this proposal was prepared (epoch #\(op.policyEpoch ?? 0) vs live epoch #\(liveEpoch ?? 0)). Dismiss it and ask the agent to prepare a fresh proposal.",
+                    tone: .blocked
+                )
             }
         }
 
@@ -631,7 +686,7 @@ struct PoidhTransactionReviewSheet: View {
             }
             .buttonStyle(.cloakProminent)
             .keyboardShortcut(.defaultAction)
-            .disabled(busy || prepared.isExpired)
+            .disabled(busy || prepared.isExpired || prepared.isPolicyEpochDrifted(livePolicyEpoch: livePolicyEpoch))
             .fixedSize()
         } else {
             if case .createBounty = mode {
@@ -701,30 +756,27 @@ struct PoidhTransactionReviewSheet: View {
         droppedFilePath = url.path
         droppedPreviewImage = nil
         loadSafePreviewThumbnail(path: url.path)
-        if let bounty = store.page?.rows.first(where: { $0.id == bountyID }) {
-            Task {
-                await store.preflightProofFile(for: bounty, projectID: projectID, sourcePath: url.path, policy: readLiveContext().policy)
-            }
+        Task {
+            await store.preflightProofFile(forID: bountyID, projectID: projectID, sourcePath: url.path, policy: readLiveContext().policy)
         }
     }
 
     private func loadSafePreviewThumbnail(path: String) {
         let expectedPath = path
-        Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            guard let attrs = try? fm.attributesOfItem(atPath: expectedPath),
-                  let ftype = attrs[.type] as? FileAttributeType,
-                  ftype == .typeRegular,
-                  let size = attrs[.size] as? NSNumber,
-                  size.intValue > 0, size.intValue <= 25 * 1024 * 1024,
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: expectedPath), options: .mappedIfSafe),
-                  let img = NSImage(data: data) else {
-                return
-            }
-            await MainActor.run {
-                if droppedFilePath == expectedPath {
-                    droppedPreviewImage = img
+        Task { @MainActor in
+            let data: Data? = await Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                guard let attrs = try? fm.attributesOfItem(atPath: expectedPath),
+                      let ftype = attrs[.type] as? FileAttributeType,
+                      ftype == .typeRegular,
+                      let size = attrs[.size] as? NSNumber,
+                      size.intValue > 0, size.intValue <= 25 * 1024 * 1024 else {
+                    return nil
                 }
+                return try? Data(contentsOf: URL(fileURLWithPath: expectedPath), options: .mappedIfSafe)
+            }.value
+            if droppedFilePath == expectedPath, let data {
+                droppedPreviewImage = NSImage(data: data)
             }
         }
     }

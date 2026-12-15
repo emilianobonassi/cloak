@@ -579,9 +579,9 @@ async fn prepare_execute_reconcile_full_lifecycle_and_safety_gates() {
         ));
     }
 
-    // 10. MCP surface remains strictly read-only (zero signing tools).
+    // 10. MCP surface has 7 read-only + 1 local-only proposal tool (zero signing/broadcasting tools).
     let defs = poidh_mcp_tool_definitions();
-    assert_eq!(defs.len(), 4);
+    assert_eq!(defs.len(), 8);
     assert!(
         !defs
             .iter()
@@ -598,6 +598,8 @@ async fn prepare_execute_reconcile_full_lifecycle_and_safety_gates() {
         tor_socks_proxy: None,
         private_terms: &[],
         private_corpus: &[],
+        app_name: None,
+        policy_epoch: 1,
     };
     let status = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &mcp_ctx)
         .await

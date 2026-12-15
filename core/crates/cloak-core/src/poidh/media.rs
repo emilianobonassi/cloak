@@ -6,15 +6,19 @@
 //! and sniffs raster magic bytes (PNG, JPEG, GIF, WebP only — hard-rejecting SVG/HTML/scripts).
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use url::Url;
+use url::{Host, Url};
 
-use crate::poidh::{PoidhError, PoidhRpcPolicy, evaluate_poidh_egress, validate_proof_url};
+use crate::poidh::{
+    PoidhError, PoidhRpcPolicy, evaluate_poidh_egress, is_private_or_loopback_host,
+    validate_proof_url,
+};
 use crate::taskmarket_tempo::TorSocksResolver;
 use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
@@ -109,15 +113,79 @@ fn validate_fetch_target(url: &str, allow_loopback_for_test: bool) -> Result<Url
         .map_err(|_| PoidhError::UnsafeProofUrl("Invalid claim media URL.".into()))
 }
 
+/// Verifies that every resolved DNS address for a direct-HTTPS claim media host is publicly routable.
+pub fn validate_resolved_media_addrs(addrs: &[SocketAddr]) -> Result<(), PoidhError> {
+    if addrs.is_empty() {
+        return Err(PoidhError::RpcUnavailable(
+            "Claim media host returned no DNS addresses.".into(),
+        ));
+    }
+    for addr in addrs {
+        if is_private_or_loopback_host(&addr.ip().to_string()) {
+            return Err(PoidhError::UnsafeProofUrl(
+                "Claim media host resolved to a private or loopback IP address.".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn build_pinned_direct_media_client(url: &Url) -> Result<reqwest::Client, PoidhError> {
+    let port = url.port_or_known_default().unwrap_or(443);
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .user_agent("Regents-Cloak-POIDH-Media/1");
+    match url.host() {
+        Some(Host::Ipv4(v4)) => {
+            validate_resolved_media_addrs(&[SocketAddr::new(v4.into(), port)])?;
+        }
+        Some(Host::Ipv6(v6)) => {
+            validate_resolved_media_addrs(&[SocketAddr::new(v6.into(), port)])?;
+        }
+        Some(Host::Domain(domain)) => {
+            if is_private_or_loopback_host(domain) {
+                return Err(PoidhError::UnsafeProofUrl(
+                    "Claim media URL cannot target loopback or private network hosts.".into(),
+                ));
+            }
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((domain, port))
+                .await
+                .map_err(|e| {
+                    PoidhError::RpcUnavailable(format!("Could not resolve claim media host: {e}"))
+                })?
+                .collect();
+            validate_resolved_media_addrs(&resolved)?;
+            builder = builder.resolve_to_addrs(domain, &resolved);
+        }
+        None => {
+            return Err(PoidhError::UnsafeProofUrl(
+                "Claim media URL is missing a host.".into(),
+            ));
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| PoidhError::RpcUnavailable(format!("Could not create media client: {e}")))
+}
+
 async fn fetch_bounded_with_safe_redirects(
-    client: &reqwest::Client,
+    tor_or_test_client: &reqwest::Client,
     initial_url: &str,
     max_bytes: usize,
+    use_tor: bool,
     allow_loopback_for_test: bool,
 ) -> Result<(String, Vec<u8>), PoidhError> {
     let mut current = validate_fetch_target(initial_url, allow_loopback_for_test)?;
     for hop in 0..=MAX_REDIRECT_HOPS {
-        let mut resp = client
+        let pinned_direct = if !use_tor && !allow_loopback_for_test {
+            Some(build_pinned_direct_media_client(&current).await?)
+        } else {
+            None
+        };
+        let active_client = pinned_direct.as_ref().unwrap_or(tor_or_test_client);
+        let mut resp = active_client
             .get(current.as_str())
             .header(
                 "Accept",
@@ -174,18 +242,20 @@ async fn fetch_bounded_with_safe_redirects(
 }
 
 async fn fetch_any_candidate(
-    client: &reqwest::Client,
+    tor_or_test_client: &reqwest::Client,
     candidates: &[String],
     max_bytes: usize,
+    use_tor: bool,
     allow_loopback_for_test: bool,
 ) -> Result<(String, Vec<u8>), PoidhError> {
     let mut last_err =
         PoidhError::RpcUnavailable("No claim media URL candidates available.".into());
     for candidate in candidates {
         match fetch_bounded_with_safe_redirects(
-            client,
+            tor_or_test_client,
             candidate,
             max_bytes,
+            use_tor,
             allow_loopback_for_test,
         )
         .await
@@ -245,6 +315,7 @@ pub async fn fetch_poidh_claim_media(
         &client,
         &first_candidates,
         MAX_CLAIM_IMAGE_BYTES,
+        decision.use_tor,
         policy.allow_loopback_rpc_for_test,
     )
     .await?;
@@ -284,6 +355,7 @@ pub async fn fetch_poidh_claim_media(
                 &client,
                 &img_candidates,
                 MAX_CLAIM_IMAGE_BYTES,
+                decision.use_tor,
                 policy.allow_loopback_rpc_for_test,
             )
             .await?;

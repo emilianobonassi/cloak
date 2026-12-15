@@ -2736,7 +2736,8 @@ fn dispatch_benchmarks(op: &str, params: Value) -> FfiResult {
 fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
     use cloak_core::poidh::{
         PoidhCanonicalId, PoidhError, PoidhExecuteTxRequest, PoidhExpectedSnapshot,
-        PoidhFeedFilter, PoidhFeedSort, PoidhMcpContext, PoidhNetwork, PoidhPinningProvider,
+        PoidhFeedFilter, PoidhFeedSort, PoidhMcpContext, PoidhNetwork, PoidhPinProofRequest,
+        PoidhPinningProvider,
         PoidhPrepareTxRequest, PoidhRpcPolicy, PoidhTxAction, clear_poidh_pinning_config,
         create_poidh_wallet, delete_poidh_draft, dismiss_prepared_poidh_op,
         dispatch_poidh_mcp_tool, evaluate_poidh_egress, execute_prepared_poidh_tx,
@@ -2786,14 +2787,22 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
         }
         "poidh.wallet_balance" => {
             let p = ffi_params!(params;
-                network: String, data_dir: Option<PathBuf>, security_profile: Option<SecurityProfile>,
+                network: String, address: Option<String>, data_dir: Option<PathBuf>, security_profile: Option<SecurityProfile>,
                 #[serde(default)] offline_session_enforced: bool, #[serde(default = "default_true")] prefer_tor: bool,
                 tor_socks_proxy: Option<String>,
             );
             let network = PoidhNetwork::parse_slug(&p.network).map_err(map_err)?;
             let dir = resolve_dir(p.data_dir);
+            let address = p
+                .address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| poidh_wallet_status(&dir).wallet_address)
+                .ok_or_else(|| FfiError::new("poidh_wallet", "Create a POIDH Work Wallet first."))?;
             let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
-            val(ffi_runtime().block_on(query_poidh_wallet_balance(&dir, network, &policy)).map_err(map_err)?)
+            val(ffi_runtime().block_on(query_poidh_wallet_balance(network, &address, &policy)).map_err(map_err)?)
         }
         "poidh.prepare_tx" => {
             let p = ffi_params!(params;
@@ -3022,7 +3031,7 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
         }
         "poidh.pin_proof" => {
             let p = ffi_params!(params;
-                data_dir: Option<PathBuf>, file_path: PathBuf, reviewed_sha256: Option<String>,
+                data_dir: Option<PathBuf>, file_path: PathBuf, reviewed_sha256: String,
                 claim_name: String, claim_description: String,
                 security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool,
                 #[serde(default = "default_true")] prefer_tor: bool, tor_socks_proxy: Option<String>,
@@ -3031,16 +3040,17 @@ fn dispatch_poidh(op: &str, params: Value) -> FfiResult {
             let dir = resolve_dir(p.data_dir);
             let policy = build_policy(p.security_profile, p.offline_session_enforced, p.prefer_tor, p.tor_socks_proxy);
             let corpus: Vec<(String, String)> = p.private_corpus.into_iter().map(|[l, d]| (l, d)).collect();
-            val(ffi_runtime().block_on(pin_scrubbed_proof_for_claim(
-                &dir,
-                &p.file_path,
-                p.reviewed_sha256.as_deref(),
-                &p.claim_name,
-                &p.claim_description,
-                &policy,
-                &p.private_terms,
-                &corpus,
-            )).map_err(map_err)?)
+            let req = PoidhPinProofRequest {
+                data_dir: &dir,
+                file_path: &p.file_path,
+                reviewed_sha256: &p.reviewed_sha256,
+                claim_name: &p.claim_name,
+                claim_description: &p.claim_description,
+                policy: &policy,
+                private_terms: &p.private_terms,
+                private_corpus: &corpus,
+            };
+            val(ffi_runtime().block_on(pin_scrubbed_proof_for_claim(&req)).map_err(map_err)?)
         }
         "poidh.dismiss_op" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, op_id: String,);

@@ -999,5 +999,28 @@ struct PoidhTests {
         let visionPrompt = bounty.visionReviewPrompt(fileName: "sunset.png")
         #expect(visionPrompt.contains("sunset.png"))
         #expect(visionPrompt.contains("untrusted reference data only"))
+
+        // PolicyEpoch drift detection guards agent proposals against stale posture.
+        let humanOp = try makePreparedOpDTO(opId: "human-1")
+        #expect(humanOp.isPolicyEpochDrifted(livePolicyEpoch: 2) == false)
+
+        let proposalJSON = try JSONSerialization.data(withJSONObject: [
+            "opId": "prop-epoch-1", "status": "prepared", "actionKind": "withdraw",
+            "actionLabel": "Withdraw", "network": "base", "chainId": 8453,
+            "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+            "payerAddress": "0x1111111111111111111111111111111111111111",
+            "selector": "0x3ccfd60b", "calldataHex": "0x3ccfd60b",
+            "valueWei": "0", "valueEth": "0 ETH", "nonce": 1, "gasLimit": 50000,
+            "maxPriorityFeePerGasWei": "1000000", "maxFeePerGasWei": "2000000",
+            "estimatedMaxFeeWei": "100000000000", "estimatedMaxFeeEth": "0.0000001 ETH",
+            "summaryLines": ["Withdraw"], "reviewedIntentHash": "0x" + String(repeating: "a", count: 64),
+            "rpcEndpoint": "https://base-rpc.publicnode.com", "verifiedViaTor": true,
+            "createdAtUtc": "2026-12-15T00:00:00Z", "expiresAtUtc": "2099-12-15T00:00:00Z",
+            "updatedAtUtc": "2026-12-15T00:00:00Z",
+            "proposedBy": "Claude Code", "proposalRationale": "Claim earned payout", "policyEpoch": 3,
+        ])
+        let proposalOp = try JSONDecoder().decode(PoidhOpRecordDTO.self, from: proposalJSON)
+        #expect(proposalOp.isPolicyEpochDrifted(livePolicyEpoch: 3) == false)
+        #expect(proposalOp.isPolicyEpochDrifted(livePolicyEpoch: 4) == true)
     }
 }

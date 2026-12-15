@@ -14,8 +14,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::SecurityProfile;
 use crate::poidh::tx::{poidh_dir, read_bounded_poidh_file_if_present};
 use crate::poidh::{PoidhError, PoidhRpcPolicy, evaluate_poidh_egress, preflight_proof_file_bytes};
 use crate::storage::{SecretStore, write_owner_only_atomically};
@@ -38,9 +39,10 @@ pub enum PoidhPinningProvider {
     LocalKubo,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct SealedPinningConfig {
+    #[zeroize(skip)]
     provider: PoidhPinningProvider,
     #[serde(default)]
     jwt: Option<String>,
@@ -93,13 +95,19 @@ fn validate_kubo_url(raw: Option<&str>) -> Result<String, PoidhError> {
             "Local IPFS URL must not embed credentials.".into(),
         ));
     }
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        return Err(PoidhError::UnsafeProofUrl(
+            "Local IPFS (Kubo) URL must be an origin without path, query, or fragment.".into(),
+        ));
+    }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
     if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
         return Err(PoidhError::UnsafeProofUrl(
             "Local IPFS (Kubo) endpoint must be on loopback (127.0.0.1 or localhost).".into(),
         ));
     }
-    Ok(url_str.trim_end_matches('/').to_string())
+    Ok(parsed.origin().ascii_serialization())
 }
 
 fn unseal_pinning_config(data_dir: &Path) -> Result<Option<SealedPinningConfig>, PoidhError> {
@@ -138,9 +146,10 @@ pub fn poidh_pinning_status(data_dir: &Path) -> PoidhPinningStatus {
         Some(c) => {
             let ep = match c.provider {
                 PoidhPinningProvider::PinataJwt => "Pinata IPFS (pinata.cloud)".to_string(),
-                PoidhPinningProvider::LocalKubo => {
-                    c.kubo_url.unwrap_or_else(|| DEFAULT_KUBO_URL.to_string())
-                }
+                PoidhPinningProvider::LocalKubo => c
+                    .kubo_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_KUBO_URL.to_string()),
             };
             (true, Some(c.provider), Some(ep))
         }
@@ -167,9 +176,12 @@ pub fn save_poidh_pinning_config(
     let cfg = match provider {
         PoidhPinningProvider::PinataJwt => {
             let clean = jwt.map(str::trim).unwrap_or("");
-            if clean.len() < 16 || clean.len() > 4096 || clean.chars().any(char::is_whitespace) {
+            if clean.len() < 16
+                || clean.len() > 4096
+                || !clean.chars().all(|c| c.is_ascii_graphic())
+            {
                 return Err(PoidhError::Wallet(
-                    "Enter a valid Pinata JWT (no spaces).".into(),
+                    "Enter a valid Pinata JWT (printable ASCII, no spaces).".into(),
                 ));
             }
             SealedPinningConfig {
@@ -214,11 +226,12 @@ pub fn clear_poidh_pinning_config(data_dir: &Path) -> Result<PoidhPinningStatus,
 }
 
 fn sanitize_upload_filename(raw: &str) -> String {
-    let clean: String = raw
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let filtered: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '-' | '_'))
-        .take(96)
         .collect();
+    let clean: String = filtered.trim_start_matches('.').chars().take(96).collect();
     if clean.is_empty() {
         "proof.bin".to_string()
     } else {
@@ -454,21 +467,32 @@ async fn pin_via_kubo(
     Ok((media_cid, metadata_cid))
 }
 
-/// Scrubs, verifies against `reviewed_sha256` & Privacy Shield, and pins BOTH the scrubbed proof
-/// file and its POIDH ERC-721 claim metadata JSON via the user's configured IPFS provider.
-#[allow(clippy::too_many_arguments)]
+/// Request parameters for pinning a locally-reviewed, EXIF-scrubbed POIDH proof and
+/// its ERC-721 claim metadata JSON to the user's configured IPFS provider.
+pub struct PoidhPinProofRequest<'a> {
+    pub data_dir: &'a Path,
+    pub file_path: &'a Path,
+    pub reviewed_sha256: &'a str,
+    pub claim_name: &'a str,
+    pub claim_description: &'a str,
+    pub policy: &'a PoidhRpcPolicy,
+    pub private_terms: &'a [String],
+    pub private_corpus: &'a [(String, String)],
+}
+
+/// Scrubs, verifies against mandatory `reviewed_sha256` & Privacy Shield, and pins BOTH the
+/// scrubbed proof file and its POIDH ERC-721 claim metadata JSON via the user's configured IPFS provider.
 pub async fn pin_scrubbed_proof_for_claim(
-    data_dir: &Path,
-    file_path: &Path,
-    reviewed_sha256: Option<&str>,
-    claim_name: &str,
-    claim_description: &str,
-    policy: &PoidhRpcPolicy,
-    private_terms: &[String],
-    private_corpus: &[(String, String)],
+    req: &PoidhPinProofRequest<'_>,
 ) -> Result<PoidhPinnedClaimArtifact, PoidhError> {
-    let clean_name = claim_name.trim();
-    let clean_desc = claim_description.trim();
+    let expected_sha = req.reviewed_sha256.trim();
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PoidhError::Blocked(
+            "Inspect and pass local proof preflight review before pinning to IPFS.".into(),
+        ));
+    }
+    let clean_name = req.claim_name.trim();
+    let clean_desc = req.claim_description.trim();
     if clean_name.is_empty() || clean_name.chars().count() > 200 {
         return Err(PoidhError::TxRejected(
             "Claim title must be between 1 and 200 characters.".into(),
@@ -479,18 +503,20 @@ pub async fn pin_scrubbed_proof_for_claim(
             "Claim description must be between 1 and 4,000 characters.".into(),
         ));
     }
-    let cfg = unseal_pinning_config(data_dir)?.ok_or_else(|| {
+    let cfg = unseal_pinning_config(req.data_dir)?.ok_or_else(|| {
         PoidhError::Wallet(
             "Configure Pinata JWT or a local IPFS (Kubo) node in Wallet settings before pinning."
                 .into(),
         )
     })?;
 
-    let (scrubbed, mime_type, report) =
-        preflight_proof_file_bytes(data_dir, file_path, private_terms, private_corpus)?;
-    if let Some(expected_sha) = reviewed_sha256
-        && expected_sha != report.original_sha256
-    {
+    let (scrubbed, mime_type, report) = preflight_proof_file_bytes(
+        req.data_dir,
+        req.file_path,
+        req.private_terms,
+        req.private_corpus,
+    )?;
+    if !expected_sha.eq_ignore_ascii_case(&report.original_sha256) {
         return Err(PoidhError::Blocked(
             "The proof file changed after review. Inspect it again before pinning.".into(),
         ));
@@ -503,8 +529,8 @@ pub async fn pin_scrubbed_proof_for_claim(
 
     let combined_text = format!("{clean_name}\n{clean_desc}");
     let probe: String = combined_text.chars().take(8_000).collect();
-    let enriched = collect_private_corpus_from_data_dir(data_dir, &probe, private_corpus);
-    let leak = scan_for_disclosure(combined_text.as_bytes(), private_terms, &enriched);
+    let enriched = collect_private_corpus_from_data_dir(req.data_dir, &probe, req.private_corpus);
+    let leak = scan_for_disclosure(combined_text.as_bytes(), req.private_terms, &enriched);
     if leak.secret_count > 0
         || leak.pii_count > 0
         || !leak.private_term_hits.is_empty()
@@ -518,20 +544,20 @@ pub async fn pin_scrubbed_proof_for_claim(
     let (media_cid, metadata_cid, verified_via_tor) = match cfg.provider {
         PoidhPinningProvider::PinataJwt => {
             let decision = evaluate_poidh_egress(
-                policy.profile,
-                policy.offline,
-                policy.prefer_tor,
-                policy.tor_socks_proxy.as_deref(),
+                req.policy.profile,
+                req.policy.offline,
+                req.policy.prefer_tor,
+                req.policy.tor_socks_proxy.as_deref(),
             );
             if !decision.allowed {
                 return Err(PoidhError::Blocked(decision.reason.unwrap_or_else(|| {
                     "IPFS upload is blocked by security policy.".into()
                 })));
             }
-            let jwt = Zeroizing::new(cfg.jwt.ok_or_else(|| {
+            let jwt = Zeroizing::new(cfg.jwt.clone().ok_or_else(|| {
                 PoidhError::Wallet("Saved Pinata config is missing a JWT.".into())
             })?);
-            let resolver = TorSocksResolver::new(policy.tor_socks_proxy.clone());
+            let resolver = TorSocksResolver::new(req.policy.tor_socks_proxy.clone());
             let client = resolver.build_http_client(
                 decision.use_tor,
                 Duration::from_secs(30),
@@ -553,6 +579,12 @@ pub async fn pin_scrubbed_proof_for_claim(
             (m_cid, meta_cid, decision.use_tor)
         }
         PoidhPinningProvider::LocalKubo => {
+            if req.policy.offline || req.policy.profile != SecurityProfile::PrivateCloud {
+                return Err(PoidhError::Blocked(
+                    "Local IPFS (Kubo) pinning publishes CIDs to the clearnet IPFS network and requires All modes (Private Cloud) with Strict Offline Session off."
+                        .into(),
+                ));
+            }
             let base = validate_kubo_url(cfg.kubo_url.as_deref())?;
             let (m_cid, meta_cid) = pin_via_kubo(
                 &base,

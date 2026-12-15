@@ -2810,10 +2810,24 @@ pub fn is_blocked_sensitive_path(data_dir: &Path, candidate: &Path) -> bool {
         let ws = tm_dir.join("workspaces");
         if candidate.starts_with(&tm_dir) && !candidate.starts_with(&ws) { return true; }
     }
-    if let Ok(poidh_dir) = std::fs::canonicalize(data_dir.join("poidh"))
-        && candidate.starts_with(&poidh_dir)
-    {
+    let raw_poidh_dir = data_dir.join("poidh");
+    if candidate.starts_with(&raw_poidh_dir) {
         return true;
+    }
+    if let Ok(poidh_dir) = std::fs::canonicalize(&raw_poidh_dir) {
+        let canon_cand = std::fs::canonicalize(candidate).ok().or_else(|| {
+            candidate
+                .parent()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+                .map(|p| candidate.file_name().map_or(p.clone(), |f| p.join(f)))
+        });
+        if candidate.starts_with(&poidh_dir)
+            || canon_cand
+                .as_deref()
+                .is_some_and(|c| c.starts_with(&poidh_dir))
+        {
+            return true;
+        }
     }
     let low = candidate.to_string_lossy().to_ascii_lowercase();
     let fname = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();

@@ -1376,8 +1376,9 @@ pub fn collect_pending_proposals(
             let expired = DateTime::parse_from_rfc3339(&op.expires_at_utc)
                 .ok()
                 .is_some_and(|exp| exp.with_timezone(&Utc) <= now);
-            let epoch_drifted = effective_ah_epoch > 0
-                && op.policy_epoch.is_some_and(|e| e > 0 && e != effective_ah_epoch);
+            let epoch_drifted = op
+                .policy_epoch
+                .is_none_or(|e| e == 0 || (effective_ah_epoch > 0 && e != effective_ah_epoch));
             let (status, stale_reason) = if expired {
                 (
                     PendingProposalStatus::Stale,

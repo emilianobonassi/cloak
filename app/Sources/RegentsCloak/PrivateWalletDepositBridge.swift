@@ -409,7 +409,7 @@ struct SendToPrivateWalletSheet: View {
         guard guardsReady, activeSource?.id == src.id, privateDest == dest, supervisor.torSocket == torSock, asset == selAsset, amountText == approvedAmount, willUseRelayPermit == useRelay else {
             errorMessage = "Transfer parameters or Tor posture changed during authentication. Review and retry."; return
         }
-        let dir = Launch.layout.support.path, profile = settings.effectiveSecurityProfile.rawValue
+        let dir = Launch.layout.support.path, profile = settings.effectiveSecurityProfile.rawValue, offlineEnforced = settings.offlineSessionEnforced
         let keyHex: String?; do { keyHex = try Self.loadSourceKeyHex(src.kind) } catch { errorMessage = "Could not read \(src.label) key from Keychain."; return }
         if !useRelay {
             guard let atomic = parseAtomic(amountText, decimals: selAsset == "ETH" ? 18 : 6) else { errorMessage = "Enter a valid positive \(selAsset) amount."; return }
@@ -420,7 +420,7 @@ struct SendToPrivateWalletSheet: View {
                     struct PoidhShieldReq: Encodable { let dataDir, to, amountWei, securityProfile, torSocksProxy: String; let offlineSessionEnforced: Bool }
                     struct PoidhShieldResp: Decodable { let txHash: String }
                     let r: PoidhShieldResp = try await Task.detached(priority: .userInitiated) {
-                        try CloakFFI.invoke("poidh.shield_step1_transfer_tor", params: PoidhShieldReq(dataDir: dir, to: dest, amountWei: atomic, securityProfile: profile, torSocksProxy: torSock, offlineSessionEnforced: false))
+                        try CloakFFI.invoke("poidh.shield_step1_transfer_tor", params: PoidhShieldReq(dataDir: dir, to: dest, amountWei: atomic, securityProfile: profile, torSocksProxy: torSock, offlineSessionEnforced: offlineEnforced))
                     }.value
                     txHash = r.txHash
                 } else {

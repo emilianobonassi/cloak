@@ -1031,6 +1031,10 @@ struct PoidhWalletTabView: View {
                     TextField("Local Kubo RPC URL", text: $kuboURL, prompt: Text("http://127.0.0.1:5001"))
                         .textFieldStyle(.roundedBorder)
                         .environment(\.layoutDirection, .leftToRight)
+                    Text("Local Kubo publishes CIDs to the public IPFS network and requires All modes with Strict Offline Session off.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
                     if let pinningSavedNotice {
@@ -1114,9 +1118,13 @@ struct PoidhWalletTabView: View {
                         }
                     } trailing: {
                         if op.status == .prepared {
+                            let liveEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch ?? store.walletStatus?.livePolicyEpoch
+                            let staleEpoch = op.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch)
                             HStack(spacing: 6) {
                                 if op.isExpired {
                                     StatusPill("Expired", .off).fixedSize()
+                                } else if staleEpoch {
+                                    StatusPill("Stale Epoch", .blocked).fixedSize()
                                 } else {
                                     Button("Review & Sign…") { onReviewProposal(op) }
                                         .buttonStyle(.cloakProminent)

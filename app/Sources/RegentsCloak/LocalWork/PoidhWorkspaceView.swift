@@ -212,7 +212,8 @@ struct PoidhBrowser: View {
             Task {
                 await store.refreshOps(policy: readLiveContext().policy)
                 guard activeActionSheet == nil, !store.executingTx else { return }
-                if let op = store.ops.first(where: { $0.opId == opID && $0.status == .prepared && !$0.isExpired }) {
+                let liveEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch ?? store.walletStatus?.livePolicyEpoch
+                if let op = store.ops.first(where: { $0.opId == opID && $0.status == .prepared && !$0.isExpired && !$0.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch) }) {
                     activeActionSheet = .reviewProposal(op: op)
                 } else {
                     activeTab = .wallet
@@ -392,12 +393,19 @@ struct PoidhBrowser: View {
 
     private var agentProposalsBanner: some View {
         let count = store.pendingAgentProposals.count
+        let liveEpoch = AgentHomeStore.shared.livePolicy?.policyEpoch ?? store.walletStatus?.livePolicyEpoch
         return VStack(alignment: .leading, spacing: 6) {
             ForEach(store.pendingAgentProposals.prefix(3)) { prop in
+                let staleEpoch = prop.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch)
+                let blocked = prop.isExpired || staleEpoch
                 AdaptiveSplitRow(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         TMFlowLayout(spacing: 6) {
-                            StatusPill(prop.isExpired ? "Expired Proposal" : "Agent Proposal", prop.isExpired ? .off : .attention, symbol: "sparkles").fixedSize()
+                            StatusPill(
+                                prop.isExpired ? "Expired Proposal" : (staleEpoch ? "Stale Epoch" : "Agent Proposal"),
+                                prop.isExpired ? .off : (staleEpoch ? .blocked : .attention),
+                                symbol: "sparkles"
+                            ).fixedSize()
                             Text(verbatim: "\(prop.actionLabel) · \(prop.network.capitalized)")
                                 .font(.callout.weight(.semibold))
                             if let by = prop.proposedBy {
@@ -414,7 +422,7 @@ struct PoidhBrowser: View {
                     }
                 } trailing: {
                     HStack(spacing: 6) {
-                        if !prop.isExpired {
+                        if !blocked {
                             Button("Review & Sign…") { activeActionSheet = .reviewProposal(op: prop) }
                                 .buttonStyle(.cloakProminent)
                                 .controlSize(.small)
@@ -756,10 +764,20 @@ struct PoidhBrowser: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.tertiary)
                             if networkNotice == nil {
-                                Button("View on poidh.xyz ↗") { onExternalURL(bounty.id.url) }
-                                    .buttonStyle(.link)
-                                    .font(.caption)
-                                    .help("Opens on poidh.xyz in your browser after confirmation.")
+                                Button {
+                                    onExternalURL(bounty.id.url)
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Text("View on poidh.xyz")
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .flipsForRightToLeftLayoutDirection(true)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                                .help("Opens on poidh.xyz in your browser after confirmation.")
                             }
                         }
                     }

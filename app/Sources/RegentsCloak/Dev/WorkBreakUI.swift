@@ -334,7 +334,8 @@ extension BreakUIStore {
             items.append(["url": "https://poidh.xyz/degen/bounty/42"])
             items.append(["url": "https://poidh.xyz/base/bounty/1999", "title": ""])
         }
-        let page: PoidhPage = (mode == .empty ? PoidhPage() : Self.decodeWork(["items": items, "nextCursor": isW ? "cursor-page-2" : NSNull()])) ?? PoidhPage()
+        let pagePayload: [String: Any] = isW ? ["items": items, "nextCursor": "cursor-page-2"] : ["items": items]
+        let page: PoidhPage = (mode == .empty ? PoidhPage() : Self.decodeWork(pagePayload)) ?? PoidhPage()
         let pinID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[0].id : nil
         let focusID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[1].id : nil
 
@@ -344,6 +345,7 @@ extension BreakUIStore {
             "keyStoredInVault": true,
             "secretBacking": "macOS Keychain",
             "secretBackingOsManaged": true,
+            "livePolicyEpoch": 1,
         ])
         var balances: [PoidhID.Network: PoidhChainBalanceDTO] = [:]
         if mode != .empty, let bal: PoidhChainBalanceDTO = Self.decodeWork([

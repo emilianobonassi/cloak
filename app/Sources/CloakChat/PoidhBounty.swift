@@ -852,6 +852,7 @@ public struct PoidhWalletStatusDTO: Codable, Equatable, Sendable {
     public let keyStoredInVault: Bool
     public let secretBacking: String
     public let secretBackingOsManaged: Bool
+    public let livePolicyEpoch: UInt64?
 }
 
 public struct PoidhChainBalanceDTO: Codable, Equatable, Sendable {
@@ -917,6 +918,13 @@ public struct PoidhOpRecordDTO: Codable, Equatable, Identifiable, Sendable {
     public var isExpired: Bool {
         guard let exp = expiresAtDate else { return false }
         return Date.now >= exp
+    }
+
+    public func isPolicyEpochDrifted(livePolicyEpoch: UInt64?) -> Bool {
+        guard proposedBy != nil || (policyEpoch ?? 0) > 0 else { return false }
+        guard let recorded = policyEpoch, recorded > 0 else { return true }
+        guard let live = livePolicyEpoch, live > 0 else { return false }
+        return recorded != live
     }
 }
 

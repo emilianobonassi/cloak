@@ -11,7 +11,7 @@ public enum PoidhRead: Hashable, Sendable {
     public var url: URL {
         switch self {
         case .recent:
-            URL(string: "https://poidh.xyz/bounties/data?limit=100")!
+            return URL(string: "https://poidh.xyz/bounties/data?limit=100")!
         case .more(let cursor):
             var comps = URLComponents(string: "https://poidh.xyz/bounties/data")!
             comps.queryItems = [
@@ -20,7 +20,7 @@ public enum PoidhRead: Hashable, Sendable {
             ]
             return comps.url ?? URL(string: "https://poidh.xyz/bounties/data?limit=100")!
         case .detail(let id):
-            id.url.appending(path: "data")
+            return id.url.appending(path: "data")
         }
     }
 
@@ -612,17 +612,12 @@ public final class PoidhStore {
             }
             return
         }
-        async let verifyTask: Void = {
-            if self.verifications[bounty.id] == nil && !self.verifyingIDs.contains(bounty.id) {
-                await self.verifyOnChain(bounty, policy: policy)
-            }
-        }()
-        async let claimsTask: Void = {
-            if self.claimPages[bounty.id] == nil && !self.loadingClaimsIDs.contains(bounty.id) {
-                await self.loadOnChainClaims(for: bounty.id, policy: policy)
-            }
-        }()
-        _ = await (verifyTask, claimsTask)
+        let needVerify = verifications[bounty.id] == nil && !verifyingIDs.contains(bounty.id)
+        let needClaims = claimPages[bounty.id] == nil && !loadingClaimsIDs.contains(bounty.id)
+        let verifyTask = needVerify ? Task { @MainActor in await self.verifyOnChain(bounty, policy: policy) } : nil
+        let claimsTask = needClaims ? Task { @MainActor in await self.loadOnChainClaims(for: bounty.id, policy: policy) } : nil
+        await verifyTask?.value
+        await claimsTask?.value
     }
 
     private static func ffiErrorMessage(_ error: Error) -> String {
@@ -820,15 +815,48 @@ public final class PoidhStore {
     ) async {
         guard projectID == proofProjectID, !savingProof, !Task.isCancelled,
               connection != .hidden, isCurrent(bounty), !bounty.detailUnavailable else { return }
+        await runProofPreflight(
+            bountyID: bounty.id,
+            projectID: projectID,
+            sourcePath: sourcePath,
+            exportPath: exportPath,
+            policy: policy
+        )
+    }
+
+    public func preflightProofFile(
+        forID bountyID: PoidhID,
+        projectID: UUID?,
+        sourcePath: String,
+        policy: PoidhPolicyContext = .init()
+    ) async {
+        guard projectID == proofProjectID, !savingProof, !Task.isCancelled,
+              connection != .hidden else { return }
+        await runProofPreflight(
+            bountyID: bountyID,
+            projectID: projectID,
+            sourcePath: sourcePath,
+            exportPath: nil,
+            policy: policy
+        )
+    }
+
+    private func runProofPreflight(
+        bountyID: PoidhID,
+        projectID: UUID?,
+        sourcePath: String,
+        exportPath: String?,
+        policy: PoidhPolicyContext
+    ) async {
         let reviewedSha256 = proofReview?.report.originalSha256
         if exportPath != nil {
-            guard proofBountyID == bounty.id, proofReview?.sourcePath == sourcePath, proofReview?.report.ready == true else { return }
+            guard proofBountyID == bountyID, proofReview?.sourcePath == sourcePath, proofReview?.report.ready == true else { return }
         }
         clearProof()
         let token = UUID()
-        if let exportPath { saves.prepare(token, projectID: projectID, bounty: bounty.id, destination: exportPath) }
+        if let exportPath { saves.prepare(token, projectID: projectID, bounty: bountyID, destination: exportPath) }
         proofToken = token
-        proofBountyID = bounty.id
+        proofBountyID = bountyID
         defer { if proofToken == token { proofToken = nil } }
         struct ProbeReq: Encodable, Sendable { let dataDir: String?; let sourcePath: String }
         struct ProbeRes: Decodable, Sendable { let text: String }
@@ -924,12 +952,17 @@ public final class PoidhStore {
     @discardableResult
     public func pinReviewedProof(
         sourcePath: String,
-        reviewedSha256: String?,
+        reviewedSha256: String,
         claimName: String,
         claimDescription: String,
         policy: PoidhPolicyContext
     ) async -> PoidhPinnedClaimArtifactDTO? {
         guard !pinningProof else { return nil }
+        let cleanSha = reviewedSha256.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleanSha.count == 64 else {
+            pinningError = "Inspect and pass local proof preflight review before pinning to IPFS."
+            return nil
+        }
         let token = UUID()
         pinToken = token
         pinningProof = true
@@ -952,17 +985,17 @@ public final class PoidhStore {
         }.value
         guard pinToken == token else { return nil }
         struct Req: Encodable, Sendable {
-            let dataDir, reviewedSha256, torSocksProxy: String?
-            let filePath, claimName, claimDescription, securityProfile: String
+            let dataDir, torSocksProxy: String?
+            let filePath, reviewedSha256, claimName, claimDescription, securityProfile: String
             let offlineSessionEnforced, preferTor: Bool
             let privateTerms: [String]
             let privateCorpus: [[String]]
         }
         let req = Req(
             dataDir: policy.dataDir,
-            reviewedSha256: reviewedSha256,
             torSocksProxy: policy.torSocksProxy,
             filePath: sourcePath,
+            reviewedSha256: cleanSha,
             claimName: claimName,
             claimDescription: claimDescription,
             securityProfile: policy.securityProfile.rawValue,
@@ -983,6 +1016,36 @@ public final class PoidhStore {
         }
     }
 
+    /// Removes stale `cloak-poidh-vision-*` scrubbed copies from the temporary directory
+    /// (older than 30 minutes or beyond the 8 newest files) so Vision Coach attachments don't accumulate.
+    private nonisolated static func cleanupStaleVisionTempFiles() {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory
+        guard let entries = try? fm.contentsOfDirectory(
+            at: tmpDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let cutoff = Date.now.addingTimeInterval(-1_800)
+        var visionFiles: [(url: URL, modified: Date)] = []
+        for url in entries where url.lastPathComponent.hasPrefix("cloak-poidh-vision-") {
+            guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+                  vals.isRegularFile == true else { continue }
+            let mod = vals.contentModificationDate ?? .distantPast
+            if mod < cutoff {
+                try? fm.removeItem(at: url)
+            } else {
+                visionFiles.append((url, mod))
+            }
+        }
+        if visionFiles.count > 8 {
+            visionFiles.sort { $0.modified > $1.modified }
+            for stale in visionFiles.dropFirst(8) {
+                try? fm.removeItem(at: stale.url)
+            }
+        }
+    }
+
     /// Exports a `0600` EXIF-scrubbed copy to a unique temporary file (verified against
     /// `reviewedSha256`) so Local Vision chat never attaches un-scrubbed EXIF/GPS metadata.
     public func exportScrubbedTempCopy(
@@ -994,6 +1057,7 @@ public final class PoidhStore {
               proofReview?.sourcePath == sourcePath,
               let review = proofReview?.report,
               review.ready else { return nil }
+        await Task.detached(priority: .utility) { Self.cleanupStaleVisionTempFiles() }.value
         let ext = URL(fileURLWithPath: review.fileName).pathExtension
         let suffix = ext.isEmpty ? "png" : ext
         let dest = FileManager.default.temporaryDirectory
@@ -1112,7 +1176,8 @@ public final class PoidhStore {
         do {
             let loaded: [PoidhOpRecordDTO] = try await CloakFFI.invokeDetached("poidh.list_ops", params: DirReq(dataDir: policy.dataDir))
             ops = loaded
-            for prop in pendingAgentProposals where !prop.isExpired {
+            let liveEpoch = walletStatus?.livePolicyEpoch
+            for prop in pendingAgentProposals where !prop.isExpired && !prop.isPolicyEpochDrifted(livePolicyEpoch: liveEpoch) {
                 emitNotificationOnce(
                     id: "poidh-proposal-\(prop.opId)",
                     title: "POIDH Agent Proposal Ready",
@@ -1181,9 +1246,10 @@ public final class PoidhStore {
         default:
             nil
         }
-        let corpus: [[String]] = if let probeText, preparer == nil {
+        let corpus: [[String]]
+        if let probeText, preparer == nil {
             let corpusPolicy = pre.policy
-            await Task.detached(priority: .userInitiated) {
+            corpus = await Task.detached(priority: .userInitiated) {
                 let mem = corpusPolicy.useMemory ? LocalMemoryStore().load(syncHermes: corpusPolicy.syncHermesMemory) : .init()
                 return LocalFolderRAGIndex.shared.buildPrivateCorpus(
                     probeText: probeText,
@@ -1195,7 +1261,7 @@ public final class PoidhStore {
                 )
             }.value
         } else {
-            []
+            corpus = []
         }
         guard prepareToken == token else { return nil }
 
@@ -1489,8 +1555,9 @@ public final class PoidhStore {
             return try await CloakFFI.invokeDetached("poidh.bounty_claims", params: req)
         }
 
-        let task = Task { [weak self] in
-            await self?.runClaimsLoad(
+        let task: Task<Void, Never> = Task { [weak self] in
+            guard let self else { return }
+            await self.runClaimsLoad(
                 for: bountyID,
                 offset: requestOffset,
                 loadMore: loadMore,
