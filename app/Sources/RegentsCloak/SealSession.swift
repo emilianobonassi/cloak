@@ -85,6 +85,7 @@ final class SealSession {
     var statusMessage: String?
     var errorMessage: String?
     var isBusy = false
+    @ObservationIgnored private var teardownEpoch: UInt64 = 0
 
     var workDirectory: URL {
         Launch.layout.support.appending(path: "seal-sepolia-dev", directoryHint: .isDirectory)
@@ -134,6 +135,7 @@ final class SealSession {
     }
 
     func teardownVolatileState() {
+        teardownEpoch &+= 1
         isBusy = false
         balanceSnapshot = nil
         oneTimeRecoveryWords = nil
@@ -171,47 +173,52 @@ final class SealSession {
     }
 
     func loadRegistry() async {
+        let epoch = teardownEpoch
         struct Params: Encodable, Sendable { let hostRamBytes: UInt64 }
         if let loaded: SealRegistryDTO = try? await CloakFFI.invokeDetached(
             "seal.registry",
             params: Params(hostRamBytes: ProcessInfo.processInfo.physicalMemory)
-        ) {
+        ), teardownEpoch == epoch {
             registry = loaded
         }
-        signerAddress = try? await SealWalletKeychain.address()
+        if let addr = try? await SealWalletKeychain.address(), teardownEpoch == epoch {
+            signerAddress = addr
+        }
         await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded()
-        if verifiedBinary == nil,
+        if teardownEpoch == epoch,
+           verifiedBinary == nil,
            let savedPath = UserDefaults.standard.string(forKey: DefaultsKey.binaryPath),
            let savedSha = UserDefaults.standard.string(forKey: DefaultsKey.binarySha),
            !savedPath.isEmpty,
            !savedSha.isEmpty
         {
-            verifiedBinary = try? SealPinnedBinary.verify(
+            let verified = try? await SealPinnedBinary.verifyDetached(
                 at: URL(filePath: savedPath),
                 expectedSha256Hex: savedSha
             )
+            if teardownEpoch == epoch {
+                verifiedBinary = verified
+            }
         }
     }
 
     func createSignerWallet() async {
-        guard !isBusy else { return }
-        isBusy = true
-        defer { isBusy = false }
-        do {
+        await performBusy {
+            let epoch = teardownEpoch
             try await OwnerAuth.authenticateForSigning(
                 reason: "create Cloak Sepolia signer wallet for SEAL",
                 bypassGrace: true
             )
+            guard teardownEpoch == epoch else { throw CancellationError() }
             let addr = try await SealWalletKeychain.provision(.create)
+            guard teardownEpoch == epoch else { throw CancellationError() }
             signerAddress = addr
-            errorMessage = nil
             statusMessage = "Created Sepolia signer wallet (\(ShieldedWalletAddress.short(addr)))."
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
     func validateRecipientAddress() async {
+        let epoch = teardownEpoch
         let trimmed = sendRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             sendAddressCheck = nil
@@ -220,12 +227,15 @@ final class SealSession {
         }
         struct Params: Encodable, Sendable { let address: String }
         do {
-            sendAddressCheck = try await CloakFFI.invokeDetached(
+            let checked: SealAddressSummaryDTO = try await CloakFFI.invokeDetached(
                 "seal.validate_address",
                 params: Params(address: trimmed)
             )
+            guard teardownEpoch == epoch else { return }
+            sendAddressCheck = checked
             sendAddressError = nil
         } catch {
+            guard teardownEpoch == epoch else { return }
             sendAddressCheck = nil
             sendAddressError = error.localizedDescription
         }
@@ -245,17 +255,25 @@ final class SealSession {
     }
 
     func stagePinnedBinary(expectedSha256: String) async {
-        guard let url = await chooseFile(prompt: "Verify Binary") else { return }
-        do {
-            let verified = try SealPinnedBinary.verify(at: url, expectedSha256Hex: expectedSha256)
-            verifiedBinary = verified
-            UserDefaults.standard.set(verified.executablePath, forKey: DefaultsKey.binaryPath)
-            UserDefaults.standard.set(verified.sha256Hex, forKey: DefaultsKey.binarySha)
-            errorMessage = nil
-            statusMessage = "Verified SEAL binary (\(verified.sha256Hex.prefix(12))…)."
-        } catch {
-            verifiedBinary = nil
-            errorMessage = error.localizedDescription
+        await performBusy {
+            let epoch = teardownEpoch
+            guard let url = await chooseFile(prompt: "Verify Binary") else { return }
+            do {
+                let verified = try await SealPinnedBinary.verifyDetached(
+                    at: url,
+                    expectedSha256Hex: expectedSha256
+                )
+                guard teardownEpoch == epoch else { throw CancellationError() }
+                verifiedBinary = verified
+                UserDefaults.standard.set(verified.executablePath, forKey: DefaultsKey.binaryPath)
+                UserDefaults.standard.set(verified.sha256Hex, forKey: DefaultsKey.binarySha)
+                statusMessage = "Verified SEAL binary (\(verified.sha256Hex.prefix(12))…)."
+            } catch {
+                if teardownEpoch == epoch {
+                    verifiedBinary = nil
+                }
+                throw error
+            }
         }
     }
 
@@ -300,6 +318,7 @@ final class SealSession {
         backupDestPath: String? = nil,
         timeoutSecs: UInt64 = 120
     ) async throws -> SealExecuteResultDTO {
+        let epoch = teardownEpoch
         var torProxy: String?
         if !offlineAllowed {
             guard case .ready(let sock) = networkPosture else {
@@ -312,13 +331,14 @@ final class SealSession {
         }
         if let reason = touchIdReason {
             try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+            guard teardownEpoch == epoch else { throw CancellationError() }
         }
         if unloadModels && Launch.supervisor.loadedLocalModel != nil {
             Launch.supervisor.unloadLocalModels()
         }
         let signerHex = try loadSignerKeyHex()
         let settings = AppSettings.standard
-        return try await CloakFFI.invokeDetached(
+        let result: SealExecuteResultDTO = try await CloakFFI.invokeDetached(
             "seal.execute",
             params: SealExecParams(
                 action: action,
@@ -337,17 +357,26 @@ final class SealSession {
                 timeoutSecs: timeoutSecs
             )
         )
+        guard teardownEpoch == epoch else { throw CancellationError() }
+        return result
     }
 
     private func performBusy(_ work: () async throws -> Void) async {
         guard !isBusy else { return }
+        let epoch = teardownEpoch
         isBusy = true
-        defer { isBusy = false }
+        defer {
+            if teardownEpoch == epoch { isBusy = false }
+        }
         do {
             try await work()
-            errorMessage = nil
+            if teardownEpoch == epoch { errorMessage = nil }
+        } catch is CancellationError where teardownEpoch != epoch {
+            return
         } catch {
-            errorMessage = error.localizedDescription
+            if teardownEpoch == epoch {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -538,9 +567,10 @@ final class SealSession {
                     let touchIdConfirmed: Bool
                     let hostRamBytes: UInt64
                 }
+                let epoch = teardownEpoch
                 let s = AppSettings.standard
                 let dir = workDirectory
-                lastInvocation = try await CloakFFI.invokeDetached(
+                let planned: SealCliInvocationDTO = try await CloakFFI.invokeDetached(
                     "seal.plan_command",
                     params: PlanParams(
                         action: act,
@@ -556,6 +586,8 @@ final class SealSession {
                         hostRamBytes: ProcessInfo.processInfo.physicalMemory
                     )
                 )
+                guard teardownEpoch == epoch else { throw CancellationError() }
+                lastInvocation = planned
                 statusMessage = "Dry-run plan checked locally (no transaction sent, no binary executed)."
                 return
             }
@@ -665,12 +697,14 @@ final class SealSession {
 
     func verifyBackupFile() async {
         await performBusy {
+            let epoch = teardownEpoch
             guard let src = await chooseFile(prompt: "Verify Backup", jsonOnly: true) else { return }
             struct Params: Encodable, Sendable { let backupPath: String }
             let receipt: SealBackupReceiptDTO = try await CloakFFI.invokeDetached(
                 "seal.verify_backup",
                 params: Params(backupPath: src.path)
             )
+            guard teardownEpoch == epoch else { throw CancellationError() }
             backupState = .verified(
                 path: receipt.path,
                 sha256Prefix: String(receipt.sha256Hex.prefix(12)),

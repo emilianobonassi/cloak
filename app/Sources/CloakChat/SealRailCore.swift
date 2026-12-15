@@ -373,11 +373,22 @@ public struct SealPinnedBinary: Codable, Equatable, Sendable {
     public let sizeBytes: UInt64
 
     public static func verify(at url: URL, expectedSha256Hex: String) throws -> Self {
-        struct Params: Encodable {
+        struct Params: Encodable, Sendable {
             let binaryPath: String
             let expectedSha256: String
         }
         return try CloakFFI.invoke(
+            "seal.verify_binary",
+            params: Params(binaryPath: url.path, expectedSha256: expectedSha256Hex)
+        )
+    }
+
+    public static func verifyDetached(at url: URL, expectedSha256Hex: String) async throws -> Self {
+        struct Params: Encodable, Sendable {
+            let binaryPath: String
+            let expectedSha256: String
+        }
+        return try await CloakFFI.invokeDetached(
             "seal.verify_binary",
             params: Params(binaryPath: url.path, expectedSha256: expectedSha256Hex)
         )

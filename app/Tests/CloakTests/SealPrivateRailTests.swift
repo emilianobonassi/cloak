@@ -187,7 +187,7 @@ struct SealPrivateRailTests {
     }
 
     @Test("FFI seal.verify_binary, seal.execute offline export, seal.verify_backup, TOCTOU & stdout cap")
-    func confinedRustExecutorThroughFFI() throws {
+    func confinedRustExecutorThroughFFI() async throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appending(path: "cloak-seal-p2-\(UUID().uuidString)", directoryHint: .isDirectory)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -214,6 +214,8 @@ struct SealPrivateRailTests {
 
         let verified = try SealPinnedBinary.verify(at: bin, expectedSha256Hex: expectedSha)
         #expect(verified.sha256Hex == expectedSha)
+        let verifiedAsync = try await SealPinnedBinary.verifyDetached(at: bin, expectedSha256Hex: expectedSha)
+        #expect(verifiedAsync == verified)
 
         // Wrong SHA-256, symlink, world-writable all rejected via Rust O_NOFOLLOW verifier
         #expect(throws: CloakFFIError.self) {

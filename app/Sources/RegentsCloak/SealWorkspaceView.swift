@@ -120,7 +120,7 @@ struct SealWorkspaceView: View {
                 HStack {
                     Text("Receive: \(SealAddressFormatter.abbreviated(own))").font(.caption.monospaced()).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Copy Receive Address") { copyToPasteboard(own) }.controlSize(.small)
+                    Button("Copy Receive Address") { copyPublicAddress(own) }.controlSize(.small)
                 }
             }
             if let snap = effBalances {
@@ -191,7 +191,7 @@ struct SealWorkspaceView: View {
                 HStack {
                     Text(SealAddressFormatter.abbreviated(effRecipient)).font(.caption.monospaced()).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Copy") { copyToPasteboard(effRecipient) }.controlSize(.small)
+                    Button("Copy") { copyPublicAddress(effRecipient) }.controlSize(.small)
                 }
             }
             if let check = session.sendAddressCheck {
@@ -231,7 +231,11 @@ struct SealWorkspaceView: View {
                     Label("Save these 24 recovery words now (shown once)", systemImage: "key.fill").font(.caption.weight(.semibold)).foregroundStyle(.orange)
                     Text(words).font(.caption.monospaced()).padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                     HStack {
-                        Button("Copy 24 Words") { copyToPasteboard(words) }.controlSize(.small)
+                        Button("Copy 24 Words") {
+                            ConcealedClipboard.copy(words)
+                            session.statusMessage = "Copied 24 recovery words locally (auto-clears in 60s)."
+                        }
+                        .controlSize(.small)
                         Button("I Saved My Words (Clear)") { session.oneTimeRecoveryWords = nil }.controlSize(.small)
                     }
                 }
@@ -331,7 +335,7 @@ struct SealWorkspaceView: View {
                     if let addr = session.signerAddress {
                         Text("Sepolia Signer: \(ShieldedWalletAddress.short(addr))").font(.caption.monospaced())
                         Spacer()
-                        Button("Copy") { copyToPasteboard(addr) }.controlSize(.small)
+                        Button("Copy") { copyPublicAddress(addr) }.controlSize(.small)
                     } else {
                         Text("No Cloak Sepolia signer wallet yet.").font(.caption).foregroundStyle(.secondary)
                         Spacer()
@@ -382,7 +386,7 @@ struct SealWorkspaceView: View {
         }
     }
 
-    private func copyToPasteboard(_ value: String) {
+    private func copyPublicAddress(_ value: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
     }
