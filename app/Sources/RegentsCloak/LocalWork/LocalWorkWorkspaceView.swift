@@ -207,27 +207,41 @@ struct LocalWorkWorkspaceView: View {
         case .taskmarket:
             TaskmarketView(settings: settings, supervisor: supervisor, store: taskmarket, onExternalURL: { confirmExternalURL = $0 })
         case .poidh:
-            let poidhRoute = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
-                allowed: settings.effectiveSecurityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket, service: "POIDH")
-            let activeProject = settings.activeProjectProfile
-            let poidhTerms = ProjectProfileResolver
-                .mergedPrivateTermsRaw(active: activeProject, globalTermsRaw: settings.doorPrivateTerms)
-                .split { $0 == "," || $0 == "\n" || $0 == "\r" || $0 == ";" }
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { $0.count >= 2 }
-            let poidhPolicy = PoidhPolicyContext(
-                dataDir: Launch.layout.support.path,
-                securityProfile: settings.effectiveSecurityProfile,
-                offlineSessionEnforced: settings.offlineSessionEnforced,
-                preferTor: settings.tokenTor,
-                torSocksProxy: supervisor.torSocket,
-                privateTerms: poidhTerms,
-                approvedFolders: ProjectProfileResolver.effectiveApprovedFolders(active: activeProject, globalFolders: settings.localApprovedFolders),
-                useMemory: settings.localUseMemory,
-                syncHermesMemory: settings.localSyncHermesMemory,
-                projectName: activeProject?.name,
-                projectNotes: activeProject?.localNotes
-            )
+            let liveSettings = settings
+            let liveSupervisor = supervisor
+            let liveSelection = selection
+            let readLivePoidhContext: @MainActor () -> PoidhLiveAuthContext = {
+                let liveVisible = liveSelection.sphere == .localWork && liveSelection.localWorkTab == .poidh
+                let liveRoute = IMDConnection.route(
+                    visible: liveVisible,
+                    offline: liveSettings.offlineSessionEnforced,
+                    allowed: liveSettings.effectiveSecurityProfile.allowsCloudIntegrations,
+                    requireTor: liveSettings.tokenTor,
+                    socket: liveSupervisor.torSocket,
+                    service: "POIDH"
+                )
+                let liveProject = liveSettings.activeProjectProfile
+                let liveTerms = ProjectProfileResolver
+                    .mergedPrivateTermsRaw(active: liveProject, globalTermsRaw: liveSettings.doorPrivateTerms)
+                    .split { $0 == "," || $0 == "\n" || $0 == "\r" || $0 == ";" }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.count >= 2 }
+                let livePolicy = PoidhPolicyContext(
+                    dataDir: Launch.layout.support.path,
+                    securityProfile: liveSettings.effectiveSecurityProfile,
+                    offlineSessionEnforced: liveSettings.offlineSessionEnforced,
+                    preferTor: liveSettings.tokenTor,
+                    torSocksProxy: liveSupervisor.torSocket,
+                    privateTerms: liveTerms,
+                    approvedFolders: ProjectProfileResolver.effectiveApprovedFolders(active: liveProject, globalFolders: liveSettings.localApprovedFolders),
+                    useMemory: liveSettings.localUseMemory,
+                    syncHermesMemory: liveSettings.localSyncHermesMemory,
+                    projectName: liveProject?.name,
+                    projectNotes: liveProject?.localNotes
+                )
+                return PoidhLiveAuthContext(connection: liveRoute, policy: livePolicy)
+            }
+            let initialPoidhContext = readLivePoidhContext()
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             let resolvedPoidh = BreakUIStore.shared.poidhStore ?? poidh
             #else
@@ -236,14 +250,20 @@ struct LocalWorkWorkspaceView: View {
             PoidhWorkspaceView(
                 store: resolvedPoidh,
                 projectID: settings.activeProjectProfileID,
-                connection: poidhRoute,
-                policy: poidhPolicy,
+                connection: initialPoidhContext.connection,
+                policy: initialPoidhContext.policy,
+                readLiveContext: readLivePoidhContext,
                 chatAvailable: chatAvailable,
-                onExternalURL: { confirmExternalURL = $0 }
-            ) { id, brief in
+                onExternalURL: { confirmExternalURL = $0 },
+                onOpenPrivateFunds: {
+                    AppDelegate.current?.showShieldedWallet(rail: .evm)
+                }
+            ) { id, brief, attachmentURL in
                 let label = "POIDH \(id.label)"
                 if let brief, selection.sphere == .localWork {
-                    openDraft(brief, from: label, tab: .poidh)
+                    let attachments = attachmentURL.map { [$0] } ?? []
+                    AppDelegate.current?.openLocalChatWithDraft(brief, attachments: attachments)
+                    selection.returnLink = .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.poidh.rawValue, label: label)
                 } else {
                     selection.openChat(returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.poidh.rawValue, label: label))
                 }

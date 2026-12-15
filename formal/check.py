@@ -286,6 +286,16 @@ MODEL_CHECKS = [
     ("YukonPublishFSM", "YukonPublishUnsafeDoubleDispatch", 12, "invariant", "AtMostOnceDispatch"),
     ("YukonPublishFSM", "YukonPublishUnsafeTamperedArtifact", 12, "invariant", "NoDispatchWithTamperedCandidate"),
     ("YukonPublishFSM", "YukonPublishUnsafeTraceOrEpochDrift", 12, "invariant", "NoDispatchWithoutVerifiedTraceAndPosture"),
+    ("PoidhTxIntentAndSupervision", "PoidhTxIntentAndSupervision", 0, "ok", None),
+    ("PoidhTxIntentAndSupervision", "PoidhTxUnsafeUnboundSign", 12, "invariant", "NoSignWithoutHumanAndIntentMatch"),
+    ("PoidhTxIntentAndSupervision", "PoidhTxUnsafeDoubleDispatch", 12, "invariant", "NoDoubleDispatchOrReSign"),
+    ("PoidhTxIntentAndSupervision", "PoidhTxUnsafeTerminalRegression", 12, "invariant", "NoTerminalStateRegression"),
+    ("PoidhTxIntentAndSupervision", "PoidhTxUnsafeMcpAutoSign", 12, "invariant", "NoMcpAutoSigning"),
+    ("PoidhVoteAndAcceptance", "PoidhVoteAndAcceptance", 0, "ok", None),
+    ("PoidhVoteAndAcceptance", "PoidhVoteUnsafeDirectAccept", 12, "invariant", "NoDirectAcceptWithExternalContributor"),
+    ("PoidhVoteAndAcceptance", "PoidhVoteUnsafeEarlyResolve", 12, "invariant", "NoResolveBeforeDeadline"),
+    ("PoidhVoteAndAcceptance", "PoidhVoteUnsafeDoubleVote", 12, "invariant", "NoDoubleVoteSameRound"),
+    ("PoidhVoteAndAcceptance", "PoidhVoteUnsafeSilentPushPayout", 12, "invariant", "NoPayoutWithoutExplicitWithdraw"),
 ]
 
 CONFORM_CHECKS = [
@@ -631,6 +641,16 @@ CONFORM_CHECKS = [
     ("YukonPublishFSM", "YukonPublishUnsafeTamperedArtifact", "yukon-publish-tampered-artifact-bug.jsonl", 12, "NoDispatchWithTamperedCandidate"),
     ("YukonPublishFSM", "YukonPublishFSM", "yukon-publish-trace-epoch-bug.jsonl", 20, None),
     ("YukonPublishFSM", "YukonPublishUnsafeTraceOrEpochDrift", "yukon-publish-trace-epoch-bug.jsonl", 12, "NoDispatchWithoutVerifiedTraceAndPosture"),
+    ("PoidhTxIntentAndSupervision", "PoidhTxIntentAndSupervision", "poidh-tx-supervision-valid.jsonl", 0, None),
+    ("PoidhTxIntentAndSupervision", "PoidhTxIntentAndSupervision", "poidh-tx-terminal-regression-bug.jsonl", 20, None),
+    ("PoidhTxIntentAndSupervision", "PoidhTxUnsafeTerminalRegression", "poidh-tx-terminal-regression-bug.jsonl", 12, "NoTerminalStateRegression"),
+    ("PoidhTxIntentAndSupervision", "PoidhTxIntentAndSupervision", "poidh-tx-unbound-sign-bug.jsonl", 20, None),
+    ("PoidhTxIntentAndSupervision", "PoidhTxUnsafeUnboundSign", "poidh-tx-unbound-sign-bug.jsonl", 12, "NoSignWithoutHumanAndIntentMatch"),
+    ("PoidhVoteAndAcceptance", "PoidhVoteAndAcceptance", "poidh-vote-acceptance-valid.jsonl", 0, None),
+    ("PoidhVoteAndAcceptance", "PoidhVoteAndAcceptance", "poidh-vote-direct-accept-bug.jsonl", 20, None),
+    ("PoidhVoteAndAcceptance", "PoidhVoteUnsafeDirectAccept", "poidh-vote-direct-accept-bug.jsonl", 12, "NoDirectAcceptWithExternalContributor"),
+    ("PoidhVoteAndAcceptance", "PoidhVoteAndAcceptance", "poidh-vote-early-resolve-bug.jsonl", 20, None),
+    ("PoidhVoteAndAcceptance", "PoidhVoteUnsafeEarlyResolve", "poidh-vote-early-resolve-bug.jsonl", 12, "NoResolveBeforeDeadline"),
 ]
 
 POLICY_BOUNDARY = "cloak-guest-boundary.yaml"

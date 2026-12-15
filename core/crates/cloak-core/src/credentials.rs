@@ -396,6 +396,12 @@ impl EncryptedCredentialStore {
         {
             entries.push(tm);
         }
+        if let Some(dir) = self.path.parent()
+            && let Ok(Some(poidh)) = crate::poidh::export_poidh_wallet_entry(dir)
+            && !entries.iter().any(|e| e.kind == WalletKind::Poidh && e.address.eq_ignore_ascii_case(&poidh.address))
+        {
+            entries.push(poidh);
+        }
         let sealed = WalletRecoveryVault::seal(&entries, passphrase, rounds, Utc::now())?;
         WalletRecoveryVault::write(&sealed, destination)?;
         let count = entries.len();
@@ -436,6 +442,9 @@ impl EncryptedCredentialStore {
         for entry in &payload.entries {
             if entry.kind == WalletKind::Taskmarket && let Some(dir) = self.path.parent() {
                 let _ = crate::taskmarket::TaskmarketController::import_wallet_entry_in(dir, entry);
+            }
+            if entry.kind == WalletKind::Poidh && let Some(dir) = self.path.parent() {
+                let _ = crate::poidh::import_poidh_wallet_entry(dir, entry);
             }
             if !existing.insert((entry.kind, entry.address.to_lowercase())) {
                 skipped_duplicates += 1;

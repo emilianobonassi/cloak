@@ -624,7 +624,7 @@ enum LocalContextAPI {
     }
 
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
-        if isRemote && name == "cloak_pack_rehearse_handoff" {
+        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx") {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scopes: [AgentPermissionScope] = switch name {
@@ -633,7 +633,7 @@ enum LocalContextAPI {
         case "cloak_yukon_stage_candidate": [.readLibraryFiles, .writeDrafts]
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
         case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission": [.writeDrafts]
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx": [.writeDrafts]
         #if CLOAK_DEV_PRIVATE_FUNDS
         case "cloak_zama_propose_payment": [.writeDrafts]
         #endif
@@ -669,12 +669,23 @@ enum LocalContextAPI {
                 } else if op != "imd.mcp_call", name == "cloak_arkhai_compare_quotes" || name == "cloak_arkhai_propose_deal" {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"
-                } else if op != "imd.mcp_call", name == "cloak_poidh_preflight_proof" {
+                } else if op != "imd.mcp_call", name == "cloak_poidh_preflight_proof" || name == "cloak_poidh_propose_tx" {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
-                    let urlPart = (args["proofUrl"] as? String) ?? ""
-                    let fp = (args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let filePart = (!isRemote && !fp.isEmpty) ? await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: fp) : ""
-                    probe = "\(urlPart) \(filePart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if name == "cloak_poidh_preflight_proof" {
+                        let urlPart = (args["proofUrl"] as? String) ?? ""
+                        let fp = (args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let filePart = (!isRemote && !fp.isEmpty) ? await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: fp) : ""
+                        probe = "\(urlPart) \(filePart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        let act = args["action"] as? [String: Any]
+                        let parts = [
+                            act?["name"] as? String,
+                            act?["description"] as? String,
+                            act?["proofUrl"] as? String,
+                            args["rationale"] as? String,
+                        ].compactMap { $0 }.joined(separator: " ")
+                        probe = parts.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                 } else if op != "imd.mcp_call", name == "cloak_yukon_propose_submission" || (name == "cloak_yukon_ledger" && (args["action"] as? String) != "list") {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"

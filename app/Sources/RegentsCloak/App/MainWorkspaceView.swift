@@ -108,6 +108,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     var proposalDomainID: String? {
         switch self {
         case .taskmarket: "taskmarket"
+        case .poidh: "poidh"
         case .bio: "science"
         case .arkhai: "arkhai"
         case .yukon: "yukon"

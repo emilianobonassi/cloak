@@ -2,13 +2,13 @@
   "schemaVersion": 2,
   "sourceManifest": "formal/CLAIMS.json",
   "checker": "everystate@0.4.4",
-  "tlaModelCount": 48,
-  "tlaConfigCount": 223,
+  "tlaModelCount": 50,
+  "tlaConfigCount": 233,
   "z3EvaluatedCount": 6,
   "z3UnsupportedCount": 0,
   "lean4TheoremCount": 13,
   "lean4Toolchain": "leanprover/lean4:v4.36.0",
-  "traceConformanceCheckCount": 186,
+  "traceConformanceCheckCount": 196,
   "z3SummaryNote": "6 OpenShell Z3 checks pass in repo CI with zero unsupported outcomes: 4 against cloak-guest-boundary.yaml (valid candidate + network/L4/root rejections) and 2 read-only filesystem write-denial checks against cloak-guest-readonly-boundary.yaml (/opt/cloak/wrapper and /var/lib/cloak-pay). Writable /workspace + /tmp isolation with symlink canonicalization is modeled in GuestFilesystemIsolation.tla.",
   "scopeDisclaimer": "These Everystate TLA+, OpenShell Z3, and Lean 4 specs are checked in the repository's formal/ suite at build/review time, not executed inside the installed app at runtime. Modeled != checked != implemented: bounded models and abstract theorems verify stated properties within their declared scope and assumptions; they do not prove shipped Swift/Rust/TypeScript/Go/Linux binaries bug-free or replace an independent security audit.",
   "statusLegend": {
@@ -1164,6 +1164,57 @@
         "NoDispatchWithTamperedCandidate",
         "NoDispatchWithoutVerifiedTraceAndPosture",
         "WithdrawnNeverDispatched"
+      ]
+    },
+    {
+      "id": "PoidhTxIntentAndSupervision",
+      "title": "POIDH transaction supervision & journal",
+      "name": "PoidhTxIntentAndSupervision.tla",
+      "engine": "Everystate TLA+ (safety + liveness)",
+      "scope": "Both apps",
+      "platforms": [
+        "macOS",
+        "Windows",
+        "Linux"
+      ],
+      "configCount": 5,
+      "evidenceStatus": "modeled_and_ci_checked_with_trace_conformance",
+      "traceConformanceChecked": true,
+      "devOnly": false,
+      "mappedCode": "core/crates/cloak-core/src/poidh/tx.rs · core/crates/cloak-core/src/poidh/mcp.rs · app/Sources/CloakChat/PoidhStore.swift",
+      "summary": "Binds signing to human biometric approval, JCS intent hash, quote expiry, and v3 selectors, locks single dispatch, prevents terminal-state regression, and keeps MCP read-only.",
+      "invariants": [
+        "NoSignWithoutHumanAndIntentMatch",
+        "NoDoubleDispatchOrReSign",
+        "NoTerminalStateRegression",
+        "NoMcpAutoSigning",
+        "DispatchedOpEventuallyTerminates"
+      ]
+    },
+    {
+      "id": "PoidhVoteAndAcceptance",
+      "title": "POIDH weighted voting & pull-payment",
+      "name": "PoidhVoteAndAcceptance.tla",
+      "engine": "Everystate TLA+ (safety + liveness)",
+      "scope": "Both apps",
+      "platforms": [
+        "macOS",
+        "Windows",
+        "Linux"
+      ],
+      "configCount": 5,
+      "evidenceStatus": "modeled_and_ci_checked_with_trace_conformance",
+      "traceConformanceChecked": true,
+      "devOnly": false,
+      "mappedCode": "core/crates/cloak-core/src/poidh/rpc.rs · core/crates/cloak-core/src/poidh/tx.rs · app/Sources/RegentsCloak/LocalWork/PoidhWorkspaceView.swift",
+      "summary": "Blocks direct claim acceptance after external contributors join, enforces vote deadlines and single vote per round, and separates pull-payment withdrawal from claim acceptance.",
+      "invariants": [
+        "NoDirectAcceptWithExternalContributor",
+        "NoResolveBeforeDeadline",
+        "NoDoubleVoteSameRound",
+        "NoPayoutWithoutExplicitWithdraw",
+        "ActiveVoteEventuallyResolves",
+        "PendingWithdrawalEventuallyWithdrawable"
       ]
     }
   ],
