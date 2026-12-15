@@ -523,6 +523,9 @@ pub fn classify_economy_turn(input: &EconomyRouteInput) -> EconomyRouteDecision 
         "cryptograph", "distributed consensus", "refactor entire", "root cause", "theorem", "tla+",
     ];
     if HARD_MARKERS.iter().any(|m| low.contains(m)) { score += 30; }
+    if input.requires_structured_output {
+        score += 10;
+    }
     const ROUTINE_MARKERS: &[&str] = &[
         "format", "lint", "rename", "summarize", "json", "csv", "typo", "docstring", "comment",
         "git status", "git diff", "boilerplate", "convert", "extract", "fix test",

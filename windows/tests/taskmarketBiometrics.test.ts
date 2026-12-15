@@ -6,8 +6,10 @@ import test from "node:test";
 const ROOT = path.resolve(import.meta.dirname, "..");
 const readRel = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 
-test("Tier B-6: LocalWorkView enforces fail-closed Windows Hello / Linux Polkit with zero Hold-to-Confirm fallback", () => {
-  const view = readRel("src/views/LocalWorkView.tsx");
+test("Tier B-6: TaskmarketWorkbench & LocalWorkView enforce Windows Hello / Linux Polkit with zero Hold-to-Confirm fallback", () => {
+  const view = readRel("src/components/TaskmarketWorkbench.tsx");
+  const localWork = readRel("src/views/LocalWorkView.tsx");
+  assert.doesNotMatch(localWork, /HoldToConfirmButton|cloak-tm-hold-confirm|cloak-tm-confirm-input/);
 
   // Hold-to-Confirm & typed CONFIRM fallback MUST be completely removed from Taskmarket approval.
   assert.doesNotMatch(view, /HoldToConfirmButton/);

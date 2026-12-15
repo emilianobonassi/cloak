@@ -330,14 +330,33 @@ function MainShell() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex min-h-[38px] shrink-0 items-center justify-between gap-3 border-b border-hairline bg-mica/70 px-4 py-1">
+        <header
+          className={
+            "flex min-h-[38px] min-w-0 shrink-0 items-center justify-between gap-2 sm:gap-3 "
+            + "border-b border-hairline bg-mica/70 px-3 sm:px-4 py-1"
+          }
+        >
           <div className="flex min-w-0 items-center gap-2">
             {returnLink ? <><button type="button" title={`Return to ${returnLink.label}`} onClick={() => navigateTo(returnLink.sphere, { localPage: returnLink.localPage, localWorkTab: returnLink.localWorkTab, cloudTab: returnLink.cloudTab, returnTo: null })} className="cloak-btn-secondary inline-flex min-w-0 max-w-full items-center gap-1 py-0.5 text-[12px]"><ChevronLeft aria-hidden="true" className="h-3.5 w-3.5 shrink-0 rtl:rotate-180" /><span className="truncate">Return to {returnLink.label}</span></button><button type="button" onClick={() => setReturnLink(null)} aria-label="Dismiss return bar" className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted hover:bg-hover hover:text-ink cursor-pointer"><X aria-hidden="true" className="h-3.5 w-3.5" /></button></>
               : <span className="truncate text-[12px] font-semibold text-sec">{sphere === "privateFunds" ? "Cloak Private Funds" : sphereFullTitle(sphere)}</span>}
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <button type="button" data-testid="cloak.agents.open" onClick={() => openAgents()} aria-haspopup="dialog" title="Pair an agent or check its status" className={(sphere === "apps" ? "cloak-btn-primary" : "cloak-btn-secondary") + " inline-flex items-center gap-1.5"}>
-              <UsersRound aria-hidden="true" size={15} />{sphere === "apps" ? "Pair agent" : "Agents"}
+          <div className="flex min-w-0 shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              data-testid="cloak.agents.open"
+              onClick={() => openAgents()}
+              aria-haspopup="dialog"
+              aria-label={sphere === "apps" ? "Pair agent" : "Agents"}
+              title="Pair an agent or check its status"
+              className={
+                (sphere === "apps" ? "cloak-btn-primary" : "cloak-btn-secondary")
+                + " inline-flex shrink-0 items-center gap-1.5 px-2 sm:px-3"
+              }
+            >
+              <UsersRound aria-hidden="true" size={15} />
+              <span className="hidden min-[420px]:inline">
+                {sphere === "apps" ? "Pair agent" : "Agents"}
+              </span>
             </button>
             <NetworkTrafficSigil torRunning={phase3Status?.torState === "running"} torStarting={torBusy || phase3Status?.torState === "bootstrapping"} canStartTor={state.securityProfile !== "localOnly"} onToggleTor={() => void toggleDaemon("tor")} onOpenSecuritySettings={() => navigateTo("settings", { settingsTab: "preferences", settingsFocus: "settings-connections" })} onAnnounce={announce} /></div>
         </header>
@@ -362,13 +381,30 @@ function MainShell() {
             {sphere === "privateFunds" && <ShieldedWalletView platform={state.platform} secretBacking={state.secretBacking} termsAccepted={Boolean(state.anonFundsTermsAccepted)} termsAcceptedAt={state.anonFundsTermsAcceptedAt ?? null} rail={privateFundsRail} onSelectRail={selectPrivateFundsRail} onStateUpdated={setState} onOpenPrivateCloud={() => navigateTo("cloud", { cloudTab: "zkapi", returnTo: { sphere: "privateFunds", label: "Private Funds" } })} onStartTor={() => void handleStartAgain("tor")} onOpenGeneral={() => goSettings("privateFunds", "Private Funds")} onAnnounce={announce} />}
             {sphere === "localWork" && <LocalWorkView state={state} phase3Status={phase3Status} requestedTab={tabReqs.localWork} chatAvailable={!history.busy} setTab={(localWorkTab: LocalWorkTab) => navigateTo("localWork", { localWorkTab })}
               onOpenGeneral={() => goSettings("localWork", "Local Work")} onOpenFunds={() => navigateTo("privateFunds", { returnTo: { sphere: "localWork", localWorkTab: tabReqs.localWork?.tab, label: "Local Work" } })}
+              onOpenLocalModels={() => navigateTo("local", {
+                localPage: "models",
+                returnTo: {
+                  sphere: "localWork",
+                  localWorkTab: tabReqs.localWork?.tab ?? "taskmarket",
+                  label: "Taskmarket",
+                },
+              })}
+              onDisableOfflineSession={() => {
+                void handleUpdateSettings(
+                  { offlineSessionEnforced: false },
+                  "Offline Session turned off",
+                );
+              }}
+              onSwitchToCloudAllowed={() => { void handleSelectProfile("privateCloud"); }}
               onOpenInChat={(text: string, source?: "taskmarket") => {
-                const workTab = tabReqs.localWork?.tab;
+                const workTab = tabReqs.localWork?.tab ?? (source === "taskmarket" ? "taskmarket" : undefined);
                 const returnTo: ReturnLink | undefined = workTab === "arkhai"
                   ? { sphere: "localWork", localWorkTab: "arkhai", label: "Arkhai SCM" }
                   : workTab === "yukon"
                     ? { sphere: "localWork", localWorkTab: "yukon", label: "Yukon" }
-                    : undefined;
+                    : workTab === "taskmarket" || source === "taskmarket"
+                      ? { sphere: "localWork", localWorkTab: "taskmarket", label: "Taskmarket" }
+                      : undefined;
                 openCompose(text, "local", returnTo, source);
               }} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
             {visitedRegents && <Activity mode={inRegents ? "visible" : "hidden"}>

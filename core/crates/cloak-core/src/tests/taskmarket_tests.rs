@@ -595,7 +595,34 @@ async fn wave1_metadata_scrubbing_rag_corpus_overlap_local_review_and_companion_
     ctrl.update_config(TaskmarketConfigPatch { enabled: Some(true), disclosure_review_rule: Some(Some("Never disclose superconducting patent claims.".into())), ..Default::default() }).unwrap();
     let staged = ctrl.stage_artifact_bytes("t-rag-1", b"Summary: proprietary superconducting quantum annealing calibration coefficient achieves ninety nine percent fidelity.", "summary.txt", "text/plain", "final", &[], &[]).unwrap();
     assert!(staged.leak_scan.corpus_overlap_hits.iter().any(|h| h.source_label.contains("claims.md")));
-    let draft = ctrl.draft_task_request(DraftTaskRequestInput { title: "Analyze dataset".into(), description: "Background uses internal codename meridian titanium cobalt sapphire obsidian quartz emerald velocity metrics.".into(), reward_micro_usd: 2_000_000, duration_secs: 3600, tags: vec!["data".into()], chain_id: None, mode: None, terms_preset: None, checks: vec![], attachments: vec![], clean_room_id: None, private_holdout_checks: vec![], holdout_pass_threshold_pct: None }, Some("codex"), false, tmp.path(), &[]).unwrap();
+    let draft = ctrl
+        .draft_task_request(
+            DraftTaskRequestInput {
+                title: "Analyze dataset".into(),
+                description: concat!(
+                    "Background uses internal codename meridian titanium cobalt ",
+                    "sapphire obsidian quartz emerald velocity metrics.",
+                )
+                .into(),
+                reward_micro_usd: 2_000_000,
+                duration_secs: 3600,
+                tags: vec!["data".into()],
+                chain_id: None,
+                mode: None,
+                terms_preset: None,
+                checks: vec![],
+                attachments: vec![],
+                clean_room_id: None,
+                private_holdout_checks: vec![],
+                holdout_pass_threshold_pct: None,
+                mode_extra: None,
+            },
+            Some("codex"),
+            false,
+            tmp.path(),
+            &[],
+        )
+        .unwrap();
     assert!(draft.disclosure_scan.corpus_overlap_hits.iter().any(|h| h.source_label == "USER.md"));
     assert!(matches!(run_local_disclosure_review("https://api.openai.com/v1", "gpt-4o", "hello", "no secrets").await, Err(TaskmarketError::AuthorizationDenied(_))));
     let app = axum::Router::new().route("/v1/chat/completions", axum::routing::post(|| async { axum::Json(json!({ "choices": [{ "message": { "content": "{\"flagged\": true, \"summary\": \"Mentions unpublished calibration ratio.\", \"concerns\": [\"superconducting quantum annealing\"]}" } }] })) }));
@@ -674,6 +701,7 @@ async fn wave2_clean_room_compiler_drift_guarded_reintegration_and_private_holdo
             },
         ],
         holdout_pass_threshold_pct: Some(100),
+        mode_extra: None,
     }, Some("codex"), false, tmp.path(), &[]).unwrap();
     assert!(draft.ready_to_propose);
     assert_eq!(draft.clean_room_id.as_deref(), Some(compiled.clean_room_id.as_str()));
@@ -862,4 +890,217 @@ fn task_links_resolve_to_the_api_serving_their_page() {
     for link in HIGHLIGHTED_TASK_LINKS { assert!(task_link_target(link).is_some(), "{link}"); }
     let summary = parse_rich_task_summary(&json!({"id": id, "referenceCode": "TSK-PDMMJNBX", "chainId": TASKMARKET_TEMPO_CHAIN_ID}), Utc::now());
     assert_eq!(summary.settlement.web_url, format!("https://taskmarket.dev/tasks/{id}"));
+}
+
+#[tokio::test]
+async fn state_machine_p0_fixes_margin_cap_evaluator_private_unlock_and_action_graph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+
+    // 1. P0-B4: TaskMarginBudget never fails open at 0 (bps=0 or open auction reward=0) +
+    // atomic reserve/settle prevents races!
+    let zero_bps = register_task_margin_budget(&dir, "t-zero-bps", 10_000_000, 0, None).unwrap();
+    assert!(zero_bps.cap_enabled && zero_bps.max_cloud_spend_micro_usd == 0);
+    let chk0 =
+        check_task_margin_budget(&dir, "t-zero-bps", 1).expect("cap_enabled must enforce $0 cap");
+    assert!(!chk0.allowed);
+    let zero_rew = register_task_margin_budget(&dir, "t-open-auction", 0, 3_500, None).unwrap();
+    assert!(zero_rew.cap_enabled && zero_rew.max_cloud_spend_micro_usd == 0);
+    assert!(
+        !check_task_margin_budget(&dir, "t-open-auction", 1)
+            .unwrap()
+            .allowed
+    );
+
+    register_task_margin_budget(&dir, "t-race", 10_000_000, 1_000, None).unwrap(); // $1.00 cap
+    assert!(
+        reserve_task_margin_budget(&dir, "t-race", 700_000)
+            .unwrap()
+            .allowed
+    );
+    // Concurrent second request asking for $0.50 MUST be blocked by the in-flight $0.70 hold!
+    assert!(
+        !reserve_task_margin_budget(&dir, "t-race", 500_000)
+            .unwrap()
+            .allowed
+    );
+    // Settling $0.40 releases the $0.70 hold and commits $0.40 -> $0.60 remains!
+    settle_task_margin_reservation(&dir, "t-race", 700_000, 400_000, Some("pi-microvm"));
+    assert!(
+        check_task_margin_budget(&dir, "t-race", 600_000)
+            .unwrap()
+            .allowed
+    );
+    assert!(
+        !check_task_margin_budget(&dir, "t-race", 600_001)
+            .unwrap()
+            .allowed
+    );
+
+    // 2. P0-B9: Password-protected task unlocks cleanly via assess_eligibility_with_unlock
+    let priv_raw = json!({
+        "task": {
+            "id": "t-priv",
+            "hasAccessPassword": true,
+            "submissionWindowOpen": true,
+            "expiryTime": Utc::now().timestamp() + 3600,
+        }
+    });
+    assert!(!assess_eligibility(&priv_raw, Utc::now()).eligible);
+    assert!(assess_eligibility_with_unlock(&priv_raw, Utc::now(), true).eligible);
+
+    // 3. P0-B3, P1-B14, P2-B19, P0-B7: unwrap_task_obj evaluator block, SubmitWork non-empty
+    // artifact guard, reuse_cloak_wallet flag, live Tor port overwrite
+    let mut c = TaskmarketController::open(dir.clone()).unwrap();
+    let reused = c.reuse_cloak_wallet("22".repeat(32)).unwrap();
+    assert!(
+        !reused.dedicated_taskmarket_wallet,
+        "reuse_cloak_wallet must mark dedicated_taskmarket_wallet=false"
+    );
+    c.update_config(TaskmarketConfigPatch {
+        enabled: Some(true),
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        require_tor: Some(true),
+        tor_socks_port: Some(Some(9050)),
+        ..Default::default()
+    })
+    .unwrap();
+    // Stopping Tor (live port = None) MUST clear stale persisted tor_socks_port=9050!
+    c.sync_runtime_profile(SecurityProfile::PrivateCloud, None, None);
+    assert_eq!(c.config.tor_socks_port, None);
+    assert!(!c.config.network_gate_status().allowed);
+    // Restarting Tor on new ephemeral port overwrites cleanly
+    c.sync_runtime_profile(SecurityProfile::PrivateCloud, Some(19050), None);
+    assert_eq!(c.config.tor_socks_port, Some(19050));
+    assert!(c.config.network_gate_status().allowed);
+
+    // SubmitWork with zero artifacts rejected at prepare_op
+    assert!(
+        c.prepare_op(PrepareOpRequest {
+            kind: OpKind::SubmitWork,
+            task_id: Some("t-1".into()),
+            worker_address: None,
+            submission_id: None,
+            artifact_id: None,
+            artifact_ids: vec![],
+            body: json!({}),
+            escrow_micro_usd: 0,
+            fee_ceiling_micro_usd: 5_000,
+        })
+        .is_err()
+    );
+
+    // Nested {"task": {"evaluator": ...}} blocks AcceptSubmission early in prepare_op!
+    c.event_feed.task_snapshots.insert(
+        "t-eval".into(),
+        json!({
+            "task": {
+                "id": "t-eval",
+                "chainId": c.config.chain_id,
+                "evaluator": "0x3333333333333333333333333333333333333333",
+            }
+        }),
+    );
+    assert!(
+        c.prepare_op(PrepareOpRequest {
+            kind: OpKind::AcceptSubmission,
+            task_id: Some("t-eval".into()),
+            worker_address: Some(WORKER_ADDR.into()),
+            submission_id: Some("s1".into()),
+            artifact_id: None,
+            artifact_ids: vec![],
+            body: json!({ "worker": WORKER_ADDR }),
+            escrow_micro_usd: 0,
+            fee_ceiling_micro_usd: 5_000,
+        })
+        .is_err()
+    );
+
+    // 4. P1-B11: Draft unenforced legal bundle unblocks Mobile Companion!
+    c.save_legal_status_flags("2026-10-draft-5", "sha256:draft", false, false);
+    let comp = c.companion_status(Some("Qwen 3.8 27B"), false);
+    assert_eq!(
+        comp.status, "running",
+        "draft unenforced legal terms must not deadlock Mobile Companion as not_set_up"
+    );
+
+    // 5. Shared ActionGraph Readiness Engine + MCP cloak_tm_status enrichment + zero
+    // "fail-closed" copy!
+    let report = c.evaluate_action_graph(
+        &dir,
+        &ActionGraphInput {
+            offline_session_enforced: true,
+            local_models_installed: Some(0),
+            wallet_balance_micro_usd: Some(0),
+            task_id: Some("t-eval".into()),
+            task_chain_id: Some(TASKMARKET_TEMPO_CHAIN_ID),
+            task_is_private: true,
+            private_unlocked: false,
+            task_has_evaluator: true,
+            required_escrow_micro_usd: 5_000_000,
+            required_fee_micro_usd: 50_000,
+            ..Default::default()
+        },
+    );
+    assert!(!report.overall_ready);
+    assert_eq!(
+        report.primary_blocker.as_ref().map(|b| b.code.as_str()),
+        Some("CLOAK_OFFLINE_SESSION_ACTIVE")
+    );
+    assert_eq!(
+        report.goals["solveLocally"]
+            .primary_blocker
+            .as_ref()
+            .map(|b| b.code.as_str()),
+        Some("CLOAK_NO_LOCAL_MODEL_INSTALLED")
+    );
+    assert!(
+        report.goals["claimOrEnter"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_CHAIN_MISMATCH")
+    );
+    assert!(
+        report.goals["claimOrEnter"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TASK_PRIVATE_LOCKED")
+    );
+    assert!(
+        report.goals["reviewAndPay"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_TASK_REQUIRES_EVALUATOR")
+    );
+    assert!(
+        report.goals["postTask"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_WALLET_INSUFFICIENT_BALANCE")
+    );
+    assert!(
+        report.goals["withdraw"]
+            .blockers
+            .iter()
+            .any(|b| b.code == "TM_WITHDRAWAL_PIN_MISSING")
+    );
+    let report_json = serde_json::to_string(&report).unwrap().to_ascii_lowercase();
+    assert!(
+        !report_json.contains("fail-closed")
+            && !report_json.contains("fail closed")
+            && !report_json.contains("failing closed")
+    );
+
+    // MCP cloak_tm_status includes actionGraph + legalState + activeTaskIds
+    let mcp_status = dispatch_taskmarket_mcp_tool(
+        &dir,
+        "cloak_tm_status",
+        &json!({}),
+        Some("test-agent"),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_status["legalState"], "draft_unenforced");
+    assert!(mcp_status["actionGraph"]["goals"]["browse"].is_object());
 }
