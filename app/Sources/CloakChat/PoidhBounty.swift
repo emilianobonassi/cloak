@@ -9,6 +9,7 @@ public struct PoidhID: Hashable, Sendable {
             switch self { case .ethereum: "Ethereum"; case .base: "Base"; case .arbitrum: "Arbitrum" }
         }
         public var slug: String { self == .ethereum ? "mainnet" : name.lowercased() }
+        public var rpcKey: String { name.lowercased() }
         public var legacyCount: Int {
             switch self { case .ethereum: 0; case .base: 986; case .arbitrum: 180 }
         }
@@ -240,6 +241,86 @@ public struct PoidhPolicyContext: Equatable, Sendable {
         self.projectName = projectName
         self.projectNotes = projectNotes
     }
+
+    public var egressBlockReason: String? {
+        if offlineSessionEnforced {
+            return "Strict Offline Session is enabled; transaction was not signed."
+        }
+        if !securityProfile.allowsCloudIntegrations {
+            return "Security Profile blocks POIDH network access; transaction was not signed."
+        }
+        if preferTor && (torSocksProxy?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            return "Tor is required but unavailable; transaction was not signed."
+        }
+        return nil
+    }
+
+    public var allowsEgress: Bool { egressBlockReason == nil }
+}
+
+public struct PoidhLiveAuthContext: Equatable, Sendable {
+    public let connection: WorkReadConnection
+    public let policy: PoidhPolicyContext
+
+    public init(connection: WorkReadConnection, policy: PoidhPolicyContext) {
+        self.connection = connection
+        self.policy = policy
+    }
+}
+
+public struct PoidhPrepareTxParams: Encodable, Equatable, Sendable {
+    public let action: PoidhTxActionRequest
+    public let dataDir, torSocksProxy: String?
+    public let securityProfile: String
+    public let offlineSessionEnforced, preferTor: Bool
+    public let privateTerms: [String]
+    public let privateCorpus: [[String]]
+
+    public init(
+        action: PoidhTxActionRequest,
+        dataDir: String?,
+        torSocksProxy: String?,
+        securityProfile: String,
+        offlineSessionEnforced: Bool,
+        preferTor: Bool,
+        privateTerms: [String],
+        privateCorpus: [[String]]
+    ) {
+        self.action = action
+        self.dataDir = dataDir
+        self.torSocksProxy = torSocksProxy
+        self.securityProfile = securityProfile
+        self.offlineSessionEnforced = offlineSessionEnforced
+        self.preferTor = preferTor
+        self.privateTerms = privateTerms
+        self.privateCorpus = privateCorpus
+    }
+}
+
+public struct PoidhExecuteTxParams: Encodable, Equatable, Sendable {
+    public let opId, reviewedIntentHash, securityProfile: String
+    public let humanApproved, offlineSessionEnforced, preferTor: Bool
+    public let dataDir, torSocksProxy: String?
+
+    public init(
+        opId: String,
+        reviewedIntentHash: String,
+        securityProfile: String,
+        humanApproved: Bool,
+        offlineSessionEnforced: Bool,
+        preferTor: Bool,
+        dataDir: String?,
+        torSocksProxy: String?
+    ) {
+        self.opId = opId
+        self.reviewedIntentHash = reviewedIntentHash
+        self.securityProfile = securityProfile
+        self.humanApproved = humanApproved
+        self.offlineSessionEnforced = offlineSessionEnforced
+        self.preferTor = preferTor
+        self.dataDir = dataDir
+        self.torSocksProxy = torSocksProxy
+    }
 }
 
 public struct PoidhVoteTrackerDTO: Codable, Equatable, Sendable {
@@ -255,7 +336,93 @@ public struct PoidhChainVerificationDTO: Codable, Equatable, Sendable {
     public let onChainClaimId, votingClaimId: UInt64?
     public let voteTracker: PoidhVoteTrackerDTO?
     public let minBountyWei, minContributionWei: String?
+    public let everHadExternalContributor: Bool?
+    public let participantCount: UInt64?
     public let mismatches: [String]
+}
+
+public struct PoidhOnChainClaimDTO: Codable, Equatable, Identifiable, Sendable {
+    public let id: UInt64
+    public let issuer: String
+    public let bountyId: UInt64
+    public let bountyIssuer, name, description: String
+    public let createdAt: UInt64
+    public let accepted: Bool
+
+    public init(
+        id: UInt64,
+        issuer: String,
+        bountyId: UInt64,
+        bountyIssuer: String,
+        name: String,
+        description: String,
+        createdAt: UInt64,
+        accepted: Bool
+    ) {
+        self.id = id
+        self.issuer = issuer
+        self.bountyId = bountyId
+        self.bountyIssuer = bountyIssuer
+        self.name = name
+        self.description = description
+        self.createdAt = createdAt
+        self.accepted = accepted
+    }
+}
+
+public struct PoidhClaimsPageState: Equatable, Sendable {
+    public static let pageSize: UInt64 = 10
+    public static let maxPaginationOffset: UInt64 = 10_000
+
+    public var items: [PoidhOnChainClaimDTO]
+    public var nextOffset: UInt64
+    public var hasMore: Bool
+    public var totalKnown: Bool
+    public var lastError: String?
+
+    public init(
+        items: [PoidhOnChainClaimDTO] = [],
+        nextOffset: UInt64 = 0,
+        hasMore: Bool = false,
+        totalKnown: Bool = false,
+        lastError: String? = nil
+    ) {
+        self.items = items
+        self.nextOffset = nextOffset
+        self.hasMore = hasMore
+        self.totalKnown = totalKnown
+        self.lastError = lastError
+    }
+
+    public var headingLabel: String {
+        if items.isEmpty {
+            return "On-chain claims (0 loaded)"
+        }
+        if hasMore && !totalKnown {
+            return "On-chain claims (\(items.count.formatted()) loaded · total unknown)"
+        }
+        if !totalKnown {
+            return "On-chain claims (\(items.count.formatted()) loaded)"
+        }
+        return "On-chain claims (\(items.count.formatted()))"
+    }
+
+    public var statusCaption: String {
+        if items.isEmpty {
+            return "No claims recorded on the POIDH v3 contract yet."
+        }
+        if hasMore {
+            return "Loaded \(items.count.formatted()) on-chain claims; total count is unknown until all pages are read."
+        }
+        return "Loaded \(items.count.formatted()) on-chain claims; reached the end of available pages (contract does not report a separate total)."
+    }
+}
+
+public struct PoidhLocalDraftDTO: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { draftId }
+    public let draftId, network, name, description, amountWei, amountEth: String
+    public let isOpen: Bool
+    public let createdAtUtc, updatedAtUtc: String
 }
 
 public struct PoidhPendingWithdrawalDTO: Codable, Equatable, Sendable {
@@ -298,4 +465,141 @@ public struct PoidhProofPreflightResponseDTO: Codable, Equatable, Sendable {
     public let urlReport: PoidhProofUrlReportDTO?
     public let fileReport: PoidhProofFileReportDTO?
     public let uploaded: Bool
+}
+
+public struct PoidhWalletStatusDTO: Codable, Equatable, Sendable {
+    public let configured: Bool
+    public let walletAddress: String?
+    public let keyStoredInVault: Bool
+    public let secretBacking: String
+    public let secretBackingOsManaged: Bool
+}
+
+public struct PoidhChainBalanceDTO: Codable, Equatable, Sendable {
+    public let network, address, balanceWei, balanceEth: String
+    public let pendingWithdrawalWei, pendingWithdrawalEth, rpcEndpoint, checkedAtUtc: String
+    public let chainId: UInt64
+    public let hasWithdrawable, isEoa, verifiedViaTor: Bool
+}
+
+public enum PoidhOpStatusDTO: String, Codable, Equatable, Sendable {
+    case prepared
+    case dispatching
+    case submitted
+    case confirmed
+    case reverted
+    case failedPreSend
+
+    public var label: String {
+        switch self {
+        case .prepared: "Ready to sign"
+        case .dispatching: "Sending…"
+        case .submitted: "Submitted"
+        case .confirmed: "Confirmed"
+        case .reverted: "Reverted"
+        case .failedPreSend: "Rejected"
+        }
+    }
+
+    public var needsReconciliation: Bool {
+        self == .dispatching || self == .submitted
+    }
+}
+
+public struct PoidhOpRecordDTO: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { opId }
+    public let opId: String
+    public let status: PoidhOpStatusDTO
+    public let actionKind, actionLabel, network, contractAddress, payerAddress: String
+    public let selector, calldataHex: String
+    public let chainId, nonce, gasLimit: UInt64
+    public let canonicalBountyUrl: String?
+    public let valueWei, valueEth: String
+    public let maxPriorityFeePerGasWei, maxFeePerGasWei: String
+    public let estimatedMaxFeeWei, estimatedMaxFeeEth: String
+    public let summaryLines: [String]
+    public let reviewedIntentHash, rpcEndpoint: String
+    public let verifiedViaTor: Bool
+    public let createdAtUtc, expiresAtUtc, updatedAtUtc: String
+    public let txHash: String?
+    public let blockNumber: UInt64?
+    public let lastError: String?
+}
+
+public enum PoidhTxActionRequest: Encodable, Equatable, Sendable {
+    case createClaim(bountyUrl: String, name: String, description: String, proofUrl: String)
+    case joinOpenBounty(bountyUrl: String, amountWei: String)
+    case withdraw(network: PoidhID.Network)
+    case createSoloBounty(network: PoidhID.Network, name: String, description: String, amountWei: String)
+    case createOpenBounty(network: PoidhID.Network, name: String, description: String, amountWei: String)
+    case withdrawFromOpenBounty(bountyUrl: String)
+    case cancelSoloBounty(bountyUrl: String)
+    case cancelOpenBounty(bountyUrl: String)
+    case claimRefundFromCancelledOpenBounty(bountyUrl: String)
+    case acceptClaim(bountyUrl: String, claimId: UInt64)
+    case submitClaimForVote(bountyUrl: String, claimId: UInt64)
+    case voteClaim(bountyUrl: String, voteYes: Bool)
+    case resolveVote(bountyUrl: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, bountyUrl, name, description, proofUrl, amountWei, network, claimId, voteYes
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .createClaim(let bountyUrl, let name, let description, let proofUrl):
+            try c.encode("createClaim", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(name, forKey: .name)
+            try c.encode(description, forKey: .description)
+            try c.encode(proofUrl, forKey: .proofUrl)
+        case .joinOpenBounty(let bountyUrl, let amountWei):
+            try c.encode("joinOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(amountWei, forKey: .amountWei)
+        case .withdraw(let network):
+            try c.encode("withdraw", forKey: .kind)
+            try c.encode(network.rpcKey, forKey: .network)
+        case .createSoloBounty(let network, let name, let description, let amountWei):
+            try c.encode("createSoloBounty", forKey: .kind)
+            try c.encode(network.rpcKey, forKey: .network)
+            try c.encode(name, forKey: .name)
+            try c.encode(description, forKey: .description)
+            try c.encode(amountWei, forKey: .amountWei)
+        case .createOpenBounty(let network, let name, let description, let amountWei):
+            try c.encode("createOpenBounty", forKey: .kind)
+            try c.encode(network.rpcKey, forKey: .network)
+            try c.encode(name, forKey: .name)
+            try c.encode(description, forKey: .description)
+            try c.encode(amountWei, forKey: .amountWei)
+        case .withdrawFromOpenBounty(let bountyUrl):
+            try c.encode("withdrawFromOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .cancelSoloBounty(let bountyUrl):
+            try c.encode("cancelSoloBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .cancelOpenBounty(let bountyUrl):
+            try c.encode("cancelOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .claimRefundFromCancelledOpenBounty(let bountyUrl):
+            try c.encode("claimRefundFromCancelledOpenBounty", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        case .acceptClaim(let bountyUrl, let claimId):
+            try c.encode("acceptClaim", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(claimId, forKey: .claimId)
+        case .submitClaimForVote(let bountyUrl, let claimId):
+            try c.encode("submitClaimForVote", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(claimId, forKey: .claimId)
+        case .voteClaim(let bountyUrl, let voteYes):
+            try c.encode("voteClaim", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+            try c.encode(voteYes, forKey: .voteYes)
+        case .resolveVote(let bountyUrl):
+            try c.encode("resolveVote", forKey: .kind)
+            try c.encode(bountyUrl, forKey: .bountyUrl)
+        }
+    }
 }

@@ -16,18 +16,28 @@ struct WalletRecoverySheet: View {
     @State private var passphrase = ""; @State private var confirmPassphrase = ""
     @State private var busy = false; @State private var errorMessage: String?; @State private var successMessage: String?
     @State private var selectedBackupURL: URL?; @State private var restorePassphrase = ""; @State private var unlockedPayload: WalletRecoveryVault.Payload?
-    @State private var taskmarketWalletAddress: String?; @State private var restoreLimit = 50
+    @State private var taskmarketWalletAddress: String?
+    @State private var poidhWalletAddress: String?
+    @State private var restoreLimit = 50
     private var trimmedPassphraseCount: Int { passphrase.trimmingCharacters(in: .whitespacesAndNewlines).count }
     private var exportableWallets: [(kind: WalletRecoveryVault.WalletKind, address: String)] {
-        [(.venice, veniceMode.presence.address), (.surplus, surplusMode?.presence.address), (.tempo, wallet.presence.address), (.arc, arcMode.presence.address), (.opengradient, AppDelegate.current?.openGradientMode.presence.address), (.taskmarket, taskmarketWalletAddress)]
-            .compactMap { k, a in a.map { (k, $0) } }
+        [
+            (.venice, veniceMode.presence.address),
+            (.surplus, surplusMode?.presence.address),
+            (.tempo, wallet.presence.address),
+            (.arc, arcMode.presence.address),
+            (.opengradient, AppDelegate.current?.openGradientMode.presence.address),
+            (.taskmarket, taskmarketWalletAddress),
+            (.poidh, poidhWalletAddress),
+        ]
+        .compactMap { k, a in a.map { (k, $0) } }
     }
     var body: some View {
         ActionSheetChrome(
             title: "Wallet Recovery", subtitle: "An encrypted backup of the wallet keys on this Mac.",
             symbol: "lock.shield", width: 580, height: 520, onDismissRequest: { if !busy { dismiss() } }
         ) {
-            InfoButton("Encryption", note: "PBKDF2-HMAC-SHA512 (600,000 rounds) with ChaChaPoly, in a file only you can read. It covers all 6 self-custodial EVM wallets (Venice, Surplus, Boundless, Arc, OpenGradient, and Taskmarket).")
+            InfoButton("Encryption", note: "PBKDF2-HMAC-SHA512 (600,000 rounds) with ChaChaPoly, in a file only you can read. It covers all 7 self-custodial EVM wallets (Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, and POIDH).")
         } content: {
             Form {
                 Section {
@@ -49,6 +59,7 @@ struct WalletRecoverySheet: View {
         .task {
             await wallet.find(); await veniceMode.findWallet(); await surplusMode?.findWallet(); await arcMode.findWallet(); await AppDelegate.current?.openGradientMode.findWallet()
             taskmarketWalletAddress = Self.loadTaskmarketWalletAddress(dataDir: Launch.layout.support.path)
+            poidhWalletAddress = Self.loadPoidhWalletAddress(dataDir: Launch.layout.support.path)
         }
         .onChange(of: mode) { errorMessage = nil; successMessage = nil }
         .modalEditingGuard(busy || !passphrase.isEmpty || !confirmPassphrase.isEmpty || !restorePassphrase.isEmpty)
@@ -57,7 +68,7 @@ struct WalletRecoverySheet: View {
     @ViewBuilder private var exportSections: some View {
         Section("Wallets") {
             if exportableWallets.isEmpty {
-                Text("No EVM wallets on this Mac yet. Create a Venice, Surplus, Boundless, Arc, OpenGradient, or Taskmarket wallet first.")
+                Text("No EVM wallets on this Mac yet. Create a Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, or POIDH wallet first.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(exportableWallets, id: \.kind) { item in
@@ -131,7 +142,16 @@ struct WalletRecoverySheet: View {
     }
     private func existingStatus(for entry: WalletRecoveryVault.Entry) -> (label: String, tone: Tone, canImport: Bool) {
         let tmPresence: WalletPresence = taskmarketWalletAddress.map { .held(address: $0) } ?? .absent
-        let p: WalletPresence? = switch entry.kind { case .venice: veniceMode.presence; case .surplus: surplusMode?.presence; case .tempo: wallet.presence; case .arc: arcMode.presence; case .opengradient: AppDelegate.current?.openGradientMode.presence; case .taskmarket: tmPresence }
+        let poidhPresence: WalletPresence = poidhWalletAddress.map { .held(address: $0) } ?? .absent
+        let p: WalletPresence? = switch entry.kind {
+        case .venice: veniceMode.presence
+        case .surplus: surplusMode?.presence
+        case .tempo: wallet.presence
+        case .arc: arcMode.presence
+        case .opengradient: AppDelegate.current?.openGradientMode.presence
+        case .taskmarket: tmPresence
+        case .poidh: poidhPresence
+        }
         guard let p else { return ("Unavailable", .off, false) }
         switch p {
         case .absent: return ("Ready", .ready, true)
@@ -160,7 +180,20 @@ struct WalletRecoverySheet: View {
                             }
                             return tm
                         }
-                        var keyData: Data = switch item.kind { case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .tempo: try WalletKeychain.key(); case .arc: try ArcWalletKeychain.key(); case .opengradient: try OpenGradientWalletKeychain.key(); case .taskmarket: Data() }
+                        if item.kind == .poidh {
+                            guard let poidh = WalletRecoveryVault.exportPoidhEntry(dataDir: dataDir) else {
+                                throw WalletRecoveryVault.VaultError.invalidEntry("POIDH Work Wallet is not sealed in vault.")
+                            }
+                            return poidh
+                        }
+                        var keyData: Data = switch item.kind {
+                        case .venice: try VeniceWalletKeychain.key()
+                        case .surplus: try SurplusWalletKeychain.key()
+                        case .tempo: try WalletKeychain.key()
+                        case .arc: try ArcWalletKeychain.key()
+                        case .opengradient: try OpenGradientWalletKeychain.key()
+                        case .taskmarket, .poidh: Data()
+                        }
                         defer { Places.zeroize(&keyData) }
                         return WalletRecoveryVault.Entry(kind: item.kind, address: item.address, privateKeyHex: "0x" + keyData.cloakHexString)
                     }
@@ -224,12 +257,14 @@ struct WalletRecoverySheet: View {
                     case .arc: try await ArcWalletKeychain.store(key: keyData, address: entry.address)
                     case .opengradient: try await OpenGradientWalletKeychain.store(key: keyData, address: entry.address)
                     case .taskmarket: try WalletRecoveryVault.importTaskmarketWallet(privateKeyHex: entry.privateKeyHex, dataDir: Launch.layout.support.path)
+                    case .poidh: try WalletRecoveryVault.importPoidhWallet(privateKeyHex: entry.privateKeyHex, dataDir: Launch.layout.support.path)
                     }
                     restored += 1
                 } catch { failure = "Failed restoring \(entry.kind.title): \(error.localizedDescription)"; break }
             }
             await wallet.find(); await veniceMode.findWallet(); await surplusMode?.findWallet(); await arcMode.findWallet(); await AppDelegate.current?.openGradientMode.findWallet(); AppDelegate.current?.openGradientMode.refreshStatus()
             taskmarketWalletAddress = Self.loadTaskmarketWalletAddress(dataDir: Launch.layout.support.path)
+            poidhWalletAddress = Self.loadPoidhWalletAddress(dataDir: Launch.layout.support.path)
             if let failure { errorMessage = failure }
             else { successMessage = "Restored \(restored.formatted()) \(restored == 1 ? "wallet" : "wallets") into macOS Keychain\(skipped > 0 ? " (\(skipped.formatted()) skipped)" : "")." }
         }
@@ -239,6 +274,13 @@ struct WalletRecoverySheet: View {
         struct Snap: Decodable { struct WS: Decodable { let walletAddress: String?; let keyStoredInVault: Bool }; let walletStatus: WS? }
         guard let snap: Snap = try? CloakFFI.invoke("taskmarket.snapshot", params: DirReq(dataDir: dataDir)),
               let ws = snap.walletStatus, ws.keyStoredInVault, let addr = ws.walletAddress, !addr.isEmpty else { return nil }
+        return addr
+    }
+    private static func loadPoidhWalletAddress(dataDir: String) -> String? {
+        struct DirReq: Encodable { let dataDir: String }
+        struct WalletRes: Decodable { let walletAddress: String?; let keyStoredInVault: Bool }
+        guard let ws: WalletRes = try? CloakFFI.invoke("poidh.wallet_status", params: DirReq(dataDir: dataDir)),
+              ws.keyStoredInVault, let addr = ws.walletAddress, !addr.isEmpty else { return nil }
         return addr
     }
 }

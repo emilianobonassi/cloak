@@ -12,9 +12,9 @@ public enum WalletRecoveryVault {
     public static let defaultRounds: UInt32 = 600_000
     public static let minimumPassphraseLength = 12
     public static let fileExtension = "cloakvault"
-    public static let zcashNonOverlapWarning = "EVM .cloakvault v1 backups cover Venice, Surplus, Boundless, Arc, OpenGradient, and Taskmarket keys — they do not include Zcash 24-word recovery seeds."
+    public static let zcashNonOverlapWarning = "EVM .cloakvault v1 backups cover Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, and POIDH keys — they do not include Zcash 24-word recovery seeds."
     public enum WalletKind: String, Codable, CaseIterable, Identifiable, Sendable {
-        case venice, surplus, tempo, arc, opengradient, taskmarket
+        case venice, surplus, tempo, arc, opengradient, taskmarket, poidh
         public var id: String { rawValue }
         private var metadata: (title: String, networkLabel: String, chainID: UInt64) {
             switch self {
@@ -24,6 +24,7 @@ public enum WalletRecoveryVault {
             case .arc: ("Arc Mainnet Wallet", "Arc Mainnet (chainID 5042 · USDC)", PaymentNetwork.arc.chainID)
             case .opengradient: ("OpenGradient Base Wallet", "Base (chainID 8453 · $OPG · Isolated)", PaymentNetwork.base.chainID)
             case .taskmarket: ("Taskmarket Wallet", "Base / Tempo (USDC / OUSD)", PaymentNetwork.base.chainID)
+            case .poidh: ("POIDH Work Wallet", "Ethereum / Base / Arbitrum (ETH)", PaymentNetwork.base.chainID)
             }
         }
         public var title: String { metadata.title }
@@ -130,6 +131,15 @@ public enum WalletRecoveryVault {
         struct Req: Encodable { let data_dir: String; let private_key_hex: String }
         struct Ignored: Decodable {}
         _ = try CloakFFI.invoke("taskmarket.import_wallet", params: Req(data_dir: dataDir, private_key_hex: privateKeyHex)) as Ignored
+    }
+    public static func exportPoidhEntry(dataDir: String) -> Entry? {
+        struct Req: Encodable { let dataDir: String }
+        return (try? CloakFFI.invoke("poidh.wallet_export_entry", params: Req(dataDir: dataDir)) as Entry?) ?? nil
+    }
+    public static func importPoidhWallet(privateKeyHex: String, dataDir: String) throws {
+        struct Req: Encodable { let dataDir: String; let privateKeyHex: String }
+        struct Ignored: Decodable {}
+        _ = try CloakFFI.invoke("poidh.wallet_import", params: Req(dataDir: dataDir, privateKeyHex: privateKeyHex)) as Ignored
     }
     public static func write(_ data: Data, to url: URL) throws {
         try Places.writeOwnerOnlyAtomically(data, to: url)
