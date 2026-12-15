@@ -9,7 +9,6 @@ public struct LocalContextSnapshot: Sendable {
     public let memoryEnabled: Bool
     public let memory: LocalMemoryStore.Contents
     public let scopedProject: ProjectProfile?
-    public let privateTerms: [String]
     public let ragIndex: LocalFolderRAGIndex
     public let inboxStore: PrivateInboxStore
     public let taskmarketDataDir: String?
@@ -28,7 +27,7 @@ public struct LocalContextSnapshot: Sendable {
         approvedFolders: [String] = [], profile: PortableAIProfile = .empty,
         sharedProfileCategories: Set<AIProfileCategory> = Set(AIProfileCategory.allCases),
         memoryEnabled: Bool = false, memory: LocalMemoryStore.Contents = .init(),
-        scopedProject: ProjectProfile? = nil, privateTerms: [String] = [], ragIndex: LocalFolderRAGIndex = .shared,
+        scopedProject: ProjectProfile? = nil, ragIndex: LocalFolderRAGIndex = .shared,
         inboxStore: PrivateInboxStore = .shared,
         taskmarketDataDir: String? = nil, taskmarketSecurityProfile: String? = nil,
         offlineSessionEnforced: Bool = false,
@@ -41,7 +40,6 @@ public struct LocalContextSnapshot: Sendable {
         self.approvedFolders = approvedFolders.map(LocalFolderRAGIndex.canonicalPath).filter { !$0.isEmpty }
         self.profile = profile; self.sharedProfileCategories = sharedProfileCategories
         self.memoryEnabled = memoryEnabled; self.memory = memory; self.scopedProject = scopedProject
-        self.privateTerms = privateTerms
         self.ragIndex = ragIndex; self.inboxStore = inboxStore
         self.taskmarketDataDir = taskmarketDataDir; self.taskmarketSecurityProfile = taskmarketSecurityProfile
         self.offlineSessionEnforced = offlineSessionEnforced
@@ -377,7 +375,7 @@ enum LocalContextAPI {
             #endif
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
-            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_"):
+            case let sci where sci.hasPrefix("cloak_bio_") || sci.hasPrefix("cloak_mol_") || sci.hasPrefix("cloak_science_") || sci.hasPrefix("cloak_notebook_") || sci.hasPrefix("cloak_arkhai_") || sci.hasPrefix("cloak_malibu_") || sci.hasPrefix("cloak_yukon_") || sci.hasPrefix("cloak_darkbloom_"):
                 outcome = await domainToolData(op: "app_platform.mcp_call", name: sci, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let pack where pack.hasPrefix("cloak_pack_"):
                 outcome = await domainToolData(op: "agent_home.mcp_call", name: pack, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
@@ -624,7 +622,7 @@ enum LocalContextAPI {
     }
 
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
-        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx") {
+        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx" || name.hasPrefix("cloak_darkbloom_")) {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scopes: [AgentPermissionScope] = switch name {
@@ -633,7 +631,7 @@ enum LocalContextAPI {
         case "cloak_yukon_stage_candidate": [.readLibraryFiles, .writeDrafts]
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): [.readLibraryFiles]
         case "cloak_yukon_ledger" where (args["action"] as? String) != "list": [.writeDrafts]
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx": [.writeDrafts]
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_yukon_propose_submission", "cloak_poidh_propose_tx", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot": [.writeDrafts]
         #if CLOAK_DEV_PRIVATE_FUNDS
         case "cloak_zama_propose_payment": [.writeDrafts]
         #endif

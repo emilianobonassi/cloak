@@ -54,8 +54,8 @@
     ]
   },
   "formalSummary": {
-    "tlaModels": 49,
-    "tlaConfigs": 229,
+    "tlaModels": 50,
+    "tlaConfigs": 233,
     "statusDoc": "formal/STATUS.md",
     "honestyScope": "Bounded TLA+ models, partial trace conformance, and scoped Lean 4 abstract theorems; no full-implementation or shipped-binary proof."
   },
@@ -310,11 +310,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:622eca2403bc2c08c1bbc5e81f06afc2097b83a7bdfd3432cee946a17cd0b56a",
+        "liveFilesSha256": "sha256:9bfa23924c566d1015a06369abf29c75fc16285c69f422ba965700a49310a85e",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:622eca2403bc2c08c1bbc5e81f06afc2097b83a7bdfd3432cee946a17cd0b56a",
+            "expectedFilesSha256": "sha256:9bfa23924c566d1015a06369abf29c75fc16285c69f422ba965700a49310a85e",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -322,7 +322,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:622eca2403bc2c08c1bbc5e81f06afc2097b83a7bdfd3432cee946a17cd0b56a",
+            "expectedFilesSha256": "sha256:9bfa23924c566d1015a06369abf29c75fc16285c69f422ba965700a49310a85e",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -565,7 +565,7 @@
       "executionLocation": "directCloudHost",
       "accountLinkage": "accountApiKey",
       "retentionKind": "zeroRetentionContract",
-      "cancellationSemantics": "providerDependent",
+      "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {
         "macos": true,
         "linux": true,

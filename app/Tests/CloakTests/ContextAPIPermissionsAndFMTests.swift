@@ -154,6 +154,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_poidh_status", "cloak_poidh_list_bounties", "cloak_poidh_verify_bounty",
             "cloak_poidh_list_claims", "cloak_poidh_account_summary", "cloak_poidh_pending_withdrawals",
             "cloak_poidh_preflight_proof", "cloak_poidh_propose_tx",
+            "cloak_darkbloom_status", "cloak_darkbloom_models", "cloak_darkbloom_hardware",
+            "cloak_darkbloom_earnings", "cloak_darkbloom_switch_model", "cloak_darkbloom_autopilot",
         ]
         #if CLOAK_DEV_PRIVATE_FUNDS
         expectedTools.insert("cloak_tacit_review")

@@ -650,12 +650,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let liveProfile = AppSettings.effectiveSecurityProfile(in: d).rawValue
                     let tokenTor = d.object(forKey: AppSettings.Key.tokenTor.rawValue) as? Bool
                         ?? AppSettings.defaultTokenTor
-                    let mergedTerms = PrivacyShieldPolicy.parsePrivateTerms(
-                        ProjectProfileResolver.mergedPrivateTermsRaw(
-                            active: scoped,
-                            globalTermsRaw: d.string(forKey: AppSettings.Key.doorPrivateTerms.rawValue) ?? ""
-                        )
-                    )
                     let pearlKeySaved = ProviderKeychain.pearl.hasSync()
                     let mergedTermsRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
                         active: scoped,
@@ -666,7 +660,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         approvedFolders: ProjectProfileResolver.effectiveApprovedFolders(active: scoped, globalFolders: AppSettings.localApprovedFolders(in: d)),
                         profile: PortableAIProfileStore.shared.load(), sharedProfileCategories: AppSettings.localSharedProfileCategories(in: d),
                         memoryEnabled: memoryOn, memory: memoryOn ? LocalMemoryStore().load(syncHermes: AppSettings.localSyncHermesMemory(in: d)) : .init(),
-                        scopedProject: scoped, privateTerms: mergedTerms, ragIndex: .shared,
+                        scopedProject: scoped, ragIndex: .shared,
                         taskmarketDataDir: tmDataDir,
                         taskmarketSecurityProfile: liveProfile,
                         offlineSessionEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue),
