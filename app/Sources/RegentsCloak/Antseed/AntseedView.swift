@@ -104,15 +104,34 @@ struct AntseedView: View {
                     navigation.tab = .use
                 }, browser: $navigation.network, refresh: { refreshRequest = MarketKey(id: UUID(), force: true) })
             } else if allowed && tab == .use {
-                AntseedUseSection(mode: mode, settings: settings, selection: $navigation.selection, back: { navigation.tab = .market }, refreshMarket: {
-                    refreshRequest = MarketKey(id: UUID(), force: true)
-                }) { confirming = $0 }.id(settings.activeProjectProfileID)
+                AntseedUseSection(
+                    mode: mode,
+                    settings: settings,
+                    selection: $navigation.selection,
+                    back: { navigation.tab = .market },
+                    browseFree: {
+                        navigation.network.showFreeOffers()
+                        navigation.tab = .market
+                    },
+                    openColony: { navigation.tab = .colony },
+                    refreshMarket: { refreshRequest = MarketKey(id: UUID(), force: true) }
+                ) { confirming = $0 }.id(settings.activeProjectProfileID)
             } else if allowed && !ready {
-                AntseedSetupSection(mode: mode)
+                AntseedSetupSection(mode: mode, openColony: { navigation.tab = .colony })
             } else if allowed && tab == .serve {
-                AntseedServeSection(mode: mode) { confirming = $0 }
+                AntseedServeSection(
+                    mode: mode,
+                    openModels: {
+                        AppDelegate.current?.openLocalModels(
+                            returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.antseed.rawValue, label: "Antseed")
+                        )
+                    },
+                    openColony: { navigation.tab = .colony },
+                    openUse: { navigation.tab = .use },
+                    openAnts: { navigation.tab = .ants }
+                ) { confirming = $0 }
             } else if allowed && tab == .ants {
-                AntseedAntsSection(mode: mode) { confirming = $0 }
+                AntseedAntsSection(mode: mode, openUse: { navigation.tab = .use }) { confirming = $0 }
             }
             if !mode.activity.isEmpty { AntseedActivitySection(entries: mode.activity) }
         }
@@ -276,8 +295,9 @@ struct AntseedCopyable: View {
 }
 
 /// Stacks label above left-aligned value at narrow widths so long URLs/identifiers never form jagged right columns.
+/// Set `allowTruncation: false` for monetary values, counts, and timestamps so digits are never elided.
 struct AntseedKeyValueRow: View {
-    let title: String; let value: String; var monospaced = false; var ltr = false
+    let title: String; let value: String; var monospaced = false; var ltr = false; var allowTruncation = true
     @Environment(\.layoutDirection) private var layoutDirection
     var body: some View {
         let dir: LayoutDirection = ltr ? .leftToRight : layoutDirection
@@ -287,8 +307,14 @@ struct AntseedKeyValueRow: View {
             .textSelection(.enabled)
             .help(value)
         ViewThatFits(in: .horizontal) {
-            LabeledContent(title) {
-                valText.lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, dir)
+            if allowTruncation {
+                LabeledContent(title) {
+                    valText.lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, dir)
+                }
+            } else {
+                LabeledContent(title) {
+                    valText.lineLimit(1).fixedSize(horizontal: true, vertical: false).environment(\.layoutDirection, dir)
+                }
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -296,6 +322,79 @@ struct AntseedKeyValueRow: View {
                     .environment(\.layoutDirection, dir)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+}
+
+/// Action-graph next-steps section rendered when prerequisites (wallet, funds, gas, model, pool, CLI) block progress.
+struct AntseedActionGuideSection: View {
+    let title: String
+    let steps: [AntseedReadinessStep]
+    let onIntent: (AntseedActionIntent) -> Void
+
+    init(title: String = "Next steps", steps: [AntseedReadinessStep], onIntent: @escaping (AntseedActionIntent) -> Void) {
+        self.title = title
+        self.steps = steps
+        self.onIntent = onIntent
+    }
+
+    private var hasPendingSteps: Bool {
+        steps.contains { $0.status != .done }
+    }
+
+    var body: some View {
+        if hasPendingSteps {
+            Section(title) {
+                ForEach(steps) { step in
+                    AntseedAdaptiveRow(alignment: .top) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Image(systemName: iconName(for: step.status))
+                                .foregroundStyle(iconColor(for: step.status))
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: step.title)
+                                    .fontWeight(.medium)
+                                    .foregroundStyle(step.status == .done ? .secondary : .primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(verbatim: step.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(step.status == .blocked ? .orange : .secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } trailing: {
+                        if let label = step.buttonLabel, let intent = step.intent {
+                            if step.status == .actionNeeded {
+                                Button(label) { onIntent(intent) }
+                                    .buttonStyle(.cloakProminent)
+                                    .controlSize(.small)
+                                    .fixedSize()
+                            } else {
+                                Button(label) { onIntent(intent) }
+                                    .controlSize(.small)
+                                    .fixedSize()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func iconName(for status: AntseedActionStatus) -> String {
+        switch status {
+        case .done: "checkmark.circle.fill"
+        case .actionNeeded: "arrow.right.circle.fill"
+        case .blocked: "exclamationmark.triangle.fill"
+        }
+    }
+
+    private func iconColor(for status: AntseedActionStatus) -> Color {
+        switch status {
+        case .done: .green
+        case .actionNeeded: .accentColor
+        case .blocked: .orange
         }
     }
 }
@@ -320,12 +419,13 @@ private struct AntseedHeader: View {
 
 struct AntseedSetupSection: View {
     let mode: AntseedMode
+    var openColony: (() -> Void)? = nil
     var body: some View {
         Section("Setup") {
             switch mode.setup {
             case .missing:
                 status(CalmStatusLabel("Not installed", .off))
-                Text("Antseed is a separate install. It needs Node.js 20 or newer. Run this in Terminal, then check again.")
+                Text("Antseed’s peer marketplace CLI is a separate install (Node.js 20 or newer). Run this in Terminal, then check again.")
                     .font(.callout).fixedSize(horizontal: false, vertical: true)
                 install(Antseed.installCommand)
             case .outdated(let version):
@@ -341,6 +441,14 @@ struct AntseedSetupSection: View {
                 install(Antseed.installCommand)
             case .checking, .ready:
                 LabeledContent("Antseed") { ProgressView().controlSize(.small).accessibilityLabel("Checking") }
+            }
+            if let openColony {
+                AntseedAdaptiveRow {
+                    Text("Want to share a local model on a Mac Colony pool without installing Node.js or any CLI?")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button("Open Built-in Colony", action: openColony).controlSize(.small).fixedSize()
+                }
             }
         }
     }
@@ -417,7 +525,11 @@ private struct AntseedActivitySection: View {
                             .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         } label: { label(entry) }
                     }
-                    ForEach(entry.transactions, id: \.self) { DownloadSourceLink(url: $0).environment(\.layoutDirection, .leftToRight) }
+                    ForEach(entry.transactions.prefix(10), id: \.self) { DownloadSourceLink(url: $0).environment(\.layoutDirection, .leftToRight) }
+                    if entry.transactions.count > 10 {
+                        Text(verbatim: "+\((entry.transactions.count - 10).formatted()) more transactions in log")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    }
                 }
             }
             AntseedMoreButton(total: entries.count, limit: $limit, step: 10)

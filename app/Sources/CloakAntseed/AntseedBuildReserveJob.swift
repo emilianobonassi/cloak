@@ -194,6 +194,7 @@ public struct AntseedServingYieldLease: Codable, Equatable, Sendable {
         if interruptedByRestart { reasons.append(.appRestartedRequiresOwnerReview) }
         if timedOutByTTL || !input.explicitRelease { reasons.append(.reservationTimedOut) }
         if !snapshot.wasRunningByOwner { reasons.append(.servingNotOwnedBeforeYield) }
+        if state == .inactive || state == .resumed { reasons.append(.servingNotOwnedBeforeYield) }
         if state == .drainingStop || state == .stopUnconfirmed || !input.servingRoleCurrentlyClear {
             reasons.append(.servingProcessConflict)
         }
@@ -298,6 +299,7 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     public mutating func beginYieldingServing(
         snapshot: AntseedPreYieldSnapshot, createdAt: Date = .now, ttlSeconds: TimeInterval = 3600
     ) {
+        guard state == .drafted || state == .rehearsing else { return }
         yieldLease = AntseedServingYieldLease(jobID: jobID, createdAt: createdAt, ttlSeconds: ttlSeconds, snapshot: snapshot)
         state = .rehearsing
     }
@@ -322,6 +324,11 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
             state = .stopped
             failureReason = "Blocked by Cloak posture: \(block.rawValue)"
             return .failure(block)
+        }
+        if let lease = yieldLease, lease.state != .yieldedHeld {
+            state = lease.state == .stopUnconfirmed ? .stopUnconfirmed : .stopped
+            failureReason = "Serving yield lease is not confirmed stopped (\(lease.state.rawValue)); cannot proceed."
+            return .success(state)
         }
         guard disclosureClean else {
             state = .stopped
@@ -425,7 +432,7 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     public mutating func recordOutputsSaved(path: String, sha256: String) {
         savedOutputPath = path
         savedOutputSHA256 = sha256
-        if remainingItemCount == 0 && items.allSatisfy({ $0.status == .completed }) {
+        if !items.isEmpty && remainingItemCount == 0 && items.allSatisfy({ $0.status == .completed }) {
             state = .completed
         } else if completedItemCount > 0 {
             state = .partialCompleted
@@ -474,7 +481,15 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
             failureReason = "Posture changed during sleep: \(block.rawValue)"
             return state
         }
-        state = remainingItemCount > 0 ? .running : (completedItemCount > 0 ? .partialCompleted : .completed)
+        if remainingItemCount > 0 {
+            state = .running
+        } else if items.contains(where: { $0.status == .ambiguous }) {
+            state = completedItemCount > 0 ? .partialCompleted : .reconciling
+        } else if !items.isEmpty && items.allSatisfy({ $0.status == .completed }) {
+            state = .completed
+        } else {
+            state = completedItemCount > 0 ? .partialCompleted : .failed
+        }
         return state
     }
 

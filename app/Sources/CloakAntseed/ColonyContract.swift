@@ -14,9 +14,7 @@ public struct ColonyPlan: Codable, Equatable, Sendable {
     }
 
     public var pool = "", service = "", pin = ""
-    public var modelID = "" {
-        didSet { if modelID != oldValue { pin = "" } }
-    }
+    public var modelID = ""
     public var chain = Chain.base
     public var freePerHour = 0
     /// Optional operator-provided JSON-RPC URL (from a `.command` join file or custom devnet).
@@ -61,6 +59,12 @@ public struct ColonyPlan: Codable, Equatable, Sendable {
 
     public static func isLoopbackHost(_ host: String) -> Bool {
         ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host.lowercased())
+    }
+
+    public static func isValidEthereumAddress(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.wholeMatch(of: /0x[A-Fa-f0-9]{40}/) != nil
+            && trimmed.lowercased() != "0x" + String(repeating: "0", count: 40)
     }
 
     public var poolProblem: String? {

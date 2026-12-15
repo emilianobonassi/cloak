@@ -219,8 +219,10 @@ public final class ColonyWorker {
     public var poolContractUnverified: Bool { poolCodeVerdict?.isUnverifiedWarning ?? false }
     public private(set) var poolOffers: [ColonyOffer] = []
     public private(set) var poolIsFreePool = false
+    public private(set) var lastProbedPool: String?
     public private(set) var probingPool = false
     public private(set) var probePoolError: String?
+    public private(set) var reconnectAttempts = 0
     public private(set) var protection: ColonyProtectionStatus?
     public private(set) var workerAddress: String?
     public private(set) var linkedPayoutWallet: String?
@@ -373,12 +375,38 @@ public final class ColonyWorker {
         }
     }
 
+    /// Clears cached pool offer metadata if the user edited the pool URL away from the last probed pool.
+    public func clearStalePoolProbeIfNeeded() {
+        guard let probed = lastProbedPool else { return }
+        let current = ColonyPlan.normalizedPoolURL(plan.trimmedPool)
+        if current != probed {
+            poolOffers = []
+            poolIsFreePool = false
+            lastProbedPool = nil
+            probePoolError = nil
+        }
+    }
+
     /// Briefly connects with `services: []` to inspect which pinned models and pricing the pool advertises.
     public func probePoolOffers() {
-        guard !active, !probingPool, plan.poolProblem == nil,
-              parts.allowsCloud(), parts.allowsServing(),
-              let url = URL(string: plan.trimmedPool),
-              let workerKeys = ensureKeysReady() else { return }
+        guard !active, !probingPool else { return }
+        if !parts.allowsCloud() || !parts.allowsServing() {
+            probePoolError = "Choose All modes in Settings with Offline Session off to inspect a pool."
+            return
+        }
+        if let prob = plan.poolProblem {
+            probePoolError = prob
+            return
+        }
+        guard let url = URL(string: plan.trimmedPool) else {
+            probePoolError = "Enter a valid wss:// pool address first."
+            return
+        }
+        guard let workerKeys = ensureKeysReady() else {
+            probePoolError = installation?.detail ?? installation?.words ?? "Built-in Colony worker identity is unavailable."
+            return
+        }
+        let targetNormalized = ColonyPlan.normalizedPoolURL(plan.trimmedPool)
         refreshEnvironmentDiagnostics()
         probingPool = true
         probePoolError = nil
@@ -415,8 +443,10 @@ public final class ColonyWorker {
                     if !Task.isCancelled { self.probePoolError = "Pool did not return a welcome catalog." }
                     return
                 }
+                guard ColonyPlan.normalizedPoolURL(self.plan.trimmedPool) == targetNormalized else { return }
                 let pins = wFrame["models"] as? [String: String] ?? [:]
                 let rawPrices = ((wFrame["prices"] as? [String: Any]) ?? [:]).compactMapValues(ColonyServicePrice.init)
+                self.lastProbedPool = targetNormalized
                 self.poolOffers = ColonyOffer.offers(from: pins)
                 self.poolIsFreePool = !rawPrices.isEmpty && rawPrices.values.allSatisfy { !$0.isChargeable }
                 if self.poolIsFreePool && self.plan.freePerHour == 0 {
@@ -457,9 +487,12 @@ public final class ColonyWorker {
         plan = selection
         phase = .starting
         userPaused = false
+        reconnectAttempts = 0
         message = nil
         poolCodeVerdict = nil
-        poolIsFreePool = false
+        if lastProbedPool != ColonyPlan.normalizedPoolURL(selection.pool) {
+            poolIsFreePool = false
+        }
         linkedPayoutWallet = nil
         payoutLinkError = nil
 
@@ -470,7 +503,12 @@ public final class ColonyWorker {
         )
 
         launch = Task {
-            defer { launch = nil }
+            defer {
+                launch = nil
+                if phase == .starting && connection == nil && stopping == nil {
+                    phase = session == nil ? .idle : .stopped
+                }
+            }
             await inquiry?.value
             guard !Task.isCancelled else { return }
             guard let workerKeys = ensureKeysReady() else {
@@ -568,32 +606,41 @@ public final class ColonyWorker {
         }
     }
 
-    public func stop(reason: String? = nil) async {
+    public func stop(reason: String? = nil, expectedLeaseId: UInt64? = nil) async {
+        if let expectedLeaseId, activeWorkLeaseId != expectedLeaseId {
+            // Do not stop a newer or unrelated lease when a stale preemption callback fires.
+            return
+        }
         let pending = inquiry
         cancelEstimate()
         cancelPoolProbe()
+        if let reason, stopping != nil { message = reason }
         if active && stopping == nil {
             phase = .stopping
             userPaused = false
+            reconnectAttempts = 0
             message = reason
             connectionGeneration &+= 1
             launch?.cancel()
             stopping = Task {
                 defer { stopping = nil }
-                await finishStop()
+                await finishStop(expectedLeaseId: expectedLeaseId)
             }
         }
         await stopping?.value
         await pending?.value
         if !active && activeRequests.isEmpty && connection == nil {
-            releaseWorkLeaseIfHeld()
+            releaseWorkLeaseIfHeld(expectedLeaseId: expectedLeaseId)
         }
     }
 
     /// Stops Colony worker and returns `true` ONLY when every active inference request, WebSocket,
     /// and any legacy child process have cleanly terminated and the MemoryGovernor lease is released.
     public func stopAndConfirm(reason: String? = nil, expectedLeaseId: UInt64? = nil) async -> Bool {
-        await stop(reason: reason)
+        if let expectedLeaseId, activeWorkLeaseId != expectedLeaseId {
+            return true
+        }
+        await stop(reason: reason, expectedLeaseId: expectedLeaseId)
         if let legacy = legacyProcess, parts.isAlive(legacy) { return false }
         if !active && activeRequests.isEmpty && connection == nil {
             releaseWorkLeaseIfHeld(expectedLeaseId: expectedLeaseId)
@@ -602,7 +649,7 @@ public final class ColonyWorker {
         return false
     }
 
-    private func finishStop() async {
+    private func finishStop(expectedLeaseId: UInt64? = nil) async {
         await launch?.value
         if let legacy = legacyProcess {
             await parts.stop(legacy, .seconds(3))
@@ -619,7 +666,7 @@ public final class ColonyWorker {
             try? await conn.send(withdraw)
         }
         await teardownConnectionAndDrainRequests()
-        releaseWorkLeaseIfHeld()
+        releaseWorkLeaseIfHeld(expectedLeaseId: expectedLeaseId)
         phase = .stopped
         record("Worker stopped.")
     }
@@ -715,6 +762,8 @@ public final class ColonyWorker {
 
         session?.share = nil
         phase = .retrying
+        reconnectAttempts += 1
+        message = "\(reason) (attempt \(reconnectAttempts))"
         record(reason)
         let delay = backoffSeconds
         backoffSeconds = min(backoffSeconds * 2, 60)
@@ -827,16 +876,22 @@ public final class ColonyWorker {
         case "welcome":
             guard let session else { return }
             backoffSeconds = 1
+            reconnectAttempts = 0
+            let acceptedPresent = frame["accepted"] != nil
             let accepted = frame["accepted"] as? [String] ?? []
             let rejected = frame["rejected"] as? [String] ?? []
             let bps = frame["workerShareBps"] as? Int ?? 0
             prices = ((frame["prices"] as? [String: Any]) ?? [:]).compactMapValues(ColonyServicePrice.init)
             if let pins = frame["models"] as? [String: String] {
+                lastProbedPool = ColonyPlan.normalizedPoolURL(session.plan.pool)
                 poolOffers = ColonyOffer.offers(from: pins)
             }
             let servicePrice = prices[session.plan.service]
             poolIsFreePool = servicePrice.map { !$0.isChargeable } ?? false
-            if !userPaused && (rejected.contains(session.plan.service) || (!accepted.isEmpty && !accepted.contains(session.plan.service))) {
+            let refusedExplicitly = rejected.contains(session.plan.service)
+                || (!accepted.isEmpty && !accepted.contains(session.plan.service))
+                || (acceptedPresent && accepted.isEmpty)
+            if !userPaused && refusedExplicitly {
                 await stop(reason: "Pool declined \(session.plan.service). Confirm the service name, model revision, and free request limit.")
                 return
             }
@@ -995,6 +1050,7 @@ public final class ColonyWorker {
         }
 
         var checkMaxTokens: Int?
+        var admittedKind: String = "paid"
         if let nonChannel = gate.admitNonChannel(
             buyer: sealed.buyer, channel: sealed.channel, poolCheck: isCheck,
             bodyBytes: sealed.bodyBytes, price: prices[sealed.model], freePerHour: session.plan.freePerHour
@@ -1002,8 +1058,7 @@ public final class ColonyWorker {
             switch nonChannel {
             case .check(let maxTok):
                 checkMaxTokens = maxTok
-                self.session?.checks += 1
-                record("Serving encrypted pool check.")
+                admittedKind = "check"
             case .free:
                 guard let binding = sealed.bindingHex, let exp = sealed.expires else {
                     await failReq("Free requests must be signed by the buyer"); return
@@ -1012,11 +1067,11 @@ public final class ColonyWorker {
                     await failReq(dup); return
                 }
                 gate.recordFreeAccepted()
-                self.session?.free += 1
-                record("Serving encrypted free request.")
+                admittedKind = "free"
             case .refused(let reason):
                 await failReq(reason); return
             case .full:
+                admittedKind = "free"
                 break
             }
         } else {
@@ -1034,6 +1089,10 @@ public final class ColonyWorker {
             do {
                 if trustedChannels == nil || trustedChainId == nil {
                     let cid = try await chain.chainId()
+                    let explicitDevnetOverride = !session.plan.trimmedCustomRPC.isEmpty && !session.plan.trimmedChannelsOverride.isEmpty
+                    if !explicitDevnetOverride && cid != session.plan.chain.defaultChainId {
+                        await failReq("RPC chain \(cid) does not match selected network \(session.plan.chain.rawValue) (\(session.plan.chain.defaultChainId))"); return
+                    }
                     guard let chAddr = ColonyContractConfig.trustedChannels(chainId: cid, override: session.plan.channelsOverride) else {
                         await failReq("No trusted AntseedChannels contract for chain \(cid)"); return
                     }
@@ -1093,8 +1152,6 @@ public final class ColonyWorker {
                     await failReq(dup); return
                 }
                 owed = (channel, price)
-                self.session?.metered += 1
-                record("Serving encrypted paid channel request.")
             } catch {
                 await failReq("On-chain channel check failed: \(error.localizedDescription)"); return
             }
@@ -1110,6 +1167,17 @@ public final class ColonyWorker {
         }
         guard var inner = try? JSONSerialization.jsonObject(with: opened.body) as? [String: Any] else {
             await failReq("Decrypted request is not a JSON object"); return
+        }
+        switch admittedKind {
+        case "check":
+            self.session?.checks += 1
+            record("Serving encrypted pool check.")
+        case "free":
+            self.session?.free += 1
+            record("Serving encrypted free request.")
+        default:
+            self.session?.metered += 1
+            record("Serving encrypted paid channel request.")
         }
         let stream = inner["stream"] as? Bool ?? false
         inner["model"] = session.model.model
@@ -1203,7 +1271,13 @@ public final class ColonyWorker {
 
         if let conn = connection, phase == .sharing || phase == .paused || phase == .waiting {
             let gen = connectionGeneration
-            Task { _ = await self.send(["t": "stats-request", "id": UUID().uuidString], on: conn, generation: gen) }
+            Task { [weak self] in
+                guard let self else { return }
+                let sent = await self.send(["t": "stats-request", "id": UUID().uuidString], on: conn, generation: gen)
+                if !sent && self.connectionGeneration == gen {
+                    self.estimateProblem = "Could not request pool report over the current connection."
+                }
+            }
             return
         }
 
@@ -1266,8 +1340,7 @@ public final class ColonyWorker {
     /// for verified AntseedColonyPool contracts. Revalidates posture, pool identity, and V3 binding before signing.
     public func generatePayoutLink(wallet rawWallet: String) async {
         let wallet = rawWallet.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard wallet.wholeMatch(of: /0x[A-Fa-f0-9]{40}/) != nil,
-              wallet.lowercased() != "0x" + String(repeating: "0", count: 40) else {
+        guard ColonyPlan.isValidEthereumAddress(wallet) else {
             payoutLinkError = "Enter a valid non-zero 0x wallet address."
             return
         }

@@ -3,7 +3,12 @@ import SwiftUI
 
 /// Selling inference: list a local model on Antseed, free or paid, and run Antseed's seller.
 struct AntseedServeSection: View {
-    let mode: AntseedMode; let confirm: (AntseedConfirm) -> Void
+    let mode: AntseedMode
+    let openModels: () -> Void
+    let openColony: () -> Void
+    let openUse: () -> Void
+    let openAnts: () -> Void
+    let confirm: (AntseedConfirm) -> Void
     @State private var modelID: String?; @State private var payments: Bool?; @State private var input = "0"; @State private var output = "0"
     @State private var listLimit = 20; @State private var otherLimit = 20; @State private var healthLimit = 20
     private var saving: Bool { mode.sellerUpdate != nil }
@@ -30,18 +35,34 @@ struct AntseedServeSection: View {
     }
 
     var body: some View {
+        AntseedActionGuideSection(steps: AntseedActionGraph.serveSteps(mode: mode, paid: paid, nothingListed: nothingListed)) { intent in
+            switch intent {
+            case .openLocalModels: openModels()
+            case .refreshLocalModels: Task { await mode.recheck() }
+            case .switchToColony: openColony()
+            case .switchToUse: openUse()
+            case .switchToAnts: openAnts()
+            case .stopRestoredSeller: Task { await mode.stop(.seller) }
+            case .copyWalletAddress:
+                if case .ready(let addr) = mode.wallet { _ = Clipboard.copy(addr) }
+            default: break
+            }
+        }
         Section("Model") {
             if mode.localModels.isEmpty {
                 AntseedAdaptiveRow {
                     Text("No local models found. Start Ollama, LM Studio, llama-server, mlx-serve, Basalt Mac or TensorFold, then Refresh.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } trailing: {
-                    Button("Refresh") { Task { await mode.recheck() } }.controlSize(.small).fixedSize()
+                    TMFlowLayout(spacing: 8) {
+                        Button("Open Models", action: openModels).controlSize(.small).fixedSize()
+                        Button("Refresh") { Task { await mode.recheck() } }.controlSize(.small).fixedSize()
+                    }
                 }
             } else {
                 Picker("Model", selection: $modelID) {
                     Text("Choose").tag(String?.none)
-                    ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").tag(Optional($0.id)) }
+                    ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").lineLimit(1).truncationMode(.middle).tag(Optional($0.id)) }
                 }.disabled(saving)
                 if let chosen {
                     Text(verbatim: "\(chosen.model) · \(chosen.baseURL)").font(.callout).textSelection(.enabled)
@@ -49,8 +70,13 @@ struct AntseedServeSection: View {
                 }
             }
             if mode.restoredSeller {
-                Text("Payment mode unknown. Stop the restored seller before choosing how to charge.")
-                    .fixedSize(horizontal: false, vertical: true)
+                AntseedAdaptiveRow {
+                    Text("Payment mode unknown. Stop the restored seller before choosing how to charge.")
+                        .fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button("Stop Restored Seller", role: .destructive) { Task { await mode.stop(.seller) } }
+                        .controlSize(.small).fixedSize().disabled(mode.seller == .stopping)
+                }
             } else {
                 Picker("Payments", selection: Binding(get: { paid }, set: { payments = $0 })) { Text("Off").tag(false); Text("On").tag(true) }.pickerStyle(.segmented).disabled(saving || mode.servingActive)
             }
@@ -136,7 +162,7 @@ struct AntseedServeSection: View {
             }
             if let status = mode.sellerStatus, mode.seller == .on || mode.seller == .outside {
                 let rawState = status.state?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                LabeledContent("State") { Text(verbatim: rawState.isEmpty ? "—" : rawState.replacingOccurrences(of: "_", with: " ").capitalized) }
+                AntseedKeyValueRow(title: "State", value: rawState.isEmpty ? "—" : rawState.replacingOccurrences(of: "_", with: " ").capitalized)
                 LabeledContent("Peers") { Text(verbatim: status.peerCount?.formatted() ?? "—").monospacedDigit() }
                 LabeledContent("Earned today") { Text(verbatim: status.earningsToday.flatMap(Double.init).map(AntseedFormat.usd) ?? "—").monospacedDigit() }
                 LabeledContent("Tokens today") { Text(verbatim: status.tokensToday?.formatted() ?? "—").monospacedDigit() }

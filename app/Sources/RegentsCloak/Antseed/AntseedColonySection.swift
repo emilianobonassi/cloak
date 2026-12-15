@@ -71,7 +71,8 @@ struct AntseedColonySection: View {
                 if let leaseBytes = worker.activeLeaseBytes {
                     AntseedKeyValueRow(
                         title: "Memory lease",
-                        value: "\(ColonyMemorySizing.formattedGiB(leaseBytes)) reserved (Memory Governor)"
+                        value: "\(ColonyMemorySizing.formattedGiB(leaseBytes)) reserved (Memory Governor)",
+                        allowTruncation: false
                     ).monospacedDigit()
                 }
                 if !mode.localModels.contains(session.model) {
@@ -80,19 +81,33 @@ struct AntseedColonySection: View {
                 if let share = session.share?.trimmingCharacters(in: .whitespacesAndNewlines), !share.isEmpty,
                    worker.phase == .sharing || worker.phase == .paused {
                     let pct = Double(share).flatMap { $0.isFinite ? min(max($0, 0), 100).formatted(.number.precision(.fractionLength(0...2))) : nil } ?? share
-                    AntseedKeyValueRow(title: "Worker share", value: "\(pct)% reported by pool").monospacedDigit()
+                    AntseedKeyValueRow(title: "Worker share", value: "\(pct)% reported by pool", allowTruncation: false).monospacedDigit()
                 }
                 if let prot = worker.protection { note(prot.summary) }
                 if worker.phase == .retrying { note("Reconnecting to pool. Stop to edit pool settings.") }
             }
             diagnosticsRow
-        }.onDisappear { chatHandoff?.cancel() }
+        }
+        .onDisappear { chatHandoff?.cancel() }
+        .onChange(of: worker.plan.trimmedPool) { worker.clearStalePoolProbeIfNeeded() }
+
+        if !worker.active {
+            AntseedActionGuideSection(
+                steps: AntseedActionGraph.colonySteps(
+                    worker: worker,
+                    localModels: mode.localModels,
+                    chosenModel: chosen,
+                    chatModel: chat
+                ),
+                onIntent: handleColonyIntent
+            )
+        }
 
         if let issue = worker.installation {
             Section("Built-in worker identity") {
                 LabeledContent("Status") {
                     TMFlowLayout(spacing: 8) {
-                        StatusPill(issue.words, .attention)
+                        CalmStatusLabel(issue.words, .attention)
                         Button("Retry") { Task { await worker.checkInstallation() } }
                             .disabled(worker.checking).fixedSize().accessibilityIdentifier("colony.check")
                     }
@@ -214,7 +229,7 @@ struct AntseedColonySection: View {
                     TMFlowLayout(spacing: 6) {
                         Text("Models accepted by pool (\(worker.poolOffers.count.formatted()))")
                             .font(.subheadline.weight(.medium)).monospacedDigit()
-                        if worker.poolIsFreePool { StatusPill("Free pool", .ready) }
+                        if worker.poolIsFreePool { CalmStatusLabel("Free pool", .ready) }
                     }
                     TMFlowLayout(spacing: 6) {
                         ForEach(visibleOffers) { offer in
@@ -228,6 +243,7 @@ struct AntseedColonySection: View {
                                     Text(verbatim: "\(offer.service)\(hint)")
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                        .frame(maxWidth: 220, alignment: .leading)
                                         .environment(\.layoutDirection, .leftToRight)
                                 } icon: {
                                     Image(systemName: selected ? "checkmark.circle.fill" : (fits ? "cpu" : "exclamationmark.triangle"))
@@ -302,7 +318,7 @@ struct AntseedColonySection: View {
                 Picker("Model", selection: $worker.plan.modelID) {
                     Text("Choose").tag("")
                     if !worker.plan.modelID.isEmpty && chosen == nil { Text("Unavailable").tag(worker.plan.modelID) }
-                    ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").tag($0.id) }
+                    ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").lineLimit(1).truncationMode(.middle).tag($0.id) }
                 }.accessibilityIdentifier("colony.model")
             } else {
                 note("Start a chat model in Cloak’s local mlx-serve / llama-server, Ollama, LM Studio, Basalt Mac, or TensorFold, then refresh.")
@@ -397,14 +413,14 @@ struct AntseedColonySection: View {
                     }
                 }
                 if let report = worker.estimate {
-                    AntseedKeyValueRow(title: "Today", value: "\(AntseedFormat.groupDecimalString(report.today)) USDC", ltr: true).monospacedDigit()
-                    AntseedKeyValueRow(title: "7 days", value: "\(AntseedFormat.groupDecimalString(report.week)) USDC", ltr: true).monospacedDigit()
-                    AntseedKeyValueRow(title: "All time", value: "\(AntseedFormat.groupDecimalString(report.total)) USDC", ltr: true).monospacedDigit()
-                    AntseedKeyValueRow(title: "Total requests", value: report.requests.formatted(), ltr: true).monospacedDigit()
+                    AntseedKeyValueRow(title: "Today", value: "\(AntseedFormat.groupDecimalString(report.today)) USDC", ltr: true, allowTruncation: false).monospacedDigit()
+                    AntseedKeyValueRow(title: "7 days", value: "\(AntseedFormat.groupDecimalString(report.week)) USDC", ltr: true, allowTruncation: false).monospacedDigit()
+                    AntseedKeyValueRow(title: "All time", value: "\(AntseedFormat.groupDecimalString(report.total)) USDC", ltr: true, allowTruncation: false).monospacedDigit()
+                    AntseedKeyValueRow(title: "Total requests", value: report.requests.formatted(), ltr: true, allowTruncation: false).monospacedDigit()
                     if report.outputTokens > 0 {
-                        AntseedKeyValueRow(title: "Output tokens", value: report.outputTokens.formatted(), ltr: true).monospacedDigit()
+                        AntseedKeyValueRow(title: "Output tokens", value: report.outputTokens.formatted(), ltr: true, allowTruncation: false).monospacedDigit()
                     }
-                    AntseedKeyValueRow(title: "Last report", value: AntseedFormat.timestamp(report.readAt, seconds: true)).monospacedDigit()
+                    AntseedKeyValueRow(title: "Last report", value: AntseedFormat.timestamp(report.readAt, seconds: true), allowTruncation: false).monospacedDigit()
                 }
                 if let issue = worker.estimateProblem { note(issue, warning: true) }
                 if worker.reading {
@@ -429,7 +445,10 @@ struct AntseedColonySection: View {
     }
 
     private var payoutSection: some View {
-        Section("Payout wallet link") {
+        let trimmedPayout = payoutWalletInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payoutValid = ColonyPlan.isValidEthereumAddress(trimmedPayout)
+        let antseedWalletAddr: String? = if case .ready(let addr) = mode.wallet { addr } else { nil }
+        return Section("Payout wallet link") {
             if let linked = worker.linkedPayoutWallet {
                 AntseedAdaptiveRow {
                     Text("Linked payout wallet")
@@ -443,15 +462,14 @@ struct AntseedColonySection: View {
             }
             TextField("Payout wallet (0x…)", text: $payoutWalletInput, prompt: Text("0x…"))
                 .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    signPayoutButton
-                    if let link = worker.pendingPayoutLink { CopyButton("Copy antseed-link Code", text: link.code) }
-                    Spacer()
-                }
-                TMFlowLayout(spacing: 8) {
-                    signPayoutButton
-                    if let link = worker.pendingPayoutLink { CopyButton("Copy antseed-link Code", text: link.code) }
+            if !trimmedPayout.isEmpty && !payoutValid {
+                note("Enter a valid non-zero 40-character 0x Ethereum address.", warning: true)
+            }
+            TMFlowLayout(spacing: 8) {
+                signPayoutButton(valid: payoutValid)
+                if let antseedWalletAddr, trimmedPayout.lowercased() != antseedWalletAddr.lowercased() {
+                    Button("Use Antseed Wallet") { payoutWalletInput = antseedWalletAddr }
+                        .controlSize(.small).fixedSize()
                 }
             }
             if let err = worker.payoutLinkError { note(err, warning: true) }
@@ -477,12 +495,31 @@ struct AntseedColonySection: View {
         }
     }
 
-    private var signPayoutButton: some View {
+    private func signPayoutButton(valid: Bool) -> some View {
         Button(worker.linkingPayout ? "Signing…" : "Sign Link Code") {
             Task { await worker.generatePayoutLink(wallet: payoutWalletInput) }
         }
-        .disabled(worker.linkingPayout || payoutWalletInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .disabled(worker.linkingPayout || !valid)
         .fixedSize().accessibilityIdentifier("colony.linkPayout")
+    }
+
+    private func handleColonyIntent(_ intent: AntseedActionIntent) {
+        switch intent {
+        case .importColonyJoin: openJoinFilePanel()
+        case .inspectColonyPool: worker.probePoolOffers()
+        case .setColonyFreeLimit: worker.plan.freePerHour = max(worker.plan.freePerHour, 120)
+        case .openLocalModels: openModels()
+        case .refreshLocalModels:
+            guard !refreshing else { return }
+            refreshing = true
+            Task { await mode.refreshModels(); refreshing = false }
+        case .useChatModel:
+            if let chat { worker.plan.modelID = chat.id }
+        case .recheckExternalColony: worker.refreshEnvironmentDiagnostics(model: chosen)
+        case .startColony:
+            if let chosen { worker.start(model: chosen) }
+        default: break
+        }
     }
 
     private var hostReadinessRow: some View {
@@ -499,11 +536,21 @@ struct AntseedColonySection: View {
             Text("Mac readiness")
         } trailing: {
             TMFlowLayout(spacing: 6) {
-                StatusPill(powerText, cond.onBattery ? .attention : .ready)
-                StatusPill(thermalText, cond.thermalSeriousOrCritical ? .attention : .ready)
-                if cond.lowPowerMode { StatusPill("Low power mode", .attention) }
-                if !cond.ramHeadroomSufficient { StatusPill("Low RAM", .blocked) }
-                StatusPill("Lease \(ColonyMemorySizing.formattedGiB(plannedLease))", hasWarning ? .attention : .off)
+                CalmStatusLabel(powerText, cond.onBattery ? .attention : .ready)
+                Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                CalmStatusLabel(thermalText, cond.thermalSeriousOrCritical ? .attention : .ready)
+                if cond.lowPowerMode {
+                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    CalmStatusLabel("Low power mode", .attention)
+                }
+                if !cond.ramHeadroomSufficient {
+                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    CalmStatusLabel("Low RAM", .blocked)
+                }
+                Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                Text(verbatim: "Lease \(ColonyMemorySizing.formattedGiB(plannedLease))")
+                    .font(.caption).monospacedDigit()
+                    .foregroundStyle(hasWarning ? Color.orange : Color.secondary)
             }
         }
     }

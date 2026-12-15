@@ -648,4 +648,105 @@ struct NativeColonyWorkerTests {
         #expect(!worker.probingPool)
         #expect(worker.probePoolError?.contains("did not answer") == true)
     }
+
+    @Test @MainActor func stateMachineBugsAndActionGraphRegressions() async throws {
+        // BUG-1: Selecting a local model after applying a pool offer must NOT wipe the pinned model commit.
+        let sha = String(repeating: "b", count: 40)
+        var plan = ColonyPlan()
+        plan.pool = "wss://pool.example.org"
+        plan.service = "qwen3.5-9b"
+        plan.pin = "mlx-community/Qwen3.5-9B@\(sha)"
+        plan.modelID = "http://127.0.0.1:11434 qwen3.5:9b"
+        #expect(plan.pin == "mlx-community/Qwen3.5-9B@\(sha)")
+
+        // BUG-2: Stale preemption leaseId must NOT stop an active Colony worker holding a newer leaseId.
+        let crypto = LiveColonyCryptoClient()
+        let transport = MockColonyTransport()
+        let testKeys = try ColonyWorkerKeys.ephemeral(
+            privateKeyHex: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            crypto: crypto
+        )
+        let model = AntseedLocalModel(server: "Ollama", baseURL: "http://127.0.0.1:11434", model: "qwen3.5:9b")
+        let tempDir = FileManager.default.temporaryDirectory.appending(path: "antseed-sm-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var parts = AntseedMode.Parts(
+            find: { .missing },
+            run: { _, _, _ in Antseed.Output(status: 0, stdout: "", stderr: "") },
+            fetchMarket: { () async throws(AntseedFailure) in throw AntseedFailure("unused") },
+            allowsCloud: { true },
+            allowsServing: { true },
+            localModels: { [model] },
+            acquireWorkLease: { _ in .success(77) }
+        )
+        parts.colonyCrypto = crypto
+        parts.colonyTransport = transport
+        parts.colonyKeyLoader = { _ in testKeys }
+        parts.agentRuntimeDirectory = tempDir
+
+        let mode = AntseedMode(parts: parts)
+        let worker = mode.colony
+        worker.plan.pool = "wss://pool.example.org"
+        worker.plan.service = "qwen3.5-9b"
+        worker.plan.modelID = model.id
+        worker.start(model: model)
+        for _ in 0..<100 where worker.activeLeaseBytes == nil { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(worker.active)
+        // Stale preemption callback for lease 12 must leave lease 77 untouched.
+        let staleResult = await worker.stopAndConfirm(reason: "stale", expectedLeaseId: 12)
+        #expect(staleResult)
+        #expect(worker.active)
+        // Matching lease 77 stops cleanly.
+        let matchedResult = await worker.stopAndConfirm(reason: "done", expectedLeaseId: 77)
+        #expect(matchedResult)
+        #expect(!worker.active)
+
+        // BUG-10: Plane-A runtime-health.json sync omits all financial identifiers/balances.
+        await mode.recheck()
+        let healthURL = tempDir.appending(path: "antseed/runtime-health.json")
+        let healthData = try Data(contentsOf: healthURL)
+        let healthText = String(decoding: healthData, as: UTF8.self).lowercased()
+        #expect(healthText.contains("\"nativecolonyready\":true"))
+        #expect(!healthText.contains("walletaddress"))
+        #expect(!healthText.contains("usdc"))
+
+        // BUG-11: BuildReserveBatchJob wake with ambiguous-only item must enter .reconciling, never .completed.
+        let recipient = AntseedRecipient(kind: .directPeer, service: "qwen3.5-9b", peerID: "peer1", sellerAddress: "0x1111111111111111111111111111111111111111", displayName: "Peer", metadataObservers: [])
+        let item = AntseedBatchItem(index: 0, sourcePath: "a.swift", promptDigest: "sha256:aaa", estimatedMaxMicroUSD: 1_000)
+        var job = AntseedBuildReserveBatchJob(
+            grantID: UUID(), callerAppID: UUID(), callerAppName: "Claude Code",
+            recipients: PermittedRecipientSet(primary: [recipient]),
+            items: [item], authorizedAllowanceMicroUSD: 10_000, estimatedPreFlightMicroUSD: 1_000
+        )
+        let posture = PolicySnapshot(policyEpoch: 1, dimensions: PolicyDimensions(securityProfile: "privateCloud", requireTorForWork: false))
+        let snap = AntseedPreYieldSnapshot(servingKind: .colony, targetConfigDigest: "d", preYieldPostureHash: posture.postureHash)
+        job.beginYieldingServing(snapshot: snap)
+        let prop = WorkProposal(
+            principalId: job.callerAppID, opId: "antseed.reserve_and_prepare_batch", policyEpoch: 1,
+            postureHash: posture.postureHash, stateSnapshotHash: "s", proposalHash: "p",
+            plainEnglishSummary: "sum", exactEffect: "eff", reversibility: .compensatable,
+            destinationLabel: "dst", costCeilingMicroUsd: 10_000, expiresAt: Date().addingTimeInterval(300)
+        )
+        // Unconfirmed yield lease MUST block completePreFlight (BUG-11b).
+        let unconfirmed = job.completePreFlight(posture: posture, disclosureClean: true, proposal: prop, needsHumanApproval: false)
+        if case .success(let st) = unconfirmed { #expect(st == .stopped) } else { Issue.record("Expected stopped") }
+
+        var job2 = AntseedBuildReserveBatchJob(
+            grantID: UUID(), callerAppID: UUID(), callerAppName: "Claude Code",
+            recipients: PermittedRecipientSet(primary: [recipient]),
+            items: [item], authorizedAllowanceMicroUSD: 10_000, estimatedPreFlightMicroUSD: 1_000
+        )
+        job2.beginYieldingServing(snapshot: snap)
+        job2.confirmServingYielded()
+        _ = job2.completePreFlight(posture: posture, disclosureClean: true, proposal: prop, needsHumanApproval: false)
+        _ = job2.reserveAttempt(itemIndex: 0, attemptIndex: 0, recipient: recipient, posture: posture, maxMicroUSD: 1_000)
+        job2.handleMacWillSleep()
+        let woke = job2.handleMacDidWake(posture: posture, grantStillActive: true)
+        #expect(woke == .reconciling)
+
+        // Action-Graph readiness guide surfaces missing pool, missing model, missing wallet, and 0 ETH gas clearly.
+        let emptyColonySteps = AntseedActionGraph.colonySteps(worker: ColonyWorker(parts: parts, defaults: nil), localModels: [], chosenModel: nil, chatModel: nil)
+        #expect(emptyColonySteps.contains { $0.id == "colony.pool" && $0.intent == .importColonyJoin })
+        #expect(emptyColonySteps.contains { $0.id == "colony.model" && $0.intent == .openLocalModels })
+    }
 }

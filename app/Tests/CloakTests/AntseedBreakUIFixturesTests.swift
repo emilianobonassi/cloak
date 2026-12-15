@@ -168,5 +168,11 @@ struct AntseedBreakUIFixturesTests {
         #expect(!clean.contains("0x71C7656EC7ab88b098defB751B7401B5f6d8976F"))
         #expect(!clean.contains("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"))
         #expect(!clean.contains("antseed-link:eyJ2"))
+
+        // Payout Ethereum address live validator rejects zero/malformed addresses
+        #expect(ColonyPlan.isValidEthereumAddress("0x71C7656EC7ab88b098defB751B7401B5f6d8976F"))
+        #expect(!ColonyPlan.isValidEthereumAddress("0x0000000000000000000000000000000000000000"))
+        #expect(!ColonyPlan.isValidEthereumAddress("0x1234"))
+        #expect(!ColonyPlan.isValidEthereumAddress("not-an-address"))
     }
 }

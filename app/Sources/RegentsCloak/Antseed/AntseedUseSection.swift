@@ -7,6 +7,8 @@ struct AntseedUseSection: View {
     let settings: AppSettings
     @Binding var selection: AntseedMarket.Offering.Key?
     let back: () -> Void
+    let browseFree: () -> Void
+    let openColony: () -> Void
     let refreshMarket: () -> Void
     let confirm: (AntseedConfirm) -> Void
     @State private var model = ""; @State private var prompt = ""; @State private var amount = ""
@@ -51,7 +53,7 @@ struct AntseedUseSection: View {
                 }.controlSize(.small)
             }
         }
-        if case .ready = mode.setup { buyer } else { AntseedSetupSection(mode: mode) }
+        if case .ready = mode.setup { buyer } else { AntseedSetupSection(mode: mode, openColony: openColony) }
     }
 
     @ViewBuilder private func review(_ offer: AntseedMarket.Offering) -> some View {
@@ -76,8 +78,16 @@ struct AntseedUseSection: View {
                 }
                 Button("Select in Try") { model = match.id; selection = nil }.fixedSize().disabled(asking)
             } else {
-                Text(running ? "This model hasn’t appeared in the buyer’s list." : "Start the buyer to check availability. No prompt will be sent.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                AntseedAdaptiveRow {
+                    Text(running ? "This model hasn’t appeared in the buyer’s list yet." : "Start the buyer to check availability. No prompt will be sent.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    if running {
+                        Button("Refresh Models") { Task { await mode.recheck() } }.controlSize(.small).fixedSize()
+                    } else if mode.buyer == .off || { if case .failed = mode.buyer { true } else { false } }() {
+                        Button("Start Buyer") { mode.startBuyer() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    }
+                }
             }
         } else {
             Text("Finish setup to check availability. Your comparison stays in Network.")
@@ -86,6 +96,17 @@ struct AntseedUseSection: View {
     }
 
     @ViewBuilder private var buyer: some View {
+        AntseedActionGuideSection(steps: AntseedActionGraph.useSteps(mode: mode)) { intent in
+            switch intent {
+            case .startBuyer: mode.startBuyer()
+            case .refreshBuyerModels, .checkCliSetup: Task { await mode.recheck() }
+            case .browseFreeOffers: browseFree()
+            case .browseNetwork: back()
+            case .refreshBalance: Task { await mode.refreshBalance() }
+            case .switchToColony: openColony()
+            default: break
+            }
+        }
         Section("Status") {
             AntseedProcessRow(mode: mode, role: .buyer, start: mode.startBuyer)
             if mode.buyer == .outside {
@@ -102,7 +123,18 @@ struct AntseedUseSection: View {
             AntseedLog(lines: mode.log[.buyer] ?? [])
         }
         if running { tryBox }
-        if let address { funds(address) }
+        if let address {
+            funds(address)
+        } else if mode.wallet == .missing {
+            Section("Add Funds") {
+                Text("Start the buyer above to create your Antseed Base wallet address. Once created, send at least $1 USDC on Base (or start with Free offers on Network).")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                TMFlowLayout(spacing: 8) {
+                    if !running { Button("Start Buyer to Create Wallet") { mode.startBuyer() }.buttonStyle(.cloakProminent).fixedSize() }
+                    Button("Browse Free Offers", action: browseFree).fixedSize()
+                }.controlSize(.small)
+            }
+        }
     }
 
     private var tryBox: some View {
@@ -110,13 +142,20 @@ struct AntseedUseSection: View {
             if mode.modelsUnavailable {
                 AntseedFailureRow(failure: AntseedFailure("Couldn’t read buyer models")) { Task { await mode.recheck() } }
             } else if mode.models.isEmpty {
-                Text("No models yet. Antseed is still finding sellers.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                AntseedAdaptiveRow {
+                    Text("No models yet. Antseed is still finding sellers.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    TMFlowLayout(spacing: 8) {
+                        Button("Refresh Models") { Task { await mode.recheck() } }.controlSize(.small).fixedSize()
+                        Button("Browse Network", action: back).controlSize(.small).fixedSize()
+                    }
+                }
             }
             if !mode.models.isEmpty {
                 Picker("Model", selection: $model) {
                     Text("Choose").tag("")
-                    ForEach(mode.models) { Text(verbatim: label($0)).tag($0.id) }
+                    ForEach(mode.models) { Text(verbatim: label($0)).lineLimit(1).truncationMode(.middle).tag($0.id) }
                 }
                 .disabled(asking || mode.modelsUnavailable)
                 if let chosen = mode.models.first(where: { $0.id == model }) {
@@ -195,7 +234,11 @@ struct AntseedUseSection: View {
                 }
             }
         } header: {
-            HStack { Text("Balance"); Spacer(); Button("Refresh") { Task { await mode.refreshBalance() } }.controlSize(.small).fixedSize() }
+            AntseedAdaptiveRow {
+                Text("Balance")
+            } trailing: {
+                Button("Refresh") { Task { await mode.refreshBalance() } }.controlSize(.small).fixedSize()
+            }
         }
         Section("Add Funds") {
             AntseedCopyable(text: address)

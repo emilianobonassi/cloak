@@ -89,6 +89,14 @@ pub struct AntseedOperationalHealthSnapshot {
     pub peer_count: Option<u32>,
     #[serde(default)]
     pub available_model_ids: Vec<String>,
+    #[serde(default)]
+    pub local_model_count: u32,
+    #[serde(default)]
+    pub colony_plan_ready: bool,
+    #[serde(default)]
+    pub external_colony_running: bool,
+    #[serde(default)]
+    pub colony_free_limit_needed: bool,
     #[serde(default = "default_yield_state")]
     pub serving_yield_state: String,
     #[serde(default)]
@@ -257,20 +265,15 @@ fn has_64_hex_private_key(lower: &str) -> bool {
 
 fn is_forbidden_posture_action(action: &str) -> bool {
     let lower = action.trim().to_ascii_lowercase().replace('-', "_");
-    FORBIDDEN_POSTURE_TOKENS.iter().any(|tok| lower.contains(tok))
+    FORBIDDEN_POSTURE_TOKENS
+        .iter()
+        .any(|tok| lower.contains(tok))
 }
 
 fn approval_stage_for_antseed_action(action: &str) -> ApprovalStage {
     match action {
-        "authorize_self"
-        | "buyer_withdraw"
-        | "stake"
-        | "extend"
-        | "max_lock"
-        | "claim_rewards"
-        | "withdraw"
-        | "colony_link_payout"
-        | "colony_start_paid" => ApprovalStage::ClaimOrFund,
+        "authorize_self" | "buyer_withdraw" | "stake" | "extend" | "max_lock" | "claim_rewards"
+        | "withdraw" | "colony_link_payout" | "colony_start_paid" => ApprovalStage::ClaimOrFund,
         "seller_register" => ApprovalStage::FinalPublish,
         _ => ApprovalStage::Execute,
     }
@@ -286,6 +289,109 @@ fn current_epoch_and_hash(
         return (snap.policy_epoch, snap.posture_hash);
     }
     (1, compute_posture_hash(profile, offline, 1))
+}
+
+fn load_effective_health(
+    data_dir: &Path,
+    journal: &AntseedAgentJournal,
+) -> AntseedOperationalHealthSnapshot {
+    let runtime_path = data_dir.join("antseed").join("runtime-health.json");
+    if let Ok(Some(live)) = read_bounded_json::<AntseedOperationalHealthSnapshot>(
+        &runtime_path,
+        DEFAULT_JOURNAL_MAX_BYTES,
+    ) {
+        return live;
+    }
+    journal.health.clone()
+}
+
+fn build_antseed_action_graph(
+    profile: SecurityProfile,
+    offline: bool,
+    tor_running: bool,
+    health: &AntseedOperationalHealthSnapshot,
+    has_market_cache: bool,
+    pending_proposals: usize,
+) -> Value {
+    let posture_block: Option<&'static str> = if offline {
+        Some("offline_session_enforced")
+    } else if profile == SecurityProfile::LocalOnly {
+        Some("local_only_profile")
+    } else if profile == SecurityProfile::AnonCloud {
+        Some("anon_only_profile")
+    } else {
+        None
+    };
+
+    let market_node = if offline {
+        json!({ "status": "blocked", "blockedBy": ["offline_session_enforced"], "ownerStep": "Turn off Offline Session in Cloak Settings to browse Antscan offers.", "agentNextAction": Value::Null })
+    } else if profile == SecurityProfile::LocalOnly {
+        json!({ "status": "blocked", "blockedBy": ["local_only_profile"], "ownerStep": "Choose Anon only (with Tor) or All modes in Cloak Settings.", "agentNextAction": Value::Null })
+    } else if profile == SecurityProfile::AnonCloud && !tor_running {
+        json!({ "status": "blocked", "blockedBy": ["tor_required_not_running"], "ownerStep": "Start Tor in Cloak to browse Antscan offers under Anon only.", "agentNextAction": Value::Null })
+    } else if !has_market_cache {
+        json!({ "status": "needs_refresh", "blockedBy": ["market_cache_empty"], "ownerStep": "Open Work → Antseed → Network in Cloak to refresh the Antscan offer snapshot.", "agentNextAction": "cloak_antseed_market_search" })
+    } else {
+        json!({ "status": "ready", "blockedBy": [], "ownerStep": Value::Null, "agentNextAction": "cloak_antseed_market_search" })
+    };
+
+    let buy_node = if let Some(pb) = posture_block {
+        json!({ "status": "blocked", "blockedBy": [pb], "ownerStep": "Choose All modes with Offline Session off in Cloak Settings.", "agentNextAction": Value::Null })
+    } else if !health.tool_installed {
+        json!({ "status": "blocked", "blockedBy": ["antseed_cli_missing"], "ownerStep": "Install @antseed/cli (Node.js 20+) from Work → Antseed → Use, or use built-in Colony without installing Node.js.", "agentNextAction": Value::Null })
+    } else if !matches!(health.buyer_state.as_str(), "on" | "outside") {
+        json!({ "status": "blocked", "blockedBy": ["buyer_not_running"], "ownerStep": "Start the Antseed buyer in Work → Antseed → Use (creates the local wallet on first start).", "agentNextAction": "cloak_antseed_propose_action(action=buyer_start)" })
+    } else if health.available_model_ids.is_empty() {
+        json!({ "status": "waiting", "blockedBy": ["no_buyer_models_discovered"], "ownerStep": "Wait for Antseed buyer peer discovery or refresh models in Work → Antseed → Use.", "agentNextAction": "cloak_antseed_health" })
+    } else {
+        json!({ "status": "ready", "blockedBy": [], "ownerStep": Value::Null, "agentNextAction": "route_via_door_antseed" })
+    };
+
+    let colony_node = if let Some(pb) = posture_block {
+        json!({ "status": "blocked", "blockedBy": [pb], "ownerStep": "Choose All modes with Offline Session off in Cloak Settings.", "agentNextAction": Value::Null })
+    } else if !health.native_colony_ready {
+        json!({ "status": "blocked", "blockedBy": ["colony_keychain_unavailable"], "ownerStep": "Unlock macOS Keychain and retry built-in Colony identity in Work → Antseed → Colony.", "agentNextAction": Value::Null })
+    } else if health.external_colony_running {
+        json!({ "status": "blocked", "blockedBy": ["external_colony_app_collision"], "ownerStep": "Quit the standalone Antseed Colony app from the menu bar before starting Cloak's built-in worker.", "agentNextAction": Value::Null })
+    } else if matches!(health.colony_phase.as_str(), "sharing") {
+        json!({ "status": "active", "blockedBy": [], "ownerStep": Value::Null, "agentNextAction": "cloak_antseed_propose_action(action=colony_pause)" })
+    } else if matches!(health.colony_phase.as_str(), "paused") {
+        json!({ "status": "paused", "blockedBy": [], "ownerStep": Value::Null, "agentNextAction": "cloak_antseed_propose_action(action=colony_resume)" })
+    } else if health.local_model_count == 0 {
+        json!({ "status": "blocked", "blockedBy": ["local_model_missing"], "ownerStep": "Download or start a local chat model (mlx-serve, llama-server, Ollama, or LM Studio) in Cloak Models.", "agentNextAction": Value::Null })
+    } else if !health.colony_plan_ready {
+        json!({ "status": "blocked", "blockedBy": ["colony_plan_incomplete"], "ownerStep": "Import a Colony Join (.command) file or enter pool wss:// address and service in Work → Antseed → Colony.", "agentNextAction": Value::Null })
+    } else if health.colony_free_limit_needed {
+        json!({ "status": "blocked", "blockedBy": ["colony_free_limit_zero"], "ownerStep": "Raise Free requests/hr above 0 in Work → Antseed → Colony for this Free pool.", "agentNextAction": Value::Null })
+    } else {
+        json!({ "status": "ready", "blockedBy": [], "ownerStep": Value::Null, "agentNextAction": "cloak_antseed_propose_action(action=colony_start_paid)" })
+    };
+
+    let seller_node = if let Some(pb) = posture_block {
+        json!({ "status": "blocked", "blockedBy": [pb], "ownerStep": "Choose All modes with Offline Session off in Cloak Settings.", "agentNextAction": Value::Null })
+    } else if !health.tool_installed {
+        json!({ "status": "blocked", "blockedBy": ["antseed_cli_missing"], "ownerStep": "Install @antseed/cli for direct P2P Serve, or use built-in Colony with zero CLI install.", "agentNextAction": Value::Null })
+    } else if matches!(health.seller_state.as_str(), "on" | "outside") {
+        json!({ "status": "active", "blockedBy": [], "ownerStep": Value::Null, "agentNextAction": Value::Null })
+    } else if health.local_model_count == 0 {
+        json!({ "status": "blocked", "blockedBy": ["local_model_missing"], "ownerStep": "Start a local model server, save a service in Work → Antseed → Serve, then start Seller.", "agentNextAction": Value::Null })
+    } else {
+        json!({ "status": "ready", "blockedBy": [], "ownerStep": Value::Null, "agentNextAction": "cloak_antseed_propose_action(action=seller_start)" })
+    };
+
+    let propose_node = if let Some(pb) = posture_block {
+        json!({ "status": "blocked", "blockedBy": [pb], "ownerStep": "Agents cannot change Cloak Security Profile or Offline Session; ask the owner to adjust Settings.", "agentNextAction": Value::Null })
+    } else {
+        json!({ "status": "ready", "blockedBy": [], "pendingProposalCount": pending_proposals, "ownerStep": Value::Null, "agentNextAction": "cloak_antseed_propose_action" })
+    };
+
+    json!({
+        "browseMarket": market_node,
+        "buyInference": buy_node,
+        "serveColony": colony_node,
+        "serveP2pSeller": seller_node,
+        "proposeOwnerAction": propose_node,
+    })
 }
 
 pub fn dispatch_antseed_mcp_tool(
@@ -314,11 +420,21 @@ pub fn dispatch_antseed_mcp_tool(
             let journal = OwnerOnlyJournal::<AntseedAgentJournal>::new(journal_path)
                 .load_read_only()
                 .map_err(|e| (500, "antseed_journal_error", e.to_string()))?;
+            let health = load_effective_health(data_dir, &journal);
             let pending_proposals = journal
                 .proposals
                 .iter()
                 .filter(|p| p.status == "pending")
                 .count();
+            let has_market_cache = data_dir.join("antseed").join("market-cache.json").is_file();
+            let action_graph = build_antseed_action_graph(
+                eff_profile,
+                ctx.offline_session_enforced,
+                tor_running,
+                &health,
+                has_market_cache,
+                pending_proposals,
+            );
             Ok(json!({
                 "domain": "antseed",
                 "plane": "planeA_operational_health",
@@ -327,8 +443,9 @@ pub fn dispatch_antseed_mcp_tool(
                 "offlineSessionEnforced": ctx.offline_session_enforced,
                 "egress": egress,
                 "buyerLoopbackUrl": "http://127.0.0.1:8377/v1",
-                "health": journal.health,
+                "health": health,
                 "pendingProposalCount": pending_proposals,
+                "actionGraph": action_graph,
                 "disclosures": {
                     "plaintextBoundary": "Antseed P2P buyer requests are decrypted and read by the serving peer; Cloak Privacy Shield scrubs secrets and PII before prompts leave your device.",
                     "colonyAttestation": "Native Colony workers use P-256 E2EE between buyer and worker so the pool routes ciphertext, while engineConfidential remains false (no GPU TEE attestation).",
@@ -364,7 +481,12 @@ pub fn dispatch_antseed_mcp_tool(
                         "Sensitive Antseed tokens or private keys are blocked from MCP search queries.".into(),
                     ));
                 }
-                let verdict = guard_untrusted_text(query, DEFAULT_GUARD_MAX_BYTES, &[], &[]);
+                let verdict = guard_untrusted_text(
+                    query,
+                    DEFAULT_GUARD_MAX_BYTES,
+                    &ctx.private_terms,
+                    &ctx.private_corpus,
+                );
                 if !verdict.allowed {
                     return Err((
                         400,
@@ -403,9 +525,11 @@ pub fn dispatch_antseed_mcp_tool(
                     })
                     .take(max_results)
                     .collect();
-                let ts = val
-                    .get("updatedAt")
-                    .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())));
+                let ts = val.get("updatedAt").and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                });
                 (filtered, ts, true)
             } else {
                 (Vec::new(), None, false)
@@ -430,8 +554,16 @@ pub fn dispatch_antseed_mcp_tool(
             let journal = OwnerOnlyJournal::<AntseedAgentJournal>::new(journal_path)
                 .load_read_only()
                 .map_err(|e| (500, "antseed_journal_error", e.to_string()))?;
-            let job_filter = args.get("jobId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-            let grant_filter = args.get("grantId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            let job_filter = args
+                .get("jobId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let grant_filter = args
+                .get("grantId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let jobs: Vec<Value> = journal
                 .jobs
                 .iter()
@@ -507,7 +639,8 @@ pub fn dispatch_antseed_mcp_tool(
                 return Err((
                     403,
                     "network_gate_blocked",
-                    "Antseed proposals require All modes (PrivateCloud) with Offline Session off.".into(),
+                    "Antseed proposals require All modes (PrivateCloud) with Offline Session off."
+                        .into(),
                 ));
             }
             let destination = args
@@ -543,7 +676,12 @@ pub fn dispatch_antseed_mcp_tool(
                     "Sensitive Antseed secrets, private pool URLs, or private keys are blocked from proposals.".into(),
                 ));
             }
-            let verdict = guard_untrusted_text(&serialized_check, DEFAULT_GUARD_MAX_BYTES, &[], &[]);
+            let verdict = guard_untrusted_text(
+                &serialized_check,
+                DEFAULT_GUARD_MAX_BYTES,
+                &ctx.private_terms,
+                &ctx.private_corpus,
+            );
             if !verdict.allowed {
                 return Err((
                     400,
@@ -643,7 +781,11 @@ pub fn dispatch_antseed_mcp_tool(
                 "note": "Staged in Cloak Proposals Inbox. Requires explicit owner review and Touch ID / OS authorization before execution."
             }))
         }
-        _ => Err((404, "unknown_tool", format!("Unknown Antseed MCP tool '{name}'."))),
+        _ => Err((
+            404,
+            "unknown_tool",
+            format!("Unknown Antseed MCP tool '{name}'."),
+        )),
     }
 }
 
@@ -655,7 +797,9 @@ pub fn collect_antseed_pending_proposals(
     now: DateTime<Utc>,
 ) -> Vec<PendingProposalItem> {
     let path = data_dir.join("antseed").join("journal.json");
-    let Ok(Some(journal)) = read_bounded_json::<AntseedAgentJournal>(&path, DEFAULT_JOURNAL_MAX_BYTES) else {
+    let Ok(Some(journal)) =
+        read_bounded_json::<AntseedAgentJournal>(&path, DEFAULT_JOURNAL_MAX_BYTES)
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -667,7 +811,8 @@ pub fn collect_antseed_pending_proposals(
         let expired = DateTime::parse_from_rfc3339(&prop.expires_at)
             .ok()
             .is_some_and(|exp| exp.with_timezone(&Utc) <= now);
-        let epoch_drifted = policy_epoch > 0 && prop.policy_epoch > 0 && prop.policy_epoch != policy_epoch;
+        let epoch_drifted =
+            policy_epoch > 0 && prop.policy_epoch > 0 && prop.policy_epoch != policy_epoch;
         let (status, stale_reason) = if expired {
             (
                 PendingProposalStatus::Stale,
@@ -681,7 +826,10 @@ pub fn collect_antseed_pending_proposals(
         } else if prop.status == "stale" || epoch_drifted {
             (
                 PendingProposalStatus::Stale,
-                Some("Security posture changed after rehearsal — re-propose before approving.".into()),
+                Some(
+                    "Security posture changed after rehearsal — re-propose before approving."
+                        .into(),
+                ),
             )
         } else {
             (PendingProposalStatus::Pending, None)
@@ -699,7 +847,10 @@ pub fn collect_antseed_pending_proposals(
                 prop.title
             },
             exact_effect: if prop.exact_effect.trim().is_empty() {
-                format!("Execute Antseed '{}' against {}.", prop.action, prop.destination)
+                format!(
+                    "Execute Antseed '{}' against {}.",
+                    prop.action, prop.destination
+                )
             } else {
                 prop.exact_effect
             },
@@ -728,8 +879,10 @@ mod tests {
             is_remote: false,
             security_profile: Some(profile),
             offline_session_enforced: offline,
+            require_tor: None,
             tor_socks_port: tor.then_some(9050),
             tor_socks_unix_path: None,
+            private_terms: Vec::new(),
             private_corpus: Vec::new(),
         }
     }
@@ -749,7 +902,12 @@ mod tests {
         assert!(!text.contains("usdcbalance"));
         assert!(!text.contains("ethgas"));
 
-        for forbidden in ["set_security_profile", "toggle_offline", "disable_tor", "modify_security_posture"] {
+        for forbidden in [
+            "set_security_profile",
+            "toggle_offline",
+            "disable_tor",
+            "modify_security_posture",
+        ] {
             let err = dispatch_antseed_mcp_tool(
                 dir.path(),
                 "cloak_antseed_propose_action",
@@ -788,10 +946,20 @@ mod tests {
         assert_eq!(staged["approvalBindingV3"]["stage"], "claimOrFund");
 
         let inbox = collect_pending_proposals(dir.path(), SecurityProfile::PrivateCloud, false, 1);
-        assert!(inbox.items.iter().any(|i| i.domain_id == "antseed" && i.status == PendingProposalStatus::Pending));
+        assert!(
+            inbox
+                .items
+                .iter()
+                .any(|i| i.domain_id == "antseed" && i.status == PendingProposalStatus::Pending)
+        );
 
-        let blocked_inbox = collect_pending_proposals(dir.path(), SecurityProfile::LocalOnly, false, 1);
-        let item = blocked_inbox.items.iter().find(|i| i.domain_id == "antseed").unwrap();
+        let blocked_inbox =
+            collect_pending_proposals(dir.path(), SecurityProfile::LocalOnly, false, 1);
+        let item = blocked_inbox
+            .items
+            .iter()
+            .find(|i| i.domain_id == "antseed")
+            .unwrap();
         assert_eq!(item.status, PendingProposalStatus::Stale);
     }
 
@@ -819,5 +987,94 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(secret_err.1, "disclosure_guard_blocked");
+    }
+
+    #[test]
+    fn runtime_health_overlay_drives_action_graph_without_financial_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let antseed_dir = dir.path().join("antseed");
+        std::fs::create_dir_all(&antseed_dir).unwrap();
+        std::fs::write(
+            antseed_dir.join("runtime-health.json"),
+            serde_json::to_vec(&json!({
+                "toolInstalled": false,
+                "nativeColonyReady": true,
+                "buyerState": "off",
+                "sellerState": "off",
+                "colonyPhase": "idle",
+                "availableModelIds": [],
+                "localModelCount": 0,
+                "colonyPlanReady": false,
+                "externalColonyRunning": true,
+                "colonyFreeLimitNeeded": false,
+                "servingYieldState": "inactive",
+                "activeDeviceReservation": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res = dispatch_antseed_mcp_tool(
+            dir.path(),
+            "cloak_antseed_health",
+            &json!({}),
+            &ctx(SecurityProfile::PrivateCloud, false, false),
+        )
+        .unwrap();
+        assert_eq!(res["actionGraph"]["buyInference"]["status"], "blocked");
+        assert_eq!(
+            res["actionGraph"]["buyInference"]["blockedBy"][0],
+            "antseed_cli_missing"
+        );
+        assert_eq!(res["actionGraph"]["serveColony"]["status"], "blocked");
+        assert_eq!(
+            res["actionGraph"]["serveColony"]["blockedBy"][0],
+            "external_colony_app_collision"
+        );
+        assert_eq!(
+            res["actionGraph"]["browseMarket"]["status"],
+            "needs_refresh"
+        );
+
+        // Now mark CLI + buyer + models + market cache ready and verify actionGraph flips to ready.
+        std::fs::write(
+            antseed_dir.join("runtime-health.json"),
+            serde_json::to_vec(&json!({
+                "toolInstalled": true,
+                "toolVersion": "0.1.278",
+                "nativeColonyReady": true,
+                "buyerState": "on",
+                "sellerState": "off",
+                "colonyPhase": "sharing",
+                "availableModelIds": ["qwen3.5-9b"],
+                "localModelCount": 1,
+                "colonyPlanReady": true,
+                "externalColonyRunning": false,
+                "colonyFreeLimitNeeded": false,
+                "servingYieldState": "inactive",
+                "activeDeviceReservation": false
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            antseed_dir.join("market-cache.json"),
+            serde_json::to_vec(&json!({ "updatedAt": 1_800_000_000_000u64, "offers": [{ "service": "qwen3.5-9b" }] })).unwrap(),
+        )
+        .unwrap();
+
+        let ready = dispatch_antseed_mcp_tool(
+            dir.path(),
+            "cloak_antseed_health",
+            &json!({}),
+            &ctx(SecurityProfile::PrivateCloud, false, false),
+        )
+        .unwrap();
+        assert_eq!(ready["actionGraph"]["browseMarket"]["status"], "ready");
+        assert_eq!(ready["actionGraph"]["buyInference"]["status"], "ready");
+        assert_eq!(ready["actionGraph"]["serveColony"]["status"], "active");
+        let lower = ready.to_string().to_ascii_lowercase();
+        assert!(!lower.contains("walletaddress"));
+        assert!(!lower.contains("usdcbalance"));
     }
 }

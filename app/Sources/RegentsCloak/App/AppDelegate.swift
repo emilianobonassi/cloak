@@ -210,7 +210,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let hash = (try? dims.localPreviewDigest().rawValue) ?? "preview-sha256:unavailable"
                 return (epoch: 0, postureHash: hash)
-            }
+            },
+            agentRuntimeDirectory: Launch.layout.support
         ), colonyDefaults: .standard)
         Launch.supervisor.registerWorkLeasePreemptionHandler(for: .antseed) { [weak mode] leaseId in
             guard let mode else { return false }

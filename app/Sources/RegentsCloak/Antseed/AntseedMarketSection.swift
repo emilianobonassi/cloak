@@ -93,6 +93,13 @@ struct AntseedMarketSection: View {
         fileprivate var expanded: Offer.Key?
         fileprivate var limit = 20
         fileprivate var editingLoad = false
+
+        mutating func showFreeOffers() {
+            page = .offers
+            filter = Filter()
+            filter.free = true
+            limit = 20
+        }
     }
     @Binding var browser: Browser
     let refresh: () -> Void
@@ -122,15 +129,17 @@ struct AntseedMarketSection: View {
                 }
             }
         } header: {
-            HStack(spacing: 8) {
+            AntseedAdaptiveRow {
                 Text("Network")
-                Spacer()
-                if mode.loadingMarket {
-                    ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
-                    Button("Stop waiting") { mode.cancelMarketRefresh() }.controlSize(.small).fixedSize()
+            } trailing: {
+                TMFlowLayout(spacing: 8) {
+                    if mode.loadingMarket {
+                        ProgressView().controlSize(.mini).accessibilityLabel("Refreshing")
+                        Button("Stop waiting") { mode.cancelMarketRefresh() }.controlSize(.small).fixedSize()
+                    }
+                    Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
+                        .controlSize(.small).fixedSize().disabled(mode.loadingMarket)
                 }
-                Button("Refresh", systemImage: "arrow.clockwise", action: refresh)
-                    .controlSize(.small).fixedSize().disabled(mode.loadingMarket)
             }
         }
         if let market = mode.market {
@@ -531,9 +540,11 @@ struct AntseedMarketSection: View {
                     case (nil, let hi?): AntseedFormat.usd(hi)
                     default: "—"
                     }
-                    LabeledContent(unitName.replacingOccurrences(of: "_", with: " ").capitalized) {
-                        Text(verbatim: formatted).monospacedDigit()
-                    }
+                    AntseedKeyValueRow(
+                        title: unitName.replacingOccurrences(of: "_", with: " ").capitalized,
+                        value: formatted,
+                        allowTruncation: false
+                    ).monospacedDigit()
                 }
             }
             if trust?.washFlagged == true {
@@ -561,7 +572,7 @@ struct AntseedMarketSection: View {
                 LabeledContent("On-chain channels") { Text(verbatim: channels.formatted()).monospacedDigit() }
             }
             if let region {
-                LabeledContent("Region") { Text(verbatim: region) }
+                AntseedKeyValueRow(title: "Region", value: region)
             }
             LabeledContent("Last seen") {
                 if let seen = Antseed.saneEpochDate(ms: offer.lastSeenAtMs) {

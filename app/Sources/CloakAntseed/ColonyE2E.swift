@@ -207,24 +207,32 @@ public struct ColonyWorkerKeys: Sendable {
     private static func loadOrCreateSEAgreement(service: String, account: String) throws -> SecureEnclave.P256.KeyAgreement.PrivateKey {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
         let read = KeychainStore.readData(matching: q)
-        if read.status == errSecSuccess, let blob = read.data,
-           let key = try? SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob) {
+        if read.status == errSecSuccess, let blob = read.data {
+            guard let key = try? SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob) else {
+                throw KeyError.corruptKeyMaterial
+            }
             return key
         }
+        guard read.status == errSecItemNotFound else { throw KeyError.keychainUnavailable(read.status) }
         let fresh = try SecureEnclave.P256.KeyAgreement.PrivateKey()
-        _ = KeychainStore.upsert(base: q, label: "Cloak Colony E2EE Key", data: fresh.dataRepresentation)
+        let saved = KeychainStore.addUnique(base: q, label: "Cloak Colony E2EE Key", data: fresh.dataRepresentation)
+        guard saved == errSecSuccess else { throw KeyError.keychainUnavailable(saved) }
         return fresh
     }
 
     private static func loadOrCreateSESigning(service: String, account: String) throws -> SecureEnclave.P256.Signing.PrivateKey {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
         let read = KeychainStore.readData(matching: q)
-        if read.status == errSecSuccess, let blob = read.data,
-           let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: blob) {
+        if read.status == errSecSuccess, let blob = read.data {
+            guard let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: blob) else {
+                throw KeyError.corruptKeyMaterial
+            }
             return key
         }
+        guard read.status == errSecItemNotFound else { throw KeyError.keychainUnavailable(read.status) }
         let fresh = try SecureEnclave.P256.Signing.PrivateKey()
-        _ = KeychainStore.upsert(base: q, label: "Cloak Colony Attestation Key", data: fresh.dataRepresentation)
+        let saved = KeychainStore.addUnique(base: q, label: "Cloak Colony Attestation Key", data: fresh.dataRepresentation)
+        guard saved == errSecSuccess else { throw KeyError.keychainUnavailable(saved) }
         return fresh
     }
 }
