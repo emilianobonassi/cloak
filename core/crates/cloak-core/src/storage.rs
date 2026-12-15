@@ -649,6 +649,15 @@ fn parse_gdbus_locked_property(stdout: &str) -> Option<bool> {
     if lower.contains("false") { Some(false) } else if lower.contains("true") { Some(true) } else { None }
 }
 #[cfg(any(all(target_os = "linux", not(feature = "linux-keyring")), test))]
+fn ensure_secret_service_unlocked_for_create(locked_state: Option<bool>) -> Result<(), StorageError> {
+    match locked_state {
+        Some(false) => Ok(()),
+        Some(true) | None => Err(StorageError::Crypto(
+            "Linux Secret Service keyring is locked or unavailable; unlock GNOME Keyring or KWallet before creating a new master key.".into(),
+        )),
+    }
+}
+#[cfg(any(all(target_os = "linux", not(feature = "linux-keyring")), test))]
 fn classify_secret_tool_lookup(code: Option<i32>, stdout: &[u8], stderr: &str) -> Result<Option<[u8; 32]>, StorageError> {
     if code == Some(0) {
         if stdout.iter().all(u8::is_ascii_whitespace) { return Ok(None); }
@@ -672,7 +681,8 @@ mod linux_secret_tool_impl {
     use zeroize::{Zeroize, Zeroizing};
     use super::{
         StorageError, classify_secret_tool_lookup, cleanup_matching_legacy_key, configure_child_death_signal,
-        key_dir_fingerprint, parse_gdbus_locked_property, read_legacy_or_generate_key, scrub_and_remove_legacy_file,
+        ensure_secret_service_unlocked_for_create, key_dir_fingerprint, parse_gdbus_locked_property,
+        read_legacy_or_generate_key, scrub_and_remove_legacy_file,
     };
     const APP_ID: &str = "sh.regents.cloak";
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -706,14 +716,18 @@ mod linux_secret_tool_impl {
         if let Some(mut err) = child.stderr.take() { let _ = err.read_to_end(&mut stderr); }
         Ok(Output { status, stdout, stderr })
     }
+    fn default_collection_locked() -> Option<bool> {
+        if !Path::new("/usr/bin/gdbus").is_file() { return None; }
+        let mut cmd = Command::new("/usr/bin/gdbus");
+        cmd.args(["call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets/aliases/default", "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.Secret.Collection", "Locked"]);
+        let out = run_bounded_cmd(cmd, None, PROBE_TIMEOUT).ok()?;
+        out.status.success().then(|| parse_gdbus_locked_property(&String::from_utf8_lossy(&out.stdout))).flatten()
+    }
     pub fn probe_available() -> bool {
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() { return false; }
         let Some(bin) = secret_tool_bin() else { return false; };
         if Path::new("/usr/bin/gdbus").is_file() {
-            let mut cmd = Command::new("/usr/bin/gdbus");
-            cmd.args(["call", "--session", "--dest", "org.freedesktop.secrets", "--object-path", "/org/freedesktop/secrets/aliases/default", "--method", "org.freedesktop.DBus.Properties.Get", "org.freedesktop.Secret.Collection", "Locked"]);
-            return run_bounded_cmd(cmd, None, PROBE_TIMEOUT)
-                .is_ok_and(|o| o.status.success() && parse_gdbus_locked_property(&String::from_utf8_lossy(&o.stdout)) == Some(false));
+            return default_collection_locked() == Some(false);
         }
         let mut cmd = Command::new(bin);
         cmd.args(["search", "application", APP_ID, "purpose", "__cloak_probe__"]);
@@ -745,6 +759,7 @@ mod linux_secret_tool_impl {
                 "Linux Secret Service master key not found in the unlocked keyring; unlock the keyring holding your Cloak master key or restore from a .cloakvault backup.".into(),
             ));
         }
+        ensure_secret_service_unlocked_for_create(default_collection_locked())?;
         let (mut key, migrating) = read_legacy_or_generate_key(&legacy_path)?;
         store(&bin, &id, &key)?;
         if migrating {
@@ -1068,6 +1083,9 @@ mod tests { use super::*;
         assert_eq!(classify_secret_tool_lookup(Some(1), b"", "").unwrap(), None);
         assert!(classify_secret_tool_lookup(Some(1), b"", "Prompt dismissed or collection locked").is_err());
         assert!(classify_secret_tool_lookup(Some(0), b"not-a-valid-key", "").is_err());
+        assert!(ensure_secret_service_unlocked_for_create(parse_gdbus_locked_property("(<false>,)\n")).is_ok());
+        assert!(ensure_secret_service_unlocked_for_create(parse_gdbus_locked_property("(<true>,)\n")).is_err());
+        assert!(ensure_secret_service_unlocked_for_create(parse_gdbus_locked_property("unexpected")).is_err());
     }
     #[cfg(target_os = "macos")]
     #[test]

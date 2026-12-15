@@ -26,12 +26,17 @@ public enum OwnerAuth {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var lastAuthenticatedAt: Date?
 
-    /// Returns true ONLY when running inside automated XCTest / Swift Testing harnesses.
+    /// Returns true ONLY when running inside automated XCTest / Swift Testing harnesses (DEBUG builds only).
     public static var isRunningUnderUnitTests: Bool {
+        #if DEBUG
+        guard NSClassFromString("XCTestCase") != nil else { return false }
         let env = ProcessInfo.processInfo.environment
         if env["XCTestConfigurationFilePath"] != nil { return true }
         let proc = ProcessInfo.processInfo.processName
         return proc == "xctest" || proc == "swiftpm-testing-helper"
+        #else
+        return false
+        #endif
     }
 
     public static func invalidateGraceWindow() {
@@ -39,12 +44,12 @@ public enum OwnerAuth {
     }
 
     /// Prompts the device owner (Touch ID / macOS account password) before executing a
-    /// user-initiated wallet signing operation. Reuses a recent successful authentication
-    /// within `graceWindow` unless `bypassGrace` is true.
+    /// user-initiated wallet signing operation. Defaults to requiring fresh authentication
+    /// (`bypassGrace: true`) so one action cannot silently authorize another within 60s.
     public static func authenticateForSigning(
         reason: String,
         graceWindow: TimeInterval = defaultGraceWindow,
-        bypassGrace: Bool = false
+        bypassGrace: Bool = true
     ) async throws(Failure) {
         if isRunningUnderUnitTests { return }
         try await authenticateForSigning(
@@ -60,7 +65,7 @@ public enum OwnerAuth {
     public static func authenticateForSigning(
         reason: String,
         graceWindow: TimeInterval = defaultGraceWindow,
-        bypassGrace: Bool = false,
+        bypassGrace: Bool = true,
         now: @Sendable () -> Date,
         evaluator: @Sendable (String) async throws(Failure) -> Void
     ) async throws(Failure) {
@@ -75,21 +80,43 @@ public enum OwnerAuth {
             }
             if withinGrace { return }
         }
-        try await evaluator(reason)
-        lock.withLock { lastAuthenticatedAt = now() }
+        do {
+            try await evaluator(reason)
+        } catch {
+            invalidateGraceWindow()
+            throw error
+        }
+        if !bypassGrace, graceWindow > 0 {
+            lock.withLock { lastAuthenticatedAt = now() }
+        }
+    }
+
+    private final class CancelableLAContext: @unchecked Sendable {
+        let context = LAContext()
+        func invalidate() { context.invalidate() }
     }
 
     private static func evaluateDeviceOwner(reason: String) async throws(Failure) {
-        let ctx = LAContext()
+        let box = CancelableLAContext()
         var canErr: NSError?
-        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canErr) else {
+        guard box.context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &canErr) else {
             throw .unavailable(canErr?.localizedDescription ?? "Device owner authentication is unavailable on this Mac.")
         }
+        if Task.isCancelled {
+            box.invalidate()
+            throw .cancelled
+        }
         do {
-            let ok = try await ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            let ok = try await withTaskCancellationHandler {
+                try await box.context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            } onCancel: {
+                box.invalidate()
+            }
             guard ok else { throw Failure.failed("Device owner authentication did not succeed.") }
         } catch let failure as Failure {
             throw failure
+        } catch is CancellationError {
+            throw .cancelled
         } catch let la as LAError where la.code == .userCancel || la.code == .appCancel || la.code == .systemCancel {
             throw .cancelled
         } catch {

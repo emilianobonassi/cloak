@@ -217,7 +217,7 @@ final class OpenGradientMode: EVMWalletMode {
 
     private func authenticatePaidBase(_ action: ActionKind, expectedAddress: String?, reason: String) async -> SpendPolicy? {
         do throws(OwnerAuth.Failure) {
-            try await OwnerAuth.authenticateForSigning(reason: reason)
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
         } catch {
             if error != .cancelled { self.errorMessage = error.localizedDescription }
             return nil

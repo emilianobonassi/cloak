@@ -28,7 +28,7 @@ struct OwnerAuthTests {
         OwnerAuth.invalidateGraceWindow()
         defer { OwnerAuth.invalidateGraceWindow() }
 
-        // 1. First call prompts.
+        // 1. Default bypassGrace is true: prompts every time and does NOT seed the grace window.
         try await OwnerAuth.authenticateForSigning(
             reason: "Transfer USDC",
             graceWindow: 60,
@@ -37,27 +37,61 @@ struct OwnerAuthTests {
         )
         #expect(counter.count() == 1)
 
-        // 2. Second call within 60s reuses grace window without prompting.
-        counter.advance(by: 30)
+        // Calling again immediately with bypassGrace: false still prompts because bypassGrace: true never updated lastAuthenticatedAt.
         try await OwnerAuth.authenticateForSigning(
-            reason: "Bridge USDC",
+            reason: "Opt-in grace seed",
             graceWindow: 60,
-            now: { counter.now() },
-            evaluator: { reason throws(OwnerAuth.Failure) in try counter.record(reason) }
-        )
-        #expect(counter.count() == 1)
-
-        // 3. Call after 60s expiry re-prompts.
-        counter.advance(by: 31)
-        try await OwnerAuth.authenticateForSigning(
-            reason: "Top up Venice",
-            graceWindow: 60,
+            bypassGrace: false,
             now: { counter.now() },
             evaluator: { reason throws(OwnerAuth.Failure) in try counter.record(reason) }
         )
         #expect(counter.count() == 2)
 
-        // 4. Bypass grace + cancellation surfaces .cancelled without refreshing grace.
+        // 2. Second opt-in call within 60s reuses grace window without prompting.
+        counter.advance(by: 30)
+        try await OwnerAuth.authenticateForSigning(
+            reason: "Bridge USDC",
+            graceWindow: 60,
+            bypassGrace: false,
+            now: { counter.now() },
+            evaluator: { reason throws(OwnerAuth.Failure) in try counter.record(reason) }
+        )
+        #expect(counter.count() == 2)
+
+        // 2b. A bypassGrace: true call prompts and does NOT extend the existing grace window.
+        counter.advance(by: 15)
+        try await OwnerAuth.authenticateForSigning(
+            reason: "High-value sign",
+            graceWindow: 60,
+            bypassGrace: true,
+            now: { counter.now() },
+            evaluator: { reason throws(OwnerAuth.Failure) in try counter.record(reason) }
+        )
+        #expect(counter.count() == 3)
+
+        // 3. Advancing past the original 60s expiry (45 + 16 = 61s) re-prompts even though step 2b ran 16s ago.
+        counter.advance(by: 16)
+        try await OwnerAuth.authenticateForSigning(
+            reason: "Top up Venice",
+            graceWindow: 60,
+            bypassGrace: false,
+            now: { counter.now() },
+            evaluator: { reason throws(OwnerAuth.Failure) in try counter.record(reason) }
+        )
+        #expect(counter.count() == 4)
+
+        // 4. invalidateGraceWindow forces immediate re-prompt within grace window.
+        OwnerAuth.invalidateGraceWindow()
+        try await OwnerAuth.authenticateForSigning(
+            reason: "Post-sleep auth",
+            graceWindow: 60,
+            bypassGrace: false,
+            now: { counter.now() },
+            evaluator: { reason throws(OwnerAuth.Failure) in try counter.record(reason) }
+        )
+        #expect(counter.count() == 5)
+
+        // 5. Failed / cancelled auth surfaces .cancelled AND invalidates any existing grace window.
         counter.setError(.cancelled)
         do {
             try await OwnerAuth.authenticateForSigning(
@@ -71,6 +105,16 @@ struct OwnerAuthTests {
         } catch {
             #expect(error == .cancelled)
         }
-        #expect(counter.count() == 3)
+        #expect(counter.count() == 6)
+
+        counter.setError(nil)
+        try await OwnerAuth.authenticateForSigning(
+            reason: "Post-cancel must re-prompt",
+            graceWindow: 60,
+            bypassGrace: false,
+            now: { counter.now() },
+            evaluator: { reason throws(OwnerAuth.Failure) in try counter.record(reason) }
+        )
+        #expect(counter.count() == 7)
     }
 }

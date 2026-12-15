@@ -51,7 +51,7 @@ pub async fn orbio_action(
 ) -> Result<Value, AppError> {
     let (rt, p) = (Arc::clone(&runtime), params.unwrap_or_else(|| json!({})));
     let cfg = rt.door_state.config();
-    let profile = cfg.security_profile();
+    let profile = cfg.effective_security_profile();
     let tor_proxy = platform_io::tor_socks5h_proxy(&rt);
     let via_tor = platform_io::resolve_via_tor(
         cfg.orbio_tor,
@@ -113,7 +113,7 @@ pub async fn orbio_action(
                                 svc_bg.set_tor_socks_proxy(platform_io::tor_socks5h_proxy(&rt_bg));
                                 svc_bg
                                     .complete_oauth(
-                                        cfg_now.security_profile(),
+                                        cfg_now.effective_security_profile(),
                                         &state,
                                         &code,
                                         iss.as_deref(),

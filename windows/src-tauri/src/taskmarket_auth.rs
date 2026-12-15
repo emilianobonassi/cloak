@@ -7,16 +7,14 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use cloak_core::{
-    CloakConfig, OpKind, OpPhase, PolicyDimensions, PolicyEpochStore, PolicySnapshot,
-    SecurityProfile, TaskmarketController, TaskmarketOperation, format_micro_usd,
-    jcs::sha256_prefixed_jcs,
+    CloakConfig, OpKind, OpPhase, PolicySnapshot, TaskmarketController, TaskmarketOperation,
+    format_micro_usd, jcs::sha256_prefixed_jcs,
 };
 use serde_json::{Value, json};
 use tauri::AppHandle;
 use uuid::Uuid;
 
-use crate::contract::FirewallLevel;
-use crate::{AppError, CloakRuntime, funds, lock_state};
+use crate::{AppError, CloakRuntime, agent_home_policy, funds, lock_state};
 
 const ATTESTATION_TTL: Duration = Duration::from_secs(60);
 
@@ -131,32 +129,12 @@ pub(crate) fn canonical_action_alias(action: &str) -> &str {
     }
 }
 
-pub(crate) fn live_policy_dimensions(cfg: &CloakConfig, tor_running: bool) -> PolicyDimensions {
-    let effective_profile = if cfg.offline_session_enforced {
-        SecurityProfile::LocalOnly
-    } else {
-        cfg.security_profile()
-    };
-    PolicyDimensions {
-        security_profile: effective_profile,
-        apps_paused: cfg.door_paused,
-        offline_session_enforced: cfg.offline_session_enforced,
-        tor_running,
-        require_tor_for_cloud: cfg.firewall_snapshot.token_tor,
-        require_tor_for_work: cfg.firewall_snapshot.token_tor,
-        firewall_level: format!("{:?}", FirewallLevel::detect(&cfg.firewall_snapshot))
-            .to_lowercase(),
-        ..Default::default()
-    }
-}
-
 pub(crate) fn observe_live_policy(
     rt: &CloakRuntime,
     cfg: &CloakConfig,
 ) -> Result<PolicySnapshot, AppError> {
-    let tor_running = rt.tor_manager.socks_addr().is_some();
-    PolicyEpochStore::open(&rt.data_dir)
-        .observe(live_policy_dimensions(cfg, tor_running), Utc::now())
+    let ctx = agent_home_policy::host_policy_context(rt, cfg);
+    agent_home_policy::observe_live_policy(&rt.data_dir, cfg, &ctx, Utc::now())
         .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))
 }
 
@@ -572,7 +550,7 @@ pub(crate) fn parse_op_id(params: &Value) -> Result<Uuid, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cloak_core::{FinancialCertainty, OutcomeTrack};
+    use cloak_core::{FinancialCertainty, OutcomeTrack, PolicyDimensions, SecurityProfile};
 
     fn sample_policy(epoch: u64, profile: SecurityProfile) -> PolicySnapshot {
         let dims = PolicyDimensions {
@@ -814,5 +792,26 @@ mod tests {
         assert_eq!(b.policy_epoch, Some(9));
         assert!(p.get("expectedProposalHash").is_none());
         assert!(p.get("expectedPolicyEpoch").is_none());
+    }
+
+    #[test]
+    fn observe_live_policy_shares_agent_home_schema_with_no_epoch_ping_pong() {
+        let dir = crate::TempDirGuard::new("tm-policy-epoch-sync");
+        let rt = CloakRuntime::open_in_dir(dir.path().join("data"), dir.path().join("home"));
+        let mut cfg = CloakConfig::default();
+        cfg.set_security_profile(SecurityProfile::PrivateCloud);
+        cfg.private_words = "Project Atlas, Secret Deal".into();
+
+        let ctx = agent_home_policy::host_policy_context(&rt, &cfg);
+        let from_agent_home =
+            agent_home_policy::observe_live_policy(&rt.data_dir, &cfg, &ctx, Utc::now()).unwrap();
+        let from_taskmarket = observe_live_policy(&rt, &cfg).unwrap();
+        let from_agent_home_again =
+            agent_home_policy::observe_live_policy(&rt.data_dir, &cfg, &ctx, Utc::now()).unwrap();
+
+        assert_eq!(from_taskmarket.policy_epoch, from_agent_home.policy_epoch);
+        assert_eq!(from_taskmarket.posture_hash, from_agent_home.posture_hash);
+        assert_eq!(from_agent_home_again.policy_epoch, from_agent_home.policy_epoch);
+        assert_eq!(from_agent_home_again.posture_hash, from_agent_home.posture_hash);
     }
 }

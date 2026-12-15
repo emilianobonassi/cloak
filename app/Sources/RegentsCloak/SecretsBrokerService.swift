@@ -59,11 +59,14 @@ final class SecretsBrokerService {
             for await (allowsIntegrations, offline) in Observations({
                 (AppSettings.standard.securityProfile.allowsCloudIntegrations, AppSettings.standard.offlineSessionEnforced)
             }) {
-                if (!allowsIntegrations || offline), let self, self.tunnelState.isActive {
-                    self.stopTunnel()
-                    self.statusMessage = offline
-                        ? "Remote SSH tunnel stopped because Offline Session was enabled."
-                        : "Remote SSH tunnel stopped because Security Profile restricts cloud integrations."
+                if (!allowsIntegrations || offline), let self {
+                    self.broker.revokeAllApprovals()
+                    if self.tunnelState.isActive {
+                        self.stopTunnel()
+                        self.statusMessage = offline
+                            ? "Remote SSH tunnel stopped because Offline Session was enabled."
+                            : "Remote SSH tunnel stopped because Security Profile restricts cloud integrations."
+                    }
                 }
             }
         }

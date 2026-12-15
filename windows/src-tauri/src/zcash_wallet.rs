@@ -356,6 +356,7 @@ impl ZcashWalletManager {
         if let Ok(mut r) = self.reviews.lock() { r.clear(); }
         if let Ok(mut e) = self.route_epoch.lock() { *e = uuid::Uuid::new_v4().to_string(); }
     }
+    fn current_session_gen(&self) -> u64 { self.session_gen.lock().map(|g| *g).unwrap_or(0) }
     fn bump_session_gen(&self) { if let Ok(mut g) = self.session_gen.lock() { *g += 1; } }
     fn invalidate_session(&self) {
         self.bump_session_gen();
@@ -575,7 +576,19 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                         Ok(())
                     }).await?;
                 }
-                "forget" => { w.stop_session().await; ZcashWalletVault::new(&w.data_dir, w.current_network()).forget_all().map_err(zcash_vault_err)?; }
+                "forget" => {
+                    let net = w.current_network();
+                    crate::funds::require_owner(
+                        &app,
+                        "Confirm it's you to permanently forget this Cloak Zcash wallet from this device.",
+                        "Owner verification was canceled; Zcash wallet was not forgotten.",
+                    ).await?;
+                    if w.current_network() != net {
+                        return Err(AppError::InvalidInput("Zcash network changed during verification. Try again.".into()));
+                    }
+                    w.stop_session().await;
+                    ZcashWalletVault::new(&w.data_dir, net).forget_all().map_err(zcash_vault_err)?;
+                }
                 _ => unreachable!(),
             }
             to_json_value(w.status(rt).await?)
@@ -665,6 +678,7 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
                     "Recovery backup passphrase must be at least {MIN_UNLOCK_PASSPHRASE_CHARS} non-whitespace characters."
                 )));
             }
+            let (pre_net, pre_gen) = (w.current_network(), w.current_session_gen());
             crate::funds::require_owner(
                 &app,
                 "Confirm it's you to export an encrypted Zcash recovery backup.",
@@ -672,7 +686,13 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
             )
             .await?;
             require_terms()?;
+            if w.current_network() != pre_net || w.current_session_gen() != pre_gen {
+                return Err(AppError::InvalidInput("Zcash network or session changed during verification. Export again.".into()));
+            }
             w.with_live(None, move |live| {
+                if live.network != pre_net || live.client.session_generation != pre_gen {
+                    return Err(AppError::InvalidInput("Zcash network or session changed during verification. Export again.".into()));
+                }
                 live.client.call("ExportRecovery", json!({ "passphrase": &*pass }))
             })
             .await
@@ -686,9 +706,12 @@ pub async fn zcash_wallet_call(op: String, payload: Option<Value>, app: AppHandl
             }).await
         }
         "revealSeed" => {
+            let (pre_net, pre_gen) = (w.current_network(), w.current_session_gen());
             crate::funds::require_owner(&app, "Confirm it's you to reveal your isolated 24-word Zcash recovery seed.", "Owner verification was canceled; Zcash seed stays hidden.").await?;
-            let net = w.current_network();
-            let rec = ZcashWalletVault::new(&w.data_dir, net).read_seed(&make_prot(net, p.get("unlockPassphrase").and_then(Value::as_str))?).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::NotFound))?;
+            if w.current_network() != pre_net || w.current_session_gen() != pre_gen {
+                return Err(AppError::InvalidInput("Zcash network or session changed during verification. Try again.".into()));
+            }
+            let rec = ZcashWalletVault::new(&w.data_dir, pre_net).read_seed(&make_prot(pre_net, p.get("unlockPassphrase").and_then(Value::as_str))?).map_err(zcash_vault_err)?.ok_or_else(|| zcash_vault_err(ZcashVaultError::NotFound))?;
             Ok(json!({ "mnemonic24": rec.mnemonic24, "metadata": rec.metadata }))
         }
         "copySecret" => {

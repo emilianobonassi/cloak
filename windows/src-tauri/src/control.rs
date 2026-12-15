@@ -102,7 +102,7 @@ impl Control {
     }
     fn send(self: &Arc<Self>, event: Event) -> Option<Refusal> {
         let cfg = self.runtime.door_state.config();
-        if matches!(event, Event::Start | Event::Resume | Event::Verify) && (!cfg.security_profile().allows_any_cloud() || cfg.offline_session_enforced) {
+        if matches!(event, Event::Start | Event::Resume | Event::Verify) && !cfg.effective_security_profile().allows_any_cloud() {
             session_log::note("control", format!("refused {event:?}: network access disabled by security profile or offline session"));
             return Some(Refusal::LocalOnly);
         }
@@ -193,6 +193,9 @@ impl Control {
         let _ = self.runtime.shred_kv_cache_internal();
         self.runtime.phone_companion.lock_mesh_on_emergency();
         self.runtime.phone_companion.shutdown();
+        if let Some(sb) = self.app.try_state::<Arc<crate::secrets_broker::SecretsBrokerManager>>() {
+            sb.on_profile_changed(false);
+        }
         self.runtime.regents_account.clear_pending();
         crate::stop_all_wallet_sessions(&self.app).await;
         self.runtime.door_nudge.notify_one();

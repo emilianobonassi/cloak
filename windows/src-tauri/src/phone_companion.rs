@@ -416,6 +416,11 @@ async fn handle_companion_callback(runtime: &Arc<CloakRuntime>, req: &GoCompanio
                 if let Some(app) = runtime.phone_companion.app_handle() && let Some(control) = app.try_state::<Arc<crate::control::Control>>() {
                     control.force_local_only().await;
                 } else {
+                    if let Some(app) = runtime.phone_companion.app_handle()
+                        && let Some(sb) = app.try_state::<Arc<crate::secrets_broker::SecretsBrokerManager>>()
+                    {
+                        sb.on_profile_changed(false);
+                    }
                     let rt = Arc::clone(runtime);
                     let _ = tokio::task::spawn_blocking(move || { let _ = rt.stop_tor_daemon_internal(); let _ = rt.stop_zkapi_vm_internal(); }).await;
                     runtime.invalidate_sender_client().await;
@@ -441,7 +446,7 @@ fn taskmarket_runtime_inputs(runtime: &Arc<CloakRuntime>) -> (SecurityProfile, O
     let (cfg, tor) = (runtime.door_state.config(), runtime.tor_manager.status());
     let tor_port = tor.socks_addr.and_then(|s| s.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()));
     let model = runtime.managed_llama.status().model_name.or_else(|| cfg.chat_models.get(&CoreDoorRoute::Local).cloned()).map(|m| sanitize_model_label(&m));
-    (cfg.security_profile(), tor_port, tor.unix_socks_path, model)
+    (cfg.effective_security_profile(), tor_port, tor.unix_socks_path, model)
 }
 async fn run_taskmarket_control(
     runtime: &Arc<CloakRuntime>,
@@ -548,7 +553,7 @@ async fn handle_remote_local_chat_turn(runtime: &Arc<CloakRuntime>, ticket: &str
 
 pub(crate) async fn build_redacted_wallet_summary(runtime: &Arc<CloakRuntime>) -> Result<Value, String> {
     let cfg = runtime.door_state.config();
-    let (profile, device_name, generated_at) = (cfg.security_profile(), device_display_name(), now_rfc3339());
+    let (profile, device_name, generated_at) = (cfg.effective_security_profile(), device_display_name(), now_rfc3339());
     if profile != SecurityProfile::PrivateCloud { return Ok(build_restricted_wallet_summary_json(&device_name, &generated_at, profile)); }
     let (tempo, surplus, venice, arc, has_v_key, has_s_key) = {
         let g = runtime.credentials.lock().map_err(|_| "Credential store unavailable.")?;

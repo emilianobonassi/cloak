@@ -84,7 +84,7 @@ impl WalletNetworkPolicy {
     pub fn transport_mode(self) -> TransportModeDto { match self { Self::Offline => TransportModeDto::Offline, Self::TorSocks5(_) => TransportModeDto::Tor, Self::DirectDegraded => TransportModeDto::DirectDegraded } }
 }
 pub(crate) fn effective_wallet_profile(cfg: &cloak_core::CloakConfig) -> CoreSecurityProfile {
-    if cfg.offline_session_enforced { CoreSecurityProfile::LocalOnly } else { cfg.security_profile() }
+    cfg.effective_security_profile()
 }
 pub fn resolve_network_policy(profile: CoreSecurityProfile, token_tor: bool, tor_socks: Option<SocketAddr>) -> Result<WalletNetworkPolicy, AppError> {
     match profile {

@@ -201,6 +201,19 @@ impl EncryptedCredentialStore {
         Ok(Self { path, secret_store, payload, locked_reason: None })
     }
 
+    /// Opens an existing encrypted credential store at `path`, refusing to initialize an empty store
+    /// if the file is missing (used when retrying unlock of a previously locked store).
+    pub fn open_existing(path: impl Into<PathBuf>, secret_store: SecretStore) -> Result<Self, CredentialError> {
+        let path = path.into();
+        if !path.exists() {
+            return Err(CredentialError::CorruptedStore(format!(
+                "Saved credentials file at {} is missing; restore it or import a backup before unlocking.",
+                path.display()
+            )));
+        }
+        Self::open(path, secret_store)
+    }
+
     /// Opens a fail-closed read-only placeholder when an existing `credentials.enc` could not be unlocked.
     /// Preserves the on-disk file untouched and rejects all mutations so newly funded wallets can never be lost in a throwaway store.
     pub fn open_locked(path: impl Into<PathBuf>, secret_store: SecretStore, reason: impl Into<String>) -> Self {
@@ -221,6 +234,14 @@ impl EncryptedCredentialStore {
     pub fn try_unlock(&mut self) -> Result<bool, CredentialError> {
         if !self.is_locked() {
             return Ok(false);
+        }
+        if !self.path.exists() {
+            let msg = format!(
+                "Saved credentials file at {} is missing; restore it or import a backup before unlocking.",
+                self.path.display()
+            );
+            self.locked_reason = Some(msg.clone());
+            return Err(CredentialError::CorruptedStore(msg));
         }
         match Self::load_payload(&self.path, &self.secret_store) {
             Ok(payload) => {
@@ -589,5 +610,22 @@ mod tests {
         assert_eq!(store.list_wallets().len(), 1);
         assert_eq!(store.list_wallets()[0].address, created.address);
         assert!(!store.try_unlock().unwrap());
+    }
+
+    #[test]
+    fn try_unlock_refuses_missing_credentials_file_instead_of_unlocking_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred_path = dir.path().join("credentials.enc");
+        let mut store = EncryptedCredentialStore::open_locked(
+            &cred_path,
+            SecretStore::with_local_key_file(dir.path()),
+            "keyring locked",
+        );
+        assert!(store.is_locked());
+        let err = store.try_unlock().unwrap_err();
+        assert!(matches!(err, CredentialError::CorruptedStore(_)));
+        assert!(store.is_locked());
+        assert!(store.create_wallet(WalletKind::Tempo, "Blocked").is_err());
+        assert!(!cred_path.exists());
     }
 }

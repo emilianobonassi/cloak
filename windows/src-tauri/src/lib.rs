@@ -713,7 +713,7 @@ impl CloakRuntime {
             prime_policy.as_ref().is_some_and(|p| p.local_only),
         );
         if let Some(ov) = prime_policy.as_ref().and_then(|p| p.model_override.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
-            let r = if prime_policy.as_ref().is_some_and(|p| p.local_only) || cfg.security_profile() == SecurityProfile::LocalOnly {
+            let r = if prime_policy.as_ref().is_some_and(|p| p.local_only) || cfg.effective_security_profile() == SecurityProfile::LocalOnly {
                 DoorRoute::Local
             } else {
                 prime_policy.as_ref().and_then(|p| p.route).unwrap_or(cfg.default_route)
@@ -734,7 +734,7 @@ impl CloakRuntime {
 
     fn door_opens_without_vm(&self) -> bool {
         let cfg = self.door_state.config();
-        let (profile, sw) = (cfg.security_profile(), &cfg.firewall_snapshot);
+        let (profile, sw) = (cfg.effective_security_profile(), &cfg.firewall_snapshot);
         let ok = |r: DoorRoute| profile.allows_route(r) && match r {
             DoorRoute::Local => true, DoorRoute::Near => !sw.near_tor, DoorRoute::PrimeInference => !cfg.prime_tor,
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => !cfg.orbio_tor,
@@ -789,7 +789,7 @@ impl CloakRuntime {
         let (level, wallet_terms_accepted, anon_funds_terms_accepted) = (FirewallLevel::detect(&cfg.firewall_snapshot), cfg.wallet_terms_accepted(), cfg.anon_funds_terms_accepted());
         let (secret_backing, credentials_locked, credentials_locked_reason) = self.credentials.lock().ok()
             .map(|g| (Some(g.secret_backing_status().into()), g.is_locked(), g.locked_reason().map(str::to_string)))
-            .unwrap_or((None, false, None));
+            .unwrap_or_else(|| (None, true, Some("Saved credentials store is unavailable; restart Cloak to recover.".into())));
         AppStateSnapshot {
             security_profile: cfg.security_profile(), firewall_level: level,
             firewall_custom_highlights: if level == FirewallLevel::Custom { FirewallLevel::custom_highlights(&cfg.firewall_snapshot) } else { Vec::new() },
@@ -873,6 +873,8 @@ impl CloakRuntime {
 
     async fn ready_cloud_providers(&self) -> Result<Vec<DoorRoute>, AppError> {
         let cfg = self.door_state.config();
+        let profile = cfg.effective_security_profile();
+        if !profile.allows_any_cloud() { return Ok(Vec::new()); }
         let (has_near, has_venice, has_surplus, venice_w, surplus_w, tempo_addr) = {
             let g = lock_state(&self.credentials)?;
             (g.has_near_key(), g.has_venice_key(), g.has_surplus_key(), g.wallet_address_for_kind(WalletKind::Venice).is_some(),
@@ -880,14 +882,14 @@ impl CloakRuntime {
         };
         let mut ready = Vec::new();
         let token_ok = || funds::ensure_token_wallet(&cfg, self.vm_sender().is_some()).is_ok();
-        if has_near { ready.push(DoorRoute::Near); }
-        if match cfg.venice_pays { VenicePays::Key => has_venice, VenicePays::Wallet => venice_w && token_ok() } { ready.push(DoorRoute::Venice); }
-        if cfg.security_profile().allows_route(DoorRoute::Surplus) && (has_surplus || (surplus_w && token_ok())) { ready.push(DoorRoute::Surplus); }
-        if let Some(addr) = tempo_addr && cfg.security_profile().allows_token_inference() && cfg.wallet_terms_accepted()
+        if has_near && profile.allows_route(DoorRoute::Near) { ready.push(DoorRoute::Near); }
+        if profile.allows_route(DoorRoute::Venice) && match cfg.venice_pays { VenicePays::Key => has_venice, VenicePays::Wallet => venice_w && token_ok() } { ready.push(DoorRoute::Venice); }
+        if profile.allows_route(DoorRoute::Surplus) && (has_surplus || (surplus_w && token_ok())) { ready.push(DoorRoute::Surplus); }
+        if let Some(addr) = tempo_addr && profile.allows_token_inference() && cfg.wallet_terms_accepted()
             && let Ok(s) = self.ensure_sender_client().await && let Ok(w) = s.read_tempo_balance(&addr, self.load_tempo_deposit()).await
             && (w.deposit_remaining_micro_usd > 0 || w.balance_micro_usd >= w.least_deposit_micro_usd)
         { ready.push(DoorRoute::Tempo); }
-        if cfg.security_profile().allows_zkapi() && cfg.wallet_terms_accepted()
+        if profile.allows_zkapi() && cfg.wallet_terms_accepted()
             && let Some(zk) = self.current_zkapi_client() && let Ok(w) = zk.read_wallet().await
             && matches!(w.state(), cloak_door::ZkApiState::Ready | cloak_door::ZkApiState::Settling)
         { ready.push(DoorRoute::Zkapi); }
@@ -895,7 +897,7 @@ impl CloakRuntime {
     }
 
     async fn smart_private_suggestions(&self) -> Result<Vec<SmartPrivateSuggestionDto>, AppError> {
-        let (ready, profile) = (self.ready_cloud_providers().await?, self.door_state.config().security_profile());
+        let (ready, profile) = (self.ready_cloud_providers().await?, self.door_state.config().effective_security_profile());
         Ok([SmartPrivatePreset::Coding, SmartPrivatePreset::Reasoning, SmartPrivatePreset::Fast].into_iter().map(|preset| {
             let first = self.door_state.smart_private_plan(preset, |r| ready.contains(&r)).first().copied();
             let fallback = match (profile, preset) { (SecurityProfile::AnonCloud, _) => DoorRoute::Zkapi, (_, SmartPrivatePreset::Reasoning) => DoorRoute::Near, _ => DoorRoute::Venice };
@@ -1554,15 +1556,15 @@ impl CloakRuntime {
         Phase3RuntimeStatusDto::from_core(self.tor_manager.status(), cover.locked_on_for_zkapi(), cover.target_count(), self.hyperv_supervisor.preflight(), vm)
     }
     pub fn start_tor_daemon_internal(&self) -> Result<Phase3RuntimeStatusDto, AppError> {
-        if self.door_state.config().security_profile() == SecurityProfile::LocalOnly {
-            return Err(AppError::SecurityProfileBlocked("Tor is off under Local PC only. Switch Allowed connections to zkAPI only or Cloud allowed in General.".into()));
+        if self.door_state.config().effective_security_profile() == SecurityProfile::LocalOnly {
+            return Err(AppError::SecurityProfileBlocked("Tor is off under Local PC only or Offline Session. Switch Allowed connections to zkAPI only or Cloud allowed and turn off Offline Session in General.".into()));
         }
         self.tor_manager.start(|b| pins::check(pins::PINS, pins::TOR, Some(b))).map_err(|e| { session_log::note("tor", format!("the detail: {e:?}")); AppError::Runtime(e.to_string()) })?;
         Ok(self.phase3_runtime_status())
     }
     pub fn stop_tor_daemon_internal(&self) -> Phase3RuntimeStatusDto { let _ = self.tor_manager.stop(); self.phase3_runtime_status() }
     pub fn start_zkapi_vm_internal(&self) -> Result<Phase3RuntimeStatusDto, AppError> {
-        if !self.door_state.config().security_profile().allows_zkapi() { return Err(AppError::SecurityProfileBlocked("The Sealed VM is off under Local PC only. Switch Allowed connections to zkAPI only or Cloud allowed in General.".into())); }
+        if !self.door_state.config().effective_security_profile().allows_zkapi() { return Err(AppError::SecurityProfileBlocked("The Sealed VM is off under Local PC only or Offline Session. Switch Allowed connections to zkAPI only or Cloud allowed and turn off Offline Session in General.".into())); }
         #[cfg(target_os = "linux")]
         return Err(AppError::Runtime("The Sealed VM runtime is not yet available on Linux. Start Tor directly if needed.".into()));
         #[cfg(not(target_os = "linux"))]
@@ -1637,8 +1639,26 @@ tauri_emit_cmd!(acknowledge_corrupt_config() -> AppStateSnapshot, |_app, rt| rt.
 #[tauri::command]
 async fn retry_unlock_credentials(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let rt = Arc::clone(&runtime);
-    let res = tokio::task::spawn_blocking(move || {
-        lock_state(&rt.credentials)?.try_unlock().map_err(|e| AppError::Vault(e.to_string()))
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, AppError> {
+        let path = {
+            let g = lock_state(&rt.credentials)?;
+            if !g.is_locked() { return Ok(false); }
+            g.path().to_path_buf()
+        };
+        let reopened = EncryptedCredentialStore::open_existing(&path, SecretStore::new(&rt.data_dir));
+        let mut g = lock_state(&rt.credentials)?;
+        if !g.is_locked() { return Ok(false); }
+        match reopened {
+            Ok(unlocked) => {
+                *g = unlocked;
+                Ok(true)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                *g = EncryptedCredentialStore::open_locked(&path, SecretStore::new(&rt.data_dir), msg.clone());
+                Err(AppError::Vault(msg))
+            }
+        }
     })
     .await?;
     let snap = emit_snapshot(&app, &runtime);
@@ -1765,9 +1785,10 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
     if let Some(shortcut) = patch.quick_bar_shortcut { choose_quick_bar_shortcut(&app, &runtime, shortcut)?; }
     if let Some(fm) = patch.free_memory { runtime.memory_governor.set_heavy_idle_timeout(fm.after()); }
     let (notify_expiry, check_updates) = (patch.auto_withdraw_before_expiry.is_some(), patch.check_updates_automatically == Some(true));
+    let was_offline = runtime.door_state.config().offline_session_enforced;
     let now_iso = || Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let (now_terms, now_anon) = ((patch.accept_wallet_terms == Some(true)).then(now_iso), (patch.accept_anon_funds_terms == Some(true)).then(now_iso));
-    let snap = update_cfg_and_emit(&app, &runtime, |cfg| {
+    let mut snap = update_cfg_and_emit(&app, &runtime, |cfg| {
         macro_rules! set_opts { ($($f:ident),+) => { $(if let Some(v) = patch.$f { cfg.$f = v; })+ }; }
         set_opts!(
             door_paused, local_voice_auto_speak, local_use_downloaded_voice, response_effort, free_memory, unfiltered_local,
@@ -1792,13 +1813,29 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
     if patch.offline_session_enforced.is_some() {
         let cfg = runtime.door_state.config();
         if cfg.offline_session_enforced {
-            if let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
-            if let Some(o) = app.try_state::<offline_data::OfflineData>() { o.cancel_all(); }
             let voice = Arc::clone(&runtime.supertonic_voice);
             tauri::async_runtime::spawn(async move { let _ = voice.pause_download_async().await; });
-            teardown_restricted_cloud_integrations(&app, &runtime);
-            runtime.invalidate_sender_client().await;
-            stop_all_wallet_sessions(&app).await;
+            if !was_offline {
+                if let Some(c) = app.try_state::<Arc<Control>>() {
+                    c.force_local_only().await;
+                    snap = runtime.snapshot();
+                } else {
+                    if let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
+                    if let Some(o) = app.try_state::<offline_data::OfflineData>() { o.cancel_all(); }
+                    teardown_restricted_cloud_integrations(&app, &runtime);
+                    let rt = Arc::clone(&runtime);
+                    let _ = tokio::task::spawn_blocking(move || { let _ = rt.stop_zkapi_vm_internal(); let _ = rt.stop_tor_daemon_internal(); }).await;
+                    runtime.invalidate_sender_client().await;
+                    stop_all_wallet_sessions(&app).await;
+                    runtime.door_nudge.notify_one();
+                    snap = emit_snapshot(&app, &runtime);
+                    let _ = app.emit(EVENT_TOR_CHANGED, ());
+                }
+            } else {
+                teardown_restricted_cloud_integrations(&app, &runtime);
+                runtime.invalidate_sender_client().await;
+                stop_all_wallet_sessions(&app).await;
+            }
         }
         let data_dir = runtime.data_dir.clone();
         tauri::async_runtime::spawn(async move { sync_model_share_policy(&data_dir, &cfg).await; });
@@ -2213,7 +2250,7 @@ async fn resolve_compat_route_auth(
             rt.data_dir.clone(),
             rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")),
         );
-        match svc.oauth().access_token(cfg.security_profile(), via_tor, Utc::now()).await {
+        match svc.oauth().access_token(cfg.effective_security_profile(), via_tor, Utc::now()).await {
             Ok(tok) => Some((*tok).clone()),
             Err(cloak_core::OrbioError::TorNotQualified(msg)) => return Err(AppError::Runtime(msg)),
             Err(_) => lock_state(&rt.credentials)?.provider_api_key(route.as_str()).map(str::to_string),
@@ -2230,13 +2267,16 @@ async fn compat_transport(rt: &CloakRuntime, via_tor: bool, identity: String) ->
     else { cloak_door::CompatTransport::direct().map_err(|e| AppError::Runtime(e.message)) }
 }
 
+const CREDENTIALS_LOCKED_WORDS: &str = "Your saved wallets and API keys are currently locked by your OS keyring. Unlock your keyring and click Retry Unlock to continue.";
+
 async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>, pays: VenicePays) -> Result<CloudReply, AppError> {
     let (rt, cfg, fw, model) = (ctx.runtime, ctx.cfg, &ctx.cfg.firewall_snapshot, &ctx.request.model);
-    let profile = cfg.security_profile();
+    let profile = cfg.effective_security_profile();
     Ok(match ctx.request.route {
         DoorRoute::Near => {
-            let near_key = lock_state(&rt.credentials)?.near_api_key().map(str::to_string);
+            let (locked, near_key) = { let grd = lock_state(&rt.credentials)?; (grd.is_locked(), grd.near_api_key().map(str::to_string)) };
             let mut g = ctx.chips(&["Encrypted end to end", transport_chip(fw.near_tor)]);
+            if locked { return Ok(ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked")); }
             match (near_key, NearRoute::pick(fw.near_tor, rt.tor_manager.socks_addr()), near_client(DoorRoute::Near).await) {
                 (None, _, _) => ctx.not_sent(NEAR_KEY_WORDS, g, "No NEAR key"),
                 (Some(_), None, _) => ctx.not_sent(NEAR_TOR_WORDS, g, "Tor isn't running"),
@@ -2262,8 +2302,9 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             }
         }
         DoorRoute::Phala => {
-            let phala_key = lock_state(&rt.credentials)?.provider_api_key("phala").map(str::to_string);
+            let (locked, phala_key) = { let grd = lock_state(&rt.credentials)?; (grd.is_locked(), grd.provider_api_key("phala").map(str::to_string)) };
             let mut g = ctx.chips(&[transport_chip(fw.token_tor), "Verified TEE", "Zero retention"]);
+            if locked { return Ok(ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked")); }
             match (phala_key, NearRoute::pick(fw.token_tor, rt.tor_manager.socks_addr()), near_client(DoorRoute::Phala).await) {
                 (None, _, _) => ctx.not_sent(PHALA_KEY_WORDS, g, "No Phala key"),
                 (Some(_), None, _) => ctx.not_sent(PHALA_TOR_WORDS, g, "Tor isn't running"),
@@ -2296,7 +2337,9 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             };
             match pays {
                 VenicePays::Key => {
-                    let Some(key) = lock_state(&rt.credentials)?.venice_api_key().map(str::to_string) else { return Ok(ctx.not_sent(VENICE_KEY_WORDS, g, "No Venice key")); };
+                    let (locked, key) = { let grd = lock_state(&rt.credentials)?; (grd.is_locked(), grd.venice_api_key().map(str::to_string)) };
+                    if locked { return Ok(ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked")); }
+                    let Some(key) = key else { return Ok(ctx.not_sent(VENICE_KEY_WORDS, g, "No Venice key")); };
                     let sender = match ctx.sender("Venice", g.clone()).await { Ok(s) => s, Err(r) => return Ok(*r) };
                     match unless_stopped(ctx.stopped, async { ctx.announce(); VeniceClient::new(sender, identity, fw.token_tor).stream_chat_completions(&key, model, ctx.body, &mut show).await }).await {
                         None => ctx.stopped("Direct Venice", g),
@@ -2310,7 +2353,8 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 }
                 VenicePays::Wallet => {
                     funds::ensure_token_wallet(cfg, rt.vm_sender().is_some())?;
-                    let wallet = { let grd = lock_state(&rt.credentials)?; grd.wallet_address_for_kind(WalletKind::Venice).zip(grd.wallet_private_key_for_kind(WalletKind::Venice)).map(|(a, k)| (a.to_string(), Zeroizing::new(k.to_string()))) };
+                    let (locked, wallet) = { let grd = lock_state(&rt.credentials)?; (grd.is_locked(), grd.wallet_address_for_kind(WalletKind::Venice).zip(grd.wallet_private_key_for_kind(WalletKind::Venice)).map(|(a, k)| (a.to_string(), Zeroizing::new(k.to_string())))) };
+                    if locked { return Ok(ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked")); }
                     let Some((address, key)) = wallet else { return Ok(ctx.not_sent(VENICE_WALLET_WORDS, g, "No Venice wallet")); };
                     let sender = match ctx.sender("Venice", g.clone()).await { Ok(s) => s, Err(r) => return Ok(*r) };
                     let client = VeniceClient::new(Arc::clone(&sender), identity, fw.token_tor);
@@ -2328,7 +2372,9 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
         }
         DoorRoute::Tempo => {
             let g = ctx.chips(&[transport_chip(fw.token_tor), "Pays per prompt in USDC.e on Tempo"]);
-            let Some(key) = lock_state(&rt.credentials)?.wallet_private_key_for_kind(WalletKind::Tempo).map(|k| Zeroizing::new(k.to_string())) else {
+            let (locked, key) = { let grd = lock_state(&rt.credentials)?; (grd.is_locked(), grd.wallet_private_key_for_kind(WalletKind::Tempo).map(|k| Zeroizing::new(k.to_string()))) };
+            if locked { return Ok(ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked")); }
+            let Some(key) = key else {
                 return Ok(ctx.not_sent("Set up your Boundless Tempo wallet.\n\nCreate a local Tempo wallet in **Private Cloud** and add USDC.e to pay per request through Boundless over Tor.", g, "Boundless Tempo wallet required"));
             };
             let sender = match ctx.sender("Boundless", g.clone()).await { Ok(s) => s, Err(r) => return Ok(*r) };
@@ -2351,10 +2397,11 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
         DoorRoute::Surplus => {
             const UNCERTAIN: &str = "An earlier Surplus x402 payment has an uncertain status. Check your Surplus Base USDC balance in Private Cloud and clear the alert before sending again.";
             let mut g = ctx.chips(&[transport_chip(fw.token_tor), if cfg.surplus_require_zdr { "Zero Data Retention" } else { "Surplus marketplace" }]);
-            let (api_key, signing_wallet) = {
+            let (locked, api_key, signing_wallet) = {
                 let grd = lock_state(&rt.credentials)?;
-                (grd.surplus_api_key().map(str::to_string), grd.wallet_address_for_kind(WalletKind::Surplus).zip(grd.wallet_private_key_for_kind(WalletKind::Surplus)).map(|(a, k)| (a.to_string(), cloak_core::WalletSigningKey::new(k.to_string()))))
+                (grd.is_locked(), grd.surplus_api_key().map(str::to_string), grd.wallet_address_for_kind(WalletKind::Surplus).zip(grd.wallet_private_key_for_kind(WalletKind::Surplus)).map(|(a, k)| (a.to_string(), cloak_core::WalletSigningKey::new(k.to_string()))))
             };
+            if locked { return Ok(ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked")); }
             if api_key.is_none() && signing_wallet.is_none() && !(fw.token_tor && rt.vm_sender().is_none()) { return Ok(ctx.not_sent(cloak_door::SURPLUS_WALLET_WORDS, g, "No Surplus wallet or key")); }
             let sender = match ctx.sender("Surplus", g.clone()).await { Ok(s) => s, Err(r) => return Ok(*r) };
             let _surplus_lock = rt.surplus_gate.lock().await;
@@ -2442,7 +2489,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             ctx.announce();
             let (svc_cancel, mut stopped_rx) = (Arc::clone(&svc), ctx.stopped.clone());
             let cancel_watcher = tokio::spawn(async move { if stopped_rx.wait_for(|s| *s).await.is_ok() { svc_cancel.cancel_operation(op_id); } });
-            let res = svc.run_private_text_with_sink(cfg.security_profile(), &req, &cfg.spend_policy, &rt.door_state, |_| {}).await;
+            let res = svc.run_private_text_with_sink(profile, &req, &cfg.spend_policy, &rt.door_state, |_| {}).await;
             cancel_watcher.abort();
             if *ctx.stopped.borrow() && res.is_err() {
                 ctx.stopped("Orbio Incognito", g)
@@ -2478,6 +2525,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             if route == DoorRoute::Malibu { base.push("Apple Silicon pool · weight hashes only (no compute proof)"); }
             let g = ctx.chips(&base);
             match key {
+                None if lock_state(&rt.credentials)?.is_locked() => ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked"),
                 None => ctx.not_sent(&if route == DoorRoute::OrbioGateway { "Connect your Orbio account in Private Cloud → Orbio.".into() } else { format!("Add your {} API key in Private Cloud.", route.display_name()) }, g, &format!("No {} key", route.display_name())),
                 Some(_) if via_tor && rt.vm_sender().is_none() => ctx.not_sent(START_CLOAK_WORDS, g, "Cloak isn't running"),
                 Some(key) => match compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await {
@@ -2526,15 +2574,18 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             let res = if route == DoorRoute::OpenGradientPrivate {
                 unless_stopped(ctx.stopped, async {
                     ctx.announce();
-                    svc.run_private_ohttp(cfg.security_profile(), &body_val, via_tor, &cfg.spend_policy, Some(&rt.door_state)).await
+                    svc.run_private_ohttp(profile, &body_val, via_tor, &cfg.spend_policy, Some(&rt.door_state)).await
                 }).await
             } else {
+                if lock_state(&rt.credentials)?.is_locked() {
+                    return Ok(ctx.not_sent(CREDENTIALS_LOCKED_WORDS, g, "Saved credentials locked"));
+                }
                 let Some((addr, key)) = opengradient::opengradient_wallet(rt)? else {
                     return Ok(ctx.not_sent("Create and fund an OpenGradient Base $OPG wallet in Cloud AI → OpenGradient first.", g, "No OpenGradient wallet"));
                 };
                 unless_stopped(ctx.stopped, async {
                     ctx.announce();
-                    svc.run_verified_x402(cfg.security_profile(), &body_val, &key, &addr, None, via_tor, &cfg.spend_policy, Some(&rt.door_state)).await
+                    svc.run_verified_x402(profile, &body_val, &key, &addr, None, via_tor, &cfg.spend_policy, Some(&rt.door_state)).await
                 }).await
             };
             match res {
@@ -3023,7 +3074,11 @@ async fn export_cloakvault(passphrase: String, destination_path: String, app: Ap
     funds::ensure_wallet_terms(&runtime.door_state.config())?;
     let p = destination_path.trim().to_string();
     if p.is_empty() { return Err(AppError::InvalidInput("Choose where to save the backup.".into())); }
+    if lock_state(&runtime.credentials)?.is_locked() {
+        return Err(AppError::Vault(CREDENTIALS_LOCKED_WORDS.into()));
+    }
     funds::require_owner(&app, "Confirm it's you to export your Cloak wallet backup.", "Backup cancelled — owner confirmation was not completed.").await?;
+    funds::ensure_wallet_terms(&runtime.door_state.config())?;
     let rt = Arc::clone(&runtime);
     tokio::task::spawn_blocking(move || lock_state(&rt.credentials)?.export_cloakvault(&passphrase, Path::new(&p)).map_err(|e| AppError::Vault(e.to_string()))).await?
 }
@@ -3125,7 +3180,7 @@ rt_cmds! { async
             }
             DoorRoute::OrbioIncognito => {
                 let svc = crate::orbio::shared_orbio(rt.data_dir.clone(), rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")));
-                let data: Vec<Value> = svc.list_private_models(cfg.security_profile(), cfg.orbio_tor).await.map_err(|e| AppError::Runtime(e.to_string()))?.into_iter()
+                let data: Vec<Value> = svc.list_private_models(cfg.effective_security_profile(), cfg.orbio_tor).await.map_err(|e| AppError::Runtime(e.to_string()))?.into_iter()
                     .map(|m| json!({ "id": cloak_core::orbio::qualified_incognito_model_id(m.provider, &m.id), "object": "model", "owned_by": format!("orbio-incognito:{}", m.provider.as_str()), "name": m.name })).collect();
                 Ok(serde_json::to_vec(&json!({ "object": "list", "data": data })).unwrap_or_default())
             }
@@ -3333,9 +3388,39 @@ async fn open_yukon_url(url: String, window: WebviewWindow, runtime: State<'_, A
 async fn taskmarket_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
     run_taskmarket_action_with_app(&runtime, Some(&app), &action, params).await
 }
+fn require_expected_policy_epoch(params: &Value, live: &cloak_core::PolicySnapshot) -> Result<u64, AppError> {
+    let expected_epoch = params
+        .get("expectedPolicyEpoch")
+        .and_then(Value::as_u64)
+        .filter(|&e| e > 0)
+        .ok_or_else(|| {
+            AppError::InvalidInput(
+                "policy_epoch_required: expectedPolicyEpoch must be a positive policy epoch.".into(),
+            )
+        })?;
+    if live.policy_epoch != expected_epoch {
+        return Err(AppError::InvalidInput(format!(
+            "policy_epoch_drift: expected epoch {expected_epoch}, live epoch is {}",
+            live.policy_epoch
+        )));
+    }
+    Ok(expected_epoch)
+}
 #[tauri::command]
 async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
+    let dir = runtime.data_dir.clone();
+    let mut pre_policy: Option<cloak_core::PolicySnapshot> = None;
     if matches!(action.as_str(), "proposal_approve_handoff" | "handoff_recover" | "siwa_grant_approve") {
+        let pre_cfg = runtime.door_state.config();
+        let pre_ctx = agent_home_policy::host_policy_context(&runtime, &pre_cfg);
+        let pre_dir = dir.clone();
+        let snap = tokio::task::spawn_blocking(move || {
+            agent_home_policy::observe_live_policy(&pre_dir, &pre_cfg, &pre_ctx, Utc::now())
+                .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))
+        })
+        .await
+        .map_err(|e| AppError::InvalidInput(format!("agent_home join error: {e}")))??;
+        require_expected_policy_epoch(&params, &snap)?;
         let prompt = if action == "siwa_grant_approve" {
             "Confirm it's you to approve this SIWA agent access grant."
         } else if action == "handoff_recover" {
@@ -3348,13 +3433,25 @@ async fn agent_home_action(action: String, params: Value, app: AppHandle, runtim
                 "owner_auth_cancelled: Owner verification was cancelled — proposal was not approved.".into(),
             ));
         }
+        pre_policy = Some(snap);
     }
-    let dir = runtime.data_dir.clone();
     let cfg = runtime.door_state.config();
     let ctx = agent_home_policy::host_policy_context(&runtime, &cfg);
-    tokio::task::spawn_blocking(move || run_agent_home_action(&dir, &cfg, &ctx, &action, params))
-        .await
-        .map_err(|e| AppError::InvalidInput(format!("agent_home join error: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        if let Some(ref pre) = pre_policy {
+            let post = agent_home_policy::observe_live_policy(&dir, &cfg, &ctx, Utc::now())
+                .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?;
+            if post.policy_epoch != pre.policy_epoch || post.posture_hash != pre.posture_hash {
+                return Err(AppError::InvalidInput(format!(
+                    "policy_epoch_drift: security posture changed during owner confirmation (epoch {} -> {}). Review and approve again.",
+                    pre.policy_epoch, post.policy_epoch
+                )));
+            }
+        }
+        run_agent_home_action(&dir, &cfg, &ctx, &action, params)
+    })
+    .await
+    .map_err(|e| AppError::InvalidInput(format!("agent_home join error: {e}")))?
 }
 fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, ctx: &agent_home_policy::HostPolicyContext, action: &str, params: Value) -> Result<Value, AppError> {
     let now = Utc::now();
@@ -3366,7 +3463,7 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, ctx: &agent_home_policy:
         let raw = params.get(key).and_then(Value::as_str).ok_or_else(|| AppError::InvalidInput(format!("{key} is required")))?;
         Uuid::parse_str(raw).map_err(|e| AppError::InvalidInput(format!("invalid {key}: {e}")))
     };
-    let effective_profile = if cfg.offline_session_enforced { SecurityProfile::LocalOnly } else { cfg.security_profile() };
+    let effective_profile = cfg.effective_security_profile();
     let owner = cloak_core::Principal {
         principal_id: Uuid::nil(),
         kind: cloak_core::PrincipalKind::Owner,
@@ -3388,21 +3485,13 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, ctx: &agent_home_policy:
             let pid = parse_uuid("proposalId")?;
             let hash = params.get("expectedProposalHash").and_then(Value::as_str).ok_or_else(|| AppError::InvalidInput("expectedProposalHash is required".into()))?;
             let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
-            if let Some(expected_epoch) = params.get("expectedPolicyEpoch").and_then(Value::as_u64)
-                && live.policy_epoch != expected_epoch
-            {
-                return Err(AppError::InvalidInput(format!("policy_epoch_drift: expected epoch {expected_epoch}, live epoch is {}", live.policy_epoch)));
-            }
+            require_expected_policy_epoch(&params, &live)?;
             to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.approve_staged_handoff_proposal(pid, hash, &owner, &live, now).map_err(map_err)?)
         }
         "handoff_recover" => {
             let pid = parse_uuid("proposalId")?;
             let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
-            if let Some(expected_epoch) = params.get("expectedPolicyEpoch").and_then(Value::as_u64)
-                && live.policy_epoch != expected_epoch
-            {
-                return Err(AppError::InvalidInput(format!("policy_epoch_drift: expected epoch {expected_epoch}, live epoch is {}", live.policy_epoch)));
-            }
+            require_expected_policy_epoch(&params, &live)?;
             to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.recover_handoff_commit_authorized(pid, &owner, &live, now).map_err(map_err)?)
         }
         "proposal_deny" => {
@@ -3446,15 +3535,7 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, ctx: &agent_home_policy:
                 .and_then(Value::as_str)
                 .ok_or_else(|| AppError::InvalidInput("expectedProposalHash is required".into()))?;
             let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
-            if let Some(expected_epoch) = params.get("expectedPolicyEpoch").and_then(Value::as_u64)
-                && expected_epoch > 0
-                && live.policy_epoch != expected_epoch
-            {
-                return Err(AppError::InvalidInput(format!(
-                    "policy_epoch_drift: expected epoch {expected_epoch}, live epoch is {}",
-                    live.policy_epoch
-                )));
-            }
+            require_expected_policy_epoch(&params, &live)?;
             let mgr = cloak_core::SiwaIdentityManager::open(dir, Default::default());
             let (proposal, grant) = mgr
                 .approve_grant_proposal(pid, hash, live.policy_epoch)
@@ -3908,7 +3989,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         .map_err(|e| AppError::Runtime(format!("taskmarket open join error: {e}")))??;
     let cfg = rt.door_state.config();
     let live_policy = taskmarket_auth::observe_live_policy(rt, &cfg)?;
-    let (profile, tor_port, tor_unix) = (cfg.security_profile(), rt.tor_manager.socks_addr().map(|a| a.port()), rt.tor_manager.status().unix_socks_path);
+    let (profile, tor_port, tor_unix) = (cfg.effective_security_profile(), rt.tor_manager.socks_addr().map(|a| a.port()), rt.tor_manager.status().unix_socks_path);
     let effective_port = c.config.tor_socks_port.or(tor_port);
     if c.config.security_profile != profile || c.config.tor_socks_port != effective_port || c.config.tor_socks_unix_path != tor_unix {
         c.config.security_profile = profile; c.config.tor_socks_port = effective_port; c.config.tor_socks_unix_path = tor_unix.clone();
@@ -4683,7 +4764,7 @@ fn configure_tripwire_non_activating(window: &WebviewWindow) {
 enum PinnedAppCloud { ChooseProvider { providers: Vec<cloak_core::DoorRoute> }, Switch { enabled: bool, can_switch: bool, detail: String } }
 
 fn pinned_app_cloud(policy: &ConnectedAppPolicy, cfg: &CloakConfig, smart_plan: &[DoorRoute]) -> PinnedAppCloud {
-    let (profile, primary) = (cfg.security_profile(), policy.route.unwrap_or(cfg.default_route));
+    let (profile, primary) = (cfg.effective_security_profile(), policy.route.unwrap_or(cfg.default_route));
     if cfg.door_paused || policy.is_paused { return PinnedAppCloud::Switch { enabled: false, can_switch: false, detail: "Paused".into() }; }
     if !profile.allows_any_cloud() { return PinnedAppCloud::Switch { enabled: false, can_switch: false, detail: "Cloud blocked in Settings".into() }; }
     let mut candidates = vec![primary];
@@ -4717,7 +4798,7 @@ fn tray_contents(runtime: &CloakRuntime, snapshot: &AppStateSnapshot) -> TrayCon
         pinned: pinned_apps(runtime), status: format!("Firewall: {} · {}", snapshot.firewall_level.title(), snapshot.security_profile.short_title()),
         door_paused: snapshot.door_paused, quick_bar_shortcut: snapshot.quick_bar_shortcut.clone(),
         update_available: snapshot.update_available.is_some() && !snapshot.offline_session_enforced && snapshot.security_profile == SecurityProfile::PrivateCloud,
-        allows_cloud: runtime.door_state.config().security_profile().allows_any_cloud(),
+        allows_cloud: runtime.door_state.config().effective_security_profile().allows_any_cloud(),
         tor_on: matches!(runtime.tor_manager.status().state, cloak_core::TorState::Starting | cloak_core::TorState::Bootstrapped),
     }
 }
@@ -5912,6 +5993,15 @@ mod tests {
         assert!(cloak_core::check_provisioning_allowed(cfg.security_profile(), false, "Offline dataset download").is_err());
         cfg.set_security_profile(SecurityProfile::LocalOnly);
         assert!(cloak_core::check_provisioning_allowed(cfg.security_profile(), false, "Hugging Face model download").is_err());
+
+        let (_tmp, rt) = test_rt("offline-tor-vm-gate");
+        rt.door_state.update_config(|c| {
+            c.set_security_profile(SecurityProfile::PrivateCloud);
+            c.offline_session_enforced = true;
+        });
+        assert_eq!(rt.door_state.config().effective_security_profile(), SecurityProfile::LocalOnly);
+        assert!(matches!(rt.start_tor_daemon_internal(), Err(AppError::SecurityProfileBlocked(_))));
+        assert!(matches!(rt.start_zkapi_vm_internal(), Err(AppError::SecurityProfileBlocked(_))));
     }
 
     #[test]
@@ -5958,15 +6048,16 @@ mod tests {
         let draft = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "proposal_draft", json!({ "proposalId": prop.proposal_id })).unwrap();
         assert_eq!(draft["verified"], json!(true));
 
-        // Mismatched expectedPolicyEpoch MUST fail closed!
-        assert!(run_agent_home_action(
-            &rt.data_dir,
-            &cfg,
-            &ctx,
-            "proposal_approve_handoff",
+        // Missing, zero, or mismatched expectedPolicyEpoch MUST fail closed!
+        for bad_params in [
+            json!({ "proposalId": prop.proposal_id, "expectedProposalHash": prop.proposal_hash }),
+            json!({ "proposalId": prop.proposal_id, "expectedProposalHash": prop.proposal_hash, "expectedPolicyEpoch": 0 }),
             json!({ "proposalId": prop.proposal_id, "expectedProposalHash": prop.proposal_hash, "expectedPolicyEpoch": 99 }),
-        )
-        .is_err());
+        ] {
+            assert!(run_agent_home_action(&rt.data_dir, &cfg, &ctx, "proposal_approve_handoff", bad_params).is_err());
+        }
+        assert!(run_agent_home_action(&rt.data_dir, &cfg, &ctx, "handoff_recover", json!({ "proposalId": prop.proposal_id })).is_err());
+        assert!(run_agent_home_action(&rt.data_dir, &cfg, &ctx, "handoff_recover", json!({ "proposalId": prop.proposal_id, "expectedPolicyEpoch": 0 })).is_err());
 
         // Exact epoch + hash commits cleanly and mints verified Ed25519 receipt.
         let committed = run_agent_home_action(
@@ -6009,16 +6100,13 @@ mod tests {
             .unwrap();
         let unified = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "pending_proposals", json!({})).unwrap();
         assert_eq!(unified["countsByDomain"]["siwa"], json!(1));
-        assert!(
-            run_agent_home_action(
-                &rt.data_dir,
-                &cfg,
-                &ctx,
-                "siwa_grant_approve",
-                json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": "sha256:bad", "expectedPolicyEpoch": 1 }),
-            )
-            .is_err()
-        );
+        for bad_siwa in [
+            json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": "sha256:bad", "expectedPolicyEpoch": 1 }),
+            json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": siwa_prop.proposal_hash }),
+            json!({ "proposalId": siwa_prop.proposal_id, "expectedProposalHash": siwa_prop.proposal_hash, "expectedPolicyEpoch": 0 }),
+        ] {
+            assert!(run_agent_home_action(&rt.data_dir, &cfg, &ctx, "siwa_grant_approve", bad_siwa).is_err());
+        }
         let approved = run_agent_home_action(
             &rt.data_dir,
             &cfg,

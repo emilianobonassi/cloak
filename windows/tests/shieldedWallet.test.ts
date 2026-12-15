@@ -397,10 +397,10 @@ test("Audit §3: post-auth policy re-checks, strict offline enforcement, and hon
   assert.match(macWallet, /authenticateForSigning[\s\S]*?guard canConnect, mutation == nil, let liveDeposits = deposits else \{ return \}/);
 
   const macSurplus = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/SurplusMode.swift"), "utf8");
-  assert.match(macSurplus, /authenticateForSigning\(reason: authReason\)[\s\S]*?guard running, !approvingPermit2, !paymentUncertain/);
+  assert.match(macSurplus, /authenticateForSigning\(reason: authReason,\s*bypassGrace:\s*true\)[\s\S]*?guard running, !approvingPermit2, !paymentUncertain/);
 
   const macArc = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/ArcMode.swift"), "utf8");
-  assert.match(macArc, /authenticateForSigning\(reason: authReason\)[\s\S]*?checkSpendNetworks\(networks\)/);
+  assert.match(macArc, /authenticateForSigning\(reason: authReason,\s*bypassGrace:\s*true\)[\s\S]*?checkSpendNetworks\(networks\)/);
 
   const macVenice = readFileSync(resolve(repoRoot, "app/Sources/RegentsCloak/VeniceMode.swift"), "utf8");
   assert.match(macVenice, /authenticateForSigning[\s\S]*?let postPolicy = AppSettings\.spendPolicy/);
