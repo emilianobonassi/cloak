@@ -83,27 +83,24 @@ struct ParserImportResourceLimitTests {
         }
     }
 
-    @Test("LocalAttachment rejects 400 MP PNG pixel-bomb header, spoofed HTML-as-RTF, and symlinked RTFD bundles")
+    @Test("LocalAttachment rejects 121 MP BMP pixel-bomb header, spoofed HTML-as-RTF, and symlinked RTFD bundles")
     func localAttachmentImageRichDocAndRtfdBounds() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: "cloak-audit-att-\(UUID().uuidString)", directoryHint: .isDirectory)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
 
-        // Minimal valid-CRC PNG header declaring 20,000 x 20,000 (400 MP > 100 MP cap)
-        var png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
-        png.append(contentsOf: [0x00, 0x00, 0x00, 0x0D]) // IHDR length 13
-        png.append(contentsOf: Array("IHDR".utf8))
-        png.append(contentsOf: [0x00, 0x00, 0x4E, 0x20]) // width = 20,000
-        png.append(contentsOf: [0x00, 0x00, 0x4E, 0x20]) // height = 20,000
-        png.append(contentsOf: [0x08, 0x02, 0x00, 0x00, 0x00]) // 8-bit RGB
-        png.append(contentsOf: [0x6C, 0x12, 0xD1, 0x6E]) // valid IHDR CRC-32
-        png.append(contentsOf: [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]) // IEND
-        let pngBombURL = root.appending(path: "pixel-bomb.png")
-        try png.write(to: pngBombURL)
+        // Minimal 58-byte BMP header declaring 11,000 x 11,000 (121 MP > 100 MP cap)
+        var bmp = Data(repeating: 0, count: 58)
+        bmp[0] = 0x42; bmp[1] = 0x4D; bmp[2] = 58
+        bmp[10] = 54; bmp[14] = 40
+        bmp[18] = 0xF8; bmp[19] = 0x2A; bmp[22] = 0xF8; bmp[23] = 0x2A
+        bmp[26] = 1; bmp[28] = 24
+        let bmpBombURL = root.appending(path: "pixel-bomb.bmp")
+        try bmp.write(to: bmpBombURL)
         do {
-            _ = try LocalAttachment.from(url: pngBombURL)
-            Issue.record("Expected 400 MP PNG pixel bomb to be rejected before decoding")
+            _ = try LocalAttachment.from(url: bmpBombURL)
+            Issue.record("Expected 121 MP BMP pixel bomb to be rejected before decoding")
         } catch let error as LocalAttachment.ReadError {
             #expect(error.localizedDescription.contains("100 MP"))
         }

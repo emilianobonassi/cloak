@@ -203,14 +203,15 @@ mod tests {
     #[test]
     fn media_walk_enforces_depth_bound() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut deep = tmp.path().to_path_buf();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let mut deep = root.clone();
         for i in 0..=(MAX_MEDIA_DEPTH + 2) {
             deep = deep.join(format!("d{i}"));
         }
         std::fs::create_dir_all(&deep).unwrap();
-        std::fs::write(tmp.path().join("top.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(root.join("top.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         std::fs::write(deep.join("too-deep.png"), b"\x89PNG\r\n\x1a\n").unwrap();
-        let col = MediaCollection::open(tmp.path()).unwrap();
+        let col = MediaCollection::open(&root).unwrap();
         let (paths, skipped) = col.paths().unwrap();
         assert_eq!(paths, vec!["top.png"]);
         assert!(skipped >= 1);

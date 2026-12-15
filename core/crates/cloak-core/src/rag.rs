@@ -258,8 +258,8 @@ fn document_chunks(path: &Path, bytes: &[u8]) -> (MarkdownNoteMetadata, Vec<(usi
 pub fn verify_passage(root: &Path, path: &str, citation: &str, text: &str) -> Result<bool, RagError> { if !is_allowed_rag_file(Path::new(path)) { return Ok(false); }
     let dir = open_approved_folder(root)?; let bytes = read_source(&dir, path)?; let (_, chunks) = document_chunks(Path::new(path), &bytes);
     Ok(chunks.into_iter().any(|(s, e, content)| content == text && document_citation(path, s, e) == citation)) }
-fn walk_safe_files(root: &Dir) -> Vec<(String, i64, i64)> { let (mut results, mut stack, mut visited) = (Vec::new(), vec![(PathBuf::from("."), 0usize)], 0usize); while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = root.read_dir(&dir) else { continue }; for entry in entries.flatten() { visited += 1; if visited > MAX_WALK_ENTRIES || results.len() >= MAX_FILES_PER_FOLDER { results.sort_by(|a, b| a.0.cmp(&b.0)); return results; }
+fn walk_safe_files(root: &Dir) -> Vec<(String, i64, i64)> { let (mut results, mut stack, mut visited) = (Vec::new(), vec![(PathBuf::from("."), 0usize)], 0usize); 'walk: while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = root.read_dir(&dir) else { continue }; for entry in entries.flatten() { visited += 1; if visited > MAX_WALK_ENTRIES || results.len() >= MAX_FILES_PER_FOLDER { break 'walk; }
             let path = dir.join(entry.file_name()); let Ok(meta) = root.symlink_metadata(&path) else { continue };
             #[cfg(windows)] if cap_std::fs::MetadataExt::file_attributes(&meta) & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 { continue; }
             if meta.file_type().is_symlink() { continue; }
