@@ -307,7 +307,7 @@ enum SettingsSearchIndex {
                 id: "priv.zama",
                 title: "Zama Confidential Tokens (Sepolia)",
                 subtitle: "Dev Preview (Sepolia Only): Confidential ERC-7984 tokens with Who can see or spend? access controls and agent proposals in Private Funds",
-                destination: .privateFunds,
+                destination: .privateFunds(.zama),
                 keywords: ["zama", "fhe", "fhevm", "confidential", "erc7984", "shield", "unshield", "sepolia"]
             )
         )
