@@ -825,7 +825,10 @@ impl CloakRuntime {
             prime_tor: cfg.prime_tor, prime_team_id: cfg.prime_team_id, prime_show_gateway_models: cfg.prime_show_gateway_models,
             openrouter_require_zdr: cfg.openrouter_require_zdr, openrouter_allowed_hosts: cfg.openrouter_allowed_hosts, openrouter_attribution: cfg.openrouter_attribution,
             engy_require_zdr: cfg.engy_require_zdr, engy_allowed_regions: cfg.engy_allowed_regions, engy_request_toploc: cfg.engy_request_toploc,
-            chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, paranoid_mode_enabled: cfg.paranoid_mode_enabled, orbio_tor: cfg.orbio_tor,
+            chutes_e2ee_enabled: cfg.chutes_e2ee_enabled,
+            offline_session_enforced: cfg.offline_session_enforced,
+            paranoid_mode_enabled: cfg.paranoid_mode_enabled,
+            orbio_tor: cfg.orbio_tor,
             pearl_residency: cfg.pearl_residency.as_str().into(), pearl_store_prompts: match cloak_core::load_pearl_state(&self.data_dir).profile.store_prompts {
                 cloak_core::StorePromptsPosture::UnknownUserDeclared => "unknownUserDeclared".into(),
                 cloak_core::StorePromptsPosture::DeclaredOff => "declaredOff".into(),
@@ -1621,7 +1624,11 @@ fn enforce_core_profile_invariants(cfg: &mut CloakConfig) {
     cfg.enforce_paranoid_locks();
     let profile = cfg.effective_security_profile();
     if profile.enforces_tor_and_cover() { cfg.firewall_snapshot.token_tor = true; cfg.firewall_snapshot.cover = true; cfg.firewall_snapshot.boundless_attribution = false; }
-    if profile.enforces_prompt_rewriting() && cfg.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off { cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Review; }
+    if profile.enforces_prompt_rewriting()
+        && cfg.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off
+    {
+        cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Review;
+    }
     if !profile.allows_boundless_attribution() { cfg.firewall_snapshot.boundless_attribution = false; }
     if !profile.allows_route(cfg.default_route) { cfg.default_route = DoorRoute::Local; }
 }
@@ -1799,7 +1806,12 @@ async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime:
     if let Err(msg) = prev.validate_firewall_patch(&patch) {
         return Err(AppError::SecurityProfileBlocked(msg.into()));
     }
-    let (prev_tor, tor_patch_sent, profile, neural_pii_patch) = (prev.firewall_snapshot.token_tor, patch.token_tor.is_some(), prev.effective_security_profile(), patch.neural_pii);
+    let (prev_tor, tor_patch_sent, profile, neural_pii_patch) = (
+        prev.firewall_snapshot.token_tor,
+        patch.token_tor.is_some(),
+        prev.effective_security_profile(),
+        patch.neural_pii,
+    );
     for (blocked, msg) in [
         (patch.rewrite_mode == Some(FirewallRewriteMode::Off) && profile.enforces_prompt_rewriting(), "Rewrite wording stays on under zkAPI only."),
         (patch.token_tor == Some(false) && profile.enforces_tor_and_cover(), "Tor for Boundless & Venice stays on under zkAPI only."),
@@ -1874,7 +1886,6 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
         if patch.clear_surplus_uncertain_payment == Some(true) { cfg.surplus_uncertain_payment = None; }
         if let Some(p) = patch.surplus_provider_pin { cfg.surplus_provider_pin = p.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
         if let Some(t) = patch.prime_team_id { cfg.prime_team_id = t.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
-        if let Some(enabled) = patch.paranoid_mode_enabled { cfg.set_paranoid_mode(enabled); }
         enforce_core_profile_invariants(cfg);
     })?;
     if let Some(via_tor) = pearl_tor_patch {
@@ -3888,6 +3899,19 @@ async fn paranoid_action(
             caller_requested_remote: false,
         })
         .map_err(|e| AppError::Runtime(e.to_string()))?
+    } else if action == "prepare_live_consultation" || action == "paranoid.prepare_live_consultation" {
+        let cfg = runtime.door_state.config();
+        let measured_notes_chars = if cfg.local_use_memory {
+            let (u, m) = local_memory::read_memory_pair(&runtime.data_dir, &cfg);
+            u.trim().chars().count() + m.trim().chars().count()
+        } else {
+            0
+        };
+        let mut enriched = params;
+        if let Some(obj) = enriched.as_object_mut() {
+            obj.insert("localNotesCharCount".into(), Value::from(measured_notes_chars));
+        }
+        enriched
     } else {
         params
     };
@@ -5525,14 +5549,20 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             chat_history::read_chats, chat_history::create_chat, chat_history::delete_chat, chat_history::set_chat_saving, chat_history::save_chat_message,
             websites::start_website_import, websites::control_website_import, websites::list_websites, websites::save_website, websites::read_website, websites::remove_website,
-            get_app_state, acknowledge_corrupt_config, quit_app, update_settings, set_paranoid_mode, set_security_profile, apply_firewall_preset, update_firewall_rule, update_spend_policy, set_door_port, open_door_again,
+            get_app_state, acknowledge_corrupt_config, quit_app, update_settings,
+            set_paranoid_mode, set_security_profile, apply_firewall_preset,
+            update_firewall_rule, update_spend_policy, set_door_port, open_door_again,
             clear_spend_receipts, reveal_ledger_backup, reset_spend_ledger, get_cloud_spend_summary, export_cloud_spend_report, restore_defaults, set_chat_model, set_default_route,
             detect_coding_tools, wire_coding_tool, unwire_coding_tool, wire_tool_context_mcp, unwire_tool_context_mcp, get_hermes_status, wire_hermes_privacy, unwire_hermes_privacy, audit_hermes_cloud_migration, export_hermes_cloud_bundle, get_hermes_remote_mcp_status, create_hermes_remote_mcp_lease, revoke_hermes_remote_mcp_lease, test_door_connection, probe_connected_app, list_connected_apps, create_connected_app, remove_connected_app, set_app_pinned, set_app_paused, set_app_rules,
             list_recent_activity, scrub_preview, send_chat_turn, review_chat_turn, stop_chat_turn, get_neural_pii_status, download_neural_pii_model, remove_neural_pii_model,
             trust_proofs::export_chat_receipt, discover_local_servers, set_local_server, upsert_project_profile, delete_project_profile, set_active_project_profile,
             workspace_voice::list_voice_notes, workspace_voice::save_voice_transcript, workspace_voice::summarize_voice_note, workspace_voice::transcribe_voice_wav, workspace_voice::delete_voice_note,
             near_traces::list_near_traces, near_traces::export_near_trace, near_traces::remove_near_trace, near_traces::set_near_share_traces, near_traces::open_near_traces_folder,
-            clipboard_guard::scrub_clipboard_secrets, clipboard_guard::clear_clipboard, clipboard_guard::copy_private_key, cover_traffic::get_cover_log, cover_traffic::clear_cover_log, cover_traffic::get_paranoid_cover_status, cover_traffic::set_paranoid_cover_cap, paranoid_action, session_log::read_session_log,
+            clipboard_guard::scrub_clipboard_secrets, clipboard_guard::clear_clipboard,
+            clipboard_guard::copy_private_key, cover_traffic::get_cover_log,
+            cover_traffic::clear_cover_log, cover_traffic::get_paranoid_cover_status,
+            cover_traffic::set_paranoid_cover_cap, paranoid_action,
+            session_log::read_session_log,
             login_item::get_launch_at_login, login_item::set_launch_at_login, offline_data::get_offline_data, offline_data::set_offline_data_level, offline_data::download_offline_data, offline_data::cancel_offline_data, offline_data::remove_offline_data, offline_data::open_offline_data_folder,
             local_memory::read_local_memory, local_memory::save_local_memory, local_memory::import_hermes_memory, local_memory::open_local_memory_folder,
             diagnostics::check_latest_crash, diagnostics::generate_diagnostic_report, diagnostics::read_license_notices, feedback::submit_cloak_feedback, feedback::scrub_feedback_secrets,
@@ -6703,7 +6733,6 @@ mod tests {
         );
     }
 
-<<<<<<< HEAD
     #[tokio::test]
     async fn arkhai_action_enforces_owner_auth_network_config_and_direct_https_guards() {
         let (_g, rt) = test_rt("arkhai-action");
@@ -6838,5 +6867,13 @@ mod tests {
         assert!(!restored.firewall_snapshot.cover);
         assert_eq!(restored.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Off);
         assert!(restored.firewall_snapshot.boundless_attribution);
+
+        // Real local memory measurement: empty vault reports 0 chars (never fabricated 1,200).
+        let cfg_empty = rt.door_state.config();
+        let (u0, m0) = local_memory::read_memory_pair(&rt.data_dir, &cfg_empty);
+        assert_eq!(u0.trim().chars().count() + m0.trim().chars().count(), 0);
+        local_memory::write_memory_pair(&rt.data_dir, &cfg_empty, "Role: Engineer", "Project notes").unwrap();
+        let (u1, m1) = local_memory::read_memory_pair(&rt.data_dir, &cfg_empty);
+        assert_eq!(u1.trim().chars().count() + m1.trim().chars().count(), "Role: Engineer".len() + "Project notes".len());
     }
 }

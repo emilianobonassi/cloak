@@ -139,6 +139,46 @@ public final class Door {
         }
     }
 
+    public struct ParanoidDoorPolicy: Sendable {
+        public let enabled: Bool
+        public let offlineSessionEnforced: Bool
+        public let securityProfile: String
+        public let localModelReady: Bool
+        public let installedModelLabel: String?
+        public let torReady: Bool
+        public let coverRequired: Bool
+        public let coverState: String
+        public let zkapiReady: Bool
+        public let rewriterReady: Bool
+        public let hostRamGb: UInt64
+
+        public init(
+            enabled: Bool = false,
+            offlineSessionEnforced: Bool = false,
+            securityProfile: String = "privateCloud",
+            localModelReady: Bool = false,
+            installedModelLabel: String? = nil,
+            torReady: Bool = false,
+            coverRequired: Bool = false,
+            coverState: String = "off",
+            zkapiReady: Bool = false,
+            rewriterReady: Bool = false,
+            hostRamGb: UInt64 = max(1, UInt64(ProcessInfo.processInfo.physicalMemory / 1_073_741_824))
+        ) {
+            self.enabled = enabled
+            self.offlineSessionEnforced = offlineSessionEnforced
+            self.securityProfile = securityProfile
+            self.localModelReady = localModelReady
+            self.installedModelLabel = installedModelLabel
+            self.torReady = torReady
+            self.coverRequired = coverRequired
+            self.coverState = coverState
+            self.zkapiReady = zkapiReady
+            self.rewriterReady = rewriterReady
+            self.hostRamGb = hostRamGb
+        }
+    }
+
     public struct Parts: Sendable {
         public typealias NearStreamHandler = @Sendable (
             _ body: Data,
@@ -171,6 +211,7 @@ public final class Door {
         let onRailOutcome: @Sendable (MacRoute, String?, Bool, String?, Bool) -> Void, contextProvider: @Sendable (UUID?) -> LocalContextSnapshot
         let remoteMCPPolicy: @Sendable () -> (dataDir: String, securityProfile: String, offlineEnforced: Bool)
         let taskmarketDataDir: @Sendable () -> String?
+        let paranoidPolicy: @MainActor @Sendable () -> ParanoidDoorPolicy
 
         public init(
             reword: @escaping @Sendable ([String]) async throws(RewriteStop) -> [String], queue: PayQueue,
@@ -198,7 +239,8 @@ public final class Door {
             onRailOutcome: @escaping @Sendable (MacRoute, String?, Bool, String?, Bool) -> Void = { _, _, _, _, _ in },
             contextProvider: @escaping @Sendable (UUID?) -> LocalContextSnapshot = { _ in .empty },
             remoteMCPPolicy: (@Sendable () -> (dataDir: String, securityProfile: String, offlineEnforced: Bool))? = nil,
-            taskmarketDataDir: @escaping @Sendable () -> String? = { nil }
+            taskmarketDataDir: @escaping @Sendable () -> String? = { nil },
+            paranoidPolicy: @escaping @MainActor @Sendable () -> ParanoidDoorPolicy = { ParanoidDoorPolicy() }
         ) {
             self.reword = reword; self.queue = queue; self.exchange = exchange; self.wallet = wallet; self.key = key; self.sealing = sealing
             self.macRoute = macRoute ?? { switch macPayment() { case .zkapi: .zkapi; case .tempo: .tempo; case .venice: .venice } }
@@ -234,6 +276,7 @@ public final class Door {
             self.autoFailoverRoutes = autoFailoverRoutes; self.onRailOutcome = onRailOutcome; self.contextProvider = contextProvider
             self.remoteMCPPolicy = remoteMCPPolicy ?? { ("", "privateCloud", false) }
             self.taskmarketDataDir = taskmarketDataDir
+            self.paranoidPolicy = paranoidPolicy
         }
     }
 
@@ -738,11 +781,55 @@ public final class Door {
         throw Failure(503, "route_unavailable", "No configured route is available for this app.")
     }
 
+    private nonisolated static func fresh64HexIdentity() -> String {
+        SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
+    }
+
+    private func handleParanoidStatus(_ request: HTTPRequest) -> HTTPResponse {
+        let pol = parts.paranoidPolicy()
+        let sp = parts.spendPolicy()
+        let remaining = sp.enabled ? spendSnapshot.remainingTodayMicroUSD(limit: sp.dailyLimitMicroUSD) : nil
+        let effectiveProfile = pol.offlineSessionEnforced ? "localOnly" : pol.securityProfile
+        let remoteRoute = effectiveProfile == "localOnly" ? "local" : "zkapi"
+        let callerRequestedRemote = request.headers["x-cloak-paranoid-remote"]?.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        do {
+            let status = try CloakFFI.paranoidStatus(.init(
+                paranoidEnabled: pol.enabled,
+                offlineSessionEnforced: pol.offlineSessionEnforced,
+                localModelReady: pol.localModelReady,
+                torReady: pol.torReady,
+                coverRequired: pol.coverRequired,
+                zkapiReady: pol.zkapiReady,
+                rewriterReady: pol.rewriterReady,
+                budgetEnforceable: sp.enabled,
+                pendingQuestionReview: false,
+                securityProfile: effectiveProfile,
+                platform: "macos",
+                remoteRoute: remoteRoute,
+                coverState: pol.coverState,
+                installedModelLabel: pol.installedModelLabel,
+                hostRamGb: pol.hostRamGb,
+                remainingBudgetMicroUsd: remaining,
+                callerRequestedRemote: callerRequestedRemote
+            ))
+            let data = try JSONEncoder().encode(status)
+            return HTTPResponse(status: 200, body: data)
+        } catch {
+            return Failure(500, "paranoid_status_error", error.localizedDescription).response(anthropic: false)
+        }
+    }
+
     private func route(_ request: HTTPRequest, body: [UInt8], for app: UUID, route: MacRoute, from side: Side) async -> Routed {
         let path = request.path
         if path.hasPrefix("/v1/context") {
             guard side == .mac, let rec = apps.first(where: { $0.id == app }) else { return .answer(Failure.pass.response(anthropic: false)) }
             return .answer(await LocalContextAPI.handle(request, body: body, app: rec, permissionCenter: permissionCenter, snapshot: parts.contextProvider(rec.policy.projectID)))
+        }
+        if path == "/v1/cloak/paranoid/status" {
+            guard request.method == "GET" else {
+                return .answer(Failure(405, "method_not_allowed", "Method not allowed.").response(anthropic: false))
+            }
+            return .answer(handleParanoidStatus(request))
         }
         let isAnthropic = path.hasPrefix("/v1/messages")
         do throws(Failure) {
@@ -792,7 +879,7 @@ public final class Door {
                  (_, "/v1/decisions"), (_, "/v1/systemone"), (_, "/v1/embeddings"):
                 throw Failure(405, "method_not_allowed", "Method not allowed.")
             default:
-                throw Failure(404, "not_found", "Cloak answers /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, /v1/embeddings, and /v1/models only.")
+                throw Failure(404, "not_found", "Cloak answers /v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, /v1/embeddings, /v1/cloak/paranoid/status, and /v1/models only.")
             }
         } catch { return .answer(error.response(anthropic: isAnthropic)) }
     }
@@ -942,11 +1029,47 @@ public final class Door {
         let destination = "\(route.providerName) · \(effectiveModel.split(separator: "/").last.map(String.init) ?? effectiveModel)"
         note(listed) { $0.destination = destination; if effectiveModel != clientModel { $0.model = "\(clientModel) → \(effectiveModel)" } }
 
-        let identity: String, messages: [[UInt8]], rewrittenLocally: Bool
-        if route == .local || route == .near || route == .orbioIncognito || route == .openGradientPrivate {
-            identity = route == .local ? "local" : (route == .orbioIncognito ? "orbio-incognito" : (route == .openGradientPrivate ? "opengradient-ohttp" : "near")); messages = asked.messages.map { Array(asked.bytes[$0.value.span]) }; rewrittenLocally = false; note(listed) { $0.reworded = 0 }
+        let paranoidPol = parts.paranoidPolicy()
+        let paranoidConsultation = paranoidPol.enabled
+            || ["1", "true"].contains((request.headers["x-cloak-paranoid-consultation"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let routeRewords = !(route == .local || route == .near || route == .orbioIncognito || route == .openGradientPrivate)
+        if routeRewords && paranoidConsultation && !paranoidPol.rewriterReady {
+            throw Failure(503, "cloak_stopped", "Cloak's local prompt rewriter is not ready; cloud consultation blocked.")
+        }
+        let paranoidExpectedSha: String?
+        if paranoidConsultation && route.isCloud {
+            guard let sha = request.headers["x-cloak-paranoid-sha256"]?.trimmingCharacters(in: .whitespacesAndNewlines), !sha.isEmpty else {
+                throw Failure(422, "paranoid_payload_rejected", "Missing required x-cloak-paranoid-sha256 preview digest header; consultation blocked.")
+            }
+            if let root = try? JSONSerialization.jsonObject(with: Data(openAIBytes)) as? [String: Any] {
+                for forbidden in ["tools", "functions", "tool_choice", "web_search", "web_search_options", "search_domain_filter", "plugins", "secondary_recipients", "metadata"] {
+                    if let val = root[forbidden], !(val is NSNull) {
+                        throw Failure(422, "paranoid_payload_rejected", "Field '\(forbidden)' is forbidden in Paranoid consultations.")
+                    }
+                }
+            }
+            paranoidExpectedSha = sha
         } else {
-            (identity, messages) = try await rewriteInOrder(for: sessionKey, asked: asked); let count = asked.messages.count { $0.draft != nil }; rewrittenLocally = count > 0; note(listed) { $0.reworded = count }
+            paranoidExpectedSha = nil
+        }
+
+        let identity: String, messages: [[UInt8]], rewrittenLocally: Bool
+        if !routeRewords {
+            identity = route == .local ? "local" : (route == .orbioIncognito ? "orbio-incognito" : (route == .openGradientPrivate ? "opengradient-ohttp" : "near")); messages = asked.messages.map { Array(asked.bytes[$0.value.span]) }; rewrittenLocally = false; note(listed) { $0.reworded = 0 }
+        } else if let expectedSha = paranoidExpectedSha,
+                  let rawJSON = String(data: Data(openAIBytes), encoding: .utf8),
+                  (try? CloakFFI.paranoidIncomingMatchesDigest(bodyJSON: rawJSON, expectedQuestionSha256: expectedSha)) == true {
+            identity = Self.fresh64HexIdentity()
+            messages = asked.messages.map { Array(asked.bytes[$0.value.span]) }
+            rewrittenLocally = false
+            note(listed) { $0.reworded = 0 }
+        } else {
+            let (rwIdentity, rwMessages) = try await rewriteInOrder(for: sessionKey, asked: asked)
+            identity = paranoidConsultation ? Self.fresh64HexIdentity() : rwIdentity
+            messages = rwMessages
+            let count = asked.messages.count { $0.draft != nil }
+            rewrittenLocally = count > 0
+            note(listed) { $0.reworded = count }
         }
         let pairs = await Self.pairs(asked, sent: messages); if let idx = requests.firstIndex(where: { $0.id == listed }), idx < Self.latest { requests[idx].messages = pairs }
 
@@ -996,6 +1119,24 @@ public final class Door {
             }
         }
         guard !Task.isCancelled, state == .open else { throw .stopped }
+
+        if let expectedSha = paranoidExpectedSha {
+            guard let outboundStr = String(data: outboundBody, encoding: .utf8) else {
+                throw Failure(422, "paranoid_payload_rejected", "Outbound payload must be valid UTF-8 JSON.")
+            }
+            do {
+                try CloakFFI.paranoidVerifyOutbound(
+                    bodyJSON: outboundStr,
+                    expectedQuestionSha256: expectedSha,
+                    prohibitedValues: effectivePolicy.privateTerms,
+                    privateTerms: effectivePolicy.privateTerms,
+                    blockSecrets: effectivePolicy.blockSecrets,
+                    maskEntities: effectivePolicy.maskEntities
+                )
+            } catch {
+                throw Failure(422, "paranoid_payload_rejected", error.localizedDescription)
+            }
+        }
 
         var pricing = Self.modelPricing(in: resolved.modelList, for: effectiveModel)
         if route == .near && pricing == nil, let fb = NearModel.defaultCatalog.first(where: { $0.id == effectiveModel }), let i = fb.inputPricePerMillion, let o = fb.outputPricePerMillion {

@@ -259,8 +259,11 @@ export function ChatView({
   const [consultOpen, setConsultOpen] = useState(false);
   const [consultDraft, setConsultDraft] = useState("");
   const [consultPreview, setConsultPreview] = useState<LiveConsultationPreviewDto | null>(null);
+  const consultSeq = useSeqGuard();
   useEffect(() => { void cloakIpc.paranoidAction("status", { remoteRoute: route, pendingQuestionReview: review !== null }).then((r) => setParanoidStatus(r as typeof paranoidStatus)).catch(() => {}); }, [route, state.securityProfile, state.offlineSessionEnforced, state.paranoidModeEnabled, phase3Status?.torState, review]);
   const buildConsultationPreview = useCallback((overrideText: string) => {
+    const seq = consultSeq.next();
+    const chatId = activeChatIdRef.current;
     const terms = [state.privateWords, state.projectProfiles.find((p) => p.id === state.activeProjectId)?.privateTerms ?? ""].join("\n").split(/[\n,]/).map((s) => s.trim()).filter((s) => s.length >= 3);
     const localHistoryMessages = chat.messages.map((m) => m.text).filter(Boolean);
     const localAttachments = draftFiles.map((f) => ({ name: f.name, charCount: f.text.length }));
@@ -268,7 +271,7 @@ export function ChatView({
       draftText: overrideText,
       localAttachments,
       localHistoryMessages,
-      localNotesCharCount: state.localUseMemory ? 1200 : 0,
+      localNotesCharCount: 0,
       prohibitedLocalValues: localAttachments.map((a) => a.name),
       policy: { blockSecrets: true, maskEntities: true, privateTerms: terms },
       viaTor: true,
@@ -283,12 +286,17 @@ export function ChatView({
         privacyBoundaryNote: "zkAPI separates payment credentials from inference. The provider can still read the submitted abstract question; Cloak does not claim confidential execution or zero retention without independent evidence.",
       },
     }).then((res) => {
+      if (!consultSeq.isCurrent(seq) || activeChatIdRef.current !== chatId) return;
       setConsultPreview(res as unknown as LiveConsultationPreviewDto);
       setConsultOpen(true);
-    }).catch((err) => fail(err));
-  }, [chat.messages, draftFiles, state.privateWords, state.projectProfiles, state.activeProjectId, state.localUseMemory, state.spendPolicy, state.spendSnapshot]);
+    }).catch((err) => {
+      if (!consultSeq.isCurrent(seq) || activeChatIdRef.current !== chatId) return;
+      fail(err, chatId);
+    });
+  }, [chat.messages, consultSeq, draftFiles, state.privateWords, state.projectProfiles, state.activeProjectId, state.spendPolicy, state.spendSnapshot]);
   const removeConsultationFact = (factId: string) => {
     if (!consultPreview) return;
+    const chatId = activeChatIdRef.current;
     const terms = [state.privateWords, state.projectProfiles.find((p) => p.id === state.activeProjectId)?.privateTerms ?? ""].join("\n").split(/[\n,]/).map((s) => s.trim()).filter((s) => s.length >= 3);
     void cloakIpc.paranoidAction("remove_fact", {
       review: consultPreview.review,
@@ -296,12 +304,13 @@ export function ChatView({
       policy: { blockSecrets: true, maskEntities: true, privateTerms: terms },
       priorUserTurns: [],
     }).then((next) => {
+      if (activeChatIdRef.current !== chatId) return;
       const updated = next as { questionSent?: string };
       if (typeof updated.questionSent === "string") {
         setConsultDraft(updated.questionSent);
         buildConsultationPreview(updated.questionSent);
       }
-    }).catch(() => undefined);
+    }).catch((err) => fail(err, chatId));
   };
 
   const fail = (err: unknown, id = chat.id) => setError({ chat: id, text: errText(err) });
@@ -325,7 +334,11 @@ export function ChatView({
   useEffect(() => {
     setVisibleLimit(WINDOW_STEP);
     setReview((r) => (r && r.chatId !== chat.id ? null : r));
-  }, [chat.id]);
+    consultSeq.next();
+    setConsultOpen(false);
+    setConsultPreview(null);
+    setConsultDraft("");
+  }, [chat.id, consultSeq]);
   useEffect(() => {
     stopReading();
     cancelDictation();

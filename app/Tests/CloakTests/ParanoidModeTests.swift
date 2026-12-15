@@ -1,8 +1,11 @@
 import CloakChat
 import CloakControl
+@testable import CloakDoor
 import CloakFFI
-import CloakSupervisor
+@testable import CloakSupervisor
+import CryptoKit
 import Foundation
+import Synchronization
 import Testing
 
 @Suite("Paranoid Mode Cross-Platform Contract")
@@ -235,5 +238,189 @@ struct ParanoidModeTests {
         armedDims.paranoidModeEnabled = true
         let armedJson = String(decoding: try JSONEncoder().encode(armedDims), as: UTF8.self)
         #expect(armedJson.contains("\"paranoidModeEnabled\":true"))
+    }
+
+    @Test("macOS CloakDoor enforces GET /v1/cloak/paranoid/status, rewriter readiness, and non-identity rewriter SHA-256 gate", .timeLimit(.minutes(1)))
+    @MainActor
+    func macOSCloakDoorParanoidEnforcementAndNonIdentityRewriter() async throws {
+        let folder = try makeCloakTestTempDir("cloak-paranoid-door")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let policyBox = Mutex<Door.ParanoidDoorPolicy>(Door.ParanoidDoorPolicy(
+            enabled: true,
+            offlineSessionEnforced: false,
+            securityProfile: "localOnly",
+            localModelReady: true,
+            installedModelLabel: "Inkling 2 Mini",
+            torReady: true,
+            coverRequired: true,
+            coverState: "active",
+            zkapiReady: true,
+            rewriterReady: false,
+            hostRamGb: 24
+        ))
+        let capturedBodies = Mutex<[String]>([])
+        let modelsPayload = #"{"object":"list","data":[{"id":"claude-sonnet-4","object":"model"}]}"#
+        let completionPayload = #"{"id":"chatcmpl-mac-paranoid","object":"chat.completion","model":"claude-sonnet-4","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Use an SLA-weighted tie breaker."}}],"usage":{"prompt_tokens":20,"completion_tokens":12}}"#
+
+        let key = SymmetricKey(size: .bits256)
+        let standIn = PayTests.StandIn(answers: ["GET /v1/models": modelsPayload])
+        let door = Door(
+            file: folder.appending(path: "apps"),
+            wallet: folder.appending(path: "wallet"),
+            parts: Door.Parts(
+                reword: { texts throws(RewriteStop) in texts.map { "Abstracted: \($0)" } },
+                queue: PayQueue(line: standIn.line),
+                exchange: { _, _ in throw POSIXError(.EIO) },
+                wallet: { nil },
+                key: { Data() },
+                sealing: { key },
+                macRoute: { .venice },
+                veniceModels: { Data(modelsPayload.utf8) },
+                veniceComplete: { body, _ in
+                    capturedBodies.withLock { $0.append(String(decoding: body, as: UTF8.self)) }
+                    return Data(completionPayload.utf8)
+                },
+                venicePays: { .key },
+                privacyPolicy: { PrivacyShieldPolicy(blockSecrets: true, maskEntities: true, neuralPII: false, privateTerms: ["Northwind Bio"]) },
+                paranoidPolicy: { policyBox.withLock { $0 } }
+            ),
+            port: { 0 }
+        )
+        await door.open()
+        try #require(door.state == .open)
+        let pass = try #require(await door.add("ParanoidMacAgent"))
+
+        // 1. GET /v1/cloak/paranoid/status preserves localOnly monotonically even with x-cloak-paranoid-remote: 1
+        let statusRes = try await cloakTestSendHTTP(
+            method: "GET",
+            url: "http://127.0.0.1:\(door.port)/v1/cloak/paranoid/status",
+            apiKey: pass,
+            extraHeaders: ["x-cloak-paranoid-remote": "1"]
+        )
+        #expect(statusRes.status == 200)
+        let statusDTO = try JSONDecoder().decode(CloakFFI.ParanoidStatusDTO.self, from: statusRes.data)
+        #expect(statusDTO.localOnlyPreserved)
+        #expect(!statusDTO.remoteConsultationReady)
+        #expect(!statusDTO.callerCanWidenPermissions)
+
+        // Non-GET to /v1/cloak/paranoid/status -> 405
+        let postStatus = try await cloakTestHTTPPost(
+            port: door.port,
+            path: "/v1/cloak/paranoid/status",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            body: "{}"
+        )
+        #expect(postStatus.status == 405)
+
+        // 2. Rewriter not ready -> 503 with zero upstream calls
+        let question = "What is a clean rubric for ranking delayed orders by deadline and tier?"
+        let questionBody = #"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"\#(question)"}]}"#
+        policyBox.withLock {
+            $0 = Door.ParanoidDoorPolicy(
+                enabled: true, offlineSessionEnforced: false, securityProfile: "anonCloud",
+                localModelReady: true, installedModelLabel: "Inkling 2 Mini",
+                torReady: true, coverRequired: true, coverState: "active",
+                zkapiReady: true, rewriterReady: false, hostRamGb: 24
+            )
+        }
+        let noRewriter = try await cloakTestHTTPPost(
+            port: door.port, path: "/v1/chat/completions",
+            apiKeyHeader: "Authorization: Bearer \(pass)", body: questionBody
+        )
+        #expect(noRewriter.status == 503)
+        #expect(capturedBodies.withLock { $0.count } == 0)
+
+        // 3. Rewriter ready -> missing x-cloak-paranoid-sha256 -> 422 with zero upstream calls
+        policyBox.withLock {
+            $0 = Door.ParanoidDoorPolicy(
+                enabled: true, offlineSessionEnforced: false, securityProfile: "anonCloud",
+                localModelReady: true, installedModelLabel: "Inkling 2 Mini",
+                torReady: true, coverRequired: true, coverState: "active",
+                zkapiReady: true, rewriterReady: true, hostRamGb: 24
+            )
+        }
+        let missingSha = try await cloakTestHTTPPost(
+            port: door.port, path: "/v1/chat/completions",
+            apiKeyHeader: "Authorization: Bearer \(pass)", body: questionBody
+        )
+        #expect(missingSha.status == 422)
+        #expect(capturedBodies.withLock { $0.count } == 0)
+
+        // 4. Pre-reviewed exact abstract question succeeds with HTTP 200 without being double-rewritten
+        let reviewedSha = "sha256:\(cloakTestSHA256Hex(Data(question.utf8)))"
+        let okReviewed = try await cloakTestHTTPPost(
+            port: door.port, path: "/v1/chat/completions",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            extraHeaders: ["x-cloak-paranoid-sha256": reviewedSha],
+            body: questionBody
+        )
+        #expect(okReviewed.status == 200)
+        #expect(capturedBodies.withLock { $0.count } == 1)
+        #expect(capturedBodies.withLock { $0.last ?? "" }.contains(question))
+        #expect(!capturedBodies.withLock { $0.last ?? "" }.contains("Abstracted: "))
+
+        // 5. Unreviewed draft passes through the real non-identity rewriter and succeeds when digest matches post-rewrite text
+        let rawDraft = "How should a team prioritize overdue support tickets?"
+        let rewrittenDraft = "Abstracted: \(rawDraft)"
+        let draftBody = #"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"\#(rawDraft)"}]}"#
+        let okRewritten = try await cloakTestHTTPPost(
+            port: door.port, path: "/v1/chat/completions",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            extraHeaders: ["x-cloak-paranoid-sha256": "sha256:\(cloakTestSHA256Hex(Data(rewrittenDraft.utf8)))"],
+            body: draftBody
+        )
+        #expect(okRewritten.status == 200)
+        #expect(capturedBodies.withLock { $0.count } == 2)
+        #expect(capturedBodies.withLock { $0.last ?? "" }.contains(rewrittenDraft))
+
+        // 6. Privacy Shield masking unredacted email breaks digest match -> 422 with zero upstream calls
+        let leaky = "Advise alice@example.com on SLA escalation."
+        let leakyBody = #"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"\#(leaky)"}]}"#
+        let maskedMismatch = try await cloakTestHTTPPost(
+            port: door.port, path: "/v1/chat/completions",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            extraHeaders: ["x-cloak-paranoid-sha256": "sha256:\(cloakTestSHA256Hex(Data(leaky.utf8)))"],
+            body: leakyBody
+        )
+        #expect(maskedMismatch.status == 422)
+        #expect(capturedBodies.withLock { $0.count } == 2)
+
+        // 7. Forbidden web_search_options -> 422 with zero upstream calls
+        let searchBody = #"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"\#(question)"}],"web_search_options":{"search_context_size":"high"}}"#
+        let badSearch = try await cloakTestHTTPPost(
+            port: door.port, path: "/v1/chat/completions",
+            apiKeyHeader: "Authorization: Bearer \(pass)",
+            extraHeaders: ["x-cloak-paranoid-sha256": reviewedSha],
+            body: searchBody
+        )
+        #expect(badSearch.status == 422)
+        #expect(capturedBodies.withLock { $0.count } == 2)
+        await door.close()
+    }
+
+    @Test("macOS Supervisor refuses ending cover session while Paranoid Mode is locked on")
+    @MainActor
+    func supervisorParanoidCoverLock() throws {
+        let dir = try makeCloakTestTempDir("cloak-sup-paranoid")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let qwen = Manifest.Model(name: "test-rewriter", label: "Test Rewriter", memory: 4 << 30, files: [])
+        let manifest = Manifest(
+            release: "0.11.2", build: "test", cloakMemory: 10 << 30,
+            model: qwen.name, answerModels: [qwen], pins: []
+        )
+        let layout = Layout(bundle: dir.appending(path: "bundle"), support: dir.appending(path: "support"))
+        let lockState = Mutex(false)
+        let sup = try Supervisor(manifest: manifest, layout: layout, cover: { true }, restAfter: { nil })
+        sup.isParanoidModeLocked = { lockState.withLock { $0 } }
+
+        // Unlocked: ending protected session succeeds
+        #expect(sup.endProtectedCoverSession())
+        #expect(sup.coverSessionState == .stoppedSessionEnded)
+
+        // Locked: ending protected session is refused
+        lockState.withLock { $0 = true }
+        sup.restartProtectedCoverSession()
+        #expect(!sup.endProtectedCoverSession())
     }
 }

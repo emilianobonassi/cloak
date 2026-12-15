@@ -391,7 +391,7 @@ impl DoorState {
     }
     pub fn smart_private_plan(&self, preset: SmartPrivatePreset, ready: impl Fn(DoorRoute) -> bool) -> Vec<DoorRoute> {
         let g = self.lock_inner();
-        g.provider_health.plan(preset, g.config.security_profile(), ready, Instant::now())
+        g.provider_health.plan(preset, g.config.effective_security_profile(), ready, Instant::now())
     }
     fn record_outcome(&self, route: DoorRoute, model: Option<&str>, failure: Option<&str>, accepted_paid_work: bool) {
         self.lock_inner().provider_health.record_for_model(route, model, failure, accepted_paid_work, Instant::now());
@@ -516,6 +516,7 @@ impl DoorState {
             Some(cloud_switched_off())
         } else { None }
     }
+    fn has_reworder(&self) -> bool { self.reworder.get().is_some() }
     async fn reworded(&self, session_key: &SessionKey, asked: &Asked) -> Result<(String, Vec<Value>), DoorFailure> {
         let Some(reword) = self.reworder.get() else { return Err(RewriteStop::Stopped.into()); };
         let mem = {
@@ -560,7 +561,7 @@ fn ordered_ids(list: &[u8]) -> Option<Vec<String>> {
 }
 
 fn every_route_refused(cfg: &CloakConfig, candidates: &[DoorRoute]) -> Option<String> {
-    let profile = cfg.security_profile();
+    let profile = cfg.effective_security_profile();
     candidates.iter().map(|&r| profile.route_refusal(r)).collect::<Option<Vec<_>>>().and_then(|v| v.into_iter().next())
 }
 
@@ -931,7 +932,7 @@ fn admit_request_with_usage(state: &DoorState, headers: &HeaderMap, side: Side, 
             (primary, vec![primary])
         } else {
             let failover = if g.config.smart_auto_failover {
-                g.provider_health.failover(primary, g.config.smart_private_preset, g.config.security_profile(), Instant::now())
+                g.provider_health.failover(primary, g.config.smart_private_preset, g.config.effective_security_profile(), Instant::now())
             } else { Vec::new() };
             let mut cands = vec![primary];
             for r in policy.allowed_alternatives.iter().copied().chain(failover) {
@@ -967,7 +968,17 @@ fn ok_response(content_type: &'static str, body: Vec<u8>) -> Response {
 async fn handle_healthz(State(state): State<DoorState>, headers: HeaderMap) -> Response {
     if let Err(e) = check_browser_origin(&headers) { return e.into_http_response(false); }
     let c = state.config();
-    ok_response("application/json", serde_json::to_vec(&json!({"ok": true, "service": "cloak-door", "paused": c.door_paused, "securityProfile": c.security_profile(), "defaultRoute": c.default_route})).unwrap_or_default())
+    ok_response(
+        "application/json",
+        serde_json::to_vec(&json!({
+            "ok": true,
+            "service": "cloak-door",
+            "paused": c.door_paused,
+            "securityProfile": c.effective_security_profile(),
+            "defaultRoute": c.default_route,
+        }))
+        .unwrap_or_default(),
+    )
 }
 
 async fn handle_models(state: DoorState, headers: HeaderMap, side: Side) -> Response {
@@ -999,7 +1010,9 @@ async fn handle_embeddings(state: DoorState, headers: HeaderMap, body: Body, sid
     if let Err(e) = check_json_content_type(&headers) { return e.into_http_response(false); }
     let Ok(bytes) = to_bytes(body, MAX_REQUEST_BODY_BYTES).await else { return DoorFailure::request_too_large().into_http_response(false); };
     let cfg = state.config();
-    if let Some(r) = cfg.security_profile().route_refusal(DoorRoute::Local) { return DoorFailure::security_profile_blocked(r).into_http_response(false); }
+    if let Some(r) = cfg.effective_security_profile().route_refusal(DoorRoute::Local) {
+        return DoorFailure::security_profile_blocked(r).into_http_response(false);
+    }
     if cfg.privacy_shield_policy_for_project(admitted.project_id).block_secrets
         && let Some(err) = check_blocked_secrets(&state, &admitted, "local-embeddings", "/v1/embeddings", started, &[&bytes])
     {
@@ -1031,7 +1044,16 @@ async fn handle_decisions(state: DoorState, headers: HeaderMap, body: Body, side
 }
 
 async fn handle_not_found() -> Response {
-    DoorFailure::new(StatusCode::NOT_FOUND, "not_found", "Cloak answers /healthz, /v1/models, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/embeddings, /v1/decisions, /v1/systemone, and /v1/context/* only.").into_http_response(false)
+    DoorFailure::new(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        concat!(
+            "Cloak answers /healthz, /v1/models, /v1/chat/completions, /v1/responses, ",
+            "/v1/messages, /v1/messages/count_tokens, /v1/embeddings, /v1/decisions, ",
+            "/v1/systemone, /v1/cloak/paranoid/status, and /v1/context/* only.",
+        ),
+    )
+    .into_http_response(false)
 }
 
 fn require_context_backend(state: &DoorState) -> Result<Arc<dyn ContextBackend>, DoorFailure> {
@@ -1050,8 +1072,13 @@ fn admit_context_mcp_caller(state: &DoorState, headers: &HeaderMap) -> Result<Co
         let cfg = state.config();
         if cfg.door_paused { return Err(DoorFailure::connected_apps_paused()); }
         let data_dir = state.taskmarket_data_dir();
-        let validated = cloak_core::validate_remote_mcp_token(&data_dir, &presented, cfg.security_profile(), cfg.offline_session_enforced)
-            .ok_or_else(DoorFailure::unauthorized)?;
+        let validated = cloak_core::validate_remote_mcp_token(
+            &data_dir,
+            &presented,
+            cfg.effective_security_profile(),
+            cfg.offline_session_enforced,
+        )
+        .ok_or_else(DoorFailure::unauthorized)?;
         return Ok(ContextMcpCaller::Remote {
             lease_id: validated.lease_id,
             app_name: format!("[Remote Agent: {}]", validated.label),
@@ -1221,7 +1248,24 @@ async fn handle_private_pay_propose(State(state): State<DoorState>, headers: Hea
     let sym = p.asset_symbol.trim().to_ascii_uppercase();
     let decimals = if matches!(sym.as_str(), "USDC" | "USDT" | "DAI") { 1e6 } else { 1e18 };
     // Host-owned guardrail input (never trusted from caller) + file-locked atomic ledger update.
-    let guard_input = cloak_core::GuardrailInput { action: cloak_core::GuardrailAction::FundAi, token_symbol: sym, amount: (p.amount_atomic as f64) / decimals, available_balance: None, recipient_address: p.recipient_address, own_deposit_address: None, known_personas, own_deposits: vec![], recent_exits: vec![], pool_buckets: vec![], current_pool_leaves: None, uses_relayer: true, via_tor: cfg.firewall_snapshot.token_tor || cfg.security_profile().enforces_tor_and_cover(), cross_wallet_gas_sponsor: None, now_unix: Utc::now().timestamp() };
+    let guard_input = cloak_core::GuardrailInput {
+        action: cloak_core::GuardrailAction::FundAi,
+        token_symbol: sym,
+        amount: (p.amount_atomic as f64) / decimals,
+        available_balance: None,
+        recipient_address: p.recipient_address,
+        own_deposit_address: None,
+        known_personas,
+        own_deposits: vec![],
+        recent_exits: vec![],
+        pool_buckets: vec![],
+        current_pool_leaves: None,
+        uses_relayer: true,
+        via_tor: cfg.firewall_snapshot.token_tor
+            || cfg.effective_security_profile().enforces_tor_and_cover(),
+        cross_wallet_gas_sponsor: None,
+        now_unix: Utc::now().timestamp(),
+    };
     let req = cloak_core::ShieldedSpendRequest { merchant_id: p.merchant_id, asset_symbol: p.asset_symbol, amount_atomic: p.amount_atomic, host_owner_approved: false, requests_note_secret_or_witness: p.requests_note_secret_or_witness, requested_receipt_visibility: p.requested_receipt_visibility };
     let ledger_path = data_dir.join("wallet").join("shielded-grants.json");
     match cloak_core::ShieldedGrantLedger::with_locked(ledger_path, |l| l.propose_or_reserve(p.grant_id, &app.name, &req, p.plan_sha256, Some(&guard_input), false, Utc::now())) {
@@ -1282,11 +1326,23 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         let model_local_or_eco = serde_json::from_slice::<Value>(&raw_bytes).ok()
             .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_string))
             .is_some_and(|m| requests_local_only(&headers, &m) || cloak_core::is_economy_auto_model(&m));
-        (hdr_local_or_eco || model_local_or_eco) && cfg.security_profile().route_refusal(DoorRoute::Local).is_none()
+        (hdr_local_or_eco || model_local_or_eco) && cfg.effective_security_profile().route_refusal(DoorRoute::Local).is_none()
     };
     if !may_reroute_local && let Some(refusal) = every_route_refused(&cfg, &admitted.candidates) {
         let err = DoorFailure::security_profile_blocked(refusal);
-        log_door_failure(&state, &admitted, admitted.primary, None, endpoint, "blocked", &err, 0, Vec::new(), format!("Blocked by SecurityProfile ({}).", cfg.security_profile().as_str()), started);
+        log_door_failure(
+            &state,
+            &admitted,
+            admitted.primary,
+            None,
+            endpoint,
+            "blocked",
+            &err,
+            0,
+            Vec::new(),
+            format!("Blocked by SecurityProfile ({}).", cfg.effective_security_profile().as_str()),
+            started,
+        );
         return err.into_http_response(anthropic);
     }
     let read = match wire {
@@ -1355,7 +1411,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         let local_list = state.models(DoorRoute::Local).await.ok();
         let local_ok = local_list.as_deref().and_then(ordered_ids).is_some_and(|o| !o.is_empty());
         let econ_in = cloak_core::extract_economy_route_input(
-            &openai_bytes, cfg.security_profile(), cfg.offline_session_enforced,
+            &openai_bytes, cfg.effective_security_profile(), cfg.offline_session_enforced,
             state.app_local_only(admitted.id), local_ok, has_cloud,
             None, true, true, prior_failures, margin_ok,
         );
@@ -1390,12 +1446,70 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         }
     };
     let model_label = if model == requested_model { requested_model.clone() } else { format!("{requested_model} → {model}") };
-    let (shield_input, reworded, identity) = if route.rewords() {
-        match state.reworded(&session_key, &asked).await.and_then(|(id, msgs)| Ok((asked::with_messages(&openai_bytes, msgs)?, id))) {
-            Ok((b, id)) => (b, asked.drafts(), id),
-            Err(err) => {
-                log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "error", &err, 0, Vec::new(), err.message.clone(), started);
+    let paranoid_consultation = cfg.paranoid_mode_enabled
+        || header_str(&headers, "x-cloak-paranoid-consultation")
+            .is_some_and(|v| matches!(v, "1" | "true"));
+    if route.rewords() && !state.has_reworder() {
+        let err: DoorFailure = RewriteStop::Stopped.into();
+        log_door_failure(&state, &admitted, route, Some(model_label), endpoint, "error", &err, 0, Vec::new(), err.message.clone(), started);
+        return err.into_http_response(anthropic);
+    }
+    let paranoid_expected_sha = if paranoid_consultation && route.is_cloud() {
+        match header_str(&headers, "x-cloak-paranoid-sha256")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sha) => Some(sha.to_string()),
+            None => {
+                let err = DoorFailure::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "paranoid_payload_rejected",
+                    "Missing required x-cloak-paranoid-sha256 preview digest header; consultation blocked.",
+                );
+                log_door_failure(
+                    &state, &admitted, route, Some(model_label), endpoint, "blocked", &err,
+                    0, Vec::new(), "Blocked Paranoid consultation without preview digest.".into(), started,
+                );
                 return err.into_http_response(anthropic);
+            }
+        }
+    } else {
+        None
+    };
+    let (shield_input, reworded, identity) = if route.rewords() {
+        // When the caller already reviewed the exact abstract question text (matching the
+        // preview SHA-256), verify rewriter readiness above and skip double-rewriting after
+        // approval so non-identity rewriters never silently mutate reviewed text or break
+        // the preview-matches-wire digest. Unreviewed drafts still pass through the rewriter
+        // and verify against the post-rewrite digest below.
+        let skip_double_rewrite = paranoid_expected_sha
+            .as_deref()
+            .is_some_and(|sha| cloak_core::incoming_matches_reviewed_digest(&openai_bytes, sha));
+        if skip_double_rewrite {
+            (openai_bytes, 0, crate::sender::fresh_64_hex_identity())
+        } else {
+            match state.reworded(&session_key, &asked).await.and_then(|(id, msgs)| Ok((asked::with_messages(&openai_bytes, msgs)?, id))) {
+                Ok((b, id)) => (
+                    b,
+                    asked.drafts(),
+                    if paranoid_consultation { crate::sender::fresh_64_hex_identity() } else { id },
+                ),
+                Err(err) => {
+                    log_door_failure(
+                        &state,
+                        &admitted,
+                        route,
+                        Some(model_label),
+                        endpoint,
+                        "error",
+                        &err,
+                        0,
+                        Vec::new(),
+                        err.message.clone(),
+                        started,
+                    );
+                    return err.into_http_response(anthropic);
+                }
             }
         }
     } else {
@@ -1434,42 +1548,24 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         Err(_) => return DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "shield_task_failed", "Privacy shield task failed.").into_http_response(anthropic),
     };
     let mut outbound_bytes = match asked::outbound(&protected_bytes, &model) { Ok(b) => b, Err(e) => return e.into_http_response(anthropic) };
-    let paranoid_consultation = cfg.paranoid_mode_enabled
-        || header_str(&headers, "x-cloak-paranoid-consultation")
-            .is_some_and(|v| matches!(v, "1" | "true"));
-    if paranoid_consultation && route.is_cloud() {
-        let Some(expected_sha) = header_str(&headers, "x-cloak-paranoid-sha256")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            let err = DoorFailure::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "paranoid_payload_rejected",
-                "Missing required x-cloak-paranoid-sha256 preview digest header; consultation blocked.",
-            );
-            log_door_failure(
-                &state, &admitted, route, Some(model_label), endpoint, "blocked", &err,
-                masked_count, Vec::new(), "Blocked Paranoid consultation without preview digest.".into(), started,
-            );
-            return err.into_http_response(anthropic);
-        };
-        if let Err(reason) = cloak_core::verify_final_outbound_payload(
+    if let Some(expected_sha) = paranoid_expected_sha.as_deref()
+        && let Err(reason) = cloak_core::verify_final_outbound_payload(
             &outbound_bytes,
             expected_sha,
             &shield_policy.private_terms,
             &shield_policy,
-        ) {
-            let err = DoorFailure::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "paranoid_payload_rejected",
-                reason,
-            );
-            log_door_failure(
-                &state, &admitted, route, Some(model_label), endpoint, "blocked", &err,
-                masked_count, Vec::new(), "Blocked Paranoid consultation payload.".into(), started,
-            );
-            return err.into_http_response(anthropic);
-        }
+        )
+    {
+        let err = DoorFailure::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "paranoid_payload_rejected",
+            reason,
+        );
+        log_door_failure(
+            &state, &admitted, route, Some(model_label), endpoint, "blocked", &err,
+            masked_count, Vec::new(), "Blocked Paranoid consultation payload.".into(), started,
+        );
+        return err.into_http_response(anthropic);
     }
     let header_lean = header_str(&headers, "x-cloak-lean").is_some_and(|v| matches!(v, "1" | "true" | "yes" | "on"));
     let eff_budget = header_str(&headers, "x-cloak-thinking-budget").and_then(|s| s.parse::<u32>().ok()).or(admitted.thinking_budget_tokens);
@@ -1605,8 +1701,8 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             }
         }
     }
-    // Re-check live SecurityProfile right before send for ALL callers (including guest agents).
-    if let Some(refusal) = state.config().security_profile().route_refusal(route) {
+    // Re-check live effective SecurityProfile right before send for ALL callers (including guest agents).
+    if let Some(refusal) = state.config().effective_security_profile().route_refusal(route) {
         return reject_before_send(reservation_id, &mut perm_hold, DoorFailure::security_profile_blocked(refusal), None);
     }
     if !admitted.agent && let Some(err) = state.refusal_before_send(admitted.id, route) {

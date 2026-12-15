@@ -6,7 +6,12 @@ import SwiftUI
 
 struct GeneralPane: View {
     @Bindable var settings: AppSettings
-    let prompt: QuickPrompt; let supervisor: Supervisor; let download: ModelDownload; let updates: Updates; let payer: Payer; let openFirewall: () -> Void
+    let prompt: QuickPrompt
+    let supervisor: Supervisor
+    let download: ModelDownload
+    let updates: Updates
+    let payer: Payer
+    let openFirewall: () -> Void
     @State private var login = LoginItem.stage
     @State private var blockedVoiceDownload: (() -> Void)?
 

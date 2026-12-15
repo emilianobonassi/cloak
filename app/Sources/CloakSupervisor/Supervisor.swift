@@ -74,6 +74,7 @@ public final class Supervisor {
     @ObservationIgnored public let managedMlxServe: MlxServeManagedRuntime
     @ObservationIgnored public var door: ((Int32) -> Void)?
     public var allowStart: () -> Bool = { true }; public var allowDirectCloud: () -> Bool = { true }
+    public var isParanoidModeLocked: @MainActor () -> Bool = { false }
     public var persistEncryptedKVCache: () -> Bool = { false }
     public var preferredMlxEngine: () -> ManagedMlxEnginePreference = { .vmlxWorker }
 
@@ -663,16 +664,33 @@ public final class Supervisor {
         coverTraffic.setSessionLimits(maxBytes: max(megabytes, 1) * 1024 * 1024, maxRequests: coverTraffic.maxRequestsPerSession)
         syncCover()
     }
-    public func endProtectedCoverSession() { coverTraffic.endProtectedSession(); cover = false }
+    @discardableResult
+    public func endProtectedCoverSession() -> Bool {
+        guard !isParanoidModeLocked() else { return false }
+        coverTraffic.endProtectedSession()
+        cover = false
+        return true
+    }
     public func restartProtectedCoverSession() {
         if coverTraffic.sessionState == .stoppedSessionEnded { coverTraffic.stop(nextState: .off) }
         syncCover()
     }
 
     public func syncCover() {
-        guard phase == .running, let socket = torSocket else { coverTraffic.stop(nextState: .pausedTorDown); cover = nil; return }
-        if coverTraffic.sessionState == .stoppedSessionEnded { cover = false; return }
-        let on = wantsCover()
+        guard phase == .running, let socket = torSocket else {
+            coverTraffic.stop(nextState: .pausedTorDown)
+            cover = nil
+            return
+        }
+        if coverTraffic.sessionState == .stoppedSessionEnded {
+            if isParanoidModeLocked() {
+                coverTraffic.stop(nextState: .off)
+            } else {
+                cover = false
+                return
+            }
+        }
+        let on = wantsCover() || isParanoidModeLocked()
         if on { coverTraffic.start(torSocket: socket) } else { coverTraffic.stop(nextState: .off) }
         cover = on && coverTraffic.sessionState == .active
     }

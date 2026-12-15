@@ -261,6 +261,13 @@ extension Chat {
         (settings.paranoidModeEnabled || settings.securityProfile.enforcesPromptRewriting) && mode != .llama && mode != .near
     }
 
+    private func measuredLocalNotesCharCount() -> Int {
+        guard settings.localUseMemory else { return 0 }
+        let loaded = LocalMemoryStore().load(syncHermes: settings.localSyncHermesMemory)
+        return loaded.user.trimmingCharacters(in: .whitespacesAndNewlines).count
+            + loaded.memory.trimmingCharacters(in: .whitespacesAndNewlines).count
+    }
+
     func openParanoidAbstractConsultation() {
         guard settings.paranoidModeEnabled, !settings.offlineSessionEnforced,
               let source = selected, kind(of: source) == .llama else { return }
@@ -293,7 +300,7 @@ extension Chat {
             draftText: trimmed,
             localAttachments: attachments,
             localHistoryMessages: historyMessages,
-            localNotesCharCount: settings.localUseMemory ? 1_200 : 0,
+            localNotesCharCount: measuredLocalNotesCharCount(),
             prohibitedLocalValues: attachments.map(\.name),
             privateTerms: privateTerms,
             priorRemoteTurns: [],
@@ -321,7 +328,7 @@ extension Chat {
             draftText: editedText,
             localAttachments: current.attachments,
             localHistoryMessages: current.localHistoryMessages,
-            localNotesCharCount: settings.localUseMemory ? 1_200 : 0,
+            localNotesCharCount: measuredLocalNotesCharCount(),
             prohibitedLocalValues: current.attachments.map(\.name),
             privateTerms: current.privateTerms,
             priorRemoteTurns: [],
@@ -334,7 +341,7 @@ extension Chat {
     }
 
     func removeFactFromParanoidConsultation(factID: String) {
-        guard var current = pendingParanoidConsultation else { return }
+        guard let current = pendingParanoidConsultation else { return }
         if let updatedReview = try? CloakFFI.paranoidRemoveFact(
             review: current.preview.review,
             factID: factID,
@@ -346,7 +353,8 @@ extension Chat {
     }
 
     func dispatchParanoidAbstractConsultation() {
-        guard let current = pendingParanoidConsultation,
+        guard settings.paranoidModeEnabled, !settings.offlineSessionEnforced,
+              let current = pendingParanoidConsultation,
               current.preview.review.blockedReason == nil,
               let source = conversations.first(where: { $0.id == current.sourceConversationID }) else { return }
         let verifiedQuestion = current.preview.review.questionSent.trimmingCharacters(in: .whitespacesAndNewlines)

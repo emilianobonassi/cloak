@@ -207,7 +207,7 @@ pub_dtos!(@plain
         openrouter_require_zdr: Option<bool>, openrouter_allowed_hosts: Option<Vec<String>>,
         openrouter_attribution: Option<bool>, engy_require_zdr: Option<bool>,
         engy_allowed_regions: Option<Vec<String>>, engy_request_toploc: Option<bool>,
-        chutes_e2ee_enabled: Option<bool>, offline_session_enforced: Option<bool>, paranoid_mode_enabled: Option<bool>, orbio_tor: Option<bool>,
+        chutes_e2ee_enabled: Option<bool>, offline_session_enforced: Option<bool>, orbio_tor: Option<bool>,
         pearl_tor: Option<bool>,
     }
 );

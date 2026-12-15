@@ -99,6 +99,7 @@ extension AppDelegate {
         noticeFinishedDownloads()
         supervisor.allowStart = { AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud }
         supervisor.allowDirectCloud = { AppSettings.standard.effectiveSecurityProfile == .privateCloud }
+        supervisor.isParanoidModeLocked = { AppSettings.standard.paranoidModeEnabled }
         supervisor.runtimePacks.fundsTransportResolver = { id, allowTorAutoStart in
             switch id {
             case .zcash: try await ZcashWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)

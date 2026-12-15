@@ -666,7 +666,7 @@ struct ParanoidAbstractConsultationSheet: View {
             HStack(spacing: 10) {
                 Button("Cancel", role: .cancel, action: onCancel).keyboardShortcut(.cancelAction)
                 Spacer(minLength: 4)
-                Button("Send Abstract Question over Tor", action: onSend)
+                Button("Continue to zkAPI Review…", action: onSend)
                     .buttonStyle(.cloakProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(review.blockedReason != nil || review.questionSent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

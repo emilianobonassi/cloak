@@ -596,6 +596,7 @@ public extension CloakFFI {
         public let installedModelLabel: String?
         public let hostRamGb: UInt64
         public let remainingBudgetMicroUsd: UInt64?
+        public let callerRequestedRemote: Bool
 
         public init(
             paranoidEnabled: Bool,
@@ -613,7 +614,8 @@ public extension CloakFFI {
             coverState: String,
             installedModelLabel: String?,
             hostRamGb: UInt64,
-            remainingBudgetMicroUsd: UInt64?
+            remainingBudgetMicroUsd: UInt64?,
+            callerRequestedRemote: Bool = false
         ) {
             self.paranoidEnabled = paranoidEnabled
             self.offlineSessionEnforced = offlineSessionEnforced
@@ -631,6 +633,7 @@ public extension CloakFFI {
             self.installedModelLabel = installedModelLabel
             self.hostRamGb = hostRamGb
             self.remainingBudgetMicroUsd = remainingBudgetMicroUsd
+            self.callerRequestedRemote = callerRequestedRemote
         }
     }
 
@@ -759,6 +762,57 @@ public extension CloakFFI {
                 policy: PolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
                 viaTor: viaTor,
                 quote: quote
+            )
+        )
+    }
+
+    static func paranoidIncomingMatchesDigest(
+        bodyJSON: String,
+        expectedQuestionSha256: String
+    ) throws -> Bool {
+        struct RequestPayload: Encodable {
+            let bodyJson: String
+            let expectedQuestionSha256: String
+        }
+        struct ResponsePayload: Decodable {
+            let matches: Bool
+        }
+        let res: ResponsePayload = try invoke(
+            "paranoid.incoming_matches_digest",
+            params: RequestPayload(bodyJson: bodyJSON, expectedQuestionSha256: expectedQuestionSha256)
+        )
+        return res.matches
+    }
+
+    static func paranoidVerifyOutbound(
+        bodyJSON: String,
+        expectedQuestionSha256: String,
+        prohibitedValues: [String] = [],
+        privateTerms: [String] = [],
+        blockSecrets: Bool = true,
+        maskEntities: Bool = true
+    ) throws {
+        struct PolicyPayload: Encodable {
+            let blockSecrets: Bool
+            let maskEntities: Bool
+            let privateTerms: [String]
+        }
+        struct RequestPayload: Encodable {
+            let bodyJson: String
+            let expectedQuestionSha256: String
+            let prohibitedValues: [String]
+            let policy: PolicyPayload
+        }
+        struct ResponsePayload: Decodable {
+            let verified: Bool
+        }
+        let _: ResponsePayload = try invoke(
+            "paranoid.verify_outbound",
+            params: RequestPayload(
+                bodyJson: bodyJSON,
+                expectedQuestionSha256: expectedQuestionSha256,
+                prohibitedValues: prohibitedValues,
+                policy: PolicyPayload(blockSecrets: blockSecrets, maskEntities: maskEntities, privateTerms: privateTerms)
             )
         )
     }

@@ -325,7 +325,17 @@ async fn paranoid_mode_enabled_enforces_anon_route_and_sha256_gate_automatically
     );
     let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
 
-    // 1. Direct clearnet route (Near) is blocked while Paranoid Mode is ON.
+    // 1. Direct clearnet route (Near) is blocked while Paranoid Mode is ON, and /healthz reports effective profile.
+    let health_paranoid: Value = client()
+        .get(format!("{}/healthz", srv.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_paranoid["securityProfile"], "anonCloud");
+
     let blocked_route = client()
         .post(format!("{}/v1/chat/completions", srv.base_url()))
         .header(
@@ -364,8 +374,16 @@ async fn paranoid_mode_enabled_enforces_anon_route_and_sha256_gate_automatically
         .unwrap();
     assert_eq!(no_rewriter.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // 3. With local rewriter active, Zkapi WITHOUT x-cloak-paranoid-consultation header STILL requires x-cloak-paranoid-sha256!
-    state.set_reworder(Arc::new(|texts| Box::pin(async move { Ok(texts) })));
+    // 3. Attach a REAL non-identity local rewriter that transforms every draft text.
+    // Missing x-cloak-paranoid-sha256 STILL fails with 422 automatically when Paranoid Mode is ON.
+    state.set_reworder(Arc::new(|texts| {
+        Box::pin(async move {
+            Ok(texts
+                .into_iter()
+                .map(|t| format!("Abstracted: {t}"))
+                .collect())
+        })
+    }));
     let missing_sha = client()
         .post(format!("{}/v1/chat/completions", srv.base_url()))
         .header(
@@ -383,7 +401,8 @@ async fn paranoid_mode_enabled_enforces_anon_route_and_sha256_gate_automatically
         .unwrap();
     assert_eq!(missing_sha.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 4. Matching SHA-256 passes automatically without opt-in header, and private terms stay blocked.
+    // 4. Pre-reviewed exact abstract question succeeds with HTTP 200 without being double-rewritten
+    // by the non-identity rewriter, and upstream receives the exact reviewed text.
     let valid_sha = sha256_hex_prefixed(question);
     let ok_resp = client()
         .post(format!("{}/v1/chat/completions", srv.base_url()))
@@ -403,8 +422,114 @@ async fn paranoid_mode_enabled_enforces_anon_route_and_sha256_gate_automatically
         .unwrap();
     assert_eq!(ok_resp.status(), StatusCode::OK);
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    {
+        let bodies = upstream.captured_bodies.lock().unwrap();
+        let sent: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
+        assert_eq!(sent["messages"][0]["content"], question);
+    }
 
-    // 4. Turning Paranoid Mode off restores PrivateCloud cleanly so Near works again.
+    // 5. Unreviewed draft passes through the real non-identity rewriter and succeeds when
+    // x-cloak-paranoid-sha256 matches the post-rewrite text, while a wrong digest fails with 422.
+    let raw_draft = "How should a team prioritize overdue support tickets?";
+    let rewritten_draft = format!("Abstracted: {raw_draft}");
+    let bad_rewritten = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", zk_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .header("x-cloak-paranoid-sha256", sha256_hex_prefixed("mismatch"))
+        .body(build_isolated_consultation_payload(
+            "claude-sonnet-4",
+            raw_draft,
+            256,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_rewritten.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let ok_rewritten = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", zk_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .header(
+            "x-cloak-paranoid-sha256",
+            sha256_hex_prefixed(&rewritten_draft),
+        )
+        .body(build_isolated_consultation_payload(
+            "claude-sonnet-4",
+            raw_draft,
+            256,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_rewritten.status(), StatusCode::OK);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+    {
+        let bodies = upstream.captured_bodies.lock().unwrap();
+        let sent: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
+        assert_eq!(sent["messages"][0]["content"], rewritten_draft);
+    }
+
+    // 6. If Privacy Shield mutates an unmasked email in a pre-reviewed prompt, the post-shield
+    // digest no longer matches the reviewed SHA-256 and Door blocks it with HTTP 422.
+    let leaky = "Please advise alice@example.com on SLA escalation.";
+    let masked_mismatch = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", zk_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .header("x-cloak-paranoid-sha256", sha256_hex_prefixed(leaky))
+        .body(build_isolated_consultation_payload(
+            "claude-sonnet-4",
+            leaky,
+            256,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(masked_mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+
+    // 7. Offline Session overrides Paranoid Mode monotonically in /healthz and blocks Zkapi.
+    state.update_config(|c| c.offline_session_enforced = true);
+    let health_offline: Value = client()
+        .get(format!("{}/healthz", srv.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_offline["securityProfile"], "localOnly");
+    let offline_blocked = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", zk_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .header("x-cloak-paranoid-sha256", &valid_sha)
+        .body(build_isolated_consultation_payload(
+            "claude-sonnet-4",
+            question,
+            256,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offline_blocked.status(), StatusCode::FORBIDDEN);
+    state.update_config(|c| c.offline_session_enforced = false);
+
+    // 8. Turning Paranoid Mode off restores PrivateCloud cleanly.
     state.update_config(|c| c.set_paranoid_mode(false));
     assert_eq!(
         state.config().effective_security_profile(),

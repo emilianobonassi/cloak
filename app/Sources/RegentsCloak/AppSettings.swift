@@ -57,7 +57,7 @@ final class AppSettings {
         case preferredMlxEngine, configuredCloudModels
         case showAgentTooltips
         case paranoidModeEnabled, paranoidSavedProfile, paranoidSavedTokenTor, paranoidSavedCover
-        case paranoidSavedNeverReword, paranoidSavedReview, paranoidSavedBoundlessAttribution
+        case paranoidSavedNeverReword, paranoidSavedReview, paranoidSavedBoundlessAttribution, paranoidSavedDoorPayment
     }
     nonisolated static let currentWalletTermsVersion = 1
     nonisolated static let currentAnonFundsTermsVersion = 1
@@ -165,6 +165,7 @@ final class AppSettings {
                     defaults.set(defaults.bool(forKey: Key.neverReword.rawValue), forKey: Key.paranoidSavedNeverReword.rawValue)
                     defaults.set(defaults.object(forKey: Key.review.rawValue) as? Bool ?? true, forKey: Key.paranoidSavedReview.rawValue)
                     defaults.set(defaults.bool(forKey: Key.boundlessAttribution.rawValue), forKey: Key.paranoidSavedBoundlessAttribution.rawValue)
+                    defaults.set(Self.doorPayment(in: defaults).rawValue, forKey: Key.paranoidSavedDoorPayment.rawValue)
                 }
                 write(\.paranoidModeEnabled, .paranoidModeEnabled, true)
                 write(\.securityProfile, .securityProfile, SecurityProfile.anonCloud.rawValue)
@@ -188,9 +189,11 @@ final class AppSettings {
                     let savedNeverReword = defaults.bool(forKey: Key.paranoidSavedNeverReword.rawValue)
                     let savedReview = defaults.object(forKey: Key.paranoidSavedReview.rawValue) as? Bool ?? true
                     let savedBoundless = defaults.bool(forKey: Key.paranoidSavedBoundlessAttribution.rawValue)
+                    let savedDoorPayment = defaults.string(forKey: Key.paranoidSavedDoorPayment.rawValue).flatMap(DoorPayment.init)
                     for savedKey in [
                         Key.paranoidSavedProfile, Key.paranoidSavedTokenTor, Key.paranoidSavedCover,
                         Key.paranoidSavedNeverReword, Key.paranoidSavedReview, Key.paranoidSavedBoundlessAttribution,
+                        Key.paranoidSavedDoorPayment,
                     ] {
                         defaults.removeObject(forKey: savedKey.rawValue)
                     }
@@ -200,6 +203,12 @@ final class AppSettings {
                     write(\.neverReword, .neverReword, savedProfile.enforcesPromptRewriting ? false : savedNeverReword)
                     write(\.review, .review, savedNeverReword && !savedProfile.enforcesPromptRewriting ? false : savedReview)
                     write(\.boundlessAttribution, .boundlessAttribution, savedProfile.allowsBoundlessAttribution ? savedBoundless : false)
+                    if let savedDoorPayment {
+                        let restoredPayment: DoorPayment = savedDoorPayment.isAllowed(in: savedProfile)
+                            ? savedDoorPayment
+                            : (savedProfile == .localOnly ? .local : .zkapi)
+                        write(\.doorPayment, .doorPayment, restoredPayment.rawValue)
+                    }
                     PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .securityProfileChanged) {
                         AppDelegate.current?.mainSelection.privateRail = .defaultRail
                     }
@@ -857,7 +866,7 @@ final class AppSettings {
             case .pearlResidency: reset(key, \.pearlResidency); case .pearlCustomBaseURL: reset(key, \.pearlCustomBaseURL); case .pearlStorePrompts: reset(key, \.pearlStorePrompts); case .pearlTor: reset(key, \.pearlTor)
             case .configuredCloudModels: reset(key, \.configuredCloudModels)
             case .paranoidModeEnabled: reset(key, \.paranoidModeEnabled)
-            case .paranoidSavedProfile, .paranoidSavedTokenTor, .paranoidSavedCover, .paranoidSavedNeverReword, .paranoidSavedReview, .paranoidSavedBoundlessAttribution:
+            case .paranoidSavedProfile, .paranoidSavedTokenTor, .paranoidSavedCover, .paranoidSavedNeverReword, .paranoidSavedReview, .paranoidSavedBoundlessAttribution, .paranoidSavedDoorPayment:
                 defaults.removeObject(forKey: key.rawValue)
             case .projectProfiles, .vModel, .depositExpires, .payProvider, .compatChatModels, .veniceModel, .venicePays, .surplusModel, .surplusPays, .walletTermsVersion, .walletTermsAcceptedAt, .anonFundsTermsVersion, .anonFundsTermsAcceptedAt, .lastChatMode, .lastIMDSection, .betterModelOfferClosed, .trioOnboardingClosed, .quickBarOffered, .completedCodingAgentQuickstart, .pinnedChats, .pinnedLocalModels, .lastChat, .releaseNotesSeen: break
             }

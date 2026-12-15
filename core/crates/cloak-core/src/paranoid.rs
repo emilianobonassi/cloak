@@ -27,8 +27,15 @@ pub const DEFAULT_COVER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_COVER_MAX_REQUESTS: u32 = 60;
 pub const EXTERNAL_CLOUD_AGENT_CAVEAT: &str =
     "A cloud agent that already received your original text is outside Cloak's local protection.";
-pub const ZKAPI_PRIVACY_BOUNDARY_NOTE: &str = "zkAPI separates payment credentials from inference. The provider can still read the submitted question; Cloak does not claim confidential execution or zero retention without independent evidence.";
-pub const PARANOID_RECEIPT_CAVEAT: &str = "Local observation record only. A receipt records what Cloak observed on this device and cannot certify provider retention, hardware, or non-logging behavior.";
+pub const ZKAPI_PRIVACY_BOUNDARY_NOTE: &str = concat!(
+    "zkAPI separates payment credentials from inference. The provider can still read the ",
+    "submitted question; Cloak does not claim confidential execution or zero retention without ",
+    "independent evidence.",
+);
+pub const PARANOID_RECEIPT_CAVEAT: &str = concat!(
+    "Local observation record only. A receipt records what Cloak observed on this device and ",
+    "cannot certify provider retention, hardware, or non-logging behavior.",
+);
 
 // ── Pillar 1: Unified Status, Live Readiness & Structured Agent Decision ─────
 
@@ -178,7 +185,13 @@ pub fn evaluate_paranoid_status(i: &ParanoidReadinessInput) -> ParanoidStatusSna
     if !i.local_model_ready {
         let rec = smallest_compatible_local_model(i.host_ram_gb);
         let msg = rec.as_ref().map_or_else(|| "Install a compatible local model to start on this device.".into(), |m| {
-            format!("Install {} ({} GB from {}, needs {} GB RAM). Cloak never downloads automatically.", m["displayName"].as_str().unwrap_or("local model"), m["downloadGb"], m["sourceRepo"].as_str().unwrap_or("Hugging Face"), m["needsRamGb"])
+            format!(
+                "Install {} ({} GB from {}, needs {} GB RAM). Cloak never downloads automatically.",
+                m["displayName"].as_str().unwrap_or("local model"),
+                m["downloadGb"],
+                m["sourceRepo"].as_str().unwrap_or("Hugging Face"),
+                m["needsRamGb"],
+            )
         });
         return mk(
             ParanoidComposerPill::SetupNeeded,
@@ -271,9 +284,39 @@ pub fn evaluate_paranoid_status(i: &ParanoidReadinessInput) -> ParanoidStatusSna
         i.remote_route.provider_name()
     );
     if i.pending_question_review {
-        mk(ParanoidComposerPill::ReviewOneQuestion, live, true, None, None, "reviewOneQuestion", "Local model proposed one self-contained abstract question. Review exact outbound text and quote before sending.".into(), &["review_and_approve_question", "edit_or_remove_facts", "answer_locally"])
+        mk(
+            ParanoidComposerPill::ReviewOneQuestion,
+            live,
+            true,
+            None,
+            None,
+            "reviewOneQuestion",
+            concat!(
+                "Local model proposed one self-contained abstract question. ",
+                "Review exact outbound text and quote before sending.",
+            )
+            .into(),
+            &[
+                "review_and_approve_question",
+                "edit_or_remove_facts",
+                "answer_locally",
+            ],
+        )
     } else {
-        mk(ParanoidComposerPill::OnThisDevice, live, true, None, None, "stayLocal", "Starting on this device. Cloak answers locally and proposes at most one abstract question only if outside advice helps.".into(), &["answer_locally", "propose_one_abstract_question"])
+        mk(
+            ParanoidComposerPill::OnThisDevice,
+            live,
+            true,
+            None,
+            None,
+            "stayLocal",
+            concat!(
+                "Starting on this device. Cloak answers locally and proposes at most ",
+                "one abstract question only if outside advice helps.",
+            )
+            .into(),
+            &["answer_locally", "propose_one_abstract_question"],
+        )
     }
 }
 
@@ -514,9 +557,20 @@ pub fn analyze_launch_memo_local(input: &LaunchMemoDatasetInput) -> LaunchMemoLo
     let local_only_answer = render_ranked_launch_memo(&delayed, &input.reference_date, None);
     LaunchMemoLocalAnalysis {
         reference_date: input.reference_date.clone(), total_orders, call_today_count,
-        proposed_abstract_question: needs_advice.then(|| "How should a team rank delayed orders using time until deadline, promised service level and whether a substitute is available? Give a rule and explain how to break ties.".into()),
+        proposed_abstract_question: needs_advice.then(|| {
+            concat!(
+                "How should a team rank delayed orders using time until deadline, ",
+                "promised service level and whether a substitute is available? ",
+                "Give a rule and explain how to break ties.",
+            )
+            .into()
+        }),
         stays_here_summary: vec![
-            format!("Launch memo ({} chars), customer list ({} accounts), and shipments ({total_orders} rows) stay on this device", input.memo_text.len(), customers.len() / 2),
+            format!(
+                "Launch memo ({} chars), customer list ({} accounts), and shipments ({total_orders} rows) stay on this device",
+                input.memo_text.len(),
+                customers.len() / 2,
+            ),
             "All customer names, contacts, company details, exact dates, dollar amounts, and prior chat stay local".into(),
         ],
         prohibited_local_values: prohibited.into_iter().collect(), delayed_orders: delayed, local_only_answer,
@@ -578,7 +632,10 @@ fn render_ranked_launch_memo(
     if let Some(adv) = advice {
         out.push_str(&format!("\n### Outside advice consulted (treated as advisory only — no local data was sent)\n{adv}\n"));
     }
-    out.push_str("\n_Verification: ranked locally from your spreadsheet and customer list [launch-memo.md]. No calls or messages were sent._");
+    out.push_str(concat!(
+        "\n_Verification: ranked locally from your spreadsheet and customer list ",
+        "[launch-memo.md]. No calls or messages were sent._",
+    ));
     out
 }
 
@@ -606,7 +663,13 @@ pub fn build_isolated_consultation_payload(
     reviewed_question: &str,
     max_tokens: u32,
 ) -> Vec<u8> {
-    serde_json::to_vec(&json!({ "model": model, "messages": [{ "role": "user", "content": reviewed_question }], "stream": false, "max_tokens": max_tokens.clamp(64, 4096) })).unwrap_or_default()
+    serde_json::to_vec(&json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": reviewed_question }],
+        "stream": false,
+        "max_tokens": max_tokens.clamp(64, 4096),
+    }))
+    .unwrap_or_default()
 }
 
 // ── Pillar 3: Review, Quasi-Identifier Combinations & Outbound Wire Gate ─────
@@ -660,11 +723,20 @@ pub fn privacy_boundary_note_for_route(route_or_provider: &str) -> &'static str 
     if lower.contains("zkapi") || lower.contains("anon") {
         ZKAPI_PRIVACY_BOUNDARY_NOTE
     } else if lower.contains("near") {
-        "NEAR TEE encrypts requests to attested enclave hardware; Cloak reports only locally observed signatures and cannot independently audit host retention."
+        concat!(
+            "NEAR TEE encrypts requests to attested enclave hardware; Cloak reports only ",
+            "locally observed signatures and cannot independently audit host retention.",
+        )
     } else if lower.contains("phala") || lower.contains("orbio") || lower.contains("opengradient") {
-        "Routed to a TEE or gateway provider; Cloak reports only locally observed checks and cannot certify provider hardware or non-logging behavior."
+        concat!(
+            "Routed to a TEE or gateway provider; Cloak reports only locally observed checks ",
+            "and cannot certify provider hardware or non-logging behavior.",
+        )
     } else {
-        "The selected cloud provider can read the submitted question; Cloak does not claim confidential execution or zero retention without independent evidence."
+        concat!(
+            "The selected cloud provider can read the submitted question; Cloak does not claim ",
+            "confidential execution or zero retention without independent evidence.",
+        )
     }
 }
 
@@ -863,7 +935,6 @@ fn detect_quasi_identifiers(
     facts
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_paranoid_review(
     proposed_question: &str,
     stays_here: Vec<String>,
@@ -960,6 +1031,25 @@ pub fn remove_fact_from_review(
         review.quote.clone(),
         review.via_tor,
     )
+}
+
+/// Returns true iff `payload_bytes` is already a single-message plain-text user request
+/// whose exact text matches `expected_sha256`, indicating the caller already reviewed this
+/// exact abstract question and Door should not double-rewrite it after user approval.
+pub fn incoming_matches_reviewed_digest(payload_bytes: &[u8], expected_sha256: &str) -> bool {
+    let Ok(root) = serde_json::from_slice::<Value>(payload_bytes) else {
+        return false;
+    };
+    let Some(msgs) = root.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs.len() != 1 || msgs[0].get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    msgs[0]
+        .get("content")
+        .and_then(Value::as_str)
+        .is_some_and(|c| sha256_hex_prefixed(c) == expected_sha256)
 }
 
 pub fn verify_final_outbound_payload(
@@ -1403,20 +1493,36 @@ pub fn verify_consultation_approval(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct ParanoidLocalReceiptInput<'a> {
+    pub route: DoorRoute,
+    pub model: &'a str,
+    pub via_tor: bool,
+    pub cover_active: bool,
+    pub actual: Option<u64>,
+    pub pending: Option<u64>,
+    pub lifecycle_state: &'a str,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub aliases: u32,
+    pub now: DateTime<Utc>,
+}
+
 pub fn build_paranoid_local_receipt(
-    route: DoorRoute,
-    model: &str,
-    via_tor: bool,
-    cover_active: bool,
-    actual: Option<u64>,
-    pending: Option<u64>,
-    lifecycle_state: &str,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    aliases: u32,
-    now: DateTime<Utc>,
+    input: ParanoidLocalReceiptInput<'_>,
 ) -> Result<Value, &'static str> {
+    let ParanoidLocalReceiptInput {
+        route,
+        model,
+        via_tor,
+        cover_active,
+        actual,
+        pending,
+        lifecycle_state,
+        input_tokens,
+        output_tokens,
+        aliases,
+        now,
+    } = input;
     let receipt_id = format!("paranoid-{}", Uuid::new_v4().simple());
     let mut protections =
         vec!["Local-first single abstract question (zero history/files/tools sent)".to_string()];
@@ -1462,9 +1568,18 @@ pub fn build_paranoid_local_receipt(
         retention_caveat: DEFAULT_RETENTION_CAVEAT.into(),
     };
     obs.validate_honesty_bounds()?;
-    Ok(
-        json!({ "receiptId": receipt_id, "recordedAtRfc3339": now.to_rfc3339(), "route": route.display_name(), "model": model, "actualChargeMicroUsd": actual, "pendingChargeMicroUsd": pending, "lifecycleState": lifecycle_state, "observedProtections": protections, "nonCertificationCaveat": PARANOID_RECEIPT_CAVEAT, "observation": obs }),
-    )
+    Ok(json!({
+        "receiptId": receipt_id,
+        "recordedAtRfc3339": now.to_rfc3339(),
+        "route": route.display_name(),
+        "model": model,
+        "actualChargeMicroUsd": actual,
+        "pendingChargeMicroUsd": pending,
+        "lifecycleState": lifecycle_state,
+        "observedProtections": protections,
+        "nonCertificationCaveat": PARANOID_RECEIPT_CAVEAT,
+        "observation": obs,
+    }))
 }
 
 fn parse_shield_policy(params: &Value) -> PrivacyShieldPolicy {
@@ -1663,9 +1778,11 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
     match op {
         "status" => se(&evaluate_paranoid_status(&de(params)?)),
         "analyze_launch_memo" => se(&analyze_launch_memo_local(&de(params)?)),
-        "apply_launch_memo_rule" => Ok(
-            json!({ "answer": apply_launch_memo_rule_locally(&de(opt("analysis").unwrap_or(Value::Null))?, params["remoteAdvice"].as_str().unwrap_or("")) }),
-        ),
+        "apply_launch_memo_rule" => {
+            let analysis = de(opt("analysis").unwrap_or(Value::Null))?;
+            let advice = params["remoteAdvice"].as_str().unwrap_or("");
+            Ok(json!({ "answer": apply_launch_memo_rule_locally(&analysis, advice) }))
+        }
         "prepare_review" => {
             let question = params["proposedQuestion"]
                 .as_str()
@@ -1754,6 +1871,18 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
                 json!({ "bodyJson": String::from_utf8_lossy(&bytes), "questionSha256": sha256_hex_prefixed(q) }),
             )
         }
+        "incoming_matches_digest" => {
+            let (body, sha) = (
+                params["bodyJson"]
+                    .as_str()
+                    .ok_or(("invalid_params".into(), "missing bodyJson".into()))?,
+                params["expectedQuestionSha256"].as_str().ok_or((
+                    "invalid_params".into(),
+                    "missing expectedQuestionSha256".into(),
+                ))?,
+            );
+            Ok(json!({ "matches": incoming_matches_reviewed_digest(body.as_bytes(), sha) }))
+        }
         "verify_outbound" => {
             let (body, sha) = (
                 params["bodyJson"]
@@ -1776,21 +1905,21 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
             .map_err(|e| ("paranoid_payload_rejected".into(), e))?;
             Ok(json!({ "verified": true }))
         }
-        "build_receipt" => build_paranoid_local_receipt(
-            de(opt("route").unwrap_or(Value::Null))?,
-            params["model"]
+        "build_receipt" => build_paranoid_local_receipt(ParanoidLocalReceiptInput {
+            route: de(opt("route").unwrap_or(Value::Null))?,
+            model: params["model"]
                 .as_str()
                 .ok_or(("invalid_params".into(), "missing model".into()))?,
-            params["viaTor"].as_bool().unwrap_or(true),
-            params["coverActive"].as_bool().unwrap_or(false),
-            params["actualChargeMicroUsd"].as_u64(),
-            params["pendingChargeMicroUsd"].as_u64(),
-            params["lifecycleState"].as_str().unwrap_or("complete"),
-            params["inputTokens"].as_u64(),
-            params["outputTokens"].as_u64(),
-            params["aliasesAppliedCount"].as_u64().unwrap_or(0) as u32,
-            Utc::now(),
-        )
+            via_tor: params["viaTor"].as_bool().unwrap_or(true),
+            cover_active: params["coverActive"].as_bool().unwrap_or(false),
+            actual: params["actualChargeMicroUsd"].as_u64(),
+            pending: params["pendingChargeMicroUsd"].as_u64(),
+            lifecycle_state: params["lifecycleState"].as_str().unwrap_or("complete"),
+            input_tokens: params["inputTokens"].as_u64(),
+            output_tokens: params["outputTokens"].as_u64(),
+            aliases: params["aliasesAppliedCount"].as_u64().unwrap_or(0) as u32,
+            now: Utc::now(),
+        })
         .map_err(|e| ("receipt_bounds_invalid".into(), e.into())),
         _ => Err((
             "unknown_op".into(),
@@ -2147,19 +2276,19 @@ mod tests {
                 pending_charge_micro_usd: 0
             }
         );
-        let receipt = build_paranoid_local_receipt(
-            DoorRoute::Zkapi,
-            "claude-sonnet-4",
-            true,
-            true,
-            Some(18_500),
-            None,
-            "complete",
-            Some(42),
-            Some(180),
-            0,
+        let receipt = build_paranoid_local_receipt(ParanoidLocalReceiptInput {
+            route: DoorRoute::Zkapi,
+            model: "claude-sonnet-4",
+            via_tor: true,
+            cover_active: true,
+            actual: Some(18_500),
+            pending: None,
+            lifecycle_state: "complete",
+            input_tokens: Some(42),
+            output_tokens: Some(180),
+            aliases: 0,
             now,
-        )
+        })
         .unwrap();
         let raw_json = serde_json::to_string(&receipt).unwrap();
         assert!(
