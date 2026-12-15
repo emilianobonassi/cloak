@@ -25,6 +25,11 @@ enum NotebookRuntimeOption: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+enum NotebookRunModeSelection: Hashable {
+    case sourceOnly
+    case runtime(NotebookRuntimeOption)
+}
+
 enum NotebookNetworkPolicyDTO: Codable, Sendable, Equatable {
     case off
     case approvedDomains([String])
@@ -99,6 +104,16 @@ struct NotebookPermissionDTO: Codable, Sendable {
     var readGrantedFiles: Bool
     var publish: Bool?
     var authorizedCapabilityFingerprint: String?
+
+    var activePreset: String {
+        if commitEdits || runCells { return "drive" }
+        if proposeEdits { return "suggest" }
+        return "inspect"
+    }
+
+    var runCellsNeedsReapproval: Bool {
+        runCells && (authorizedCapabilityFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
 }
 
 struct MarimoHubConfigDTO: Codable, Sendable {

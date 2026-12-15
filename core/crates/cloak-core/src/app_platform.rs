@@ -564,7 +564,11 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         prefixes: &["cloak_bio_", "cloak_mol_", "cloak_science_"],
         read_tools: REMOTE_MCP_SCIENCE_READ_TOOLS,
         propose_tools: REMOTE_MCP_SCIENCE_PROPOSE_TOOLS,
-        corpus_tools: &["cloak_mol_stage_upload", "cloak_bio_stage_openlabs_post"],
+        corpus_tools: &[
+            "cloak_bio_research",
+            "cloak_mol_stage_upload",
+            "cloak_bio_stage_openlabs_post",
+        ],
         remote_safe: true,
         remote_propose_safe: true,
         remote_private_cloud_only: true,
@@ -1165,6 +1169,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 require_tor: ctx.require_tor,
                 tor_socks_port: ctx.tor_socks_port,
                 tor_socks_unix_path: ctx.tor_socks_unix_path.clone(),
+                private_terms: ctx.private_terms.clone(),
                 private_corpus: ctx.private_corpus.clone(),
             };
             dispatch_science_mcp_tool_with_context(data_dir, name, args, &sctx)
@@ -1175,6 +1180,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 is_remote: ctx.is_remote,
                 security_profile: ctx.security_profile,
                 offline_session_enforced: Some(ctx.offline_session_enforced),
+                private_terms: ctx.private_terms.clone(),
                 private_corpus: ctx.private_corpus.clone(),
             };
             dispatch_notebook_mcp_tool_with_context(data_dir, name, args, &nctx)

@@ -29,6 +29,8 @@ struct BioMoleculeAirlockView: View {
     private var activeLab: MoleculeLabDTO? {
         labs.first(where: { $0.labId == store.selectedLabID }) ?? labs.first
     }
+    private var isLocalWritableLab: Bool { activeLab?.category == "localDraft" }
+    private var firstLocalDraftLab: MoleculeLabDTO? { labs.first(where: { $0.category == "localDraft" }) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -130,6 +132,19 @@ struct BioMoleculeAirlockView: View {
         )
     }
 
+    @ViewBuilder
+    private var localRoomSwitchLink: some View {
+        if let localLab = firstLocalDraftLab {
+            AppleBlueLink(title: "Switch to Local Room") {
+                Task { await store.selectLab(localLab.labId) }
+            }
+            .font(.caption)
+        } else {
+            AppleBlueLink(title: "New Local Room") { showNewLabComposer = true }
+                .font(.caption)
+        }
+    }
+
     private func xrayReportCard(_ staged: StagedSciencePayloadDTO) -> some View {
         let scan = staged.disclosure?.leakScan
         let scrub = staged.disclosure?.metadataScrubbed
@@ -188,6 +203,25 @@ struct BioMoleculeAirlockView: View {
                     .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
             }
 
+            let envelopeBlocked = store.stageVisibility == "privateEncryptedLocally" && activeSnap?.envelopeVerified != true
+            let canPrepare = passed && isLocalWritableLab && !envelopeBlocked && !store.isBusy
+            if !passed {
+                ScienceUI.wrappedNote("Remove flagged items above or update Private Terms, then re-check to unlock Prepare for Lab.", color: .orange)
+            } else if !isLocalWritableLab {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                    ScienceUI.wrappedNote("Selected Base Lab is read-only until officially verified. Switch to a local room to commit files.", color: .orange)
+                } trailing: { localRoomSwitchLink }
+            } else if envelopeBlocked {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                    ScienceUI.wrappedNote("Encrypted Molecule cloud sync awaits upstream cipher verification. Choose Local Confidential to save locally now.", color: .orange)
+                } trailing: {
+                    AppleBlueLink(title: "Use Local Confidential") {
+                        store.stageVisibility = "localConfidential"
+                    }
+                    .font(.caption)
+                }
+            }
+
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 Picker("Visibility", selection: $store.stageVisibility) {
                     Text("Local Confidential").tag("localConfidential")
@@ -197,7 +231,7 @@ struct BioMoleculeAirlockView: View {
             } trailing: {
                 Button("Prepare for Lab") { Task { await store.proposeStagedUpload() } }
                     .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                    .disabled(!passed || store.isBusy)
+                    .disabled(!canPrepare)
             }
         }
         .padding(10)
@@ -232,11 +266,14 @@ struct BioMoleculeAirlockView: View {
                     if !labs.isEmpty {
                         Picker("Lab", selection: $store.selectedLabID) {
                             ForEach(labs) { lab in
-                                Text(verbatim: ScienceUI.nonEmpty(lab.name, lab.labId)).tag(lab.labId)
+                                Text(verbatim: ScienceUI.singleLine(lab.name, lab.labId)).tag(lab.labId)
                             }
                         }
                         .labelsHidden().controlSize(.small).frame(maxWidth: 200)
-                        .onChange(of: store.selectedLabID) { _, id in Task { await store.selectLab(id) } }
+                        .onChange(of: store.selectedLabID) { _, id in
+                            showRoleComposer = false
+                            Task { await store.selectLab(id) }
+                        }
                     }
                     Button(showNewLabComposer ? "Cancel" : "New Local Room") {
                         showNewLabComposer.toggle()
@@ -291,6 +328,14 @@ struct BioMoleculeAirlockView: View {
                         }
                         BioPagedFooter(total: activeLabRoles.count, limit: $labRolesLimit, step: 12, noun: "members")
                     }
+                    if !isLocalWritableLab {
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "eye").font(.caption).foregroundStyle(.orange)
+                                ScienceUI.wrappedNote("Read-only observed Base contract until verified against an official Molecule registry. Switch to a local room to add files or members.", color: .orange)
+                            }
+                        } trailing: { localRoomSwitchLink }
+                    }
                     HStack(spacing: 8) {
                         Button("Open Notebook") {
                             Task {
@@ -304,9 +349,12 @@ struct BioMoleculeAirlockView: View {
                         }.buttonStyle(.cloakPush).controlSize(.small)
                         Button(showRoleComposer ? "Cancel" : "Add Member…") {
                             showRoleComposer.toggle()
-                        }.buttonStyle(.cloakPush).controlSize(.small)
+                        }
+                        .buttonStyle(.cloakPush).controlSize(.small)
+                        .disabled(!isLocalWritableLab)
+                        .help(isLocalWritableLab ? "Propose a Contributor, Viewer, or Agent Contributor role for this local room." : "Observed Base labs are read-only until verified against an official Molecule registry.")
                     }
-                    if showRoleComposer {
+                    if showRoleComposer && isLocalWritableLab {
                         let memberField = TextField("Handle or wallet address", text: $roleMemberID)
                             .textFieldStyle(.roundedBorder).font(.caption).environment(\.layoutDirection, .leftToRight)
                         let rolePicker = Picker("Role", selection: $roleTarget) {
@@ -434,15 +482,28 @@ private struct MoleculeFileLineageCard: View {
                 }
             }
             if showHistory, let provenance {
+                let cleanAuthor = ScienceUI.singleLine(provenance.authorIdentity, "Unknown")
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: "Author: \(provenance.authorIdentity)").font(.caption2).foregroundStyle(.secondary)
-                    if let svc = provenance.serviceModelProvenance, !svc.isEmpty {
-                        Text(verbatim: "Service / Agent: \(svc)").font(.caption2).foregroundStyle(.secondary)
+                    Text(verbatim: "Author: \(cleanAuthor)")
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(2).truncationMode(.middle).help(cleanAuthor)
+                    if let svc = provenance.serviceModelProvenance.map({ ScienceUI.singleLine($0, "") }), !svc.isEmpty {
+                        Text(verbatim: "Service / Agent: \(svc)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .lineLimit(2).truncationMode(.middle).help(svc)
                     }
                     ForEach(provenance.revisions.prefix(6)) { rev in
-                        Text(verbatim: "v\(rev.version) · \(rev.authorIdentity) · \(rev.contentSha256.prefix(12))…")
+                        let revAuthor = ScienceUI.singleLine(rev.authorIdentity, "Unknown")
+                        let revLine = "v\(rev.version.formatted()) · \(revAuthor) · \(rev.contentSha256.prefix(12))…"
+                        Text(verbatim: revLine)
                             .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
                             .environment(\.layoutDirection, .leftToRight)
+                            .help(revLine)
+                    }
+                    if provenance.revisions.count > 6 {
+                        Text(verbatim: "+ \((provenance.revisions.count - 6).formatted()) more revisions")
+                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     }
                 }
                 .padding(8)

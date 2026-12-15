@@ -35,11 +35,17 @@ struct BioFundingIPView: View {
                         BrandLogoView(asset: .bio, size: 18)
                         Text("Bio Launchpad").font(.headline).accessibilityAddTraits(.isHeader)
                     }
-                    ScienceUI.wrappedNote("Track upcoming Bio Protocol projects. Participation opens once contracts are verified.")
+                    ScienceUI.wrappedNote("Track upcoming Bio Protocol projects offline with no account or wallet. Onchain participation opens once contracts are verified.")
                 }
             } trailing: {
-                Text(verbatim: "\(ScienceUI.plural(watchedCount, "watched", "watched")) · \(ScienceUI.plural(launches.count, "listing", "listings"))")
-                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                HStack(spacing: 10) {
+                    AppleBlueLink(title: "Open Wallet") {
+                        AppDelegate.current?.showCloudAndFunds(returnTo: ScienceUI.bioReturnLink)
+                    }
+                    .font(.caption)
+                    Text(verbatim: "\(ScienceUI.plural(watchedCount, "watched", "watched")) · \(ScienceUI.plural(launches.count, "listing", "listings"))")
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
             }
 
             if launches.isEmpty {

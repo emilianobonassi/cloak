@@ -37,6 +37,7 @@ struct BioHardwareGaugeStrip: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(gpuName)
             }
             Divider().padding(.leading, 14)
             HStack(alignment: .top, spacing: 10) {
@@ -73,6 +74,7 @@ struct BioHardwareGaugeStrip: View {
                         Spacer(minLength: 8)
                         Text(verbatim: "\(extraModels.count) models · \(extraNames)")
                             .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                            .help(extraNames)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
                     .contentShape(Rectangle())
@@ -95,10 +97,9 @@ struct BioHardwareGaugeStrip: View {
                 subtitle: "BioEmu2-MLX, Bio Protocol BioDAOs, Bio × AI Meta-Analysis & Local Models"
             ) {
                 Menu("Open Template") {
-                    Button("BioEmu2-MLX · Conformational Studio") { Task { await store.openScienceTemplate(templateID: "bioemu2-mlx", onOpenNotebook: openNotebook) } }
-                    Button("Bio Protocol BioDAOs · Research Portfolio") { Task { await store.openScienceTemplate(templateID: "biodao-portfolio", onOpenNotebook: openNotebook) } }
-                    Button("Bio × AI · Evidence & Meta-Analysis") { Task { await store.openScienceTemplate(templateID: "bio-ai-evidence", onOpenNotebook: openNotebook) } }
-                    Button("Local Apple Silicon Bio Models") { Task { await store.openScienceTemplate(templateID: "local-bio-models", onOpenNotebook: openNotebook) } }
+                    ForEach(ScienceUI.scienceTemplates, id: \.id) { tpl in
+                        Button(tpl.title) { Task { await store.openScienceTemplate(templateID: tpl.id, onOpenNotebook: openNotebook) } }
+                    }
                 }
                 .controlSize(.small)
                 .disabled(store.isBusy)

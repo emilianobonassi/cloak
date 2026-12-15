@@ -35,8 +35,8 @@ pub use templates::{
 
 use crate::app_platform::{OwnerOnlyJournal, read_bounded_json, reject_symlink_path};
 use crate::science::{
-    ScienceError, build_string_props, mcp_req_str, mcp_tool_def, reject_any_symlink_in_path,
-    sanitize_mcp_json,
+    ScienceError, build_string_props, extend_unique_terms, mcp_req_str, mcp_tool_def,
+    reject_any_symlink_in_path, sanitize_mcp_json,
 };
 use crate::security_profile::SecurityProfile;
 use crate::storage;
@@ -778,6 +778,94 @@ impl NotebookDocument {
         compute_capability_fingerprint(&self.dependencies, &files, &self.network_policy)
     }
 
+    /// Structured action-graph summary so MCP agents know what is unlocked vs. what user step unblocks it.
+    pub fn action_graph(
+        &self,
+        profile: SecurityProfile,
+        offline_enforced: bool,
+        hub_cfg: &MarimoHubConfig,
+    ) -> Value {
+        let fp_valid = self.permission.is_run_authorized(&self.capability_fingerprint());
+        let trust_ok = self.trust_state != NotebookTrustLevel::SourceOnly
+            && trust_allows_runtime(self.trust_state, self.runtime_kind);
+        let net_ok = self.network_policy.validate_for_profile(profile, offline_enforced).is_ok();
+        let hub_egress_ok = ensure_hub_egress_allowed(profile, offline_enforced).is_ok();
+        let hub_configured = hub_cfg.configured || self.remote_hub_url.is_some();
+        let rules: &[(bool, &str)] = &[
+            (
+                !self.permission.read_source,
+                "readSource disabled: select Inspect/Suggest/Drive in Inspector → Agent.",
+            ),
+            (
+                !self.permission.propose_edits,
+                "proposeEdits disabled: select Suggest or Drive in Inspector → Agent.",
+            ),
+            (
+                !self.permission.commit_edits,
+                "commitEdits disabled: propose cell diffs for review or select Drive.",
+            ),
+            (
+                self.trust_state == NotebookTrustLevel::SourceOnly,
+                "SourceOnly: click Run or pick a Run Mode in Inspector → Runtime.",
+            ),
+            (
+                self.trust_state != NotebookTrustLevel::SourceOnly && !trust_ok,
+                "Trust level forbids current runtime: update Inspector → Runtime.",
+            ),
+            (
+                !net_ok,
+                "Notebook network blocked by global Security Profile; use Network: Off or Allow all.",
+            ),
+            (
+                !self.permission.run_cells,
+                "runCells disabled: select Drive in Inspector → Agent.",
+            ),
+            (
+                self.permission.run_cells && !fp_valid,
+                "Run authorization cleared after package/file/runtime change; re-select Drive in Inspector → Agent.",
+            ),
+            (
+                self.active_run_id.is_some(),
+                "Active run in progress: call cloak_notebook_interrupt first.",
+            ),
+            (
+                !self.permission.install_packages,
+                "installPackages disabled: add packages in Inspector → Runtime.",
+            ),
+            (
+                !self.permission.publish,
+                "publish disabled: separate publish permission is required.",
+            ),
+            (
+                self.permission.publish && !hub_egress_ok,
+                "marimoHub sync requires Allow all (PrivateCloud) with Offline off.",
+            ),
+            (
+                self.permission.publish && hub_egress_ok && !hub_configured,
+                "No marimoHub URL configured: pass hubUrl or set Inspector → Hub.",
+            ),
+        ];
+        let blocked: Vec<&str> = rules.iter().filter(|(cond, _)| *cond).map(|(_, msg)| *msg).collect();
+        let pending_edits = self.proposed_edits.iter().filter(|e| !e.committed).count();
+        let pending_publishes = self.publish_proposals.iter().filter(|p| p.status == NotebookPublishStatus::Prepared).count();
+        json!({
+            "canReadSource": self.permission.read_source,
+            "canProposeEdits": self.permission.propose_edits,
+            "canCommitEdits": self.permission.commit_edits,
+            "canRunCells": trust_ok && net_ok && fp_valid && self.active_run_id.is_none(),
+            "runCapabilityFingerprintValid": fp_valid,
+            "canAddDependency": self.permission.install_packages,
+            "canAttachReadOnlyFile": self.permission.read_granted_files || self.permission.propose_edits,
+            "canProposePublish": self.permission.publish && self.permission.read_source && hub_egress_ok && hub_configured,
+            "hubConfigured": hub_configured,
+            "hubEgressAllowed": hub_egress_ok,
+            "activeRunInProgress": self.active_run_id.is_some(),
+            "pendingEditCount": pending_edits,
+            "pendingPublishCount": pending_publishes,
+            "blockedReasons": blocked,
+        })
+    }
+
     fn rewrite_source(&mut self, bump_rev: bool) -> Result<(), ScienceError> {
         let rendered = render_marimo_source(&self.title, &self.dependencies, &self.cells);
         self.source_sha256 = sha256_hex_bytes(rendered.as_bytes());
@@ -816,6 +904,7 @@ pub struct NotebookMcpContext {
     pub is_remote: bool,
     pub security_profile: Option<SecurityProfile>,
     pub offline_session_enforced: Option<bool>,
+    pub private_terms: Vec<String>,
     pub private_corpus: Vec<(String, String)>,
 }
 
@@ -1590,7 +1679,7 @@ impl NotebookService {
             let doc = Self::find_doc_mut(docs, doc_id)?;
             if enforce_agent_perm && !doc.permission.propose_edits {
                 return Err(ScienceError::ApprovalRequired(
-                    "Agent lacks proposeEdits permission.".into(),
+                    "Agent lacks proposeEdits permission. Ask the user to select Suggest or Drive in Inspector → Agent.".into(),
                 ));
             }
             let prop = ProposedCellEdit {
@@ -1616,7 +1705,12 @@ impl NotebookService {
             let doc = Self::find_doc_mut(docs, doc_id)?;
             if enforce_agent_perm && !doc.permission.commit_edits {
                 return Err(ScienceError::ApprovalRequired(
-                    "Agent lacks commitEdits permission.".into(),
+                    concat!(
+                        "Agent lacks commitEdits permission. Leave the proposal queued for ",
+                        "human review in the diff gutter, or ask the user to select Drive ",
+                        "in Inspector → Agent.",
+                    )
+                    .into(),
                 ));
             }
             let prop = doc
@@ -1758,12 +1852,16 @@ impl NotebookService {
             let doc = Self::find_doc_mut(docs, doc_id)?;
             if doc.trust_state == NotebookTrustLevel::SourceOnly {
                 return Err(ScienceError::ApprovalRequired(
-                    "Untrusted SourceOnly notebook cannot run.".into(),
+                    concat!(
+                        "Untrusted SourceOnly notebook cannot run. Ask the user to click Run ",
+                        "or choose a Run Mode in Inspector → Runtime.",
+                    )
+                    .into(),
                 ));
             }
             if !trust_allows_runtime(doc.trust_state, doc.runtime_kind) {
                 return Err(ScienceError::ApprovalRequired(format!(
-                    "Trust {:?} forbids {:?}.",
+                    "Trust {:?} forbids {:?}. Ask the user to update Run Mode in Inspector → Runtime.",
                     doc.trust_state, doc.runtime_kind
                 )));
             }
@@ -1771,9 +1869,15 @@ impl NotebookService {
                 .validate_for_profile(security_profile, offline_enforced)?;
             let fp = doc.capability_fingerprint();
             if enforce_agent_perm && !doc.permission.is_run_authorized(&fp) {
-                return Err(ScienceError::ApprovalRequired(
-                    "Agent run authorization missing or invalidated.".into(),
-                ));
+                let msg = if doc.permission.run_cells {
+                    concat!(
+                        "Agent run authorization was cleared after a package, file-grant, ",
+                        "or runtime change. Ask the user to re-select Drive in Inspector → Agent.",
+                    )
+                } else {
+                    "Agent lacks runCells permission. Ask the user to select Drive in Inspector → Agent."
+                };
+                return Err(ScienceError::ApprovalRequired(msg.into()));
             }
             if let Some(ref existing) = doc.active_run_id {
                 return Err(ScienceError::InvalidState(format!(
@@ -2048,6 +2152,7 @@ pub fn dispatch_notebook_mcp_tool_with_context(
     let offline = ctx.offline_session_enforced.unwrap_or(false);
     let out = match name {
         "cloak_notebook_list" => {
+            let hub_cfg = svc.hub_config();
             let summaries: Vec<Value> = svc
                 .list()
                 .iter()
@@ -2065,6 +2170,7 @@ pub fn dispatch_notebook_mcp_tool_with_context(
                         "proposedEditCount": d.proposed_edits.len(),
                         "sourceReadable": d.permission.read_source,
                         "permission": d.permission,
+                        "actionGraph": d.action_graph(profile, offline, &hub_cfg),
                     })
                 })
                 .collect();
@@ -2076,10 +2182,11 @@ pub fn dispatch_notebook_mcp_tool_with_context(
                 return Err((
                     403,
                     "approval_required",
-                    "Agent lacks readSource permission.".into(),
+                    "Agent lacks readSource permission. Ask the user to enable Inspect, Suggest, or Drive in Inspector → Agent.".into(),
                 ));
             }
-            json!({"notebook": doc})
+            let hub_cfg = svc.hub_config();
+            json!({"notebook": doc, "actionGraph": doc.action_graph(profile, offline, &hub_cfg)})
         }
         "cloak_notebook_create" => {
             // MCP callers cannot forge `origin = "bio"` (reserved for UI-authored templates/workflows).
@@ -2151,7 +2258,8 @@ pub fn dispatch_notebook_mcp_tool_with_context(
         }
         "cloak_notebook_publish_proposal" => {
             let doc_id = req("documentId")?;
-            let terms = str_vec("privateTerms");
+            let mut terms = str_vec("privateTerms");
+            extend_unique_terms(&mut terms, &ctx.private_terms);
             let actor = ctx.caller_label.as_deref().unwrap_or("mcp-agent");
             let prop = svc
                 .propose_publish(

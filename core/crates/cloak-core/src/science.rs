@@ -1874,6 +1874,19 @@ impl ScienceController {
         Ok(lab)
     }
 
+    fn ensure_lab_writable(&self, lab: &MoleculeLab, action: &str) -> Result<(), ScienceError> {
+        if lab.category == "localDraft" {
+            return Ok(());
+        }
+        verify_manifest_contract(lab.chain_id, &lab.contract_address, true).map_err(|_| {
+            ScienceError::UnverifiedContract(format!(
+                "Lab '{}' is a read-only observed Base contract until verified against an official Molecule deployment registry. {action}",
+                lab.name
+            ))
+        })?;
+        Ok(())
+    }
+
     pub fn get_lab(&self, lab_id: &str) -> Result<MoleculeLab, ScienceError> {
         self.list_labs()
             .into_iter()
@@ -2052,7 +2065,7 @@ impl ScienceController {
         visibility: &str,
         proposed_by: Option<&str>,
     ) -> Result<ScienceOperation, ScienceError> {
-        let _ = self.get_lab(lab_id)?;
+        let lab = self.get_lab(lab_id)?;
         let all: Vec<StagedSciencePayload> = self
             .journal::<Vec<StagedSciencePayload>>("staged-uploads.json")
             .load_read_only()
@@ -2072,14 +2085,27 @@ impl ScienceController {
         }
         if !staged.ready_for_review {
             return Err(ScienceError::DisclosureBlocked(
-                "Staged Lab artifact blocked by PrivacyShield.".into(),
+                concat!(
+                    "Staged Lab artifact blocked by PrivacyShield. Remove flagged secrets, ",
+                    "personal info, or private terms and re-stage before proposing.",
+                )
+                .into(),
             ));
         }
+        self.ensure_lab_writable(
+            &lab,
+            "Switch to or create a local room (e.g. 'mol-local-draft-lab') to stage and commit files.",
+        )?;
         if visibility.eq_ignore_ascii_case("privateEncryptedLocally")
             && !UnverifiedProtocolEnvelope.is_upstream_verified()
         {
             return Err(ScienceError::UpstreamCryptoSpecRequired(
-                "Cannot publish PrivateEncryptedLocally until upstream MoleculeEnvelope spec is verified.".into(),
+                concat!(
+                    "Cannot publish PrivateEncryptedLocally until upstream MoleculeEnvelope ",
+                    "spec is verified. Use visibility 'localConfidential' for local rooms ",
+                    "or 'public' for intentionally public artifacts.",
+                )
+                .into(),
             ));
         }
         let mut op = ScienceOperation::new_prepared(
@@ -2128,7 +2154,11 @@ impl ScienceController {
         role: &str,
         proposed_by: Option<&str>,
     ) -> Result<ScienceOperation, ScienceError> {
-        let _ = self.get_lab(lab_id)?;
+        let lab = self.get_lab(lab_id)?;
+        self.ensure_lab_writable(
+            &lab,
+            "Role updates are only enabled on local rooms (e.g. 'mol-local-draft-lab').",
+        )?;
         let clean_member = member_id.trim();
         if clean_member.is_empty() || clean_member.len() > 120 {
             return Err(ScienceError::InvalidState(
@@ -2318,6 +2348,8 @@ impl ScienceController {
                             ));
                         }
                         verified_local_stage = Some((lab_id, staged));
+                    } else {
+                        self.ensure_lab_writable(&lab, "Use a local room to commit files.")?;
                     }
                 }
             }
@@ -2742,6 +2774,75 @@ impl ScienceController {
         ScienceOpJournal::open_live(&self.data_dir)?.upsert(op)
     }
 
+    /// Structured action-graph readiness summary so agents and UI never hit dead ends blindly.
+    pub fn action_graph_readiness(&self) -> Value {
+        let gate = self.network_gate();
+        let labs = self.list_labs();
+        let (writable, readonly): (Vec<&MoleculeLab>, Vec<&MoleculeLab>) =
+            labs.iter().partition(|l| l.category == "localDraft");
+        let ops = ScienceOpJournal::open_live(&self.data_dir)
+            .map(|j| j.list().to_vec())
+            .unwrap_or_default();
+        let is_legal = |o: &ScienceOperation| o.privacy_profile == SciencePrivacyProfile::Legal;
+        let pending_approval = ops.iter().filter(|o| o.phase == ScienceOpPhase::Prepared && !is_legal(o)).count();
+        let pending_legal = ops.iter().filter(|o| o.phase == ScienceOpPhase::Prepared && is_legal(o)).count();
+        let reconciling = ops
+            .iter()
+            .filter(|o| matches!(o.phase, ScienceOpPhase::Reconciling | ScienceOpPhase::ChallengeRequested))
+            .count();
+        let idents = self.identities();
+        let configured: Vec<&str> = idents.iter().filter(|i| i.configured).map(|i| i.label.as_str()).collect();
+        let missing: Vec<Value> = idents
+            .iter()
+            .filter(|i| !i.configured)
+            .map(|i| {
+                let unblock = match i.kind {
+                    ScienceIdentityKind::CloakWallet => "Create or fund a wallet in Cloud & Funds when live paid writes open.",
+                    ScienceIdentityKind::CloakUser => "Uses macOS Touch ID / owner sign-in.",
+                    _ => "Optional: set in Work → Bio → Setup, Keys & Activity when live remote sync is needed.",
+                };
+                json!({ "kind": i.kind, "label": i.label, "unblock": unblock })
+            })
+            .collect();
+        let mut next_steps: Vec<String> = Vec::new();
+        if !gate.allowed {
+            let why = gate.reason.as_deref().unwrap_or("Local-only mode");
+            next_steps.push(format!("Outbound research preview paused ({why}). Open Settings → General → Security, or continue offline."));
+        }
+        if pending_approval > 0 {
+            next_steps.push(format!("{pending_approval} operation(s) awaiting human Touch ID approval in Work → Bio."));
+        }
+        if pending_legal > 0 {
+            next_steps.push(format!("{pending_legal} legal handoff item(s) require browser review at https://app.molecule.xyz."));
+        }
+        if reconciling > 0 {
+            next_steps.push(format!(
+                "{reconciling} interrupted operation(s) need reconciliation in Work → Bio or cloak_science_reconcile_op."
+            ));
+        }
+        json!({
+            "networkGate": gate,
+            "envelopeVerified": UnverifiedProtocolEnvelope.is_upstream_verified(),
+            "envelopeHint": concat!(
+                "Use 'localConfidential' or 'public' for local rooms; ",
+                "'privateEncryptedLocally' awaits upstream MoleculeEnvelope verification.",
+            ),
+            "writableLabIds": writable.iter().map(|l| l.lab_id.as_str()).collect::<Vec<_>>(),
+            "readOnlyLabIds": readonly.iter().map(|l| l.lab_id.as_str()).collect::<Vec<_>>(),
+            "pendingApprovalCount": pending_approval,
+            "pendingLegalHandoffCount": pending_legal,
+            "reconcilingCount": reconciling,
+            "configuredIdentities": configured,
+            "missingIdentities": missing,
+            "worksOfflineWithZeroAccountOrFunds": [
+                "cloak_bio_search_research", "cloak_bio_stage_openlabs_post",
+                "cloak_mol_list_labs", "cloak_mol_stage_upload", "cloak_mol_propose_upload",
+                "cloak_mol_propose_role_change", "cloak_bio_list_launches", "cloak_mol_get_tokenization"
+            ],
+            "nextSteps": next_steps,
+        })
+    }
+
     pub fn get_op(&self, op_id: Uuid) -> Result<ScienceOperation, ScienceError> {
         ScienceOpJournal::open_live(&self.data_dir)?.require_op(op_id)
     }
@@ -2779,6 +2880,7 @@ pub struct ScienceMcpContext {
     pub require_tor: Option<bool>,
     pub tor_socks_port: Option<u16>,
     pub tor_socks_unix_path: Option<String>,
+    pub private_terms: Vec<String>,
     pub private_corpus: Vec<(String, String)>,
 }
 
@@ -2806,18 +2908,18 @@ pub(crate) fn build_string_props(keys: &[&str]) -> Value {
     )
 }
 
+pub(crate) fn extend_unique_terms<S: AsRef<str>>(dst: &mut Vec<String>, src: impl IntoIterator<Item = S>) {
+    for raw in src {
+        let t = raw.as_ref().trim();
+        if !t.is_empty() && !dst.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            dst.push(t.into());
+        }
+    }
+}
+
 fn merge_arg_private_terms(cfg: &mut ScienceRuntimeConfig, args: &Value) {
     if let Some(terms) = args.get("privateTerms").and_then(Value::as_array) {
-        for t in terms
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !cfg.private_terms.iter().any(|x| x.eq_ignore_ascii_case(t)) {
-                cfg.private_terms.push(t.into());
-            }
-        }
+        extend_unique_terms(&mut cfg.private_terms, terms.iter().filter_map(Value::as_str));
     }
 }
 
@@ -2904,10 +3006,12 @@ pub fn dispatch_science_mcp_tool_with_context(
             || ctx.require_tor.unwrap_or(ctrl.config.require_tor);
     }
     let actor = ctx.caller_label.as_deref();
+    extend_unique_terms(&mut ctrl.config.private_terms, &ctx.private_terms);
     let out = match name {
         "cloak_bio_search_research" => json!({"results": ctrl.search_research(req("query")?, args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize).map_err(err)?}),
         "cloak_bio_get_project" => json!({"project": ctrl.get_project(req("projectId")?).map_err(err)?}),
         "cloak_bio_research" => {
+            merge_arg_private_terms(&mut ctrl.config, args);
             let r = BioResearchRequest {
                 question: req("question")?.into(),
                 query_kind: opt("queryKind").unwrap_or("papers").into(),
@@ -2930,10 +3034,38 @@ pub fn dispatch_science_mcp_tool_with_context(
             let cid = args.get("chainId").and_then(Value::as_u64);
             json!({"operation": ctrl.propose_launch_action(req("launchId")?, req("action")?, opt("contractAddress"), cid).map_err(err)?})
         }
-        "cloak_mol_list_labs" => json!({"labs": ctrl.list_labs()}),
+        "cloak_mol_list_labs" => {
+            let labs = ctrl.list_labs();
+            let writable_ids: Vec<&str> = labs.iter().filter(|l| l.category == "localDraft").map(|l| l.lab_id.as_str()).collect();
+            json!({
+                "labs": labs,
+                "writableLabIds": writable_ids,
+                "envelopeVerified": UnverifiedProtocolEnvelope.is_upstream_verified(),
+            })
+        }
         "cloak_mol_get_lab" => {
             let lab_id = req("labId")?;
-            json!({"lab": ctrl.get_lab(lab_id).map_err(err)?, "roles": ctrl.list_roles(lab_id).map_err(err)?})
+            let lab = ctrl.get_lab(lab_id).map_err(err)?;
+            let writable = lab.category == "localDraft";
+            let blocked: Vec<&str> = if writable {
+                vec![
+                    "privateEncryptedLocally upload (awaiting upstream MoleculeEnvelope verification)",
+                    "owner role transfer (legal non-delegable)",
+                ]
+            } else {
+                vec![
+                    "propose_upload (observed Base contract is read-only)",
+                    "propose_role_change (observed Base contract is read-only)",
+                    "owner role transfer (legal non-delegable)",
+                ]
+            };
+            json!({
+                "lab": lab,
+                "roles": ctrl.list_roles(lab_id).map_err(err)?,
+                "writableLocally": writable,
+                "envelopeVerified": UnverifiedProtocolEnvelope.is_upstream_verified(),
+                "blockedActions": blocked,
+            })
         }
         "cloak_mol_list_files" => json!({"files": ctrl.list_files(req("labId")?).map_err(err)?}),
         "cloak_mol_get_provenance" => json!({"provenance": ctrl.get_provenance(req("labId")?, opt("fileId")).map_err(err)?}),
@@ -2951,7 +3083,10 @@ pub fn dispatch_science_mcp_tool_with_context(
                 .unwrap_or(false);
             json!({"operation": ctrl.propose_tokenization(req("labId")?, opt("summary").unwrap_or(""), accept_legal, actor).map_err(err)?})
         }
-        "cloak_science_list_ops" => json!({"operations": ScienceOpJournal::open_live(data_dir).map_err(err)?.list()}),
+        "cloak_science_list_ops" => json!({
+            "operations": ScienceOpJournal::open_live(data_dir).map_err(err)?.list(),
+            "readiness": ctrl.action_graph_readiness(),
+        }),
         "cloak_science_get_op" => {
             let id = Uuid::parse_str(req("opId")?).map_err(|e| (400, "invalid_request", e.to_string()))?;
             json!({"operation": ctrl.get_op(id).map_err(err)?})

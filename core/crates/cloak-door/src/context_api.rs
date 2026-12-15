@@ -730,11 +730,17 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         Ok(()) => {
                             let private_corpus = if domain_needs_private_corpus(n) { collect_private_corpus(backend) } else { Vec::new() };
                             let private_terms: Vec<String> = if domain_needs_private_corpus(n) {
-                                backend
+                                let mut merged = backend.private_terms();
+                                for term in backend
                                     .read_projects()
                                     .into_iter()
                                     .flat_map(|p| cloak_core::PrivacyShieldPolicy::parse_private_terms(&p.private_terms))
-                                    .collect()
+                                {
+                                    if !merged.iter().any(|x| x.eq_ignore_ascii_case(&term)) {
+                                        merged.push(term);
+                                    }
+                                }
+                                merged
                             } else {
                                 Vec::new()
                             };
@@ -746,7 +752,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 is_remote,
                                 security_profile: profile,
                                 offline_session_enforced: offline,
-                                require_tor: None,
+                                require_tor: Some(backend.route_via_tor()),
                                 tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
                                 tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
                                 private_terms,
