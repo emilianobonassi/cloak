@@ -892,7 +892,7 @@ pub fn scan_repo(root: &Path) -> Result<PqcAuditReport, PqcAuditError> {
                     continue;
                 }
                 let key = (rule.technology.clone(), idx);
-                if !pat_hits.get(&key).is_some_and(|v| v.len() >= 3) {
+                if pat_hits.get(&key).is_none_or(|v| v.len() < 3) {
                     if let Some((ln, _)) = text.lines().enumerate().find(|(_, l)| re.is_match(l)) {
                         pat_hits
                             .entry(key)

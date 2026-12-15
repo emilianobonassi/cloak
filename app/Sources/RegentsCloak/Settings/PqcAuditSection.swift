@@ -73,7 +73,7 @@ struct PqcAuditSection: View {
 
     private var overviewSection: some View {
         Section {
-            AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, trailingWrap: .trailing) {
+            AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, minSpacer: 8, leadingMinWidth: 180, trailingWrap: .trailing) {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "shield.lefthalf.filled.badge.checkmark")
                         .font(.title3)
@@ -85,15 +85,15 @@ struct PqcAuditSection: View {
                         )
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("Post-Quantum Readiness").font(.headline)
-                            StatusPill("Offline Local", .ready)
+                        TMFlowLayout(spacing: 6) {
+                            Text("Post-Quantum Readiness").font(.headline).fixedSize(horizontal: false, vertical: true)
+                            StatusPill("Offline Local", .ready).fixedSize()
                         }
                         secondaryCaption("Checks SSH, TLS tools, and project folders on this Mac for quantum-safe encryption. Read-only and sends nothing.")
                     }
                 }
             } trailing: {
-                HStack(spacing: 6) {
+                TMFlowLayout(spacing: 6) {
                     Button(isScanning ? "Scanning…" : "Scan This Mac") {
                         startScan(target: "This Mac") {
                             try await CloakFFI.scanPqcMachineAsync()
@@ -101,12 +101,14 @@ struct PqcAuditSection: View {
                     }
                     .buttonStyle(.cloakProminent)
                     .controlSize(.small)
+                    .fixedSize()
                     .disabled(isScanning)
 
                     Button("Scan Folder…") {
                         Task { await pickAndScanFolder() }
                     }
                     .controlSize(.small)
+                    .fixedSize()
                     .disabled(isScanning)
                     .tip("Audit a local project folder offline. Symlinks are refused and file contents are never printed.")
                 }
@@ -127,7 +129,7 @@ struct PqcAuditSection: View {
                 }
             case .ready(let report):
                 MetricHairlineStrip(items: [
-                    MetricStripItem("Upgrade Recommended", value: report.summary.upgradeRecommended.formatted(), detail: "Classical defaults or pins"),
+                    MetricStripItem("Needs Upgrade", value: report.summary.upgradeRecommended.formatted(), detail: "Classical defaults or pins"),
                     MetricStripItem("Manual Check", value: report.summary.manualCheck.formatted(), detail: "Review version or vendor"),
                     MetricStripItem("Quantum-Ready", value: report.summary.quantumReady.formatted(), detail: "Hybrid ML-KEM capable"),
                 ])
@@ -140,7 +142,7 @@ struct PqcAuditSection: View {
         } header: {
             Text("Post-Quantum Audit")
         } footer: {
-            HStack(spacing: 4) {
+            TMFlowLayout(spacing: 4) {
                 Text("Inspired by")
                 Button {
                     confirmExternalURL = URL(string: "https://github.com/disler/post-quantum-cryptography-migrator")
@@ -199,11 +201,11 @@ struct PqcAuditSection: View {
     }
 
     private func findingRow(_ item: PqcFindingDTO) -> some View {
-        AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 6, trailingWrap: .trailing) {
+        AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 6, minSpacer: 8, leadingMinWidth: 160, trailingWrap: .trailing) {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(verbatim: item.title).font(.callout.weight(.medium))
-                    if item.owner == "vendor" { StatusPill("Vendor-managed", .off) }
+                TMFlowLayout(spacing: 6) {
+                    Text(verbatim: item.title).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                    if item.owner == "vendor" { StatusPill("Vendor-managed", .off).fixedSize() }
                 }
                 Text(verbatim: item.evidence)
                     .font(.caption.monospaced())
@@ -237,31 +239,39 @@ struct PqcAuditSection: View {
                     InlineNoticeBanner(reason, tone: .off)
                 } else {
                     let validHost = PqcAuditPresentation.isValidProbeDomain(probeHost)
-                    HStack(spacing: 8) {
+                    AdaptiveSplitRow(alignment: .center, spacing: 8, verticalSpacing: 6, minSpacer: 6, leadingMinWidth: 150, trailingWrap: .trailing) {
                         TextField("Public domain", text: $probeHost, prompt: Text("example.com"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .onSubmit { if validHost && !probingEndpoint { runLiveProbe() } }
+                    } trailing: {
                         Button(probingEndpoint ? "Checking…" : "Check Endpoint") { runLiveProbe() }
                             .controlSize(.small)
+                            .fixedSize()
                             .disabled(!validHost || probingEndpoint)
                     }
                     secondaryCaption("Tests whether a public HTTPS host negotiates TLS 1.3 hybrid X25519MLKEM768. Private and loopback addresses are blocked.")
                     if let probeError { InlineNoticeBanner(probeError, tone: .attention) }
                     if let res = probeResult {
-                        HStack(spacing: 6) {
-                            StatusPill(res.status.title, tone(for: res.status))
-                            Text(verbatim: "\(res.host):\(res.port) · \(res.routeLabel)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 4)
-                            CopyButton("Copy verify command", side: 22, text: res.verifyCommand)
-                            Button("Guide") {
-                                if let entry = try? CloakFFI.pqcCookbook(technology: "tls-endpoint") {
-                                    selectedCookbook = entry
-                                }
+                        AdaptiveSplitRow(alignment: .center, spacing: 8, verticalSpacing: 6, minSpacer: 6, leadingMinWidth: 150, trailingWrap: .trailing) {
+                            TMFlowLayout(spacing: 6) {
+                                StatusPill(res.status.title, tone(for: res.status)).fixedSize()
+                                Text(verbatim: "\(res.host):\(res.port) · \(res.routeLabel)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .controlSize(.mini)
+                        } trailing: {
+                            HStack(spacing: 6) {
+                                CopyButton("Copy verify command", side: 22, text: res.verifyCommand)
+                                Button("Guide") {
+                                    if let entry = try? CloakFFI.pqcCookbook(technology: "tls-endpoint") {
+                                        selectedCookbook = entry
+                                    }
+                                }
+                                .controlSize(.mini)
+                                .fixedSize()
+                            }
                         }
                         secondaryCaption(res.summary)
                     }
@@ -363,8 +373,8 @@ private struct PqcCookbookSheet: View {
             Form {
                 Section("Summary") {
                     Text(verbatim: entry.summary).font(.callout).fixedSize(horizontal: false, vertical: true)
-                    LabeledContent("Current risk") { Text(verbatim: entry.problemAlgorithm).font(.caption).foregroundStyle(.secondary) }
-                    LabeledContent("Target posture") { Text(verbatim: entry.solutionAlgorithm).font(.caption).foregroundStyle(.secondary) }
+                    LabeledContent("Current risk") { Text(verbatim: entry.problemAlgorithm).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
+                    LabeledContent("Target posture") { Text(verbatim: entry.solutionAlgorithm).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
                 }
                 Section("Recommended Steps") {
                     ForEach(Array(entry.steps.enumerated()), id: \.offset) { idx, step in
