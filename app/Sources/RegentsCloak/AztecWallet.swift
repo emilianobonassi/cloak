@@ -22,6 +22,34 @@ extension AztecNetwork {
     }
 }
 
+struct AztecCuratedToken: Codable, Equatable, Identifiable, Sendable {
+    let symbol, name, network, l2TokenAddress, l1TokenAddress, l1PortalAddress, defaultMaxFeeAtomic: String
+    let decimals: Int
+    let l1ChainId: UInt64
+    let verified: Bool
+    var id: String { l2TokenAddress }
+}
+
+struct AztecAuthWitGrant: Codable, Equatable, Identifiable, Sendable {
+    let authwitId: String
+    let callerAddress: String
+    let callerLabel: String
+    let targetContract: String
+    let actionSelector: String
+    let scopeSummary: String
+    let visibility: String
+    let maxAmountAtomic: String?
+    let expiresAtUnix: Int64
+    let createdAtUnix: Int64
+    let revokedAtUnix: Int64?
+    let status: String
+    var id: String { authwitId }
+}
+
+private struct AztecAuthWitListResult: Decodable {
+    let authWits: [AztecAuthWitGrant]
+}
+
 struct AztecBalancesSnapshot: Codable, Equatable, Sendable {
     struct PrivateBalance: Codable, Equatable, Identifiable, Sendable {
         let tokenAddress: String
@@ -38,6 +66,7 @@ struct AztecBalancesSnapshot: Codable, Equatable, Sendable {
         let tokenAddress: String
         let amountAtomic: String
         let secretHashHex: String
+        let secretHashAlgorithm: String?
         let l1TxHash: String?
         let status: String
         var id: String { claimId }
@@ -54,12 +83,25 @@ struct AztecBalancesSnapshot: Codable, Equatable, Sendable {
         let actionKind: String
         let feeRail: String?
         let status: String
+        let tokenAddress: String?
+        let amountAtomic: String?
+        let recipient: String?
+        let proverEngine: String?
+        let provingDurationMs: UInt64?
         var id: String { txHash }
     }
 
     let accountAddress: String
+    let accountType: String?
+    let accountContractName: String?
+    let p256PublicKeyHex: String?
     let status: String
     let syncedBlock: UInt64
+    let proverActive: Bool?
+    let proverEngine: String?
+    let secretHashAlgorithm: String?
+    let curatedTokens: [AztecCuratedToken]?
+    let activeAuthWitCount: Int?
     let spendablePrivate: [PrivateBalance]?
     let pendingReconciling: [PrivateBalance]?
     let pendingBridgeClaims: [PendingBridgeClaim]?
@@ -109,6 +151,37 @@ struct AztecPreparedAction: Codable, Equatable, Sendable {
     let whoCanSeeThis: WhoCanSeeThis
 }
 
+struct AztecPreparedBridgeDeposit: Codable, Equatable, Sendable {
+    let claimId: String
+    let depositNonce: UInt64
+    let l1ChainId: UInt64
+    let portalAddress: String
+    let tokenAddress: String
+    let amountAtomic: String
+    let exactErc20ApproveAmountAtomic: String
+    let secretHashHex: String
+    let secretHashAlgorithm: String?
+    let durablyPersistedBeforeL1Sign: Bool
+}
+
+struct AztecClaimBridgeResult: Codable, Equatable, Sendable {
+    let claimId: String
+    let depositNonce: UInt64
+    let secretHashHex: String
+    let secretHashAlgorithm: String?
+    let status: String
+    let secretVerifiedLocally: Bool
+    let readyForStage2Prover: Bool
+}
+
+struct AztecPreparedWithdrawal: Codable, Equatable, Sendable {
+    let l1Recipient: String
+    let amountAtomic: String
+    let callerOnL1: String
+    let permissionlessRelayerExit: Bool
+    let disclosure: String
+}
+
 struct AztecExportedBackup: Codable, Equatable, Sendable {
     let format: String
     let version: UInt32
@@ -116,10 +189,7 @@ struct AztecExportedBackup: Codable, Equatable, Sendable {
 }
 
 private struct AztecRecoveryEnvelopeHeader: Decodable {
-    struct Metadata: Decodable {
-        let network: String
-    }
-
+    struct Metadata: Decodable { let network: String }
     let format: String
     let version: UInt32
     let metadata: Metadata
@@ -147,12 +217,18 @@ final class AztecWallet {
     private(set) var hasWallet = false
     private(set) var account: AztecAccountSummary?
     private(set) var balances: AztecBalancesSnapshot?
+    private(set) var authWits: [AztecAuthWitGrant] = []
     private(set) var paymentRequest: AztecPaymentRequestResult?
     private(set) var inspectedRequest: AztecInspectedRequest?
     private(set) var pendingReview: AztecPreparedAction?
+    private(set) var preparedBridgeDeposit: AztecPreparedBridgeDeposit?
+    private(set) var lastBridgeClaimResult: AztecClaimBridgeResult?
+    private(set) var preparedWithdrawal: AztecPreparedWithdrawal?
     private(set) var exportedBackup: AztecExportedBackup?
     private(set) var busy = false
     private(set) var proving = false
+    private(set) var provingStageLabel: String?
+    private(set) var lastProvingSummary: String?
     private(set) var torBootstrapping = false
     private(set) var cachedDebugHelperReady = false
     var lastError: String?
@@ -171,13 +247,15 @@ final class AztecWallet {
         refreshLocalPresence()
     }
 
-    var securityProfile: SecurityProfile {
-        AppSettings.standard.effectiveSecurityProfile
+    var securityProfile: SecurityProfile { AppSettings.standard.effectiveSecurityProfile }
+    var offlineSessionEnforced: Bool { AppSettings.standard.offlineSessionEnforced }
+    var transportDecision: ShieldedWalletTransportDecision {
+        AztecBrokerPolicy.decide(profile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)
     }
-
-    var offlineSessionEnforced: Bool {
-        AppSettings.standard.offlineSessionEnforced
-    }
+    var online: Bool { transportDecision != .offline }
+    var torPID: pid_t? { torLauncher.pid }
+    var dataDirectory: URL { Places.support.appending(path: "Aztec Wallet/\(network.rawValue)") }
+    var custodyDatabaseURL: URL { dataDirectory.appending(path: "custody.sqlite") }
 
     static var currentTransportDecision: ShieldedWalletTransportDecision {
         if let existing = _shared { return existing.transportDecision }
@@ -187,26 +265,6 @@ final class AztecWallet {
         )
     }
 
-    var transportDecision: ShieldedWalletTransportDecision {
-        AztecBrokerPolicy.decide(profile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)
-    }
-
-    var online: Bool {
-        transportDecision != .offline
-    }
-
-    var torPID: pid_t? {
-        torLauncher.pid
-    }
-
-    var dataDirectory: URL {
-        Places.support.appending(path: "Aztec Wallet/\(network.rawValue)")
-    }
-
-    var custodyDatabaseURL: URL {
-        dataDirectory.appending(path: "custody.sqlite")
-    }
-
     var hasLocalHelperBinary: Bool {
         if Launch.supervisor.manifest.pack(.aztec) != nil {
             return Launch.supervisor.runtimePacks.state(for: .aztec).isReady
@@ -214,17 +272,43 @@ final class AztecWallet {
         return cachedDebugHelperReady
     }
 
+    var availableTokens: [AztecCuratedToken] {
+        balances?.curatedTokens ?? []
+    }
+
+    var activeAccountType: AztecAccountType {
+        let raw = balances?.accountType ?? account?.accountType ?? AztecAccountType.schnorr.rawValue
+        return AztecAccountType(rawValue: raw) ?? .schnorr
+    }
+
+    var activeAuthWitCount: Int {
+        authWits.filter { $0.status == "active" }.count
+    }
+
     var needsReconcile: Bool {
         let currentStatus = balances?.status ?? account?.status
-        if currentStatus == "reconciling" || currentStatus == "outcome_unknown" {
-            return true
-        }
+        if currentStatus == "reconciling" || currentStatus == "outcome_unknown" { return true }
         if let snap = balances {
-            return snap.recentTransactions.contains { tx in
-                tx.status == "persisted" || tx.status == "submitted" || tx.status == "outcome_unknown"
+            return snap.recentTransactions.contains {
+                $0.status == "persisted" || $0.status == "submitted" || $0.status == "outcome_unknown"
             }
         }
         return !(account?.pendingTxHashes ?? []).isEmpty
+    }
+
+    func token(forL2 address: String) -> AztecCuratedToken? {
+        availableTokens.first { $0.l2TokenAddress.caseInsensitiveCompare(address) == .orderedSame }
+    }
+
+    func token(forL1 address: String) -> AztecCuratedToken? {
+        availableTokens.first { $0.l1TokenAddress.caseInsensitiveCompare(address) == .orderedSame }
+    }
+
+    func formatAmount(atomic: String, tokenAddress: String, isL1: Bool = false) -> String {
+        if let tok = isL1 ? token(forL1: tokenAddress) : token(forL2: tokenAddress) {
+            return AztecAmountFormatter.format(atomic: atomic, decimals: tok.decimals, symbol: tok.symbol)
+        }
+        return "\(atomic) units"
     }
 
     func refreshLocalPresence() {
@@ -235,14 +319,13 @@ final class AztecWallet {
     }
 
     func selectNetwork(_ next: AztecNetwork) {
-        guard next != network else { return }
+        guard next != network, !busy, !proving else { return }
         if next == .mainnet && !AztecNetwork.isMainnetEnabled {
             lastError = AztecWalletError.mainnetDisabled.localizedDescription
             return
         }
         network = next
         lock()
-        balances = nil
         lastError = nil
         refreshLocalPresence()
     }
@@ -252,12 +335,13 @@ final class AztecWallet {
         pendingReview = nil
     }
 
-    func clearInspectedRequest() {
-        inspectedRequest = nil
-    }
-
-    func clearExportedBackup() {
-        exportedBackup = nil
+    func clearInspectedRequest() { inspectedRequest = nil }
+    func clearPaymentRequest() { paymentRequest = nil }
+    func clearExportedBackup() { exportedBackup = nil }
+    func clearBridgeDrafts() {
+        preparedBridgeDeposit = nil
+        lastBridgeClaimResult = nil
+        preparedWithdrawal = nil
     }
 
     func securityProfileChanged() {
@@ -265,9 +349,7 @@ final class AztecWallet {
         lock()
     }
 
-    func stopForQuit() {
-        lock()
-    }
+    func stopForQuit() { lock() }
 
     func lock() {
         sessionGen += 1
@@ -275,12 +357,18 @@ final class AztecWallet {
         idleMonitor.cancelTimer()
         torBootstrapping = false
         proving = false
+        provingStageLabel = nil
+        lastProvingSummary = nil
         busy = false
         pendingReview = nil
         inspectedRequest = nil
+        preparedBridgeDeposit = nil
+        lastBridgeClaimResult = nil
+        preparedWithdrawal = nil
         exportedBackup = nil
         account = nil
         balances = nil
+        authWits = []
         paymentRequest = nil
         ShieldedWalletClipboard.shared.clearNowIfOwned()
         if let eng = engine {
@@ -310,53 +398,41 @@ final class AztecWallet {
         )
         return .torUnixSocket(path: tor.socketPath)
     }
+
     func stopTemporaryPackTorIfIdle() {
         guard engine == nil, !busy, !Launch.supervisor.runtimePacks.state(for: .aztec).isBusy else { return }
-        torLauncher.stop(); torBootstrapping = false
+        torLauncher.stop()
+        torBootstrapping = false
     }
 
     func installRuntimePack() async {
         await runBusy { _ in
-            try await Launch.supervisor.runtimePacks.ensureInstalled(
-                .aztec,
-                transport: try await runtimePackTransport()
-            )
+            try await Launch.supervisor.runtimePacks.ensureInstalled(.aztec, transport: try await runtimePackTransport())
             refreshLocalPresence()
         }
     }
 
-    func openOrCreateAccount(create: Bool) async {
+    func openOrCreateAccount(
+        create: Bool,
+        accountType: AztecAccountType = .ecdsaR1SecureEnclave
+    ) async {
         await runBusy { opID in
             try await OwnerAuth.authenticateForSigning(
                 reason: create ? "create Aztec Private account" : "unlock Aztec Private account",
                 bypassGrace: true
             )
-            guard activeOpID == opID else { return }
-            let dbURL = custodyDatabaseURL
-            let activeNet = network
-            let keyExistedBefore = (try? vault.exists(network: activeNet)) ?? false
-            let eng = try await startEngine()
-            do {
-                let dbKey = try vault.ensureDBKeyHex(network: activeNet)
-                let opened = try await eng.openOrCreate(create: create, dbPath: dbURL.path, dbKeyHex: dbKey)
-                guard activeOpID == opID else { return }
-                account = opened
-                hasWallet = true
-                let snap: AztecBalancesSnapshot = try await eng.call(
-                    .Balances,
-                    params: AztecWalletEngine.EmptyParams()
-                )
-                guard activeOpID == opID else { return }
-                balances = snap
-                idleMonitor.touchActivity()
-            } catch {
-                if create && !keyExistedBefore && !FileManager.default.fileExists(atPath: dbURL.path) {
-                    try? vault.delete(network: activeNet)
+            try await establishAccountSession(opID: opID, cleanupIfNew: create) { eng, dbPath, dbKey in
+                var p256Hex: String?
+                if create && accountType == .ecdsaR1SecureEnclave {
+                    p256Hex = try vault.ensureP256Key(network: network).publicKeyHex
                 }
-                if engine === eng { engine = nil }
-                await eng.stop()
-                refreshLocalPresence()
-                throw error
+                return try await eng.openOrCreate(
+                    create: create,
+                    dbPath: dbPath,
+                    dbKeyHex: dbKey,
+                    accountType: accountType,
+                    p256PublicKeyHex: p256Hex
+                )
             }
         }
     }
@@ -379,17 +455,9 @@ final class AztecWallet {
                     params: RecP(l1RpcUrl: network.defaultL1RpcURL, nodeRpcUrl: network.defaultNodeURL)
                 )
             } else {
-                let _: AztecAck = try await eng.call(
-                    .SyncState,
-                    params: SyncP(nodeRpcUrl: network.defaultNodeURL)
-                )
+                let _: AztecAck = try await eng.call(.SyncState, params: SyncP(nodeRpcUrl: network.defaultNodeURL))
             }
-            let snap: AztecBalancesSnapshot = try await eng.call(
-                .Balances,
-                params: AztecWalletEngine.EmptyParams()
-            )
-            guard activeOpID == opID else { return }
-            balances = snap
+            try await refreshSnapshot(using: eng, opID: opID)
         }
     }
 
@@ -414,30 +482,19 @@ final class AztecWallet {
     }
 
     func inspectPaymentRequest(_ raw: String) async {
-        struct InspectP: Encodable {
-            let raw: String
-        }
+        struct InspectP: Encodable { let raw: String }
         await runBusy { opID in
             inspectedRequest = nil
             guard let eng = engine else { return }
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
-                throw AztecWalletError.worker(
-                    code: "invalid_params",
-                    message: "Paste a cloak-aztec-pay:v1: URI or Aztec address to inspect."
-                )
+                throw AztecWalletError.worker(code: "invalid_params", message: "Paste a payment link or Aztec address.")
             }
             guard trimmed.utf8.count <= Self.maxInspectRequestBytes else {
-                throw AztecWalletError.worker(
-                    code: "invalid_params",
-                    message: "Payment request exceeds the 16 KiB inspection limit."
-                )
+                throw AztecWalletError.worker(code: "invalid_params", message: "Payment link exceeds the 16 KiB limit.")
             }
             idleMonitor.touchActivity()
-            let inspected: AztecInspectedRequest = try await eng.call(
-                .InspectRequest,
-                params: InspectP(raw: trimmed)
-            )
+            let inspected: AztecInspectedRequest = try await eng.call(.InspectRequest, params: InspectP(raw: trimmed))
             guard activeOpID == opID else { return }
             inspectedRequest = inspected
         }
@@ -453,71 +510,132 @@ final class AztecWallet {
         allowPublicHandshake: Bool,
         allowPublicFeeJuice: Bool
     ) async {
-        struct PrepareUriP: Encodable {
-            let paymentRequestUri: String
-            let feeRail: String
-            let maxFeeAtomic: String
-            let allowPublicHandshake: Bool
-            let allowPublicFeeJuice: Bool
-        }
-        struct PrepareBareP: Encodable {
-            let recipient: String
-            let tokenAddress: String
-            let amountAtomic: String
-            let hasArbitrarySecret: Bool
-            let feeRail: String
-            let maxFeeAtomic: String
-            let allowPublicHandshake: Bool
-            let allowPublicFeeJuice: Bool
+        struct PrepareP: Encodable {
+            let paymentRequestUri, recipient, tokenAddress, amountAtomic: String?
+            let hasArbitrarySecret: Bool?
+            let feeRail, maxFeeAtomic: String
+            let allowPublicHandshake, allowPublicFeeJuice: Bool
         }
         await runBusy { opID in
             guard let eng = engine else { return }
             guard !needsReconcile else {
-                throw AztecWalletError.worker(
-                    code: "reconcile_required",
-                    message: "Spending is locked until reconciliation completes."
-                )
+                throw AztecWalletError.worker(code: "reconcile_required", message: "Finish reconciliation before sending.")
             }
             idleMonitor.touchActivity()
-            let prepared: AztecPreparedAction
-            if let uri = paymentRequestUri?.trimmingCharacters(in: .whitespacesAndNewlines), !uri.isEmpty {
-                prepared = try await eng.call(
-                    .PrepareAction,
-                    params: PrepareUriP(
-                        paymentRequestUri: uri,
-                        feeRail: feeRail,
-                        maxFeeAtomic: maxFeeAtomic,
-                        allowPublicHandshake: allowPublicHandshake,
-                        allowPublicFeeJuice: allowPublicFeeJuice
-                    )
-                )
-            } else {
-                let rec = recipient?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let tok = tokenAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let amt = amountAtomic?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                prepared = try await eng.call(
-                    .PrepareAction,
-                    params: PrepareBareP(
-                        recipient: rec,
-                        tokenAddress: tok,
-                        amountAtomic: amt,
-                        hasArbitrarySecret: false,
-                        feeRail: feeRail,
-                        maxFeeAtomic: maxFeeAtomic,
-                        allowPublicHandshake: allowPublicHandshake,
-                        allowPublicFeeJuice: allowPublicFeeJuice
-                    )
-                )
-            }
+            let cleanURI = paymentRequestUri?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isURI = (cleanURI?.isEmpty == false)
+            let params = PrepareP(
+                paymentRequestUri: isURI ? cleanURI : nil,
+                recipient: isURI ? nil : (recipient?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""),
+                tokenAddress: isURI ? nil : (tokenAddress?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""),
+                amountAtomic: isURI ? nil : (amountAtomic?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""),
+                hasArbitrarySecret: isURI ? nil : false,
+                feeRail: feeRail,
+                maxFeeAtomic: maxFeeAtomic,
+                allowPublicHandshake: allowPublicHandshake,
+                allowPublicFeeJuice: allowPublicFeeJuice
+            )
+            let prepared: AztecPreparedAction = try await eng.call(.PrepareAction, params: params)
             guard activeOpID == opID else { return }
             pendingReview = prepared
         }
     }
 
-    func exportEncryptedBackup(passphrase: String) async {
-        struct ExportP: Encodable {
-            let passphrase: String
+    func prepareBridgeDeposit(token: AztecCuratedToken, amountAtomic: String) async {
+        struct BridgeDepP: Encodable {
+            let l1ChainId: UInt64
+            let portalAddress, tokenAddress, amountAtomic: String
         }
+        await runBusy { opID in
+            guard let eng = engine else { return }
+            guard !needsReconcile else {
+                throw AztecWalletError.worker(code: "reconcile_required", message: "Finish reconciliation before bridging.")
+            }
+            idleMonitor.touchActivity()
+            let res: AztecPreparedBridgeDeposit = try await eng.call(
+                .PrepareBridgeDeposit,
+                params: BridgeDepP(
+                    l1ChainId: token.l1ChainId,
+                    portalAddress: token.l1PortalAddress,
+                    tokenAddress: token.l1TokenAddress,
+                    amountAtomic: amountAtomic
+                )
+            )
+            guard activeOpID == opID else { return }
+            preparedBridgeDeposit = res
+            try await refreshSnapshot(using: eng, opID: opID)
+        }
+    }
+
+    func claimBridgeDeposit(
+        claimId: String,
+        l1Finalized: Bool,
+        l2MessageTreeIncluded: Bool,
+        finalizeL2: Bool = false
+    ) async {
+        struct ClaimP: Encodable {
+            let claimId: String
+            let l1Finalized, l2MessageTreeIncluded, l2ClaimFinalized: Bool
+        }
+        await runBusy { opID in
+            guard let eng = engine else { return }
+            try await OwnerAuth.authenticateForSigning(reason: "claim private Aztec bridge notes", bypassGrace: true)
+            guard activeOpID == opID else { return }
+            idleMonitor.touchActivity()
+            let res: AztecClaimBridgeResult = try await eng.call(
+                .ClaimBridgeDeposit,
+                params: ClaimP(
+                    claimId: claimId,
+                    l1Finalized: l1Finalized,
+                    l2MessageTreeIncluded: l2MessageTreeIncluded,
+                    l2ClaimFinalized: finalizeL2
+                )
+            )
+            guard activeOpID == opID else { return }
+            lastBridgeClaimResult = res
+            try await refreshSnapshot(using: eng, opID: opID)
+        }
+    }
+
+    func prepareWithdrawal(l1Recipient: String, amountAtomic: String, callerOnL1: String?) async {
+        struct WithdrawP: Encodable {
+            let l1Recipient, amountAtomic: String
+            let callerOnL1: String?
+        }
+        await runBusy { opID in
+            guard let eng = engine else { return }
+            guard !needsReconcile else {
+                throw AztecWalletError.worker(code: "reconcile_required", message: "Finish reconciliation before withdrawing.")
+            }
+            idleMonitor.touchActivity()
+            let cleanedCaller = callerOnL1?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let res: AztecPreparedWithdrawal = try await eng.call(
+                .PrepareWithdrawal,
+                params: WithdrawP(
+                    l1Recipient: l1Recipient.trimmingCharacters(in: .whitespacesAndNewlines),
+                    amountAtomic: amountAtomic,
+                    callerOnL1: (cleanedCaller?.isEmpty == false) ? cleanedCaller : nil
+                )
+            )
+            guard activeOpID == opID else { return }
+            preparedWithdrawal = res
+        }
+    }
+
+    func revokeAuthWit(_ authwitId: String) async {
+        struct RevokeP: Encodable { let authwitId: String }
+        await runBusy { opID in
+            guard let eng = engine else { return }
+            try await OwnerAuth.authenticateForSigning(reason: "revoke Aztec app permission", bypassGrace: true)
+            guard activeOpID == opID else { return }
+            idleMonitor.touchActivity()
+            let _: AztecAuthWitGrant = try await eng.call(.RevokeAuthWit, params: RevokeP(authwitId: authwitId))
+            try await refreshSnapshot(using: eng, opID: opID)
+        }
+    }
+
+    func exportEncryptedBackup(passphrase: String) async {
+        struct ExportP: Encodable { let passphrase: String }
         await runBusy { opID in
             guard let eng = engine, account != nil else { return }
             guard passphrase.count >= Self.minBackupPassphraseLength else {
@@ -526,16 +644,10 @@ final class AztecWallet {
                     message: "Backup passphrase must be at least \(Self.minBackupPassphraseLength) characters."
                 )
             }
-            try await OwnerAuth.authenticateForSigning(
-                reason: "export encrypted Aztec recovery backup",
-                bypassGrace: true
-            )
+            try await OwnerAuth.authenticateForSigning(reason: "export encrypted Aztec recovery backup", bypassGrace: true)
             guard activeOpID == opID else { return }
             idleMonitor.touchActivity()
-            let backup: AztecExportedBackup = try await eng.call(
-                .ExportBackup,
-                params: ExportP(passphrase: passphrase)
-            )
+            let backup: AztecExportedBackup = try await eng.call(.ExportBackup, params: ExportP(passphrase: passphrase))
             guard activeOpID == opID else { return }
             exportedBackup = backup
         }
@@ -548,23 +660,15 @@ final class AztecWallet {
             guard account == nil, !hasWallet, !FileManager.default.fileExists(atPath: dbURL.path) else {
                 throw AztecWalletError.worker(
                     code: "account_already_open",
-                    message: "An Aztec custody database already exists on \(activeNet.title)."
+                    message: "An Aztec account already exists on \(activeNet.title)."
                 )
             }
-            let cleanedEnvelope = envelopeBase64
-                .components(separatedBy: .whitespacesAndNewlines)
-                .joined()
+            let cleanedEnvelope = envelopeBase64.components(separatedBy: .whitespacesAndNewlines).joined()
             guard !cleanedEnvelope.isEmpty else {
-                throw AztecWalletError.worker(
-                    code: "recovery_error",
-                    message: "Paste an encrypted .cloakaztec backup envelope."
-                )
+                throw AztecWalletError.worker(code: "recovery_error", message: "Paste an encrypted .cloakaztec backup.")
             }
             guard cleanedEnvelope.utf8.count <= Self.maxBackupEnvelopeBytes else {
-                throw AztecWalletError.worker(
-                    code: "recovery_error",
-                    message: "Backup envelope exceeds the 64 KiB limit."
-                )
+                throw AztecWalletError.worker(code: "recovery_error", message: "Backup exceeds the 64 KiB limit.")
             }
             guard passphrase.count >= Self.minBackupPassphraseLength else {
                 throw AztecWalletError.worker(
@@ -573,48 +677,51 @@ final class AztecWallet {
                 )
             }
             try Self.validateRestoreEnvelopeHeader(cleanedEnvelope, expectedNetwork: activeNet)
-            try await OwnerAuth.authenticateForSigning(
-                reason: "restore Aztec Private recovery backup",
-                bypassGrace: true
-            )
-            guard activeOpID == opID else { return }
-            let keyExistedBefore = (try? vault.exists(network: activeNet)) ?? false
-            let eng = try await startEngine()
-            do {
-                let dbKey = try vault.ensureDBKeyHex(network: activeNet)
-                let restored = try await eng.restoreBackup(
-                    dbPath: dbURL.path,
+            try await OwnerAuth.authenticateForSigning(reason: "restore Aztec Private recovery backup", bypassGrace: true)
+            try await establishAccountSession(opID: opID, cleanupIfNew: true) { eng, dbPath, dbKey in
+                try await eng.restoreBackup(
+                    dbPath: dbPath,
                     dbKeyHex: dbKey,
                     envelopeBase64: cleanedEnvelope,
                     passphrase: passphrase
                 )
-                guard activeOpID == opID else { return }
-                account = restored
-                hasWallet = true
-                let snap: AztecBalancesSnapshot = try await eng.call(
-                    .Balances,
-                    params: AztecWalletEngine.EmptyParams()
-                )
-                guard activeOpID == opID else { return }
-                balances = snap
-                idleMonitor.touchActivity()
-            } catch {
-                if !keyExistedBefore && !FileManager.default.fileExists(atPath: dbURL.path) {
-                    try? vault.delete(network: activeNet)
-                }
-                if engine === eng { engine = nil }
-                await eng.stop()
-                refreshLocalPresence()
-                throw error
             }
         }
     }
 
-    func approveAndSendPending() async {
-        struct SubP: Encodable {
-            let txHash: String
-            let nodeRpcUrl: String
+    private func establishAccountSession(
+        opID: UUID,
+        cleanupIfNew: Bool,
+        _ open: (AztecWalletEngine, String, String) async throws -> AztecAccountSummary
+    ) async throws {
+        guard activeOpID == opID else { return }
+        let dbURL = custodyDatabaseURL
+        let activeNet = network
+        let keyExistedBefore = (try? vault.exists(network: activeNet)) ?? false
+        let eng = try await startEngine(opID: opID)
+        do {
+            let dbKey = try vault.ensureDBKeyHex(network: activeNet)
+            let summary = try await open(eng, dbURL.path, dbKey)
+            guard activeOpID == opID else { return }
+            account = summary
+            hasWallet = true
+            try await refreshSnapshot(using: eng, opID: opID)
+            idleMonitor.touchActivity()
+        } catch {
+            let dbSize = (try? FileManager.default.attributesOfItem(atPath: dbURL.path)[.size] as? Int64) ?? 0
+            if cleanupIfNew && !keyExistedBefore && dbSize == 0 {
+                try? FileManager.default.removeItem(at: dbURL)
+                try? vault.delete(network: activeNet)
+            }
+            if engine === eng { engine = nil }
+            await eng.stop()
+            refreshLocalPresence()
+            throw error
         }
+    }
+
+    func approveAndSendPending() async {
+        struct SubP: Encodable { let txHash, nodeRpcUrl: String }
         guard online, !busy, !proving, let eng = engine, let prepared = pendingReview else { return }
         let gen = sessionGen
         let epoch = routeEpoch
@@ -622,83 +729,83 @@ final class AztecWallet {
         activeOpID = opID
         lastError = nil
         proving = true
+        provingStageLabel = "Verifying Touch ID…"
         defer {
             if activeOpID == opID {
                 activeOpID = nil
                 proving = false
+                provingStageLabel = nil
             }
         }
         do {
             idleMonitor.touchActivity()
-            try await OwnerAuth.authenticateForSigning(
-                reason: "authorize Aztec shielded transfer",
-                bypassGrace: true
-            )
+            try await OwnerAuth.authenticateForSigning(reason: "authorize Aztec private transfer", bypassGrace: true)
             guard sessionGen == gen, routeEpoch == epoch, online else { throw AztecWalletError.stopped }
+            provingStageLabel = "Simulating & generating Apple Silicon proof…"
             let signed = try await eng.authorizeAndSign(
                 reviewId: prepared.reviewId,
                 proposalDigest: prepared.proposalDigest
             )
             guard sessionGen == gen else { return }
+            if let ms = signed.provingDurationMs, ms > 0 {
+                let secs = String(format: "%.1fs", Double(ms) / 1_000.0)
+                lastProvingSummary = "Proved locally in \(secs) · \(signed.proverEngine ?? "native_bb")"
+            } else {
+                lastProvingSummary = "Persisted locally · \(signed.proverEngine ?? "custody shell")"
+            }
             pendingReview = nil
             inspectedRequest = nil
+            provingStageLabel = "Sending over Tor…"
             let submitted: AztecSubmitResult = try await eng.call(
                 .Submit,
                 params: SubP(txHash: signed.txHash, nodeRpcUrl: network.defaultNodeURL)
             )
-            let snap: AztecBalancesSnapshot = try await eng.call(
-                .Balances,
-                params: AztecWalletEngine.EmptyParams()
-            )
+            try await refreshSnapshot(using: eng, opID: opID)
             guard sessionGen == gen else { return }
-            balances = snap
             if !submitted.outcomeUnknown.isEmpty {
-                lastError = "Transaction broadcast outcome unknown; reconcile before sending again."
+                lastError = "Transfer status could not be confirmed; reconcile before sending again."
             }
         } catch {
-            if sessionGen == gen { lastError = error.localizedDescription }
+            if sessionGen == gen {
+                if case .worker(let code, _) = error as? AztecWalletError,
+                   code == "StaleReview" || code == "AuthorizationFailed" || code == "PersistenceFailed" {
+                    pendingReview = nil
+                }
+                lastError = error.localizedDescription
+            }
         }
     }
 
-    private nonisolated static func validateRestoreEnvelopeHeader(
-        _ base64: String,
-        expectedNetwork: AztecNetwork
-    ) throws {
+    private func refreshSnapshot(using eng: AztecWalletEngine, opID: UUID) async throws {
+        let snap: AztecBalancesSnapshot = try await eng.call(.Balances, params: AztecWalletEngine.EmptyParams())
+        let grants = try? await eng.call(.ListAuthWits, params: AztecWalletEngine.EmptyParams()) as AztecAuthWitListResult
+        guard activeOpID == opID else { return }
+        balances = snap
+        if let grants { authWits = grants.authWits }
+    }
+
+    private nonisolated static func validateRestoreEnvelopeHeader(_ base64: String, expectedNetwork: AztecNetwork) throws {
         guard let decoded = Data(base64Encoded: base64) else {
-            throw AztecWalletError.worker(
-                code: "recovery_error",
-                message: "Backup envelope is not valid base64."
-            )
+            throw AztecWalletError.worker(code: "recovery_error", message: "Backup is not valid base64.")
         }
         let header: AztecRecoveryEnvelopeHeader
         do {
             header = try JSONDecoder().decode(AztecRecoveryEnvelopeHeader.self, from: decoded)
         } catch {
-            throw AztecWalletError.worker(
-                code: "recovery_error",
-                message: "Backup envelope is not a valid .cloakaztec JSON file."
-            )
+            throw AztecWalletError.worker(code: "recovery_error", message: "Backup is not a valid .cloakaztec file.")
         }
         guard header.format == expectedRecoveryFormat else {
-            throw AztecWalletError.worker(
-                code: "recovery_error",
-                message: "Unexpected recovery format '\(header.format)'."
-            )
+            throw AztecWalletError.worker(code: "recovery_error", message: "Unexpected recovery format '\(header.format)'.")
         }
         guard header.version == expectedRecoveryVersion else {
-            throw AztecWalletError.worker(
-                code: "recovery_error",
-                message: "Unsupported recovery envelope version \(header.version)."
-            )
+            throw AztecWalletError.worker(code: "recovery_error", message: "Unsupported recovery version \(header.version).")
         }
         let envNetwork = header.metadata.network.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if envNetwork == "mainnet" && !AztecNetwork.isMainnetEnabled {
-            throw AztecWalletError.mainnetDisabled
-        }
+        if envNetwork == "mainnet" && !AztecNetwork.isMainnetEnabled { throw AztecWalletError.mainnetDisabled }
         guard envNetwork == expectedNetwork.rawValue else {
             throw AztecWalletError.worker(
                 code: "network_mismatch",
-                message: "Backup targets Aztec '\(envNetwork)'. Switch network selector to match before restoring."
+                message: "Backup targets Aztec '\(envNetwork)'. Switch network first before restoring."
             )
         }
     }
@@ -732,9 +839,7 @@ final class AztecWallet {
         if let raw = env["CLOAK_AZTEC_HELPER_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let url = URL(filePath: raw)
             let pin = env["CLOAK_AZTEC_HELPER_SHA256"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            guard FileManager.default.isReadableFile(atPath: url.path) else {
-                throw AztecWalletError.packNotInstalled
-            }
+            guard FileManager.default.isReadableFile(atPath: url.path) else { throw AztecWalletError.packNotInstalled }
             guard pin.count == 64, pin.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
                 throw AztecWalletError.pinVerificationFailed("64-char hex CLOAK_AZTEC_HELPER_SHA256 required")
             }
@@ -744,35 +849,32 @@ final class AztecWallet {
         throw AztecWalletError.packNotInstalled
     }
 
-    private func startEngine() async throws -> AztecWalletEngine {
-        if let existing = engine, await existing.isRunning { return existing }
+    private func startEngine(opID: UUID) async throws -> AztecWalletEngine {
+        if let existing = engine, await existing.isRunning {
+            guard activeOpID == opID else { throw AztecWalletError.stopped }
+            return existing
+        }
+        guard activeOpID == opID else { throw AztecWalletError.stopped }
         let (binURL, sha256) = try resolvedHelperBinary()
         let transport = try AztecTransport.sandboxed(
-            binaryURL: binURL,
-            expectedSHA256: sha256,
-            dataDirectory: dataDirectory
+            binaryURL: binURL, expectedSHA256: sha256, dataDirectory: dataDirectory
         )
+        guard activeOpID == opID else {
+            await transport.stop()
+            throw AztecWalletError.stopped
+        }
         sessionGen += 1
         let expectedGen = sessionGen
         let activeNet = network
         let eng = try AztecWalletEngine(
-            transport: transport,
-            network: activeNet,
-            sessionGeneration: expectedGen,
-            routeEpoch: routeEpoch,
+            transport: transport, network: activeNet,
+            sessionGeneration: expectedGen, routeEpoch: routeEpoch,
             broker: { [weak self] req in
-                await Self.executeBrokerRequest(
-                    req,
-                    wallet: self,
-                    network: activeNet,
-                    expectedGen: expectedGen
-                )
+                await Self.executeBrokerRequest(req, wallet: self, network: activeNet, expectedGen: expectedGen)
             },
             beforeProving: {
                 await MainActor.run {
-                    if Launch.supervisor.loadedLocalModel != nil {
-                        Launch.supervisor.unloadLocalModels()
-                    }
+                    if Launch.supervisor.loadedLocalModel != nil { Launch.supervisor.unloadLocalModels() }
                 }
             }
         )
@@ -796,8 +898,7 @@ final class AztecWallet {
         network: AztecNetwork,
         expectedGen: UInt64
     ) async -> AztecBrokerReply {
-        let method = req.method.uppercased()
-        guard AztecBrokerRequest.allowedMethods.contains(method) else {
+        guard AztecBrokerRequest.allowedMethods.contains(req.method.uppercased()) else {
             return .failure(id: req.id, code: "disallowed_method", message: "Disallowed broker HTTP method.")
         }
         do {
@@ -805,11 +906,7 @@ final class AztecWallet {
                 return .failure(id: req.id, code: "stopped", message: "Aztec wallet locked.")
             }
             guard decision != .offline else {
-                return .failure(
-                    id: req.id,
-                    code: "offline",
-                    message: AztecWalletError.offline.localizedDescription
-                )
+                return .failure(id: req.id, code: "offline", message: AztecWalletError.offline.localizedDescription)
             }
             guard let url = AztecBrokerPolicy.allowsBrokerURL(req.url, network: network, decision: decision) else {
                 return .failure(id: req.id, code: "invalid_url", message: "Blocked disallowed Aztec broker URL.")
@@ -825,15 +922,10 @@ final class AztecWallet {
                     return .failure(id: req.id, code: "stopped", message: "Aztec wallet locked.")
                 }
                 guard case .torUnixSocket = torRoute else {
-                    return .failure(
-                        id: req.id,
-                        code: "offline",
-                        message: AztecWalletError.offline.localizedDescription
-                    )
+                    return .failure(id: req.id, code: "offline", message: AztecWalletError.offline.localizedDescription)
                 }
                 let built = try await RuntimePackManager.makeSessionAsync(
-                    for: torRoute,
-                    delegate: CloakNoRedirectDelegate.shared
+                    for: torRoute, delegate: CloakNoRedirectDelegate.shared
                 )
                 session = built.session
                 cleanup = built.cleanup

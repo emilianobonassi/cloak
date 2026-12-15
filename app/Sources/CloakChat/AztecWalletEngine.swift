@@ -18,6 +18,137 @@ private func aztecRandomKey32() throws(AztecWalletError) -> Data {
     return data
 }
 
+public enum AztecAccountType: String, CaseIterable, Identifiable, Codable, Sendable {
+    case ecdsaR1SecureEnclave = "ecdsa_r1_secure_enclave"
+    case schnorr = "schnorr"
+
+    public var id: Self { self }
+
+    public var title: String {
+        switch self {
+        case .ecdsaR1SecureEnclave: "Apple Secure Enclave (Touch ID Hardware AA)"
+        case .schnorr: "Schnorr (Portable Backup)"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .ecdsaR1SecureEnclave: "Secure Enclave Hardware AA"
+        case .schnorr: "Schnorr"
+        }
+    }
+}
+
+/// Pure integer-string converter between human decimal amounts and unsigned atomic units.
+public enum AztecAmountFormatter {
+    public static func format(atomic: String, decimals: Int, symbol: String? = nil) -> String {
+        let trimmed = atomic.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return symbol.map { "\(trimmed) \($0)" } ?? trimmed
+        }
+        let stripped = String(trimmed.drop(while: { $0 == "0" }))
+        let digits = stripped.isEmpty ? "0" : stripped
+        let formatted: String
+        if decimals <= 0 {
+            formatted = digits
+        } else if digits.count <= decimals {
+            let frac = String(repeating: "0", count: decimals - digits.count) + digits
+            formatted = joinDecimal(whole: "0", frac: frac, decimals: decimals)
+        } else {
+            let split = digits.index(digits.endIndex, offsetBy: -decimals)
+            formatted = joinDecimal(
+                whole: String(digits[..<split]),
+                frac: String(digits[split...]),
+                decimals: decimals
+            )
+        }
+        return symbol.map { "\(formatted) \($0)" } ?? formatted
+    }
+
+    public static func parseDecimalToAtomic(_ input: String, decimals: Int) -> String? {
+        let s = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty, decimals >= 0, decimals <= 36 else { return nil }
+        let parts = s.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        let wholeRaw = String(parts[0])
+        let fracRaw = parts.count == 2 ? String(parts[1]) : ""
+        guard !(wholeRaw.isEmpty && fracRaw.isEmpty),
+              wholeRaw.allSatisfy({ $0.isASCII && $0.isNumber }),
+              fracRaw.allSatisfy({ $0.isASCII && $0.isNumber }),
+              fracRaw.count <= decimals else {
+            return nil
+        }
+        let whole = wholeRaw.isEmpty ? "0" : wholeRaw
+        let paddedFrac = fracRaw + String(repeating: "0", count: decimals - fracRaw.count)
+        let combined = String((whole + paddedFrac).drop(while: { $0 == "0" }))
+        guard !combined.isEmpty, combined.count <= 38 else { return nil }
+        return combined
+    }
+
+    private static func joinDecimal(whole: String, frac: String, decimals: Int) -> String {
+        var trimmedFrac = frac
+        while trimmedFrac.last == "0" { trimmedFrac.removeLast() }
+        if trimmedFrac.isEmpty {
+            let zeros = min(2, decimals)
+            return zeros == 0 ? whole : "\(whole).\(String(repeating: "0", count: zeros))"
+        }
+        if trimmedFrac.count == 1 && decimals >= 2 {
+            return "\(whole).\(trimmedFrac)0"
+        }
+        return "\(whole).\(trimmedFrac)"
+    }
+}
+
+public struct AztecP256KeyMaterial: Equatable, Sendable {
+    public let publicKeyHex: String
+    public let hardwareBacked: Bool
+}
+
+public enum AztecSecureEnclaveSigner {
+    public static func generateKey(
+        preferHardware: Bool = true
+    ) throws(AztecWalletError) -> (representation: Data, material: AztecP256KeyMaterial) {
+        if preferHardware && SecureEnclave.isAvailable {
+            if let seKey = try? SecureEnclave.P256.Signing.PrivateKey() {
+                let raw = seKey.publicKey.rawRepresentation
+                if raw.count == 64 {
+                    return (
+                        seKey.dataRepresentation,
+                        AztecP256KeyMaterial(publicKeyHex: "0x\(aztecHex(raw))", hardwareBacked: true)
+                    )
+                }
+            }
+        }
+        let swKey = P256.Signing.PrivateKey()
+        let raw = swKey.publicKey.rawRepresentation
+        guard raw.count == 64 else { throw .keychain }
+        return (
+            swKey.rawRepresentation,
+            AztecP256KeyMaterial(publicKeyHex: "0x\(aztecHex(raw))", hardwareBacked: false)
+        )
+    }
+
+    public static func publicKeyHex(from representation: Data) -> AztecP256KeyMaterial? {
+        if representation.count == 32,
+           let swKey = try? P256.Signing.PrivateKey(rawRepresentation: representation),
+           swKey.publicKey.rawRepresentation.count == 64 {
+            return AztecP256KeyMaterial(
+                publicKeyHex: "0x\(aztecHex(swKey.publicKey.rawRepresentation))",
+                hardwareBacked: false
+            )
+        }
+        if SecureEnclave.isAvailable,
+           let seKey = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: representation),
+           seKey.publicKey.rawRepresentation.count == 64 {
+            return AztecP256KeyMaterial(
+                publicKeyHex: "0x\(aztecHex(seKey.publicKey.rawRepresentation))",
+                hardwareBacked: true
+            )
+        }
+        return nil
+    }
+}
+
 public enum AztecNetwork: String, CaseIterable, Identifiable, Codable, Sendable {
     case sandbox, testnet, mainnet
     public var id: Self { self }
@@ -208,6 +339,7 @@ public struct AztecWalletVault: Sendable {
     }
     public func serviceName(for network: AztecNetwork) -> String { KeychainStore.service("\(Self.servicePrefix).\(network.rawValue)") }
     private var dbKeyAccount: String { "dbkey.\(Data(SHA256.hash(data: Data(profilePath.utf8))).base64EncodedString())" }
+    private var p256KeyAccount: String { "p256.\(Data(SHA256.hash(data: Data(profilePath.utf8))).base64EncodedString())" }
     public func exists(network: AztecNetwork) throws(AztecWalletError) -> Bool {
         let r = backing.exists(service: serviceName(for: network), account: dbKeyAccount)
         guard r.status == errSecSuccess else { throw .keychain }
@@ -226,26 +358,62 @@ public struct AztecWalletVault: Sendable {
         guard backing.addUnique(service: serviceName(for: network), account: dbKeyAccount, label: "Cloak Aztec DB Key (\(network.rawValue))", data: data) == errSecSuccess else { throw .keychain }
         return aztecHex(data)
     }
+    public func ensureP256Key(
+        network: AztecNetwork,
+        preferHardware: Bool = true
+    ) throws(AztecWalletError) -> AztecP256KeyMaterial {
+        if network == .mainnet && !AztecNetwork.isMainnetEnabled { throw .mainnetDisabled }
+        let existing = backing.read(service: serviceName(for: network), account: p256KeyAccount)
+        if existing.status == errSecSuccess, var found = existing.data {
+            defer { Places.zeroize(&found) }
+            if let material = AztecSecureEnclaveSigner.publicKeyHex(from: found) {
+                return material
+            }
+            throw .keychain
+        }
+        guard existing.status == errSecItemNotFound else { throw .keychain }
+        var (rep, material) = try AztecSecureEnclaveSigner.generateKey(preferHardware: preferHardware)
+        defer { Places.zeroize(&rep) }
+        guard backing.addUnique(
+            service: serviceName(for: network),
+            account: p256KeyAccount,
+            label: "Cloak Aztec P-256 Account Key (\(network.rawValue))",
+            data: rep
+        ) == errSecSuccess else { throw .keychain }
+        return material
+    }
+    public func deleteP256Key(network: AztecNetwork) throws(AztecWalletError) {
+        let s = backing.delete(service: serviceName(for: network), account: p256KeyAccount)
+        guard s == errSecSuccess || s == errSecItemNotFound else { throw .keychain }
+    }
     public func delete(network: AztecNetwork) throws(AztecWalletError) {
         let s = backing.delete(service: serviceName(for: network), account: dbKeyAccount)
-        guard s == errSecSuccess || s == errSecItemNotFound else { throw .keychain }
+        let p = backing.delete(service: serviceName(for: network), account: p256KeyAccount)
+        guard (s == errSecSuccess || s == errSecItemNotFound)
+            && (p == errSecSuccess || p == errSecItemNotFound) else { throw .keychain }
     }
 }
 
 public enum AztecRPCOp: String, Codable, Sendable, CaseIterable {
-    case Capabilities, CreateAccount, RestoreBackup, OpenAccount, LockAccount, SyncState, Balances
-    case CreatePaymentRequest, InspectRequest, PrepareAction, AuthorizePayment, SignAndPersist, Submit, Reconcile, ExportBackup, Disconnect
+    case Capabilities, ListTokens, CreateAccount, RestoreBackup, OpenAccount, LockAccount, SyncState, Balances
+    case CreatePaymentRequest, InspectRequest, PrepareAction, AuthorizePayment, SignAndPersist, Submit, Reconcile
+    case PrepareBridgeDeposit, ClaimBridgeDeposit, PrepareWithdrawal
+    case ListAuthWits, GrantAuthWit, RevokeAuthWit, ExportBackup, Disconnect
 }
 
 public struct AztecAccountSummary: Codable, Equatable, Sendable {
     public let walletId, network, accountAddress, status: String
+    public let accountType, accountContractName, p256PublicKeyHex: String?
     public let sessionGeneration: UInt64?
     public let pendingTxHashes: [String]?
+    public let activeAuthWitCount: Int?
 }
 
 public struct AztecSignedResult: Codable, Equatable, Sendable {
     public let reviewId, txHash: String
     public let durablyPersisted: Bool
+    public let proverEngine: String?
+    public let provingDurationMs: UInt64?
 }
 
 public struct AztecSubmitResult: Codable, Equatable, Sendable {
@@ -400,12 +568,36 @@ public actor AztecWalletEngine {
         if let err = decoded.error { throw AztecWalletError.worker(code: err.code, message: err.message) }
         throw AztecWalletError.unreadable
     }
-    public func openOrCreate(create: Bool, dbPath: String, dbKeyHex: String) async throws -> AztecAccountSummary {
+    public func openOrCreate(
+        create: Bool,
+        dbPath: String,
+        dbKeyHex: String,
+        accountType: AztecAccountType = .schnorr,
+        p256PublicKeyHex: String? = nil
+    ) async throws -> AztecAccountSummary {
         guard !stopped else { throw AztecWalletError.stopped }
         let keyHex = approvalKeyHex
         guard keyHex.count == 64 else { throw AztecWalletError.stopped }
-        struct Params: Encodable { let dbPath, dbKeyHex, approvalKeyHex: String }
-        let res: AztecAccountSummary = try await call(create ? .CreateAccount : .OpenAccount, params: Params(dbPath: dbPath, dbKeyHex: dbKeyHex, approvalKeyHex: keyHex))
+        struct CreateParams: Encodable {
+            let dbPath, dbKeyHex, approvalKeyHex, accountType: String
+            let p256PublicKeyHex: String?
+        }
+        struct OpenParams: Encodable { let dbPath, dbKeyHex, approvalKeyHex: String }
+        let res: AztecAccountSummary
+        if create {
+            res = try await call(
+                .CreateAccount,
+                params: CreateParams(
+                    dbPath: dbPath,
+                    dbKeyHex: dbKeyHex,
+                    approvalKeyHex: keyHex,
+                    accountType: accountType.rawValue,
+                    p256PublicKeyHex: p256PublicKeyHex
+                )
+            )
+        } else {
+            res = try await call(.OpenAccount, params: OpenParams(dbPath: dbPath, dbKeyHex: dbKeyHex, approvalKeyHex: keyHex))
+        }
         walletId = res.walletId
         if let gen = res.sessionGeneration { sessionGeneration = gen }
         return res

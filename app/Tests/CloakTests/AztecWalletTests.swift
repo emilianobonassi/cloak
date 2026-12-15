@@ -777,6 +777,118 @@ struct AztecWalletTests {
         #expect(trapServer.requestCount == 0)
         #expect(redirectServer.requestCount == 4)
     }
+
+    @Test("AztecAmountFormatter converts human decimals and atomic units without float drift")
+    func amountFormatterRoundTripAndValidation() {
+        #expect(AztecAmountFormatter.format(atomic: "0", decimals: 6, symbol: "USDC") == "0.00 USDC")
+        #expect(AztecAmountFormatter.format(atomic: "40000000", decimals: 6, symbol: "USDC") == "40.00 USDC")
+        #expect(AztecAmountFormatter.format(atomic: "40500000", decimals: 6, symbol: "USDC") == "40.50 USDC")
+        #expect(AztecAmountFormatter.format(atomic: "1", decimals: 6, symbol: "USDC") == "0.000001 USDC")
+        #expect(AztecAmountFormatter.format(atomic: "1250000000000000000", decimals: 18, symbol: "ETH") == "1.25 ETH")
+        #expect(AztecAmountFormatter.format(atomic: "1000000000000000001", decimals: 18) == "1.000000000000000001")
+
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("40", decimals: 6) == "40000000")
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("40.5", decimals: 6) == "40500000")
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("0.000001", decimals: 6) == "1")
+        #expect(AztecAmountFormatter.parseDecimalToAtomic(".5", decimals: 6) == "500000")
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("40.", decimals: 6) == "40000000")
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("1.25", decimals: 18) == "1250000000000000000")
+
+        // Reject zero, negative, excess precision, malformed, and overflow
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("0", decimals: 6) == nil)
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("0.000000", decimals: 6) == nil)
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("-5", decimals: 6) == nil)
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("1.1234567", decimals: 6) == nil)
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("1.2.3", decimals: 6) == nil)
+        #expect(AztecAmountFormatter.parseDecimalToAtomic("abc", decimals: 6) == nil)
+        #expect(AztecAmountFormatter.parseDecimalToAtomic(String(repeating: "9", count: 40), decimals: 6) == nil)
+    }
+
+    @Test("AztecWalletVault manages P-256 hardware AA keys and cleans up both DB and P-256 keys on delete")
+    func vaultP256KeyLifecycleAndDeleteCleanup() throws {
+        let backing = InMemoryAztecKeychain()
+        let vault = AztecWalletVault(supportDirectory: URL(filePath: "/tmp/aztec-p256-test"), backing: backing)
+
+        let dbKey = try vault.ensureDBKeyHex(network: .testnet)
+        #expect(dbKey.count == 64)
+        let firstP256 = try vault.ensureP256Key(network: .testnet, preferHardware: false)
+        #expect(firstP256.publicKeyHex.hasPrefix("0x"))
+        #expect(firstP256.publicKeyHex.count == 130)
+        #expect(firstP256.hardwareBacked == false)
+
+        // Calling ensureP256Key again returns the exact persisted public key
+        let secondP256 = try vault.ensureP256Key(network: .testnet, preferHardware: false)
+        #expect(secondP256 == firstP256)
+
+        // Vault delete removes both DB key and P-256 key so rollback never leaves orphans
+        try vault.delete(network: .testnet)
+        #expect(try vault.exists(network: .testnet) == false)
+        let rotatedP256 = try vault.ensureP256Key(network: .testnet, preferHardware: false)
+        #expect(rotatedP256.publicKeyHex != firstP256.publicKeyHex)
+
+        // Mainnet P-256 key generation remains compile-locked off
+        if !AztecNetwork.isMainnetEnabled {
+            #expect(throws: AztecWalletError.mainnetDisabled) {
+                _ = try vault.ensureP256Key(network: .mainnet, preferHardware: false)
+            }
+        }
+    }
+
+    @Test("AztecWalletEngine encodes CreateAccount with Secure Enclave P-256 and Wave 1 RPC ops")
+    func engineWave1RpcOperations() async throws {
+        let seenOps = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let seenAccountType = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let transport = AztecTransport(
+            sendRequest: { reqData, opId, _ in
+                let obj = try JSONSerialization.jsonObject(with: reqData) as? [String: Any]
+                let op = obj?["op"] as? String ?? ""
+                seenOps.withLock { $0.append(op) }
+                if op == "CreateAccount", let params = obj?["params"] as? [String: Any] {
+                    seenAccountType.withLock { $0 = params["accountType"] as? String }
+                }
+                let result: [String: Any] = op == "CreateAccount"
+                    ? [
+                        "walletId": "azw_se",
+                        "network": "testnet",
+                        "accountAddress": "0x" + String(repeating: "11", count: 32),
+                        "accountType": "ecdsa_r1_secure_enclave",
+                        "accountContractName": "EcdsaRAccountContract",
+                        "status": "ready",
+                        "sessionGeneration": 1,
+                    ]
+                    : ["ok": true]
+                let resp: [String: Any] = [
+                    "type": "response",
+                    "schemaVersion": 1,
+                    "opId": opId,
+                    "ok": true,
+                    "result": result,
+                ]
+                return try JSONSerialization.data(withJSONObject: resp)
+            }
+        )
+        let engine = try AztecWalletEngine(
+            transport: transport,
+            network: .testnet,
+            broker: { .failure(id: $0.id, code: "offline", message: "offline") }
+        )
+        let pk = "0x" + String(repeating: "5a", count: 64)
+        let created = try await engine.openOrCreate(
+            create: true,
+            dbPath: "/tmp/se.sqlite",
+            dbKeyHex: String(repeating: "aa", count: 32),
+            accountType: .ecdsaR1SecureEnclave,
+            p256PublicKeyHex: pk
+        )
+        #expect(created.accountType == "ecdsa_r1_secure_enclave")
+        #expect(seenAccountType.withLock { $0 } == "ecdsa_r1_secure_enclave")
+
+        for op: AztecRPCOp in [.ListTokens, .PrepareBridgeDeposit, .ClaimBridgeDeposit, .PrepareWithdrawal, .ListAuthWits, .GrantAuthWit, .RevokeAuthWit] {
+            let ack: AztecAck = try await engine.call(op, params: AztecWalletEngine.EmptyParams())
+            #expect(ack.ok == true)
+        }
+        #expect(seenOps.withLock { $0.count } == 8)
+    }
 }
 
 private final class LoopbackHTTPFixtureServer: @unchecked Sendable {
