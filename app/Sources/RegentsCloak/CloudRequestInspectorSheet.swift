@@ -1,5 +1,6 @@
 import AppKit
 import CloakChat
+import CloakFFI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -8,13 +9,18 @@ struct CloudRequestReviewSheet: View {
     let prepared: PreparedCloudRequest
     let staleNotice: String?
     var requiresLocalRewrite = false
+    var privateTerms: [String] = []
+    var spendPolicy: SpendPolicy = .disabled
+    var spendSnapshot: SpendSnapshot = .empty
     let onRefresh: () -> Void
+    var onApplyEditedQuestion: ((String) -> Void)? = nil
     let onSend: () -> Void
     let onCancel: () -> Void
 
     @State private var showAliasMap = false
     @State private var showIncludedMessages = false
     @State private var refreshedAt: Date?
+    @State private var paranoidReview: CloakFFI.ParanoidReviewDTO?
 
     var body: some View {
         let primaryTitle = requiresLocalRewrite && !prepared.rewrittenLocally ? "Rewrite locally…" : "Send to \(prepared.providerName)"
@@ -34,9 +40,47 @@ struct CloudRequestReviewSheet: View {
                         KeyValueRow("Reply handling", value: prepared.restoresInReply ? "Recognized placeholders restored on this Mac" : "No placeholder restoration active", labelWidth: 86)
                     }
 
-                    InspectorCard("Outgoing message", symbol: "arrow.up.doc") {
-                        OutgoingMessageBox(text: prepared.outgoingText)
-                        Text("This is the exact message text Cloak prepares for \(prepared.providerName).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    InspectorCard("Question sent", symbol: "arrow.up.doc") {
+                        OutgoingMessageBox(text: paranoidReview?.questionSent ?? prepared.outgoingText)
+                        Text("Exact text Cloak prepares for \(prepared.providerName). Cancel prevents sending before submission.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let pr = paranoidReview {
+                        InspectorCard("Stays here & Still reveals", symbol: "eye.trianglebadge.exclamationmark") {
+                            ForEach(pr.staysHere, id: \.self) { item in
+                                Label(item, systemImage: "lock.laptopcomputer").font(.caption).foregroundStyle(.secondary)
+                            }
+                            if pr.stillReveals.isEmpty {
+                                Label("No additional quasi-identifiers detected in this question.", systemImage: "checkmark.shield").font(.caption).foregroundStyle(.green)
+                            } else {
+                                ForEach(pr.stillReveals) { fact in
+                                    HStack(alignment: .top, spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("\(fact.isCombination ? "Combination risk" : fact.category): \(fact.excerpt)").font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                                            Text(fact.reason).font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                        Spacer(minLength: 4)
+                                        if !fact.isCombination {
+                                            Button("Remove") {
+                                                let priorUserTurns = prepared.wireMessages.dropLast().filter { $0.role == "user" }.map(\.content)
+                                                if let next = try? CloakFFI.paranoidRemoveFact(
+                                                    review: pr,
+                                                    factID: fact.id,
+                                                    privateTerms: privateTerms,
+                                                    priorUserTurns: priorUserTurns
+                                                ) {
+                                                    paranoidReview = next
+                                                    onApplyEditedQuestion?(next.questionSent)
+                                                }
+                                            }.controlSize(.mini)
+                                        }
+                                    }
+                                }
+                            }
+                            if let blocked = pr.blockedReason {
+                                InlineNoticeBanner(blocked, title: "Send paused", tone: .attention, symbol: "pause.circle")
+                            }
+                            Text(pr.quote.privacyBoundaryNote).font(.caption2).foregroundStyle(.secondary)
+                        }
                     }
 
                     InspectorReplacementsCard(
@@ -89,17 +133,58 @@ struct CloudRequestReviewSheet: View {
                         Text(checkedText).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize()
                     }
                     Spacer(minLength: 4)
-                    Button(primaryTitle, action: onSend).buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).fixedSize()
+                    Button(primaryTitle, action: onSend).buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).fixedSize().disabled(paranoidReview?.blockedReason != nil)
                 }
                 HStack(spacing: 8) {
                     Button("Cancel", role: .cancel, action: onCancel).keyboardShortcut(.cancelAction).fixedSize()
                     Button("Refresh") { onRefresh(); refreshedAt = .now }.fixedSize()
                         .tip(checkedText.map { "\($0) — Re-run secret check, PII masking, and cost estimate." } ?? "Re-run secret check, PII masking, and cost estimate against your current draft.")
                     Spacer(minLength: 4)
-                    Button(primaryTitle, action: onSend).buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).lineLimit(1).truncationMode(.tail).help(primaryTitle)
+                    Button(primaryTitle, action: onSend).buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).lineLimit(1).truncationMode(.tail).help(primaryTitle).disabled(paranoidReview?.blockedReason != nil)
                 }
             }
-        }.textSelection(.enabled)
+        }.textSelection(.enabled).onAppear { loadParanoidReview() }.onChange(of: prepared.outgoingText) { _, _ in loadParanoidReview() }
+    }
+
+    private func loadParanoidReview() {
+        let lowerProvider = prepared.providerName.lowercased()
+        let boundaryNote: String
+        if lowerProvider.contains("anon") || lowerProvider.contains("zkapi") {
+            boundaryNote = "zkAPI separates payment credentials from inference. The provider can still read the submitted question; Cloak does not claim confidential execution or zero retention without independent evidence."
+        } else if lowerProvider.contains("near") {
+            boundaryNote = "NEAR TEE encrypts requests to attested enclave hardware; Cloak reports only locally observed signatures and cannot independently audit host retention."
+        } else if lowerProvider.contains("phala") || lowerProvider.contains("orbio") || lowerProvider.contains("opengradient") {
+            boundaryNote = "Routed to a TEE or gateway provider; Cloak reports only locally observed checks and cannot certify provider hardware or non-logging behavior."
+        } else {
+            boundaryNote = "\(prepared.providerName) can read the submitted question; Cloak does not claim confidential execution or zero retention without independent evidence."
+        }
+        let protocolHold = prepared.costEstimate?.protocolMaxHoldMicroUSD
+        let maxCharge = protocolHold
+            ?? prepared.costEstimate?.estimatedReplyHighMicroUSD
+            ?? (spendPolicy.enabled ? spendPolicy.perCallLimitMicroUSD : nil)
+        let ceilingEnforceable = (protocolHold != nil) || spendPolicy.enabled
+        let remainingBudget = spendPolicy.enabled
+            ? spendSnapshot.remainingTodayMicroUSD(limit: spendPolicy.dailyLimitMicroUSD)
+            : nil
+        let priorUserTurns = prepared.wireMessages.dropLast().filter { $0.role == "user" }.map(\.content)
+        let quote = CloakFFI.ParanoidQuoteDTO(
+            model: prepared.modelName,
+            provider: prepared.providerName,
+            destination: prepared.destination,
+            privacyBoundaryNote: boundaryNote,
+            maxChargeMicroUsd: maxCharge,
+            remainingBudgetMicroUsd: remainingBudget,
+            ceilingEnforceable: ceilingEnforceable,
+            stoppableNow: true
+        )
+        paranoidReview = try? CloakFFI.paranoidPrepareReview(
+            question: prepared.outgoingText,
+            staysHere: [prepared.includedContext.localContextExcludedNote],
+            quote: quote,
+            viaTor: prepared.transport.localizedCaseInsensitiveContains("Tor"),
+            privateTerms: privateTerms,
+            priorUserTurns: priorUserTurns
+        )
     }
 }
 
@@ -119,6 +204,7 @@ struct SentCloudReceiptSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(CloudRequestInspector.explanation).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("Local observation record only. This receipt cannot certify provider retention, hardware, or non-logging behavior.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     if let degraded = receipt.degradedNotice { InlineNoticeBanner(degraded, title: "Reduced protection", tone: .attention, symbol: "exclamationmark.shield.fill") }
 
                     InspectorCard("Destination", symbol: "network") {

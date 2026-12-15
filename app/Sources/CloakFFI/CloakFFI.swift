@@ -508,4 +508,195 @@ public extension CloakFFI {
         guard let obj = try JSONSerialization.jsonObject(with: raw) as? [String: Any], let appObj = obj["approval"], !(appObj is NSNull) else { return nil }
         return try JSONSerialization.data(withJSONObject: appObj)
     }
+
+    // MARK: - Paranoid Mode (Shared Rust Policy & Disclosure Review)
+
+    struct ParanoidStatusDTO: Codable, Equatable, Sendable {
+        public let pill: String
+        public let pillLabel: String
+        public let selectedPosture: String
+        public let liveReadiness: String
+        public let decision: String
+        public let reason: String
+        public let externalCloudAgentCaveat: String
+        public let localOnlyPreserved: Bool
+        public let remoteConsultationReady: Bool
+        public let callerCanWidenPermissions: Bool
+        public let missingPrerequisite: String?
+        public let allowedNextSteps: [String]
+    }
+
+    struct ParanoidDisclosedFactDTO: Codable, Equatable, Sendable, Identifiable {
+        public let id: String
+        public let category: String
+        public let excerpt: String
+        public let reason: String
+        public let replacementHint: String
+        public let isCombination: Bool
+    }
+
+    struct ParanoidQuoteDTO: Codable, Equatable, Sendable {
+        public let model: String
+        public let provider: String
+        public let destination: String
+        public let privacyBoundaryNote: String
+        public let maxChargeMicroUsd: UInt64?
+        public let remainingBudgetMicroUsd: UInt64?
+        public let ceilingEnforceable: Bool
+        public let stoppableNow: Bool
+
+        public init(
+            model: String,
+            provider: String,
+            destination: String,
+            privacyBoundaryNote: String,
+            maxChargeMicroUsd: UInt64?,
+            remainingBudgetMicroUsd: UInt64?,
+            ceilingEnforceable: Bool,
+            stoppableNow: Bool
+        ) {
+            self.model = model
+            self.provider = provider
+            self.destination = destination
+            self.privacyBoundaryNote = privacyBoundaryNote
+            self.maxChargeMicroUsd = maxChargeMicroUsd
+            self.remainingBudgetMicroUsd = remainingBudgetMicroUsd
+            self.ceilingEnforceable = ceilingEnforceable
+            self.stoppableNow = stoppableNow
+        }
+    }
+
+    struct ParanoidReviewDTO: Codable, Equatable, Sendable {
+        public let staysHere: [String]
+        public let preservedConstraints: [String]
+        public let questionSent: String
+        public let recipient: String
+        public let model: String
+        public let questionSha256: String
+        public let stillReveals: [ParanoidDisclosedFactDTO]
+        public let viaTor: Bool
+        public let blockedReason: String?
+        public let quote: ParanoidQuoteDTO
+    }
+
+    struct ParanoidStatusParams: Encodable, Sendable {
+        public let paranoidEnabled: Bool
+        public let offlineSessionEnforced: Bool
+        public let localModelReady: Bool
+        public let torReady: Bool
+        public let coverRequired: Bool
+        public let zkapiReady: Bool
+        public let rewriterReady: Bool
+        public let budgetEnforceable: Bool
+        public let pendingQuestionReview: Bool
+        public let securityProfile: String
+        public let platform: String
+        public let remoteRoute: String
+        public let coverState: String
+        public let installedModelLabel: String?
+        public let hostRamGb: UInt64
+        public let remainingBudgetMicroUsd: UInt64?
+
+        public init(
+            paranoidEnabled: Bool,
+            offlineSessionEnforced: Bool,
+            localModelReady: Bool,
+            torReady: Bool,
+            coverRequired: Bool,
+            zkapiReady: Bool,
+            rewriterReady: Bool,
+            budgetEnforceable: Bool,
+            pendingQuestionReview: Bool,
+            securityProfile: String,
+            platform: String,
+            remoteRoute: String,
+            coverState: String,
+            installedModelLabel: String?,
+            hostRamGb: UInt64,
+            remainingBudgetMicroUsd: UInt64?
+        ) {
+            self.paranoidEnabled = paranoidEnabled
+            self.offlineSessionEnforced = offlineSessionEnforced
+            self.localModelReady = localModelReady
+            self.torReady = torReady
+            self.coverRequired = coverRequired
+            self.zkapiReady = zkapiReady
+            self.rewriterReady = rewriterReady
+            self.budgetEnforceable = budgetEnforceable
+            self.pendingQuestionReview = pendingQuestionReview
+            self.securityProfile = securityProfile
+            self.platform = platform
+            self.remoteRoute = remoteRoute
+            self.coverState = coverState
+            self.installedModelLabel = installedModelLabel
+            self.hostRamGb = hostRamGb
+            self.remainingBudgetMicroUsd = remainingBudgetMicroUsd
+        }
+    }
+
+    static func paranoidStatus(_ params: ParanoidStatusParams) throws -> ParanoidStatusDTO {
+        try invoke("paranoid.status", params: params)
+    }
+
+    static func paranoidPrepareReview(
+        question: String,
+        staysHere: [String],
+        quote: ParanoidQuoteDTO,
+        viaTor: Bool,
+        privateTerms: [String] = [],
+        priorUserTurns: [String] = []
+    ) throws -> ParanoidReviewDTO {
+        struct PolicyPayload: Encodable {
+            let blockSecrets: Bool
+            let maskEntities: Bool
+            let privateTerms: [String]
+        }
+        struct RequestPayload: Encodable {
+            let proposedQuestion: String
+            let staysHere: [String]
+            let policy: PolicyPayload
+            let priorUserTurns: [String]
+            let quote: ParanoidQuoteDTO
+            let viaTor: Bool
+        }
+        return try invoke(
+            "paranoid.prepare_review",
+            params: RequestPayload(
+                proposedQuestion: question,
+                staysHere: staysHere,
+                policy: PolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
+                priorUserTurns: priorUserTurns,
+                quote: quote,
+                viaTor: viaTor
+            )
+        )
+    }
+
+    static func paranoidRemoveFact(
+        review: ParanoidReviewDTO,
+        factID: String,
+        privateTerms: [String] = [],
+        priorUserTurns: [String] = []
+    ) throws -> ParanoidReviewDTO {
+        struct PolicyPayload: Encodable {
+            let blockSecrets: Bool
+            let maskEntities: Bool
+            let privateTerms: [String]
+        }
+        struct RequestPayload: Encodable {
+            let review: ParanoidReviewDTO
+            let factId: String
+            let policy: PolicyPayload
+            let priorUserTurns: [String]
+        }
+        return try invoke(
+            "paranoid.remove_fact",
+            params: RequestPayload(
+                review: review,
+                factId: factID,
+                policy: PolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
+                priorUserTurns: priorUserTurns
+            )
+        )
+    }
 }

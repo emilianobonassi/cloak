@@ -3789,6 +3789,65 @@ pub(crate) async fn run_arkhai_action_with_app(
     Ok(out)
 }
 #[tauri::command]
+async fn paranoid_action(
+    action: String,
+    params: Value,
+    runtime: State<'_, Arc<CloakRuntime>>,
+    cover_ctrl: State<'_, Arc<Mutex<cloak_core::CoverSessionController>>>,
+) -> Result<Value, AppError> {
+    let payload = if action == "status" || action == "paranoid.status" {
+        let cfg = runtime.door_state.config();
+        let eff_profile = cfg.effective_security_profile();
+        let tor_ready = runtime.tor_manager.status().state == cloak_core::TorState::Bootstrapped;
+        let cover_state = cover_ctrl
+            .lock()
+            .map(|g| g.state)
+            .unwrap_or(cloak_core::CoverLiveState::Off);
+        let models_dir = default_models_dir(&runtime.data_dir);
+        let installed_local = scan_installed_models(&models_dir, None)
+            .ok()
+            .is_some_and(|models| models.iter().any(|m| m.installed));
+        let local_ready =
+            runtime.managed_llama.status().running || cfg.local_server_url.is_some() || installed_local;
+        let spend_snap = runtime.door_state.spend_snapshot();
+        let budget_enforceable = cfg.spend_policy.enabled && spend_snap.corruption.is_none();
+        let rem = budget_enforceable
+            .then(|| spend_snap.remaining_today_micro_usd(cfg.spend_policy.daily_limit_micro_usd));
+        serde_json::to_value(cloak_core::ParanoidReadinessInput {
+            paranoid_enabled: true,
+            security_profile: eff_profile,
+            offline_session_enforced: cfg.offline_session_enforced,
+            platform: cloak_core::PlatformKind::current(),
+            local_model_ready: local_ready,
+            installed_model_label: (!cfg.default_model.trim().is_empty())
+                .then(|| cfg.default_model.clone()),
+            host_ram_gb: cloak_core::detect_system_memory_gib().unwrap_or(16),
+            remote_route: params
+                .get("remoteRoute")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(cloak_core::DoorRoute::Zkapi),
+            tor_ready,
+            cover_required: eff_profile.enforces_tor_and_cover() || cfg.firewall_snapshot.cover,
+            cover_state,
+            zkapi_ready: runtime.current_zkapi_client().is_some(),
+            rewriter_ready: installed_local,
+            budget_enforceable,
+            remaining_budget_micro_usd: rem,
+            pending_question_review: params
+                .get("pendingQuestionReview")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            caller_requested_remote: false,
+        })
+        .map_err(|e| AppError::Runtime(e.to_string()))?
+    } else {
+        params
+    };
+    cloak_core::dispatch_paranoid_action(&action, payload)
+        .map_err(|(_, m)| AppError::InvalidInput(m))
+}
+
+#[tauri::command]
 async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
     let dir = runtime.data_dir.clone();
     let mut pre_policy: Option<cloak_core::PolicySnapshot> = None;
@@ -5425,7 +5484,7 @@ pub fn run() {
             trust_proofs::export_chat_receipt, discover_local_servers, set_local_server, upsert_project_profile, delete_project_profile, set_active_project_profile,
             workspace_voice::list_voice_notes, workspace_voice::save_voice_transcript, workspace_voice::summarize_voice_note, workspace_voice::transcribe_voice_wav, workspace_voice::delete_voice_note,
             near_traces::list_near_traces, near_traces::export_near_trace, near_traces::remove_near_trace, near_traces::set_near_share_traces, near_traces::open_near_traces_folder,
-            clipboard_guard::scrub_clipboard_secrets, clipboard_guard::clear_clipboard, clipboard_guard::copy_private_key, cover_traffic::get_cover_log, cover_traffic::clear_cover_log, session_log::read_session_log,
+            clipboard_guard::scrub_clipboard_secrets, clipboard_guard::clear_clipboard, clipboard_guard::copy_private_key, cover_traffic::get_cover_log, cover_traffic::clear_cover_log, cover_traffic::get_paranoid_cover_status, cover_traffic::set_paranoid_cover_cap, paranoid_action, session_log::read_session_log,
             login_item::get_launch_at_login, login_item::set_launch_at_login, offline_data::get_offline_data, offline_data::set_offline_data_level, offline_data::download_offline_data, offline_data::cancel_offline_data, offline_data::remove_offline_data, offline_data::open_offline_data_folder,
             local_memory::read_local_memory, local_memory::save_local_memory, local_memory::import_hermes_memory, local_memory::open_local_memory_folder,
             diagnostics::check_latest_crash, diagnostics::generate_diagnostic_report, diagnostics::read_license_notices, feedback::submit_cloak_feedback, feedback::scrub_feedback_secrets,

@@ -4,6 +4,8 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+- **Paranoid Mode (macOS, Windows 11 & Linux).** Added shared local-first Paranoid Mode policy (`cloak-core::paranoid`), structured `GET /v1/cloak/paranoid/status` agent readiness, and composer status pills across macOS SwiftUI and Windows/Linux Tauri. Starts on device, preserves `Local only` and `Strict Offline Session` without enabling network access or automatic model downloads, keeps context/files/tools local while proposing at most one self-contained abstract question with fresh remote context, adds conversation-scoped direct and cross-turn quasi-identifier disclosure checks with interactive **Remove** controls in Review, verifies final outbound payloads against the reviewed SHA-256 digest while blocking history/tools/search options, enforces single-worker bounded cover traffic (`16 MiB` / `60` request default session cap and strict HTTPS cover URL filtering), binds approvals via `ApprovalBindingV3` with a 5-state reconciliation lifecycle and non-certifying `ObservationReceiptV2` receipts, and keeps zkAPI consultations clearly marked macOS-only on Windows and Linux without substituting an account-linked API. See [docs/paranoid-mode.md](docs/paranoid-mode.md).
+
 ## v0.11.2 (Stable + Beta) — 2026-12-15
 
 Synchronized Stable + Beta release (`origin/main` == `origin/beta`) integrating 12 verified Cycle 5 feature & hardening lanes atop `0.11.1` alongside `origin/main` security, local-model, official integration logo, Arkhai UX, and full-app `0.11.2` Screen QA upgrades. Published Windows and Linux prereleases remain `windows-0.11.1` / `linux-0.11.1` until their next build cut.

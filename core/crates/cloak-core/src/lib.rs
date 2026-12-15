@@ -67,6 +67,7 @@ pub mod notebooks;
 pub mod observation_receipt;
 pub mod opengradient;
 pub mod orbio;
+pub mod paranoid;
 pub mod pearl;
 pub mod permissions;
 pub mod pin_updates;
@@ -676,6 +677,7 @@ pub use trust_bundle::{
     sha256_file_hex, sha256_hex, verify_minisign_signature, verify_receipt_bundle_bytes,
     verify_receipt_bundle_file,
 };
+pub use paranoid::*;
 pub use pearl::{
     PEARL_API_KEY_PREFIX, PEARL_CATALOG_TTL_SECS, PEARL_DASHBOARD_URL, PEARL_EU_BASE_URL,
     PEARL_GLOBAL_BASE_URL, PEARL_MAX_RECEIPTS, PEARL_MCP_READ_TOOLS, PEARL_MCP_TOOLS,

@@ -217,6 +217,23 @@ impl<V: Default> SessionLruMap<V> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveParanoidReadiness {
+    pub tor_ready: bool,
+    pub cover_state: cloak_core::CoverLiveState,
+    pub zkapi_ready: bool,
+}
+
+impl Default for LiveParanoidReadiness {
+    fn default() -> Self {
+        Self {
+            tor_ready: false,
+            cover_state: cloak_core::CoverLiveState::Off,
+            zkapi_ready: false,
+        }
+    }
+}
+
 struct DoorInner {
     config: CloakConfig,
     apps: Vec<ConnectedAppRecord>,
@@ -229,6 +246,7 @@ struct DoorInner {
     provider_health: ProviderHealth,
     boxes: HashMap<Uuid, AgentBox>,
     memories: SessionLruMap<Arc<tokio::sync::Mutex<Memory>>>,
+    live_paranoid_readiness: LiveParanoidReadiness,
 }
 
 impl DoorInner {
@@ -261,6 +279,7 @@ impl DoorState {
                 config, apps: Vec::new(), apps_path: None, apps_stamp: None, spend_ledger, redaction_maps: SessionLruMap::default(),
                 activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES), models_cache: HashMap::new(),
                 provider_health: ProviderHealth::default(), boxes: HashMap::new(), memories: SessionLruMap::default(),
+                live_paranoid_readiness: LiveParanoidReadiness::default(),
             })),
             upstream, reworder: Arc::default(), context_backend: Arc::default(), neural_pii: Arc::default(),
             decision_engine: Arc::new(DecisionEngine::default()),
@@ -303,6 +322,12 @@ impl DoorState {
     pub fn set_context_backend(&self, b: Arc<dyn ContextBackend>) { let _ = self.context_backend.set(b); }
     pub fn set_neural_pii(&self, d: Arc<dyn NeuralSpanDetector>) { let _ = self.neural_pii.set(d); }
     pub fn set_reworder(&self, r: Reworder) { let _ = self.reworder.set(r); }
+    pub fn set_live_paranoid_readiness(&self, live: LiveParanoidReadiness) {
+        self.lock_inner().live_paranoid_readiness = live;
+    }
+    pub fn live_paranoid_readiness(&self) -> LiveParanoidReadiness {
+        self.lock_inner().live_paranoid_readiness
+    }
     pub fn config(&self) -> CloakConfig { self.lock_inner().config.clone() }
     pub fn update_config(&self, f: impl FnOnce(&mut CloakConfig)) -> CloakConfig {
         let mut g = self.lock_inner();
@@ -777,7 +802,8 @@ fn router(state: DoorState, side: Side) -> Router {
             .route("/v1/context/posture", any(handle_context_posture))
             .route("/v1/context/mcp", post(handle_context_mcp))
             .route("/v1/cloak/private-pay/capabilities", get(handle_private_pay_capabilities))
-            .route("/v1/cloak/private-pay/propose", post(handle_private_pay_propose)),
+            .route("/v1/cloak/private-pay/propose", post(handle_private_pay_propose))
+            .route("/v1/cloak/paranoid/status", get(handle_paranoid_status)),
         Side::Guest => routes,
     };
     routes.fallback(handle_not_found).with_state(state)
@@ -1123,6 +1149,56 @@ async fn handle_private_pay_capabilities(State(state): State<DoorState>, headers
     }))
 }
 
+async fn handle_paranoid_status(State(state): State<DoorState>, headers: HeaderMap) -> Response {
+    let app = match admit_request(&state, &headers, Side::Host) {
+        Ok(a) => a,
+        Err(e) => return e.into_http_response(false),
+    };
+    let cfg = state.config();
+    let live = state.live_paranoid_readiness();
+    let local_ok = state
+        .models(DoorRoute::Local)
+        .await
+        .ok()
+        .and_then(|b| ordered_ids(&b))
+        .is_some_and(|o| !o.is_empty());
+    let eff = if state.app_local_only(app.id) {
+        cloak_core::SecurityProfile::LocalOnly
+    } else {
+        cfg.effective_security_profile()
+    };
+    let snap = cloak_core::evaluate_paranoid_status(&cloak_core::ParanoidReadinessInput {
+        paranoid_enabled: true,
+        security_profile: eff,
+        offline_session_enforced: cfg.offline_session_enforced,
+        platform: cloak_core::PlatformKind::current(),
+        local_model_ready: local_ok,
+        installed_model_label: (!cfg.default_model.trim().is_empty())
+            .then(|| cfg.default_model.clone()),
+        host_ram_gb: cloak_core::detect_system_memory_gib().unwrap_or(16),
+        remote_route: if eff.allows_zkapi() {
+            DoorRoute::Zkapi
+        } else {
+            DoorRoute::Local
+        },
+        tor_ready: live.tor_ready,
+        cover_required: eff.enforces_tor_and_cover() || cfg.firewall_snapshot.cover,
+        cover_state: live.cover_state,
+        zkapi_ready: cloak_core::zkapi_supported_on_platform(cloak_core::PlatformKind::current())
+            && live.zkapi_ready,
+        rewriter_ready: state.reworder.get().is_some(),
+        budget_enforceable: cfg.spend_policy.enabled,
+        remaining_budget_micro_usd: cfg.spend_policy.enabled.then(|| {
+            state
+                .spend_snapshot()
+                .remaining_today_micro_usd(cfg.spend_policy.daily_limit_micro_usd)
+        }),
+        pending_question_review: false,
+        caller_requested_remote: header_str(&headers, "x-cloak-paranoid-remote") == Some("1"),
+    });
+    context_api::json_ok(serde_json::to_value(snap).unwrap_or_else(|_| json!({})))
+}
+
 async fn handle_private_pay_propose(State(state): State<DoorState>, headers: HeaderMap, body: Body) -> Response {
     let app = match admit_request(&state, &headers, Side::Host) { Ok(a) => a, Err(e) => return e.into_http_response(false) };
     let Ok(bytes) = to_bytes(body, 64 * 1024).await else { return DoorFailure::new(StatusCode::BAD_REQUEST, "invalid_request", "Body too large.").into_http_response(false); };
@@ -1353,6 +1429,42 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         Err(_) => return DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "shield_task_failed", "Privacy shield task failed.").into_http_response(anthropic),
     };
     let mut outbound_bytes = match asked::outbound(&protected_bytes, &model) { Ok(b) => b, Err(e) => return e.into_http_response(anthropic) };
+    let paranoid_consultation = header_str(&headers, "x-cloak-paranoid-consultation")
+        .is_some_and(|v| matches!(v, "1" | "true"));
+    if paranoid_consultation && route.is_cloud() {
+        let Some(expected_sha) = header_str(&headers, "x-cloak-paranoid-sha256")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            let err = DoorFailure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "paranoid_payload_rejected",
+                "Missing required x-cloak-paranoid-sha256 preview digest header; consultation blocked.",
+            );
+            log_door_failure(
+                &state, &admitted, route, Some(model_label), endpoint, "blocked", &err,
+                masked_count, Vec::new(), "Blocked Paranoid consultation without preview digest.".into(), started,
+            );
+            return err.into_http_response(anthropic);
+        };
+        if let Err(reason) = cloak_core::verify_final_outbound_payload(
+            &outbound_bytes,
+            expected_sha,
+            &shield_policy.private_terms,
+            &shield_policy,
+        ) {
+            let err = DoorFailure::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "paranoid_payload_rejected",
+                reason,
+            );
+            log_door_failure(
+                &state, &admitted, route, Some(model_label), endpoint, "blocked", &err,
+                masked_count, Vec::new(), "Blocked Paranoid consultation payload.".into(), started,
+            );
+            return err.into_http_response(anthropic);
+        }
+    }
     let header_lean = header_str(&headers, "x-cloak-lean").is_some_and(|v| matches!(v, "1" | "true" | "yes" | "on"));
     let eff_budget = header_str(&headers, "x-cloak-thinking-budget").and_then(|s| s.parse::<u32>().ok()).or(admitted.thinking_budget_tokens);
     let rep_guard = admitted.repetition_guard_enabled || header_str(&headers, "x-cloak-repetition-guard").is_some_and(|v| matches!(v, "1" | "true" | "on"));

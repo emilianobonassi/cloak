@@ -115,6 +115,12 @@ pub fn cover_fetch_wait() -> Duration { Duration::from_millis(rand::thread_rng()
 
 pub async fn fetch_cover_page(tor: SocketAddr, url: &str) -> CoverEntry {
     let started = Instant::now();
+    if !cloak_core::is_allowed_cover_url(url) {
+        return CoverEntry {
+            id: Uuid::new_v4(), timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            url: url.to_string(), status: None, bytes: 0, duration_ms: 0, error: Some("disallowed cover target".into()),
+        };
+    }
     let (status, bytes, error) = match fetch(tor, url).await {
         Ok((s, b)) => (Some(s), b, None),
         Err(e) => (None, 0, Some((if e.is_timeout() { "timed out" } else if e.is_connect() { "unreachable" } else { "failed" }).to_string())),

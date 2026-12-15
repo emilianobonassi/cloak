@@ -655,11 +655,26 @@ public final class Supervisor {
     public func quit(then done: @escaping () -> Void) { quitting = done; send(.quit) }
     public func settled() async -> Phase { for await phase in Observations({ self.phase }) where phase.isSettled { return phase }; return phase }
 
+    public var coverSessionState: CoverTraffic.SessionState { coverTraffic.sessionState }
+    public var coverSessionStats: (bytes: Int, maxBytes: Int, requests: Int, maxRequests: Int, failures: Int) {
+        (coverTraffic.sessionBytes, coverTraffic.maxBytesPerSession, coverTraffic.sessionRequests, coverTraffic.maxRequestsPerSession, coverTraffic.sessionFailures)
+    }
+    public func setCoverSessionCap(megabytes: Int) {
+        coverTraffic.setSessionLimits(maxBytes: max(megabytes, 1) * 1024 * 1024, maxRequests: coverTraffic.maxRequestsPerSession)
+        syncCover()
+    }
+    public func endProtectedCoverSession() { coverTraffic.endProtectedSession(); cover = false }
+    public func restartProtectedCoverSession() {
+        if coverTraffic.sessionState == .stoppedSessionEnded { coverTraffic.stop(nextState: .off) }
+        syncCover()
+    }
+
     public func syncCover() {
-        guard phase == .running, let socket = torSocket else { coverTraffic.stop(); cover = nil; return }
+        guard phase == .running, let socket = torSocket else { coverTraffic.stop(nextState: .pausedTorDown); cover = nil; return }
+        if coverTraffic.sessionState == .stoppedSessionEnded { cover = false; return }
         let on = wantsCover()
-        if on { coverTraffic.start(torSocket: socket) } else { coverTraffic.stop() }
-        cover = on
+        if on { coverTraffic.start(torSocket: socket) } else { coverTraffic.stop(nextState: .off) }
+        cover = on && coverTraffic.sessionState == .active
     }
 
     public static func followCover(changed: @escaping @MainActor () -> Bool, underWay: @escaping @MainActor () -> Bool, restart: @escaping @MainActor () -> Void) async {
