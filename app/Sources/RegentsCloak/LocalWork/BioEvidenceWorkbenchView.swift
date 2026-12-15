@@ -16,6 +16,7 @@ struct EvidenceGraphNode: Identifiable, Equatable {
 struct BioEvidenceWorkbenchView: View {
     @Bindable var store: BioStore
     let activeSnap: ScienceWorkspaceSnapshotDTO?
+    let activeResearchPreview: BioResearchPreviewResponseDTO?
     let openNotebook: @MainActor (String) -> Void
     let openDraft: ((String) -> Void)?
     let onExternalURL: (URL) -> Void
@@ -33,10 +34,16 @@ struct BioEvidenceWorkbenchView: View {
         let cached = activeSnap?.cachedResearch ?? []
         let openlabs = activeSnap?.openlabs ?? []
         for item in cached.prefix(6) {
+            let cleanAuthor = ScienceUI.singleLine(item.authorIdentity, "")
+            let cleanReview = ScienceUI.singleLine(item.peerReviewStatus, "")
+            let sub = ScienceUI.joinedNonEmpty([
+                cleanAuthor.isEmpty ? "" : "Source: \(cleanAuthor)",
+                cleanReview,
+            ])
             nodes.append(EvidenceGraphNode(
                 id: "res:\(item.researchId)",
-                label: ScienceUI.nonEmpty(item.question, item.researchId),
-                subtitle: "Provenance: \(item.authorIdentity) · Peer Review: \(item.peerReviewStatus)",
+                label: ScienceUI.singleLine(item.question, item.researchId),
+                subtitle: sub,
                 evidenceState: item.peerReviewStatus.lowercased().contains("verified") ? "liveVerified" : "documented",
                 citations: item.citations,
                 browserURL: nil,
@@ -46,7 +53,7 @@ struct BioEvidenceWorkbenchView: View {
         for proj in openlabs.prefix(10) {
             nodes.append(EvidenceGraphNode(
                 id: "ol:\(proj.projectId)",
-                label: ScienceUI.nonEmpty(proj.title, proj.projectId),
+                label: ScienceUI.singleLine(proj.title, proj.projectId),
                 subtitle: proj.hypothesisSummary,
                 evidenceState: proj.evidenceState,
                 citations: ["OpenLabs: \(proj.projectId) (\(proj.browserUrl))"],
@@ -65,7 +72,7 @@ struct BioEvidenceWorkbenchView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             queryWorkbenchBar
-            if let prev = store.researchPreview {
+            if let prev = activeResearchPreview {
                 disclosurePreviewCard(prev)
             }
             ViewThatFits(in: .horizontal) {
@@ -317,11 +324,14 @@ struct BioEvidenceWorkbenchView: View {
                     if !sub.isEmpty { ScienceUI.wrappedNote(sub, lineLimit: 4).help(sub) }
                     TMFlowLayout(spacing: 4) {
                         ForEach(Array(node.citations.prefix(4).enumerated()), id: \.offset) { _, cite in
-                            Text(verbatim: cite)
+                            let cleanCite = ScienceUI.singleLine(cite, "Reference")
+                            Text(verbatim: cleanCite)
                                 .font(.caption2.monospaced())
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
-                                .lineLimit(1).truncationMode(.middle).environment(\.layoutDirection, .leftToRight).help(cite)
+                                .lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: 280, alignment: .leading)
+                                .environment(\.layoutDirection, .leftToRight).help(cleanCite)
                         }
                         if node.citations.count > 4 {
                             Text(verbatim: "+ \((node.citations.count - 4).formatted()) more")
@@ -358,7 +368,8 @@ struct BioEvidenceWorkbenchView: View {
         guard count > 0 else { return [] }
         let cx = size.width * 0.5, cy = size.height * 0.5
         if count == 1 { return [CGPoint(x: cx, y: cy)] }
-        let rx = max(36, size.width * 0.34), ry = max(36, size.height * 0.34)
+        let rx = max(24, min(size.width * 0.34, size.width * 0.5 - 56))
+        let ry = max(24, min(size.height * 0.34, size.height * 0.5 - 28))
         var out = [CGPoint(x: cx, y: cy)]
         for i in 1..<count {
             let angle = (Double(i - 1) / Double(count - 1)) * (.pi * 2.0) - .pi / 2.0
@@ -383,22 +394,31 @@ private struct EvidenceClaimCard: View {
     @State private var isHovered = false
 
     var body: some View {
+        let cleanTitle = ScienceUI.singleLine(title, "Untitled Query")
+        let metaLine = ScienceUI.joinedNonEmpty([
+            ScienceUI.singleLine(provenance, "").isEmpty ? "" : "Source: \(ScienceUI.singleLine(provenance, ""))",
+            ScienceUI.singleLine(peerReview, ""),
+            ScienceUI.singleLine(correctness, "").isEmpty ? "" : "Correctness: \(ScienceUI.singleLine(correctness, ""))",
+        ])
         VStack(alignment: .leading, spacing: 6) {
             AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 4) {
-                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2)
-                    .frame(minWidth: 0, alignment: .leading).help(title)
+                Text(verbatim: cleanTitle).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.tail)
+                    .frame(minWidth: 0, alignment: .leading).help(cleanTitle)
             } trailing: {
-                Text(verbatim: ScienceUI.plural(citations.count, "source", "sources"))
+                Text(verbatim: ScienceUI.compactPlural(citations.count, "source", "sources"))
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                    .help(ScienceUI.plural(citations.count, "source", "sources"))
             }
             if let synthesis {
                 let cleanSynth = ScienceUI.nonEmpty(synthesis, "")
                 if !cleanSynth.isEmpty { ScienceUI.wrappedNote(cleanSynth, color: .primary, lineLimit: 5).help(cleanSynth) }
             } else {
-                ScienceUI.wrappedNote("Unverified synthesis hidden — displaying verified citation provenance only.")
+                ScienceUI.wrappedNote("AI draft hidden — displaying verified citation provenance only.")
             }
-            Text(verbatim: "Source: \(provenance) · \(peerReview) · Correctness: \(correctness)")
-                .font(.caption2).foregroundStyle(.secondary)
+            if !metaLine.isEmpty {
+                Text(verbatim: metaLine)
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(2).help(metaLine)
+            }
             TMFlowLayout(spacing: 6) {
                 Button("Open Notebook", action: onOpenNotebook).buttonStyle(.cloakProminent).controlSize(.mini)
                 Button("Inspect", action: onSelect).buttonStyle(.cloakPush).controlSize(.mini)
@@ -426,15 +446,17 @@ private struct EvidenceStudyCard: View {
     @State private var isHovered = false
 
     var body: some View {
-        let title = ScienceUI.nonEmpty(project.title, "Untitled Project")
+        let title = ScienceUI.singleLine(project.title, "Untitled Project")
         let summary = ScienceUI.nonEmpty(project.hypothesisSummary, "")
         let ev = ScienceUI.evidenceStatus(project.evidenceState)
+        let citeCount = Int(project.citationCount)
         VStack(alignment: .leading, spacing: 6) {
             AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 4) {
-                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
+                Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.tail).help(title)
             } trailing: {
-                Text(verbatim: ScienceUI.plural(Int(project.citationCount), "citation", "citations"))
+                Text(verbatim: ScienceUI.compactPlural(citeCount, "citation", "citations"))
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                    .help(ScienceUI.plural(citeCount, "citation", "citations"))
             }
             if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 3).help(summary) }
             TMFlowLayout(spacing: 8) {

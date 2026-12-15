@@ -66,7 +66,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
         case .imd: "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs."
         case .arkhai: "Alkahest GPU compute escrow, quote triage, hardware truth receipts, and 5 MCP tools."
-        case .bio: "Literature-only Bio Protocol, honest non-ZK Molecule Labs, and local BioEmu2-MLX."
+        case .bio: "Bio Protocol research, Molecule Labs data rooms, and local BioEmu2-MLX on Apple Silicon."
         case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
         case .pearl: "Prepaid USD inference workspace with Global/EU residency, JSON Schema builder, and Touch ID tool approvals."
         }
@@ -348,6 +348,7 @@ struct MainWorkspaceView: View {
         case .localWork:
             let openNotebookFromWork: @MainActor (String) -> Void = { notebookID in
                 localSelection.selectedNotebookID = notebookID
+                localSelection.autoLaunchNotebookID = notebookID
                 localSelection.page = .notebooks
                 selection.navigate(to: .local, returnTo: CloakReturnLink(sphere: .localWork, localWorkTabRaw: LocalWorkTab.bio.rawValue, label: "Bio"))
             }

@@ -45,12 +45,17 @@ struct NotebookLibraryView: View {
         .textSelection(.enabled)
         .task(id: selection.selectedNotebookID) {
             await store.loadSnapshot(selecting: selection.selectedNotebookID)
-            if let requestedID = selection.selectedNotebookID,
-               let doc = store.snapshot?.notebooks.first(where: { $0.documentId == requestedID }),
-               doc.provenance.origin == "bio",
+            if let autoID = selection.autoLaunchNotebookID,
+               autoID == selection.selectedNotebookID,
+               let doc = store.snapshot?.notebooks.first(where: { $0.documentId == autoID }),
+               doc.provenance.origin != "import",
+               doc.proposedEdits.allSatisfy(\.committed),
                store.activeLaunchSpec?.documentId != doc.documentId,
                store.hasLocalMarimoBinary {
+                selection.autoLaunchNotebookID = nil
                 await store.runNotebook(doc)
+            } else if selection.autoLaunchNotebookID == selection.selectedNotebookID {
+                selection.autoLaunchNotebookID = nil
             }
         }
         .onChange(of: store.selectedNotebookID) { _, _ in
@@ -114,12 +119,12 @@ struct NotebookLibraryView: View {
             }.padding(12)
             Divider()
             List(activeSnapshot?.notebooks ?? [], selection: $store.selectedNotebookID) { doc in
-                let displayTitle = ScienceUI.nonEmpty(doc.title, "Untitled Notebook")
+                let displayTitle = ScienceUI.singleLine(doc.title, "Untitled Notebook")
                 let isRunning = store.activeEditorURL != nil && store.activeLaunchSpec?.documentId == doc.documentId
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(verbatim: displayTitle).font(.callout.weight(.medium))
-                            .lineLimit(1).truncationMode(.tail).help(displayTitle)
+                            .lineLimit(1).truncationMode(.middle).help(displayTitle)
                             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         if isRunning {
                             Circle().fill(Color.green).frame(width: 6, height: 6)
@@ -236,22 +241,24 @@ struct NotebookLibraryView: View {
     }
 
     private func runningLocalBar(spec: MarimoLaunchSpecDTO) -> some View {
-        HStack(spacing: 8) {
-            Circle().fill(Color.green).frame(width: 7, height: 7).accessibilityHidden(true)
-            Button {
-                store.openLoopbackInBrowser(spec: spec)
-            } label: {
-                HStack(spacing: 4) {
-                    Text(verbatim: "View notebook running locally at 127.0.0.1:\(spec.port)")
-                    Image(systemName: "arrow.up.forward.square").font(.caption2)
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+            HStack(spacing: 8) {
+                Circle().fill(Color.green).frame(width: 7, height: 7).accessibilityHidden(true)
+                Button {
+                    store.openLoopbackInBrowser(spec: spec)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(verbatim: "View notebook running locally at 127.0.0.1:\(spec.port)")
+                            .lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "arrow.up.forward.square").font(.caption2)
+                    }
+                    .font(.caption.weight(.medium))
                 }
-                .font(.caption.weight(.medium))
+                .buttonStyle(.link)
+                .help("Open this notebook in your default browser on 127.0.0.1:\(spec.port)")
             }
-            .buttonStyle(.link)
-            .help("Open this notebook in your default browser on 127.0.0.1:\(spec.port)")
-
-            Spacer()
-
+            .frame(minWidth: 0, alignment: .leading)
+        } trailing: {
             Button {
                 guard let authedURL = NotebookLaunchDefaults.validatedLoopbackURL(
                     loopbackURL: spec.loopbackUrl,
@@ -264,7 +271,7 @@ struct NotebookLibraryView: View {
             } label: {
                 Label(copiedLocalAddress ? "Copied" : "Copy Address", systemImage: copiedLocalAddress ? "checkmark" : "doc.on.doc")
             }
-            .buttonStyle(.cloakPush).controlSize(.mini)
+            .buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
             .help("Copy the local notebook URL (includes this session's one-time access token).")
         }
         .padding(.horizontal, 14).padding(.vertical, 6)
@@ -394,24 +401,26 @@ struct NotebookLibraryView: View {
     }
 
     private func documentToolbar(_ doc: NotebookDocumentDTO) -> some View {
-        let displayTitle = ScienceUI.nonEmpty(doc.title, "Untitled Notebook")
+        let displayTitle = ScienceUI.singleLine(doc.title, "Untitled Notebook")
         let isRunning = store.activeEditorURL != nil && store.activeLaunchSpec?.documentId == doc.documentId
         let pendingCount = doc.proposedEdits.filter { !$0.committed }.count
-        return HStack(spacing: 8) {
+        return AdaptiveSplitRow(spacing: 10, verticalSpacing: 6) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: displayTitle).font(.headline).lineLimit(1).truncationMode(.tail).help(displayTitle)
-                HStack(spacing: 8) {
+                Text(verbatim: displayTitle).font(.headline).lineLimit(1).truncationMode(.middle).help(displayTitle)
+                TMFlowLayout(spacing: 6) {
                     Label(
                         doc.networkPolicy == .off ? "Private · Offline" : doc.networkPolicy.label,
                         systemImage: doc.networkPolicy == .off ? "lock.shield" : "network"
                     )
                     .font(.caption).foregroundStyle(.secondary)
                     if pendingCount > 0 {
-                        Text(verbatim: "· \(ScienceUI.plural(pendingCount, "suggested edit", "suggested edits"))")
-                            .font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
+                        Text(verbatim: "· \(ScienceUI.compactPlural(pendingCount, "suggested edit", "suggested edits"))")
+                            .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(Color.accentColor)
+                            .help(ScienceUI.plural(pendingCount, "suggested edit", "suggested edits"))
                     }
                 }
             }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        } trailing: {
             HStack(spacing: 6) {
                 if isRunning {
                     Button("Stop") { Task { await store.interruptActiveRun(docID: doc.documentId) } }
@@ -445,20 +454,22 @@ struct NotebookLibraryView: View {
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 if !isImported {
+                    let cleanDocTitle = ScienceUI.singleLine(doc.title, "Untitled Notebook")
                     AppleSettingsGroup {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack(alignment: .center, spacing: 10) {
+                            AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8) {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(verbatim: ScienceUI.nonEmpty(doc.title, "Untitled Notebook"))
-                                        .font(.headline)
+                                    Text(verbatim: cleanDocTitle)
+                                        .font(.headline).lineLimit(2).truncationMode(.middle).help(cleanDocTitle)
                                     Text(verbatim: "\(ScienceUI.plural(doc.cells.count, "cell", "cells")) · Runs privately on this Mac with internet off by default")
-                                        .font(.callout).foregroundStyle(.secondary)
+                                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
                                 }
-                                Spacer(minLength: 10)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            } trailing: {
                                 Button("Run Notebook") {
                                     Task { await store.runNotebook(doc) }
                                 }
-                                .buttonStyle(.cloakProminent).controlSize(.regular)
+                                .buttonStyle(.cloakProminent).controlSize(.regular).fixedSize()
                                 .disabled(store.isBusy || store.runtimeInstallState.isInstalling)
                             }
                             Divider()
@@ -508,9 +519,12 @@ struct NotebookLibraryView: View {
                                         .font(.caption2).foregroundStyle(.secondary)
                                     Spacer()
                                 }
-                                Text(verbatim: cell.code).font(.system(.caption, design: .monospaced))
-                                    .frame(maxWidth: .infinity, alignment: .leading).padding(8)
-                                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                                ScrollView(.horizontal) {
+                                    Text(verbatim: cell.code).font(.system(.caption, design: .monospaced))
+                                        .frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                                }
+                                .environment(\.layoutDirection, .leftToRight)
+                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
                             }
                         }
                     }
@@ -585,7 +599,14 @@ struct NotebookLibraryView: View {
                         if doc.dependencies.isEmpty {
                             Text("No extra packages configured.").font(.caption2).foregroundStyle(.secondary)
                         } else {
-                            ForEach(doc.dependencies, id: \.self) { dep in Text(verbatim: dep).font(.caption.monospaced()) }
+                            ForEach(Array(doc.dependencies.prefix(25)), id: \.self) { dep in
+                                Text(verbatim: dep).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                                    .environment(\.layoutDirection, .leftToRight).help(dep)
+                            }
+                            if doc.dependencies.count > 25 {
+                                Text(verbatim: "+ \((doc.dependencies.count - 25).formatted()) more")
+                                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                            }
                         }
                         HStack {
                             TextField("e.g. polars>=1.0", text: $store.newDependencySpec).textFieldStyle(.roundedBorder)
@@ -703,7 +724,11 @@ struct NotebookLibraryView: View {
                 LabeledContent("Credential", value: hint)
             }
             LabeledContent("Hub Refresh Tokens", value: "Never Stored")
-            LabeledContent("Local / Remote Rev", value: "v\(doc.localDocumentRevision) / \(doc.remoteHubRevision ?? "Local only")")
+            LabeledContent("Local / Remote Rev") {
+                let revText = "v\(doc.localDocumentRevision.formatted()) / \(ScienceUI.singleLine(doc.remoteHubRevision ?? "", "Local only"))"
+                Text(verbatim: revText).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    .lineLimit(1).truncationMode(.middle).help(revText)
+            }
         }
 
         Section("Review & Publish") {
@@ -733,10 +758,14 @@ struct NotebookLibraryView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    Text(verbatim: "Destination: \(prev.hubUrl) · \(prev.remoteProject)")
-                        .font(.caption2).foregroundStyle(.secondary)
-                    Text(verbatim: "Included: \(prev.includedFiles.joined(separator: ", "))")
-                        .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                    Text(verbatim: "Destination: \(prev.hubUrl) · \(ScienceUI.singleLine(prev.remoteProject, "default"))")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight).help("\(prev.hubUrl) · \(prev.remoteProject)")
+                    let shownFiles = prev.includedFiles.prefix(6).joined(separator: ", ")
+                    let extraFiles = prev.includedFiles.count > 6 ? " +\((prev.includedFiles.count - 6).formatted()) more" : ""
+                    Text(verbatim: "Included: \(shownFiles)\(extraFiles)")
+                        .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight)
                     Text(verbatim: "Auto-excluded: .env, .venv, .seal, .cloakvault, *.key")
                         .font(.caption2).foregroundStyle(.secondary)
                     Text(verbatim: "SHA-256 \(prev.payloadSha256)")
@@ -759,10 +788,12 @@ struct NotebookLibraryView: View {
             if !pendingProps.isEmpty {
                 ForEach(pendingProps.prefix(5)) { prop in
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: "To \(prop.hubUrl) (\(prop.remoteProject))")
-                            .font(.caption.weight(.semibold))
-                        Text(verbatim: "By \(prop.proposedBy) · sha256 \(prop.payloadSha256.prefix(12))…")
-                            .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        let dest = "To \(prevHubText(prop.hubUrl, project: prop.remoteProject))"
+                        Text(verbatim: dest)
+                            .font(.caption.weight(.semibold)).lineLimit(2).truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight).help(dest)
+                        Text(verbatim: "By \(ScienceUI.singleLine(prop.proposedBy, "Agent")) · \(prop.payloadSha256.prefix(12))…")
+                            .font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             .environment(\.layoutDirection, .leftToRight)
                         TMFlowLayout(spacing: 6) {
                             Button("Approve") {
@@ -795,6 +826,10 @@ struct NotebookLibraryView: View {
         case .export: "square.and.arrow.up"
         case .hub: "server.rack"
         }
+    }
+
+    private func prevHubText(_ url: String, project: String) -> String {
+        "\(ScienceUI.singleLine(url, "Hub")) (\(ScienceUI.singleLine(project, "default")))"
     }
 
     private func originLabel(_ origin: String) -> String {

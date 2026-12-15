@@ -39,20 +39,24 @@ struct BioHardwareGaugeStrip: View {
                     .truncationMode(.tail)
             }
             Divider().padding(.leading, 14)
-            AppleSettingsRow(
-                modelName,
-                subtitle: "Local protein conformation model · unpublished sequences stay on this Mac"
-            ) {
-                HStack(spacing: 10) {
-                    if let url = model?.repositoryURL {
-                        AppleBlueLink(title: "Hugging Face", external: true) { onExternalURL(url) }
+            HStack(alignment: .top, spacing: 10) {
+                BrandLogoView(asset: .bio, size: 20).padding(.top, 11).padding(.leading, 14)
+                AppleSettingsRow(
+                    modelName,
+                    subtitle: "Local protein conformation model · unpublished sequences stay on this Mac"
+                ) {
+                    HStack(spacing: 10) {
+                        if let url = model?.repositoryURL {
+                            AppleBlueLink(title: "Hugging Face", external: true) { onExternalURL(url) }
+                        }
+                        Button("Open Studio") {
+                            Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
+                        }
+                        .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                        .disabled(store.isBusy)
                     }
-                    Button("Open Studio") {
-                        Task { await store.openBioEmu2Notebook(onOpenNotebook: openNotebook) }
-                    }
-                    .buttonStyle(.cloakProminent).controlSize(.small)
-                    .disabled(store.isBusy)
                 }
+                .padding(.leading, -10)
             }
             Divider().padding(.leading, 14)
             let extraModels = Array(allScienceModels.dropFirst())
@@ -168,7 +172,7 @@ struct BioConformationStudioView: View {
         let frameLabel = pdb.isTrajectory
             ? "\(pdb.frameCount.formatted()) conformations\(pdb.truncatedFrames ? "+" : "")"
             : "1 conformation"
-        return "\(pdb.fileName) · \(pdb.coords.count.formatted()) residues · \(frameLabel)"
+        return "\(ScienceUI.singleLine(pdb.fileName, "structure.pdb")) · \(pdb.coords.count.formatted()) residues · \(frameLabel)"
     }
 
     var body: some View {
@@ -190,6 +194,7 @@ struct BioConformationStudioView: View {
             return "Frame \((frameIndex + 1).formatted())/\(totalFrames.formatted()) (\(elapsed) \(preset.unitSuffix))"
         }()
         let readout = Text(verbatim: readoutText).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            .lineLimit(1).minimumScaleFactor(0.85)
 
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6) {
@@ -297,9 +302,9 @@ struct BioConformationStudioView: View {
                 Text(loadedPDB == nil ? "Backbone RMSD" : "Measured RMSD")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(verbatim: String(format: "%.2f Å", currentRMSD)).font(.title3.weight(.semibold)).monospacedDigit()
+                    Text(verbatim: ScienceUI.finiteAngstrom(currentRMSD, digits: 2)).font(.title3.weight(.semibold)).monospacedDigit()
                     if let frame = activeFrame {
-                        Text(verbatim: String(format: "· R_g %.1f Å", frame.rgAngstrom))
+                        Text(verbatim: "· Rg \(ScienceUI.finiteAngstrom(frame.rgAngstrom, digits: 1))")
                             .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                     } else {
                         Text("preview trace").font(.caption2).foregroundStyle(.secondary)

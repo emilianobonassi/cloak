@@ -49,6 +49,34 @@ struct BioWorkspaceView: View {
         return store.labFiles
     }
 
+    private var activeLabRoles: [LabRoleAssignmentDTO] {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let mock = BreakUIStore.shared.bioBreakExtras?.roles { return mock }
+        #endif
+        return store.labRoles
+    }
+
+    private var activeLabProvenance: [LabProvenanceRecordDTO] {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let mock = BreakUIStore.shared.bioBreakExtras?.provenance { return mock }
+        #endif
+        return store.labProvenance
+    }
+
+    private var activeResearchPreview: BioResearchPreviewResponseDTO? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let mock = BreakUIStore.shared.bioBreakExtras?.researchPreview { return mock }
+        #endif
+        return store.researchPreview
+    }
+
+    private var activeStagedPayload: StagedSciencePayloadDTO? {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let mock = BreakUIStore.shared.bioBreakExtras?.stagedPayload { return mock }
+        #endif
+        return store.stagedPayload
+    }
+
     var body: some View {
         @Bindable var store = store
         VStack(spacing: 0) {
@@ -67,14 +95,16 @@ struct BioWorkspaceView: View {
                     case .research:
                         BioEvidenceWorkbenchView(
                             store: store, activeSnap: activeSnap,
+                            activeResearchPreview: activeResearchPreview,
                             openNotebook: openNotebook, openDraft: openDraft, onExternalURL: onExternalURL
                         )
                     case .labs:
                         BioMoleculeAirlockView(
                             store: store, activeSnap: activeSnap,
                             activeLabFiles: activeLabFiles,
-                            activeLabRoles: store.labRoles,
-                            activeLabProvenance: store.labProvenance,
+                            activeLabRoles: activeLabRoles,
+                            activeLabProvenance: activeLabProvenance,
+                            activeStagedPayload: activeStagedPayload,
                             openNotebook: openNotebook
                         )
                     case .fundingAndIP:
@@ -190,6 +220,7 @@ struct BioWorkspaceView: View {
                         OpenLabsExploreCard(
                             project: proj,
                             settings: settings,
+                            isBusy: store.isBusy,
                             onAnalyze: {
                                 Task {
                                     await store.analyzeInNotebook(
@@ -307,10 +338,11 @@ struct BioWorkspaceView: View {
                     Divider().padding(.leading, 14)
                     ForEach(Array(idents.prefix(identsLimit).enumerated()), id: \.element.id) { idx, ident in
                         if idx > 0 { Divider().padding(.leading, 14) }
-                        let identLabel = ScienceUI.nonEmpty(ident.label, ident.kind)
+                        let identLabel = ScienceUI.singleLine(ident.label, ident.kind)
+                        let hintText = ScienceUI.nonEmpty(ident.configuredHint ?? "", ident.configured ? "Saved locally" : "Not configured")
                         AppleSettingsRow(
                             identLabel,
-                            subtitle: ident.configuredHint ?? (ident.configured ? "Saved locally" : "Not configured")
+                            subtitle: hintText
                         ) {
                             HStack(spacing: 8) {
                                 Text(ident.configured ? "Set" : "Not set")
@@ -342,8 +374,8 @@ struct BioWorkspaceView: View {
                             if idx > 0 { Divider().padding(.leading, 14) }
                             let phase = ScienceUI.opPhaseStatus(op.phase)
                             AppleSettingsRow(
-                                op.summary,
-                                subtitle: ScienceUI.nonEmpty(op.exactEffect, "sha256 \(op.payloadSha256.prefix(12))…")
+                                ScienceUI.singleLine(op.summary, op.opId),
+                                subtitle: ScienceUI.nonEmpty(op.exactEffect, "Fingerprint \(op.payloadSha256.prefix(12))…")
                             ) {
                                 HStack(spacing: 8) {
                                     Text(verbatim: phase.title)
@@ -451,22 +483,25 @@ extension View {
 private struct OpenLabsExploreCard: View {
     let project: OpenLabsProjectDTO
     let settings: AppSettings
+    let isBusy: Bool
     let onAnalyze: () -> Void
     let onExternalURL: (URL) -> Void
     @State private var isHovered = false
 
     var body: some View {
-        let title = ScienceUI.nonEmpty(project.title, "Untitled Project")
+        let title = ScienceUI.singleLine(project.title, "Untitled Project")
         let summary = ScienceUI.nonEmpty(project.hypothesisSummary, "")
         let ev = ScienceUI.evidenceStatus(project.evidenceState)
+        let citeCount = Int(project.citationCount)
         VStack(alignment: .leading, spacing: 8) {
-            Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).help(title)
+            Text(verbatim: title).font(.callout.weight(.semibold)).lineLimit(2).truncationMode(.tail).help(title)
             if !summary.isEmpty { ScienceUI.wrappedNote(summary, lineLimit: 3).help(summary) }
-            Text(verbatim: ScienceUI.plural(Int(project.citationCount), "citation", "citations"))
+            Text(verbatim: ScienceUI.compactPlural(citeCount, "citation", "citations"))
                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                .help(ScienceUI.plural(citeCount, "citation", "citations"))
             Spacer(minLength: 2)
             HStack(spacing: 12) {
-                Button("Open Notebook", action: onAnalyze).buttonStyle(.cloakPush).controlSize(.small)
+                Button("Open Notebook", action: onAnalyze).buttonStyle(.cloakPush).controlSize(.small).disabled(isBusy)
                 if let url = URL(string: project.browserUrl), url.scheme == "https" {
                     AppleBlueLink(title: "OpenLabs", external: true) { onExternalURL(url) }
                 }

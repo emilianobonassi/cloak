@@ -131,50 +131,55 @@ struct CloakAgentDetailsSheet: View {
                     .environment(\.layoutDirection, .leftToRight)
             }
 
-            AppleSettingsGroup {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(verbatim: spec.summary)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !spec.fields.isEmpty {
-                        Divider()
-                        ForEach(Array(spec.fields.enumerated()), id: \.element.id) { idx, field in
-                            if idx > 0 { Divider() }
-                            HStack(alignment: .top, spacing: 12) {
-                                Text(verbatim: field.label)
-                                    .font(.callout)
-                                    .foregroundStyle(.primary)
-                                Spacer(minLength: 12)
-                                Text(verbatim: field.value)
-                                    .font(field.monospaced ? .caption.monospaced() : .callout)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    AppleSettingsGroup {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(verbatim: spec.summary)
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if !spec.fields.isEmpty {
+                                Divider()
+                                ForEach(Array(spec.fields.enumerated()), id: \.element.id) { idx, field in
+                                    if idx > 0 { Divider() }
+                                    AdaptiveSplitRow(alignment: .top, spacing: 12, verticalSpacing: 4) {
+                                        Text(verbatim: field.label)
+                                            .font(.callout)
+                                            .foregroundStyle(.primary)
+                                    } trailing: {
+                                        Text(verbatim: field.value)
+                                            .font(field.monospaced ? .caption.monospaced() : .callout)
+                                            .foregroundStyle(.secondary)
+                                            .multilineTextAlignment(.trailing)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .environment(\.layoutDirection, field.monospaced ? .leftToRight : layoutDirection)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                    }
+
+                    if !spec.mcpTools.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Agent MCP Tools")
+                                .font(.subheadline.weight(.semibold))
+                            AppleSettingsGroup {
+                                Text(verbatim: spec.mcpTools.joined(separator: "\n"))
+                                    .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.trailing)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .environment(\.layoutDirection, field.monospaced ? .leftToRight : layoutDirection)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .environment(\.layoutDirection, .leftToRight)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
                             }
                         }
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
             }
-
-            if !spec.mcpTools.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Agent MCP Tools")
-                        .font(.subheadline.weight(.semibold))
-                    AppleSettingsGroup {
-                        Text(verbatim: spec.mcpTools.joined(separator: "\n"))
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .environment(\.layoutDirection, .leftToRight)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                    }
-                }
-            }
+            .frame(maxHeight: 420)
 
             HStack {
                 Button {
@@ -192,7 +197,7 @@ struct CloakAgentDetailsSheet: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 420, maxWidth: 540)
+        .frame(minWidth: 420, idealWidth: 480, maxWidth: 560, maxHeight: 620)
         .textSelection(.enabled)
     }
 }
@@ -212,35 +217,53 @@ struct AppleSettingsGroup<Content: View>: View {
     }
 }
 
-/// Apple macOS System Settings key-value row with optional muted subtitle and right-aligned trailing content.
+/// Apple macOS System Settings key-value row with optional muted subtitle and adaptive trailing content.
+/// Top-aligns and wraps trailing content underneath on narrow panes or 200% zoom so actions never clip.
 struct AppleSettingsRow<Trailing: View>: View {
     let title: String
     let subtitle: String?
+    let monospacedSubtitle: Bool
     let trailing: Trailing
+    @Environment(\.layoutDirection) private var layoutDirection
 
-    init(_ title: String, subtitle: String? = nil, @ViewBuilder trailing: () -> Trailing) {
+    init(
+        _ title: String,
+        subtitle: String? = nil,
+        monospacedSubtitle: Bool = false,
+        @ViewBuilder trailing: () -> Trailing
+    ) {
         self.title = title
         self.subtitle = subtitle
+        self.monospacedSubtitle = monospacedSubtitle
         self.trailing = trailing()
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let cleanTitle = title.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        let displayTitle = cleanTitle.isEmpty ? title : cleanTitle
+        AdaptiveSplitRow(alignment: .top, spacing: 12, verticalSpacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: title)
+                Text(verbatim: displayTitle)
                     .font(.callout)
                     .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
                     .fixedSize(horizontal: false, vertical: true)
-                if let subtitle, !subtitle.isEmpty {
+                    .help(displayTitle)
+                if let subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(verbatim: subtitle)
-                        .font(.caption)
+                        .font(monospacedSubtitle ? .caption.monospaced() : .caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(monospacedSubtitle ? 1 : 3)
+                        .truncationMode(monospacedSubtitle ? .middle : .tail)
                         .fixedSize(horizontal: false, vertical: true)
+                        .environment(\.layoutDirection, monospacedSubtitle ? .leftToRight : layoutDirection)
+                        .help(subtitle)
                 }
             }
-            .frame(minWidth: 0, alignment: .leading)
-            Spacer(minLength: 10)
-            trailing
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        } trailing: {
+            trailing.fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

@@ -1911,11 +1911,11 @@ pub fn dispatch_notebook_mcp_tool_with_context(
             json!({"notebook": doc})
         }
         "cloak_notebook_create" => {
+            // MCP callers cannot forge `origin = "bio"` (reserved for UI-authored templates/workflows).
             let origin = match opt("origin").unwrap_or("library") {
-                "bio" => NotebookConsumerOrigin::Bio,
                 "chat" => NotebookConsumerOrigin::Chat,
                 "project" => NotebookConsumerOrigin::Project,
-                "work" => NotebookConsumerOrigin::Work,
+                "work" | "bio" => NotebookConsumerOrigin::Work,
                 "funds" => NotebookConsumerOrigin::Funds,
                 _ => NotebookConsumerOrigin::Library,
             };

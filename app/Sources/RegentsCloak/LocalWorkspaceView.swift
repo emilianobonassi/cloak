@@ -7,7 +7,7 @@ import Observation
 import SwiftUI
 
 struct LocalWorkspaceView: View {
-    @MainActor @Observable final class Selection { var page: Page? = .models; var selectedNotebookID: String? }
+    @MainActor @Observable final class Selection { var page: Page? = .models; var selectedNotebookID: String?; var autoLaunchNotebookID: String? }
     let chat: Chat; let supervisor: Supervisor; let downloads: [ModelDownload]; let adapterDownloads: [String: ModelDownload]
     let door: Door; let showChat: @MainActor () -> Void; @Bindable var selection: Selection
 

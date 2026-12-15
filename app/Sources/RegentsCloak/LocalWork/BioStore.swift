@@ -25,8 +25,48 @@ enum ScienceUI {
         return trimmed.isEmpty ? fallback : trimmed
     }
 
+    /// Collapses embedded newlines/tabs and repeated spaces for single-line headings and table rows.
+    static func singleLine(_ raw: String, _ fallback: String) -> String {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.isEmpty ? fallback : collapsed
+    }
+
+    /// Joins non-empty segments cleanly without orphaned separators.
+    static func joinedNonEmpty(_ parts: [String], separator: String = " · ") -> String {
+        parts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: separator)
+    }
+
     static func plural(_ count: Int, _ singular: String, _ pluralWord: String) -> String {
         "\(count.formatted()) \(count == 1 ? singular : pluralWord)"
+    }
+
+    /// Compact count formatter for headers/cards (`1.3M`, `12.8K`) while keeping `0..9,999` exact.
+    static func compactCount(_ count: Int) -> String {
+        let absVal = abs(count)
+        let sign = count < 0 ? "-" : ""
+        if absVal >= 1_000_000 {
+            return "\(sign)\((Double(absVal) / 1_000_000.0).formatted(.number.precision(.fractionLength(0...1))))M"
+        }
+        if absVal >= 10_000 {
+            return "\(sign)\((Double(absVal) / 1_000.0).formatted(.number.precision(.fractionLength(0...1))))K"
+        }
+        return count.formatted()
+    }
+
+    static func compactPlural(_ count: Int, _ singular: String, _ pluralWord: String) -> String {
+        "\(compactCount(count)) \(count == 1 ? singular : pluralWord)"
+    }
+
+    /// Formats finite Ångström measurements and guards against NaN/Infinity.
+    static func finiteAngstrom(_ value: Double, digits: Int = 2) -> String {
+        guard value.isFinite else { return "—" }
+        return "\(value.formatted(.number.precision(.fractionLength(digits)))) Å"
     }
 
     static func fileSize(_ bytes: UInt64) -> String {

@@ -10,6 +10,7 @@ struct BioMoleculeAirlockView: View {
     let activeLabFiles: [LabFileEntryDTO]
     let activeLabRoles: [LabRoleAssignmentDTO]
     let activeLabProvenance: [LabProvenanceRecordDTO]
+    let activeStagedPayload: StagedSciencePayloadDTO?
     let openNotebook: @MainActor (String) -> Void
     @State private var isDropTargeted = false
     @State private var showInlineComposer = false
@@ -20,6 +21,7 @@ struct BioMoleculeAirlockView: View {
     @State private var roleMemberID = ""
     @State private var roleTarget = "contributor"
     @State private var labFilesLimit = 25
+    @State private var labRolesLimit = 12
     @ScaledMetric(relativeTo: .caption) private var draftMinH: CGFloat = 88
     @ScaledMetric(relativeTo: .caption) private var draftMaxH: CGFloat = 168
 
@@ -108,7 +110,7 @@ struct BioMoleculeAirlockView: View {
                 }
             }
 
-            if let staged = store.stagedPayload { xrayReportCard(staged) }
+            if let staged = activeStagedPayload { xrayReportCard(staged) }
         }
         .bioCard(pad: 14, radius: 10, fill: 0.035)
         .cloakAgentDetails(
@@ -132,16 +134,20 @@ struct BioMoleculeAirlockView: View {
         let scan = staged.disclosure?.leakScan
         let scrub = staged.disclosure?.metadataScrubbed
         let passed = staged.readyForReview
+        let cleanFile = ScienceUI.singleLine(staged.fileName, "file")
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(passed ? Color.green : Color.red)
-                    .frame(width: 8, height: 8)
-                Text(verbatim: staged.fileName).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                    .environment(\.layoutDirection, .leftToRight).help(staged.fileName)
-                Spacer(minLength: 8)
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(passed ? Color.green : Color.red)
+                        .frame(width: 8, height: 8)
+                    Text(verbatim: cleanFile).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight).help(cleanFile)
+                }
+                .frame(minWidth: 0, alignment: .leading)
+            } trailing: {
                 Text(verbatim: "\(passed ? "Clear" : "Blocked") · \(ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes))))")
-                    .font(.caption.weight(.medium)).monospacedDigit()
+                    .font(.caption.weight(.medium)).monospacedDigit().fixedSize()
                     .foregroundStyle(passed ? Color.green : Color.red)
             }
 
@@ -217,7 +223,7 @@ struct BioMoleculeAirlockView: View {
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
                 HStack(spacing: 7) {
-                    BrandLogoView(asset: .molecule, size: 17)
+                    BrandLogoView(asset: .molecule, size: 18)
                     Text("Molecule Lab")
                 }
                 .font(.headline).accessibilityAddTraits(.isHeader)
@@ -273,15 +279,17 @@ struct BioMoleculeAirlockView: View {
                     }
                     if !activeLabRoles.isEmpty {
                         AppleSettingsGroup {
-                            ForEach(Array(activeLabRoles.prefix(12).enumerated()), id: \.element.id) { idx, r in
+                            ForEach(Array(activeLabRoles.prefix(labRolesLimit).enumerated()), id: \.element.id) { idx, r in
                                 if idx > 0 { Divider().padding(.leading, 14) }
-                                AppleSettingsRow(r.memberId) {
+                                AppleSettingsRow(ScienceUI.singleLine(r.memberId, "Member")) {
                                     Text(verbatim: ScienceUI.roleLabel(r.role))
                                         .font(.callout)
                                         .foregroundStyle(.secondary)
+                                        .fixedSize()
                                 }
                             }
                         }
+                        BioPagedFooter(total: activeLabRoles.count, limit: $labRolesLimit, step: 12, noun: "members")
                     }
                     HStack(spacing: 8) {
                         Button("Open Notebook") {
@@ -400,18 +408,20 @@ private struct MoleculeFileLineageCard: View {
     @State private var showHistory = false
 
     var body: some View {
-        let displayPath = ScienceUI.nonEmpty(file.path, file.fileId)
-        let badge = file.agentContributionBadge.map { ScienceUI.nonEmpty($0, "") } ?? ""
+        let displayPath = ScienceUI.singleLine(file.path, file.fileId)
+        let badge = file.agentContributionBadge.map { ScienceUI.singleLine($0, "") } ?? ""
         let authorRole = badge.isEmpty ? "Human Author" : badge
         let revCount = provenance?.revisions.count ?? 1
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 Text(verbatim: displayPath)
                     .font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
                     .environment(\.layoutDirection, .leftToRight).help(displayPath)
-                Spacer(minLength: 6)
+                    .frame(minWidth: 0, alignment: .leading)
+            } trailing: {
                 Text(verbatim: "v\(file.version.formatted()) · \(authorRole)")
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    .lineLimit(1).truncationMode(.tail).help("v\(file.version.formatted()) · \(authorRole)")
             }
             ScienceUI.wrappedNote(file.encryptionLabel, color: file.encryptedLocally ? .secondary : .orange)
             AdaptiveSplitRow(spacing: 6, verticalSpacing: 4) {

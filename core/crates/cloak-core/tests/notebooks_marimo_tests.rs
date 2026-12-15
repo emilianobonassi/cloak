@@ -1290,4 +1290,19 @@ fn render_marimo_source_rewrites_top_level_mo_returns_and_respects_identifier_bo
     let plain_rendered = render_marimo_source("No False Positive Mo", &[], &non_mo_cells);
     assert!(!plain_rendered.contains("_cloak_marimo"));
     assert!(plain_rendered.contains("def plain_paths():\n"));
+
+    // 4. Security hardening: MCP cloak_notebook_create cannot forge origin="bio".
+    let mcp_ctx = NotebookMcpContext::default();
+    let created = dispatch_notebook_mcp_tool_with_context(
+        dir.path(),
+        "cloak_notebook_create",
+        &json!({ "title": "MCP Created", "origin": "bio" }),
+        &mcp_ctx,
+    )
+    .unwrap();
+    assert_ne!(
+        created["notebook"]["provenance"]["origin"],
+        json!("bio"),
+        "MCP callers must not be able to forge origin='bio'"
+    );
 }

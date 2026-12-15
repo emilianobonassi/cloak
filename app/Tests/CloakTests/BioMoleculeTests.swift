@@ -584,4 +584,37 @@ struct BioMoleculeAndNotebookFFITests {
         #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "http://127.0.0.1:9999/", port: 51705, isRunning: true) == nil)
         #expect(NotebookLaunchDefaults.validatedLoopbackURL(loopbackURL: "file:///etc/passwd", port: 51705, isRunning: true) == nil)
     }
+
+    @Test("All 4 curated Bio templates create valid single-mo notebooks via FFI and MCP cannot forge origin=bio")
+    func curatedTemplatesAndMcpOriginGuard() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        struct TemplateListRes: Decodable {
+            let templates: [Item]
+            struct Item: Decodable { let id: String }
+        }
+        let catalog: TemplateListRes = try CloakFFI.invoke("notebooks.templates", params: ["dataDir": dir.path])
+        let ids = catalog.templates.map(\.id)
+        #expect(ids == ["bioemu2-mlx", "biodao-portfolio", "bio-ai-evidence", "local-bio-models"])
+
+        struct CreateTplReq: Encodable { let dataDir, templateId: String }
+        struct NBDocOut: Decodable { let documentId: String; let sourcePath: String; let provenance: Prov; struct Prov: Decodable { let origin: String } }
+        for id in ids {
+            let doc: NBDocOut = try CloakFFI.invoke("notebooks.create_from_template", params: CreateTplReq(dataDir: dir.path, templateId: id))
+            let src = try String(contentsOfFile: doc.sourcePath, encoding: .utf8)
+            let importCount = src.components(separatedBy: "import marimo as mo").count - 1
+            #expect(importCount == 1)
+            #expect(doc.provenance.origin == "bio")
+        }
+
+        // Watchdog P2 hardening: MCP cloak_notebook_create must never produce origin == "bio".
+        struct McpReq: Encodable { let dataDir, name: String; let arguments: [String: String] }
+        struct McpOut: Decodable { let notebook: NB; struct NB: Decodable { let provenance: Prov; struct Prov: Decodable { let origin: String } } }
+        let mcpCreated: McpOut = try CloakFFI.invoke(
+            "notebooks.mcp_call",
+            params: McpReq(dataDir: dir.path, name: "cloak_notebook_create", arguments: ["title": "MCP Spoof Check", "origin": "bio"])
+        )
+        #expect(mcpCreated.notebook.provenance.origin != "bio")
+    }
 }

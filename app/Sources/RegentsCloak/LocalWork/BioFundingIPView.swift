@@ -10,6 +10,7 @@ struct BioFundingIPView: View {
     @State private var showContracts = false
     @State private var launchesLimit = 20
     @State private var inspectionsLimit = 20
+    @State private var contractsLimit = 20
 
     private var launches: [BioLaunchListingDTO] { activeSnap?.launches ?? [] }
     private var inspections: [MoleculeTokenizationInspectionDTO] { activeSnap?.tokenization ?? [] }
@@ -30,7 +31,10 @@ struct BioFundingIPView: View {
         return VStack(alignment: .leading, spacing: 8) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Bio Launchpad").font(.headline).accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 8) {
+                        BrandLogoView(asset: .bio, size: 18)
+                        Text("Bio Launchpad").font(.headline).accessibilityAddTraits(.isHeader)
+                    }
                     ScienceUI.wrappedNote("Track upcoming Bio Protocol projects. Participation opens once contracts are verified.")
                 }
             } trailing: {
@@ -63,7 +67,10 @@ struct BioFundingIPView: View {
     private var moleculeTokenizationSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Molecule IP & Tokenization").font(.headline).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 8) {
+                    BrandLogoView(asset: .molecule, size: 18)
+                    Text("Molecule IP & Tokenization").font(.headline).accessibilityAddTraits(.isHeader)
+                }
                 ScienceUI.wrappedNote("Inspect onchain lab records separately from legal patent rights.")
             }
 
@@ -102,16 +109,21 @@ struct BioFundingIPView: View {
 
             if showContracts {
                 Divider()
-                ForEach(Array(contracts.prefix(20).enumerated()), id: \.element.id) { idx, c in
+                ForEach(Array(contracts.prefix(contractsLimit).enumerated()), id: \.element.id) { idx, c in
                     if idx > 0 { Divider().padding(.leading, 14) }
                     let ev = ScienceUI.evidenceStatus(c.evidenceState)
                     AppleSettingsRow(
-                        c.name,
-                        subtitle: c.address
+                        ScienceUI.singleLine(c.name, c.address),
+                        subtitle: c.address,
+                        monospacedSubtitle: true
                     ) {
                         Text(verbatim: "\(ev.title) · Chain \(c.chainId)")
-                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize()
                     }
+                }
+                if contracts.count > contractsLimit {
+                    BioPagedFooter(total: contracts.count, limit: $contractsLimit, step: 20, noun: "contracts")
+                        .padding(.horizontal, 14).padding(.vertical, 8)
                 }
             }
         }
@@ -140,18 +152,19 @@ private struct BioLaunchRow: View {
     let onExternalURL: (URL) -> Void
 
     var body: some View {
-        let title = ScienceUI.nonEmpty(listing.name, listing.launchId)
+        let title = ScienceUI.singleLine(listing.name, listing.launchId)
         let ev = ScienceUI.evidenceStatus(listing.evidenceState, readOnlySuffix: true)
+        let rowSubtitle = ScienceUI.joinedNonEmpty([listing.thesisSummary, listing.fundingStatus])
         AppleSettingsRow(
             title,
-            subtitle: "\(listing.thesisSummary) · \(listing.fundingStatus)"
+            subtitle: rowSubtitle.isEmpty ? nil : rowSubtitle
         ) {
             HStack(spacing: 10) {
                 if let url = URL(string: listing.browserUrl), url.scheme == "https" {
                     AppleBlueLink(title: "Bio", external: true) { onExternalURL(url) }
                 }
                 Button(listing.watched ? "Watching" : "Watch", action: onToggleWatch)
-                    .buttonStyle(.cloakPush).controlSize(.small)
+                    .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
                     .disabled(isBusy)
             }
         }
@@ -184,12 +197,12 @@ private struct TokenizationSplitCard: View {
         let chain = inspection.onchainState
         let legal = inspection.legalRights
         let ev = ScienceUI.evidenceStatus(chain.evidenceState, readOnlySuffix: true)
-        let title = ScienceUI.nonEmpty(inspection.title, inspection.targetId)
+        let title = ScienceUI.singleLine(inspection.title, inspection.targetId)
         AppleSettingsGroup {
             VStack(alignment: .leading, spacing: 0) {
                 AppleSettingsRow(title, subtitle: chain.observedSummary) {
-                    Text(verbatim: "\(chain.contractName) · \(chain.chainName)")
-                        .font(.callout).foregroundStyle(.secondary)
+                    Text(verbatim: ScienceUI.joinedNonEmpty([chain.contractName, chain.chainName]))
+                        .font(.callout).foregroundStyle(.secondary).fixedSize()
                 }
                 Divider().padding(.leading, 14)
                 VStack(alignment: .leading, spacing: 6) {
