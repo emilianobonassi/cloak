@@ -711,14 +711,15 @@ pub struct YukonCheckoutInspectReply {
 }
 
 fn is_reparse_or_symlink(meta: &cap_std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
-    if cap_std::fs::MetadataExt::file_attributes(meta) & 0x400 != 0 {
-        return true;
+    {
+        meta.file_type().is_symlink()
+            || (cap_std::fs::MetadataExt::file_attributes(meta) & 0x400 != 0)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn read_regular_file_in_dir(
