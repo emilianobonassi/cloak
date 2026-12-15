@@ -73,12 +73,13 @@ extension AppDelegate {
         }
     }
     func inspectDoorRequest(_ id: UUID) { settingsSelection.pendingInspectRequestID = id; showAgents() }
-    func openLocalChatWithDraft(_ draft: String, onFailure: (() -> Void)? = nil) {
+    func openLocalChatWithDraft(_ draft: String, attachments: [URL] = [], onFailure: (() -> Void)? = nil) {
         let chat = conversations
         if chat.isOpen {
             pendingDraftTask = nil
             chat.pendingIsolatedDraft = nil
             chat.composeIsolated(draft)
+            if !attachments.isEmpty { chat.attachLocalFiles(attachments) }
             showMain(sphere: .chat)
         } else {
             chat.pendingIsolatedDraft = (draft, onFailure)
@@ -87,6 +88,7 @@ extension AppDelegate {
                 pendingDraftTask = Task { @MainActor [weak self] in
                     defer { self?.pendingDraftTask = nil }
                     await chat.open()
+                    if !attachments.isEmpty && chat.isOpen { chat.attachLocalFiles(attachments) }
                 }
             }
         }

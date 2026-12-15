@@ -8,7 +8,7 @@ import Observation
 import SwiftUI
 
 struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
-    enum SourceKind: String, Sendable { case taskmarket, darkbloom, venice, surplus, openGradient }
+    enum SourceKind: String, Sendable { case taskmarket, poidh, darkbloom, venice, surplus, openGradient }
     enum ReadState: Equatable, Sendable { case unchecked, loaded, unavailable(String) }
     let id: String; let kind: SourceKind; let category, label: String; let address: String?; let stableMicroUsd: UInt64; let nativeWei: String
     let readState: ReadState
@@ -53,8 +53,14 @@ struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
             let s: TMSnapshot? = try? CloakFFI.invoke("taskmarket.snapshot", params: R(dataDir: dataDir))
             return s?.walletStatus?.walletAddress ?? s?.config.wallet.walletAddress
         }.value
+        let poidhAddr: String? = await Task.detached(priority: priority) {
+            struct R: Encodable { let dataDir: String }
+            let s: PoidhWalletStatusDTO? = try? CloakFFI.invoke("poidh.wallet_status", params: R(dataDir: dataDir))
+            return s?.configured == true ? s?.walletAddress : nil
+        }.value
         var found: [(CloakFundedSourceWallet.SourceKind, String, String, String)] = []
         if let tmAddr, !tmAddr.isEmpty { found.append((.taskmarket, "Work", "Taskmarket · Base", tmAddr)) }
+        if let poidhAddr, !poidhAddr.isEmpty { found.append((.poidh, "Work", "POIDH · Base", poidhAddr)) }
         if let v = try? await VeniceWalletKeychain.address(), !v.isEmpty { found.append((.venice, "Cloud", "Venice · Base", v)) }
         if let s = try? await SurplusWalletKeychain.address(), !s.isEmpty { found.append((.surplus, "Cloud", "Surplus · Base", s)) }
         if let og = try? await OpenGradientWalletKeychain.address(), !og.isEmpty { found.append((.openGradient, "Cloud", "OpenGradient · Base", og)) }
@@ -271,6 +277,10 @@ struct SendToPrivateWalletSheet: View {
             }
             await fundedStore.refresh()
             if selectedSourceID.isEmpty, let match = selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first { selectedSourceID = match.id }
+            if initialSourceKind == .poidh {
+                rail = .privacyPoolsV2
+                asset = "ETH"
+            }
             if needsGaslessFallback { useGaslessEthPPv2 = true }
             if guardsReady { _ = try? await shielded.loadEphemeralVaults() }
         }
@@ -386,7 +396,7 @@ struct SendToPrivateWalletSheet: View {
         return frac.isEmpty ? whole : "\(whole).\(frac)"
     }
     nonisolated private static func loadSourceKeyHex(_ kind: CloakFundedSourceWallet.SourceKind) throws -> String? {
-        guard var data: Data = switch kind { case .taskmarket, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() } else { return nil }
+        guard var data: Data = switch kind { case .taskmarket, .poidh, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() } else { return nil }
         defer { Places.zeroize(&data) }
         return "0x" + data.cloakHexString
     }
@@ -404,9 +414,21 @@ struct SendToPrivateWalletSheet: View {
         if !useRelay {
             guard let atomic = parseAtomic(amountText, decimals: selAsset == "ETH" ? 18 : 6) else { errorMessage = "Enter a valid positive \(selAsset) amount."; return }
             do {
-                let r: TMBaseTorTransferReceipt = try await Task.detached(priority: .userInitiated) { struct P: Encodable { let dataDir: String; let chainId: UInt64; let to, asset, amountAtomic, securityProfile, torSocksUnixPath: String; let privateKeyHex: String? }; return try CloakFFI.invoke("taskmarket.base_transfer_tor", params: P(dataDir: dir, chainId: 8453, to: dest, asset: selAsset, amountAtomic: atomic, securityProfile: profile, torSocksUnixPath: torSock, privateKeyHex: keyHex)) }.value
+                let txHash: String
+                if src.kind == .poidh {
+                    guard selAsset == "ETH" else { errorMessage = "POIDH Work Wallet holds native ETH — select Base ETH to deposit into Private Funds."; return }
+                    struct PoidhShieldReq: Encodable { let dataDir, to, amountWei, securityProfile, torSocksProxy: String; let offlineSessionEnforced: Bool }
+                    struct PoidhShieldResp: Decodable { let txHash: String }
+                    let r: PoidhShieldResp = try await Task.detached(priority: .userInitiated) {
+                        try CloakFFI.invoke("poidh.shield_step1_transfer_tor", params: PoidhShieldReq(dataDir: dir, to: dest, amountWei: atomic, securityProfile: profile, torSocksProxy: torSock, offlineSessionEnforced: false))
+                    }.value
+                    txHash = r.txHash
+                } else {
+                    let r: TMBaseTorTransferReceipt = try await Task.detached(priority: .userInitiated) { struct P: Encodable { let dataDir: String; let chainId: UInt64; let to, asset, amountAtomic, securityProfile, torSocksUnixPath: String; let privateKeyHex: String? }; return try CloakFFI.invoke("taskmarket.base_transfer_tor", params: P(dataDir: dir, chainId: 8453, to: dest, asset: selAsset, amountAtomic: atomic, securityProfile: profile, torSocksUnixPath: torSock, privateKeyHex: keyHex)) }.value
+                    txHash = r.txHash
+                }
                 let cleanAmt = ShieldedPoolAdvisor.snapToCleanBucket(amountDecimal: amountText, tokenSymbol: selAsset, snapshot: activePoolSnap)?.suggestedAmount ?? amountText
-                step1TxRef = r.txHash; completedShield = .init(rail: .privacyPoolsV2, network: .base, symbol: selAsset, amount: cleanAmt)
+                step1TxRef = txHash; completedShield = .init(rail: .privacyPoolsV2, network: .base, symbol: selAsset, amount: cleanAmt)
                 statusMessage = "Step 1 complete (public transfer of \(amountText) Base \(selAsset) over Tor — NOT private yet). Finish Step 2 below to shield into clean bucket \(cleanAmt) \(selAsset)."; await fundedStore.refresh()
             } catch { errorMessage = error.localizedDescription }
         } else {
@@ -463,7 +485,7 @@ struct FundedWorkCloudWalletsSection: View {
                 }
             }
         } header: { HStack { Text("Deposit from Work & Cloud Wallets"); Spacer(); if !store.fundedSources.isEmpty && !store.isScanning { Button("Refresh") { Task { await store.refresh() } }.buttonStyle(.borderless).font(.caption) } } }
-        footer: { Text("Funded Work (Taskmarket, Darkbloom) and Cloud (Venice, Surplus, OpenGradient) wallets can be deposited into Privacy Pools v2 or RAILGUN over Tor (Step 1: public transfer to staging 0x → Step 2: shield into pool — required for privacy).") }
+        footer: { Text("Funded Work (Taskmarket, POIDH, Darkbloom) and Cloud (Venice, Surplus, OpenGradient) wallets can be deposited into Privacy Pools v2 or RAILGUN over Tor (Step 1: public transfer to staging 0x → Step 2: shield into pool — required for privacy).") }
         .task { if store.lastCheckedAt == nil { await store.refresh() } }
         .sheet(item: Binding(get: { depositSource.map { IdentKind(kind: $0) } }, set: { depositSource = $0?.kind })) { SendToPrivateWalletSheet(initialSourceKind: $0.kind) }
     }

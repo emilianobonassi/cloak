@@ -5,21 +5,36 @@ import Observation
 
 public enum PoidhRead: Hashable, Sendable {
     case recent
+    case more(cursor: String)
     case detail(PoidhID)
 
     public var url: URL {
         switch self {
-        case .recent: URL(string: "https://poidh.xyz/bounties/data?limit=100")!
-        case .detail(let id): id.url.appending(path: "data")
+        case .recent:
+            URL(string: "https://poidh.xyz/bounties/data?limit=100")!
+        case .more(let cursor):
+            var comps = URLComponents(string: "https://poidh.xyz/bounties/data")!
+            comps.queryItems = [
+                URLQueryItem(name: "limit", value: "100"),
+                URLQueryItem(name: "cursor", value: cursor),
+            ]
+            return comps.url ?? URL(string: "https://poidh.xyz/bounties/data?limit=100")!
+        case .detail(let id):
+            id.url.appending(path: "data")
         }
     }
 
     public var label: String {
-        switch self { case .recent: "Recent bounties"; case .detail(let id): id.label }
+        switch self {
+        case .recent: "Open bounties"
+        case .more: "More bounties"
+        case .detail(let id): id.label
+        }
     }
 
     public enum Response: Sendable {
         case recent(PoidhPage)
+        case more(PoidhPage)
         case detail(PoidhBounty)
     }
 
@@ -46,6 +61,8 @@ public enum PoidhRead: Hashable, Sendable {
         switch self {
         case .recent:
             return .recent(try decoder.decode(PoidhPage.self, from: data))
+        case .more:
+            return .more(try decoder.decode(PoidhPage.self, from: data))
         case .detail(let id):
             let row = try decoder.decode(PoidhBounty.Record.self, from: data)
             return .detail(try PoidhBounty(row, expected: id))
@@ -55,6 +72,7 @@ public enum PoidhRead: Hashable, Sendable {
 
 public struct PoidhPage: Decodable, Sendable {
     public var rows: [PoidhBounty] = []
+    public var nextCursor: String?
     public let received: Date
     private var historical = 0, unsupported = 0, invalid = 0
     public var exclusions: String {
@@ -64,12 +82,19 @@ public struct PoidhPage: Decodable, Sendable {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
-    public init(received: Date = .now) { self.received = received }
+    public init(received: Date = .now, nextCursor: String? = nil) {
+        self.received = received
+        self.nextCursor = nextCursor
+    }
 
-    private enum CodingKeys: CodingKey { case items, url }
+    private enum CodingKeys: CodingKey { case items, nextCursor, url }
     public init(from decoder: Decoder) throws {
         self.received = .now
-        var items = try decoder.container(keyedBy: CodingKeys.self).nestedUnkeyedContainer(forKey: .items)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.nextCursor = (rawCursor?.isEmpty == false) ? rawCursor : nil
+        var items = try container.nestedUnkeyedContainer(forKey: .items)
         var seen = Set<PoidhID>()
         // One bad record must not hide its neighbors. Discard both copies of a duplicate.
         while !items.isAtEnd {
@@ -148,8 +173,10 @@ public final class PoidhStore {
     public typealias TxPreparer = @Sendable (PoidhPrepareTxParams) async throws -> PoidhOpRecordDTO
     public typealias TxExecutor = @Sendable (PoidhExecuteTxParams) async throws -> PoidhOpRecordDTO
     public typealias LiveAuthContextProvider = @MainActor () -> PoidhLiveAuthContext
+    public typealias NotificationHandler = @MainActor (_ id: String, _ title: String, _ body: String, _ target: String?) -> Void
 
     @ObservationIgnored public var liveContextProvider: LiveAuthContextProvider?
+    @ObservationIgnored public var onNotifyEvent: NotificationHandler?
     public private(set) var page: PoidhPage?
     public var failure: (read: PoidhRead, reason: PoidhError)?
     public private(set) var pending: PoidhPendingRead?
@@ -161,6 +188,9 @@ public final class PoidhStore {
         }
     }
     public var network: PoidhID.Network? { didSet { if network != oldValue { failure = nil } } }
+    public var sortOrder: PoidhSortOrder = .featured
+    public var kindFilter: PoidhKindFilter = .all
+    public var albumFilter: String?
     // A cached feed omits issuer corrections and can lag behind a cancellation.
     // Only an explicit detail read replaces an individual snapshot.
     private var details: [PoidhID: Result<PoidhBounty, PoidhError>] = [:]
@@ -209,6 +239,21 @@ public final class PoidhStore {
     public private(set) var loadingClaimsIDs: Set<PoidhID> = []
     public private(set) var drafts: [PoidhLocalDraftDTO] = []
     public var txError: String?
+
+    // Wave A-C: Safe media cache, Chainlink ETH/USD quotes, user-owned IPFS pinning, My POIDH account, Watchtower
+    public private(set) var claimMedia: [String: PoidhClaimMediaDTO] = [:]
+    public private(set) var loadingMediaURIs: Set<String> = []
+    public private(set) var mediaErrors: [String: String] = [:]
+    public private(set) var ethUsdRates: [PoidhID.Network: PoidhEthUsdQuoteDTO] = [:]
+    public private(set) var pinningStatus: PoidhPinningStatusDTO?
+    public private(set) var pinningProof = false
+    public private(set) var pinnedArtifact: PoidhPinnedClaimArtifactDTO?
+    public var pinningError: String?
+    public private(set) var accountActivity: PoidhAccountActivityDTO?
+    public private(set) var loadingAccount = false
+    public var accountError: String?
+    public var inspectedAccountAddress = ""
+
     private var verifyTokens: [PoidhID: UUID] = [:]
     private var withdrawalToken: UUID?
     private var proofToken: UUID?
@@ -216,36 +261,119 @@ public final class PoidhStore {
     private var claimsTokens: [PoidhID: UUID] = [:]
     @ObservationIgnored private var claimsTasks: [PoidhID: Task<Void, Never>] = [:]
     private var prepareToken: UUID?
+    private var pinToken: UUID?
+    private var accountToken: UUID?
+    private var mediaGeneration: UInt64 = 0
+    private var claimMediaOrder: [String] = []
+    private var loadingPriceNetworks: Set<PoidhID.Network> = []
+    private var userCancelledInitialLoad = false
+    private var loadedDataDir: String?
+    @ObservationIgnored private var watchtowerTask: Task<Void, Never>?
+    @ObservationIgnored private var notifiedEventIDs: Set<String> = []
+
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
     public func applyBreakUIFixture(
-        page: PoidhPage?, pin: PoidhID?, focus: PoidhID?,
-        withdrawalError: String?, proofError: String?
+        page: PoidhPage?,
+        pin: PoidhID?,
+        focus: PoidhID?,
+        withdrawalError: String?,
+        proofError: String?,
+        walletStatus: PoidhWalletStatusDTO? = nil,
+        walletBalances: [PoidhID.Network: PoidhChainBalanceDTO] = [:],
+        ops: [PoidhOpRecordDTO] = [],
+        drafts: [PoidhLocalDraftDTO] = [],
+        claimPages: [PoidhID: PoidhClaimsPageState] = [:],
+        verifications: [PoidhID: PoidhChainVerificationDTO] = [:],
+        ethUsdRates: [PoidhID.Network: PoidhEthUsdQuoteDTO] = [:],
+        pinningStatus: PoidhPinningStatusDTO? = nil,
+        accountActivity: PoidhAccountActivityDTO? = nil,
+        mediaErrors: [String: String] = [:]
     ) {
         isBreakUIFixture = true
-        self.page = page; self.pin = pin; self.focus = focus
-        self.withdrawalError = withdrawalError; self.proofError = proofError
+        self.page = page
+        self.pin = pin
+        self.focus = focus
+        self.withdrawalError = withdrawalError
+        self.proofError = proofError
+        self.walletStatus = walletStatus
+        self.walletBalances = walletBalances
+        self.ops = ops
+        self.drafts = drafts
+        self.claimPages = claimPages
+        self.verifications = verifications
+        self.ethUsdRates = ethUsdRates
+        self.pinningStatus = pinningStatus
+        self.accountActivity = accountActivity
+        self.mediaErrors = mediaErrors
     }
     #endif
 
     public init(saves: PoidhSaveSession = .init()) { self.saves = saves }
 
+    deinit {
+        watchtowerTask?.cancel()
+    }
+
+    public var primaryEthUsdRate: Double? {
+        ethUsdRates[.base]?.priceUsd
+            ?? ethUsdRates[.ethereum]?.priceUsd
+            ?? ethUsdRates[.arbitrum]?.priceUsd
+    }
+
+    public var availableAlbums: [String] {
+        let albums = Set((page?.rows ?? []).compactMap(\.album))
+        return albums.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    public var pendingAgentProposals: [PoidhOpRecordDTO] {
+        ops.filter { $0.status == .prepared && ($0.proposedBy?.isEmpty == false) }
+    }
+
+    public var totalWithdrawableCount: Int {
+        walletBalances.values.filter(\.hasWithdrawable).count
+    }
+
     public func start(_ read: PoidhRead) {
+        if case .recent = read { userCancelledInitialLoad = false }
         removedPin = nil
         pending = PoidhPendingRead(read: read)
     }
 
-    public func cancel() { pending = nil }
+    public func cancel() {
+        if case .recent = pending?.read, page == nil {
+            userCancelledInitialLoad = true
+        }
+        pending = nil
+    }
+
+    public func autoLoadIfNeeded() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        guard connection.canRead, !userCancelledInitialLoad, page == nil, pending == nil, failure == nil, !isLink else {
+            return
+        }
+        start(.recent)
+    }
 
     public func connect(_ next: WorkReadConnection) {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
         guard connection != next else { return }
+        let wasReadable = connection.canRead
         connection = next
         pending = nil
-        if next == .hidden { clearProof() }
+        if next.canRead && !wasReadable {
+            mediaErrors.removeAll()
+        }
+        if next == .hidden {
+            clearProof()
+            stopWatchtower()
+        }
         if !next.canRead {
+            stopWatchtower()
             verifyTokens.removeAll()
             verifyingIDs.removeAll()
             withdrawalToken = nil
@@ -255,6 +383,13 @@ public final class PoidhStore {
             cancelAllClaimsLoads()
             prepareToken = nil
             preparingTx = false
+            pinToken = nil
+            pinningProof = false
+            accountToken = nil
+            loadingAccount = false
+            mediaGeneration &+= 1
+            loadingMediaURIs.removeAll()
+            loadingPriceNetworks.removeAll()
             reconcilingOpIDs.removeAll()
         }
         activeSession?.invalidateAndCancel()
@@ -300,10 +435,64 @@ public final class PoidhStore {
         do { return .success(try PoidhID(link: search)) }
         catch { return .failure(error) }
     }
+
     public var results: [PoidhBounty] {
         let text = search
-        return page?.rows.filter { (network == nil || $0.id.network == network) && $0.matches(text) } ?? []
+        let filtered = (page?.rows ?? []).filter { b in
+            if let network, b.id.network != network { return false }
+            switch kindFilter {
+            case .all: break
+            case .solo: if b.multiplayer { return false }
+            case .openPool: if !b.multiplayer { return false }
+            case .voting: if b.stage != .voting { return false }
+            }
+            if let albumFilter, b.album?.caseInsensitiveCompare(albumFilter) != .orderedSame {
+                return false
+            }
+            return b.matches(text)
+        }
+        switch sortOrder {
+        case .featured:
+            return filtered
+        case .highestReward:
+            return filtered.sorted { a, b in
+                let aUsd = PoidhMoney.usdValue(amountWei: a.amountWei, indexedPriceUsd: a.priceUsd, ethUsdRate: ethUsdRates[a.id.network]?.priceUsd) ?? 0
+                let bUsd = PoidhMoney.usdValue(amountWei: b.amountWei, indexedPriceUsd: b.priceUsd, ethUsdRate: ethUsdRates[b.id.network]?.priceUsd) ?? 0
+                if aUsd != bUsd { return aUsd > bUsd }
+                let aEth = PoidhMoney.ethDouble(fromWei: a.amountWei) ?? 0
+                let bEth = PoidhMoney.ethDouble(fromWei: b.amountWei) ?? 0
+                if aEth != bEth { return aEth > bEth }
+                return a.id.number > b.id.number
+            }
+        case .newest:
+            return filtered.sorted { a, b in
+                let at = a.createdAt?.timeIntervalSince1970 ?? 0
+                let bt = b.createdAt?.timeIntervalSince1970 ?? 0
+                if at != bt { return at > bt }
+                return a.id.number > b.id.number
+            }
+        case .votingSoon:
+            return filtered.sorted { a, b in
+                let av = a.stage == .voting
+                let bv = b.stage == .voting
+                if av != bv { return av }
+                let ad = a.voteDeadline?.timeIntervalSince1970 ?? .greatestFiniteMagnitude
+                let bd = b.voteDeadline?.timeIntervalSince1970 ?? .greatestFiniteMagnitude
+                if ad != bd { return ad < bd }
+                return a.id.number > b.id.number
+            }
+        case .zeroClaims:
+            return filtered.sorted { a, b in
+                let aEmpty = !(a.hasClaims || (a.claimCount ?? 0) > 0)
+                let bEmpty = !(b.hasClaims || (b.claimCount ?? 0) > 0)
+                if aEmpty != bEmpty { return aEmpty }
+                let aEth = PoidhMoney.ethDouble(fromWei: a.amountWei) ?? 0
+                let bEth = PoidhMoney.ethDouble(fromWei: b.amountWei) ?? 0
+                return aEth > bEth
+            }
+        }
     }
+
     public var pinned: PoidhBounty? { page?.rows.first { $0.id == pin } }
     public var pinHiddenByFilter: Bool {
         guard let pin, pinned != nil else { return false }
@@ -350,6 +539,20 @@ public final class PoidhStore {
                 for row in page?.rows ?? [] { invalidateChecks(for: row.id) }
                 page = recent
                 if let current = focus, !recent.rows.contains(where: { $0.id == current }) { focus = nil }
+            case .more(let extra):
+                if var existing = page {
+                    var seen = Set(existing.rows.map(\.id))
+                    for var row in extra.rows {
+                        if seen.insert(row.id).inserted {
+                            if case .success(let cached) = details[row.id] { row = cached }
+                            existing.rows.append(row)
+                        }
+                    }
+                    existing.nextCursor = extra.nextCursor
+                    page = existing
+                } else {
+                    page = extra
+                }
             case .detail(let bounty):
                 details[bounty.id] = .success(bounty)
                 invalidateChecks(for: bounty.id)
@@ -393,6 +596,35 @@ public final class PoidhStore {
         if pending == item { pending = nil }
     }
 
+    /// Zero click-tax hydration when opening a bounty: loads detail first (preventing
+    /// `invalidateChecks` race), then runs live on-chain verification, claims, and ETH/USD price.
+    public func autoHydrate(_ bounty: PoidhBounty, policy: PoidhPolicyContext) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        guard connection.canRead, policy.allowsEgress else { return }
+        if ethUsdRates[bounty.id.network] == nil {
+            Task { await self.refreshEthUsdPrice(network: bounty.id.network, policy: policy) }
+        }
+        if bounty.claimCount == nil && !bounty.detailUnavailable {
+            if pending == nil {
+                start(.detail(bounty.id))
+            }
+            return
+        }
+        async let verifyTask: Void = {
+            if self.verifications[bounty.id] == nil && !self.verifyingIDs.contains(bounty.id) {
+                await self.verifyOnChain(bounty, policy: policy)
+            }
+        }()
+        async let claimsTask: Void = {
+            if self.claimPages[bounty.id] == nil && !self.loadingClaimsIDs.contains(bounty.id) {
+                await self.loadOnChainClaims(for: bounty.id, policy: policy)
+            }
+        }()
+        _ = await (verifyTask, claimsTask)
+    }
+
     private static func ffiErrorMessage(_ error: Error) -> String {
         (error as? CloakFFIError)?.message ?? error.localizedDescription
     }
@@ -430,6 +662,117 @@ public final class PoidhStore {
         if verifyTokens[bounty.id] == token { verifyingIDs.remove(bounty.id) }
     }
 
+    public func refreshEthUsdPrice(network: PoidhID.Network = .base, policy: PoidhPolicyContext) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        guard connection.canRead, policy.allowsEgress, !loadingPriceNetworks.contains(network) else { return }
+        loadingPriceNetworks.insert(network)
+        defer { loadingPriceNetworks.remove(network) }
+        struct Req: Encodable, Sendable {
+            let network, securityProfile: String
+            let offlineSessionEnforced, preferTor: Bool
+            let torSocksProxy: String?
+        }
+        let req = Req(
+            network: network.rpcKey,
+            securityProfile: policy.securityProfile.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            torSocksProxy: policy.torSocksProxy
+        )
+        if let quote: PoidhEthUsdQuoteDTO = try? await CloakFFI.invokeDetached("poidh.eth_usd_price", params: req),
+           connection.canRead
+        {
+            ethUsdRates[network] = quote
+        }
+    }
+
+    public func loadClaimMedia(uri: String, policy: PoidhPolicyContext) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        let clean = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, connection.canRead, policy.allowsEgress else { return }
+        guard claimMedia[clean] == nil, !loadingMediaURIs.contains(clean), mediaErrors[clean] == nil else { return }
+        let gen = mediaGeneration
+        loadingMediaURIs.insert(clean)
+        defer { loadingMediaURIs.remove(clean) }
+
+        struct Req: Encodable, Sendable {
+            let uri, securityProfile: String
+            let offlineSessionEnforced, preferTor: Bool
+            let torSocksProxy: String?
+        }
+        let req = Req(
+            uri: clean,
+            securityProfile: policy.securityProfile.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            torSocksProxy: policy.torSocksProxy
+        )
+        do {
+            let media: PoidhClaimMediaDTO = try await CloakFFI.invokeDetached("poidh.fetch_media", params: req)
+            guard gen == mediaGeneration, connection.canRead else { return }
+            if claimMedia[clean] == nil {
+                while claimMedia.count >= 48, let oldest = claimMediaOrder.first {
+                    claimMediaOrder.removeFirst()
+                    claimMedia.removeValue(forKey: oldest)
+                }
+                claimMediaOrder.append(clean)
+            }
+            claimMedia[clean] = media
+        } catch {
+            guard gen == mediaGeneration, connection.canRead else { return }
+            mediaErrors[clean] = Self.ffiErrorMessage(error)
+        }
+    }
+
+    public func retryClaimMedia(uri: String, policy: PoidhPolicyContext) async {
+        let clean = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        mediaErrors[clean] = nil
+        await loadClaimMedia(uri: clean, policy: policy)
+    }
+
+    public func loadAccountActivity(address: String, policy: PoidhPolicyContext) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        let clean = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard connection.canRead, policy.allowsEgress, !clean.isEmpty else { return }
+        let token = UUID()
+        accountToken = token
+        loadingAccount = true
+        accountError = nil
+        defer {
+            if accountToken == token { loadingAccount = false }
+        }
+        struct Req: Encodable, Sendable {
+            let address, securityProfile: String
+            let offlineSessionEnforced, preferTor: Bool
+            let torSocksProxy: String?
+        }
+        struct Wrapper: Decodable, Sendable {
+            let account: PoidhAccountActivityDTO
+            let verifiedViaTor: Bool
+        }
+        let req = Req(
+            address: clean,
+            securityProfile: policy.securityProfile.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            torSocksProxy: policy.torSocksProxy
+        )
+        do {
+            let res: Wrapper = try await CloakFFI.invokeDetached("poidh.fetch_account", params: req)
+            guard accountToken == token, connection.canRead else { return }
+            accountActivity = res.account
+        } catch {
+            guard accountToken == token else { return }
+            accountError = Self.ffiErrorMessage(error)
+        }
+    }
+
     public func checkPendingWithdrawals(network: PoidhID.Network, address: String, policy: PoidhPolicyContext) async {
         guard connection.canRead else { return }
         let token = UUID()
@@ -464,6 +807,8 @@ public final class PoidhStore {
         proofReview = nil
         proofBountyID = nil
         proofError = nil
+        pinnedArtifact = nil
+        pinningError = nil
     }
 
     public func preflightProofFile(
@@ -539,20 +884,171 @@ public final class PoidhStore {
         }
     }
 
+    public func refreshPinningStatus(policy: PoidhPolicyContext) async {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        if let st: PoidhPinningStatusDTO = try? await CloakFFI.invokeDetached("poidh.pinning_status", params: DirReq(dataDir: policy.dataDir)) {
+            pinningStatus = st
+        }
+    }
+
+    @discardableResult
+    public func savePinningConfig(provider: String, jwt: String?, kuboURL: String?, policy: PoidhPolicyContext) async -> Bool {
+        pinningError = nil
+        struct Req: Encodable, Sendable {
+            let dataDir, jwt, kuboUrl: String?
+            let provider: String
+        }
+        do {
+            pinningStatus = try await CloakFFI.invokeDetached(
+                "poidh.pinning_save",
+                params: Req(dataDir: policy.dataDir, jwt: jwt, kuboUrl: kuboURL, provider: provider)
+            )
+            return true
+        } catch {
+            pinningError = Self.ffiErrorMessage(error)
+            return false
+        }
+    }
+
+    public func clearPinningConfig(policy: PoidhPolicyContext) async {
+        pinningError = nil
+        do {
+            pinningStatus = try await CloakFFI.invokeDetached("poidh.pinning_clear", params: DirReq(dataDir: policy.dataDir))
+        } catch {
+            pinningError = Self.ffiErrorMessage(error)
+        }
+    }
+
+    @discardableResult
+    public func pinReviewedProof(
+        sourcePath: String,
+        reviewedSha256: String?,
+        claimName: String,
+        claimDescription: String,
+        policy: PoidhPolicyContext
+    ) async -> PoidhPinnedClaimArtifactDTO? {
+        guard !pinningProof else { return nil }
+        let token = UUID()
+        pinToken = token
+        pinningProof = true
+        pinningError = nil
+        pinnedArtifact = nil
+        defer {
+            if pinToken == token { pinningProof = false }
+        }
+        let probeText = String("\(claimName)\n\(claimDescription)".prefix(8_000))
+        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
+            let mem = policy.useMemory ? LocalMemoryStore().load(syncHermes: policy.syncHermesMemory) : .init()
+            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                probeText: probeText,
+                userMarkdown: mem.user,
+                memoryMarkdown: mem.memory,
+                projectName: policy.projectName,
+                projectNotes: policy.projectNotes,
+                folders: policy.approvedFolders
+            )
+        }.value
+        guard pinToken == token else { return nil }
+        struct Req: Encodable, Sendable {
+            let dataDir, reviewedSha256, torSocksProxy: String?
+            let filePath, claimName, claimDescription, securityProfile: String
+            let offlineSessionEnforced, preferTor: Bool
+            let privateTerms: [String]
+            let privateCorpus: [[String]]
+        }
+        let req = Req(
+            dataDir: policy.dataDir,
+            reviewedSha256: reviewedSha256,
+            torSocksProxy: policy.torSocksProxy,
+            filePath: sourcePath,
+            claimName: claimName,
+            claimDescription: claimDescription,
+            securityProfile: policy.securityProfile.rawValue,
+            offlineSessionEnforced: policy.offlineSessionEnforced,
+            preferTor: policy.preferTor,
+            privateTerms: policy.privateTerms,
+            privateCorpus: corpus
+        )
+        do {
+            let artifact: PoidhPinnedClaimArtifactDTO = try await CloakFFI.invokeDetached("poidh.pin_proof", params: req)
+            guard pinToken == token else { return nil }
+            pinnedArtifact = artifact
+            return artifact
+        } catch {
+            guard pinToken == token else { return nil }
+            pinningError = Self.ffiErrorMessage(error)
+            return nil
+        }
+    }
+
+    /// Exports a `0600` EXIF-scrubbed copy to a unique temporary file (verified against
+    /// `reviewedSha256`) so Local Vision chat never attaches un-scrubbed EXIF/GPS metadata.
+    public func exportScrubbedTempCopy(
+        for bounty: PoidhBounty,
+        sourcePath: String,
+        policy: PoidhPolicyContext
+    ) async -> URL? {
+        guard proofBountyID == bounty.id,
+              proofReview?.sourcePath == sourcePath,
+              let review = proofReview?.report,
+              review.ready else { return nil }
+        let ext = URL(fileURLWithPath: review.fileName).pathExtension
+        let suffix = ext.isEmpty ? "png" : ext
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloak-poidh-vision-\(UUID().uuidString).\(suffix)")
+        struct Params: Encodable, Sendable {
+            let dataDir, exportPath, reviewedSha256: String?
+            let filePath: String
+            let privateTerms: [String]
+            let privateCorpus: [[String]]
+        }
+        let params = Params(
+            dataDir: policy.dataDir,
+            exportPath: dest.path,
+            reviewedSha256: review.originalSha256,
+            filePath: sourcePath,
+            privateTerms: policy.privateTerms,
+            privateCorpus: []
+        )
+        guard let resp: PoidhProofPreflightResponseDTO = try? await CloakFFI.invokeDetached("poidh.preflight_proof", params: params),
+              let exported = resp.fileReport?.exportedPath else {
+            return nil
+        }
+        return URL(fileURLWithPath: exported)
+    }
+
     private struct DirReq: Encodable, Sendable { let dataDir: String? }
 
     public func refreshWalletStatus(policy: PoidhPolicyContext) async {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
+        if loadedDataDir != policy.dataDir {
+            loadedDataDir = policy.dataDir
+            walletBalances = [:]
+            accountActivity = nil
+            accountError = nil
+            inspectedAccountAddress = ""
+            withdrawalCheck = nil
+            withdrawalError = nil
+            pinnedArtifact = nil
+            pinningError = nil
+            clearPreparedTransaction()
+        }
         do {
             walletStatus = try await CloakFFI.invokeDetached("poidh.wallet_status", params: DirReq(dataDir: policy.dataDir))
             walletError = nil
         } catch {
             walletError = Self.ffiErrorMessage(error)
         }
+        await refreshPinningStatus(policy: policy)
         await refreshOps(policy: policy)
         await refreshDrafts(policy: policy)
+        if let addr = walletStatus?.walletAddress, inspectedAccountAddress.isEmpty {
+            inspectedAccountAddress = addr
+        }
     }
 
     public func createWallet(policy: PoidhPolicyContext) async {
@@ -562,6 +1058,9 @@ public final class PoidhStore {
         defer { loadingWallet = false }
         do {
             walletStatus = try await CloakFFI.invokeDetached("poidh.wallet_create", params: DirReq(dataDir: policy.dataDir))
+            if let addr = walletStatus?.walletAddress, inspectedAccountAddress.isEmpty {
+                inspectedAccountAddress = addr
+            }
         } catch {
             walletError = Self.ffiErrorMessage(error)
         }
@@ -595,6 +1094,14 @@ public final class PoidhStore {
             let bal: PoidhChainBalanceDTO = try await CloakFFI.invokeDetached("poidh.wallet_balance", params: req)
             guard balanceTokens[network] == token else { return }
             walletBalances[network] = bal
+            if bal.hasWithdrawable {
+                emitNotificationOnce(
+                    id: "poidh-withdrawable-\(network.slug)-\(bal.pendingWithdrawalWei)",
+                    title: "POIDH Payout Ready to Withdraw",
+                    body: "\(bal.pendingWithdrawalEth) is waiting in pendingWithdrawals on \(network.name).",
+                    target: "wallet"
+                )
+            }
         } catch {
             guard balanceTokens[network] == token else { return }
             walletError = Self.ffiErrorMessage(error)
@@ -603,7 +1110,34 @@ public final class PoidhStore {
 
     public func refreshOps(policy: PoidhPolicyContext) async {
         do {
-            ops = try await CloakFFI.invokeDetached("poidh.list_ops", params: DirReq(dataDir: policy.dataDir))
+            let loaded: [PoidhOpRecordDTO] = try await CloakFFI.invokeDetached("poidh.list_ops", params: DirReq(dataDir: policy.dataDir))
+            ops = loaded
+            for prop in pendingAgentProposals where !prop.isExpired {
+                emitNotificationOnce(
+                    id: "poidh-proposal-\(prop.opId)",
+                    title: "POIDH Agent Proposal Ready",
+                    body: "\(prop.proposedBy ?? "Agent") proposed \(prop.actionLabel) on \(prop.network.capitalized). Review & approve with Touch ID.",
+                    target: "proposal:\(prop.opId)"
+                )
+            }
+        } catch {
+            txError = Self.ffiErrorMessage(error)
+        }
+    }
+
+    public func stageExistingPreparedOp(_ op: PoidhOpRecordDTO) {
+        prepareToken = nil
+        preparingTx = false
+        txError = nil
+        preparedOp = op
+    }
+
+    public func dismissPreparedOp(_ opID: String, policy: PoidhPolicyContext) async {
+        struct Req: Encodable, Sendable { let dataDir: String?; let opId: String }
+        do {
+            let _: Bool = try await CloakFFI.invokeDetached("poidh.dismiss_op", params: Req(dataDir: policy.dataDir, opId: opID))
+            if preparedOp?.opId == opID { preparedOp = nil }
+            ops.removeAll { $0.opId == opID }
         } catch {
             txError = Self.ffiErrorMessage(error)
         }
@@ -782,6 +1316,9 @@ public final class PoidhStore {
             let updated = try await runExecute(req)
             upsertOp(updated)
             preparedOp = nil
+            if updated.status.needsReconciliation, let provider = liveContextProvider {
+                startWatchtower(policyProvider: provider)
+            }
             return updated
         } catch {
             txError = Self.ffiErrorMessage(error)
@@ -797,6 +1334,7 @@ public final class PoidhStore {
         reconcilingOpIDs.insert(opID)
         defer { reconcilingOpIDs.remove(opID) }
 
+        let previousStatus = ops.first(where: { $0.opId == opID })?.status
         struct Req: Encodable, Sendable {
             let opId, securityProfile: String
             let dataDir, torSocksProxy: String?
@@ -813,6 +1351,23 @@ public final class PoidhStore {
         do {
             let updated: PoidhOpRecordDTO = try await CloakFFI.invokeDetached("poidh.reconcile_op", params: req)
             upsertOp(updated)
+            if previousStatus != updated.status {
+                if updated.status == .confirmed {
+                    emitNotificationOnce(
+                        id: "poidh-confirmed-\(updated.opId)",
+                        title: "POIDH Transaction Confirmed",
+                        body: "\(updated.actionLabel) confirmed on \(updated.network.capitalized).",
+                        target: updated.canonicalBountyUrl ?? "wallet"
+                    )
+                } else if updated.status == .reverted {
+                    emitNotificationOnce(
+                        id: "poidh-reverted-\(updated.opId)",
+                        title: "POIDH Transaction Reverted",
+                        body: "\(updated.actionLabel) reverted on \(updated.network.capitalized).",
+                        target: "wallet"
+                    )
+                }
+            }
             if updated.status == .confirmed,
                let net = PoidhID.Network.allCases.first(where: { $0.rpcKey == updated.network.lowercased() })
             {
@@ -821,6 +1376,65 @@ public final class PoidhStore {
         } catch {
             txError = Self.ffiErrorMessage(error)
         }
+    }
+
+    /// Background watchtower: reconciles in-flight ops with backoff (5s -> 15s -> 45s) and checks urgent votes.
+    /// Strictly bounded to a single Task and stopped immediately when hidden or offline.
+    public func startWatchtower(policyProvider: @escaping LiveAuthContextProvider) {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
+        stopWatchtower()
+        guard connection.canRead else { return }
+        watchtowerTask = Task { @MainActor [weak self] in
+            var delaySeconds: UInt64 = 5
+            while !Task.isCancelled {
+                guard let self, self.connection.canRead else { return }
+                let live = policyProvider()
+                guard live.connection.canRead, live.policy.allowsEgress else { return }
+                let inflight = self.ops.filter { $0.status.needsReconciliation }
+                if !inflight.isEmpty {
+                    for op in inflight.prefix(4) {
+                        guard !Task.isCancelled, self.connection.canRead else { return }
+                        await self.reconcileOp(op.opId, policy: live.policy)
+                    }
+                    delaySeconds = min(delaySeconds == 5 ? 15 : 45, 45)
+                } else {
+                    // Check for urgent active votes (<2h remaining) on visible bounties
+                    let now = Date.now
+                    for b in (self.page?.rows ?? []) where b.stage == .voting {
+                        if let dl = b.voteDeadline, dl > now, dl.timeIntervalSince(now) <= 7_200 {
+                            self.emitNotificationOnce(
+                                id: "poidh-vote-soon-\(b.id.network.slug)-\(b.id.number)",
+                                title: "POIDH Vote Ending Soon",
+                                body: "\(b.id.label) (\(b.displayTitle)) vote ends \(dl.formatted(date: .omitted, time: .shortened)).",
+                                target: b.id.url.absoluteString
+                            )
+                        }
+                    }
+                    delaySeconds = 45
+                }
+                do {
+                    try await Task.sleep(for: .seconds(delaySeconds))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    public func stopWatchtower() {
+        watchtowerTask?.cancel()
+        watchtowerTask = nil
+    }
+
+    private func emitNotificationOnce(id: String, title: String, body: String, target: String?) {
+        guard notifiedEventIDs.insert(id).inserted else { return }
+        if notifiedEventIDs.count > 200 {
+            notifiedEventIDs.removeAll()
+            notifiedEventIDs.insert(id)
+        }
+        onNotifyEvent?(id, title, body, target)
     }
 
     private func upsertOp(_ op: PoidhOpRecordDTO) {

@@ -599,14 +599,14 @@ enum LocalContextAPI {
     }
 
     private static func domainToolData(op: String, name: String, args: [String: Any], isRemote: Bool, purpose: String?, endpoint: String, app: AgentApp, pc: PermissionCenter, snapshot: LocalContextSnapshot) async -> Result<[String: Any], APIError> {
-        if isRemote && name == "cloak_pack_rehearse_handoff" {
+        if isRemote && (name == "cloak_pack_rehearse_handoff" || name == "cloak_poidh_propose_tx") {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scope: AgentPermissionScope = switch name {
         case "cloak_mol_stage_upload": (isRemote && args["inlineContent"] != nil) ? .writeDrafts : .readLibraryFiles
         case "cloak_notebook_attach_file": .readLibraryFiles
         case "cloak_poidh_preflight_proof" where ((args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false): .readLibraryFiles
-        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal": .writeDrafts
+        case "cloak_mol_propose_upload", "cloak_mol_propose_role_change", "cloak_pack_rehearse_handoff", "cloak_imd_draft_request", "cloak_arkhai_propose_deal", "cloak_poidh_propose_tx": .writeDrafts
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): .writeDrafts
         default: .readProjects
         }
@@ -627,13 +627,24 @@ enum LocalContextAPI {
                     probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
                 } else if op != "imd.mcp_call", name == "cloak_arkhai_compare_quotes" || name == "cloak_arkhai_propose_deal" {
                     probe = (args["rawQuotes"] as? String) ?? "\((args["reference"] as? String) ?? "") \((args["rationale"] as? String) ?? "")"
-                } else if op != "imd.mcp_call", name == "cloak_poidh_preflight_proof" {
+                } else if op != "imd.mcp_call", name == "cloak_poidh_preflight_proof" || name == "cloak_poidh_propose_tx" {
                     let terms = snapshot.scopedProject?.parsedPrivateTerms ?? []
                     if !terms.isEmpty { payload["privateTerms"] = terms }
-                    let urlPart = (args["proofUrl"] as? String) ?? ""
-                    let fp = (args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let filePart = (!isRemote && !fp.isEmpty) ? await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: fp) : ""
-                    probe = "\(urlPart) \(filePart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if name == "cloak_poidh_preflight_proof" {
+                        let urlPart = (args["proofUrl"] as? String) ?? ""
+                        let fp = (args["filePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let filePart = (!isRemote && !fp.isEmpty) ? await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: fp) : ""
+                        probe = "\(urlPart) \(filePart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    } else {
+                        let act = args["action"] as? [String: Any]
+                        let parts = [
+                            act?["name"] as? String,
+                            act?["description"] as? String,
+                            act?["proofUrl"] as? String,
+                            args["rationale"] as? String,
+                        ].compactMap { $0 }.joined(separator: " ")
+                        probe = parts.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                 } else {
                     probe = nil
                 }

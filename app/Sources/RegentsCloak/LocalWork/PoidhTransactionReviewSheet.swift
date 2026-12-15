@@ -1,40 +1,59 @@
+import AppKit
 import CloakChat
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum PoidhActionSheetMode: Identifiable, Equatable {
-    case createClaim(id: PoidhID, title: String)
+    case createClaim(id: PoidhID, title: String, initialProofURL: String? = nil, initialFilePath: String? = nil)
     case joinOpenBounty(id: PoidhID, title: String, minContributionWei: String?)
     case withdraw(network: PoidhID.Network, amountEth: String)
     case createBounty(draft: PoidhLocalDraftDTO?)
     case governanceAction(id: PoidhID, title: String, actionTitle: String, summary: String, action: PoidhTxActionRequest)
+    case reviewProposal(op: PoidhOpRecordDTO)
 
     var id: String {
         switch self {
-        case .createClaim(let bid, _): "claim:\(bid.network.slug):\(bid.number)"
+        case .createClaim(let bid, _, _, _): "claim:\(bid.network.slug):\(bid.number)"
         case .joinOpenBounty(let bid, _, _): "join:\(bid.network.slug):\(bid.number)"
         case .withdraw(let net, _): "withdraw:\(net.slug)"
         case .createBounty(let draft): "create:\(draft?.draftId ?? "new")"
         case .governanceAction(let bid, _, let actionTitle, _, _): "gov:\(bid.network.slug):\(bid.number):\(actionTitle)"
+        case .reviewProposal(let op): "proposal:\(op.opId)"
         }
     }
 
     var sheetTitle: String {
         switch self {
         case .createClaim: "Submit Proof Claim"
-        case .joinOpenBounty: "Add ETH to Open Bounty"
+        case .joinOpenBounty: "Add ETH to Open Pool"
         case .withdraw: "Withdraw Pending ETH"
         case .createBounty: "Create POIDH Bounty"
         case .governanceAction(_, _, let actionTitle, _, _): actionTitle
+        case .reviewProposal(let op): "Review Agent Proposal · \(op.actionLabel)"
         }
     }
 
     var sheetSubtitle: String {
         switch self {
-        case .createClaim(let bid, let title): "\(bid.label) · \(title)"
+        case .createClaim(let bid, let title, _, _): "\(bid.label) · \(title)"
         case .joinOpenBounty(let bid, let title, _): "\(bid.label) · \(title)"
         case .withdraw(let net, let amount): "\(net.name) · \(amount) available"
-        case .createBounty(let draft): draft == nil ? "Private local draft or on-chain publish" : "Editing local draft"
+        case .createBounty(let draft): draft == nil ? "Private local draft or on-chain publish" : "Editing private local draft"
         case .governanceAction(let bid, let title, _, _, _): "\(bid.label) · \(title)"
+        case .reviewProposal(let op): "Proposed by \(op.proposedBy ?? "Connected Agent") · \(op.network.capitalized)"
+        }
+    }
+
+    var targetNetwork: PoidhID.Network? {
+        switch self {
+        case .createClaim(let bid, _, _, _), .joinOpenBounty(let bid, _, _), .governanceAction(let bid, _, _, _, _):
+            bid.network
+        case .withdraw(let net, _):
+            net
+        case .createBounty:
+            nil
+        case .reviewProposal(let op):
+            PoidhID.Network.allCases.first { $0.rpcKey == op.network.lowercased() }
         }
     }
 }
@@ -42,14 +61,19 @@ enum PoidhActionSheetMode: Identifiable, Equatable {
 struct PoidhTransactionReviewSheet: View {
     @Bindable var store: PoidhStore
     let mode: PoidhActionSheetMode
+    let projectID: UUID?
     let policy: PoidhPolicyContext
     let connection: WorkReadConnection
     let readLiveContext: @MainActor () -> PoidhLiveAuthContext
+    var onOpenPinningSetup: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var claimTitle = ""
     @State private var claimDescription = ""
     @State private var proofURL = ""
+    @State private var droppedFilePath: String?
+    @State private var droppedPreviewImage: NSImage?
+    @State private var dropTargeted = false
     @State private var contributionEth = ""
     @State private var bountyNetwork: PoidhID.Network = .base
     @State private var isOpenBounty = true
@@ -61,7 +85,7 @@ struct PoidhTransactionReviewSheet: View {
     @State private var submittedOp: PoidhOpRecordDTO?
 
     private var busy: Bool {
-        store.preparingTx || store.executingTx || store.loadingWallet
+        store.preparingTx || store.executingTx || store.loadingWallet || store.pinningProof || store.checkingProof
     }
 
     private var hasWallet: Bool {
@@ -74,6 +98,11 @@ struct PoidhTransactionReviewSheet: View {
 
     private var parsedBountyWei: String? {
         Ether.wei(eth: bountyRewardEth.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var activeEthUsdRate: Double? {
+        let net = mode.targetNetwork ?? bountyNetwork
+        return store.ethUsdRates[net]?.priceUsd ?? store.primaryEthUsdRate
     }
 
     private var canSaveDraft: Bool {
@@ -93,7 +122,7 @@ struct PoidhTransactionReviewSheet: View {
             return !title.isEmpty && !desc.isEmpty && !url.isEmpty
         case .joinOpenBounty:
             return parsedJoinWei != nil
-        case .withdraw, .governanceAction:
+        case .withdraw, .governanceAction, .reviewProposal:
             return true
         case .createBounty:
             return canSaveDraft
@@ -105,20 +134,20 @@ struct PoidhTransactionReviewSheet: View {
             title: store.preparedOp != nil ? "Review & Sign Transaction" : mode.sheetTitle,
             subtitle: mode.sheetSubtitle,
             symbol: store.preparedOp != nil ? "checkmark.shield" : "signature",
-            width: 560,
-            height: 520,
+            width: 580,
+            minWidth: 320,
+            height: 560,
             onDismissRequest: { if !busy { closeSheet() } }
         ) {
             Form {
                 if let err = store.txError {
-                    Section {
-                        InlineNoticeBanner(err, tone: .attention)
-                    }
+                    Section { InlineNoticeBanner(err, tone: .attention) }
                 }
                 if let err = store.walletError {
-                    Section {
-                        InlineNoticeBanner(err, tone: .attention)
-                    }
+                    Section { InlineNoticeBanner(err, tone: .attention) }
+                }
+                if let err = store.pinningError {
+                    Section { InlineNoticeBanner(err, tone: .attention) }
                 }
                 if let done = submittedOp {
                     submittedContent(done)
@@ -136,16 +165,31 @@ struct PoidhTransactionReviewSheet: View {
         }
         .modalEditingGuard(busy || store.preparedOp != nil)
         .onAppear {
-            store.clearPreparedTransaction()
             submittedOp = nil
             draftSavedMessage = nil
-            if case .createBounty(let draft) = mode, let draft {
-                editingDraftID = draft.draftId
-                bountyNetwork = PoidhID.Network.allCases.first { $0.rpcKey == draft.network.lowercased() } ?? .base
-                isOpenBounty = draft.isOpen
-                bountyTitle = draft.name
-                bountyDescription = draft.description
-                bountyRewardEth = Ether.exact(wei: draft.amountWei) ?? ""
+            store.pinningError = nil
+            switch mode {
+            case .reviewProposal(let op):
+                store.stageExistingPreparedOp(op)
+            case .createClaim(_, _, let initialURL, let initialFile):
+                store.clearPreparedTransaction()
+                if let initialURL, !initialURL.isEmpty { proofURL = initialURL }
+                if let initialFile, !initialFile.isEmpty {
+                    droppedFilePath = initialFile
+                    loadSafePreviewThumbnail(path: initialFile)
+                }
+            case .createBounty(let draft):
+                store.clearPreparedTransaction()
+                if let draft {
+                    editingDraftID = draft.draftId
+                    bountyNetwork = PoidhID.Network.allCases.first { $0.rpcKey == draft.network.lowercased() } ?? .base
+                    isOpenBounty = draft.isOpen
+                    bountyTitle = draft.name
+                    bountyDescription = draft.description
+                    bountyRewardEth = Ether.exact(wei: draft.amountWei) ?? ""
+                }
+            default:
+                store.clearPreparedTransaction()
             }
         }
         .onDisappear {
@@ -177,6 +221,8 @@ struct PoidhTransactionReviewSheet: View {
                     HStack(spacing: 8) {
                         Text(addr)
                             .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                             .textSelection(.enabled)
                             .environment(\.layoutDirection, .leftToRight)
                         Spacer(minLength: 8)
@@ -185,20 +231,21 @@ struct PoidhTransactionReviewSheet: View {
                 }
             }
             switch mode {
-            case .createClaim:
+            case .createClaim(let bountyID, _, _, _):
+                claimProofUploadSection(bountyID: bountyID)
                 Section("Claim Details") {
                     TextField("Claim title", text: $claimTitle, prompt: Text("Short summary of your proof"))
                         .textFieldStyle(.roundedBorder)
-                    TextField("Description", text: $claimDescription, prompt: Text("Describe your proof clearly"), axis: .vertical)
+                    TextField("Description", text: $claimDescription, prompt: Text("Describe how your proof meets every requirement"), axis: .vertical)
                         .lineLimit(3...6)
                         .textFieldStyle(.roundedBorder)
-                    TextField("Proof link (https:// or ipfs://)", text: $proofURL, prompt: Text("https://… or ipfs://<CID>"))
+                    TextField("Claim metadata or image link (ipfs:// or https://)", text: $proofURL, prompt: Text("ipfs://<CID> or https://…"))
                         .textFieldStyle(.roundedBorder)
                         .environment(\.layoutDirection, .leftToRight)
                 }
                 Section {
                     InlineNoticeBanner(
-                        "Cloak scans your claim text and link against private terms, PII, and secrets locally before simulating on chain. Scrub EXIF metadata on image files first.",
+                        "Location and camera EXIF metadata are removed automatically before pinning. Your claim text and link are scanned locally against private terms, PII, and secrets.",
                         tone: .working
                     )
                 }
@@ -206,9 +253,18 @@ struct PoidhTransactionReviewSheet: View {
                 Section("ETH Contribution") {
                     TextField("Amount in ETH", text: $contributionEth, prompt: Text("e.g. 0.01"))
                         .textFieldStyle(.roundedBorder)
+                        .monospacedDigit()
                         .environment(\.layoutDirection, .leftToRight)
+                    if let wei = parsedJoinWei,
+                       let usd = PoidhMoney.usdLabel(amountWei: wei, indexedPriceUsd: nil, ethUsdRate: activeEthUsdRate)
+                    {
+                        Text("≈ \(usd) at live Chainlink ETH/USD")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
                     if let minWei, let minEth = Ether.exact(wei: minWei) {
-                        Text("On-chain minimum contribution: \(PoidhBounty.groupedETH(minEth)) ETH")
+                        Text("Minimum contribution: \(PoidhBounty.groupedETH(minEth)) ETH")
                             .font(.caption)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -221,7 +277,7 @@ struct PoidhTransactionReviewSheet: View {
                 }
                 Section {
                     InlineNoticeBanner(
-                        "Your ETH joins the open bounty pool on POIDH v3. You can withdraw before a vote starts, or vote with your contribution weight.",
+                        "Your ETH joins the open pool on POIDH v3. You can withdraw before voting starts, or vote with your stake weight.",
                         tone: .working
                     )
                 }
@@ -233,7 +289,7 @@ struct PoidhTransactionReviewSheet: View {
                 }
                 Section {
                     InlineNoticeBanner(
-                        "Calls withdraw() on the POIDH v3 contract so your pending ETH returns to your POIDH Work Wallet.",
+                        "Calls withdraw() on POIDH v3 so your earned ETH transfers to your POIDH Work Wallet.",
                         tone: .working
                     )
                 }
@@ -242,7 +298,16 @@ struct PoidhTransactionReviewSheet: View {
                     Picker("Network", selection: $bountyNetwork) {
                         ForEach(PoidhID.Network.allCases) { Text($0.name).tag($0) }
                     }
-                    Toggle("Open multiplayer funding (uses contributor voting)", isOn: $isOpenBounty)
+                    if bountyNetwork == .base || bountyNetwork == .arbitrum {
+                        Text("Low-fee L2 · typically under $0.01 gas.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Ethereum mainnet gas is higher — Base or Arbitrum is recommended for smaller bounties.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    Toggle("Open pool (others can add ETH and vote)", isOn: $isOpenBounty)
                     TextField("Bounty title", text: $bountyTitle, prompt: Text("Clear one-line proof request"))
                         .textFieldStyle(.roundedBorder)
                     TextField("Requirements", text: $bountyDescription, prompt: Text("Describe exactly what counts as valid proof"), axis: .vertical)
@@ -250,7 +315,16 @@ struct PoidhTransactionReviewSheet: View {
                         .textFieldStyle(.roundedBorder)
                     TextField("Initial reward in ETH", text: $bountyRewardEth, prompt: Text("e.g. 0.05"))
                         .textFieldStyle(.roundedBorder)
+                        .monospacedDigit()
                         .environment(\.layoutDirection, .leftToRight)
+                    if let wei = parsedBountyWei,
+                       let usd = PoidhMoney.usdLabel(amountWei: wei, indexedPriceUsd: nil, ethUsdRate: activeEthUsdRate)
+                    {
+                        Text("≈ \(usd) escrowed on \(bountyNetwork.name)")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
                     if !bountyRewardEth.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && parsedBountyWei == nil {
                         Text("Enter a positive ETH amount with up to 18 decimal places.")
                             .font(.caption)
@@ -262,7 +336,7 @@ struct PoidhTransactionReviewSheet: View {
                 }
                 Section {
                     InlineNoticeBanner(
-                        "Save privately on this Mac (0600, zero network traffic) or prepare to simulate and publish on chain after disclosure scanning and Touch ID.",
+                        "Save privately on this Mac (0600, zero network traffic) or simulate and publish on chain with Touch ID.",
                         tone: .working
                     )
                 }
@@ -274,9 +348,126 @@ struct PoidhTransactionReviewSheet: View {
                 }
                 Section {
                     InlineNoticeBanner(
-                        "Cloak verifies live on-chain preconditions and simulates this transaction before asking for Touch ID.",
+                        "Simulated on chain against live POIDH v3 state before requesting Touch ID.",
                         tone: .working
                     )
+                }
+            case .reviewProposal:
+                EmptyView()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func claimProofUploadSection(bountyID: PoidhID) -> some View {
+        Section("Proof Photo or File (Scrub & Pin to IPFS)") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 12) {
+                    if let img = droppedPreviewImage {
+                        Image(nsImage: img)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 64, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    } else {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.05))
+                            Image(systemName: "photo.badge.plus")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(width: 64, height: 48)
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(droppedFilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Drop a photo or choose a proof file")
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(store.pinningStatus?.configured == true
+                             ? "EXIF stripped locally · pins image + NFT metadata via \(store.pinningStatus?.endpointDisplay ?? "IPFS")"
+                             : "EXIF stripped locally · configure Pinata or local IPFS in Wallet for 1-click pinning")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button("Choose…") { pickLocalProofFile(bountyID: bountyID) }
+                        .controlSize(.small)
+                        .disabled(busy)
+                        .fixedSize()
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            dropTargeted ? Color.accentColor : Color.primary.opacity(0.12),
+                            style: StrokeStyle(lineWidth: dropTargeted ? 1.5 : 1, dash: [5, 3])
+                        )
+                )
+                .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+                    handleProofDrop(providers: providers, bountyID: bountyID)
+                }
+
+                if let filePath = droppedFilePath {
+                    if store.proofReview?.sourcePath == filePath, let rep = store.proofReview?.report {
+                        TMFlowLayout(spacing: 6) {
+                            StatusPill(rep.ready ? "Clean · EXIF stripped" : "Blocked", rep.ready ? .ready : .blocked).fixedSize()
+                            if !rep.metadataReport.removedFields.isEmpty {
+                                let n = rep.metadataReport.removedFields.count
+                                Text(n == 1 ? "1 metadata field removed" : "\(n.formatted()) metadata fields removed")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        ForEach(Array(rep.blockers.enumerated()), id: \.offset) { _, blocker in
+                            Text(verbatim: blocker).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    AdaptiveSplitRow(spacing: 8) {
+                        if let pinned = store.pinnedArtifact {
+                            Label("Pinned ERC-721 metadata: \(pinned.metadataUri)", systemImage: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        } else if store.pinningStatus?.configured != true {
+                            Button("Set up Pinata / Local IPFS…") {
+                                closeSheet()
+                                onOpenPinningSetup?()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        } else {
+                            Text("Enter title & description below, then pin.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } trailing: {
+                        if store.pinningStatus?.configured == true {
+                            let hasBlocker = store.proofReview?.sourcePath == filePath && store.proofReview?.report.ready != true
+                            Button(store.pinningProof ? "Pinning…" : "Pin to IPFS & Fill Link") {
+                                Task {
+                                    let live = readLiveContext()
+                                    let sha = store.proofReview?.sourcePath == filePath ? store.proofReview?.report.originalSha256 : nil
+                                    if let art = await store.pinReviewedProof(
+                                        sourcePath: filePath,
+                                        reviewedSha256: sha,
+                                        claimName: claimTitle,
+                                        claimDescription: claimDescription,
+                                        policy: live.policy
+                                    ) {
+                                        proofURL = art.metadataUri
+                                    }
+                                }
+                            }
+                            .buttonStyle(.cloakProminent)
+                            .controlSize(.small)
+                            .disabled(busy || hasBlocker || claimTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || claimDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .fixedSize()
+                        }
+                    }
                 }
             }
         }
@@ -284,6 +475,27 @@ struct PoidhTransactionReviewSheet: View {
 
     @ViewBuilder
     private func reviewContent(_ op: PoidhOpRecordDTO) -> some View {
+        let rate = store.ethUsdRates.values.first(where: { $0.network.lowercased() == op.network.lowercased() })?.priceUsd ?? store.primaryEthUsdRate
+        let valueUSD = PoidhMoney.usdLabel(amountWei: op.valueWei, indexedPriceUsd: nil, ethUsdRate: rate)
+        let feeUSD = PoidhMoney.usdLabel(amountWei: op.estimatedMaxFeeWei, indexedPriceUsd: nil, ethUsdRate: rate)
+        let gasWarn = PoidhMoney.gasSanityWarning(valueWei: op.valueWei, estimatedFeeWei: op.estimatedMaxFeeWei, ethUsdRate: rate)
+
+        if let proposer = op.proposedBy, !proposer.isEmpty {
+            Section("Agent Proposal") {
+                VStack(alignment: .leading, spacing: 4) {
+                    TMFlowLayout(spacing: 6) {
+                        StatusPill("Proposed by \(proposer)", .attention, symbol: "sparkles").fixedSize()
+                        StatusPill("Unsigned", .off).fixedSize()
+                    }
+                    if let rationale = op.proposalRationale, !rationale.isEmpty {
+                        Text(verbatim: rationale)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+
         Section {
             VStack(alignment: .leading, spacing: 8) {
                 TMFlowLayout(spacing: 6) {
@@ -302,11 +514,26 @@ struct PoidhTransactionReviewSheet: View {
             Text("Summary")
         }
 
+        if op.isExpired {
+            Section {
+                InlineNoticeBanner(
+                    "This prepared quote expired. Dismiss or go back to prepare a fresh quote before signing.",
+                    tone: .attention
+                )
+            }
+        }
+
+        if let gasWarn {
+            Section {
+                InlineNoticeBanner(gasWarn, tone: .attention)
+            }
+        }
+
         Section("Transaction Details") {
             LabeledContent("Action", value: op.actionLabel)
             LabeledContent("Network", value: "\(op.network.capitalized) (chain \(op.chainId))").monospacedDigit()
-            LabeledContent("ETH Value", value: op.valueEth).monospacedDigit()
-            LabeledContent("Estimated Max Fee", value: op.estimatedMaxFeeEth).monospacedDigit()
+            LabeledContent("ETH Value", value: valueUSD.map { "\(op.valueEth) (\($0))" } ?? op.valueEth).monospacedDigit()
+            LabeledContent("Estimated Max Fee", value: feeUSD.map { "\(op.estimatedMaxFeeEth) (\($0))" } ?? op.estimatedMaxFeeEth).monospacedDigit()
             LabeledContent("Gas Limit / Nonce", value: "\(op.gasLimit.formatted()) · #\(op.nonce.formatted())").monospacedDigit()
             copyableRow("POIDH v3 Contract", value: op.contractAddress, secondary: false)
             copyableRow("Reviewed Intent Hash", value: op.reviewedIntentHash, secondary: true)
@@ -314,7 +541,7 @@ struct PoidhTransactionReviewSheet: View {
 
         Section {
             InlineNoticeBanner(
-                "Touch ID or your Mac password is required to sign. Once broadcast, on-chain transactions cannot be reversed.",
+                "Touch ID or your Mac password is required to sign. On-chain transactions are final once broadcast.",
                 tone: .attention
             )
         }
@@ -346,8 +573,11 @@ struct PoidhTransactionReviewSheet: View {
             }
             if liveOp.status.needsReconciliation {
                 HStack {
+                    Text("Cloak automatically tracks confirmation in the background.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Spacer()
-                    Button(store.reconcilingOpIDs.contains(liveOp.opId) ? "Checking…" : "Refresh Status") {
+                    Button(store.reconcilingOpIDs.contains(liveOp.opId) ? "Checking…" : "Check Now") {
                         Task { await store.reconcileOp(liveOp.opId, policy: readLiveContext().policy) }
                     }
                     .disabled(store.reconcilingOpIDs.contains(liveOp.opId))
@@ -369,9 +599,20 @@ struct PoidhTransactionReviewSheet: View {
                 .keyboardShortcut(.defaultAction)
                 .fixedSize()
         } else if let prepared = store.preparedOp {
-            Button("Back") { store.clearPreparedTransaction() }
+            if case .reviewProposal = mode {
+                Button("Dismiss Proposal", role: .destructive) {
+                    Task {
+                        await store.dismissPreparedOp(prepared.opId, policy: readLiveContext().policy)
+                        closeSheet()
+                    }
+                }
                 .disabled(busy)
                 .fixedSize()
+            } else {
+                Button("Back") { store.clearPreparedTransaction() }
+                    .disabled(busy)
+                    .fixedSize()
+            }
             Button("Cancel") { closeSheet() }
                 .keyboardShortcut(.cancelAction)
                 .disabled(busy)
@@ -390,7 +631,7 @@ struct PoidhTransactionReviewSheet: View {
             }
             .buttonStyle(.cloakProminent)
             .keyboardShortcut(.defaultAction)
-            .disabled(busy)
+            .disabled(busy || prepared.isExpired)
             .fixedSize()
         } else {
             if case .createBounty = mode {
@@ -428,10 +669,70 @@ struct PoidhTransactionReviewSheet: View {
         }
     }
 
+    private func pickLocalProofFile(bountyID: PoidhID) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            attachDroppedProofURL(url, bountyID: bountyID)
+        }
+    }
+
+    private func handleProofDrop(providers: [NSItemProvider], bountyID: PoidhID) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL? = if let data = item as? Data {
+                URL(dataRepresentation: data, relativeTo: nil)
+            } else {
+                item as? URL
+            }
+            guard let url, url.isFileURL else { return }
+            Task { @MainActor in
+                attachDroppedProofURL(url, bountyID: bountyID)
+            }
+        }
+        return true
+    }
+
+    private func attachDroppedProofURL(_ url: URL, bountyID: PoidhID) {
+        droppedFilePath = url.path
+        droppedPreviewImage = nil
+        loadSafePreviewThumbnail(path: url.path)
+        if let bounty = store.page?.rows.first(where: { $0.id == bountyID }) {
+            Task {
+                await store.preflightProofFile(for: bounty, projectID: projectID, sourcePath: url.path, policy: readLiveContext().policy)
+            }
+        }
+    }
+
+    private func loadSafePreviewThumbnail(path: String) {
+        let expectedPath = path
+        Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let attrs = try? fm.attributesOfItem(atPath: expectedPath),
+                  let ftype = attrs[.type] as? FileAttributeType,
+                  ftype == .typeRegular,
+                  let size = attrs[.size] as? NSNumber,
+                  size.intValue > 0, size.intValue <= 25 * 1024 * 1024,
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: expectedPath), options: .mappedIfSafe),
+                  let img = NSImage(data: data) else {
+                return
+            }
+            await MainActor.run {
+                if droppedFilePath == expectedPath {
+                    droppedPreviewImage = img
+                }
+            }
+        }
+    }
+
     private func prepareCurrentAction() {
         let action: PoidhTxActionRequest
         switch mode {
-        case .createClaim(let id, _):
+        case .createClaim(let id, _, _, _):
             action = .createClaim(
                 bountyUrl: id.url.absoluteString,
                 name: claimTitle,
@@ -450,6 +751,8 @@ struct PoidhTransactionReviewSheet: View {
                 : .createSoloBounty(network: bountyNetwork, name: bountyTitle, description: bountyDescription, amountWei: wei)
         case .governanceAction(_, _, _, _, let govAction):
             action = govAction
+        case .reviewProposal:
+            return
         }
         Task {
             let live = readLiveContext()
@@ -467,6 +770,9 @@ struct PoidhTransactionReviewSheet: View {
             Text(value)
                 .font((secondary ? Font.caption2 : Font.caption).monospaced())
                 .foregroundStyle(secondary ? .secondary : .primary)
+                .lineLimit(3)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .environment(\.layoutDirection, .leftToRight)
         }

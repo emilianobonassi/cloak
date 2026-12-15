@@ -373,13 +373,15 @@ async fn live_mock_rpc_verifies_bounty_detects_mismatches_blocks_spoofs_and_enfo
 #[tokio::test]
 async fn poidh_mcp_tools_are_registered_read_only_and_block_remote_and_sensitive_host_reads() {
     let desc = domain_mcp_registry().iter().find(|d| d.domain_id == "poidh").expect("poidh registered");
-    assert!(desc.propose_tools.is_empty() && desc.remote_safe && !desc.remote_propose_safe);
+    assert!(desc.propose_tools == ["cloak_poidh_propose_tx"] && desc.remote_safe && !desc.remote_propose_safe);
 
     let defs = all_domain_mcp_tool_definitions();
     for tool in REMOTE_MCP_POIDH_READ_TOOLS {
         assert!(defs.iter().any(|d| d["name"] == *tool), "missing MCP def {tool}");
         assert!(is_remote_mcp_safe_tool(tool), "expected remote-safe read tool {tool}");
     }
+    assert!(defs.iter().any(|d| d["name"] == "cloak_poidh_propose_tx"));
+    assert!(!is_remote_mcp_safe_tool("cloak_poidh_propose_tx"));
 
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().join("cloak-data");
@@ -398,7 +400,15 @@ async fn poidh_mcp_tools_are_registered_read_only_and_block_remote_and_sensitive
         tor_socks_proxy: None,
         private_terms: &[],
         private_corpus: &[],
+        app_name: Some("RemoteTestAgent"),
+        policy_epoch: 1,
     };
+    let remote_prop_err = dispatch_poidh_mcp_tool(
+        "cloak_poidh_propose_tx",
+        &json!({"action": {"kind": "withdraw", "network": "base"}, "rationale": "remote attempt"}),
+        &remote_ctx,
+    ).await.unwrap_err();
+    assert_eq!((remote_prop_err.0, remote_prop_err.1), (403, "remote_propose_forbidden"));
     let status = dispatch_poidh_mcp_tool("cloak_poidh_status", &json!({}), &remote_ctx).await.unwrap();
     assert_eq!(status["readOnly"], json!(true));
     assert_eq!(status["canSign"], json!(false));

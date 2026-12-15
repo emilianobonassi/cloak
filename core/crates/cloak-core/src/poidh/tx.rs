@@ -237,6 +237,23 @@ pub struct PoidhOpRecord {
     pub tx_hash: Option<String>,
     pub block_number: Option<u64>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub proposed_by: Option<String>,
+    #[serde(default)]
+    pub proposal_rationale: Option<String>,
+    #[serde(default)]
+    pub policy_epoch: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoidhShieldTransferReceipt {
+    pub tx_hash: String,
+    pub from_address: String,
+    pub to_address: String,
+    pub amount_wei: String,
+    pub amount_eth: String,
+    pub verified_via_tor: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -291,7 +308,7 @@ fn with_poidh_lock<T>(data_dir: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn poidh_dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn poidh_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(POIDH_DIR)
 }
 
@@ -307,7 +324,7 @@ fn drafts_path(data_dir: &Path) -> PathBuf {
     poidh_dir(data_dir).join(DRAFTS_FILE)
 }
 
-fn read_bounded_poidh_file_if_present(
+pub(crate) fn read_bounded_poidh_file_if_present(
     path: &Path,
     max_bytes: u64,
     label: &str,
@@ -1787,6 +1804,40 @@ fn verify_live_preconditions(
 pub async fn prepare_poidh_tx(
     req: &PoidhPrepareTxRequest<'_>,
 ) -> Result<PoidhOpRecord, PoidhError> {
+    prepare_poidh_tx_inner(req, None).await
+}
+
+/// Prepares an unsigned agent-proposed POIDH v3 transaction (`Prepared` only, zero signing),
+/// tagged with proposer metadata and `policy_epoch` for Personal Agent Home review.
+pub async fn prepare_poidh_tx_proposal(
+    req: &PoidhPrepareTxRequest<'_>,
+    proposed_by: &str,
+    rationale: &str,
+    policy_epoch: u64,
+) -> Result<PoidhOpRecord, PoidhError> {
+    let clean_proposer = proposed_by.trim();
+    let clean_rationale = rationale.trim();
+    if clean_rationale.is_empty() || clean_rationale.chars().count() > 500 {
+        return Err(PoidhError::TxRejected(
+            "Proposal rationale must be between 1 and 500 characters.".into(),
+        ));
+    }
+    let proposer = if clean_proposer.is_empty() {
+        "Connected Agent".to_string()
+    } else {
+        clean_proposer.chars().take(120).collect()
+    };
+    prepare_poidh_tx_inner(
+        req,
+        Some((proposer, clean_rationale.to_string(), policy_epoch)),
+    )
+    .await
+}
+
+async fn prepare_poidh_tx_inner(
+    req: &PoidhPrepareTxRequest<'_>,
+    proposal_meta: Option<(String, String, u64)>,
+) -> Result<PoidhOpRecord, PoidhError> {
     let signer = load_poidh_signer(req.data_dir)?
         .ok_or_else(|| PoidhError::Wallet("Create a POIDH Work Wallet first.".into()))?;
     let payer = signer.payer_address().to_string();
@@ -2012,6 +2063,9 @@ pub async fn prepare_poidh_tx(
         tx_hash: None,
         block_number: None,
         last_error: None,
+        proposed_by: proposal_meta.as_ref().map(|(p, _, _)| p.clone()),
+        proposal_rationale: proposal_meta.as_ref().map(|(_, r, _)| r.clone()),
+        policy_epoch: proposal_meta.as_ref().map(|(_, _, e)| *e),
     };
     record.reviewed_intent_hash = compute_reviewed_intent_hash(&record)?;
     with_poidh_lock(req.data_dir, || {
@@ -2020,6 +2074,155 @@ pub async fn prepare_poidh_tx(
         save_ops_journal(req.data_dir, &ops)
     })?;
     Ok(record)
+}
+
+/// Dismisses a `Prepared` (unsigned) POIDH op or agent proposal from `ops.json`.
+/// Refuses to delete any op that has already entered dispatch or broadcast.
+pub fn dismiss_prepared_poidh_op(data_dir: &Path, op_id: &str) -> Result<bool, PoidhError> {
+    with_poidh_lock(data_dir, || {
+        let mut ops = load_ops_journal(data_dir)?;
+        let Some(pos) = ops.iter().position(|o| o.op_id == op_id) else {
+            return Ok(false);
+        };
+        if ops[pos].status != PoidhOpStatus::Prepared {
+            return Err(PoidhError::TxRejected(
+                "Only unsigned prepared proposals can be dismissed.".into(),
+            ));
+        }
+        ops.remove(pos);
+        save_ops_journal(data_dir, &ops)?;
+        Ok(true)
+    })
+}
+
+/// Transfers Base ETH from the sealed POIDH Work Wallet (`WalletKind::Poidh`) to the user's
+/// Private Funds staging 0x address strictly over Tor (Step 1 of 2-step shielding).
+/// Private key material stays strictly inside Rust memory and never crosses FFI.
+pub async fn shield_step1_transfer_base_eth_tor(
+    data_dir: &Path,
+    to_address: &str,
+    amount_wei: &str,
+    policy: &PoidhRpcPolicy,
+) -> Result<PoidhShieldTransferReceipt, PoidhError> {
+    let clean_to = to_address.trim();
+    if !is_valid_evm_address(clean_to) {
+        return Err(PoidhError::InvalidAddress);
+    }
+    let wei = parse_decimal_u128(amount_wei, "Transfer amount")?;
+    if wei == 0 {
+        return Err(PoidhError::TxRejected(
+            "Transfer amount must be positive.".into(),
+        ));
+    }
+    let decision = evaluate_poidh_egress(
+        policy.profile,
+        policy.offline,
+        true,
+        policy.tor_socks_proxy.as_deref(),
+    );
+    if !decision.allowed || (!decision.use_tor && !policy.allow_loopback_rpc_for_test) {
+        return Err(PoidhError::Blocked(
+            "Deposits into Private Funds require Tor active with All modes enabled.".into(),
+        ));
+    }
+    let signer = load_poidh_signer(data_dir)?
+        .ok_or_else(|| PoidhError::Wallet("Create a POIDH Work Wallet first.".into()))?;
+    let payer = signer.payer_address().to_string();
+    let batch = vec![
+        rpc_req(1, "eth_chainId", json!([])),
+        rpc_req(2, "eth_getBalance", json!([&payer, "latest"])),
+        rpc_req(3, "eth_getTransactionCount", json!([&payer, "pending"])),
+        rpc_req(4, "eth_getBlockByNumber", json!(["latest", false])),
+        rpc_req(5, "eth_maxPriorityFeePerGas", json!([])),
+    ];
+    let (_, verified_via_tor, by_id) = send_rpc_batch(PoidhNetwork::Base, policy, batch).await?;
+    verify_rpc_chain_id(&by_id, PoidhNetwork::Base.chain_id())?;
+    if !verified_via_tor && !policy.allow_loopback_rpc_for_test {
+        return Err(PoidhError::Blocked(
+            "Private Funds transfer requires an active Tor route.".into(),
+        ));
+    }
+    let balance_wei = parse_rpc_quantity_u128(
+        &extract_result_hex(&by_id, 2, "eth_getBalance")?,
+        "eth_getBalance",
+    )?;
+    let nonce = parse_rpc_quantity_u64(
+        &extract_result_hex(&by_id, 3, "eth_getTransactionCount")?,
+        "eth_getTransactionCount",
+    )?;
+    let base_fee = by_id
+        .get(&4)
+        .and_then(|v| v.pointer("/result/baseFeePerGas"))
+        .and_then(Value::as_str)
+        .and_then(|h| parse_rpc_quantity_u128(h, "baseFeePerGas").ok())
+        .unwrap_or(1_000_000);
+    let prio_fee = extract_result_hex(&by_id, 5, "eth_maxPriorityFeePerGas")
+        .ok()
+        .and_then(|h| parse_rpc_quantity_u128(&h, "eth_maxPriorityFeePerGas").ok())
+        .unwrap_or(1_000_000)
+        .max(MIN_PRIORITY_FEE_WEI);
+    let max_fee = base_fee
+        .checked_mul(2)
+        .and_then(|d| d.checked_add(prio_fee))
+        .ok_or_else(|| PoidhError::RpcDecode("RPC fee quote overflows u128.".into()))?
+        .max(prio_fee);
+    let gas_limit = MIN_GAS_LIMIT;
+    let est_fee = u128::from(gas_limit)
+        .checked_mul(max_fee)
+        .ok_or_else(|| PoidhError::RpcDecode("Estimated gas fee overflows u128.".into()))?;
+    let total = wei
+        .checked_add(est_fee)
+        .ok_or_else(|| PoidhError::RpcDecode("Total required ETH overflows u128.".into()))?;
+    if balance_wei < total {
+        return Err(PoidhError::TxRejected(format!(
+            "Insufficient Base ETH ({} available; need {} including gas).",
+            format_wei_exact(&balance_wei.to_string()),
+            format_wei_exact(&total.to_string())
+        )));
+    }
+    let signed_raw = encode_signed_eip1559_tx(
+        &signer,
+        PoidhNetwork::Base.chain_id(),
+        nonce,
+        prio_fee,
+        max_fee,
+        gas_limit,
+        clean_to,
+        wei,
+        &[],
+    )
+    .map_err(|e| PoidhError::TxRejected(format!("Signing failed: {e}")))?;
+    let expected_hash = format!("0x{}", hex::encode(keccak256(&signed_raw)));
+    let signed_hex = format!("0x{}", hex::encode(&signed_raw));
+    let (_, _, send_by_id) = send_rpc_batch(
+        PoidhNetwork::Base,
+        policy,
+        vec![rpc_req(1, "eth_sendRawTransaction", json!([signed_hex]))],
+    )
+    .await?;
+    let entry = send_by_id
+        .get(&1)
+        .ok_or_else(|| PoidhError::RpcDecode("Missing eth_sendRawTransaction reply.".into()))?;
+    if let Some(err_obj) = entry.get("error") {
+        let msg = decode_poidh_revert_message(err_obj);
+        return Err(PoidhError::TxRejected(format!(
+            "Base transfer rejected by RPC: {msg}"
+        )));
+    }
+    let tx_hash = entry
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or(expected_hash);
+    let wei_str = wei.to_string();
+    Ok(PoidhShieldTransferReceipt {
+        tx_hash,
+        from_address: payer,
+        to_address: clean_to.to_string(),
+        amount_eth: format_wei_exact(&wei_str),
+        amount_wei: wei_str,
+        verified_via_tor,
+    })
 }
 
 /// Signs and broadcasts a prepared POIDH v3 tx ONLY after human approval and exact JCS intent

@@ -254,11 +254,16 @@ struct LocalWorkWorkspaceView: View {
                 policy: initialPoidhContext.policy,
                 readLiveContext: readLivePoidhContext,
                 chatAvailable: chatAvailable,
-                onExternalURL: { confirmExternalURL = $0 }
-            ) { id, brief in
+                onExternalURL: { confirmExternalURL = $0 },
+                onOpenPrivateFunds: {
+                    AppDelegate.current?.showShieldedWallet(rail: .evm)
+                }
+            ) { id, brief, attachmentURL in
                 let label = "POIDH \(id.label)"
                 if let brief, selection.sphere == .localWork {
-                    openDraft(brief, from: label, tab: .poidh)
+                    let attachments = attachmentURL.map { [$0] } ?? []
+                    AppDelegate.current?.openLocalChatWithDraft(brief, attachments: attachments)
+                    selection.returnLink = .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.poidh.rawValue, label: label)
                 } else {
                     selection.openChat(returnTo: .init(sphere: .localWork, localWorkTabRaw: LocalWorkTab.poidh.rawValue, label: label))
                 }

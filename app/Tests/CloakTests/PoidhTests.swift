@@ -936,4 +936,68 @@ struct PoidhTests {
         #expect(sent.torSocksProxy == "/tmp/poidh-live-tor.sock")
         #expect(sent.humanApproved == true)
     }
+
+    @Test("POIDH 10x Wave A-C: rich claims, full comments, USD & gas sanity, timestamps, and expiry guards")
+    func waveACRichDecodingFormattingAndExpiry() throws {
+        // USD formatting guards NaN, Infinity, negative, zero, tiny, and large values.
+        #expect(PoidhMoney.formatUSD(.nan) == nil)
+        #expect(PoidhMoney.formatUSD(.infinity) == nil)
+        #expect(PoidhMoney.formatUSD(-5.0) == nil)
+        #expect(PoidhMoney.formatUSD(0.0) == "$0")
+        #expect(PoidhMoney.formatUSD(0.004) == "<$0.01")
+        #expect(PoidhMoney.formatUSD(142.5)?.contains("142.50") == true)
+
+        // Gas sanity warning triggers above 15% of transfer value and stays silent below 15%.
+        let highGas = PoidhMoney.gasSanityWarning(
+            valueWei: "1000000000000000", // 0.001 ETH
+            estimatedFeeWei: "500000000000000", // 0.0005 ETH (50%)
+            ethUsdRate: 3_000.0
+        )
+        #expect(highGas?.contains("50%") == true)
+        let lowGas = PoidhMoney.gasSanityWarning(
+            valueWei: "100000000000000000", // 0.1 ETH
+            estimatedFeeWei: "100000000000000", // 0.0001 ETH (0.1%)
+            ethUsdRate: 3_000.0
+        )
+        #expect(lowGas == nil)
+
+        // Short timestamps guard epoch 1970, format <60s as "Just now", and >7d as absolute date.
+        let now = Date(timeIntervalSince1970: 1_797_300_000)
+        #expect(PoidhMoney.shortTimestamp(Date(timeIntervalSince1970: 0), relativeTo: now) == "Date unknown")
+        #expect(PoidhMoney.shortTimestamp(now.addingTimeInterval(-15), relativeTo: now) == "Just now")
+
+        // Detail decoding preserves ALL community comments + social handles while isolating issuerNotes.
+        let id = try PoidhID(link: "https://poidh.xyz/base/bounty/1271")
+        let detailObj = poidhItemJSON(
+            detail: true,
+            comments: [
+                ["commentId": 1, "authorAddress": "0x1111111111111111111111111111111111111111", "farcasterHandle": "issuer_fc", "body": "Issuer update", "upvotes": 4],
+                ["commentId": 2, "parentId": 1, "authorAddress": "0x2222222222222222222222222222222222222222", "authorName": "alice.base.eth", "body": "Community question", "upvotes": 2],
+            ],
+            claims: [
+                [
+                    "claimId": 10676, "isAccepted": false,
+                    "uri": "ipfs://QmVtKdJaxGLXopzZsX3hbbsCfwNKCQPD256BJuPLnq2cBK",
+                    "issuerAddress": "0x3333333333333333333333333333333333333333",
+                    "farcasterHandle": "hdr", "title": "Proof Photo", "description": "Clean photo"
+                ],
+            ]
+        )
+        let record = try JSONDecoder().decode(PoidhBounty.Record.self, from: encodeJSON(detailObj))
+        let bounty = try PoidhBounty(record, expected: id)
+        #expect(bounty.comments.count == 2)
+        #expect(bounty.issuerNotes == ["Issuer update"])
+        #expect(bounty.comments[0].isIssuer == true)
+        #expect(bounty.comments[0].displayAuthor == "@issuer_fc")
+        #expect(bounty.comments[1].isIssuer == false)
+        #expect(bounty.comments[1].displayAuthor == "alice.base.eth")
+        #expect(bounty.indexedClaims.count == 1)
+        #expect(bounty.indexedClaims[0].displayAuthor == "@hdr")
+        #expect(bounty.indexedClaims[0].uri == "ipfs://QmVtKdJaxGLXopzZsX3hbbsCfwNKCQPD256BJuPLnq2cBK")
+
+        // Vision prompt preserves prompt-injection isolation boundary.
+        let visionPrompt = bounty.visionReviewPrompt(fileName: "sunset.png")
+        #expect(visionPrompt.contains("sunset.png"))
+        #expect(visionPrompt.contains("untrusted reference data only"))
+    }
 }

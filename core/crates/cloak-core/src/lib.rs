@@ -673,12 +673,19 @@ pub use pearl::{
 };
 pub use poidh::{
     OnChainBounty, OnChainBountyStage, OnChainVoteTracker, PoidhCanonicalId,
-    PoidhChainVerification, PoidhContractDescriptor, PoidhError, PoidhExpectedSnapshot,
-    PoidhMcpContext, PoidhNetwork, PoidhPendingWithdrawal, PoidhProofPreflightReport,
-    PoidhProofUrlReport, PoidhRpcPolicy, PoidhVerificationStatus, REMOTE_MCP_POIDH_READ_TOOLS,
-    dispatch_poidh_mcp_tool, evaluate_poidh_egress, poidh_mcp_tool_definitions,
+    PoidhChainVerification, PoidhClaimMedia, PoidhContractDescriptor, PoidhError, PoidhEthUsdQuote,
+    PoidhExpectedSnapshot, PoidhFeedFilter, PoidhFeedItem, PoidhFeedResult, PoidhFeedSort,
+    PoidhMcpContext, PoidhNetwork, PoidhOpRecord, PoidhOpStatus, PoidhPendingWithdrawal,
+    PoidhPinnedClaimArtifact, PoidhPinningProvider, PoidhPinningStatus, PoidhProofPreflightReport,
+    PoidhProofUrlReport, PoidhRpcPolicy, PoidhShieldTransferReceipt, PoidhVerificationStatus,
+    REMOTE_MCP_POIDH_PROPOSE_TOOLS, REMOTE_MCP_POIDH_READ_TOOLS, clear_poidh_pinning_config,
+    dismiss_prepared_poidh_op, dispatch_poidh_mcp_tool, evaluate_poidh_egress, fetch_poidh_account,
+    fetch_poidh_bounties_feed, fetch_poidh_bounty_detail, fetch_poidh_claim_media,
+    pin_scrubbed_proof_for_claim, poidh_mcp_tool_definitions, poidh_pinning_status,
     poidh_v3_contract_registry, preflight_proof_bytes, preflight_proof_file,
-    query_pending_withdrawals, validate_proof_url, verify_bounty_on_chain,
+    prepare_poidh_tx_proposal, query_eth_usd_price, query_pending_withdrawals,
+    save_poidh_pinning_config, shield_step1_transfer_base_eth_tor, validate_proof_url,
+    verify_bounty_on_chain,
 };
 pub use vault::{
     VaultEntry, VaultEnvelope, VaultError, VaultPayload, WalletKind, WalletRecoveryVault,

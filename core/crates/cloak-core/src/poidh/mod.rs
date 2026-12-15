@@ -7,7 +7,10 @@
 //! on-chain signing is restricted to explicit human-approved foreground flows with EOA checks,
 //! simulation, JCS intent binding, and `0600` pre-dispatch op journaling.
 
+pub mod feed;
 pub mod mcp;
+pub mod media;
+pub mod pinning;
 pub mod rpc;
 pub mod tx;
 
@@ -27,32 +30,46 @@ use crate::taskmarket::{
     scan_for_disclosure, scrub_deliverable_metadata, sha256_hex_bytes,
 };
 
+pub use feed::{
+    MAX_FEED_RESPONSE_BYTES, PoidhFeedFilter, PoidhFeedItem, PoidhFeedResult, PoidhFeedSort,
+    fetch_poidh_account, fetch_poidh_bounties_feed, fetch_poidh_bounty_detail,
+};
 pub use mcp::{
-    PoidhMcpContext, REMOTE_MCP_POIDH_READ_TOOLS, dispatch_poidh_mcp_tool,
-    poidh_mcp_tool_definitions,
+    PoidhMcpContext, REMOTE_MCP_POIDH_PROPOSE_TOOLS, REMOTE_MCP_POIDH_READ_TOOLS,
+    dispatch_poidh_mcp_tool, poidh_mcp_tool_definitions,
+};
+pub use media::{
+    MAX_CLAIM_IMAGE_BYTES, MAX_CLAIM_METADATA_BYTES, PoidhClaimMedia, fetch_poidh_claim_media,
+    sniff_safe_raster_mime,
+};
+pub use pinning::{
+    PoidhPinnedClaimArtifact, PoidhPinningProvider, PoidhPinningStatus,
+    clear_poidh_pinning_config, pin_scrubbed_proof_for_claim, poidh_pinning_status,
+    save_poidh_pinning_config,
 };
 pub use rpc::{
     OnChainBounty, OnChainBountyStage, OnChainClaim, OnChainVoteTracker, PoidhChainVerification,
-    PoidhExpectedSnapshot, PoidhPendingWithdrawal, PoidhRpcPolicy, PoidhVerificationStatus,
-    decode_bool_word, decode_bounty_tuple, decode_claim_tuple, decode_claims_array,
-    decode_uint256_word, decode_voting_tracker, encode_address_call, encode_empty_call,
-    encode_uint256_call, encode_uint256_uint256_call, evaluate_poidh_egress, format_wei_exact,
-    function_selector, query_bounty_claims_on_chain, query_pending_withdrawals,
-    verify_bounty_on_chain,
+    PoidhEthUsdQuote, PoidhExpectedSnapshot, PoidhPendingWithdrawal, PoidhRpcPolicy,
+    PoidhVerificationStatus, decode_bool_word, decode_bounty_tuple, decode_chainlink_eth_usd_round,
+    decode_claim_tuple, decode_claims_array, decode_uint256_word, decode_voting_tracker,
+    encode_address_call, encode_empty_call, encode_uint256_call, encode_uint256_uint256_call,
+    evaluate_poidh_egress, format_wei_exact, function_selector, query_bounty_claims_on_chain,
+    query_eth_usd_price, query_pending_withdrawals, verify_bounty_on_chain,
 };
 pub use tx::{
     PoidhChainBalance, PoidhExecuteTxRequest, PoidhLocalDraft, PoidhOpRecord, PoidhOpStatus,
-    PoidhPrepareTxRequest, PoidhTxAction, PoidhWalletStatus, SIG_ACCEPT_CLAIM,
-    SIG_CANCEL_OPEN_BOUNTY, SIG_CANCEL_SOLO_BOUNTY, SIG_CLAIM_REFUND_CANCELLED, SIG_CREATE_CLAIM,
-    SIG_CREATE_OPEN_BOUNTY, SIG_CREATE_SOLO_BOUNTY, SIG_JOIN_OPEN_BOUNTY, SIG_RESOLVE_VOTE,
-    SIG_SUBMIT_CLAIM_FOR_VOTE, SIG_VOTE_CLAIM, SIG_WITHDRAW, SIG_WITHDRAW_FROM_OPEN_BOUNTY,
-    create_poidh_wallet, delete_poidh_draft, encode_create_bounty_calldata,
-    encode_create_claim_calldata, encode_join_open_bounty_calldata, encode_single_uint256_calldata,
-    encode_two_uint256_calldata, encode_vote_claim_calldata, encode_withdraw_calldata,
-    execute_prepared_poidh_tx, export_poidh_wallet_entry, import_poidh_wallet,
-    import_poidh_wallet_entry, is_allowed_m3_selector, is_allowed_v3_selector, list_poidh_drafts,
-    list_poidh_ops, poidh_wallet_status, prepare_poidh_tx, query_poidh_wallet_balance,
-    reconcile_poidh_op, save_poidh_draft,
+    PoidhPrepareTxRequest, PoidhShieldTransferReceipt, PoidhTxAction, PoidhWalletStatus,
+    SIG_ACCEPT_CLAIM, SIG_CANCEL_OPEN_BOUNTY, SIG_CANCEL_SOLO_BOUNTY, SIG_CLAIM_REFUND_CANCELLED,
+    SIG_CREATE_CLAIM, SIG_CREATE_OPEN_BOUNTY, SIG_CREATE_SOLO_BOUNTY, SIG_JOIN_OPEN_BOUNTY,
+    SIG_RESOLVE_VOTE, SIG_SUBMIT_CLAIM_FOR_VOTE, SIG_VOTE_CLAIM, SIG_WITHDRAW,
+    SIG_WITHDRAW_FROM_OPEN_BOUNTY, create_poidh_wallet, delete_poidh_draft,
+    dismiss_prepared_poidh_op, encode_create_bounty_calldata, encode_create_claim_calldata,
+    encode_join_open_bounty_calldata, encode_single_uint256_calldata, encode_two_uint256_calldata,
+    encode_vote_claim_calldata, encode_withdraw_calldata, execute_prepared_poidh_tx,
+    export_poidh_wallet_entry, import_poidh_wallet, import_poidh_wallet_entry,
+    is_allowed_m3_selector, is_allowed_v3_selector, list_poidh_drafts, list_poidh_ops,
+    poidh_wallet_status, prepare_poidh_tx, prepare_poidh_tx_proposal, query_poidh_wallet_balance,
+    reconcile_poidh_op, save_poidh_draft, shield_step1_transfer_base_eth_tor,
 };
 
 pub const MAX_PROOF_PREFLIGHT_BYTES: usize = 25 * 1024 * 1024;
@@ -526,6 +543,41 @@ pub fn preflight_proof_file(
     preflight_proof_file_with_review(data_dir, source_path, private_terms, private_corpus, export_path, None)
 }
 
+fn preflight_proof_file_canonical(
+    data_dir: &Path,
+    source_path: &Path,
+    private_terms: &[String],
+    private_corpus: &[(String, String)],
+) -> Result<(PathBuf, Vec<u8>, &'static str, PoidhProofPreflightReport), PoidhError> {
+    reject_symlink_path(source_path).map_err(|e| PoidhError::UnsafePath(e.to_string()))?;
+    let (canon, buf) = read_safe_mcp_staging_bytes(data_dir, source_path, MAX_PROOF_PREFLIGHT_BYTES, false)
+        .map_err(|e| match e {
+            TaskmarketError::InvalidState(m) if m.contains("exceeds maximum") => PoidhError::OversizedFile,
+            other => PoidhError::UnsafePath(other.to_string()),
+        })?;
+    let file_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("proof").to_string();
+    let mime = infer_mime(&file_name);
+    let enriched_corpus = if let Ok(text) = std::str::from_utf8(&buf) {
+        let probe: String = text.chars().take(8_000).collect();
+        collect_private_corpus_from_data_dir(data_dir, &probe, private_corpus)
+    } else {
+        private_corpus.to_vec()
+    };
+    let (scrubbed, report) = preflight_proof_bytes(&buf, mime, &file_name, private_terms, &enriched_corpus)?;
+    Ok((canon, scrubbed, mime, report))
+}
+
+pub(crate) fn preflight_proof_file_bytes(
+    data_dir: &Path,
+    source_path: &Path,
+    private_terms: &[String],
+    private_corpus: &[(String, String)],
+) -> Result<(Vec<u8>, &'static str, PoidhProofPreflightReport), PoidhError> {
+    let (_, scrubbed, mime, report) =
+        preflight_proof_file_canonical(data_dir, source_path, private_terms, private_corpus)?;
+    Ok((scrubbed, mime, report))
+}
+
 /// A reviewed export compares the digest of the same buffer used to create the copy.
 pub fn preflight_proof_file_with_review(
     data_dir: &Path,
@@ -535,21 +587,8 @@ pub fn preflight_proof_file_with_review(
     export_path: Option<&Path>,
     reviewed_sha256: Option<&str>,
 ) -> Result<PoidhProofPreflightReport, PoidhError> {
-    reject_symlink_path(source_path).map_err(|e| PoidhError::UnsafePath(e.to_string()))?;
-    let (canon, buf) = read_safe_mcp_staging_bytes(data_dir, source_path, MAX_PROOF_PREFLIGHT_BYTES, false)
-        .map_err(|e| match e {
-            TaskmarketError::InvalidState(m) if m.contains("exceeds maximum") => PoidhError::OversizedFile,
-            other => PoidhError::UnsafePath(other.to_string()),
-        })?;
-    let file_name = canon.file_name().and_then(|s| s.to_str()).unwrap_or("proof").to_string();
-    let enriched_corpus = if let Ok(text) = std::str::from_utf8(&buf) {
-        let probe: String = text.chars().take(8_000).collect();
-        collect_private_corpus_from_data_dir(data_dir, &probe, private_corpus)
-    } else {
-        private_corpus.to_vec()
-    };
-    let (scrubbed, mut report) =
-        preflight_proof_bytes(&buf, infer_mime(&file_name), &file_name, private_terms, &enriched_corpus)?;
+    let (canon, scrubbed, _, mut report) =
+        preflight_proof_file_canonical(data_dir, source_path, private_terms, private_corpus)?;
     if let Some(dest) = export_path {
         if reviewed_sha256.is_some_and(|digest| digest != report.original_sha256) {
             return Err(PoidhError::Blocked("The original changed. Check the file again before saving.".into()));

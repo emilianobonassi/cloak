@@ -89,6 +89,12 @@ extension AppDelegate {
         Notifier.shared.onOpenIMD = { [unowned self] _ in
             self.showLocalWork(tab: .imd)
         }
+        Notifier.shared.onOpenPOIDH = { [unowned self] target in
+            self.showLocalWork(tab: .poidh)
+            if let target, !target.isEmpty {
+                NotificationCenter.default.post(name: .cloakPoidhNotificationTarget, object: target)
+            }
+        }
         Notifier.shared.start()
         noticeFinishedDownloads()
         supervisor.allowStart = { AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud }

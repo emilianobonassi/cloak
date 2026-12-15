@@ -710,8 +710,8 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         posture_support: "torSupported",
         prefixes: &["cloak_poidh_"],
         read_tools: REMOTE_MCP_POIDH_READ_TOOLS,
-        propose_tools: &[],
-        corpus_tools: &["cloak_poidh_preflight_proof"],
+        propose_tools: crate::poidh::REMOTE_MCP_POIDH_PROPOSE_TOOLS,
+        corpus_tools: &["cloak_poidh_preflight_proof", "cloak_poidh_propose_tx"],
         remote_safe: true,
         remote_propose_safe: false,
         remote_private_cloud_only: true,
@@ -1361,6 +1361,64 @@ pub fn collect_pending_proposals(
                 non_empty(prop.exact_effect, "Review verified SHA-256 Malibu host installer script before executing.".into()),
                 non_empty(prop.proposed_by, "Malibu Workbench".into()),
                 status, prop.created_at, None, stale_reason,
+            ));
+        }
+    }
+
+    let poidh_ops_path = data_dir.join("poidh").join("ops.json");
+    if let Ok(Some(ops)) =
+        read_bounded_json::<Vec<crate::poidh::PoidhOpRecord>>(&poidh_ops_path, DEFAULT_JOURNAL_MAX_BYTES)
+    {
+        for op in ops
+            .into_iter()
+            .filter(|o| o.status == crate::poidh::PoidhOpStatus::Prepared && o.proposed_by.is_some())
+        {
+            let expired = DateTime::parse_from_rfc3339(&op.expires_at_utc)
+                .ok()
+                .is_some_and(|exp| exp.with_timezone(&Utc) <= now);
+            let epoch_drifted = effective_ah_epoch > 0
+                && op.policy_epoch.is_some_and(|e| e > 0 && e != effective_ah_epoch);
+            let (status, stale_reason) = if expired {
+                (
+                    PendingProposalStatus::Stale,
+                    Some("Prepared quote expired — ask the agent to prepare a fresh proposal.".into()),
+                )
+            } else if epoch_drifted {
+                (
+                    PendingProposalStatus::Stale,
+                    Some("Security posture changed after preparation — re-prepare before signing.".into()),
+                )
+            } else if private_cloud_blocked {
+                (
+                    PendingProposalStatus::Stale,
+                    Some("POIDH transactions require All modes with Offline Session off.".into()),
+                )
+            } else {
+                (PendingProposalStatus::Pending, None)
+            };
+            let title = format!("POIDH · {} ({})", op.action_label, op.network.display_name());
+            let effect = op
+                .proposal_rationale
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    op.summary_lines
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "Review simulated POIDH v3 transaction before Touch ID signing.".into())
+                });
+            let proposer = op.proposed_by.unwrap_or_else(|| "Connected Agent".into());
+            items.push(proposal_item(
+                op.op_id.clone(),
+                ("poidh", "POIDH", "localWork", "poidh"),
+                Some(op.op_id),
+                title,
+                effect,
+                proposer,
+                status,
+                op.created_at_utc,
+                None,
+                stale_reason,
             ));
         }
     }

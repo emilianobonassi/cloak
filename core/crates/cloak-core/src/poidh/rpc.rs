@@ -5,7 +5,8 @@
 //! `TorSocksResolver::build_http_client`, no redirects, and bounded JSON-RPC streaming.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -666,4 +667,117 @@ pub async fn query_bounty_claims_on_chain(
     verify_rpc_chain_id(&by_id, id.chain_id)?;
     let bytes = decode_hex_result(&extract_result_hex(&by_id, 2, "getClaimsByBountyId")?)?;
     decode_claims_array(&bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoidhEthUsdQuote {
+    pub network: PoidhNetwork,
+    pub price_usd: f64,
+    pub updated_at_unix: u64,
+    pub aggregator_address: String,
+    pub verified_via_tor: bool,
+}
+
+static ETH_USD_CACHE: OnceLock<Mutex<HashMap<(PoidhNetwork, bool), (Instant, PoidhEthUsdQuote)>>> =
+    OnceLock::new();
+
+const ETH_USD_CACHE_TTL: Duration = Duration::from_secs(300);
+const CHAINLINK_MAX_STALE_SECS: u64 = 7_200;
+
+fn chainlink_eth_usd_aggregator(network: PoidhNetwork) -> &'static str {
+    match network {
+        PoidhNetwork::Ethereum => "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+        PoidhNetwork::Base => "0x71041dddad3595F9CEd3DCCCFBe3D1F4b0a16Bb7",
+        PoidhNetwork::Arbitrum => "0x639Fe6ab55C921f74e7fac1ee960C0B6293ba612",
+    }
+}
+
+/// Decodes Chainlink AggregatorV3 `latestRoundData()` tuple `(roundId, answer, startedAt, updatedAt, answeredInRound)`.
+pub fn decode_chainlink_eth_usd_round(bytes: &[u8]) -> Result<(f64, u64), PoidhError> {
+    if bytes.len() < 5 * 32 {
+        return Err(PoidhError::RpcDecode(
+            "Chainlink latestRoundData response shorter than 5 words.".into(),
+        ));
+    }
+    // int256 answer: reject negative or zero prices (MSB bit set in two's complement).
+    if (bytes[32] & 0x80) != 0 {
+        return Err(PoidhError::RpcDecode(
+            "Chainlink ETH/USD price was negative.".into(),
+        ));
+    }
+    let answer_str = u256_be_to_decimal(&bytes[32..64]);
+    let answer_u128 = answer_str.parse::<u128>().map_err(|_| {
+        PoidhError::RpcDecode("Chainlink ETH/USD answer exceeded numeric bounds.".into())
+    })?;
+    if answer_u128 == 0 {
+        return Err(PoidhError::RpcDecode(
+            "Chainlink ETH/USD price was zero.".into(),
+        ));
+    }
+    let updated_at = word_to_u64(&bytes[96..128])?;
+    let price_usd = (answer_u128 as f64) / 100_000_000.0;
+    if !price_usd.is_finite() || price_usd <= 0.0 || price_usd > 1_000_000.0 {
+        return Err(PoidhError::RpcDecode(
+            "Chainlink ETH/USD price was outside sanity range.".into(),
+        ));
+    }
+    Ok((price_usd, updated_at))
+}
+
+/// Queries live on-chain Chainlink `ETH/USD` price (8 decimals) with a 5-minute TTL cache.
+pub async fn query_eth_usd_price(
+    network: PoidhNetwork,
+    policy: &PoidhRpcPolicy,
+) -> Result<PoidhEthUsdQuote, PoidhError> {
+    let decision = evaluate_poidh_egress(
+        policy.profile,
+        policy.offline,
+        policy.prefer_tor,
+        policy.tor_socks_proxy.as_deref(),
+    );
+    if !decision.allowed {
+        return Err(PoidhError::Blocked(decision.reason.unwrap_or_else(|| {
+            "Price oracle reads are blocked by security policy.".into()
+        })));
+    }
+    let cache = ETH_USD_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = (network, decision.use_tor);
+    if policy.rpc_url_override.is_none()
+        && let Ok(guard) = cache.lock()
+        && let Some((ts, quote)) = guard.get(&cache_key)
+        && ts.elapsed() < ETH_USD_CACHE_TTL
+    {
+        return Ok(quote.clone());
+    }
+    let feed = chainlink_eth_usd_aggregator(network);
+    let batch = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "eth_call", "params": [{"to": feed, "data": "0xfeaf968c"}, "latest"]}),
+    ];
+    let (_, verified_via_tor, by_id) = send_rpc_batch(network, policy, batch).await?;
+    verify_rpc_chain_id(&by_id, network.chain_id())?;
+    let bytes = decode_hex_result(&extract_result_hex(&by_id, 2, "latestRoundData")?)?;
+    let (price_usd, updated_at_unix) = decode_chainlink_eth_usd_round(&bytes)?;
+    let now_unix = Utc::now().timestamp().max(0) as u64;
+    if !policy.allow_loopback_rpc_for_test
+        && now_unix.saturating_sub(updated_at_unix) > CHAINLINK_MAX_STALE_SECS
+    {
+        return Err(PoidhError::RpcDecode(
+            "Chainlink ETH/USD oracle price is stale.".into(),
+        ));
+    }
+    let quote = PoidhEthUsdQuote {
+        network,
+        price_usd,
+        updated_at_unix,
+        aggregator_address: feed.to_string(),
+        verified_via_tor,
+    };
+    if policy.rpc_url_override.is_none()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.insert(cache_key, (Instant::now(), quote.clone()));
+    }
+    Ok(quote)
 }

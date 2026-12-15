@@ -468,7 +468,9 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, Some(eff_profile), offline) {
                         Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
                     } else {
-                        let required_scope = if n == "cloak_poidh_preflight_proof"
+                        let required_scope = if n == "cloak_poidh_propose_tx" {
+                            ContextPermissionScope::WriteDrafts
+                        } else if n == "cloak_poidh_preflight_proof"
                             && args.get("filePath").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
                         {
                             ContextPermissionScope::ReadLibraryFiles
@@ -493,6 +495,12 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 };
                                 let data_dir = backend.taskmarket_data_dir();
                                 let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
+                                let policy_epoch = cloak_core::agent_home::PolicyEpochStore::open(&data_dir)
+                                    .current(Utc::now())
+                                    .ok()
+                                    .flatten()
+                                    .map(|s| s.policy_epoch)
+                                    .unwrap_or(0);
                                 let ctx = PoidhMcpContext {
                                     data_dir: &data_dir,
                                     is_remote,
@@ -502,6 +510,8 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                     tor_socks_proxy: tor_proxy.as_deref(),
                                     private_terms: &private_terms,
                                     private_corpus: &private_corpus,
+                                    app_name: Some(app_name),
+                                    policy_epoch,
                                 };
                                 dispatch_poidh_mcp_tool(n, &args, &ctx)
                                     .await

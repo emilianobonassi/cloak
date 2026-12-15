@@ -285,48 +285,188 @@ extension BreakUIStore {
         if let existing = cache.poidh { return existing }
         let store = PoidhStore()
         let isW = mode == .worst || mode == .huge
-        let count = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 5 : 3)))
+        let count = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 6 : 4)))
+        let nowUnix = Int(Date.now.timeIntervalSince1970)
         var items: [[String: Any]] = (0..<count).map { i in
             let num = 1_200 + i
             let onChain = num - 986
             let title: String
             let desc: String
             let wei: String
+            let usd: Double
+            let album: String?
+            let created: Int
             if isW && i == 0 {
                 title = "Aleksandra Wiśniewska-Kowalczyk · [Claim](https://evil.example) <script>alert(1)</script> نور الهدى · Benachrichtigungseinstellungen"
                 desc = "Deliver verified proof to bartholomew.fitzgerald@northwind-industries-holdings.example.com — https://poidh.example/very/long/unbreakable/url/path/without/any/spaces/at/all/2026/12/14/bounty.json · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya"
                 wei = "123456789000000000000000000"
+                usd = 12_345_678.9
+                album = "customer-feedback-from-enterprise-onboarding"
+                created = 0
             } else if isW && i == 1 {
-                title = "Compare target #2 — 👩🏽‍💻 Priya · Multi-contributor Base bounty with very long title"
+                title = "Compare target #2 — 👩🏽‍💻 Priya · Multi-contributor Base bounty with stacked Vietnamese diacritics Đặng Thị Ngọc Hân"
                 desc = "Second side-by-side bounty in Compare mode with empty lines and trailing unicode."
                 wei = "1"
+                usd = 0.0
+                album = "نور-الهدى"
+                created = nowUnix - 10
             } else {
-                title = "POIDH Base Bounty #\(i + 1)"
-                desc = "Submit clear photo or video proof satisfying issuer checklist."
-                wei = mode == .one ? "1" : "250000000000000000"
+                title = i == 0 ? "Photo of the sunset over Golden Gate Bridge" : "POIDH Base Bounty #\(i + 1)"
+                desc = "Submit clear photo or video proof satisfying every item on the issuer checklist."
+                wei = mode == .one ? "1000000000000000" : "\(25 * (i + 1))000000000000000"
+                usd = mode == .one ? 3.42 : Double(85 * (i + 1))
+                album = i % 2 == 0 ? "publicgoods" : "base"
+                created = nowUnix - (i * 86_400 * 3)
             }
-            return [
+            var row: [String: Any] = [
                 "id": num, "chainId": 8453, "onChainId": onChain,
                 "url": "https://poidh.xyz/base/bounty/\(num)",
                 "title": title, "description": desc, "amount": wei,
+                "priceUsd": usd, "createdAt": "\(created)",
                 "issuer": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
                 "inProgress": true, "isCanceled": false, "isVoting": false,
                 "isMultiplayer": i % 2 == 1, "hasClaims": i % 2 == 0, "hasParticipants": i % 2 == 1,
             ]
+            if let album { row["album"] = album }
+            return row
         }
         if isW {
             items.append(["url": "https://poidh.xyz/degen/bounty/42"])
             items.append(["url": "https://poidh.xyz/base/bounty/1999", "title": ""])
         }
-        let page: PoidhPage = (mode == .empty ? PoidhPage() : Self.decodeWork(["items": items])) ?? PoidhPage()
+        let page: PoidhPage = (mode == .empty ? PoidhPage() : Self.decodeWork(["items": items, "nextCursor": isW ? "cursor-page-2" : NSNull()])) ?? PoidhPage()
         let pinID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[0].id : nil
         let focusID: PoidhID? = isW && page.rows.count >= 2 ? page.rows[1].id : nil
+
+        let wallet: PoidhWalletStatusDTO? = mode == .empty ? nil : Self.decodeWork([
+            "configured": true,
+            "walletAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "keyStoredInVault": true,
+            "secretBacking": "macOS Keychain",
+            "secretBackingOsManaged": true,
+        ])
+        var balances: [PoidhID.Network: PoidhChainBalanceDTO] = [:]
+        if mode != .empty, let bal: PoidhChainBalanceDTO = Self.decodeWork([
+            "network": "base", "chainId": 8453,
+            "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "balanceWei": isW ? "12345678900000000000000000" : "250000000000000000",
+            "balanceEth": isW ? "12,345,678.9 ETH" : "0.25 ETH",
+            "pendingWithdrawalWei": mode == .one ? "1" : "80000000000000000",
+            "pendingWithdrawalEth": mode == .one ? "0.000000000000000001 ETH" : "0.08 ETH",
+            "hasWithdrawable": true, "isEoa": true,
+            "rpcEndpoint": "https://base-rpc.publicnode.com",
+            "verifiedViaTor": true, "checkedAtUtc": "2026-12-15T00:00:00Z",
+        ]) {
+            balances[.base] = bal
+        }
+        let iso = ISO8601DateFormatter()
+        let futureExpiry = iso.string(from: Date.now.addingTimeInterval(900))
+        let pastExpiry = iso.string(from: Date.now.addingTimeInterval(-900))
+        var ops: [PoidhOpRecordDTO] = []
+        if mode != .empty {
+            let opRows: [[String: Any]] = isW ? [
+                [
+                    "opId": "prop-live-1", "status": "prepared", "actionKind": "createClaim",
+                    "actionLabel": "Submit proof claim", "network": "base", "chainId": 8453,
+                    "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+                    "payerAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                    "canonicalBountyUrl": "https://poidh.xyz/base/bounty/1200",
+                    "selector": "0xabcdef01", "calldataHex": "0xabcdef01",
+                    "valueWei": "0", "valueEth": "0 ETH", "nonce": 7, "gasLimit": 210_000,
+                    "maxPriorityFeePerGasWei": "1000000", "maxFeePerGasWei": "20000000",
+                    "estimatedMaxFeeWei": "4200000000000", "estimatedMaxFeeEth": "0.0000042 ETH",
+                    "summaryLines": ["Bounty: Base #1200", "Proof verified locally & EXIF stripped."],
+                    "reviewedIntentHash": "0x" + String(repeating: "ab", count: 32),
+                    "rpcEndpoint": "https://base-rpc.publicnode.com", "verifiedViaTor": true,
+                    "createdAtUtc": "2026-12-15T00:00:00Z", "expiresAtUtc": futureExpiry,
+                    "updatedAtUtc": "2026-12-15T00:00:00Z",
+                    "proposedBy": "Claude Code · Aleksandra Wiśniewska-Kowalczyk",
+                    "proposalRationale": "Scouted zero-claim Base bounty and verified EXIF-free proof photo locally (<script>alert(1)</script>).",
+                    "policyEpoch": 1,
+                ],
+                [
+                    "opId": "prop-expired-2", "status": "prepared", "actionKind": "voteClaim",
+                    "actionLabel": "Vote Yes on claim", "network": "arbitrum", "chainId": 42161,
+                    "contractAddress": "0x5555Fa783936C260f77385b4E153B9725feF1719",
+                    "payerAddress": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                    "selector": "0x12345678", "calldataHex": "0x12345678",
+                    "valueWei": "0", "valueEth": "0 ETH", "nonce": 8, "gasLimit": 120_000,
+                    "maxPriorityFeePerGasWei": "1000000", "maxFeePerGasWei": "20000000",
+                    "estimatedMaxFeeWei": "2400000000000", "estimatedMaxFeeEth": "0.0000024 ETH",
+                    "summaryLines": ["Expired agent proposal test."],
+                    "reviewedIntentHash": "0x" + String(repeating: "cd", count: 32),
+                    "rpcEndpoint": "https://arbitrum-one-rpc.publicnode.com", "verifiedViaTor": true,
+                    "createdAtUtc": "2026-12-14T23:00:00Z", "expiresAtUtc": pastExpiry,
+                    "updatedAtUtc": "2026-12-14T23:00:00Z",
+                    "proposedBy": "Codex Agent", "proposalRationale": "Expired quote must only offer Dismiss.",
+                    "policyEpoch": 1,
+                ],
+            ] : []
+            ops = Self.decodeWork(opRows) ?? []
+        }
+        let draftCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 60 : (isW ? 12 : 2)))
+        let draftsArr: [[String: Any]] = (0..<draftCount).map { i in
+            [
+                "draftId": "draft-\(i)", "network": "base", "isOpen": i % 2 == 0,
+                "name": isW && i == 0 ? "Benachrichtigungseinstellungen — نور الهدى · 👩🏽‍💻 Priya" : "Draft Bounty #\(i + 1)",
+                "description": isW ? String(repeating: "Detailed proof requirement checklist. ", count: 12) : "Include clear photo proof.",
+                "amountWei": "50000000000000000", "amountEth": "0.05 ETH",
+                "createdAtUtc": "2026-12-15T00:00:00Z", "updatedAtUtc": "2026-12-15T00:00:00Z",
+            ]
+        }
+        let drafts: [PoidhLocalDraftDTO] = Self.decodeWork(draftsArr) ?? []
+        var quotes: [PoidhID.Network: PoidhEthUsdQuoteDTO] = [:]
+        if let q: PoidhEthUsdQuoteDTO = Self.decodeWork([
+            "network": "base", "priceUsd": 3_420.5, "updatedAtUnix": UInt64(nowUnix),
+            "aggregatorAddress": "0x71041dddad3595F9CEd3DCCCFBe3D1F4b0a16Bb7", "verifiedViaTor": true,
+        ]) {
+            quotes[.base] = q
+        }
+        let pinning: PoidhPinningStatusDTO? = mode == .empty ? nil : Self.decodeWork([
+            "configured": mode == .demo || isW, "provider": "pinataJwt",
+            "endpointDisplay": "Pinata IPFS (pinata.cloud)",
+            "secretBacking": "macOS Keychain", "secretBackingOsManaged": true,
+        ])
+        let account: PoidhAccountActivityDTO? = mode == .empty ? nil : Self.decodeWork([
+            "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            "poidhScore": mode == .one ? 1 : (isW ? 1_284_000 : 142),
+            "profile": [
+                "address": "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+                "name": isW ? "aleksandra-wisniewska-kowalczyk.base.eth" : "builder.base.eth",
+                "farcasterHandle": isW ? "thisisaverylongusernamethatisallowed" : "builder",
+            ],
+            "summary": [
+                "bountiesCreated": mode == .one ? 1 : (isW ? 1_284 : 4),
+                "claimsSubmitted": mode == .one ? 1 : (isW ? 9_999 : 12),
+                "claimsWon": mode == .one ? 1 : (isW ? 420 : 5),
+                "nftsHeld": mode == .one ? 1 : (isW ? 25 : 3),
+            ],
+            "bounties": [[
+                "bountyId": 1200, "chainId": 8453,
+                "title": isW ? "Aleksandra Wiśniewska-Kowalczyk · Đặng Thị Ngọc Hân" : "Sample Created Bounty",
+                "statusLabel": "Open", "url": "https://poidh.xyz/base/bounty/1200",
+                "priceUsd": isW ? 12_345_678.9 : 175.0, "album": "publicgoods", "relationship": "issuer",
+            ]],
+            "claims": [[
+                "claimId": 10676, "chainId": 8453, "title": "Verified Proof Photo",
+                "description": "Submitted clean EXIF-free photo.", "isAccepted": true, "claimStatus": "accepted",
+            ]],
+            "nfts": [],
+        ])
+
         store.applyBreakUIFixture(
             page: page,
             pin: pinID,
             focus: focusID,
             withdrawalError: isW ? "RPC quorum failed on Base (8453) for 0x71C7656EC7ab88b098defB751B7401B5f6d8976F — <script>alert(1)</script>" : nil,
-            proofError: isW ? "1 secret finding(s) detected in Q3 Board Deck — FINAL v12 [approved by legal].pdf" : nil
+            proofError: isW ? "1 secret finding detected in Q3 Board Deck — FINAL v12 [approved by legal].pdf" : nil,
+            walletStatus: wallet,
+            walletBalances: balances,
+            ops: ops,
+            drafts: drafts,
+            ethUsdRates: quotes,
+            pinningStatus: pinning,
+            accountActivity: account
         )
         cache.poidh = store
         return store

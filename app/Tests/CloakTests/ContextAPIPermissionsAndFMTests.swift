@@ -151,7 +151,9 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_pearl_check_tool_call", "cloak_pearl_propose_run", "cloak_pearl_audit_receipts",
             "cloak_malibu_describe", "cloak_malibu_host_status",
             "cloak_yukon_describe", "cloak_yukon_inspect_checkout", "cloak_yukon_preflight_scan", "cloak_yukon_ledger",
-            "cloak_poidh_status", "cloak_poidh_verify_bounty", "cloak_poidh_pending_withdrawals", "cloak_poidh_preflight_proof",
+            "cloak_poidh_status", "cloak_poidh_list_bounties", "cloak_poidh_verify_bounty",
+            "cloak_poidh_list_claims", "cloak_poidh_account_summary", "cloak_poidh_pending_withdrawals",
+            "cloak_poidh_preflight_proof", "cloak_poidh_propose_tx",
         ]
         #if CLOAK_DEV_PRIVATE_FUNDS
         expectedTools.insert("cloak_tacit_review")
@@ -180,6 +182,8 @@ struct ContextAPIPermissionsAndFMTests {
         #expect(poidhStatusSC["readOnly"] as? Bool == true)
         #expect(poidhStatusSC["canSign"] as? Bool == false)
         #expect((poidhStatusSC["contracts"] as? [[String: Any]])?.count == 3)
+        let poidhProposeDenied = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": ["name": "cloak_poidh_propose_tx", "arguments": ["action": ["kind": "withdraw", "network": "base"], "rationale": "Test"]]]))
+        #expect(((try JSONSerialization.jsonObject(with: poidhProposeDenied.data) as? [String: Any])?["error"] as? [String: Any])?["code"] as? Int == -32003)
         let mcpCallOK = try await sendHTTP(method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: try JSONSerialization.data(withJSONObject: ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": ["name": "cloak_search_library", "arguments": ["query": "monthly rent", "purpose": "Verify lease cost"]]]))
         let mcpCallOKText = String(decoding: mcpCallOK.data, as: UTF8.self)
         #expect(mcpCallOKText.contains("lease.md")); #expect(mcpCallOKText.contains("$2,800"))
