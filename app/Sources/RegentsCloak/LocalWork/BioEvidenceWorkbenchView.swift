@@ -89,6 +89,10 @@ struct BioEvidenceWorkbenchView: View {
     }
 
     private var queryWorkbenchBar: some View {
+        let gateAllowed = activeSnap?.networkGate.allowed == true
+        let gateReason = activeSnap?.networkGate.reason.map { ScienceUI.nonEmpty($0, "") } ?? ""
+        let canSaveNote = !store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !store.noteSynthesisDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let queryPicker = Picker("Query Kind", selection: $store.researchQueryKind) {
             Text("Papers").tag("papers")
             Text("Patents").tag("patents")
@@ -97,10 +101,13 @@ struct BioEvidenceWorkbenchView: View {
             Text("Evidence Synthesis").tag("evidenceSynthesis")
         }.labelsHidden().controlSize(.small).frame(maxWidth: 170)
         let queryField = TextField("Ask a question about papers, patents, or clinical trials…", text: $store.researchQuestion)
-            .textFieldStyle(.roundedBorder).onSubmit { Task { await store.previewLiteratureResearch() } }
+            .textFieldStyle(.roundedBorder).onSubmit {
+                if gateAllowed { Task { await store.previewLiteratureResearch() } }
+            }
         let previewBtn = Button("Preview") { Task { await store.previewLiteratureResearch() } }
             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-            .disabled(store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+            .disabled(!gateAllowed || store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+            .help(gateAllowed ? "Preview the exact outgoing literature query on this Mac." : "Remote BIOS query preview is paused under \(store.globalNetworkSummary). Switch in Settings → General → Security.")
         let saveToggle = Button(showNoteComposer ? "Cancel" : "Add Note") { showNoteComposer.toggle() }
             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         return VStack(alignment: .leading, spacing: 8) {
@@ -118,6 +125,25 @@ struct BioEvidenceWorkbenchView: View {
                     }
                 }
             }
+            if !gateAllowed {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "lock.shield").font(.caption).foregroundStyle(.orange)
+                        ScienceUI.wrappedNote(
+                            gateReason.isEmpty
+                                ? "Remote query preview is paused (\(store.globalNetworkSummary)). Add Note and local templates work offline with no account or wallet."
+                                : "\(gateReason) Add Note and local templates still work offline.",
+                            color: .orange
+                        )
+                    }
+                } trailing: {
+                    AppleBlueLink(title: "Security Settings…") {
+                        AppDelegate.current?.showSettings(on: .general)
+                    }
+                    .font(.caption)
+                }
+                .padding(.top, 2)
+            }
             if showNoteComposer {
                 VStack(alignment: .leading, spacing: 6) {
                     TextField("Local synthesis notes or findings (saved privately on this Mac)…", text: $store.noteSynthesisDraft)
@@ -128,7 +154,10 @@ struct BioEvidenceWorkbenchView: View {
                     } trailing: {
                         Button("Save to Local Notebook") { Task { await store.saveLocalResearchNote() } }
                             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                            .disabled(store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
+                            .disabled(!canSaveNote || store.isBusy)
+                    }
+                    if !canSaveNote {
+                        ScienceUI.wrappedNote("Type a question above or enter a local note to save privately on this Mac.")
                     }
                 }
                 .padding(8)
@@ -191,9 +220,11 @@ struct BioEvidenceWorkbenchView: View {
                 ScienceUI.wrappedNote("No cached syntheses or OpenLabs studies loaded yet.")
             } else {
                 ForEach(items.prefix(researchLimit)) { item in
+                    let isUserAuthored = item.authorIdentity.localizedCaseInsensitiveContains("Cloak User")
+                    let canDelete = !item.researchId.hasPrefix("bio-res-sample-")
                     EvidenceClaimCard(
                         title: ScienceUI.nonEmpty(item.question, "Untitled Query"),
-                        synthesis: showUnverifiedSynthesis ? item.synthesisMarkdown : nil,
+                        synthesis: (showUnverifiedSynthesis || isUserAuthored) ? item.synthesisMarkdown : nil,
                         provenance: item.authorIdentity,
                         peerReview: item.peerReviewStatus,
                         correctness: item.correctnessAssessment,
@@ -224,7 +255,8 @@ struct BioEvidenceWorkbenchView: View {
                                 let cites = item.citations.isEmpty ? "" : "\n\nSources:\n- " + item.citations.joined(separator: "\n- ")
                                 send("Literature Synthesis (\(item.peerReviewStatus) · Correctness: \(item.correctnessAssessment))\nQuestion: \(item.question)\n\n\(item.synthesisMarkdown)\(cites)")
                             }
-                        }
+                        },
+                        onDelete: canDelete ? { Task { await store.deleteLocalResearchNote(id: item.researchId) } } : nil
                     )
                 }
                 BioPagedFooter(total: items.count, limit: $researchLimit, step: 20, noun: "syntheses")
@@ -391,6 +423,7 @@ private struct EvidenceClaimCard: View {
     let onOpenNotebook: () -> Void
     let onCopyBibTeX: () -> Void
     let onSendToChat: (() -> Void)?
+    let onDelete: (() -> Void)?
     @State private var isHovered = false
 
     var body: some View {
@@ -425,6 +458,9 @@ private struct EvidenceClaimCard: View {
                 Button("Copy BibTeX", action: onCopyBibTeX).buttonStyle(.cloakPush).controlSize(.mini)
                 if let onSendToChat {
                     Button("Discuss in Chat", action: onSendToChat).buttonStyle(.cloakPush).controlSize(.mini)
+                }
+                if let onDelete {
+                    Button("Delete", action: onDelete).buttonStyle(.cloakPush).controlSize(.mini)
                 }
             }
         }

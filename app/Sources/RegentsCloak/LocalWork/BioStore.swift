@@ -131,6 +131,92 @@ enum ScienceUI {
         """
     }
 
+    static let scienceTemplates: [(id: String, title: String, subtitle: String)] = [
+        ("bioemu2-mlx", "BioEmu2-MLX · Conformational Studio", "Boltzmann free-energy basins, RMSD trajectory, Cα contact map & local PDB parser"),
+        ("biodao-portfolio", "Bio Protocol BioDAOs · Research Portfolio", "Filterable VitaDAO, AthenaDAO, CerebrumDAO, CryoDAO, HairDAO & OpenLabs table + BibTeX"),
+        ("bio-ai-evidence", "Bio × AI · Evidence & Meta-Analysis", "PRISMA study filter, pure-Python forest plot, pooled SMD & I² heterogeneity"),
+        ("local-bio-models", "Local Apple Silicon Bio Models", "Compare BioEmu2-MLX, ESMC-300M, ESM-2 650M, BioMistral 7B & MedGemma 4B fit"),
+    ]
+
+    nonisolated static func marimoCandidatePaths(supportPath: String, homeDir: String) -> [String] {
+        [
+            URL(fileURLWithPath: supportPath).appendingPathComponent("runtime-packs/python-notebook/bin/marimo").path,
+            homeDir + "/.local/bin/marimo",
+            homeDir + "/.local/share/uv/tools/marimo/bin/marimo",
+            "/opt/homebrew/bin/marimo",
+            "/usr/local/bin/marimo",
+        ]
+    }
+
+    @MainActor
+    static func authenticateOwner(reason: String, onError: (String) -> Void) async -> Bool {
+        do {
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+            return true
+        } catch {
+            if error != .cancelled { onError(error.localizedDescription) }
+            return false
+        }
+    }
+
+    static let bioReturnLink = CloakReturnLink(
+        sphere: .localWork,
+        localWorkTabRaw: LocalWorkTab.bio.rawValue,
+        label: "Bio & Molecule"
+    )
+
+    @MainActor
+    static func globalNetworkSummary(settings: AppSettings) -> String {
+        if settings.offlineSessionEnforced { return "Offline session" }
+        switch settings.effectiveSecurityProfile {
+        case .localOnly: return "Local only"
+        case .anonCloud: return "Tor"
+        case .privateCloud: return "Allow all"
+        }
+    }
+
+    @MainActor
+    static func buildDisclosureContext(
+        settings: AppSettings,
+        extraTerms: [String] = [],
+        probeText: String,
+        sourcePath: String? = nil
+    ) async -> (terms: [String], corpus: [[String]]) {
+        let project = settings.activeProjectProfile
+        let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
+            active: project, globalTermsRaw: settings.doorPrivateTerms
+        )
+        var terms = PrivacyShieldPolicy.parsePrivateTerms(mergedRaw)
+        for extra in extraTerms where !terms.contains(where: { $0.caseInsensitiveCompare(extra) == .orderedSame }) {
+            terms.append(extra)
+        }
+        let folders = ProjectProfileResolver.effectiveApprovedFolders(
+            active: project, globalFolders: settings.localApprovedFolders
+        )
+        let useMemory = settings.localUseMemory
+        let syncHermes = settings.localSyncHermesMemory
+        let (projectName, projectNotes) = (project?.name, project?.localNotes)
+        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
+            let diskText: String = {
+                guard let path = sourcePath, !path.isEmpty,
+                      case .success(let text) = SafeLocalFileReader.readUTF8(url: URL(fileURLWithPath: path), maxBytes: 16_384)
+                else { return "" }
+                return text
+            }()
+            let probe = String((diskText.isEmpty ? probeText : diskText).prefix(8_000))
+            let mem = useMemory ? LocalMemoryStore().load(syncHermes: syncHermes) : .init()
+            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
+                probeText: probe,
+                userMarkdown: mem.user,
+                memoryMarkdown: mem.memory,
+                projectName: projectName,
+                projectNotes: projectNotes,
+                folders: folders
+            )
+        }.value
+        return (terms, corpus)
+    }
+
     @MainActor
     static func externalLinkButton(
         _ title: String,
@@ -181,14 +267,7 @@ final class BioStore {
     var labProvenance: [LabProvenanceRecordDTO] = []
 
     /// Derived strictly from Cloak's single global Security Profile (Local / Tor / Allow All) — never a per-app selector.
-    var globalNetworkSummary: String {
-        if settings.offlineSessionEnforced { return "Offline session" }
-        switch settings.effectiveSecurityProfile {
-        case .localOnly: return "Local only"
-        case .anonCloud: return "Tor"
-        case .privateCloud: return "Allow all"
-        }
-    }
+    var globalNetworkSummary: String { ScienceUI.globalNetworkSummary(settings: settings) }
 
     var researchQuestion = "" {
         didSet {
@@ -270,13 +349,7 @@ final class BioStore {
         let packDir = URL(fileURLWithPath: supportPath).appendingPathComponent("runtime-packs/python-notebook")
         let pyOK = has([packDir.appendingPathComponent("bin/python3").path, "/opt/homebrew/bin/python3", "/usr/bin/python3"])
         let uvOK = has([packDir.appendingPathComponent("bin/uv").path, "/opt/homebrew/bin/uv", "/usr/local/bin/uv", homeDir + "/.local/bin/uv"])
-        let marimoOK = has([
-            packDir.appendingPathComponent("bin/marimo").path,
-            homeDir + "/.local/bin/marimo",
-            homeDir + "/.local/share/uv/tools/marimo/bin/marimo",
-            "/opt/homebrew/bin/marimo",
-            "/usr/local/bin/marimo",
-        ])
+        let marimoOK = has(ScienceUI.marimoCandidatePaths(supportPath: supportPath, homeDir: homeDir))
         let packOK = fm.isExecutableFile(atPath: packDir.appendingPathComponent("bin/marimo").path)
         let siteCandidates = [
             packDir.appendingPathComponent("lib/python3.12/site-packages"),
@@ -387,42 +460,10 @@ final class BioStore {
             .filter { !$0.isEmpty }
     }
 
-    /// Builds merged global + project + local custom private terms AND local-folder RAG corpus
-    /// so Desktop GUI Molecule Lab & OpenLabs airlock match MCP disclosure protection 1:1.
     private func buildDisclosureContext(probeText: String, sourcePath: String? = nil) async -> (terms: [String], corpus: [[String]]) {
-        let project = settings.activeProjectProfile
-        let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
-            active: project, globalTermsRaw: settings.doorPrivateTerms
+        await ScienceUI.buildDisclosureContext(
+            settings: settings, extraTerms: parsedPrivateTerms(), probeText: probeText, sourcePath: sourcePath
         )
-        var terms = PrivacyShieldPolicy.parsePrivateTerms(mergedRaw)
-        for extra in parsedPrivateTerms() where !terms.contains(where: { $0.caseInsensitiveCompare(extra) == .orderedSame }) {
-            terms.append(extra)
-        }
-        let folders = ProjectProfileResolver.effectiveApprovedFolders(
-            active: project, globalFolders: settings.localApprovedFolders
-        )
-        let useMemory = settings.localUseMemory
-        let syncHermes = settings.localSyncHermesMemory
-        let (projectName, projectNotes) = (project?.name, project?.localNotes)
-        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
-            let diskText: String = {
-                guard let path = sourcePath, !path.isEmpty,
-                      case .success(let text) = SafeLocalFileReader.readUTF8(url: URL(fileURLWithPath: path), maxBytes: 16_384)
-                else { return "" }
-                return text
-            }()
-            let probe = String((diskText.isEmpty ? probeText : diskText).prefix(8_000))
-            let mem = useMemory ? LocalMemoryStore().load(syncHermes: syncHermes) : .init()
-            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
-                probeText: probe,
-                userMarkdown: mem.user,
-                memoryMarkdown: mem.memory,
-                projectName: projectName,
-                projectNotes: projectNotes,
-                folders: folders
-            )
-        }.value
-        return (terms, corpus)
     }
 
     func pickAndStageLabFile() async {
@@ -499,7 +540,14 @@ final class BioStore {
     }
 
     func saveLocalResearchNote() async {
-        let q = researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawQ = researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawSynth = noteSynthesisDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackTitle = rawSynth
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+            .map { String($0.prefix(120)) } ?? ""
+        let q = rawQ.isEmpty ? fallbackTitle : rawQ
         guard !q.isEmpty else { return }
         let cites = noteCitationsDraft
             .split(whereSeparator: { $0 == "\n" || $0 == "," })
@@ -509,7 +557,7 @@ final class BioStore {
             "dataDir": dataDir,
             "question": q,
             "queryKind": researchQueryKind,
-            "synthesisMarkdown": noteSynthesisDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            "synthesisMarkdown": rawSynth,
             "citations": cites,
         ]
         if let saved: BiosResearchResultDTO = await tracked({
@@ -597,15 +645,7 @@ final class BioStore {
     private func authenticateOwner(reason: String) async -> Bool {
         inFlightCount += 1
         defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
-            return true
-        } catch {
-            if error != .cancelled {
-                setError(error.localizedDescription)
-            }
-            return false
-        }
+        return await ScienceUI.authenticateOwner(reason: reason) { setError($0) }
     }
 
     func configureIdentity(kind: String, secret: String) async -> Bool {
@@ -646,7 +686,7 @@ final class BioStore {
             try await ScienceFFI.call("molecule.propose_upload", args)
         }) {
             stagedPayload = nil
-            setNotice("Prepared ‘\(op.summary)’ — open Setup, Keys & Activity to approve.")
+            setNotice("Prepared ‘\(op.summary)’ — approve in Pending Approval above.")
             await syncAndLoad()
         }
     }
@@ -661,7 +701,7 @@ final class BioStore {
         if let op: ScienceOperationDTO = await tracked({
             try await ScienceFFI.call("molecule.propose_role_change", args)
         }) {
-            setNotice("Prepared role request ‘\(op.summary)’ — open Setup, Keys & Activity to approve.")
+            setNotice("Prepared role request ‘\(op.summary)’ — approve in Pending Approval above.")
             await syncAndLoad()
         }
     }

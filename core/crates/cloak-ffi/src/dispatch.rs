@@ -2188,6 +2188,16 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
     let (profile, offline) = effective_science_policy(req_profile, req_offline);
     let _ = cloak_core::NotebookService::recover_once_per_boot(&dir);
     let svc = || cloak_core::NotebookService::open_live(&dir).map_err(err);
+    let parse_terms = || -> Vec<String> {
+        params.get("privateTerms").and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    let parse_corpus = || -> Vec<(String, String)> {
+        params.get("privateCorpus")
+            .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
+            .unwrap_or_default().into_iter().map(|[l, d]| (l, d)).collect()
+    };
     match op {
         "notebooks.snapshot" => val(svc()?.snapshot()),
         "notebooks.templates" => Ok(json!({ "templates": cloak_core::notebook_template_catalog() })),
@@ -2239,28 +2249,9 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
         }
         "notebooks.hub_clear_token" => val(svc()?.clear_hub_token().map_err(err)?),
         "notebooks.hub_preview_publish" => {
-            let terms: Vec<String> = params
-                .get("privateTerms")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let corpus: Vec<(String, String)> = params
-                .get("privateCorpus")
-                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|[l, d]| (l, d))
-                .collect();
+            let (terms, corpus) = (parse_terms(), parse_corpus());
             val(svc()?
-                .preview_hub_publish(
-                    req("documentId")?,
-                    opt("hubUrl"),
-                    opt("remoteProject"),
-                    &terms,
-                    &corpus,
-                    profile,
-                    offline,
-                )
+                .preview_hub_publish(req("documentId")?, opt("hubUrl"), opt("remoteProject"), &terms, &corpus, profile, offline)
                 .map_err(err)?)
         }
         "notebooks.hub_check_conflict" => {
@@ -2273,29 +2264,11 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
                 .map_err(err)?)
         }
         "notebooks.hub_propose_publish" => {
-            let terms: Vec<String> = params
-                .get("privateTerms")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let corpus: Vec<(String, String)> = params
-                .get("privateCorpus")
-                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|[l, d]| (l, d))
-                .collect();
+            let (terms, corpus) = (parse_terms(), parse_corpus());
             val(svc()?
                 .propose_publish_with_expected_sha(
-                    req("documentId")?,
-                    opt("hubUrl"),
-                    opt("remoteProject"),
-                    opt("proposedBy").unwrap_or("Cloak User"),
-                    &terms,
-                    &corpus,
-                    profile,
-                    offline,
-                    false,
+                    req("documentId")?, opt("hubUrl"), opt("remoteProject"),
+                    opt("proposedBy").unwrap_or("Cloak User"), &terms, &corpus, profile, offline, false,
                     opt("expectedPayloadSha256"),
                 )
                 .map_err(err)?)
@@ -2304,29 +2277,11 @@ fn dispatch_notebooks(op: &str, params: Value) -> FfiResult {
             let lock: Option<cloak_core::HubExclusiveEditorLock> = params
                 .get("exclusiveLock")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
-            let terms: Vec<String> = params
-                .get("privateTerms")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                .unwrap_or_default();
-            let corpus: Vec<(String, String)> = params
-                .get("privateCorpus")
-                .and_then(|v| serde_json::from_value::<Vec<[String; 2]>>(v.clone()).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|[l, d]| (l, d))
-                .collect();
+            let (terms, corpus) = (parse_terms(), parse_corpus());
             val(svc()?
                 .approve_publish_proposal(
-                    req("documentId")?,
-                    req("proposalId")?,
-                    req("expectedPayloadSha256")?,
-                    opt("liveRemoteEtag"),
-                    lock.as_ref(),
-                    &terms,
-                    &corpus,
-                    profile,
-                    offline,
+                    req("documentId")?, req("proposalId")?, req("expectedPayloadSha256")?,
+                    opt("liveRemoteEtag"), lock.as_ref(), &terms, &corpus, profile, offline,
                 )
                 .map_err(err)?)
         }

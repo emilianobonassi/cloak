@@ -225,6 +225,29 @@ final class NotebookStore {
         return nil
     }
 
+    var globalNetworkSummary: String { ScienceUI.globalNetworkSummary(settings: settings) }
+
+    func isStarting(docID: String) -> Bool {
+        activeLaunchSpec?.documentId == docID && activeEditorURL == nil
+    }
+
+    func isRunning(docID: String) -> Bool {
+        activeLaunchSpec?.documentId == docID && activeEditorURL != nil
+    }
+
+    func hubPublishBlockedReason(for doc: NotebookDocumentDTO, hubCfg: MarimoHubConfigDTO?) -> (message: String, needsSettings: Bool)? {
+        if settings.offlineSessionEnforced || settings.effectiveSecurityProfile != .privateCloud {
+            return ("marimoHub sync requires Allow all in Security Settings (currently \(globalNetworkSummary)).", true)
+        }
+        let hasURL = !hubURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(doc.remoteHubUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || hubCfg?.configured == true
+        if !hasURL {
+            return ("Enter and save your self-hosted marimoHub URL above first.", false)
+        }
+        return nil
+    }
+
     static func preferredRunMode(for doc: NotebookDocumentDTO) -> (NotebookTrustOption, NotebookRuntimeOption) {
         let pair = NotebookLaunchDefaults.defaultMode(
             origin: doc.provenance.origin,
@@ -405,15 +428,7 @@ final class NotebookStore {
     private func authenticateOwner(reason: String) async -> Bool {
         inFlightCount += 1
         defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
-            return true
-        } catch {
-            if error != .cancelled {
-                setError(error.localizedDescription)
-            }
-            return false
-        }
+        return await ScienceUI.authenticateOwner(reason: reason) { setError($0) }
     }
 
     func saveHubConfiguration(token: String?) async -> Bool {
@@ -465,43 +480,15 @@ final class NotebookStore {
     }
 
     private func buildHubDisclosureContext(docID: String) async -> (terms: [String], corpus: [[String]]) {
-        let project = settings.activeProjectProfile
-        let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
-            active: project, globalTermsRaw: settings.doorPrivateTerms
-        )
-        let privateTerms = PrivacyShieldPolicy.parsePrivateTerms(mergedRaw)
-        let folders = ProjectProfileResolver.effectiveApprovedFolders(
-            active: project, globalFolders: settings.localApprovedFolders
-        )
-        let useMemory = settings.localUseMemory
-        let syncHermes = settings.localSyncHermesMemory
-        let (projectName, projectNotes) = (project?.name, project?.localNotes)
         let doc = snapshot?.notebooks.first { $0.documentId == docID }
-        let sourcePath = doc?.sourcePath
         let fallbackProbe = [
             doc?.title ?? "",
             hubProjectDraft,
             (doc?.cells.map(\.code).joined(separator: "\n") ?? ""),
         ].joined(separator: "\n")
-        let corpus: [[String]] = await Task.detached(priority: .userInitiated) {
-            let diskSource: String = {
-                guard let path = sourcePath, !path.isEmpty,
-                      case .success(let text) = SafeLocalFileReader.readUTF8(url: URL(fileURLWithPath: path), maxBytes: 16_384)
-                else { return "" }
-                return text
-            }()
-            let probeText = String((diskSource.isEmpty ? fallbackProbe : diskSource).prefix(8_000))
-            let mem = useMemory ? LocalMemoryStore().load(syncHermes: syncHermes) : .init()
-            return LocalFolderRAGIndex.shared.buildPrivateCorpus(
-                probeText: probeText,
-                userMarkdown: mem.user,
-                memoryMarkdown: mem.memory,
-                projectName: projectName,
-                projectNotes: projectNotes,
-                folders: folders
-            )
-        }.value
-        return (privateTerms, corpus)
+        return await ScienceUI.buildDisclosureContext(
+            settings: settings, probeText: fallbackProbe, sourcePath: doc?.sourcePath
+        )
     }
 
     func previewHubPublish(docID: String) async {
@@ -1034,14 +1021,9 @@ final class NotebookStore {
     }
 
     private func locateMarimoBinary() -> URL? {
-        let home = NSHomeDirectory()
-        return [
-            Launch.layout.support.appendingPathComponent("runtime-packs/python-notebook/bin/marimo").path,
-            home + "/.local/bin/marimo",
-            home + "/.local/share/uv/tools/marimo/bin/marimo",
-            "/opt/homebrew/bin/marimo",
-            "/usr/local/bin/marimo",
-        ].first(where: { FileManager.default.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+        ScienceUI.marimoCandidatePaths(supportPath: dataDir, homeDir: NSHomeDirectory())
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+            .map { URL(fileURLWithPath: $0) }
     }
 
     /// Bootstrap binaries MUST live outside `runtime-packs/python-notebook` so retries never overwrite their own interpreter.

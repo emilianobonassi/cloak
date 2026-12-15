@@ -661,7 +661,16 @@ enum LocalContextAPI {
                 var payload: [String: Any] = ["name": name, "arguments": args, "principalId": app.id.uuidString, "callerLabel": app.name, "isRemote": isRemote, "offlineSessionEnforced": snapshot.offlineSessionEnforced]
                 if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
                 if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
-                let effectiveTerms = !snapshot.privateTerms.isEmpty ? snapshot.privateTerms : (snapshot.scopedProject?.parsedPrivateTerms ?? [])
+                let effectiveTerms: [String] = {
+                    var seen = Set<String>()
+                    var merged: [String] = []
+                    for term in snapshot.privateTerms + (snapshot.scopedProject?.parsedPrivateTerms ?? []) {
+                        let clean = term.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let key = clean.lowercased()
+                        if !clean.isEmpty, seen.insert(key).inserted { merged.append(clean) }
+                    }
+                    return merged
+                }()
                 let torKey = op == "imd.mcp_call" ? "torSocksProxy" : "torSocksUnixPath"
                 if op == "imd.mcp_call" { payload["viaTor"] = snapshot.tokenTor }
                 else { payload["requireTor"] = snapshot.tokenTor }
@@ -674,16 +683,29 @@ enum LocalContextAPI {
                     ).sorted()
                     if !terms.isEmpty { payload["privateTerms"] = terms }
                     probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
-                } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
-                    probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                } else if op != "imd.mcp_call", name == "cloak_bio_research" || name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
+                    if name == "cloak_mol_stage_upload",
+                       (args["inlineContent"] as? String) == nil,
+                       !isRemote,
+                       let sp = (args["sourcePath"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !sp.isEmpty {
+                        probe = await probeStagingText(dataDir: snapshot.taskmarketDataDir, sourcePath: sp)
+                    } else if name == "cloak_bio_research" {
+                        probe = (args["question"] as? String) ?? ""
+                    } else {
+                        probe = "\((args["title"] as? String) ?? "") \((args["body"] as? String) ?? (args["inlineContent"] as? String) ?? "")"
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                 } else if op != "imd.mcp_call", name == "cloak_notebook_publish_proposal" {
                     let docId = (args["documentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let srcPart = docId.isEmpty ? "" : await probeNotebookSource(dataDir: snapshot.taskmarketDataDir, documentId: docId)
                     let projPart = (args["remoteProject"] as? String) ?? ""
                     probe = "\(srcPart)\n\(projPart)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     var mergedTerms = (args["privateTerms"] as? [String]) ?? []
-                    if let projTerms = snapshot.scopedProject?.parsedPrivateTerms {
-                        for t in projTerms where !mergedTerms.contains(t) { mergedTerms.append(t) }
+                    for t in effectiveTerms where !mergedTerms.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) {
+                        mergedTerms.append(t)
                     }
                     if !mergedTerms.isEmpty {
                         var updatedArgs = args
@@ -731,7 +753,10 @@ enum LocalContextAPI {
             statusForCode: { domainForbiddenCodes.contains($0) ? 403 : 400 }
         )
         if case .success = result,
-           name.contains("_propose_") || name == "cloak_pack_rehearse_handoff" || name == "cloak_imd_draft_request" {
+           name.contains("_propose_")
+            || name == "cloak_notebook_publish_proposal"
+            || name == "cloak_pack_rehearse_handoff"
+            || name == "cloak_imd_draft_request" {
             snapshot.onDomainProposal?(name)
         }
         return result

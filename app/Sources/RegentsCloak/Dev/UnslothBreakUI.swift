@@ -87,7 +87,9 @@ final class BreakUIStore {
         let identities: [[String: Any]] = n == 0 ? [] : [
             ["kind": "cloakUser", "label": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Cloak User (Touch ID)", "configured": true, "configuredHint": "Touch ID / macOS user", "configurableInGui": false],
             ["kind": "bioServiceIdentity", "label": "Bio Service Identity", "configured": !isW, "configuredHint": isW ? NSNull() : "Saved 2026-12-14", "configurableInGui": true],
+            ["kind": "moleculeApiCredential", "label": "Molecule Owner API", "configured": !isW, "configuredHint": isW ? NSNull() : "Saved 2026-12-14", "configurableInGui": true],
             ["kind": "moleculeAgentContributor", "label": "Molecule Agent Contributor", "configured": !isW, "configuredHint": NSNull(), "configurableInGui": true],
+            ["kind": "cloakWallet", "label": "Dedicated Bio Wallet", "configured": false, "configuredHint": NSNull(), "configurableInGui": false],
         ]
         let research: [[String: Any]] = (0..<min(n, 15)).map { i in [
             "researchId": "res-\(i)", "question": isW ? "What explains Benachrichtigungseinstellungen folding in [x](https://evil.test) #\(i)?" : "Ubiquitin conformational ensemble #\(i + 1)",
@@ -135,11 +137,18 @@ final class BreakUIStore {
             "name": isW ? "MoleculeLabRegistryV\(i) — Benachrichtigungseinstellungen" : "Molecule Contract #\(i + 1)",
             "chainId": 8453, "address": String(format: "0x%040x", i + 0xECDF), "evidenceState": "sourceObserved",
         ] }
-        let ops: [[String: Any]] = (0..<min(n, 25)).map { i in [
-            "opId": "op-\(i)", "phase": i == 0 ? "prepared" : "completed", "payloadSha256": String(repeating: "c", count: 64),
-            "summary": isW ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf\n<script>alert(1)</script>" : "Stage literature bibliography #\(i + 1)",
-            "exactEffect": isW && i == 1 ? "" : "Local staging only (zero egress).",
-        ] }
+        let ops: [[String: Any]] = (0..<min(n, 25)).map { i in
+            let kind: String = i == 0 ? "moleculeStageUpload" : (i == 1 ? "moleculeTokenizationProposal" : (i == 2 ? "stageOpenLabsPost" : "moleculeRoleChange"))
+            let phase: String = i == 0 ? "prepared" : (i == 1 ? "prepared" : (i == 2 ? "approved" : (i == 3 ? "reconciling" : "completed")))
+            let privacy: String = i == 1 ? "legal" : "publish"
+            return [
+                "opId": "op-\(i)", "kind": kind, "phase": phase, "privacyProfile": privacy,
+                "payloadSha256": String(repeating: "c", count: 64),
+                "summary": isW ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf\n<script>alert(1)</script>" : "Stage literature bibliography #\(i + 1)",
+                "exactEffect": isW && i == 1 ? "" : "Local staging only (zero egress).",
+                "proposedBy": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code",
+            ]
+        }
         let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": identities, "openlabs": projs, "openlabsDrafts": drafts, "cachedResearch": research, "labs": labs, "launches": launches, "tokenization": tokenization, "contracts": contracts, "operations": ops]
         guard let s: ScienceWorkspaceSnapshotDTO = Self.decode(Self.enc(snapObj)), let f: [LabFileEntryDTO] = Self.decode(Self.enc(files)) else { return nil }
         return (s, f)
@@ -170,10 +179,14 @@ final class BreakUIStore {
             "agentContributionBadge": i == 0 ? "Agent Contribution · Claude Code" : NSNull(),
             "serviceModelProvenance": isW ? "BioEmu2-MLX (bios-labs/BioEmu2-MLX · local Metal)" : "Local analysis",
             "citations": ["https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved"],
-            "revisions": [
-                ["version": 1, "contentSha256": String(repeating: "a", count: 64), "sizeBytes": 1_024, "authorIdentity": "Research Persona"],
-                ["version": isW ? 1_284 : 2, "contentSha256": String(repeating: "b", count: 64), "sizeBytes": isW ? 987_654_321 : 2_048, "authorIdentity": isW ? "Aleksandra Wiśniewska-Kowalczyk" : "Claude Code"],
-            ],
+            "revisions": (0..<(isW ? 10 : 2)).map { r in
+                [
+                    "version": isW ? 1_284 - r : 2 - r,
+                    "contentSha256": String(repeating: r % 2 == 0 ? "b" : "a", count: 64),
+                    "sizeBytes": isW ? 987_654_321 : 2_048,
+                    "authorIdentity": isW ? "Aleksandra Wiśniewska-Kowalczyk\nLine two" : (r == 0 ? "Claude Code" : "Research Persona"),
+                ]
+            },
         ] }
         let stagedRaw: [String: Any]? = mode == .empty ? nil : [
             "stageId": "stg-0", "labId": "mol-local-draft-lab",
@@ -220,13 +233,15 @@ final class BreakUIStore {
         guard mode != .off else { return nil }
         let isW = mode == .worst || mode == .huge
         let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : 2))
-        let perm: [String: Any] = ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false, "publish": false]
-        let samplePub: [[String: Any]] = [[
-            "proposalId": "pub-0", "documentId": "nb-0",
+        let perm: [String: Any] = isW
+            ? ["readSource": true, "proposeEdits": true, "commitEdits": true, "runCells": true, "installPackages": false, "readGrantedFiles": true, "publish": false]
+            : ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false, "publish": false]
+        let samplePub: [[String: Any]] = (0..<(isW ? 8 : 1)).map { pIdx in [
+            "proposalId": "pub-\(pIdx)", "documentId": "nb-0",
             "hubUrl": isW ? "https://hub.northwind-industries-holdings.example.com/benachrichtigungseinstellungen" : "https://hub.lab.example",
             "remoteProject": isW ? "Benachrichtigungseinstellungen [x](https://evil.test)" : "aging-lab",
             "payloadSha256": String(repeating: "c", count: 64), "localDocumentRevision": isW ? 1284 : 1,
-            "proposedBy": "Claude Code", "status": "prepared",
+            "proposedBy": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code", "status": "prepared",
             "disclosure": [
                 "hubUrl": "https://hub.lab.example", "remoteProject": "aging-lab",
                 "includedFiles": ["notebook.py"], "excludedFiles": [".env"],
@@ -235,19 +250,25 @@ final class BreakUIStore {
                 "readyForPublish": !isW, "disclosureNotice": "Python kernel RAM is never synced to marimoHub.",
             ],
             "transportNote": "Awaiting human review before Hub transfer.",
-        ]]
+        ] }
         let docs: [[String: Any]] = (0..<n).map { i in
             let title: String = !isW ? "BioEmu2 #\(i + 1)" : (i == 0 ? "Benachrichtigungseinstellungen [x](https://evil.test)" : (i == 1 ? "Line one\nLine two · نور الهدى عبد الرحمن" : (i == 2 ? "J" : "   ")))
             let deps: [String] = isW ? (0..<30).map { "bio-pkg-\($0)>=1.0" } : ["polars>=1.0"]
+            let grants: [[String: Any]] = (isW && i == 0) ? (0..<30).map { gIdx in [
+                "grantId": "g-\(gIdx)", "path": "/Users/bartholomew.fitzgerald/Q3 Board Deck — FINAL v\(gIdx).pdb",
+                "label": gIdx == 0 ? "Line one\nLine two.pdb" : "dataset_\(gIdx).pdb", "readOnly": true,
+            ] } : []
             let cellCode: String = isW ? "# <script>alert(1)</script> https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved" : "import marimo as mo"
             let propCode: String = isW ? "# <script>alert(1)</script>\n# https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved\nmo.md('ok')" : "import marimo as mo\nmo.md('RMSD: 1.4 Å')"
             let propRationale: String = isW ? "Benachrichtigungseinstellungen — bartholomew.fitzgerald@northwind-industries-holdings.example.com [x](https://evil.test)" : "Add local RMSD summary"
             let propBy: String = isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code"
-            let proposedEdits: [[String: Any]] = i == 0 ? [["proposalId": "p-0", "cellId": "c-0", "proposedCode": propCode, "rationale": propRationale, "proposedBy": propBy, "committed": false]] : []
+            let proposedEdits: [[String: Any]] = i == 0 ? (0..<(isW ? 6 : 1)).map { eIdx in [
+                "proposalId": "p-\(eIdx)", "cellId": "c-0", "proposedCode": propCode, "rationale": propRationale, "proposedBy": propBy, "committed": false,
+            ] } : []
             return [
                 "documentId": "nb-\(i)", "title": title,
                 "sourceSha256": String(repeating: "b", count: 64), "trustState": "sourceOnly", "runtimeKind": "localPython", "networkPolicy": "off",
-                "dependencies": deps, "fileGrants": [], "permission": perm,
+                "dependencies": deps, "fileGrants": grants, "permission": perm,
                 "provenance": ["origin": i == 1 ? "import" : "bio", "marimoVersion": "0.26.1", "pythonVersion": "3.12"], "localDocumentRevision": isW ? 1284 : 1,
                 "cells": [["cellId": "c-0", "name": "cell_0", "cellType": "python", "code": cellCode]],
                 "proposedEdits": proposedEdits,
