@@ -143,6 +143,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "poidh-m2"
+    },
+    {
+      "domainId": "financial_query",
+      "prefixes": ["cloak_funds_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": false,
+      "reviewedBy": "milestone-b-financial-query"
     }
   ]
 }

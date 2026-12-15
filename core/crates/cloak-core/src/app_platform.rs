@@ -716,6 +716,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "financial_query",
+        display_name: "Financial Query",
+        sphere: "funds",
+        tab_id: "funds",
+        posture_support: "localFirst",
+        prefixes: &["cloak_funds_"],
+        read_tools: crate::financial_query::FINANCIAL_QUERY_MCP_READ_TOOLS,
+        propose_tools: &[],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -758,6 +772,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(crate::yukon::yukon_mcp_tool_definitions());
     out.extend(poidh_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
+    out.extend(crate::financial_query::financial_query_mcp_tool_definitions());
     out
 }
 
@@ -1071,6 +1086,14 @@ pub fn dispatch_domain_mcp_tool_sync(
             crate::agent_home::dispatch_agent_home_mcp_tool(data_dir, name, args, &actx)
                 .map_err(|e| (e.http_status(), e.code(), e.to_string()))
         }
+        "financial_query" => crate::financial_query::dispatch_financial_query_mcp_tool(
+            data_dir,
+            name,
+            args,
+            ctx.is_remote,
+            ctx.security_profile,
+            ctx.offline_session_enforced,
+        ),
         other => Err((
             400,
             "async_domain_required",

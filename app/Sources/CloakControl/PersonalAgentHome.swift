@@ -161,6 +161,19 @@ public struct ApprovalBindingV3: Codable, Equatable, Hashable, Sendable {
     public let challengeNonce: String
     public let approvingPrincipalId: UUID
     public let approvingDeviceId: String
+
+    public init(
+        schemaVersion: UInt32 = 3, approvalId: UUID = UUID(), operationKind: String, stage: ApprovalStage,
+        destination: String, artifactOrArgsSha256: String, maxCostMicroUsd: UInt64, currency: String,
+        expiresAtRfc3339: String, policyEpoch: UInt64, postureHash: String, challengeNonce: String,
+        approvingPrincipalId: UUID, approvingDeviceId: String
+    ) {
+        self.schemaVersion = schemaVersion; self.approvalId = approvalId; self.operationKind = operationKind
+        self.stage = stage; self.destination = destination; self.artifactOrArgsSha256 = artifactOrArgsSha256
+        self.maxCostMicroUsd = maxCostMicroUsd; self.currency = currency; self.expiresAtRfc3339 = expiresAtRfc3339
+        self.policyEpoch = policyEpoch; self.postureHash = postureHash; self.challengeNonce = challengeNonce
+        self.approvingPrincipalId = approvingPrincipalId; self.approvingDeviceId = approvingDeviceId
+    }
 }
 
 extension PolicyDimensions {
@@ -876,6 +889,104 @@ public enum PersonalAgentHomeClient {
         struct Req: Encodable, Sendable { let dataDir: String; let proposalId: UUID; let reason: String? }
         return try await CloakFFI.invokeDetached("agent_home.siwa_grant_deny", params: Req(dataDir: dataDir, proposalId: proposalId, reason: reason))
     }
+
+    public static func approveHandoffQueued(_ request: StagedHandoffApproveRequest) async throws -> StoredApprovalBinding {
+        try await CloakFFI.invokeDetached("agent_home.proposal_approve_queued", params: request)
+    }
+
+    public static func executeQueuedHandoff(dataDir: String, approvalId: UUID, livePolicy: PolicySnapshot) async throws -> HandoffCommitOutcome {
+        struct Req: Encodable, Sendable { let dataDir: String; let approvalId: UUID; let livePolicy: PolicySnapshot }
+        return try await CloakFFI.invokeDetached("agent_home.proposal_execute_queued", params: Req(dataDir: dataDir, approvalId: approvalId, livePolicy: livePolicy))
+    }
+
+    public static func recordApprovalBinding(
+        dataDir: String,
+        binding: ApprovalBindingV3,
+        livePolicy: PolicySnapshot,
+        nowRfc3339: String? = nil
+    ) async throws -> StoredApprovalBinding {
+        struct Req: Encodable, Sendable { let dataDir: String; let binding: ApprovalBindingV3; let livePolicy: PolicySnapshot; let nowRfc3339: String? }
+        return try await CloakFFI.invokeDetached("approval.record", params: Req(dataDir: dataDir, binding: binding, livePolicy: livePolicy, nowRfc3339: nowRfc3339))
+    }
+
+    public static func revalidateAndConsumeApproval(
+        dataDir: String,
+        approvalId: UUID,
+        livePolicy: PolicySnapshot,
+        effect: ApprovalExecutionEffect,
+        executionReceiptId: String? = nil,
+        nowRfc3339: String? = nil
+    ) async throws -> ApprovalExecutionProof {
+        struct Req: Encodable, Sendable {
+            let dataDir: String; let approvalId: UUID; let livePolicy: PolicySnapshot
+            let effect: ApprovalExecutionEffect; let executionReceiptId: String?; let nowRfc3339: String?
+        }
+        return try await CloakFFI.invokeDetached(
+            "approval.revalidate_and_consume",
+            params: Req(dataDir: dataDir, approvalId: approvalId, livePolicy: livePolicy, effect: effect, executionReceiptId: executionReceiptId, nowRfc3339: nowRfc3339)
+        )
+    }
+
+    public static func listApprovalBindings(dataDir: String) async throws -> [StoredApprovalBinding] {
+        try await CloakFFI.invokeDetached("approval.list", params: CloakFFIDataDirParams(dataDir: dataDir))
+    }
+
+    public static func inspectApprovalBinding(dataDir: String, approvalId: UUID) async throws -> StoredApprovalBinding? {
+        struct Req: Encodable, Sendable { let dataDir: String; let approvalId: UUID }
+        return try await CloakFFI.invokeDetached("approval.inspect", params: Req(dataDir: dataDir, approvalId: approvalId))
+    }
+
+    public static func revokeApprovalBinding(dataDir: String, approvalId: UUID) async throws -> StoredApprovalBinding {
+        struct Req: Encodable, Sendable { let dataDir: String; let approvalId: UUID }
+        return try await CloakFFI.invokeDetached("approval.revoke", params: Req(dataDir: dataDir, approvalId: approvalId))
+    }
+}
+
+public enum ApprovalBindingState: String, CaseIterable, Codable, Hashable, Sendable {
+    case approvedUnused, consumed, revoked, rejectedStale
+}
+
+public struct ApprovalExecutionEffect: Codable, Equatable, Hashable, Sendable {
+    public let operationKind: String
+    public let stage: ApprovalStage
+    public let destination: String
+    public let artifactOrArgsSha256: String
+    public let actualCostMicroUsd: UInt64
+    public let currency: String
+
+    public init(
+        operationKind: String, stage: ApprovalStage, destination: String,
+        artifactOrArgsSha256: String, actualCostMicroUsd: UInt64, currency: String
+    ) {
+        self.operationKind = operationKind; self.stage = stage; self.destination = destination
+        self.artifactOrArgsSha256 = artifactOrArgsSha256; self.actualCostMicroUsd = actualCostMicroUsd
+        self.currency = currency
+    }
+}
+
+public struct StoredApprovalBinding: Codable, Equatable, Hashable, Sendable {
+    public let binding: ApprovalBindingV3
+    public let approvalDigest: String
+    public let state: ApprovalBindingState
+    public let recordedAt: String
+    public let consumedAt: String?
+    public let executionReceiptId: String?
+    public let lastRejectionCode: String?
+    public let lastRejectionReason: String?
+    public let lastCheckedAt: String?
+}
+
+public struct ApprovalExecutionProof: Codable, Equatable, Hashable, Sendable {
+    public let approvalId: UUID
+    public let approvalDigest: String
+    public let operationKind: String
+    public let stage: ApprovalStage
+    public let destination: String
+    public let artifactOrArgsSha256: String
+    public let policyEpoch: UInt64
+    public let postureHash: String
+    public let consumedAt: String
+    public let executionReceiptId: String?
 }
 
 private struct RawJSONBox: Codable, Equatable, Hashable, Sendable {

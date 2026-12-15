@@ -3206,11 +3206,11 @@ async fn taskmarket_action(action: String, params: Value, app: AppHandle, runtim
 }
 #[tauri::command]
 async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
-    if matches!(action.as_str(), "proposal_approve_handoff" | "siwa_grant_approve") {
-        let prompt = if action == "siwa_grant_approve" {
-            "Confirm it's you to approve this SIWA agent access grant."
-        } else {
-            "Confirm it's you to approve and save this Agent Home proposal."
+    if matches!(action.as_str(), "proposal_approve_handoff" | "siwa_grant_approve" | "approval_record") {
+        let prompt = match action.as_str() {
+            "siwa_grant_approve" => "Confirm it's you to approve this SIWA agent access grant.",
+            "approval_record" => "Confirm it's you to record this exact-effect approval binding.",
+            _ => "Confirm it's you to approve and save this Agent Home proposal.",
         };
         if !crate::funds::confirm_owner_for(&app, prompt).await? {
             return Err(AppError::InvalidInput(
@@ -3328,6 +3328,23 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, tor_running: bool, actio
             let mgr = cloak_core::SiwaIdentityManager::open(dir, Default::default());
             to_val(mgr.deny_grant_proposal(pid, reason).map_err(|e| AppError::InvalidInput(e.to_string()))?)
         }
+        "approval_record" => {
+            let binding: cloak_core::ApprovalBindingV3 = serde_json::from_value(params.get("binding").cloned().unwrap_or(Value::Null))
+                .map_err(|e| AppError::InvalidInput(format!("invalid binding: {e}")))?;
+            let live = cloak_core::PolicyEpochStore::open(dir).observe(live_dims(), now).map_err(map_err)?;
+            to_val(cloak_core::ApprovalBindingLedger::open(dir).record_approved_binding(binding, &live, now).map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?)
+        }
+        "approval_revalidate_and_consume" => {
+            let aid = parse_uuid("approvalId")?;
+            let effect: cloak_core::ApprovalExecutionEffect = serde_json::from_value(params.get("effect").cloned().unwrap_or(Value::Null))
+                .map_err(|e| AppError::InvalidInput(format!("invalid effect: {e}")))?;
+            let receipt_id = params.get("executionReceiptId").and_then(Value::as_str).map(ToOwned::to_owned);
+            let live = cloak_core::PolicyEpochStore::open(dir).observe(live_dims(), now).map_err(map_err)?;
+            to_val(cloak_core::ApprovalBindingLedger::open(dir).revalidate_and_consume_for_execution(aid, &live, &effect, receipt_id, now).map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?)
+        }
+        "approval_list" => to_val(cloak_core::ApprovalBindingLedger::open(dir).list().map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?),
+        "approval_inspect" => to_val(cloak_core::ApprovalBindingLedger::open(dir).inspect(parse_uuid("approvalId")?).map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?),
+        "approval_revoke" => to_val(cloak_core::ApprovalBindingLedger::open(dir).revoke(parse_uuid("approvalId")?, now).map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?),
         other => Err(AppError::InvalidInput(format!("unsupported agent_home action: {other}"))),
     }
 }
@@ -4792,7 +4809,7 @@ pub fn run() {
             diagnostics::check_latest_crash, diagnostics::generate_diagnostic_report, diagnostics::read_license_notices, feedback::submit_cloak_feedback, feedback::scrub_feedback_secrets,
             funds::reveal_wallet_private_key, funds::get_zkapi_wallet_status, funds::quote_zkapi_deposit, funds::estimate_zkapi_withdrawal_fee, funds::quote_zkapi_withdrawal, funds::quote_zkapi_send_eth, funds::approve_zkapi_quote,
             funds::get_venice_credit_balance, funds::get_venice_onchain_holdings, funds::top_up_venice_credit, funds::close_boundless_channel, funds::withdraw_boundless_channel, funds::send_arc_usdc,
-            funds::circle_gateway_deposit, funds::circle_gateway_estimate, funds::circle_gateway_transfer, funds::circle_gateway_status, funds::list_arc_bridges, funds::circle_cctp_burn, funds::check_cctp_burn, funds::circle_cctp_mint, funds::clear_cctp_burn,
+            funds::circle_gateway_deposit, funds::circle_gateway_estimate, funds::circle_gateway_transfer, funds::circle_gateway_status, funds::list_arc_bridges, funds::circle_cctp_burn, funds::check_cctp_burn, funds::circle_cctp_mint, funds::clear_cctp_burn, funds::query_financial_overview, funds::explain_financial_balance,
             shielded_wallet::shielded_wallet_dev_status, shielded_wallet::shielded_wallet_set_dev_enabled, shielded_wallet::shielded_wallet_call,
             zcash_wallet::zcash_wallet_call, attachments::translate_workspace_text, attachments::read_chat_attachment,
             workspace_media::choose_windows_media_pack, workspace_media::search_windows_media, workspace_media::open_windows_media,
@@ -5720,5 +5737,47 @@ mod tests {
         .unwrap();
         assert_eq!(approved["proposal"]["status"], json!("approved"));
         assert!(approved["grant"]["grantId"].is_string());
+
+        // Milestone A: Durable ApprovalBindingV3 record + revalidate_and_consume + replay/policy-drift rejection.
+        let binding_id = Uuid::new_v4();
+        let effect = cloak_core::ApprovalExecutionEffect {
+            operation_kind: "siwa.action.regents_check_in".into(),
+            stage: cloak_core::ApprovalStage::Execute,
+            destination: "https://regents.sh/api/v1/check-in".into(),
+            artifact_or_args_sha256: "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            actual_cost_micro_usd: 0,
+            currency: "USD".into(),
+        };
+        let binding = cloak_core::build_approval_binding_v3(
+            binding_id,
+            &effect,
+            &live,
+            Utc::now() + chrono::Duration::minutes(5),
+            "tauri-nonce-1",
+            Uuid::nil(),
+            "windows-hello",
+        );
+        let rec = run_agent_home_action(&rt.data_dir, &cfg, false, "approval_record", json!({ "binding": binding })).unwrap();
+        assert_eq!(rec["state"], json!("approvedUnused"));
+        let proof = run_agent_home_action(
+            &rt.data_dir,
+            &cfg,
+            false,
+            "approval_revalidate_and_consume",
+            json!({ "approvalId": binding_id, "effect": effect, "executionReceiptId": "tauri-rcpt-1" }),
+        )
+        .unwrap();
+        assert_eq!(proof["approvalId"], json!(binding_id));
+        // Second consumption MUST fail closed (replay blocked).
+        assert!(
+            run_agent_home_action(
+                &rt.data_dir,
+                &cfg,
+                false,
+                "approval_revalidate_and_consume",
+                json!({ "approvalId": binding_id, "effect": effect }),
+            )
+            .is_err()
+        );
     }
 }

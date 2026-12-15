@@ -107,7 +107,7 @@ test("AgentHomeView wires agent_home_action and Tauri backend enforces OS owner 
   assert.match(view, /siwa_grant_approve/);
 
   const tauriLib = fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8");
-  assert.match(tauriLib, /matches!\(action\.as_str\(\),\s*"proposal_approve_handoff"\s*\|\s*"siwa_grant_approve"\)/);
+  assert.match(tauriLib, /matches!\(action\.as_str\(\),\s*"proposal_approve_handoff"\s*\|\s*"siwa_grant_approve"\s*\|\s*"approval_record"\)/);
   assert.match(tauriLib, /confirm_owner_for\(&app,\s*prompt\)/);
 
   const macView = fs.readFileSync(path.resolve(ROOT, "../app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift"), "utf8");

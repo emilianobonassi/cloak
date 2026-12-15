@@ -675,6 +675,85 @@ pub async fn circle_cctp_mint(
     Ok(receipt)
 }
 
+pub(crate) fn evaluate_financial_query_overview(
+    rt: &CloakRuntime,
+    input: Option<cloak_core::FinancialQueryInput>,
+    now_rfc3339: Option<&str>,
+) -> Result<cloak_core::FinancialQuerySnapshot, AppError> {
+    let now = match now_rfc3339 {
+        Some(raw) => chrono::DateTime::parse_from_rfc3339(raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .map_err(|e| AppError::InvalidInput(format!("invalid nowRfc3339: {e}")))?,
+        None => Utc::now(),
+    };
+    let resolved = match input {
+        Some(mut supplied) => {
+            let cfg = rt.door_state.config();
+            if cfg.offline_session_enforced {
+                supplied.offline_session_enforced = true;
+            }
+            if cfg.security_profile() == SecurityProfile::LocalOnly {
+                supplied.security_profile = SecurityProfile::LocalOnly;
+            }
+            supplied
+        }
+        None => {
+            let cfg = rt.door_state.config();
+            let epoch = cloak_core::PolicyEpochStore::open(&rt.data_dir)
+                .current(now)
+                .ok()
+                .flatten()
+                .map(|s| s.policy_epoch)
+                .unwrap_or(0);
+            cloak_core::collect_local_journal_financial_input(
+                &rt.data_dir,
+                cfg.security_profile(),
+                cfg.offline_session_enforced,
+                epoch,
+                1,
+            )
+        }
+    };
+    Ok(cloak_core::build_financial_overview(&resolved, now))
+}
+
+pub(crate) fn evaluate_financial_balance_explanation(
+    rt: &CloakRuntime,
+    input: Option<cloak_core::FinancialQueryInput>,
+    request: cloak_core::ExplainBalanceRequest,
+    now_rfc3339: Option<&str>,
+) -> Result<cloak_core::BalanceExplanation, AppError> {
+    let snap = evaluate_financial_query_overview(rt, input, now_rfc3339)?;
+    Ok(cloak_core::explain_balance(&snap, &request))
+}
+
+#[tauri::command]
+pub async fn query_financial_overview(
+    input: Option<cloak_core::FinancialQueryInput>,
+    now_rfc3339: Option<String>,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<cloak_core::FinancialQuerySnapshot, AppError> {
+    let rt = Arc::clone(&runtime);
+    tokio::task::spawn_blocking(move || evaluate_financial_query_overview(&rt, input, now_rfc3339.as_deref()))
+        .await
+        .map_err(|e| AppError::InvalidInput(format!("financial_query join error: {e}")))?
+}
+
+#[tauri::command]
+pub async fn explain_financial_balance(
+    input: Option<cloak_core::FinancialQueryInput>,
+    request: Option<cloak_core::ExplainBalanceRequest>,
+    now_rfc3339: Option<String>,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<cloak_core::BalanceExplanation, AppError> {
+    let rt = Arc::clone(&runtime);
+    tokio::task::spawn_blocking(move || {
+        evaluate_financial_balance_explanation(&rt, input, request.unwrap_or_default(), now_rfc3339.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::InvalidInput(format!("financial_query join error: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,5 +884,35 @@ mod tests {
         let (arc_k, venice_k, surplus_k) = (wallet_key(&rt, WalletKind::Arc).unwrap(), wallet_key(&rt, WalletKind::Venice).unwrap(), wallet_key(&rt, WalletKind::Surplus).unwrap());
         for (sel, exp) in [(None, &venice_k), (Some("venice"), &venice_k), (Some("surplus"), &surplus_k), (Some("arc"), &arc_k)] { assert_eq!(&resolve_cctp_mint_gas_key(&rt, sel).unwrap(), exp); }
         assert!(validate_gateway_transfer_bounds(0, 100).is_err() && validate_gateway_transfer_bounds(100, 0).is_err() && validate_gateway_transfer_bounds(100, 50_000_001).is_err() && validate_gateway_transfer_bounds(1_000_000, 50_000_000).is_ok());
+    }
+
+    #[test]
+    fn shared_financial_query_fixtures_match_tauri_ipc_evaluator_identically() {
+        const FIXTURES: &str = include_str!("../../../reference/fixtures/financial-query-fixtures.v1.json");
+        let doc: serde_json::Value = serde_json::from_str(FIXTURES).unwrap();
+        let now_str = doc["nowRfc3339"].as_str().unwrap();
+        let scenarios = doc["scenarios"].as_array().unwrap();
+        assert_eq!(scenarios.len(), 4);
+
+        let tmp = crate::TempDirGuard::new("financial-query-parity");
+        let rt = CloakRuntime::open_in_dir(tmp.path().join("data"), tmp.path().join("home"));
+        for sc in scenarios {
+            let name = sc["name"].as_str().unwrap();
+            let input: cloak_core::FinancialQueryInput = serde_json::from_value(sc["input"].clone()).unwrap();
+            let req: cloak_core::ExplainBalanceRequest = serde_json::from_value(sc["explainRequest"].clone()).unwrap();
+            let exp = &sc["expected"];
+            rt.door_state.update_config(|c| {
+                c.set_security_profile(input.security_profile);
+                c.offline_session_enforced = input.offline_session_enforced;
+            });
+            let snap = evaluate_financial_query_overview(&rt, Some(input.clone()), Some(now_str)).unwrap();
+            let explanation = evaluate_financial_balance_explanation(&rt, Some(input), req, Some(now_str)).unwrap();
+            assert_eq!(serde_json::to_value(snap.overall_freshness).unwrap(), exp["overallFreshness"], "freshness on {name}");
+            assert_eq!(snap.has_uncertain_or_missing_sources, exp["hasUncertainOrMissingSources"].as_bool().unwrap(), "uncertain on {name}");
+            assert_eq!(snap.usd_totals.total_spendable_now_micro_usd, exp["totalSpendableNowMicroUsd"].as_u64().unwrap(), "spendable on {name}");
+            assert_eq!(snap.usd_totals.estimated_stale_micro_usd, exp["estimatedStaleMicroUsd"].as_u64().unwrap(), "stale on {name}");
+            assert_eq!(explanation.can_fund_now, exp["explainCanFundNow"].as_bool().unwrap(), "canFundNow on {name}");
+            assert_eq!(explanation.spendable_now_micro_usd, exp["explainSpendableMicroUsd"].as_u64().unwrap(), "explainSpendable on {name}");
+        }
     }
 }

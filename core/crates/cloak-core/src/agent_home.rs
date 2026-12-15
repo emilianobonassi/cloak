@@ -21,6 +21,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::approval_contract::{
+    ApprovalBindingLedger, ApprovalExecutionEffect, ApprovalLedgerError, ApprovalStage,
+    StoredApprovalBinding, build_approval_binding_v3,
+};
 use crate::jcs::sha256_prefixed_jcs;
 use crate::job_record::{sign_digest, verify_digest_signature};
 use crate::privacy_shield::PrivacyShield;
@@ -1321,18 +1325,132 @@ impl ProjectContextPackStore {
             Ok(Ok((s.proposals[prop_idx].clone(), pack)))
         })?;
         let (proposal, pack) = claimed?;
+        let (artifact_id, job_id, receipt_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let effect = handoff_execution_effect(&proposal, pack.project_id, &slug, &content_sha256);
+        let device_id = if approver.label.trim().is_empty() { "local-owner".into() } else { approver.label.clone() };
+        let binding = build_approval_binding_v3(
+            proposal.proposal_id,
+            &effect,
+            live_policy,
+            proposal.expires_at,
+            proposal.proposal_hash.clone(),
+            approver.principal_id,
+            device_id,
+        );
+        let approval_ledger = ApprovalBindingLedger::open(&self.data_dir);
+        let map_ledger = |e: ApprovalLedgerError| AgentHomeError::integrity(e.code(), e.to_string());
+        approval_ledger.record_approved_binding(binding, live_policy, now).map_err(map_ledger)?;
+        let _proof = approval_ledger
+            .revalidate_and_consume_for_execution(
+                proposal.proposal_id,
+                live_policy,
+                &effect,
+                Some(receipt_id.to_string()),
+                now,
+            )
+            .map_err(map_ledger)?;
 
-        let target_dir = self.handoff_dir_for(&pack);
+        self.finalize_handoff_write(&proposal, &pack, proposer, live_policy, &slug, clean_title, clean_content, &content_sha256, artifact_id, job_id, receipt_id, now)
+    }
+
+    /// Stage 1 of queued/post-restart execution: verifies owner approval and persists an exact-effect
+    /// `ApprovalBindingV3` in `ApprovalBindingLedger` without executing the file write yet.
+    pub fn approve_staged_handoff_for_queued_execution(
+        &mut self,
+        proposal_id: Uuid,
+        expected_proposal_hash: &str,
+        approver: &Principal,
+        live_policy: &PolicySnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<StoredApprovalBinding, AgentHomeError> {
+        let preview = self.inspect_staged_handoff(proposal_id)?;
+        let pid = preview.proposal.project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+        let pack = self.get_pack(pid)?;
+        preview.proposal.verify_approval(live_policy, &pack.pack_sha256, expected_proposal_hash, approver, now)?;
+        let slug = safe_library_slug(preview.title.trim());
+        let effect = handoff_execution_effect(&preview.proposal, pack.project_id, &slug, &preview.content_sha256);
+        let device_id = if approver.label.trim().is_empty() { "local-owner".into() } else { approver.label.clone() };
+        let binding = build_approval_binding_v3(
+            proposal_id,
+            &effect,
+            live_policy,
+            preview.proposal.expires_at,
+            preview.proposal.proposal_hash.clone(),
+            approver.principal_id,
+            device_id,
+        );
+        ApprovalBindingLedger::open(&self.data_dir)
+            .record_approved_binding(binding, live_policy, now)
+            .map_err(|e| AgentHomeError::integrity(e.code(), e.to_string()))
+    }
+
+    /// Stage 2 of queued/post-restart execution: reloads persisted `ApprovalBindingV3`, staged draft,
+    /// pack digest, and live `PolicyEpochStore`, failing closed on policy drift, expiry, argument/file
+    /// tampering, destination mismatch, or single-use replay before writing any bytes.
+    pub fn execute_queued_handoff(
+        &mut self,
+        approval_id: Uuid,
+        live_policy: &PolicySnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<HandoffCommitOutcome, AgentHomeError> {
+        let preview = self.inspect_staged_handoff(approval_id)?;
+        let pid = preview.proposal.project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+        let pack = self.get_pack(pid)?;
+        ensure(pack.pack_sha256 == preview.proposal.state_snapshot_hash, || {
+            AgentHomeError::integrity("state_snapshot_drift", "ProjectContextPack changed after approval; re-approve handoff.")
+        })?;
+        let clean_title = preview.title.trim();
+        let clean_content = preview.content.trim();
+        let slug = safe_library_slug(clean_title);
+        let effect = handoff_execution_effect(&preview.proposal, pack.project_id, &slug, &preview.content_sha256);
+        let (artifact_id, job_id, receipt_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let _proof = ApprovalBindingLedger::open(&self.data_dir)
+            .revalidate_and_consume_for_execution(
+                approval_id,
+                live_policy,
+                &effect,
+                Some(receipt_id.to_string()),
+                now,
+            )
+            .map_err(|e| AgentHomeError::integrity(e.code(), e.to_string()))?;
+        let proposal = self.store.mutate_locked(AgentHomeError::Storage, |s| {
+            let prop = s.proposals.iter_mut().find(|p| p.proposal_id == approval_id)
+                .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {approval_id}")))?;
+            ensure(prop.status == ProposalStatus::Pending, || {
+                AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?}, not pending.", prop.status))
+            })?;
+            prop.status = ProposalStatus::Approved;
+            Ok(prop.clone())
+        })?;
+        self.finalize_handoff_write(&proposal, &pack, &preview.proposer, live_policy, &slug, clean_title, clean_content, &preview.content_sha256, artifact_id, job_id, receipt_id, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_handoff_write(
+        &mut self,
+        proposal: &Proposal,
+        pack: &ProjectContextPack,
+        proposer: &Principal,
+        live_policy: &PolicySnapshot,
+        slug: &str,
+        clean_title: &str,
+        clean_content: &str,
+        content_sha256: &str,
+        artifact_id: Uuid,
+        job_id: Uuid,
+        receipt_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<HandoffCommitOutcome, AgentHomeError> {
+        let target_dir = self.handoff_dir_for(pack);
         make_owner_only_dir(&target_dir)?;
         check_no_symlinks(&target_dir)?;
-        let file_name = write_unique_owner_only_handoff(&target_dir, &slug, clean_content.as_bytes())?;
+        let file_name = write_unique_owner_only_handoff(&target_dir, slug, clean_content.as_bytes())?;
 
-        let (artifact_id, job_id, receipt_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let artifact = HandoffArtifactRecord {
             artifact_id,
             file_name: file_name.clone(),
             relative_path: file_name,
-            sha256: content_sha256.clone(),
+            sha256: content_sha256.to_string(),
             title: clean_title.to_string(),
             created_by_principal: proposer.label.clone(),
             created_by_harness: proposer.harness_id.clone(),
@@ -1535,6 +1653,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn count_private_term_hits(text: &str, private_terms: &[String]) -> usize {
     let lower = text.to_ascii_lowercase();
     private_terms.iter().map(|t| t.trim()).filter(|t| t.len() >= 2 && lower.contains(&t.to_ascii_lowercase())).count()
+}
+
+fn handoff_execution_effect(
+    proposal: &Proposal,
+    project_id: Uuid,
+    slug: &str,
+    content_sha256: &str,
+) -> ApprovalExecutionEffect {
+    ApprovalExecutionEffect {
+        operation_kind: proposal.op_id.clone(),
+        stage: ApprovalStage::Execute,
+        destination: format!("pack:{project_id}:handoff:{slug}"),
+        artifact_or_args_sha256: format!("sha256:{content_sha256}"),
+        actual_cost_micro_usd: proposal.cost_ceiling_micro_usd,
+        currency: "USD".into(),
+    }
 }
 
 fn handoff_proposal_hash(

@@ -1,0 +1,472 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared cross-platform financial query conformance fixtures executed identically across Rust cloak-core, cloak CLI, macOS Swift CloakFFI, Windows/Linux Tauri, and local MCP tools.",
+  "nowRfc3339": "2026-12-14T20:00:00Z",
+  "scenarios": [
+    {
+      "name": "healthy_multi_rail_overview",
+      "input": {
+        "securityProfile": "privateCloud",
+        "offlineSessionEnforced": false,
+        "policyEpoch": 12,
+        "expectedGeneration": 4,
+        "evmWallets": [
+          {
+            "account": {
+              "compartment": "publicOperating",
+              "accountId": "evm:base:operating",
+              "chainId": 8453,
+              "label": "Base Operating Wallet",
+              "custodyKind": "localIsolatedWallet"
+            },
+            "asset": {
+              "canonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "source": "evm_rpc:base",
+            "queried": true,
+            "refreshFailed": false,
+            "availableAtomic": "12500000",
+            "reservedAtomic": "2000000",
+            "observedAt": "2026-12-14T19:59:10Z",
+            "blockNumber": 29104512,
+            "staleAfterSecs": 300,
+            "generation": 4
+          }
+        ],
+        "bridgeOperations": [
+          {
+            "operationId": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "rail": "arc_cctp",
+            "sourceAccount": {
+              "compartment": "bridgeTransit",
+              "accountId": "bridge:arc",
+              "chainId": 5042002,
+              "label": "Arc CCTP Bridge",
+              "custodyKind": "bridgeEscrow"
+            },
+            "sourceAsset": {
+              "canonicalId": "eip155:5042002/native",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "destinationAsset": {
+              "canonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "amountAtomic": "5000000",
+            "status": "attestationReadyToMint",
+            "originTxHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "updatedAt": "2026-12-14T19:58:00Z",
+            "generation": 4
+          }
+        ],
+        "privatePools": [
+          {
+            "protocol": "privacy_pools_v2",
+            "account": {
+              "compartment": "privatePoolEvm",
+              "accountId": "private-pool:evm:base",
+              "chainId": 8453,
+              "label": "Privacy Pools v2 (Base)",
+              "custodyKind": "shieldedPool"
+            },
+            "asset": {
+              "canonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "queried": true,
+            "refreshFailed": false,
+            "spendableAtomic": "8000000",
+            "pendingConditionsAtomic": "3000000",
+            "pendingReason": "Awaiting ASP inclusion root update",
+            "syncedBlock": 29104510,
+            "asOfUnix": 1797278340,
+            "staleAfterSecs": 300,
+            "staleSnapshot": false,
+            "pendingRecoveryCount": 0,
+            "generation": 4
+          }
+        ],
+        "providerBalances": [
+          {
+            "providerId": "venice",
+            "account": {
+              "compartment": "providerAccount",
+              "accountId": "provider:venice",
+              "label": "Venice Account",
+              "custodyKind": "providerCreditAccount"
+            },
+            "kind": "providerCredit",
+            "asset": {
+              "canonicalId": "provider:venice/credit:usd",
+              "displaySymbol": "USD",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "queried": true,
+            "refreshFailed": false,
+            "availableAtomic": "4500000",
+            "observedAt": "2026-12-14T19:59:30Z",
+            "staleAfterSecs": 300,
+            "generation": 4
+          },
+          {
+            "providerId": "boundless_tempo",
+            "account": {
+              "compartment": "providerAccount",
+              "accountId": "channel:tempo:boundless",
+              "chainId": 4217,
+              "label": "Boundless Tempo Channel",
+              "custodyKind": "paymentChannel"
+            },
+            "kind": "paymentChannel",
+            "asset": {
+              "canonicalId": "eip155:4217/erc20:0x20c000000000000000000000b9537d11c60e8b50",
+              "displaySymbol": "USDC.e",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "queried": true,
+            "refreshFailed": false,
+            "channelLockedAtomic": "6000000",
+            "refundableAfterDelayAtomic": "1000000",
+            "refundUnlockAt": "2026-12-14T21:00:00Z",
+            "observedAt": "2026-12-14T19:59:00Z",
+            "staleAfterSecs": 300,
+            "generation": 4
+          }
+        ]
+      },
+      "explainRequest": {
+        "assetCanonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "neededMicroUsd": 25000000
+      },
+      "expected": {
+        "overallFreshness": "current",
+        "hasUncertainOrMissingSources": false,
+        "availableMicroUsd": 20500000,
+        "reservedMicroUsd": 2000000,
+        "channelLockedMicroUsd": 6000000,
+        "awaitingSettlementMicroUsd": 5000000,
+        "shieldedPendingConditionsMicroUsd": 3000000,
+        "refundableAfterDelayMicroUsd": 1000000,
+        "providerCreditMicroUsd": 4500000,
+        "estimatedStaleMicroUsd": 0,
+        "totalSpendableNowMicroUsd": 25000000,
+        "explainCanFundNow": false,
+        "explainSpendableMicroUsd": 20500000
+      }
+    },
+    {
+      "name": "partial_refresh_preserves_cached_and_flags_unknown",
+      "input": {
+        "securityProfile": "privateCloud",
+        "offlineSessionEnforced": false,
+        "policyEpoch": 12,
+        "expectedGeneration": 4,
+        "evmWallets": [
+          {
+            "account": {
+              "compartment": "publicOperating",
+              "accountId": "evm:arc:operating",
+              "chainId": 5042002,
+              "label": "Arc Operating Wallet",
+              "custodyKind": "localIsolatedWallet"
+            },
+            "asset": {
+              "canonicalId": "eip155:5042002/native",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "source": "evm_rpc:arc",
+            "queried": true,
+            "refreshFailed": false,
+            "availableAtomic": "3000000",
+            "observedAt": "2026-12-14T19:59:45Z",
+            "blockNumber": 120000,
+            "staleAfterSecs": 300,
+            "generation": 4
+          },
+          {
+            "account": {
+              "compartment": "publicOperating",
+              "accountId": "evm:base:operating",
+              "chainId": 8453,
+              "label": "Base Operating Wallet",
+              "custodyKind": "localIsolatedWallet"
+            },
+            "asset": {
+              "canonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "source": "evm_rpc:base",
+            "queried": true,
+            "refreshFailed": true,
+            "failureReason": "Tor circuit timed out reaching Base RPC",
+            "availableAtomic": "9000000",
+            "observedAt": "2026-12-14T19:40:00Z",
+            "blockNumber": 29104100,
+            "staleAfterSecs": 300,
+            "generation": 4
+          },
+          {
+            "account": {
+              "compartment": "publicOperating",
+              "accountId": "evm:eth:zkapi",
+              "chainId": 1,
+              "label": "Ethereum Funding Wallet",
+              "custodyKind": "localIsolatedWallet"
+            },
+            "asset": {
+              "canonicalId": "eip155:1/native",
+              "displaySymbol": "ETH",
+              "decimals": 18,
+              "isUsdPeggedUnit": false
+            },
+            "source": "evm_rpc:ethereum",
+            "queried": false,
+            "refreshFailed": false,
+            "generation": 4
+          }
+        ],
+        "providerBalances": [
+          {
+            "providerId": "venice",
+            "account": {
+              "compartment": "providerAccount",
+              "accountId": "provider:venice",
+              "label": "Venice Account",
+              "custodyKind": "providerCreditAccount"
+            },
+            "kind": "providerCredit",
+            "asset": {
+              "canonicalId": "provider:venice/credit:usd",
+              "displaySymbol": "USD",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "queried": true,
+            "refreshFailed": true,
+            "failureReason": "HTTP 503 from Venice billing endpoint",
+            "generation": 4
+          }
+        ]
+      },
+      "explainRequest": {
+        "neededMicroUsd": 5000000
+      },
+      "expected": {
+        "overallFreshness": "partial",
+        "hasUncertainOrMissingSources": true,
+        "availableMicroUsd": 3000000,
+        "reservedMicroUsd": 0,
+        "channelLockedMicroUsd": 0,
+        "awaitingSettlementMicroUsd": 0,
+        "shieldedPendingConditionsMicroUsd": 0,
+        "refundableAfterDelayMicroUsd": 0,
+        "providerCreditMicroUsd": 0,
+        "estimatedStaleMicroUsd": 9000000,
+        "totalSpendableNowMicroUsd": 3000000,
+        "explainCanFundNow": false,
+        "explainSpendableMicroUsd": 3000000
+      }
+    },
+    {
+      "name": "stale_and_reconciliation_required",
+      "input": {
+        "securityProfile": "privateCloud",
+        "offlineSessionEnforced": false,
+        "policyEpoch": 13,
+        "expectedGeneration": 5,
+        "evmWallets": [
+          {
+            "account": {
+              "compartment": "publicOperating",
+              "accountId": "evm:base:operating",
+              "chainId": 8453,
+              "label": "Base Operating Wallet",
+              "custodyKind": "localIsolatedWallet"
+            },
+            "asset": {
+              "canonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "source": "evm_rpc:base",
+            "queried": true,
+            "refreshFailed": false,
+            "availableAtomic": "7000000",
+            "observedAt": "2026-12-14T19:59:50Z",
+            "blockNumber": 29104550,
+            "staleAfterSecs": 300,
+            "generation": 3
+          }
+        ],
+        "bridgeOperations": [
+          {
+            "operationId": "relay-req-ambiguous-1",
+            "rail": "relay",
+            "sourceAccount": {
+              "compartment": "bridgeTransit",
+              "accountId": "bridge:relay",
+              "chainId": 8453,
+              "label": "Relay Cross-Rail Bridge",
+              "custodyKind": "bridgeEscrow"
+            },
+            "sourceAsset": {
+              "canonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "destinationAsset": {
+              "canonicalId": "eip155:4217/erc20:0x20c000000000000000000000b9537d11c60e8b50",
+              "displaySymbol": "USDC.e",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "amountAtomic": "4000000",
+            "status": "ambiguousSubmission",
+            "originTxHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "updatedAt": "2026-12-14T19:55:00Z",
+            "generation": 5,
+            "failureReason": "Broadcast timed out after signing; check origin tx receipt before retrying"
+          }
+        ],
+        "privatePools": [
+          {
+            "protocol": "railgun",
+            "account": {
+              "compartment": "privatePoolEvm",
+              "accountId": "private-pool:evm:ethereum",
+              "chainId": 1,
+              "label": "RAILGUN Shielded Pool",
+              "custodyKind": "shieldedPool"
+            },
+            "asset": {
+              "canonicalId": "eip155:1/erc20:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "queried": true,
+            "refreshFailed": false,
+            "spendableAtomic": "15000000",
+            "syncedBlock": 21500000,
+            "asOfUnix": 1797270000,
+            "staleAfterSecs": 300,
+            "staleSnapshot": true,
+            "pendingRecoveryCount": 2,
+            "generation": 5
+          }
+        ]
+      },
+      "explainRequest": {
+        "neededMicroUsd": 1000000
+      },
+      "expected": {
+        "overallFreshness": "reconciliationRequired",
+        "hasUncertainOrMissingSources": true,
+        "availableMicroUsd": 0,
+        "reservedMicroUsd": 0,
+        "channelLockedMicroUsd": 0,
+        "awaitingSettlementMicroUsd": 4000000,
+        "shieldedPendingConditionsMicroUsd": 0,
+        "refundableAfterDelayMicroUsd": 0,
+        "providerCreditMicroUsd": 0,
+        "estimatedStaleMicroUsd": 22000000,
+        "totalSpendableNowMicroUsd": 0,
+        "explainCanFundNow": false,
+        "explainSpendableMicroUsd": 0
+      }
+    },
+    {
+      "name": "local_only_and_offline_policy_blocked",
+      "input": {
+        "securityProfile": "localOnly",
+        "offlineSessionEnforced": true,
+        "policyEpoch": 14,
+        "expectedGeneration": 5,
+        "evmWallets": [
+          {
+            "account": {
+              "compartment": "publicOperating",
+              "accountId": "evm:base:operating",
+              "chainId": 8453,
+              "label": "Base Operating Wallet",
+              "custodyKind": "localIsolatedWallet"
+            },
+            "asset": {
+              "canonicalId": "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+              "displaySymbol": "USDC",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "source": "evm_rpc:base",
+            "queried": true,
+            "refreshFailed": false,
+            "availableAtomic": "10000000",
+            "observedAt": "2026-12-14T19:59:00Z",
+            "blockNumber": 29104550,
+            "staleAfterSecs": 300,
+            "generation": 5
+          }
+        ],
+        "providerBalances": [
+          {
+            "providerId": "venice",
+            "account": {
+              "compartment": "providerAccount",
+              "accountId": "provider:venice",
+              "label": "Venice Account",
+              "custodyKind": "providerCreditAccount"
+            },
+            "kind": "providerCredit",
+            "asset": {
+              "canonicalId": "provider:venice/credit:usd",
+              "displaySymbol": "USD",
+              "decimals": 6,
+              "isUsdPeggedUnit": true
+            },
+            "queried": true,
+            "refreshFailed": false,
+            "availableAtomic": "5000000",
+            "observedAt": "2026-12-14T19:59:00Z",
+            "staleAfterSecs": 300,
+            "generation": 5
+          }
+        ]
+      },
+      "explainRequest": {
+        "neededMicroUsd": 1000000
+      },
+      "expected": {
+        "overallFreshness": "blockedByPolicy",
+        "hasUncertainOrMissingSources": false,
+        "availableMicroUsd": 0,
+        "reservedMicroUsd": 0,
+        "channelLockedMicroUsd": 0,
+        "awaitingSettlementMicroUsd": 0,
+        "shieldedPendingConditionsMicroUsd": 0,
+        "refundableAfterDelayMicroUsd": 0,
+        "providerCreditMicroUsd": 0,
+        "estimatedStaleMicroUsd": 0,
+        "totalSpendableNowMicroUsd": 0,
+        "explainCanFundNow": false,
+        "explainSpendableMicroUsd": 0
+      }
+    }
+  ]
+}

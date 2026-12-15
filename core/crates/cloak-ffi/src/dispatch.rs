@@ -216,6 +216,8 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "bio" | "molecule" | "science" => dispatch_science(op, params),
         "notebooks" => dispatch_notebooks(op, params),
         "agent_home" => dispatch_agent_home(op, params),
+        "approval" => dispatch_approval(op, params),
+        "financial_query" => dispatch_financial_query(op, params),
         "imd" => dispatch_imd(op, params),
         "poidh" => dispatch_poidh(op, params),
         "arkhai" => dispatch_arkhai(op, params),
@@ -1917,6 +1919,14 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params; proposal_id: Uuid, expected_proposal_hash: String, approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot);
             val(packs()?.approve_staged_handoff_proposal(p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.live_policy, now).map_err(err)?)
         }
+        "agent_home.proposal_approve_queued" => {
+            let p = ffi_params!(params; proposal_id: Uuid, expected_proposal_hash: String, approver: cloak_core::Principal, live_policy: cloak_core::PolicySnapshot);
+            val(packs()?.approve_staged_handoff_for_queued_execution(p.proposal_id, &p.expected_proposal_hash, &p.approver, &p.live_policy, now).map_err(err)?)
+        }
+        "agent_home.proposal_execute_queued" => {
+            let p = ffi_params!(params; approval_id: Uuid, live_policy: cloak_core::PolicySnapshot);
+            val(packs()?.execute_queued_handoff(p.approval_id, &p.live_policy, now).map_err(err)?)
+        }
         "agent_home.proposal_deny" => {
             let p = ffi_params!(params; proposal_id: Uuid, approver: cloak_core::Principal, reason: Option<String>);
             val(packs()?.deny_proposal(p.proposal_id, &p.approver, p.reason.as_deref()).map_err(err)?)
@@ -1994,6 +2004,85 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported agent_home op: {op}"))),
     }
+}
+
+#[inline(never)]
+fn dispatch_approval(op: &str, params: Value) -> FfiResult {
+    let err = |e: cloak_core::ApprovalLedgerError| FfiError::new(e.code(), e.to_string());
+    let dir = params.get("dataDir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(default_data_dir);
+    let now = params
+        .get("nowRfc3339")
+        .and_then(Value::as_str)
+        .map(|raw| chrono::DateTime::parse_from_rfc3339(raw).map(|dt| dt.with_timezone(&Utc)))
+        .transpose()
+        .map_err(|e| FfiError::invalid(format!("invalid nowRfc3339: {e}")))?
+        .unwrap_or_else(Utc::now);
+    let ledger = cloak_core::ApprovalBindingLedger::open(&dir);
+    match op {
+        "approval.record" => {
+            let p = ffi_params!(params; binding: cloak_core::ApprovalBindingV3, live_policy: cloak_core::PolicySnapshot);
+            val(ledger.record_approved_binding(p.binding, &p.live_policy, now).map_err(err)?)
+        }
+        "approval.revalidate_and_consume" => {
+            let p = ffi_params!(params; approval_id: Uuid, live_policy: cloak_core::PolicySnapshot, effect: cloak_core::ApprovalExecutionEffect, execution_receipt_id: Option<String>);
+            val(ledger.revalidate_and_consume_for_execution(p.approval_id, &p.live_policy, &p.effect, p.execution_receipt_id, now).map_err(err)?)
+        }
+        "approval.inspect" => val(ledger.inspect(ffi_params!(params; approval_id: Uuid).approval_id).map_err(err)?),
+        "approval.list" => val(ledger.list().map_err(err)?),
+        "approval.revoke" => val(ledger.revoke(ffi_params!(params; approval_id: Uuid).approval_id, now).map_err(err)?),
+        _ => Err(FfiError::new("unknown_op", format!("unsupported approval op: {op}"))),
+    }
+}
+
+#[inline(never)]
+fn dispatch_financial_query(op: &str, params: Value) -> FfiResult {
+    let now = params
+        .get("nowRfc3339")
+        .and_then(Value::as_str)
+        .map(|raw| chrono::DateTime::parse_from_rfc3339(raw).map(|dt| dt.with_timezone(&Utc)))
+        .transpose()
+        .map_err(|e| FfiError::invalid(format!("invalid nowRfc3339: {e}")))?
+        .unwrap_or_else(Utc::now);
+    match op {
+        "financial_query.overview" => {
+            let p = ffi_params!(params; input: cloak_core::FinancialQueryInput);
+            val(cloak_core::build_financial_overview(&p.input, now))
+        }
+        "financial_query.explain_balance" => {
+            let p = ffi_params!(params; input: cloak_core::FinancialQueryInput, #[serde(default)] request: cloak_core::ExplainBalanceRequest);
+            let snap = cloak_core::build_financial_overview(&p.input, now);
+            val(cloak_core::explain_balance(&snap, &p.request))
+        }
+        "financial_query.local_overview" => {
+            let p = ffi_params!(default params;
+                data_dir: Option<PathBuf>,
+                security_profile: Option<SecurityProfile>,
+                #[serde(default)] offline_session_enforced: bool,
+                policy_epoch: Option<u64>,
+                #[serde(default = "default_one")] expected_generation: u64
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let (profile, offline) = effective_science_policy(
+                p.security_profile.unwrap_or(SecurityProfile::LocalOnly),
+                p.offline_session_enforced,
+            );
+            let epoch = p.policy_epoch.unwrap_or_else(|| {
+                cloak_core::PolicyEpochStore::open(&dir)
+                    .current(now)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.policy_epoch)
+                    .unwrap_or(0)
+            });
+            let input = cloak_core::collect_local_journal_financial_input(&dir, profile, offline, epoch, p.expected_generation);
+            val(cloak_core::build_financial_overview(&input, now))
+        }
+        _ => Err(FfiError::new("unknown_op", format!("unsupported financial_query op: {op}"))),
+    }
+}
+
+fn default_one() -> u64 {
+    1
 }
 
 #[cfg(feature = "dev-private-funds")]

@@ -220,6 +220,8 @@ export const cloakIpc = {
   createHermesRemoteMcpLease: bindOpts<{ label?: string; ttlMinutes?: number; allowContextRead?: boolean; allowMemory?: boolean; allowWriteDraft?: boolean; allowTaskmarketRead?: boolean; allowTaskmarketPropose?: boolean }, T.HermesRemoteMcpCreateOutcomeDto>("create_hermes_remote_mcp_lease"),
   taskmarketAction: actionRpc("taskmarket_action"),
   agentHomeAction: actionRpc("agent_home_action"),
+  queryFinancialOverview: bindOpts<{ input?: unknown; nowRfc3339?: string | null }, unknown>("query_financial_overview", { input: null, nowRfc3339: null }),
+  explainFinancialBalance: bindOpts<{ input?: unknown; request?: unknown; nowRfc3339?: string | null }, unknown>("explain_financial_balance", { input: null, request: null, nowRfc3339: null }),
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),
   secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),

@@ -11,15 +11,19 @@
 //! 3. **Two-Stage Claim vs. Publish Separation:** A `ClaimOrFund` approval can never authorize
 //!    `FinalPublish` when the final artifact did not exist at claim time.
 
+use std::path::{Path, PathBuf};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::agent_home::PolicySnapshot;
+use crate::agent_home::{PolicyEpochStore, PolicySnapshot};
+use crate::app_platform::OwnerOnlyJournal;
 use crate::jcs::{canonical_jcs_bytes, sha256_prefixed_jcs};
 
 pub const APPROVAL_BINDING_SCHEMA_VERSION: u32 = 3;
+const MAX_STORED_APPROVAL_BINDINGS: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -202,6 +206,351 @@ pub fn verify_approval_binding_for_execution(
         });
     }
     Ok(())
+}
+
+/// Exact effect being executed at the execution boundary (signing, network dispatch,
+/// secret release, handoff commit, SIWA action execution, or queued job launch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalExecutionEffect {
+    pub operation_kind: String,
+    pub stage: ApprovalStage,
+    pub destination: String,
+    pub artifact_or_args_sha256: String,
+    pub actual_cost_micro_usd: u64,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalBindingState {
+    ApprovedUnused,
+    Consumed,
+    Revoked,
+    RejectedStale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredApprovalBinding {
+    pub binding: ApprovalBindingV3,
+    pub approval_digest: String,
+    pub state: ApprovalBindingState,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rejection_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rejection_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalExecutionProof {
+    pub approval_id: Uuid,
+    pub approval_digest: String,
+    pub operation_kind: String,
+    pub stage: ApprovalStage,
+    pub destination: String,
+    pub artifact_or_args_sha256: String,
+    pub policy_epoch: u64,
+    pub posture_hash: String,
+    pub consumed_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_receipt_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ApprovalLedgerError {
+    #[error("approval ledger storage failed closed: {0}")]
+    Storage(String),
+    #[error("approval binding {0} not found")]
+    NotFound(Uuid),
+    #[error("approval binding {0} was already recorded")]
+    DuplicateApprovalId(Uuid),
+    #[error("approval binding {0} was already consumed (single-use replay blocked)")]
+    AlreadyConsumed(Uuid),
+    #[error("approval binding {0} was revoked")]
+    Revoked(Uuid),
+    #[error("approval binding {approval_id} is permanently stale ({reason})")]
+    RejectedStale { approval_id: Uuid, reason: String },
+    #[error("caller policy snapshot is stale against persisted PolicyEpochStore (caller={caller_epoch}, persisted={persisted_epoch})")]
+    PersistedPolicyDrift { caller_epoch: u64, persisted_epoch: u64 },
+    #[error("{0}")]
+    Revalidation(#[from] ApprovalRevalidationError),
+    #[error("invalid approval ledger input: {0}")]
+    Invalid(String),
+}
+
+impl ApprovalLedgerError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Storage(_) => "approval_storage_failed_closed",
+            Self::NotFound(_) => "approval_not_found",
+            Self::DuplicateApprovalId(_) => "approval_duplicate_id",
+            Self::AlreadyConsumed(_) => "approval_already_consumed",
+            Self::Revoked(_) => "approval_revoked",
+            Self::RejectedStale { .. } => "approval_rejected_stale",
+            Self::PersistedPolicyDrift { .. } => "policy_epoch_drift",
+            Self::Revalidation(e) => e.code(),
+            Self::Invalid(_) => "approval_invalid_request",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedApprovalBindings {
+    #[serde(default)]
+    bindings: Vec<StoredApprovalBinding>,
+}
+
+/// Durable, symlink-safe, `0600` file-locked execution-boundary ledger for `ApprovalBindingV3`.
+/// Survives app restarts and queued execution delays; enforces single-use replay resistance
+/// and live `PolicyEpochStore` revalidation immediately prior to any consequential action.
+#[derive(Debug, Clone)]
+pub struct ApprovalBindingLedger {
+    data_dir: PathBuf,
+    journal: OwnerOnlyJournal<PersistedApprovalBindings>,
+}
+
+impl ApprovalBindingLedger {
+    pub fn open(data_dir: &Path) -> Self {
+        let path = data_dir.join("agent-home").join("approval-bindings.json");
+        Self { data_dir: data_dir.to_path_buf(), journal: OwnerOnlyJournal::new(path) }
+    }
+
+    fn verify_live_policy_against_persisted(
+        &self,
+        live_policy: &PolicySnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<(), ApprovalLedgerError> {
+        if !live_policy.verify_hash() {
+            return Err(ApprovalLedgerError::Revalidation(ApprovalRevalidationError::PostureHashDrift));
+        }
+        let persisted = PolicyEpochStore::open(&self.data_dir)
+            .current(now)
+            .map_err(|e| ApprovalLedgerError::Storage(e.to_string()))?;
+        if let Some(p) = persisted {
+            if p.policy_epoch != live_policy.policy_epoch {
+                return Err(ApprovalLedgerError::PersistedPolicyDrift {
+                    caller_epoch: live_policy.policy_epoch,
+                    persisted_epoch: p.policy_epoch,
+                });
+            }
+            if p.posture_hash != live_policy.posture_hash {
+                return Err(ApprovalLedgerError::Revalidation(ApprovalRevalidationError::PostureHashDrift));
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists an owner-approved `ApprovalBindingV3` after validating it against `live_policy`.
+    pub fn record_approved_binding(
+        &self,
+        binding: ApprovalBindingV3,
+        live_policy: &PolicySnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<StoredApprovalBinding, ApprovalLedgerError> {
+        self.verify_live_policy_against_persisted(live_policy, now)?;
+        let initial_check = ExecutionRevalidationInput {
+            live_policy,
+            expected_operation_kind: &binding.operation_kind,
+            expected_stage: binding.stage,
+            expected_destination: &binding.destination,
+            live_artifact_or_args_sha256: &binding.artifact_or_args_sha256,
+            actual_cost_micro_usd: binding.max_cost_micro_usd,
+            expected_currency: &binding.currency,
+            now,
+        };
+        verify_approval_binding_for_execution(&binding, &initial_check)?;
+        let approval_digest = binding
+            .canonical_sha256()
+            .map_err(|e| ApprovalLedgerError::Invalid(format!("canonical digest failed: {e}")))?;
+        let entry = StoredApprovalBinding {
+            binding,
+            approval_digest,
+            state: ApprovalBindingState::ApprovedUnused,
+            recorded_at: now,
+            consumed_at: None,
+            execution_receipt_id: None,
+            last_rejection_code: None,
+            last_rejection_reason: None,
+            last_checked_at: Some(now),
+        };
+        let mut duplicate = None;
+        self.journal
+            .mutate(|state| {
+                if state.bindings.iter().any(|b| b.binding.approval_id == entry.binding.approval_id) {
+                    duplicate = Some(entry.binding.approval_id);
+                    return Ok(());
+                }
+                state.bindings.insert(0, entry.clone());
+                if state.bindings.len() > MAX_STORED_APPROVAL_BINDINGS {
+                    state.bindings.truncate(MAX_STORED_APPROVAL_BINDINGS);
+                }
+                Ok(())
+            })
+            .map_err(|e| ApprovalLedgerError::Storage(e.to_string()))?;
+        if let Some(id) = duplicate {
+            return Err(ApprovalLedgerError::DuplicateApprovalId(id));
+        }
+        Ok(entry)
+    }
+
+    /// Execution-boundary gate: re-reads durable state from disk, validates live `PolicySnapshot`
+    /// against persisted `PolicyEpochStore`, checks exact effect/TTL/epoch/posture/stage/cost,
+    /// atomically consumes the single-use binding, and persists audit state on failure.
+    pub fn revalidate_and_consume_for_execution(
+        &self,
+        approval_id: Uuid,
+        live_policy: &PolicySnapshot,
+        effect: &ApprovalExecutionEffect,
+        execution_receipt_id: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ApprovalExecutionProof, ApprovalLedgerError> {
+        let persisted_check = self.verify_live_policy_against_persisted(live_policy, now);
+        let outcome: Result<ApprovalExecutionProof, ApprovalLedgerError> = self
+            .journal
+            .mutate(|state| {
+                let Some(entry) = state.bindings.iter_mut().find(|b| b.binding.approval_id == approval_id) else {
+                    return Ok(Err(ApprovalLedgerError::NotFound(approval_id)));
+                };
+                match entry.state {
+                    ApprovalBindingState::Consumed => {
+                        return Ok(Err(ApprovalLedgerError::AlreadyConsumed(approval_id)));
+                    }
+                    ApprovalBindingState::Revoked => {
+                        return Ok(Err(ApprovalLedgerError::Revoked(approval_id)));
+                    }
+                    ApprovalBindingState::RejectedStale => {
+                        let reason = entry.last_rejection_reason.clone().unwrap_or_else(|| "binding previously invalidated".into());
+                        return Ok(Err(ApprovalLedgerError::RejectedStale { approval_id, reason }));
+                    }
+                    ApprovalBindingState::ApprovedUnused => {}
+                }
+                entry.last_checked_at = Some(now);
+                if let Err(err) = &persisted_check {
+                    let permanently_stale = match err {
+                        ApprovalLedgerError::PersistedPolicyDrift { persisted_epoch, .. } => {
+                            entry.binding.policy_epoch != *persisted_epoch
+                        }
+                        ApprovalLedgerError::Revalidation(ApprovalRevalidationError::PostureHashDrift) => true,
+                        _ => false,
+                    };
+                    if permanently_stale {
+                        entry.state = ApprovalBindingState::RejectedStale;
+                    }
+                    entry.last_rejection_code = Some(err.code().into());
+                    entry.last_rejection_reason = Some(err.to_string());
+                    return Ok(Err(err.clone()));
+                }
+                let reval_in = ExecutionRevalidationInput {
+                    live_policy,
+                    expected_operation_kind: &effect.operation_kind,
+                    expected_stage: effect.stage,
+                    expected_destination: &effect.destination,
+                    live_artifact_or_args_sha256: &effect.artifact_or_args_sha256,
+                    actual_cost_micro_usd: effect.actual_cost_micro_usd,
+                    expected_currency: &effect.currency,
+                    now,
+                };
+                if let Err(reval_err) = verify_approval_binding_for_execution(&entry.binding, &reval_in) {
+                    if matches!(
+                        reval_err,
+                        ApprovalRevalidationError::Expired { .. }
+                            | ApprovalRevalidationError::PolicyEpochDrift { .. }
+                            | ApprovalRevalidationError::PostureHashDrift
+                    ) {
+                        entry.state = ApprovalBindingState::RejectedStale;
+                    }
+                    entry.last_rejection_code = Some(reval_err.code().into());
+                    entry.last_rejection_reason = Some(reval_err.to_string());
+                    return Ok(Err(ApprovalLedgerError::Revalidation(reval_err)));
+                }
+                entry.state = ApprovalBindingState::Consumed;
+                entry.consumed_at = Some(now);
+                entry.execution_receipt_id = execution_receipt_id.clone();
+                Ok(Ok(ApprovalExecutionProof {
+                    approval_id,
+                    approval_digest: entry.approval_digest.clone(),
+                    operation_kind: effect.operation_kind.clone(),
+                    stage: effect.stage,
+                    destination: effect.destination.clone(),
+                    artifact_or_args_sha256: effect.artifact_or_args_sha256.clone(),
+                    policy_epoch: live_policy.policy_epoch,
+                    posture_hash: live_policy.posture_hash.clone(),
+                    consumed_at: now,
+                    execution_receipt_id,
+                }))
+            })
+            .map_err(|e| ApprovalLedgerError::Storage(e.to_string()))?;
+        outcome
+    }
+
+    pub fn inspect(&self, approval_id: Uuid) -> Result<Option<StoredApprovalBinding>, ApprovalLedgerError> {
+        let state = self.journal.load_read_only().map_err(|e| ApprovalLedgerError::Storage(e.to_string()))?;
+        Ok(state.bindings.into_iter().find(|b| b.binding.approval_id == approval_id))
+    }
+
+    pub fn list(&self) -> Result<Vec<StoredApprovalBinding>, ApprovalLedgerError> {
+        Ok(self.journal.load_read_only().map_err(|e| ApprovalLedgerError::Storage(e.to_string()))?.bindings)
+    }
+
+    pub fn revoke(&self, approval_id: Uuid, now: DateTime<Utc>) -> Result<StoredApprovalBinding, ApprovalLedgerError> {
+        let res: Result<StoredApprovalBinding, ApprovalLedgerError> = self
+            .journal
+            .mutate(|state| {
+                let Some(entry) = state.bindings.iter_mut().find(|b| b.binding.approval_id == approval_id) else {
+                    return Ok(Err(ApprovalLedgerError::NotFound(approval_id)));
+                };
+                if entry.state == ApprovalBindingState::Consumed {
+                    return Ok(Err(ApprovalLedgerError::AlreadyConsumed(approval_id)));
+                }
+                entry.state = ApprovalBindingState::Revoked;
+                entry.last_checked_at = Some(now);
+                entry.last_rejection_code = Some("approval_revoked".into());
+                entry.last_rejection_reason = Some("Revoked before execution.".into());
+                Ok(Ok(entry.clone()))
+            })
+            .map_err(|e| ApprovalLedgerError::Storage(e.to_string()))?;
+        res
+    }
+}
+
+/// Deterministic helper to build an `ApprovalBindingV3` from live policy and effect parameters
+/// (reusable across Agent Home handoffs, SIWA typed action grants, Taskmarket, and Wallet-Signer).
+#[allow(clippy::too_many_arguments)]
+pub fn build_approval_binding_v3(
+    approval_id: Uuid,
+    effect: &ApprovalExecutionEffect,
+    live_policy: &PolicySnapshot,
+    expires_at: DateTime<Utc>,
+    challenge_nonce: impl Into<String>,
+    approving_principal_id: Uuid,
+    approving_device_id: impl Into<String>,
+) -> ApprovalBindingV3 {
+    ApprovalBindingV3 {
+        schema_version: APPROVAL_BINDING_SCHEMA_VERSION,
+        approval_id,
+        operation_kind: effect.operation_kind.clone(),
+        stage: effect.stage,
+        destination: effect.destination.clone(),
+        artifact_or_args_sha256: effect.artifact_or_args_sha256.clone(),
+        max_cost_micro_usd: effect.actual_cost_micro_usd,
+        currency: effect.currency.clone(),
+        expires_at_rfc3339: expires_at.to_rfc3339(),
+        policy_epoch: live_policy.policy_epoch,
+        posture_hash: live_policy.posture_hash.clone(),
+        challenge_nonce: challenge_nonce.into(),
+        approving_principal_id,
+        approving_device_id: approving_device_id.into(),
+    }
 }
 
 #[cfg(test)]

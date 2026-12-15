@@ -39,6 +39,7 @@ pub mod control;
 pub mod credentials;
 pub mod diagnostics;
 pub mod encrypted_kv_cache;
+pub mod financial_query;
 pub mod firewall;
 pub mod firewall_demo;
 pub mod gguf;
@@ -126,8 +127,10 @@ pub use agent_task::{
     TaskLines, run_task,
 };
 pub use approval_contract::{
-    APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalRevalidationError, ApprovalStage,
-    ExecutionRevalidationInput, verify_approval_binding_for_execution,
+    APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingLedger, ApprovalBindingState,
+    ApprovalBindingV3, ApprovalExecutionEffect, ApprovalExecutionProof, ApprovalLedgerError,
+    ApprovalRevalidationError, ApprovalStage, ExecutionRevalidationInput, StoredApprovalBinding,
+    build_approval_binding_v3, verify_approval_binding_for_execution,
 };
 pub use agents::{
     AgentAutoWirer, AgentError, ContextMcpWireOutcome, DetectedCodingTool, HarnessLaunchMode,
@@ -240,6 +243,17 @@ pub use diagnostics::{redact_and_truncate_line, redact_diagnostic_text};
 pub use encrypted_kv_cache::{
     DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, EncryptedKvCacheStatus, KvCacheError,
     KvCacheKeyMode,
+};
+pub use financial_query::{
+    AccountRef, AssetId, AttentionSeverity, BalanceCategory, BalanceExplanation, BridgeLegStatus,
+    BridgeOperationObservation, CategoryUsdTotals, CoverageRecord, CoverageStatus, CustodyKind,
+    ExactQuantity, ExplainBalanceRequest, FINANCIAL_QUERY_MCP_READ_TOOLS,
+    FINANCIAL_QUERY_SCHEMA_VERSION, FiatValuation, FinancialAttentionItem, FinancialPosition,
+    FinancialQueryInput, FinancialQuerySnapshot, FreshnessState, PrivacyCompartment,
+    PrivatePoolObservation, ProviderBalanceKind, ProviderCreditOrChannelObservation,
+    PublicEvmWalletObservation, build_financial_overview, collect_local_journal_financial_input,
+    dispatch_financial_query_mcp_tool, explain_balance, financial_query_mcp_tool_definitions,
+    format_atomic_decimal, make_exact_quantity, parse_atomic_u128, usd_micro_from_atomic,
 };
 pub use firewall::{
     FirewallLevel, FirewallPreset, FirewallRewriteMode, FirewallSettingsSnapshot,

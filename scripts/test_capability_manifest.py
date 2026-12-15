@@ -28,14 +28,29 @@ class CapabilityManifestTests(unittest.TestCase):
         by_id = {c["id"]: c for c in manifest["capabilities"]}
         self.assertEqual(by_id["strict_offline_pauses_updates"]["statusTier"], "enforced")
         self.assertIn("Updates.swift", by_id["strict_offline_pauses_updates"]["enforcementSite"])
-        # Unwired contract modules MUST report "implemented", never overstated "enforced".
+        # Milestone A & B wired contracts report enforced + runtimeConnected=True, released=False.
+        for wired_id in ("exact_effect_approval_binding_v3", "shared_financial_query_contract"):
+            cap = by_id[wired_id]
+            self.assertEqual(cap["statusTier"], "enforced", f"{wired_id} should be enforced once runtime-connected")
+            lc = cap["lifecycle"]
+            self.assertTrue(lc["contractImplemented"])
+            self.assertTrue(lc["runtimeConnected"])
+            self.assertFalse(lc["released"])
+            self.assertEqual(lc["platformVerified"], {"macos": True, "windows": False, "linux": False})
+        # Unwired contract modules MUST report "implemented" and runtimeConnected=False.
         for cap_id in (
-            "exact_effect_approval_binding_v3",
             "property_matched_route_failover",
             "tuf_signed_attestation_pin_updates",
             "bounded_observation_receipts_v2",
         ):
             self.assertEqual(by_id[cap_id]["statusTier"], "implemented", f"{cap_id} must not claim enforced before runtime wiring")
+            self.assertFalse(by_id[cap_id]["lifecycle"]["runtimeConnected"])
+        # Every capability MUST carry explicit lifecycle honesty stages.
+        for cap in manifest["capabilities"]:
+            lc = cap["lifecycle"]
+            for key in ("contractImplemented", "runtimeConnected", "platformVerified", "released", "highestStage"):
+                self.assertIn(key, lc, f"{cap['id']} missing lifecycle.{key}")
+            self.assertEqual(set(lc["platformVerified"].keys()), {"macos", "windows", "linux"})
 
     def test_near_orbio_and_phala_preserve_distinct_privacy_properties(self) -> None:
         manifest = gcm.build_manifest()

@@ -135,6 +135,15 @@ enum Commands {
         #[command(subcommand)]
         action: HomeAction,
     },
+    /// Query canonical financial overview, operational categories, freshness, and balance explanations.
+    Funds {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: FundsAction,
+    },
     /// Report machine-readable CLI, platform, sandbox, and route capabilities for coding agents.
     Capabilities {
         #[arg(long)]
@@ -483,6 +492,26 @@ enum HomeAction {
     Jobs,
     /// List and cryptographically verify Ed25519 ExecutionReceipts.
     Receipts { #[arg(long, default_value_t = 30)] limit: usize },
+    /// List durable ApprovalBindingV3 records from the execution-boundary ledger.
+    Approvals { #[arg(long)] approval_id: Option<String> },
+}
+
+#[derive(Debug, Subcommand)]
+enum FundsAction {
+    /// Compute canonical financial overview from persisted local journals or a FinancialQueryInput JSON file.
+    Overview {
+        #[arg(long)] input: Option<PathBuf>,
+        #[arg(long)] now: Option<String>,
+    },
+    /// Explain whether a balance can fund an operation now and what recovery action is needed.
+    Explain {
+        #[arg(long)] input: Option<PathBuf>,
+        #[arg(long)] asset: Option<String>,
+        #[arg(long)] compartment: Option<String>,
+        #[arg(long)] needed_atomic: Option<String>,
+        #[arg(long)] needed_micro_usd: Option<u64>,
+        #[arg(long)] now: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -582,6 +611,7 @@ fn main() -> ExitCode {
         Commands::Pearl { data_dir: d, json, action } => run_cli(|| run_pearl(d, json, action)),
         Commands::Bench { data_dir: d, action } => run_cli(|| run_bench(d, action)),
         Commands::Home { data_dir: d, json, action } => run_cli(|| run_home(d, action, json)),
+        Commands::Funds { data_dir: d, json, action } => run_cli(|| run_funds(d, action, json)),
         Commands::Capabilities { config, json } => run_cli(|| run_capabilities(config, json)),
     }
 }
@@ -599,6 +629,7 @@ fn run_capabilities(config_path: Option<PathBuf>, json_out: bool) -> CliRes {
         "arch": std::env::consts::ARCH,
         "securityProfile": profile,
         "approvalBindingVersion": cloak_core::APPROVAL_BINDING_SCHEMA_VERSION,
+        "financialQuerySchemaVersion": cloak_core::FINANCIAL_QUERY_SCHEMA_VERSION,
         "doorRoutes": DoorRoute::ALL.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
         "supportedCommands": [
             "status", "start", "pause", "resume", "stop", "verify", "doctor",
@@ -606,7 +637,7 @@ fn run_capabilities(config_path: Option<PathBuf>, json_out: bool) -> CliRes {
             "models", "mesh", "bridge", "tor", "hyperv", "trust", "posture",
             "verify-release", "service", "quickbar", "wheel", "profile", "inbox",
             "permissions", "demo", "taskmarket", "siwa", "record", "pearl", "bench",
-            "home", "capabilities"
+            "home", "funds", "capabilities"
         ],
         "platformCapabilities": {
             "macosNativeApp": cfg!(target_os = "macos"),
@@ -1906,6 +1937,89 @@ fn run_home(d: Option<PathBuf>, action: HomeAction, json_mode: bool) -> CliRes {
                 }
             }))
         }
+        HomeAction::Approvals { approval_id } => {
+            let ledger = cloak_core::ApprovalBindingLedger::open(&dir);
+            if let Some(raw_id) = approval_id {
+                let id = parse_uuid_arg(&raw_id, "approval_id")?;
+                let found = ledger.inspect(id).ctx("cloak home approvals")?
+                    .ok_or_else(|| CliErr::fail(format!("cloak home approvals: binding {id} not found")))?;
+                Ok(emit_json_or(json_mode, &found, |b| {
+                    println!("ApprovalBindingV3 {} [{:?}] op={} stage={:?} epoch={}", b.binding.approval_id, b.state, b.binding.operation_kind, b.binding.stage, b.binding.policy_epoch);
+                    println!("  destination: {} | digest: {}", b.binding.destination, b.approval_digest);
+                }))
+            } else {
+                let list = ledger.list().ctx("cloak home approvals")?;
+                Ok(emit_json_or(json_mode, &list, |rows| {
+                    println!("ApprovalBindingV3 Ledger ({}):", rows.len());
+                    for b in rows {
+                        println!("  {} [{:?}] op={} stage={:?} epoch={} expires={}", b.binding.approval_id, b.state, b.binding.operation_kind, b.binding.stage, b.binding.policy_epoch, b.binding.expires_at_rfc3339);
+                    }
+                }))
+            }
+        }
+    }
+}
+
+fn run_funds(d: Option<PathBuf>, action: FundsAction, json_mode: bool) -> CliRes {
+    let dir = data_dir(d);
+    let parse_now = |raw: Option<String>| -> Result<chrono::DateTime<chrono::Utc>, CliErr> {
+        match raw {
+            Some(s) => chrono::DateTime::parse_from_rfc3339(&s)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|e| CliErr::invalid(format!("cloak funds: invalid --now RFC 3339 timestamp: {e}"))),
+            None => Ok(chrono::Utc::now()),
+        }
+    };
+    let load_input = |path: Option<PathBuf>, now: chrono::DateTime<chrono::Utc>| -> Result<cloak_core::FinancialQueryInput, CliErr> {
+        if let Some(p) = path {
+            let bytes = fs::read(&p).map_err(|e| CliErr::fail(format!("cloak funds: could not read {}: {e}", p.display())))?;
+            serde_json::from_slice(&bytes).map_err(|e| CliErr::invalid(format!("cloak funds: invalid FinancialQueryInput JSON: {e}")))
+        } else {
+            let cfg = CloakConfig::load_or_default(&dir.join("config.json"));
+            let epoch = cloak_core::PolicyEpochStore::open(&dir).current(now).ok().flatten().map(|s| s.policy_epoch).unwrap_or(0);
+            Ok(cloak_core::collect_local_journal_financial_input(&dir, cfg.security_profile(), cfg.offline_session_enforced, epoch, 1))
+        }
+    };
+    match action {
+        FundsAction::Overview { input, now } => {
+            let ts = parse_now(now)?;
+            let query = load_input(input, ts)?;
+            let snap = cloak_core::build_financial_overview(&query, ts);
+            Ok(emit_json_or(json_mode, &snap, |s| {
+                println!("Cloak Financial Overview · freshness={:?} · epoch=#{}", s.overall_freshness, s.policy_epoch);
+                println!("  Spendable now: ${:.2} | Reserved: ${:.2} | Channel locked: ${:.2} | Awaiting settlement: ${:.2} | Shielded pending: ${:.2} | Stale: ${:.2}",
+                    s.usd_totals.total_spendable_now_micro_usd as f64 / 1e6,
+                    s.usd_totals.reserved_micro_usd as f64 / 1e6,
+                    s.usd_totals.channel_locked_micro_usd as f64 / 1e6,
+                    s.usd_totals.awaiting_settlement_micro_usd as f64 / 1e6,
+                    s.usd_totals.shielded_pending_conditions_micro_usd as f64 / 1e6,
+                    s.usd_totals.estimated_stale_micro_usd as f64 / 1e6,
+                );
+                for item in &s.attention_items {
+                    println!("  [{:?}] {}: {}", item.severity, item.code, item.summary);
+                }
+            }))
+        }
+        FundsAction::Explain { input, asset, compartment, needed_atomic, needed_micro_usd, now } => {
+            let ts = parse_now(now)?;
+            let query = load_input(input, ts)?;
+            let snap = cloak_core::build_financial_overview(&query, ts);
+            let parsed_comp: Option<cloak_core::PrivacyCompartment> = compartment
+                .map(|raw| serde_json::from_value(json!(raw)).map_err(|e| CliErr::invalid(format!("cloak funds explain: invalid --compartment: {e}"))))
+                .transpose()?;
+            let req = cloak_core::ExplainBalanceRequest {
+                asset_canonical_id: asset,
+                compartment: parsed_comp,
+                needed_atomic,
+                needed_micro_usd,
+            };
+            let explanation = cloak_core::explain_balance(&snap, &req);
+            Ok(emit_json_or(json_mode, &explanation, |ex| {
+                println!("Can fund now: {} (freshness={:?}, spendable=${:.2})", ex.can_fund_now, ex.overall_freshness, ex.spendable_now_micro_usd as f64 / 1e6);
+                for b in &ex.blocking_reasons { println!("  Blocked: {b}"); }
+                for r in &ex.recommended_recovery_actions { println!("  Next step: {r}"); }
+            }))
+        }
     }
 }
 
@@ -2603,6 +2717,9 @@ mod tests {
             &["cloak", "home", "deny", "00000000-0000-0000-0000-000000000001", "--reason", "not needed"],
             &["cloak", "home", "jobs"],
             &["cloak", "home", "receipts", "--limit", "10"],
+            &["cloak", "home", "approvals", "--json"],
+            &["cloak", "funds", "overview", "--json"],
+            &["cloak", "funds", "explain", "--asset", "eip155:8453/erc20:0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "--needed-micro-usd", "5000000", "--json"],
         ];
         for argv in cases { Cli::try_parse_from(*argv).unwrap_or_else(|e| panic!("failed {argv:?}: {e}")); }
     }
@@ -2693,6 +2810,40 @@ mod tests {
         assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::Verify { file: saved.path.clone(), json: true }).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::Inspect { file: saved.path.clone(), json: true }).unwrap(), ExitCode::SUCCESS);
         assert_eq!(run_bench(Some(dir.path().to_path_buf()), BenchAction::List { json: true }).unwrap(), ExitCode::SUCCESS);
+
+        // Verify cloak funds overview & explain execute cleanly on shared cross-platform fixtures.
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../reference/fixtures/financial-query-fixtures.v1.json");
+        let fixture_doc: serde_json::Value = serde_json::from_slice(&fs::read(&fixture_path).unwrap()).unwrap();
+        let now_str = fixture_doc["nowRfc3339"].as_str().unwrap().to_string();
+        for sc in fixture_doc["scenarios"].as_array().unwrap() {
+            let input_file = dir.path().join(format!("{}.json", sc["name"].as_str().unwrap()));
+            fs::write(&input_file, serde_json::to_vec(&sc["input"]).unwrap()).unwrap();
+            assert_eq!(
+                run_funds(
+                    Some(dir.path().to_path_buf()),
+                    FundsAction::Overview { input: Some(input_file.clone()), now: Some(now_str.clone()) },
+                    true,
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+            assert_eq!(
+                run_funds(
+                    Some(dir.path().to_path_buf()),
+                    FundsAction::Explain {
+                        input: Some(input_file),
+                        asset: sc["explainRequest"].get("assetCanonicalId").and_then(serde_json::Value::as_str).map(ToOwned::to_owned),
+                        compartment: None,
+                        needed_atomic: None,
+                        needed_micro_usd: sc["explainRequest"].get("neededMicroUsd").and_then(serde_json::Value::as_u64),
+                        now: Some(now_str.clone()),
+                    },
+                    true,
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+        }
 
         // Write an explicit PrivateCloud config so narrowing via --profile can be tested cleanly.
         let priv_cfg_path = dir.path().join("cfg-private.json");
