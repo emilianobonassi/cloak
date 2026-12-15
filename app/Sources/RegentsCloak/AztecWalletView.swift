@@ -1084,7 +1084,7 @@ struct AztecWalletView: View {
                     LabeledContent(wallet.network == .sandbox ? "Sandbox Portal" : "Pinned Portal") {
                         ShieldedWalletAddress(address: dep.portalAddress, sensitive: false)
                     }
-                    LabeledContent(dep.secretHashAlgorithm == "poseidon2" ? "Poseidon2 Secret Hash" : "Offline Simulation Hash (Not Poseidon2)") {
+                    LabeledContent(dep.secretHashAlgorithm?.hasPrefix("poseidon2") == true ? "Poseidon2 Secret Hash" : "Offline Simulation Hash (Not Poseidon2)") {
                         ShieldedWalletAddress(address: dep.secretHashHex, sensitive: false)
                     }
                 }
