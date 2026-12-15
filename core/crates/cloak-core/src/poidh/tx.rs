@@ -307,21 +307,55 @@ fn drafts_path(data_dir: &Path) -> PathBuf {
     poidh_dir(data_dir).join(DRAFTS_FILE)
 }
 
-fn read_bounded_poidh_file(
+fn read_bounded_poidh_file_if_present(
     path: &Path,
     max_bytes: u64,
     label: &str,
-) -> Result<Vec<u8>, PoidhError> {
+) -> Result<Option<Vec<u8>>, PoidhError> {
     use std::io::Read;
 
     crate::app_platform::reject_symlink_path(path)
         .map_err(|e| PoidhError::Journal(format!("Refused symlinked {label}: {e}")))?;
-    let file = fs::File::open(path)
-        .map_err(|e| PoidhError::Journal(format!("Could not read {label}: {e}")))?;
+    let lmeta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(PoidhError::Journal(format!(
+                "Could not inspect {label}: {e}"
+            )));
+        }
+    };
+    if lmeta.file_type().is_symlink() {
+        return Err(PoidhError::Journal(format!("Refused symlinked {label}.")));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(PoidhError::Journal(format!(
+            "{label} is not a regular file."
+        )));
+    }
+    if lmeta.len() > max_bytes {
+        return Err(PoidhError::Journal(format!(
+            "{label} exceeds the {max_bytes}-byte safety limit."
+        )));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(PoidhError::Journal(format!("Could not read {label}: {e}")));
+        }
+    };
     let meta = file
         .metadata()
         .map_err(|e| PoidhError::Journal(format!("Could not inspect {label}: {e}")))?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(PoidhError::Journal(format!(
             "{label} is not a regular file."
         )));
@@ -340,20 +374,23 @@ fn read_bounded_poidh_file(
             "{label} exceeds the {max_bytes}-byte safety limit."
         )));
     }
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 fn load_drafts(data_dir: &Path) -> Result<Vec<PoidhLocalDraft>, PoidhError> {
     let path = drafts_path(data_dir);
-    if !path.exists() {
+    let Some(raw) =
+        read_bounded_poidh_file_if_present(&path, MAX_DRAFTS_FILE_BYTES, "POIDH local drafts")?
+    else {
         return Ok(Vec::new());
-    }
-    let raw = read_bounded_poidh_file(&path, MAX_DRAFTS_FILE_BYTES, "POIDH local drafts")?;
+    };
     serde_json::from_slice(&raw).map_err(|e| {
         let q = storage::quarantine_corrupt_file(&path, &raw, "poidh-drafts")
             .map(|p| format!(" (quarantined to {})", p.display()))
             .unwrap_or_default();
-        PoidhError::Journal(format!("POIDH drafts corrupted ({e}){q}; failing closed."))
+        PoidhError::Journal(format!(
+            "POIDH drafts corrupted ({e}){q}; stopped to protect your saved data."
+        ))
     })
 }
 
@@ -440,12 +477,16 @@ pub fn delete_poidh_draft(data_dir: &Path, draft_id: &str) -> Result<bool, Poidh
 
 fn unseal_wallet_key_hex(data_dir: &Path) -> Result<Option<Zeroizing<String>>, PoidhError> {
     let seal_path = wallet_seal_path(data_dir);
-    if !seal_path.exists() {
+    let Some(ct) = read_bounded_poidh_file_if_present(
+        &seal_path,
+        MAX_WALLET_SEAL_BYTES,
+        "sealed POIDH wallet",
+    )
+    .map_err(|e| PoidhError::Wallet(e.to_string()))?
+    else {
         return Ok(None);
-    }
+    };
     let dir = poidh_dir(data_dir);
-    let ct = read_bounded_poidh_file(&seal_path, MAX_WALLET_SEAL_BYTES, "sealed POIDH wallet")
-        .map_err(|e| PoidhError::Wallet(e.to_string()))?;
     let store = SecretStore::new(&dir);
     let pt = Zeroizing::new(
         store
@@ -499,14 +540,19 @@ fn seal_wallet_key_hex(
 
 pub fn poidh_wallet_status(data_dir: &Path) -> PoidhWalletStatus {
     let seal_path = wallet_seal_path(data_dir);
-    let key_stored = seal_path.is_file();
+    let key_stored = crate::app_platform::reject_symlink_path(&seal_path).is_ok()
+        && fs::symlink_metadata(&seal_path)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false);
     let wallet_address = key_stored
         .then(|| load_poidh_signer(data_dir).ok().flatten())
         .flatten()
         .map(|s| s.payer_address().to_string());
     let dir = poidh_dir(data_dir);
-    let backing =
-        SecretStore::file_backing(&seal_path).unwrap_or_else(|| SecretStore::new(&dir).backing());
+    let backing = key_stored
+        .then(|| SecretStore::file_backing(&seal_path))
+        .flatten()
+        .unwrap_or_else(|| SecretStore::new(&dir).backing());
     PoidhWalletStatus {
         configured: wallet_address.is_some(),
         wallet_address,
@@ -520,13 +566,26 @@ pub fn poidh_wallet_status(data_dir: &Path) -> PoidhWalletStatus {
 /// Fails closed without overwriting if `wallet.seal` exists and cannot be unlocked.
 pub fn create_poidh_wallet(data_dir: &Path) -> Result<PoidhWalletStatus, PoidhError> {
     with_poidh_lock(data_dir, || {
-        if wallet_seal_path(data_dir).is_file() {
-            if load_poidh_signer(data_dir)?.is_some() {
-                return Ok(poidh_wallet_status(data_dir));
+        let seal_path = wallet_seal_path(data_dir);
+        crate::app_platform::reject_symlink_path(&seal_path).map_err(|e| {
+            PoidhError::Wallet(format!("Refused symlinked sealed POIDH wallet: {e}"))
+        })?;
+        match fs::symlink_metadata(&seal_path) {
+            Ok(_) => {
+                if load_poidh_signer(data_dir)?.is_some() {
+                    return Ok(poidh_wallet_status(data_dir));
+                }
+                return Err(PoidhError::Wallet(
+                    "An unreadable sealed POIDH wallet already exists; refusing to overwrite."
+                        .into(),
+                ));
             }
-            return Err(PoidhError::Wallet(
-                "An unreadable sealed POIDH wallet already exists; refusing to overwrite.".into(),
-            ));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(PoidhError::Wallet(format!(
+                    "Could not inspect sealed POIDH wallet: {e}"
+                )));
+            }
         }
         let raw = Zeroizing::new(SigningKey::random(&mut OsRng).to_bytes());
         seal_wallet_key_hex(data_dir, Zeroizing::new(hex::encode(*raw)))
@@ -546,23 +605,35 @@ pub fn import_poidh_wallet(
     with_poidh_lock(data_dir, || {
         let incoming = EvmSecp256k1Signer::from_private_key_hex(private_key_hex.to_string())
             .map_err(|e| PoidhError::Wallet(format!("Invalid POIDH EVM private key: {e}")))?;
-        if wallet_seal_path(data_dir).is_file() {
-            let existing = load_poidh_signer(data_dir)?.ok_or_else(|| {
-                PoidhError::Wallet(
-                    "An unreadable sealed POIDH wallet already exists; refusing to overwrite."
+        let seal_path = wallet_seal_path(data_dir);
+        crate::app_platform::reject_symlink_path(&seal_path).map_err(|e| {
+            PoidhError::Wallet(format!("Refused symlinked sealed POIDH wallet: {e}"))
+        })?;
+        match fs::symlink_metadata(&seal_path) {
+            Ok(_) => {
+                let existing = load_poidh_signer(data_dir)?.ok_or_else(|| {
+                    PoidhError::Wallet(
+                        "An unreadable sealed POIDH wallet already exists; refusing to overwrite."
+                            .into(),
+                    )
+                })?;
+                if existing
+                    .payer_address()
+                    .eq_ignore_ascii_case(incoming.payer_address())
+                {
+                    return Ok(poidh_wallet_status(data_dir));
+                }
+                return Err(PoidhError::Wallet(
+                    "A different POIDH Work Wallet already exists on this Mac; refusing to replace it."
                         .into(),
-                )
-            })?;
-            if existing
-                .payer_address()
-                .eq_ignore_ascii_case(incoming.payer_address())
-            {
-                return Ok(poidh_wallet_status(data_dir));
+                ));
             }
-            return Err(PoidhError::Wallet(
-                "A different POIDH Work Wallet already exists on this Mac; refusing to replace it."
-                    .into(),
-            ));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(PoidhError::Wallet(format!(
+                    "Could not inspect sealed POIDH wallet: {e}"
+                )));
+            }
         }
         seal_wallet_key_hex(data_dir, Zeroizing::new(private_key_hex.to_string()))
     })
@@ -883,16 +954,17 @@ fn compute_reviewed_intent_hash(op: &PoidhOpRecord) -> Result<String, PoidhError
 
 fn load_ops_journal(data_dir: &Path) -> Result<Vec<PoidhOpRecord>, PoidhError> {
     let path = ops_journal_path(data_dir);
-    if !path.exists() {
+    let Some(raw) =
+        read_bounded_poidh_file_if_present(&path, MAX_JOURNAL_FILE_BYTES, "POIDH op journal")?
+    else {
         return Ok(Vec::new());
-    }
-    let raw = read_bounded_poidh_file(&path, MAX_JOURNAL_FILE_BYTES, "POIDH op journal")?;
+    };
     serde_json::from_slice(&raw).map_err(|e| {
         let q = storage::quarantine_corrupt_file(&path, &raw, "poidh-ops")
             .map(|p| format!(" (quarantined to {})", p.display()))
             .unwrap_or_default();
         PoidhError::Journal(format!(
-            "POIDH op journal corrupted ({e}){q}; failing closed."
+            "POIDH op journal corrupted ({e}){q}; stopped to protect your saved data."
         ))
     })
 }
