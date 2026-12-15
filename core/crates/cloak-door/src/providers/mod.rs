@@ -1,6 +1,7 @@
 //! Concrete cloud provider adapters built on top of [`crate::openai_compat::OpenAiCompatAdapter`].
 
 pub mod akashml;
+pub mod antseed;
 pub mod chutes;
 pub mod deepinfra;
 pub mod engy;
@@ -21,6 +22,7 @@ use crate::{
 };
 
 pub use akashml::{AKASHML_API_BASE, AkashMlHooks};
+pub use antseed::{ANTSEED_BUYER_API_BASE, AntseedHooks};
 pub use chutes::{
     CHUTES_API_BASE, CHUTES_STANDARD_HTTPS_WARNING, CHUTES_WINDOWS_UNSUPPORTED_NOTE,
     ChutesStandardHttpsHooks,
@@ -48,6 +50,7 @@ enum CompatProviderHooks {
     DeepInfra(DeepInfraHooks),
     AkashMl(AkashMlHooks),
     Malibu(MalibuHooks),
+    Antseed(AntseedHooks),
     Chutes(ChutesStandardHttpsHooks),
     OrbioGateway(OrbioGatewayHooks),
     Pearl(PearlHooks),
@@ -66,6 +69,7 @@ impl CompatProviderHooks {
                 security_profile: s.security_profile,
                 conversation_id: None,
             }),
+            DoorRoute::Antseed => Self::Antseed(AntseedHooks),
             DoorRoute::Chutes => {
                 if for_inference && s.chutes_e2ee_enabled {
                     return Err(DoorFailure::new(
@@ -88,7 +92,7 @@ macro_rules! delegate_compat_hooks {
         match $self {
             Self::Prime(h) => h.$method($($arg),*), Self::OpenRouter(h) => h.$method($($arg),*),
             Self::Engy(h) => h.$method($($arg),*), Self::DeepInfra(h) => h.$method($($arg),*),
-            Self::AkashMl(h) => h.$method($($arg),*), Self::Malibu(h) => h.$method($($arg),*), Self::Chutes(h) => h.$method($($arg),*),
+            Self::AkashMl(h) => h.$method($($arg),*), Self::Malibu(h) => h.$method($($arg),*), Self::Antseed(h) => h.$method($($arg),*), Self::Chutes(h) => h.$method($($arg),*),
             Self::OrbioGateway(h) => h.$method($($arg),*), Self::Pearl(h) => h.$method($($arg),*),
         }
     };

@@ -29,12 +29,13 @@
   "providerSummary": {
     "catalogSchemaVersion": 1,
     "catalogRevision": "2026-12-09.1",
-    "totalRouteDefinitions": 19,
+    "totalRouteDefinitions": 20,
     "localRouteCount": 1,
-    "cloudRouteCount": 18,
-    "cloudProviderGroupCount": 17,
+    "cloudRouteCount": 19,
+    "cloudProviderGroupCount": 18,
     "cloudProviderGroups": [
       "akashml",
+      "antseed",
       "chutes",
       "deepinfra",
       "engy",
@@ -181,11 +182,11 @@
           "app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift",
           "core/crates/cloak-core/src/agent_home.rs"
         ],
-        "liveFilesSha256": "sha256:74dda9752458510c141a7a2ef2f1be6e1e7224bf48a7fc5dc30c5d6abefeb8ba",
+        "liveFilesSha256": "sha256:120f1543c592f2a6ed6a687da97034e98a172a66bfbd4d0c82586eeece1d3f0b",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:74dda9752458510c141a7a2ef2f1be6e1e7224bf48a7fc5dc30c5d6abefeb8ba",
+            "expectedFilesSha256": "sha256:120f1543c592f2a6ed6a687da97034e98a172a66bfbd4d0c82586eeece1d3f0b",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -193,7 +194,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:74dda9752458510c141a7a2ef2f1be6e1e7224bf48a7fc5dc30c5d6abefeb8ba",
+            "expectedFilesSha256": "sha256:120f1543c592f2a6ed6a687da97034e98a172a66bfbd4d0c82586eeece1d3f0b",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -244,11 +245,11 @@
           "core/crates/cloak-core/src/agent_home.rs",
           "core/crates/cloak-core/src/approval_contract.rs"
         ],
-        "liveFilesSha256": "sha256:7c64cc874bdb2e3f50f20e0745a285a77be9ee422f158a8262997bcd442e38c8",
+        "liveFilesSha256": "sha256:4548d005b4723ea8451c598d6f482a983f4d10778ab99166524d87c4574b9190",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:7c64cc874bdb2e3f50f20e0745a285a77be9ee422f158a8262997bcd442e38c8",
+            "expectedFilesSha256": "sha256:4548d005b4723ea8451c598d6f482a983f4d10778ab99166524d87c4574b9190",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -256,7 +257,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:7c64cc874bdb2e3f50f20e0745a285a77be9ee422f158a8262997bcd442e38c8",
+            "expectedFilesSha256": "sha256:4548d005b4723ea8451c598d6f482a983f4d10778ab99166524d87c4574b9190",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -564,11 +565,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:6c6b33e5155dd6e8ab5b1de1d978706fe251a26ce60f2f8a3b3de37870afb371",
+        "liveFilesSha256": "sha256:6fb97d889325f97a09c6e07b26f99ab2fd19194b1d1e69aa706b92adef5f61a6",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:6c6b33e5155dd6e8ab5b1de1d978706fe251a26ce60f2f8a3b3de37870afb371",
+            "expectedFilesSha256": "sha256:6fb97d889325f97a09c6e07b26f99ab2fd19194b1d1e69aa706b92adef5f61a6",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -576,7 +577,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:6c6b33e5155dd6e8ab5b1de1d978706fe251a26ce60f2f8a3b3de37870afb371",
+            "expectedFilesSha256": "sha256:6fb97d889325f97a09c6e07b26f99ab2fd19194b1d1e69aa706b92adef5f61a6",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -584,7 +585,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:6c6b33e5155dd6e8ab5b1de1d978706fe251a26ce60f2f8a3b3de37870afb371",
+            "expectedFilesSha256": "sha256:6fb97d889325f97a09c6e07b26f99ab2fd19194b1d1e69aa706b92adef5f61a6",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -592,7 +593,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:6c6b33e5155dd6e8ab5b1de1d978706fe251a26ce60f2f8a3b3de37870afb371",
+            "expectedFilesSha256": "sha256:6fb97d889325f97a09c6e07b26f99ab2fd19194b1d1e69aa706b92adef5f61a6",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -840,6 +841,25 @@
       "verificationStatus": "none",
       "executionLocation": "routedGatewayAndHost",
       "accountLinkage": "accountApiKey",
+      "retentionKind": "providerStandard",
+      "cancellationSemantics": "streamAbortBestEffort",
+      "supportedPlatforms": {
+        "macos": true,
+        "linux": true,
+        "windows": true
+      }
+    },
+    {
+      "id": "antseed",
+      "displayName": "Antseed (P2P Buyer)",
+      "doorRoute": "antseed",
+      "protocol": "openAiCompat",
+      "requiredProfile": "privateCloud",
+      "torSupport": "blockedByProvider",
+      "plaintextAccess": "gatewayAndServingHost",
+      "verificationStatus": "none",
+      "executionLocation": "externalLoopback",
+      "accountLinkage": "singleWallet",
       "retentionKind": "providerStandard",
       "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {

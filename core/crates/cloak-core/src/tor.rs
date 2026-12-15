@@ -449,7 +449,7 @@ impl CoverTrafficPolicy {
     pub const fn effective_enabled_for_route(&self, route: DoorRoute, user_enabled: bool) -> bool {
         match route {
             DoorRoute::Zkapi => true,
-            DoorRoute::Local => false,
+            DoorRoute::Local | DoorRoute::Antseed => false,
             DoorRoute::Near | DoorRoute::Venice | DoorRoute::Tempo | DoorRoute::Surplus
             | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy
             | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes

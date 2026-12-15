@@ -36,6 +36,7 @@ pub enum DoorRoute {
     DeepInfra,
     AkashMl,
     Malibu,
+    Antseed,
     Chutes,
     OrbioIncognito,
     OrbioGateway,
@@ -64,9 +65,9 @@ const LOCAL_PROVIDER: (&str, &str) = match PlatformKind::current() {
 };
 
 impl DoorRoute {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Local, Self::Near, Self::Venice, Self::Tempo, Self::Surplus, Self::Zkapi,
-        Self::PrimeInference, Self::OpenRouter, Self::Engy, Self::DeepInfra, Self::AkashMl, Self::Malibu, Self::Chutes,
+        Self::PrimeInference, Self::OpenRouter, Self::Engy, Self::DeepInfra, Self::AkashMl, Self::Malibu, Self::Antseed, Self::Chutes,
         Self::OrbioIncognito, Self::OrbioGateway,
         Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala, Self::Pearl,
     ];
@@ -138,6 +139,10 @@ impl DoorRoute {
             Self::Malibu => (
                 "malibu", "Malibu", "Malibu", "Malibu · Apple Silicon Pool", "Malibu", "api.malibu.tech", true,
                 "Malibu API key", "1M free tokens/day on GLM 5.3 Flash Uncensored via Malibu API key (no wallet required).",
+            ),
+            Self::Antseed => (
+                "antseed", "Antseed", "Antseed (P2P)", "Antseed · Local P2P Buyer (127.0.0.1:8377)", "Antseed P2P", "127.0.0.1:8377", true,
+                "Antseed Base USDC deposit", "Paid per token from your Antseed Base USDC buyer deposit via local proxy (127.0.0.1:8377). Serving peer reads prompt plaintext.",
             ),
             Self::Chutes => (
                 "chutes", "Chutes", "Chutes (SN64)", "Chutes SN64 · Standard HTTPS", "Chutes (SN64)", "llm.chutes.ai", true,
@@ -261,7 +266,7 @@ impl SecurityProfile {
             DoorRoute::Near => self.allows_near(),
             DoorRoute::Venice | DoorRoute::Tempo | DoorRoute::Surplus
             | DoorRoute::PrimeInference | DoorRoute::OpenRouter
-            | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes
+            | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes
             | DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway
             | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala | DoorRoute::Pearl => {
                 self.allows_token_inference()
@@ -544,7 +549,7 @@ mod tests {
         for blocked in [
             DoorRoute::Near, DoorRoute::Venice, DoorRoute::Tempo, DoorRoute::Surplus,
             DoorRoute::PrimeInference, DoorRoute::OpenRouter, DoorRoute::Engy,
-            DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Chutes,
+            DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Antseed, DoorRoute::Chutes,
             DoorRoute::OrbioIncognito, DoorRoute::OrbioGateway,
             DoorRoute::OpenGradientPrivate, DoorRoute::OpenGradientVerified, DoorRoute::Phala,
         ] {

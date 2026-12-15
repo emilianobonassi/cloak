@@ -28,6 +28,7 @@ pub mod agent_home;
 pub mod agent_task;
 pub mod agents;
 pub mod ai_profile;
+pub mod antseed_mcp;
 pub mod app_platform;
 pub mod approval_contract;
 pub mod arkhai;
@@ -152,6 +153,11 @@ pub use agents::{
 pub use imd::{
     ImdMcpContext, REMOTE_MCP_IMD_PROPOSE_TOOLS, REMOTE_MCP_IMD_READ_TOOLS,
     dispatch_imd_mcp_tool, imd_mcp_tool_definitions,
+};
+pub use antseed_mcp::{
+    ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS, AntseedAgentJournal, AntseedAgentProposal,
+    AntseedJobAllowanceRecord, AntseedOperationalHealthSnapshot, antseed_mcp_tool_definitions,
+    collect_antseed_pending_proposals, dispatch_antseed_mcp_tool,
 };
 pub use app_platform::{
     DEFAULT_GUARD_MAX_BYTES, DEFAULT_JOURNAL_MAX_BYTES, DisclosureGuardVerdict, DomainGrant,

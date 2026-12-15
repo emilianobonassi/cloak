@@ -72,7 +72,7 @@ struct AgentsView: View {
             case .pearl: !settings.pearlTor
             case .primeInference: !settings.primeTor
             case .venice, .surplus, .phala, .openGradientPrivate, .openGradientVerified: !settings.tokenTor
-            case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes: true; case .tempo, .zkapi: false
+            case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes: true; case .tempo, .zkapi: false
             }
         }
         return isNoVM(settings.doorPayment.macRoute) || door.apps.contains { !$0.policy.isPaused && (isNoVM(door.effectiveRoute(for: $0)) || $0.policy.allowedAlternatives.contains(where: isNoVM)) }

@@ -497,7 +497,12 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
         self.approvalBindingV3 = approvalBindingV3
     }
 
-    public static let v3RequiredOperationIds: Set<String> = ["cloak_pack_save_handoff"]
+    public static let v3RequiredOperationIds: Set<String> = [
+        "cloak_pack_save_handoff",
+        "cloak_antseed_propose_action",
+        "antseed.payout_link",
+        "antseed.value_action",
+    ]
 
     public var requiresApprovalBindingV3: Bool {
         Self.v3RequiredOperationIds.contains(opId)

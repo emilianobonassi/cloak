@@ -192,7 +192,7 @@ impl PrimeModelProfile {
         let pkey = match route {
             DoorRoute::PrimeInference => Some("prime_inference"), DoorRoute::OpenRouter => Some("openrouter"),
             DoorRoute::Engy => Some("engy"), DoorRoute::DeepInfra => Some("deepinfra"),
-            DoorRoute::AkashMl => Some("akashml"), DoorRoute::Malibu => Some("malibu"), DoorRoute::Chutes => Some("chutes"), _ => None,
+            DoorRoute::AkashMl => Some("akashml"), DoorRoute::Malibu => Some("malibu"), DoorRoute::Antseed => Some("antseed"), DoorRoute::Chutes => Some("chutes"), _ => None,
         };
         let lower = raw_id.map(str::to_ascii_lowercase).unwrap_or_default();
         let (ctx, out, reasoning, vision): (u64, u64, bool, bool) = if let Some(e) = pkey.zip(raw_id).and_then(|(p, m)| catalog?.model_for(p, m)) {

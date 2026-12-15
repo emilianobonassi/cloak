@@ -770,6 +770,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: false,
     },
+    DomainMcpDescriptor {
+        domain_id: "antseed",
+        display_name: "Antseed",
+        sphere: "localWork",
+        tab_id: "antseed",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_antseed_"],
+        read_tools: crate::antseed_mcp::ANTSEED_MCP_READ_TOOLS,
+        propose_tools: crate::antseed_mcp::ANTSEED_MCP_PROPOSE_TOOLS,
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -813,6 +827,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(poidh_mcp_tool_definitions());
     out.extend(crate::zama::zama_mcp_tool_definitions());
     out.extend(crate::darkbloom_mcp::darkbloom_mcp_tool_definitions());
+    out.extend(crate::antseed_mcp::antseed_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out.extend(swarm_mcp_tool_definitions());
     out
@@ -1208,6 +1223,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 .map_err(|msg| (400, "local_ai_mcp_error", msg))
         }
         "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
+        "antseed" => crate::antseed_mcp::dispatch_antseed_mcp_tool(data_dir, name, args, ctx),
         "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, home_dir, name, args, ctx),
         "zama" => crate::zama::dispatch_zama_mcp_tool(data_dir, name, args, ctx),
         "darkbloom" => crate::darkbloom_mcp::dispatch_darkbloom_mcp_tool(data_dir, home_dir, name, args, ctx),
@@ -1820,6 +1836,12 @@ pub fn collect_pending_proposals(
             }
         }
     }
+    items.extend(crate::antseed_mcp::collect_antseed_pending_proposals(
+        data_dir,
+        private_cloud_blocked,
+        policy_epoch,
+        now,
+    ));
 
     let mut counts_by_domain: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_count = 0usize;
