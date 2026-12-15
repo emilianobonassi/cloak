@@ -699,4 +699,67 @@ public extension CloakFFI {
             )
         )
     }
+
+    struct LiveConsultationAttachmentDTO: Codable, Equatable, Sendable {
+        public let name: String
+        public let charCount: Int
+
+        public init(name: String, charCount: Int) {
+            self.name = name
+            self.charCount = charCount
+        }
+    }
+
+    struct LiveConsultationPreviewDTO: Codable, Equatable, Sendable {
+        public let review: ParanoidReviewDTO
+        public let whatStaysLocal: [String]
+        public let fullContextTokens: Int
+        public let outboundTokens: Int
+        public let tokensSaved: Int
+        public let tokenReductionPct: Int
+        public let questionSha256: String
+    }
+
+    static func paranoidPrepareLiveConsultation(
+        draftText: String,
+        localAttachments: [LiveConsultationAttachmentDTO],
+        localHistoryMessages: [String],
+        localNotesCharCount: Int = 0,
+        prohibitedLocalValues: [String] = [],
+        privateTerms: [String] = [],
+        priorRemoteTurns: [String] = [],
+        viaTor: Bool = true,
+        quote: ParanoidQuoteDTO
+    ) throws -> LiveConsultationPreviewDTO {
+        struct PolicyPayload: Encodable {
+            let blockSecrets: Bool
+            let maskEntities: Bool
+            let privateTerms: [String]
+        }
+        struct RequestPayload: Encodable {
+            let draftText: String
+            let localAttachments: [LiveConsultationAttachmentDTO]
+            let localHistoryMessages: [String]
+            let localNotesCharCount: Int
+            let prohibitedLocalValues: [String]
+            let priorRemoteTurns: [String]
+            let policy: PolicyPayload
+            let viaTor: Bool
+            let quote: ParanoidQuoteDTO
+        }
+        return try invoke(
+            "paranoid.prepare_live_consultation",
+            params: RequestPayload(
+                draftText: draftText,
+                localAttachments: localAttachments,
+                localHistoryMessages: localHistoryMessages,
+                localNotesCharCount: localNotesCharCount,
+                prohibitedLocalValues: prohibitedLocalValues,
+                priorRemoteTurns: priorRemoteTurns,
+                policy: PolicyPayload(blockSecrets: true, maskEntities: true, privateTerms: privateTerms),
+                viaTor: viaTor,
+                quote: quote
+            )
+        )
+    }
 }

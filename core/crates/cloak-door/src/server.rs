@@ -414,7 +414,10 @@ impl DoorState {
     }
     async fn load_candidate_models(&self, app: &AdmittedApp, route: DoorRoute, has_fallback: bool) -> Result<Option<(Vec<u8>, Vec<String>)>, Result<DoorFailure, String>> {
         if route.is_cloud() && self.app_local_only(app.id) { return Ok(None); }
-        let (profile, offline) = { let g = self.try_lock_inner().map_err(Ok)?; (g.config.security_profile(), g.config.offline_session_enforced) };
+        let (profile, offline) = {
+            let g = self.try_lock_inner().map_err(Ok)?;
+            (g.config.effective_security_profile(), g.config.offline_session_enforced)
+        };
         if route.is_cloud() && offline { return Err(Err("Cloud routes are disabled while Offline Session is enabled.".into())); }
         if let Some(refusal) = profile.route_refusal(route) { return Err(Err(refusal)); }
         let loaded = match self.models(route).await {
@@ -1168,7 +1171,7 @@ async fn handle_paranoid_status(State(state): State<DoorState>, headers: HeaderM
         cfg.effective_security_profile()
     };
     let snap = cloak_core::evaluate_paranoid_status(&cloak_core::ParanoidReadinessInput {
-        paranoid_enabled: true,
+        paranoid_enabled: cfg.paranoid_mode_enabled,
         security_profile: eff,
         offline_session_enforced: cfg.offline_session_enforced,
         platform: cloak_core::PlatformKind::current(),
@@ -1182,7 +1185,9 @@ async fn handle_paranoid_status(State(state): State<DoorState>, headers: HeaderM
             DoorRoute::Local
         },
         tor_ready: live.tor_ready,
-        cover_required: eff.enforces_tor_and_cover() || cfg.firewall_snapshot.cover,
+        cover_required: cfg.paranoid_mode_enabled
+            || eff.enforces_tor_and_cover()
+            || cfg.firewall_snapshot.cover,
         cover_state: live.cover_state,
         zkapi_ready: cloak_core::zkapi_supported_on_platform(cloak_core::PlatformKind::current())
             && live.zkapi_ready,
@@ -1429,8 +1434,9 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         Err(_) => return DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "shield_task_failed", "Privacy shield task failed.").into_http_response(anthropic),
     };
     let mut outbound_bytes = match asked::outbound(&protected_bytes, &model) { Ok(b) => b, Err(e) => return e.into_http_response(anthropic) };
-    let paranoid_consultation = header_str(&headers, "x-cloak-paranoid-consultation")
-        .is_some_and(|v| matches!(v, "1" | "true"));
+    let paranoid_consultation = cfg.paranoid_mode_enabled
+        || header_str(&headers, "x-cloak-paranoid-consultation")
+            .is_some_and(|v| matches!(v, "1" | "true"));
     if paranoid_consultation && route.is_cloud() {
         let Some(expected_sha) = header_str(&headers, "x-cloak-paranoid-sha256")
             .map(str::trim)

@@ -5,9 +5,14 @@
 
 ---
 
-## 1. Launch-Memo End-to-End Demonstration (Pillar 2)
+## 1. Launch-Memo End-to-End Demonstration & Phase 2 Live Toggle / Locks (Pillar 1–2)
 
-Implemented in `core/crates/cloak-core/src/paranoid.rs` (`analyze_launch_memo_local`, `apply_launch_memo_rule_locally`, `build_isolated_consultation_payload`, `verify_final_outbound_payload`), exposed through `cloak-ffi` (`paranoid.*`), Tauri (`paranoid_action`), and `cloak-door` (`GET /v1/cloak/paranoid/status` + `x-cloak-paranoid-consultation: 1` egress guard), and verified end-to-end in `core/crates/cloak-door/tests/paranoid_mode_e2e.rs` and `app/Tests/CloakTests/ParanoidModeTests.swift`.
+Implemented in `core/crates/cloak-core/src/{paranoid.rs, state.rs, agent_home.rs}`, `core/crates/cloak-door/src/server.rs`, `app/Sources/RegentsCloak/{AppSettings.swift, Settings/GeneralPane.swift, Settings/AdvancedPane.swift, ConnectedApps/AgentsView+Firewall.swift, Chat/ChatComposer.swift, Chat/Model/Chat+Cloud.swift, CloudRequestInspectorSheet.swift}`, and `windows/{src-tauri/src/lib.rs, src-tauri/src/cover_traffic.rs, src-tauri/src/agent_home_policy.rs, src/views/GeneralView.tsx, src/views/AppsFirewallView.tsx, src/views/ChatView.tsx, src/components/ChatTurnDetails.tsx}`:
+
+- **1-click Paranoid Mode toggle + hard-locked posture:** Persisted `paranoid_mode_enabled` + `paranoid_saved_posture` across Rust (`CloakConfig`), macOS (`AppSettings`), and Tauri (`set_paranoid_mode`). Enabling locks `AnonCloud` (Tor), `token_tor = true`, `cover = true`, `rewrite_mode = Review` (`neverReword = false`, `review = true`), and `boundless_attribution = false` in both UI and backend (with Strict Offline Session remaining monotonically `LocalOnly`), advances `PolicyDimensions` / `PolicyEpoch` without changing the default RFC 8785 JCS vector (`skip_serializing_if = "Not::not"`), automatically enforces `x-cloak-paranoid-sha256` on cloud completions in `cloak-door`, and cleanly restores the user's saved prior posture when disabled.
+- **Live local-first consultation (`prepare_live_consultation`):** Exposed via `cloak-ffi` and Tauri `paranoid_action`, computing exact on-device vs outbound token reduction, SHA-256 preview digest, side-by-side **What stays local** vs **Exact scrubbed prompt leaving over Tor**, and interactive **Remove** controls right from Local Chat.
+
+The deterministic launch-memo workflow (`analyze_launch_memo_local`, `apply_launch_memo_rule_locally`, `build_isolated_consultation_payload`, `verify_final_outbound_payload`) remains verified end-to-end in `core/crates/cloak-door/tests/paranoid_mode_e2e.rs` and `app/Tests/CloakTests/ParanoidModeTests.swift`.
 
 ### Local Input (Never Leaves Device)
 - **Private launch memo**: confidential Q4 launch target (`Project Helios`, `PROJ-9918`, `$420,000`, sponsor name).

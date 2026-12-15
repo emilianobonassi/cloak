@@ -102,11 +102,12 @@ private struct ChatDetailPane: View {
     let showDetails, showAgents, showNearSettings, showLlamaSettings, showLocalAccessSettings: () -> Void
     private enum LocalSheet: String { case phone, codingAgentQuickstart }
     private enum ActiveSheet: Identifiable {
-        case wallet, tour, phone, codingAgentQuickstart, cloudReview(Chat.CloudReviewSession), sentReceipt(SentCloudReceipt), cloudContinuation(Chat.PendingCloudContinuation)
+        case wallet, tour, phone, codingAgentQuickstart, cloudReview(Chat.CloudReviewSession), sentReceipt(SentCloudReceipt), cloudContinuation(Chat.PendingCloudContinuation), paranoidConsultation(Chat.PendingParanoidConsultation)
         var id: String {
             switch self {
             case .wallet: "wallet"; case .tour: "tour"; case .phone: "phone"; case .codingAgentQuickstart: "coding-agent-quickstart"
             case .cloudReview(let s): "cloud-review-\(s.id.uuidString)"; case .sentReceipt(let r): "sent-receipt-\(r.id.uuidString)"; case .cloudContinuation(let p): "cloud-continuation-\(p.id.uuidString)"
+            case .paranoidConsultation(let c): "paranoid-consultation-\(c.id.uuidString)"
             }
         }
     }
@@ -124,6 +125,7 @@ private struct ChatDetailPane: View {
     }
 
     private var currentActiveSheet: ActiveSheet? {
+        if let consultation = chat.pendingParanoidConsultation, ownsConversation(consultation.sourceConversationID) { return .paranoidConsultation(consultation) }
         if let pending = chat.pendingCloudContinuation, ownsConversation(pending.sourceConversationID) { return .cloudContinuation(pending) }
         if let review = chat.reviewingCloudRequest, ownsConversation(review.prepared.conversationID) { return .cloudReview(review) }
         if let receipt = chat.inspectingSentReceipt, ownsReceipt(receipt) { return .sentReceipt(receipt) }
@@ -139,6 +141,7 @@ private struct ChatDetailPane: View {
             case .wallet: chat.showingWallet = false; chat.requestedWalletTab = nil; case .tour: chat.showingTour = false
             case .phone, .codingAgentQuickstart: localSheet = nil; case .cloudReview: chat.reviewingCloudRequest = nil; chat.cloudReviewStaleNotice = nil
             case .sentReceipt: chat.inspectingSentReceipt = nil; case .cloudContinuation: chat.pendingCloudContinuation = nil
+            case .paranoidConsultation: chat.pendingParanoidConsultation = nil
             }
         })
     }
@@ -171,6 +174,14 @@ private struct ChatDetailPane: View {
                 case .cloudReview(let s): CloudRequestReviewSheet(prepared: s.prepared, staleNotice: chat.cloudReviewStaleNotice, requiresLocalRewrite: chat.requiresLocalRewrite(for: kind), privateTerms: chat.settings.doorPrivacyPolicy.privateTerms, spendPolicy: AppSettings.spendPolicy(in: .standard), spendSnapshot: AppDelegate.current?.door.spendSnapshot ?? .empty, onRefresh: { chat.refreshCloudReview() }, onApplyEditedQuestion: { edited in if s.fromComposerDraft { chat.draft = edited; chat.refreshCloudReview() } }, onSend: { chat.sendReviewedCloudRequest() }, onCancel: { chat.reviewingCloudRequest = nil; chat.cloudReviewStaleNotice = nil })
                 case .sentReceipt(let r): SentCloudReceiptSheet(receipt: chat.sentCloudReceipts[r.turnID] ?? r, onClose: { chat.inspectingSentReceipt = nil })
                 case .cloudContinuation(let pending): CloudContinuationSheet(chat: chat, pending: pending, showNearSettings: showNearSettings, onCancel: { chat.pendingCloudContinuation = nil })
+                case .paranoidConsultation(let consultation):
+                    ParanoidAbstractConsultationSheet(
+                        consultation: consultation,
+                        onEditDraft: { chat.updateParanoidConsultationDraft($0) },
+                        onRemoveFact: { chat.removeFactFromParanoidConsultation(factID: $0) },
+                        onSend: { chat.dispatchParanoidAbstractConsultation() },
+                        onCancel: { chat.pendingParanoidConsultation = nil }
+                    )
                 }
             }
             .task(id: chat.supervisor.phase == .running) {

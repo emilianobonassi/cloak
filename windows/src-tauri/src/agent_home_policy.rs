@@ -123,6 +123,7 @@ pub(crate) fn build_live_policy_dimensions(
         neural_pii_fail_closed: cfg.firewall_snapshot.neural_pii_failure_policy_is_block,
         global_private_terms_digest: private_terms_digest(&cfg.private_words),
         spend_daily_remaining_micro_usd: ctx.spend_daily_remaining_micro_usd,
+        paranoid_mode_enabled: cfg.paranoid_mode_enabled,
     }
 }
 

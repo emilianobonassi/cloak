@@ -231,6 +231,113 @@ export function SentDialog({ request, signature, surplusReceipt, phalaReceipt, p
   );
 }
 
+export interface LiveConsultationPreviewDto {
+  review: {
+    questionSent: string;
+    staysHere: string[];
+    stillReveals: Array<{ id: string; category: string; excerpt: string; reason: string; isCombination: boolean }>;
+    blockedReason: string | null;
+    questionSha256: string;
+    quote: { privacyBoundaryNote: string; destination: string; model: string };
+  };
+  whatStaysLocal: string[];
+  fullContextTokens: number;
+  outboundTokens: number;
+  tokensSaved: number;
+  tokenReductionPct: number;
+  questionSha256: string;
+}
+
+export function ParanoidConsultationModal({
+  open,
+  draftText,
+  preview,
+  platform,
+  onEditDraft,
+  onRemoveFact,
+  onCopyScrubbed,
+  onClose,
+}: {
+  open: boolean;
+  draftText: string;
+  preview: LiveConsultationPreviewDto | null;
+  platform: string;
+  onEditDraft: (nextText: string) => void;
+  onRemoveFact: (factId: string) => void;
+  onCopyScrubbed: (text: string) => void;
+  onClose: () => void;
+}) {
+  return (
+    <Modal
+      open={open && preview !== null}
+      title="Abstract Remote Consultation"
+      subtitle="Keep your files local and inspect the exact scrubbed question before anything leaves over Tor"
+      onClose={onClose}
+      maxWidth="max-w-2xl"
+      footer={
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="cloak-btn-secondary" onClick={onClose}>Close</button>
+          {preview && (
+            <button
+              type="button"
+              className="cloak-btn-secondary ml-auto"
+              disabled={Boolean(preview.review.blockedReason) || !preview.review.questionSent.trim()}
+              onClick={() => onCopyScrubbed(preview.review.questionSent)}
+            >
+              Copy Scrubbed Question
+            </button>
+          )}
+        </div>
+      }
+    >
+      {preview && (
+        <div className="space-y-3.5">
+          <div className="cloak-subtle p-3 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px]">
+              <span className="font-semibold tabular-nums">~{preview.outboundTokens} outbound tokens vs ~{preview.fullContextTokens} full local context tokens</span>
+              <span className="rounded-full bg-ok-bg px-2 py-0.5 text-[11px] font-semibold text-ok tabular-nums">{preview.tokenReductionPct}% smaller</span>
+            </div>
+            <p className="font-mono-cloak text-[11px] text-muted break-all">SHA-256: {preview.questionSha256}</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <LabeledBox label="What stays on this device">
+              {preview.whatStaysLocal.map((item) => <p key={item} className="text-[12px] text-sec">{item}</p>)}
+            </LabeledBox>
+            <LabeledBox label="Exact scrubbed prompt leaving over Tor">
+              <p className="whitespace-pre-wrap rounded-[6px] border border-hairline bg-card px-2.5 py-2 font-mono-cloak text-[11.5px] [overflow-wrap:anywhere]">{preview.review.questionSent}</p>
+              <label htmlFor="paranoid-abstract-editor" className="block pt-1 text-[11px] text-muted">Refine abstract question</label>
+              <textarea
+                id="paranoid-abstract-editor"
+                rows={3}
+                value={draftText}
+                onChange={(e) => onEditDraft(e.target.value)}
+                className="cloak-input w-full resize-none text-[12px]"
+              />
+            </LabeledBox>
+          </div>
+          <LabeledBox label="Remaining identifying risk">
+            {preview.review.stillReveals.length === 0 ? (
+              <p className="text-[12px] text-ok">No additional quasi-identifiers detected in this abstract question.</p>
+            ) : (
+              preview.review.stillReveals.map((f) => (
+                <div key={f.id} className="flex items-start justify-between gap-2 text-[11.5px]">
+                  <span className="text-warn"><strong>{f.isCombination ? "Combination risk" : f.category}:</strong> {f.excerpt} — {f.reason}</span>
+                  {!f.isCombination && <button type="button" className="cloak-btn-secondary shrink-0 text-[11px]" onClick={() => onRemoveFact(f.id)}>Remove</button>}
+                </div>
+              ))
+            )}
+            {preview.review.blockedReason && <p className="text-[12px] font-medium text-warn">{preview.review.blockedReason}</p>}
+            <p className="text-[11.5px] text-muted">{preview.review.quote.privacyBoundaryNote}</p>
+            {platform !== "macos" && (
+              <p className="text-[11.5px] text-warn">zkAPI Sealed VM remote dispatch is currently available on macOS only. Cloak pauses remote sending here instead of substituting an account-linked provider; continue answering locally.</p>
+            )}
+          </LabeledBox>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
 export interface ContinueOption { route: CloudRoute; model: string; }
 export interface ContinueSource { chatId: string; origin: Chat["source"]; title: string; question: string; answer: string; earlierTurns: boolean; attachments: boolean; }
 export const ContinueDialog = ({ source, options, nearKey, onAddNearKey, onContinue, onClose }: { source: ContinueSource | null; options: ContinueOption[]; nearKey: boolean; onAddNearKey: () => void; onContinue: (option: ContinueOption, text: string) => void; onClose: () => void }) => (

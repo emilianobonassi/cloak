@@ -2,17 +2,26 @@
 
 Paranoid Mode lets you consult a stronger remote model without handing it your conversation, private documents, customer spreadsheets, or tool definitions. Your local model keeps your project context on this device, asks for at most one self-contained abstract question when outside advice helps, and finishes the work locally with citations back to your original files.
 
-## 1. One-click local-first status
+## 1. One-click Paranoid Mode toggle and live status
+
+Turn **Paranoid Mode** on or off in one click right beneath the three-part **Connections** picker in Settings (**Local only / Anon only / All modes** on macOS; **Local PC only / Anonymous Cloud (Tor) / Cloud allowed** on Windows 11 and Linux) or from the composer status pill in Chat:
+
+- **Hard-locked posture while on:** Enabling Paranoid Mode locks Connections to **Anon only / Anonymous Cloud (Tor)**, locks **Tor routing**, **Cover traffic**, and mandatory **Prompt Rewriting (Review before sending)** on in both the UI and backend, advances the `PolicyEpoch` posture hash, and automatically enforces the SHA-256 preview-matches-wire gate on cloud consultations in `cloak-door`. Direct clearnet routes and attempts to disable Tor, cover traffic, or prompt rewriting are refused while Paranoid Mode is active.
+- **Automatic prerequisite checks:** Shows live status for **Local AI model**, **Tor**, **Cover traffic**, and **zkAPI / Anon route** with direct setup actions (`Start Tor`, `Choose Local Model…`, `Set Up zkAPI…`) and zero automatic downloads. On Windows 11 and Linux, the checklist honestly states that zkAPI Sealed VM is macOS-only and never substitutes an account-linked API.
+- **Clean restore on disable:** Turning Paranoid Mode off restores your exact previous Connections profile, Tor, Cover Traffic, and Prompt Rewriting settings.
 
 Chat and Cloak Incognito share the same Paranoid Mode policy and status pill next to the composer:
 
 - **On this device** — Local work runs directly on your machine with no remote traffic.
-- **Review one question** — Your local model proposed a single self-contained abstract question; inspect the exact outbound text and spending quote before deciding whether to send it.
+- **Review one question** — Your local model proposed a single self-contained abstract question; inspect the exact outbound text, token reduction vs full local context, and spending quote before deciding whether to send it.
 - **Cloud paused · Tor disconnected / Cover stopped / Cover limit reached / Budget ceiling unavailable / zkAPI unavailable on this OS** — Remote consultation stays paused with your draft preserved so you can finish locally or resolve the missing prerequisite.
 - **Setup needed · Local model** — Shows the smallest compatible local model for your RAM along with its download size, source repository, and hardware requirements. Cloak never downloads models automatically.
 
-### Strict Offline and Local Only preservation
-Turning on Paranoid Mode never widens your permissions. If **Local Only** or **Strict Offline Session** is active, Cloak preserves it strictly: no network requests, no remote spending, and no automatic downloads can occur. Connected agents receive the same structured status, reason, and allowed next steps from `GET /v1/cloak/paranoid/status` and cannot widen permissions.
+### Live local-first consultation in Chat
+When Paranoid Mode is enabled in a Local chat, click **Consult Remote (Abstract)** to inspect a side-by-side preview before anything leaves your device: **What stays on this device** (attached files, earlier local messages, local memory, and approved folders), **Exact scrubbed prompt leaving over Tor**, **Token reduction vs full local context**, and **Remaining identifying risk** with interactive **Remove** controls.
+
+### Strict Offline preservation
+If **Strict Offline Session** is active, it remains strictly stronger than Paranoid Mode: all network requests, remote spending, and downloads stay blocked. Connected agents receive the same structured status, reason, and allowed next steps from `GET /v1/cloak/paranoid/status` and cannot widen permissions.
 
 > **Important boundary for cloud agents:** A cloud coding agent that already received your original text before calling Cloak is outside Cloak's local protection.
 

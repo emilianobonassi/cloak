@@ -67,6 +67,7 @@ final class AgentHomeStore {
         dims.firewallLevel = settings.firewallLevel.rawValue
         dims.neuralPiiFailClosed = settings.doorNeuralPIIFailurePolicy == .block
         dims.globalPrivateTermsDigest = privateTermsDigest(settings.doorPrivateTerms)
+        dims.paranoidModeEnabled = settings.paranoidModeEnabled ? true : nil
         return dims
     }
 

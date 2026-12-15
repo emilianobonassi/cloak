@@ -125,11 +125,10 @@ async fn paranoid_status_preserves_local_only_and_offline_monotonically() {
     assert_eq!(off["localOnlyPreserved"], true);
     assert_eq!(off["remoteConsultationReady"], false);
 
-    // Unverified/stopped Tor & cover MUST NOT report remoteConsultationReady=true under AnonCloud
+    // Unverified/stopped Tor & cover MUST NOT report remoteConsultationReady=true when Paranoid Mode is enabled
     state.update_config(|c| {
         c.offline_session_enforced = false;
-        c.set_security_profile(SecurityProfile::AnonCloud);
-        c.firewall_snapshot.cover = true;
+        c.set_paranoid_mode(true);
         c.spend_policy.enabled = true;
     });
     let unverified: Value = client()
@@ -290,5 +289,126 @@ async fn paranoid_launch_memo_agent_journey_enforces_exact_wire_and_no_draft_log
     assert_eq!(bad_cover.error.as_deref(), Some("disallowed cover target"));
     assert_eq!(bad_cover.bytes, 0);
     let _ = PrivacyShieldPolicy::default();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn paranoid_mode_enabled_enforces_anon_route_and_sha256_gate_automatically() {
+    let upstream = Arc::new(RecordingUpstream::new("Use a prioritized SLA rubric."));
+    let mut cfg = CloakConfig::default();
+    cfg.set_security_profile(SecurityProfile::PrivateCloud);
+    cfg.default_route = DoorRoute::Near;
+    cfg.private_words = "Northwind Bio".into();
+    cfg.set_paranoid_mode(true);
+
+    let state = DoorState::new(
+        cfg,
+        SpendLedger::in_memory(),
+        Arc::clone(&upstream) as Arc<dyn UpstreamAdapter>,
+    );
+    // App pinned to Near must be refused once Paranoid Mode locks effective profile to AnonCloud.
+    let near_app = state.create_app("Clearnet Agent");
+    state.set_app_policy(
+        near_app.app.id,
+        cloak_core::ConnectedAppPolicy {
+            route: Some(DoorRoute::Near),
+            ..Default::default()
+        },
+    );
+    let zk_app = state.create_app("Anon Agent");
+    state.set_app_policy(
+        zk_app.app.id,
+        cloak_core::ConnectedAppPolicy {
+            route: Some(DoorRoute::Zkapi),
+            ..Default::default()
+        },
+    );
+    let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
+
+    // 1. Direct clearnet route (Near) is blocked while Paranoid Mode is ON.
+    let blocked_route = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", near_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .body(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4",
+                "messages": [{"role": "user", "content": "General architecture question?"}]
+            }))
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_route.status(), StatusCode::FORBIDDEN);
+
+    // 2. Zkapi refuses without an active local rewriter (503), enforcing mandatory prompt rewriting.
+    let question = "What is a clean rubric for ranking delayed orders by deadline and tier?";
+    let no_rewriter = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", zk_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .body(build_isolated_consultation_payload(
+            "claude-sonnet-4",
+            question,
+            256,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_rewriter.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // 3. With local rewriter active, Zkapi WITHOUT x-cloak-paranoid-consultation header STILL requires x-cloak-paranoid-sha256!
+    state.set_reworder(Arc::new(|texts| Box::pin(async move { Ok(texts) })));
+    let missing_sha = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", zk_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .body(build_isolated_consultation_payload(
+            "claude-sonnet-4",
+            question,
+            256,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_sha.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 4. Matching SHA-256 passes automatically without opt-in header, and private terms stay blocked.
+    let valid_sha = sha256_hex_prefixed(question);
+    let ok_resp = client()
+        .post(format!("{}/v1/chat/completions", srv.base_url()))
+        .header(
+            "Authorization",
+            format!("Bearer {}", zk_app.one_time_api_key),
+        )
+        .header("Content-Type", "application/json")
+        .header("x-cloak-paranoid-sha256", &valid_sha)
+        .body(build_isolated_consultation_payload(
+            "claude-sonnet-4",
+            question,
+            256,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    // 4. Turning Paranoid Mode off restores PrivateCloud cleanly so Near works again.
+    state.update_config(|c| c.set_paranoid_mode(false));
+    assert_eq!(
+        state.config().effective_security_profile(),
+        SecurityProfile::PrivateCloud
+    );
     srv.shutdown().await;
 }

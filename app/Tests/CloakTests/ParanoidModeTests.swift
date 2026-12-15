@@ -1,4 +1,5 @@
 import CloakChat
+import CloakControl
 import CloakFFI
 import CloakSupervisor
 import Foundation
@@ -193,5 +194,46 @@ struct ParanoidModeTests {
         cover.endProtectedSession()
         #expect(cover.sessionState == .stoppedSessionEnded)
         #expect(!cover.isRunning)
+    }
+
+    @Test("Phase 2 live local-first consultation computes token reduction and PolicyDimensions omits default flag")
+    func phase2LiveConsultationAndPolicyDimensions() throws {
+        let quote = CloakFFI.ParanoidQuoteDTO(
+            model: "qwen3-235b", provider: "Anon Inference (zkAPI)", destination: "zkAPI over Tor · fresh circuit",
+            privacyBoundaryNote: "zkAPI separates payment credentials from inference.",
+            maxChargeMicroUsd: 25_000, remainingBudgetMicroUsd: 500_000,
+            ceilingEnforceable: true, stoppableNow: true
+        )
+        let preview = try CloakFFI.paranoidPrepareLiveConsultation(
+            draftText: "How should we rank delayed orders for Northwind Bio by SLA tier and deadline?",
+            localAttachments: [
+                .init(name: "launch-memo-q4.md", charCount: 4_800),
+                .init(name: "customers-2026.csv", charCount: 7_200),
+            ],
+            localHistoryMessages: [
+                "Internal plan for Northwind Bio order ORD-8801 due today.",
+                "Computed 2 urgent orders locally.",
+            ],
+            localNotesCharCount: 1_200,
+            prohibitedLocalValues: ["launch-memo-q4.md", "customers-2026.csv"],
+            privateTerms: ["Northwind Bio"],
+            viaTor: true,
+            quote: quote
+        )
+        #expect(preview.fullContextTokens > 3_000)
+        #expect(preview.outboundTokens < 50)
+        #expect(preview.tokenReductionPct >= 95)
+        #expect(preview.questionSha256.hasPrefix("sha256:"))
+        #expect(!preview.review.questionSent.contains("Northwind Bio"))
+        #expect(preview.whatStaysLocal.contains(where: { $0.contains("launch-memo-q4.md") }))
+
+        let defaultDims = PolicyDimensions()
+        let defaultJson = String(decoding: try JSONEncoder().encode(defaultDims), as: UTF8.self)
+        #expect(!defaultJson.contains("paranoidModeEnabled"))
+
+        var armedDims = PolicyDimensions(securityProfile: "anonCloud", torRunning: true)
+        armedDims.paranoidModeEnabled = true
+        let armedJson = String(decoding: try JSONEncoder().encode(armedDims), as: UTF8.self)
+        #expect(armedJson.contains("\"paranoidModeEnabled\":true"))
     }
 }

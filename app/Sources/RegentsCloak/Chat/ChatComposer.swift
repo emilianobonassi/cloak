@@ -20,6 +20,7 @@ struct Compose: View {
     private struct FocusKey: Hashable { var selection: UUID?; var tick: Int }
 
     private struct ParanoidStatusKey: Equatable {
+        let paranoidEnabled: Bool
         let profile: SecurityProfile
         let offline: Bool
         let mode: Chat.Kind
@@ -264,6 +265,15 @@ struct Compose: View {
                     Label("Starts fresh", systemImage: "info.circle").font(.caption).foregroundStyle(.secondary).tip("The agent won't remember the earlier tasks here.")
                 }
                 Spacer(minLength: 0)
+                if llama, chat.settings.paranoidModeEnabled, !chat.settings.offlineSessionEnforced {
+                    Button { chat.openParanoidAbstractConsultation() } label: {
+                        Label("Consult Remote (Abstract)", systemImage: "arrow.up.forward.circle")
+                            .font(.caption.weight(.medium))
+                    }
+                    .controlSize(.small)
+                    .disabled(chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .tip("Keeps attached files and local history on this Mac and previews one scrubbed abstract question for zkAPI over Tor.")
+                }
                 paranoidStatusPill(mode: mode)
                 if let setupReq {
                     ModeSetupPill(requirement: setupReq, openFunds: { chat.showingWallet = true }, openNearSettings: showNearSettings, openLocalModels: showLlamaSettings)
@@ -310,13 +320,14 @@ struct Compose: View {
             ? (AppDelegate.current?.door.spendSnapshot.remainingTodayMicroUSD(limit: spendPolicy.dailyLimitMicroUSD) ?? spendPolicy.dailyLimitMicroUSD)
             : nil
         return ParanoidStatusKey(
+            paranoidEnabled: chat.settings.paranoidModeEnabled,
             profile: profile,
             offline: chat.settings.offlineSessionEnforced,
             mode: mode,
             payProvider: chat.settings.payProvider,
             localReady: chat.llamaBlock == nil,
             torReady: torReady,
-            coverRequired: profile.enforcesTorAndCover || chat.settings.cover,
+            coverRequired: chat.settings.paranoidModeEnabled || profile.enforcesTorAndCover || chat.settings.cover,
             coverState: chat.supervisor.coverSessionState,
             zkapiReady: torReady && chat.payer.state == .ready,
             rewriterReady: chat.canReword,
@@ -329,7 +340,7 @@ struct Compose: View {
 
     private func refreshParanoidStatus(for key: ParanoidStatusKey) {
         let params = CloakFFI.ParanoidStatusParams(
-            paranoidEnabled: true,
+            paranoidEnabled: key.paranoidEnabled,
             offlineSessionEnforced: key.offline,
             localModelReady: key.localReady,
             torReady: key.torReady,
@@ -361,7 +372,18 @@ struct Compose: View {
                 .accessibilityLabel("Paranoid status: \(status.pillLabel)")
                 .popover(isPresented: $showingParanoidDetails, arrowEdge: .top) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Paranoid Mode Status").font(.subheadline.weight(.semibold))
+                        HStack {
+                            Text("Paranoid Mode").font(.subheadline.weight(.semibold))
+                            Spacer(minLength: 8)
+                            Toggle(
+                                "Paranoid Mode",
+                                isOn: Binding(
+                                    get: { chat.settings.paranoidModeEnabled },
+                                    set: { chat.settings.paranoidModeEnabled = $0 }
+                                )
+                            )
+                                .toggleStyle(.switch).labelsHidden()
+                        }
                         Text("Selected: \(status.selectedPosture)").font(.caption)
                         Text("Live: \(status.liveReadiness)").font(.caption).foregroundStyle(.secondary)
                         Text("Tor: \(torReady ? "Connected" : "Disconnected") · Cover: \(coverState) (\(ByteCountFormatter.string(fromByteCount: Int64(stats.bytes), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(stats.maxBytes), countStyle: .file)), \(stats.failures) err)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -369,13 +391,16 @@ struct Compose: View {
                         Text(status.externalCloudAgentCaveat).font(.caption2).foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             Button("Cap 16 MB") { chat.supervisor.setCoverSessionCap(megabytes: 16) }.controlSize(.mini)
-                            if chat.supervisor.coverSessionState == .stoppedSessionEnded || chat.supervisor.coverSessionState == .off {
+                            Button("Cap 64 MB") { chat.supervisor.setCoverSessionCap(megabytes: 64) }.controlSize(.mini)
+                            if chat.settings.paranoidModeEnabled {
+                                Label("Cover locked on", systemImage: "lock.fill").font(.caption2).foregroundStyle(.secondary)
+                            } else if chat.supervisor.coverSessionState == .stoppedSessionEnded || chat.supervisor.coverSessionState == .off {
                                 Button("Restart Cover") { chat.supervisor.restartProtectedCoverSession() }.controlSize(.mini)
                             } else {
                                 Button("Stop Cover") { chat.supervisor.endProtectedCoverSession() }.controlSize(.mini)
                             }
                         }
-                    }.padding(12).frame(width: 320)
+                    }.padding(12).frame(width: 340)
                 }
         }
     }

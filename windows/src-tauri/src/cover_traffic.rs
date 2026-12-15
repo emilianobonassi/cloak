@@ -124,6 +124,12 @@ pub async fn set_paranoid_cover_cap(
     runtime: State<'_, Arc<CloakRuntime>>,
     ctrl: State<'_, Arc<Mutex<CoverSessionController>>>,
 ) -> Result<CoverSessionController, AppError> {
+    if stop_session && runtime.door_state.config().paranoid_mode_enabled {
+        return Err(AppError::SecurityProfileBlocked(
+            "Cover traffic stays on while Paranoid Mode is on. You can still adjust the session cap."
+                .into(),
+        ));
+    }
     let mut g = ctrl.lock().map_err(|_| AppError::StateLock)?;
     let max_req = g.max_requests_per_session;
     if stop_session {

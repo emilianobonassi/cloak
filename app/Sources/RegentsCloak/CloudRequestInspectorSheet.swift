@@ -571,3 +571,110 @@ private struct PriorWireMessageRow: View {
         }
     }
 }
+
+/// Pillar 2 live local-first abstract remote consultation sheet for Paranoid Mode.
+struct ParanoidAbstractConsultationSheet: View {
+    let consultation: Chat.PendingParanoidConsultation
+    let onEditDraft: (String) -> Void
+    let onRemoveFact: (String) -> Void
+    let onSend: () -> Void
+    let onCancel: () -> Void
+
+    @State private var draftEditorText: String = ""
+
+    var body: some View {
+        let preview = consultation.preview
+        let review = preview.review
+        ActionSheetChrome(
+            title: "Abstract Remote Consultation",
+            subtitle: "Keep your files local and send only one scrubbed question over Tor",
+            symbol: "lock.shield.fill",
+            width: 620,
+            height: 600,
+            onDismissRequest: onCancel
+        ) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    InspectorCard("Token reduction vs full local context", symbol: "chart.bar.doc.horizontal") {
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text("~\(preview.outboundTokens.formatted()) outbound \(preview.outboundTokens == 1 ? "token" : "tokens")")
+                                .font(.headline).monospacedDigit()
+                            Text("vs ~\(preview.fullContextTokens.formatted()) local context tokens")
+                                .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                            Spacer(minLength: 4)
+                            StatusPill("\(preview.tokenReductionPct)% smaller", preview.tokenReductionPct >= 50 ? .ready : .working)
+                        }
+                        Text("Digest: \(preview.questionSha256)")
+                            .font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                    }
+
+                    HStack(alignment: .top, spacing: 12) {
+                        InspectorCard("What stays on this Mac", symbol: "lock.laptopcomputer") {
+                            ForEach(preview.whatStaysLocal, id: \.self) { item in
+                                Label(item, systemImage: "checkmark.shield.fill")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                        InspectorCard("Exact scrubbed prompt leaving over Tor", symbol: "arrow.up.forward.circle") {
+                            OutgoingMessageBox(text: review.questionSent)
+                            Text("Edit below if you want to strip more context before sending over zkAPI + Tor + Cover Traffic.")
+                                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            TextEditor(text: $draftEditorText)
+                                .font(.system(.callout, design: .monospaced))
+                                .frame(minHeight: 72, maxHeight: 110)
+                                .padding(4)
+                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+                                .onChange(of: draftEditorText) { _, next in
+                                    if next != consultation.draftText { onEditDraft(next) }
+                                }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+
+                    InspectorCard("Remaining identifying risk", symbol: "eye.trianglebadge.exclamationmark") {
+                        if review.stillReveals.isEmpty {
+                            Label("No additional quasi-identifiers detected in this abstract question.", systemImage: "checkmark.shield")
+                                .font(.caption).foregroundStyle(.green)
+                        } else {
+                            ForEach(review.stillReveals) { fact in
+                                HStack(alignment: .top, spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(fact.isCombination ? "Combination risk" : fact.category): \(fact.excerpt)")
+                                            .font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                                        Text(fact.reason).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if !fact.isCombination {
+                                        Button("Remove") { onRemoveFact(fact.id) }.controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
+                        if let blocked = review.blockedReason {
+                            InlineNoticeBanner(blocked, title: "Send paused", tone: .attention, symbol: "pause.circle")
+                        }
+                        Text(review.quote.privacyBoundaryNote)
+                            .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(18)
+            }
+        } footer: {
+            HStack(spacing: 10) {
+                Button("Cancel", role: .cancel, action: onCancel).keyboardShortcut(.cancelAction)
+                Spacer(minLength: 4)
+                Button("Send Abstract Question over Tor", action: onSend)
+                    .buttonStyle(.cloakProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(review.blockedReason != nil || review.questionSent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .onAppear { draftEditorText = consultation.draftText }
+        .onChange(of: consultation.draftText) { _, next in
+            if draftEditorText != next { draftEditorText = next }
+        }
+    }
+}

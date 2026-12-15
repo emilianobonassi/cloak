@@ -1492,6 +1492,164 @@ fn parse_shield_policy(params: &Value) -> PrivacyShieldPolicy {
     policy
 }
 
+/// Summary of a local file attachment kept strictly on-device during a live Paranoid consultation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveConsultationAttachment {
+    pub name: String,
+    #[serde(default)]
+    pub char_count: usize,
+}
+
+/// Input to build a live local-first abstract remote consultation preview from an active local chat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveConsultationInput {
+    pub draft_text: String,
+    #[serde(default)]
+    pub local_attachments: Vec<LiveConsultationAttachment>,
+    #[serde(default)]
+    pub local_history_messages: Vec<String>,
+    #[serde(default)]
+    pub local_notes_char_count: usize,
+    #[serde(default)]
+    pub prohibited_local_values: Vec<String>,
+    #[serde(default)]
+    pub prior_remote_turns: Vec<String>,
+    #[serde(default = "default_true_via_tor")]
+    pub via_tor: bool,
+    pub quote: ParanoidQuote,
+}
+
+fn default_true_via_tor() -> bool {
+    true
+}
+
+/// Side-by-side live consultation preview comparing what stays on-device against the exact
+/// scrubbed abstract question leaving over Tor, with exact token-reduction math and SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveConsultationPreview {
+    pub review: ParanoidReview,
+    pub what_stays_local: Vec<String>,
+    pub full_context_tokens: usize,
+    pub outbound_tokens: usize,
+    pub tokens_saved: usize,
+    pub token_reduction_pct: u8,
+    pub question_sha256: String,
+}
+
+pub fn estimate_text_tokens(char_count: usize) -> usize {
+    if char_count == 0 {
+        0
+    } else {
+        char_count.div_ceil(4).max(1)
+    }
+}
+
+pub fn prepare_live_consultation(
+    input: &LiveConsultationInput,
+    policy: &PrivacyShieldPolicy,
+) -> LiveConsultationPreview {
+    let mut stays_local = Vec::new();
+    let mut prohibited = input.prohibited_local_values.clone();
+    let mut attachment_chars = 0usize;
+
+    if !input.local_attachments.is_empty() {
+        let names: Vec<String> = input
+            .local_attachments
+            .iter()
+            .map(|a| a.name.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        attachment_chars = input.local_attachments.iter().map(|a| a.char_count).sum();
+        for name in &names {
+            if name.len() >= 4 {
+                prohibited.push(name.clone());
+            }
+        }
+        let preview_names = if names.len() <= 3 {
+            names.join(", ")
+        } else {
+            format!("{}, +{} more", names[..2].join(", "), names.len() - 2)
+        };
+        let noun = if input.local_attachments.len() == 1 {
+            "attached file stays"
+        } else {
+            "attached files stay"
+        };
+        stays_local.push(if preview_names.is_empty() {
+            format!("{} {noun} on this device", input.local_attachments.len())
+        } else {
+            format!(
+                "{} {noun} on this device ({preview_names})",
+                input.local_attachments.len()
+            )
+        });
+    }
+
+    let history_chars: usize = input
+        .local_history_messages
+        .iter()
+        .map(|m| m.chars().count())
+        .sum();
+    if !input.local_history_messages.is_empty() {
+        let count = input.local_history_messages.len();
+        stays_local.push(format!(
+            "{count} earlier local {} stay on this device (fresh context sent)",
+            if count == 1 { "message" } else { "messages" }
+        ));
+    }
+
+    if input.local_notes_char_count > 0 {
+        stays_local.push(format!(
+            "Local memory and notes (~{} tokens) stay on this device",
+            estimate_text_tokens(input.local_notes_char_count)
+        ));
+    } else {
+        stays_local.push(
+            "Local memory, AI Profile, USER.md, and approved folders stay on this device".into(),
+        );
+    }
+
+    let session = ParanoidDisclosureSession::from_prior_turns(
+        &input.prior_remote_turns,
+        &prohibited,
+        &policy.private_terms,
+    );
+    let review = prepare_paranoid_review(
+        input.draft_text.trim(),
+        stays_local.clone(),
+        &prohibited,
+        policy,
+        &session,
+        input.quote.clone(),
+        input.via_tor,
+    );
+
+    let draft_chars = input.draft_text.trim().chars().count();
+    let full_chars = draft_chars + attachment_chars + history_chars + input.local_notes_char_count;
+    let full_context_tokens = estimate_text_tokens(full_chars);
+    let outbound_tokens = estimate_text_tokens(review.question_sent.chars().count());
+    let tokens_saved = full_context_tokens.saturating_sub(outbound_tokens);
+    let token_reduction_pct = if full_context_tokens > 0 {
+        (((tokens_saved as f64 / full_context_tokens as f64) * 100.0).round() as u64).min(100) as u8
+    } else {
+        0
+    };
+    let question_sha256 = review.question_sha256.clone();
+
+    LiveConsultationPreview {
+        review,
+        what_stays_local: stays_local,
+        full_context_tokens,
+        outbound_tokens,
+        tokens_saved,
+        token_reduction_pct,
+        question_sha256,
+    }
+}
+
 /// Shared JSON action dispatcher invoked identically by macOS `cloak-ffi` and Windows/Linux Tauri.
 pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (String, String)> {
     let op = action.strip_prefix("paranoid.").unwrap_or(action);
@@ -1572,6 +1730,11 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
                 &policy,
                 &session,
             ))
+        }
+        "prepare_live_consultation" => {
+            let input: LiveConsultationInput = de(params.clone())?;
+            let policy = parse_shield_policy(&params);
+            se(&prepare_live_consultation(&input, &policy))
         }
         "build_consultation_payload" => {
             let (m, q) = (
@@ -2062,6 +2225,89 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("Helios-Core")
+        );
+    }
+
+    #[test]
+    fn live_consultation_computes_token_reduction_and_keeps_local_files_out_of_wire() {
+        let preview = dispatch_paranoid_action(
+            "paranoid.prepare_live_consultation",
+            json!({
+                "draftText": "What prioritization rule balances SLA tier and shipping deadline when two orders tie?",
+                "localAttachments": [
+                    { "name": "launch-memo-q4.md", "charCount": 4200 },
+                    { "name": "customers-2026.csv", "charCount": 8600 }
+                ],
+                "localHistoryMessages": [
+                    "Here is our internal Q4 plan for Northwind Bio and Vespera Retail with 18 orders.",
+                    "Found 2 delayed orders due today: ORD-8801 and ORD-8802."
+                ],
+                "localNotesCharCount": 1600,
+                "prohibitedLocalValues": ["Northwind Bio", "ORD-8801"],
+                "policy": { "blockSecrets": true, "maskEntities": true, "privateTerms": ["Northwind Bio"] },
+                "viaTor": true,
+                "quote": {
+                    "model": "claude-sonnet-4",
+                    "provider": "zkapi",
+                    "destination": "zkapi.regents.sh",
+                    "maxChargeMicroUsd": 25000,
+                    "remainingBudgetMicroUsd": 500000,
+                    "ceilingEnforceable": true,
+                    "stoppableNow": true,
+                    "privacyBoundaryNote": privacy_boundary_note_for_route("zkapi")
+                }
+            }),
+        )
+        .unwrap();
+
+        let full_toks = preview["fullContextTokens"].as_u64().unwrap();
+        let out_toks = preview["outboundTokens"].as_u64().unwrap();
+        let pct = preview["tokenReductionPct"].as_u64().unwrap();
+        assert!(
+            full_toks > 3000,
+            "expected full local context > 3000 tokens, got {full_toks}"
+        );
+        assert!(
+            out_toks < 40,
+            "expected compact abstract prompt < 40 tokens, got {out_toks}"
+        );
+        assert!(pct >= 95, "expected >= 95% token reduction, got {pct}%");
+        assert!(
+            preview["questionSha256"]
+                .as_str()
+                .unwrap()
+                .starts_with("sha256:")
+        );
+        let stays = preview["whatStaysLocal"].as_array().unwrap();
+        assert!(
+            stays
+                .iter()
+                .any(|s| s.as_str().unwrap().contains("launch-memo-q4.md"))
+        );
+        assert!(
+            stays
+                .iter()
+                .any(|s| s.as_str().unwrap().contains("2 earlier local messages"))
+        );
+        assert!(preview["review"]["blockedReason"].is_null());
+    }
+
+    #[test]
+    fn policy_dimensions_paranoid_flag_preserves_default_jcs_and_advances_epoch_when_enabled() {
+        let base = PolicyDimensions::default();
+        let base_json = serde_json::to_string(&base).unwrap();
+        assert!(
+            !base_json.contains("paranoidModeEnabled"),
+            "default false flag must omit paranoidModeEnabled to preserve RFC 8785 JCS vectors"
+        );
+        let mut paranoid = base.clone();
+        paranoid.paranoid_mode_enabled = true;
+        let paranoid_json = serde_json::to_string(&paranoid).unwrap();
+        assert!(paranoid_json.contains("\"paranoidModeEnabled\":true"));
+        assert_ne!(
+            base.canonical_hash().unwrap(),
+            paranoid.canonical_hash().unwrap(),
+            "toggling Paranoid Mode must advance PolicyEpoch posture hash"
         );
     }
 }

@@ -56,6 +56,8 @@ final class AppSettings {
         case pearlResidency, pearlCustomBaseURL, pearlStorePrompts, pearlTor
         case preferredMlxEngine, configuredCloudModels
         case showAgentTooltips
+        case paranoidModeEnabled, paranoidSavedProfile, paranoidSavedTokenTor, paranoidSavedCover
+        case paranoidSavedNeverReword, paranoidSavedReview, paranoidSavedBoundlessAttribution
     }
     nonisolated static let currentWalletTermsVersion = 1
     nonisolated static let currentAnonFundsTermsVersion = 1
@@ -132,25 +134,92 @@ final class AppSettings {
         return (defaults.object(forKey: Key.doorPort.rawValue) as? Int).flatMap(UInt16.init(exactly:)) ?? Self.defaultDoorPort
     }
     var neverReword: Bool {
-        get { access(keyPath: \.neverReword); return securityProfile.enforcesPromptRewriting ? false : defaults.bool(forKey: Key.neverReword.rawValue) }
+        get {
+            access(keyPath: \.neverReword)
+            return (paranoidModeEnabled || securityProfile.enforcesPromptRewriting) ? false : defaults.bool(forKey: Key.neverReword.rawValue)
+        }
         set {
-            let effective = securityProfile.enforcesPromptRewriting ? false : newValue
+            let effective = (paranoidModeEnabled || securityProfile.enforcesPromptRewriting) ? false : newValue
             write(\.neverReword, .neverReword, effective)
             if effective { review = false }
         }
     }
     var cover: Bool {
-        get { access(keyPath: \.cover); return securityProfile.enforcesTorAndCover ? true : (defaults.object(forKey: Key.cover.rawValue) as? Bool ?? true) }
-        set { write(\.cover, .cover, securityProfile.enforcesTorAndCover ? true : newValue) }
+        get {
+            access(keyPath: \.cover)
+            return (paranoidModeEnabled || securityProfile.enforcesTorAndCover) ? true : (defaults.object(forKey: Key.cover.rawValue) as? Bool ?? true)
+        }
+        set {
+            write(\.cover, .cover, (paranoidModeEnabled || securityProfile.enforcesTorAndCover) ? true : newValue)
+        }
+    }
+    var paranoidModeEnabled: Bool {
+        get { read(\.paranoidModeEnabled, Self.paranoidModeEnabled(in:)) }
+        set {
+            let currentlyEnabled = Self.paranoidModeEnabled(in: defaults)
+            if newValue {
+                if !currentlyEnabled {
+                    defaults.set(Self.securityProfile(in: defaults).rawValue, forKey: Key.paranoidSavedProfile.rawValue)
+                    defaults.set(defaults.object(forKey: Key.tokenTor.rawValue) as? Bool ?? Self.defaultTokenTor, forKey: Key.paranoidSavedTokenTor.rawValue)
+                    defaults.set(defaults.object(forKey: Key.cover.rawValue) as? Bool ?? true, forKey: Key.paranoidSavedCover.rawValue)
+                    defaults.set(defaults.bool(forKey: Key.neverReword.rawValue), forKey: Key.paranoidSavedNeverReword.rawValue)
+                    defaults.set(defaults.object(forKey: Key.review.rawValue) as? Bool ?? true, forKey: Key.paranoidSavedReview.rawValue)
+                    defaults.set(defaults.bool(forKey: Key.boundlessAttribution.rawValue), forKey: Key.paranoidSavedBoundlessAttribution.rawValue)
+                }
+                write(\.paranoidModeEnabled, .paranoidModeEnabled, true)
+                write(\.securityProfile, .securityProfile, SecurityProfile.anonCloud.rawValue)
+                write(\.tokenTor, .tokenTor, true)
+                write(\.cover, .cover, true)
+                write(\.neverReword, .neverReword, false)
+                write(\.review, .review, true)
+                write(\.boundlessAttribution, .boundlessAttribution, false)
+                if !doorPayment.isAllowed(in: .anonCloud) { doorPayment = .zkapi }
+                PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .securityProfileChanged) {
+                    AppDelegate.current?.mainSelection.privateRail = .defaultRail
+                }
+                NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil)
+            } else {
+                write(\.paranoidModeEnabled, .paranoidModeEnabled, false)
+                if currentlyEnabled,
+                   let savedProfileRaw = defaults.string(forKey: Key.paranoidSavedProfile.rawValue),
+                   let savedProfile = SecurityProfile(rawValue: savedProfileRaw) {
+                    let savedTokenTor = defaults.object(forKey: Key.paranoidSavedTokenTor.rawValue) as? Bool ?? Self.defaultTokenTor
+                    let savedCover = defaults.object(forKey: Key.paranoidSavedCover.rawValue) as? Bool ?? true
+                    let savedNeverReword = defaults.bool(forKey: Key.paranoidSavedNeverReword.rawValue)
+                    let savedReview = defaults.object(forKey: Key.paranoidSavedReview.rawValue) as? Bool ?? true
+                    let savedBoundless = defaults.bool(forKey: Key.paranoidSavedBoundlessAttribution.rawValue)
+                    for savedKey in [
+                        Key.paranoidSavedProfile, Key.paranoidSavedTokenTor, Key.paranoidSavedCover,
+                        Key.paranoidSavedNeverReword, Key.paranoidSavedReview, Key.paranoidSavedBoundlessAttribution,
+                    ] {
+                        defaults.removeObject(forKey: savedKey.rawValue)
+                    }
+                    write(\.securityProfile, .securityProfile, savedProfile.rawValue)
+                    write(\.tokenTor, .tokenTor, savedProfile.enforcesTorAndCover ? true : savedTokenTor)
+                    write(\.cover, .cover, savedProfile.enforcesTorAndCover ? true : savedCover)
+                    write(\.neverReword, .neverReword, savedProfile.enforcesPromptRewriting ? false : savedNeverReword)
+                    write(\.review, .review, savedNeverReword && !savedProfile.enforcesPromptRewriting ? false : savedReview)
+                    write(\.boundlessAttribution, .boundlessAttribution, savedProfile.allowsBoundlessAttribution ? savedBoundless : false)
+                    PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .securityProfileChanged) {
+                        AppDelegate.current?.mainSelection.privateRail = .defaultRail
+                    }
+                    NotificationCenter.default.post(name: .cloakSecurityProfileChanged, object: nil)
+                }
+            }
+        }
+    }
+    nonisolated static func paranoidModeEnabled(in defaults: UserDefaults) -> Bool {
+        defaults.bool(forKey: Key.paranoidModeEnabled.rawValue)
     }
     var securityProfile: SecurityProfile {
         get { read(\.securityProfile, Self.securityProfile(in:)) }
         set {
-            write(\.securityProfile, .securityProfile, newValue.rawValue)
+            let applied: SecurityProfile = paranoidModeEnabled ? .anonCloud : newValue
+            write(\.securityProfile, .securityProfile, applied.rawValue)
             PrivateFundsLifecycle.shared.handleSecurityOrProfileChange(reason: .securityProfileChanged) {
                 AppDelegate.current?.mainSelection.privateRail = .defaultRail
             }
-            switch newValue {
+            switch applied {
             case .localOnly:
                 doorPayment = .local; boundlessAttribution = false
             case .anonCloud:
@@ -162,13 +231,18 @@ final class AppSettings {
         }
     }
     var effectiveSecurityProfile: SecurityProfile {
-        offlineSessionEnforced ? .localOnly : securityProfile
+        if offlineSessionEnforced { return .localOnly }
+        if paranoidModeEnabled { return .anonCloud }
+        return securityProfile
     }
     nonisolated static func securityProfile(in defaults: UserDefaults) -> SecurityProfile {
-        defaults.string(forKey: Key.securityProfile.rawValue).flatMap(SecurityProfile.init(rawValue:)) ?? (Places.isWalletPreview ? .localOnly : .privateCloud)
+        if paranoidModeEnabled(in: defaults) { return .anonCloud }
+        return defaults.string(forKey: Key.securityProfile.rawValue).flatMap(SecurityProfile.init(rawValue:)) ?? (Places.isWalletPreview ? .localOnly : .privateCloud)
     }
     nonisolated static func effectiveSecurityProfile(in defaults: UserDefaults) -> SecurityProfile {
-        defaults.bool(forKey: Key.offlineSessionEnforced.rawValue) ? .localOnly : securityProfile(in: defaults)
+        if defaults.bool(forKey: Key.offlineSessionEnforced.rawValue) { return .localOnly }
+        if paranoidModeEnabled(in: defaults) { return .anonCloud }
+        return securityProfile(in: defaults)
     }
     var doorPaused: Bool { get { read(\.doorPaused, Self.doorPaused(in:)) } set { write(\.doorPaused, .doorPaused, newValue) } }
     nonisolated static func doorPaused(in defaults: UserDefaults) -> Bool { defaults.object(forKey: Key.doorPaused.rawValue) as? Bool ?? Places.isWalletPreview }
@@ -176,7 +250,7 @@ final class AppSettings {
         if route != .local, offlineSessionEnforced(in: defaults) {
             return "Strict Offline Session is active — only Local models are allowed until you end the offline session."
         }
-        let profile = securityProfile(in: defaults)
+        let profile = effectiveSecurityProfile(in: defaults)
         return switch route {
         case .local: nil
         case .zkapi: profile.allowsZkAPI ? nil : profile.refusalMessage(for: "Anon Inference")
@@ -189,8 +263,15 @@ final class AppSettings {
         }
     }
     var review: Bool {
-        get { neverReword ? false : bool(\.review, .review, default: true) }
-        set { write(\.review, .review, newValue); if newValue { neverReword = false } }
+        get {
+            if paranoidModeEnabled { access(keyPath: \.review); return true }
+            return neverReword ? false : bool(\.review, .review, default: true)
+        }
+        set {
+            let effective = paranoidModeEnabled ? true : newValue
+            write(\.review, .review, effective)
+            if effective { neverReword = false }
+        }
     }
     var savedChats: Bool { get { bool(\.savedChats, .savedChats, default: true) } set { write(\.savedChats, .savedChats, newValue) } }
     var nearTor: Bool { get { bool(\.nearTor, .nearTor) } set { write(\.nearTor, .nearTor, newValue) } }
@@ -203,7 +284,13 @@ final class AppSettings {
     }
     var nearRequireSignature: Bool { get { read(\.nearRequireSignature, Self.nearRequireSignature(in:)) } set { write(\.nearRequireSignature, .nearRequireSignature, newValue) } }
     nonisolated static func nearRequireSignature(in defaults: UserDefaults) -> Bool { defaults.bool(forKey: Key.nearRequireSignature.rawValue) }
-    var tokenTor: Bool { get { bool(\.tokenTor, .tokenTor, default: Self.defaultTokenTor) } set { write(\.tokenTor, .tokenTor, newValue) } }
+    var tokenTor: Bool {
+        get {
+            if paranoidModeEnabled || securityProfile.enforcesTorAndCover { access(keyPath: \.tokenTor); return true }
+            return bool(\.tokenTor, .tokenTor, default: Self.defaultTokenTor)
+        }
+        set { write(\.tokenTor, .tokenTor, (paranoidModeEnabled || securityProfile.enforcesTorAndCover) ? true : newValue) }
+    }
     var orbioTor: Bool { get { bool(\.orbioTor, .orbioTor) } set { write(\.orbioTor, .orbioTor, newValue) } }
     var primeTor: Bool { get { bool(\.primeTor, .primeTor) } set { write(\.primeTor, .primeTor, newValue) } }
     var primeTeamID: String { get { string(\.primeTeamID, .primeTeamID) } set { write(\.primeTeamID, .primeTeamID, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) } }
@@ -470,8 +557,16 @@ final class AppSettings {
     var vModel: String? { get { optString(\.vModel, .vModel) } set { write(\.vModel, .vModel, newValue) } }
     nonisolated static func vModel(in defaults: UserDefaults) -> String? { defaults.string(forKey: Key.vModel.rawValue) }
     var promptRewriting: PromptRewriting {
-        get { neverReword ? .off : (review ? .review : .automatic) }
+        get {
+            if paranoidModeEnabled { return .review }
+            return neverReword ? .off : (review ? .review : .automatic)
+        }
         set {
+            if paranoidModeEnabled {
+                neverReword = false
+                review = true
+                return
+            }
             switch newValue {
             case .review: neverReword = false; review = true
             case .automatic: neverReword = false; review = false
@@ -761,6 +856,9 @@ final class AppSettings {
             case .engyRequireZDR: reset(key, \.engyRequireZDR); case .engyAllowedRegions: reset(key, \.engyAllowedRegions); case .engyRequestTOPLOC: reset(key, \.engyRequestTOPLOC); case .chutesE2EEEnabled: reset(key, \.chutesE2EEEnabled)
             case .pearlResidency: reset(key, \.pearlResidency); case .pearlCustomBaseURL: reset(key, \.pearlCustomBaseURL); case .pearlStorePrompts: reset(key, \.pearlStorePrompts); case .pearlTor: reset(key, \.pearlTor)
             case .configuredCloudModels: reset(key, \.configuredCloudModels)
+            case .paranoidModeEnabled: reset(key, \.paranoidModeEnabled)
+            case .paranoidSavedProfile, .paranoidSavedTokenTor, .paranoidSavedCover, .paranoidSavedNeverReword, .paranoidSavedReview, .paranoidSavedBoundlessAttribution:
+                defaults.removeObject(forKey: key.rawValue)
             case .projectProfiles, .vModel, .depositExpires, .payProvider, .compatChatModels, .veniceModel, .venicePays, .surplusModel, .surplusPays, .walletTermsVersion, .walletTermsAcceptedAt, .anonFundsTermsVersion, .anonFundsTermsAcceptedAt, .lastChatMode, .lastIMDSection, .betterModelOfferClosed, .trioOnboardingClosed, .quickBarOffered, .completedCodingAgentQuickstart, .pinnedChats, .pinnedLocalModels, .lastChat, .releaseNotesSeen: break
             }
         }

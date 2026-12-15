@@ -310,7 +310,7 @@ struct SettingsView: View {
     @ViewBuilder private func generalTabContent(_ tab: GeneralSubTab) -> some View {
         Group {
             switch tab {
-            case .preferences: GeneralPane(settings: settings, prompt: prompt, supervisor: supervisor, download: download, updates: updates, openFirewall: openFirewall)
+            case .preferences: GeneralPane(settings: settings, prompt: prompt, supervisor: supervisor, download: download, updates: updates, payer: payer, openFirewall: openFirewall)
             case .remoteHosts: RemoteHostsPane(settings: settings); case .interface: InterfacePane(settings: settings)
             case .themes: ThemesPane(settings: settings); case .shortcuts: ShortcutsPane(settings: settings, prompt: prompt)
             case .notifications: NotificationsPane(settings: settings)

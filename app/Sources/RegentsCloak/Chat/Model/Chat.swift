@@ -177,11 +177,23 @@ final class Chat {
     @ObservationIgnored var privacyMaps: [UUID: RedactionMap] = [:]
     @ObservationIgnored let draftPersistenceQueue = DispatchQueue(label: "sh.regents.cloak.chat.draft-save", qos: .utility)
     @ObservationIgnored let deletedConversationIDs = OSAllocatedUnfairLock<Set<UUID>>(initialState: [])
+    struct PendingParanoidConsultation: Identifiable, Equatable {
+        let id = UUID()
+        let sourceConversationID: UUID
+        let sourceConversationTitle: String
+        var draftText: String
+        let attachments: [CloakFFI.LiveConsultationAttachmentDTO]
+        let localHistoryMessages: [String]
+        let privateTerms: [String]
+        var preview: CloakFFI.LiveConsultationPreviewDTO
+    }
+
     var reviewingCloudRequest: CloudReviewSession?
     var cloudReviewStaleNotice: String?
     var cloudComposerNotice: String?
     var inspectingSentReceipt: SentCloudReceipt?
     var pendingCloudContinuation: PendingCloudContinuation?
+    var pendingParanoidConsultation: PendingParanoidConsultation?
     @ObservationIgnored var pendingDraftReviewAfterContinuation = false
     var sentCloudReceipts: [UUID: SentCloudReceipt] = [:]
     var shieldedCounts: [UUID: Int] = [:]

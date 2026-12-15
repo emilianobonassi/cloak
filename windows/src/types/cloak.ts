@@ -81,6 +81,7 @@ export interface AppStateSnapshot {
   engyRequireZdr?: boolean; engyAllowedRegions?: string[]; engyRequestToploc?: boolean;
   chutesE2eeEnabled?: boolean;
   offlineSessionEnforced?: boolean;
+  paranoidModeEnabled?: boolean;
   orbioTor?: boolean;
   pearlResidency?: "global" | "enterpriseEu" | "enterpriseCustom" | string;
   pearlStorePrompts?: "unknownUserDeclared" | "declaredOff" | "declaredOn" | string;

@@ -825,7 +825,7 @@ impl CloakRuntime {
             prime_tor: cfg.prime_tor, prime_team_id: cfg.prime_team_id, prime_show_gateway_models: cfg.prime_show_gateway_models,
             openrouter_require_zdr: cfg.openrouter_require_zdr, openrouter_allowed_hosts: cfg.openrouter_allowed_hosts, openrouter_attribution: cfg.openrouter_attribution,
             engy_require_zdr: cfg.engy_require_zdr, engy_allowed_regions: cfg.engy_allowed_regions, engy_request_toploc: cfg.engy_request_toploc,
-            chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, orbio_tor: cfg.orbio_tor,
+            chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, paranoid_mode_enabled: cfg.paranoid_mode_enabled, orbio_tor: cfg.orbio_tor,
             pearl_residency: cfg.pearl_residency.as_str().into(), pearl_store_prompts: match cloak_core::load_pearl_state(&self.data_dir).profile.store_prompts {
                 cloak_core::StorePromptsPosture::UnknownUserDeclared => "unknownUserDeclared".into(),
                 cloak_core::StorePromptsPosture::DeclaredOff => "declaredOff".into(),
@@ -1618,9 +1618,10 @@ fn missing_bridge_wallet(a: BridgeAsset) -> AppError { AppError::Bridge(format!(
 fn format_key_fingerprint(sha256_hex: &str) -> String { format!("cloak-•••{}", sha256_hex.chars().take(6).collect::<String>()) }
 
 fn enforce_core_profile_invariants(cfg: &mut CloakConfig) {
-    let profile = cfg.security_profile();
+    cfg.enforce_paranoid_locks();
+    let profile = cfg.effective_security_profile();
     if profile.enforces_tor_and_cover() { cfg.firewall_snapshot.token_tor = true; cfg.firewall_snapshot.cover = true; cfg.firewall_snapshot.boundless_attribution = false; }
-    if profile.enforces_prompt_rewriting() && cfg.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off { cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Automatic; }
+    if profile.enforces_prompt_rewriting() && cfg.firewall_snapshot.rewrite_mode == FirewallRewriteMode::Off { cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Review; }
     if !profile.allows_boundless_attribution() { cfg.firewall_snapshot.boundless_attribution = false; }
     if !profile.allows_route(cfg.default_route) { cfg.default_route = DoorRoute::Local; }
 }
@@ -1694,8 +1695,50 @@ fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntim
 }
 
 #[tauri::command]
+async fn set_paranoid_mode(
+    enabled: bool,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+    cover_ctrl: State<'_, Arc<Mutex<cloak_core::CoverSessionController>>>,
+) -> Result<AppStateSnapshot, AppError> {
+    let prev = runtime.door_state.config();
+    let updated = runtime.door_state.update_config(|c| {
+        c.set_paranoid_mode(enabled);
+        enforce_core_profile_invariants(c);
+    });
+    if !updated.effective_security_profile().allows_near() {
+        runtime.trust_state.clear_checks();
+    }
+    runtime.save_config_and_sync(&updated)?;
+    sync_model_share_policy(&runtime.data_dir, &updated).await;
+    if !updated.effective_security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
+        teardown_restricted_cloud_integrations(&app, &runtime);
+    }
+    if enabled && let Ok(mut guard) = cover_ctrl.lock() {
+        guard.resume_protected_session();
+    }
+    if updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor {
+        runtime.invalidate_sender_client().await;
+    }
+    stop_all_wallet_sessions(&app).await;
+    let snap = emit_snapshot(&app, &runtime);
+    if updated.firewall_snapshot.token_tor != prev.firewall_snapshot.token_tor
+        || updated.effective_security_profile() != prev.effective_security_profile()
+    {
+        let _ = app.emit(EVENT_TOR_CHANGED, ());
+    }
+    Ok(snap)
+}
+
+#[tauri::command]
 async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
-    let prev_tor = runtime.door_state.config().firewall_snapshot.token_tor;
+    let prev = runtime.door_state.config();
+    if prev.paranoid_mode_enabled && profile != SecurityProfile::AnonCloud {
+        return Err(AppError::SecurityProfileBlocked(
+            "Connections are locked to Anonymous Cloud (Tor) while Paranoid Mode is on. Turn off Paranoid Mode first.".into(),
+        ));
+    }
+    let prev_tor = prev.firewall_snapshot.token_tor;
     let updated = runtime.door_state.update_config(|c| { c.set_security_profile(profile); enforce_core_profile_invariants(c); });
     if !updated.security_profile().allows_near() {
         runtime.trust_state.clear_checks();
@@ -1753,7 +1796,10 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
 #[tauri::command]
 async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let prev = runtime.door_state.config();
-    let (prev_tor, tor_patch_sent, profile, neural_pii_patch) = (prev.firewall_snapshot.token_tor, patch.token_tor.is_some(), prev.security_profile(), patch.neural_pii);
+    if let Err(msg) = prev.validate_firewall_patch(&patch) {
+        return Err(AppError::SecurityProfileBlocked(msg.into()));
+    }
+    let (prev_tor, tor_patch_sent, profile, neural_pii_patch) = (prev.firewall_snapshot.token_tor, patch.token_tor.is_some(), prev.effective_security_profile(), patch.neural_pii);
     for (blocked, msg) in [
         (patch.rewrite_mode == Some(FirewallRewriteMode::Off) && profile.enforces_prompt_rewriting(), "Rewrite wording stays on under zkAPI only."),
         (patch.token_tor == Some(false) && profile.enforces_tor_and_cover(), "Tor for Boundless & Venice stays on under zkAPI only."),
@@ -1828,6 +1874,8 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
         if patch.clear_surplus_uncertain_payment == Some(true) { cfg.surplus_uncertain_payment = None; }
         if let Some(p) = patch.surplus_provider_pin { cfg.surplus_provider_pin = p.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
         if let Some(t) = patch.prime_team_id { cfg.prime_team_id = t.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); }
+        if let Some(enabled) = patch.paranoid_mode_enabled { cfg.set_paranoid_mode(enabled); }
+        enforce_core_profile_invariants(cfg);
     })?;
     if let Some(via_tor) = pearl_tor_patch {
         crate::pearl::sync_pearl_tor_setting(&runtime.data_dir, via_tor)?;
@@ -3814,7 +3862,7 @@ async fn paranoid_action(
         let rem = budget_enforceable
             .then(|| spend_snap.remaining_today_micro_usd(cfg.spend_policy.daily_limit_micro_usd));
         serde_json::to_value(cloak_core::ParanoidReadinessInput {
-            paranoid_enabled: true,
+            paranoid_enabled: cfg.paranoid_mode_enabled,
             security_profile: eff_profile,
             offline_session_enforced: cfg.offline_session_enforced,
             platform: cloak_core::PlatformKind::current(),
@@ -3827,7 +3875,7 @@ async fn paranoid_action(
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or(cloak_core::DoorRoute::Zkapi),
             tor_ready,
-            cover_required: eff_profile.enforces_tor_and_cover() || cfg.firewall_snapshot.cover,
+            cover_required: cfg.paranoid_mode_enabled || eff_profile.enforces_tor_and_cover() || cfg.firewall_snapshot.cover,
             cover_state,
             zkapi_ready: runtime.current_zkapi_client().is_some(),
             rewriter_ready: installed_local,
@@ -5477,7 +5525,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             chat_history::read_chats, chat_history::create_chat, chat_history::delete_chat, chat_history::set_chat_saving, chat_history::save_chat_message,
             websites::start_website_import, websites::control_website_import, websites::list_websites, websites::save_website, websites::read_website, websites::remove_website,
-            get_app_state, acknowledge_corrupt_config, quit_app, update_settings, set_security_profile, apply_firewall_preset, update_firewall_rule, update_spend_policy, set_door_port, open_door_again,
+            get_app_state, acknowledge_corrupt_config, quit_app, update_settings, set_paranoid_mode, set_security_profile, apply_firewall_preset, update_firewall_rule, update_spend_policy, set_door_port, open_door_again,
             clear_spend_receipts, reveal_ledger_backup, reset_spend_ledger, get_cloud_spend_summary, export_cloud_spend_report, restore_defaults, set_chat_model, set_default_route,
             detect_coding_tools, wire_coding_tool, unwire_coding_tool, wire_tool_context_mcp, unwire_tool_context_mcp, get_hermes_status, wire_hermes_privacy, unwire_hermes_privacy, audit_hermes_cloud_migration, export_hermes_cloud_bundle, get_hermes_remote_mcp_status, create_hermes_remote_mcp_lease, revoke_hermes_remote_mcp_lease, test_door_connection, probe_connected_app, list_connected_apps, create_connected_app, remove_connected_app, set_app_pinned, set_app_paused, set_app_rules,
             list_recent_activity, scrub_preview, send_chat_turn, review_chat_turn, stop_chat_turn, get_neural_pii_status, download_neural_pii_model, remove_neural_pii_model,
@@ -6655,6 +6703,7 @@ mod tests {
         );
     }
 
+<<<<<<< HEAD
     #[tokio::test]
     async fn arkhai_action_enforces_owner_auth_network_config_and_direct_https_guards() {
         let (_g, rt) = test_rt("arkhai-action");
@@ -6734,5 +6783,60 @@ mod tests {
         assert_eq!(ws_offline["walletAddress"], json!(arkhai_addr));
         assert_eq!(ws_offline["balanceChecked"], json!(false));
         assert_eq!(cloak_core::arkhai::DEFAULT_ARKHAI_REGISTRY_URL, "https://registry.arkhai.io");
+    }
+
+    #[test]
+    fn paranoid_mode_toggle_locks_posture_and_restores_in_tauri_runtime() {
+        let (_tmp, rt) = test_rt("paranoid-phase2");
+        rt.update_and_save_cfg(|c| {
+            c.set_security_profile(SecurityProfile::PrivateCloud);
+            c.firewall_snapshot.token_tor = false;
+            c.firewall_snapshot.cover = false;
+            c.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Off;
+            c.firewall_snapshot.boundless_attribution = true;
+        })
+        .unwrap();
+
+        rt.update_and_save_cfg(|c| {
+            c.set_paranoid_mode(true);
+            enforce_core_profile_invariants(c);
+        })
+        .unwrap();
+        let locked = rt.snapshot();
+        assert!(locked.paranoid_mode_enabled);
+        assert_eq!(locked.security_profile, SecurityProfile::AnonCloud);
+        assert!(locked.firewall_snapshot.token_tor);
+        assert!(locked.firewall_snapshot.cover);
+        assert_eq!(locked.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Review);
+        assert!(!locked.firewall_snapshot.boundless_attribution);
+
+        let cfg_now = rt.door_state.config();
+        let dims = agent_home_policy::build_live_policy_dimensions(
+            &cfg_now,
+            &agent_home_policy::HostPolicyContext {
+                tor_running: true,
+                active_device_reservations: vec![],
+                spend_daily_remaining_micro_usd: Some(1_000_000),
+            },
+        );
+        assert!(dims.paranoid_mode_enabled);
+        assert_eq!(dims.security_profile, SecurityProfile::AnonCloud);
+        assert!(dims.cover_traffic_enabled && dims.local_rewriter_required && dims.require_tor_for_cloud);
+        assert!(cfg_now.validate_firewall_patch(&FirewallRulePatch { cover: Some(false), ..Default::default() }).is_err());
+        assert!(cfg_now.validate_firewall_patch(&FirewallRulePatch { token_tor: Some(false), ..Default::default() }).is_err());
+        assert!(cfg_now.validate_firewall_patch(&FirewallRulePatch { rewrite_mode: Some(FirewallRewriteMode::Off), ..Default::default() }).is_err());
+
+        rt.update_and_save_cfg(|c| {
+            c.set_paranoid_mode(false);
+            enforce_core_profile_invariants(c);
+        })
+        .unwrap();
+        let restored = rt.snapshot();
+        assert!(!restored.paranoid_mode_enabled);
+        assert_eq!(restored.security_profile, SecurityProfile::PrivateCloud);
+        assert!(!restored.firewall_snapshot.token_tor);
+        assert!(!restored.firewall_snapshot.cover);
+        assert_eq!(restored.firewall_snapshot.rewrite_mode, FirewallRewriteMode::Off);
+        assert!(restored.firewall_snapshot.boundless_attribution);
     }
 }

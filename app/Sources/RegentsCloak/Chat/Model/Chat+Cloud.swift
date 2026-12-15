@@ -1,5 +1,6 @@
 import CloakChat
 import CloakDoor
+import CloakFFI
 import CloakSupervisor
 import Foundation
 
@@ -256,7 +257,115 @@ extension Chat {
         pendingDraftReviewAfterContinuation = true
     }
 
-    func requiresLocalRewrite(for mode: Kind) -> Bool { settings.securityProfile.enforcesPromptRewriting && mode != .llama && mode != .near }
+    func requiresLocalRewrite(for mode: Kind) -> Bool {
+        (settings.paranoidModeEnabled || settings.securityProfile.enforcesPromptRewriting) && mode != .llama && mode != .near
+    }
+
+    func openParanoidAbstractConsultation() {
+        guard settings.paranoidModeEnabled, !settings.offlineSessionEnforced,
+              let source = selected, kind(of: source) == .llama else { return }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let attachments = localAttachments.map {
+            CloakFFI.LiveConsultationAttachmentDTO(name: $0.name, charCount: $0.text.count)
+        }
+        let historyMessages = source.turns.flatMap { turn -> [String] in
+            var parts = [turn.original]
+            if let ans = turn.answer, !ans.isEmpty { parts.append(ans) }
+            return parts
+        }
+        let privateTerms = settings.doorPrivacyPolicy.privateTerms
+        let spendPolicy = AppSettings.spendPolicy(in: .standard)
+        let spendSnap = AppDelegate.current?.door.spendSnapshot ?? .empty
+        let remaining = spendPolicy.enabled ? spendSnap.remainingTodayMicroUSD(limit: spendPolicy.dailyLimitMicroUSD) : nil
+        let modelID = payer.model ?? settings.vModel ?? "zkapi-default"
+        let quote = CloakFFI.ParanoidQuoteDTO(
+            model: modelID,
+            provider: "Anon Inference (zkAPI)",
+            destination: "zkAPI over Tor · fresh circuit",
+            privacyBoundaryNote: "zkAPI separates payment credentials from inference. The provider can still read the submitted abstract question; Cloak does not claim confidential execution or zero retention without independent evidence.",
+            maxChargeMicroUsd: spendPolicy.enabled ? spendPolicy.perCallLimitMicroUSD : nil,
+            remainingBudgetMicroUsd: remaining,
+            ceilingEnforceable: spendPolicy.enabled,
+            stoppableNow: true
+        )
+        guard let preview = try? CloakFFI.paranoidPrepareLiveConsultation(
+            draftText: trimmed,
+            localAttachments: attachments,
+            localHistoryMessages: historyMessages,
+            localNotesCharCount: settings.localUseMemory ? 1_200 : 0,
+            prohibitedLocalValues: attachments.map(\.name),
+            privateTerms: privateTerms,
+            priorRemoteTurns: [],
+            viaTor: true,
+            quote: quote
+        ) else {
+            cloudComposerNotice = "Could not prepare an abstract remote consultation preview."
+            return
+        }
+        pendingParanoidConsultation = PendingParanoidConsultation(
+            sourceConversationID: source.id,
+            sourceConversationTitle: source.title,
+            draftText: trimmed,
+            attachments: attachments,
+            localHistoryMessages: historyMessages,
+            privateTerms: privateTerms,
+            preview: preview
+        )
+    }
+
+    func updateParanoidConsultationDraft(_ editedText: String) {
+        guard var current = pendingParanoidConsultation else { return }
+        current.draftText = editedText
+        if let updated = try? CloakFFI.paranoidPrepareLiveConsultation(
+            draftText: editedText,
+            localAttachments: current.attachments,
+            localHistoryMessages: current.localHistoryMessages,
+            localNotesCharCount: settings.localUseMemory ? 1_200 : 0,
+            prohibitedLocalValues: current.attachments.map(\.name),
+            privateTerms: current.privateTerms,
+            priorRemoteTurns: [],
+            viaTor: true,
+            quote: current.preview.review.quote
+        ) {
+            current.preview = updated
+            pendingParanoidConsultation = current
+        }
+    }
+
+    func removeFactFromParanoidConsultation(factID: String) {
+        guard var current = pendingParanoidConsultation else { return }
+        if let updatedReview = try? CloakFFI.paranoidRemoveFact(
+            review: current.preview.review,
+            factID: factID,
+            privateTerms: current.privateTerms,
+            priorUserTurns: []
+        ) {
+            updateParanoidConsultationDraft(updatedReview.questionSent)
+        }
+    }
+
+    func dispatchParanoidAbstractConsultation() {
+        guard let current = pendingParanoidConsultation,
+              current.preview.review.blockedReason == nil,
+              let source = conversations.first(where: { $0.id == current.sourceConversationID }) else { return }
+        let verifiedQuestion = current.preview.review.questionSent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !verifiedQuestion.isEmpty else { return }
+        pendingParanoidConsultation = nil
+        let consultationTurn = Turn(original: verifiedQuestion, reworded: nil)
+        let built = CloudRequestInspector.buildLinkedContinuation(
+            question: verifiedQuestion,
+            localAnswerExcerpt: nil,
+            sourceConversation: source,
+            sourceTurn: consultationTurn
+        )
+        conversations.insert(built.conversation, at: 0)
+        selection = built.conversation.id
+        agentOn = false
+        kind = .v
+        draft = verifiedQuestion
+        pendingDraftReviewAfterContinuation = true
+    }
 
     func openCloudReview(for turn: UUID, in id: UUID, allowDegradedNeural: Bool = false) {
         guard let conversation = conversations.first(where: { $0.id == id }),

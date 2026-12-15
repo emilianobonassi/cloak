@@ -233,18 +233,34 @@ extension AgentsView {
             ]))
         if settings.doorMaskEntities { neuralPIIRow }
         VStack(alignment: .leading, spacing: 2) {
-            SettingsMenuRow("Rewrite wording", value: settings.promptRewriting.title, selection: $settings.promptRewriting) {
-                ForEach(PromptRewriting.allCases.filter { !settings.securityProfile.enforcesPromptRewriting || $0 != .off }) { Text($0.title).tag($0) }
+            SettingsMenuRow("Rewrite wording", value: settings.promptRewriting.title, selection: $settings.promptRewriting, enabled: !settings.paranoidModeEnabled) {
+                ForEach(PromptRewriting.allCases.filter { (!settings.securityProfile.enforcesPromptRewriting && !settings.paranoidModeEnabled) || $0 != .off }) { Text($0.title).tag($0) }
             }
-            Text(settings.securityProfile.enforcesPromptRewriting
+            Text(settings.paranoidModeEnabled
+                 ? "Locked to Review before sending while Paranoid Mode is on. Rewords prompts locally and requires pre-send review."
+                 : settings.securityProfile.enforcesPromptRewriting
                  ? "Always on under \(settings.securityProfile.title). Rewords prompts on this Mac so your writing style is harder to recognize."
                  : "Rewords prompts on this Mac, keeping code, paths, links and meaning.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if settings.securityProfile.allowsAnyCloud {
-            ruleToggle("Route cloud providers through Tor", subtitle: "Hides your IP from the cloud provider, but causes slower requests.", isOn: $settings.tokenTor)
+            ruleToggle(
+                "Route cloud providers through Tor",
+                subtitle: settings.paranoidModeEnabled ? "Locked on while Paranoid Mode is on." : "Hides your IP from the cloud provider, but causes slower requests.",
+                isOn: $settings.tokenTor,
+                disabled: settings.paranoidModeEnabled || settings.securityProfile.enforcesTorAndCover
+            )
             ruleToggle("Tor for NEAR AI", subtitle: "Hides your IP address from NEAR and Intel's check servers. The hardware check takes about 30 s.", isOn: $settings.nearTor)
-            ruleToggle("Cover traffic", subtitle: settings.securityProfile.enforcesTorAndCover ? "Always on under \(settings.securityProfile.title). Visits random public pages over Tor to blur when you send." : "Visits random public pages over Tor while Cloak runs.", isOn: $settings.cover, disabled: settings.securityProfile.enforcesTorAndCover)
+            ruleToggle(
+                "Cover traffic",
+                subtitle: settings.paranoidModeEnabled
+                    ? "Locked on while Paranoid Mode is on. Visits random public pages over Tor to blur when you send."
+                    : settings.securityProfile.enforcesTorAndCover
+                    ? "Always on under \(settings.securityProfile.title). Visits random public pages over Tor to blur when you send."
+                    : "Visits random public pages over Tor while Cloak runs.",
+                isOn: $settings.cover,
+                disabled: settings.paranoidModeEnabled || settings.securityProfile.enforcesTorAndCover
+            )
         }
         ruleToggle("Clipboard Guard", subtitle: "Watches on this Mac for copied API or private keys, skipping password managers, and offers Scrub or Clear.", isOn: $settings.clipboardSecretGuard)
         LabeledContent { CalmStatusLabel(settings.doorMaskEntities ? "On" : "Off", settings.doorMaskEntities ? .ready : .off) } label: {

@@ -485,9 +485,9 @@ pub use state::{
     ChatTurnRequest,
     ChatTurnResponse, CloakConfig, ConnectedAppDto, ConnectedAppPolicy, ConnectedAppRecord,
     CreatedAppResponse, DEFAULT_DOOR_PORT, DoorConnectionCheck, FirewallRulePatch, FreeMemory,
-    ProofFreshness, ResponseEffort, ScrubPreviewResult, SmartPrivatePreset, SpendPolicyDto,
-    SpendPolicyPatch, VenicePays, VeniceTopUpGuard, constant_time_eq, generate_app_api_key,
-    hash_api_key, sha256,
+    ParanoidSavedPosture, ProofFreshness, ResponseEffort, ScrubPreviewResult, SmartPrivatePreset,
+    SpendPolicyDto, SpendPolicyPatch, VenicePays, VeniceTopUpGuard, constant_time_eq,
+    generate_app_api_key, hash_api_key, sha256,
 };
 pub use storage::{
     FINANCIAL_STATE_REL_PATHS, NON_FINANCIAL_DATA_REL_PATHS, PathKeyedCache, ProcessJobObject,
