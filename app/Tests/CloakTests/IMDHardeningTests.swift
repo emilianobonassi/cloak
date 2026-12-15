@@ -871,5 +871,33 @@ struct IMDHardeningTests {
         } catch let err as CloakFFIError {
             #expect(err.code == "network_gate_blocked")
         }
+
+        // Batch mixed wallet + Seat NFT ID watchlist & guided actionGraph in cloak_imd_status
+        let extAddr = "0x1111111111111111111111111111111111111111"
+        let batchAdded: [WatchEntry] = try CloakFFI.invoke(
+            "imd.watch_add",
+            params: WatchAddReq(dataDir: dir2.path, input: "\(extAddr), #17, #42", label: "External Seats")
+        )
+        #expect(batchAdded.count == 3)
+        let statusData = try CloakFFI.invokeRawJSONData(
+            "imd.mcp_call",
+            params: RemoteMcpReq(
+                dataDir: dir2.path,
+                securityProfile: "privateCloud",
+                offlineSessionEnforced: false,
+                viaTor: false,
+                isRemote: true,
+                name: "cloak_imd_status",
+                arguments: CloakFFIRawValue("{}")
+            )
+        )
+        let statusObj = try #require(try JSONSerialization.jsonObject(with: statusData) as? [String: Any])
+        #expect(statusObj["watchedWalletsCount"] as? Int == 1)
+        #expect(statusObj["watchedSeatsCount"] as? Int == 2)
+        let graphObj = try #require(statusObj["actionGraph"] as? [String: Any])
+        #expect(graphObj["localWalletConfigured"] as? Bool == true)
+        #expect(graphObj["spendPolicyConfigured"] as? Bool == true)
+        let statusStr = String(decoding: statusData, as: UTF8.self)
+        #expect(!statusStr.lowercased().contains(addr.lowercased()))
     }
 }

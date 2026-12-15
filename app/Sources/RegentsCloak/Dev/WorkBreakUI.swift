@@ -24,6 +24,7 @@ private final class WorkBreakUICache {
     #endif
     var poidh: PoidhStore?
     var yukon: YukonStore?
+    var imd: IMDStore?
 
     func sync(_ mode: BreakUIDatasetMode) {
         guard key != mode else { return }
@@ -34,6 +35,7 @@ private final class WorkBreakUICache {
         #endif
         poidh = nil
         yukon = nil
+        imd = nil
     }
 }
 
@@ -719,6 +721,268 @@ extension BreakUIStore {
             cacheNeedsSave: isW
         )
         cache.yukon = store
+        return store
+    }
+
+    /// Full multi-tab `/break-ui` fixture for Work → IMD covering Workers, Request, Activity (Mine/Watching/Network),
+    /// and Wallet & Settings across Empty / One / Demo / Worst / Huge (1,000 rows).
+    var imdStore: IMDStore? {
+        let cache = WorkBreakUICache.shared
+        cache.sync(mode)
+        guard mode != .off else { return nil }
+        if let existing = cache.imd { return existing }
+        let store = IMDStore(breakUIFixture: true)
+        let isW = mode == .worst || mode == .huge
+        let now = Date.now
+        let mkSeat: (String, String, Bool, UInt64) -> IMDListRow = { title, detail, busy, id in
+            .simple(title, detail: detail, status: busy ? "Working" : "No active job",
+                    tone: busy ? .working : .off, target: .worker(id))
+        }
+        let (wSummary, wRows): (String, [IMDListRow]) = switch mode {
+        case .empty: ("Swarm · 0 online · 0 working", [])
+        case .one: ("Swarm · 1 online · 1 working", [mkSeat("Seat #1", "1 accepted · 1 pending", true, 1)])
+        case .demo: ("Swarm · 24 online · 6 working", [
+            mkSeat("Seat #17", "42 accepted · 2 pending", true, 17),
+            mkSeat("Seat #42", "19 accepted · 0 pending", false, 42),
+        ])
+        case .worst: ("Swarm · 1,284 online · 1,000,000 working", [
+            mkSeat("[Verify](https://evil.example) Seat #\(UInt64.max)",
+                   "نور الهدى · 1,284,000 accepted · bartholomew.fitzgerald@northwind-industries-holdings.example.com",
+                   true, .max),
+            mkSeat("Aleksandra Wiśniewska-Kowalczyk · 👩🏽‍💻 Priya · Benachrichtigungseinstellungen", "", false, 42),
+            mkSeat("   ", "<script>alert(1)</script> Đặng Thị Ngọc Hân", true, 7),
+        ])
+        case .huge: ("Swarm · 1,284 online · 1,000,000 working", (1...1_000).map {
+            mkSeat("Seat #\($0)", "\($0 * 10) accepted · 1 pending", $0 % 5 == 0, UInt64($0))
+        })
+        case .off: ("", [])
+        }
+        let wSnap = IMDSnapshot(
+            page: .singleSection(title: wSummary, rows: wRows, emptyText: "IMD listed no seats."),
+            summary: wSummary, previous: isW ? "Swarm · 1 online · 0 working" : nil,
+            asOf: mode == .worst ? Date(timeIntervalSince1970: 0) : now,
+            fromCache: mode == .worst, draftFresh: wSummary, draftStale: wSummary
+        )
+        let jobID = UUID(uuidString: "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f") ?? UUID()
+        let actRows: [IMDListRow] = switch mode {
+        case .empty: []
+        case .one: [
+            .simple(
+                "Sourced report on EIP-7702", detail: "report · 1 min ago",
+                status: "Running", tone: .working, target: .job(jobID)
+            ),
+        ]
+        case .demo: [
+            .simple(
+                "Compare Uniswap v4 hook gas overhead", detail: "report · 4 mins ago",
+                status: "Accepted", tone: .ready, target: .job(jobID)
+            ),
+        ]
+        case .worst: [
+            .simple("Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen <script>alert(1)</script>",
+                    detail: "research_goal · Đặng Thị Ngọc Hân · bartholomew.fitzgerald@northwind-industries-holdings.example.com",
+                    status: "Blocked", tone: .blocked, target: .job(jobID)),
+            .simple("   ", detail: "نور الهدى عبد الرحمن · 👩🏽‍💻 Priya", status: "Running", tone: .working, target: .goal(jobID)),
+        ]
+        case .huge: (1...1_000).map { i in
+            .simple("Swarm job #\(i) · benchmark analysis", detail: "report · updated recently",
+                    status: i % 3 == 0 ? "Accepted" : "Running", tone: i % 3 == 0 ? .ready : .working, target: .job(jobID))
+        }
+        case .off: []
+        }
+        let aSnap = IMDSnapshot(
+            page: .singleSection(
+                title: "Recent jobs (\(actRows.count.formatted()))",
+                rows: actRows, emptyText: "IMD listed no recent jobs."
+            ),
+            summary: "\(actRows.count.formatted()) recent", previous: nil, asOf: now,
+            fromCache: false, draftFresh: "Activity", draftStale: "Activity"
+        )
+        let extWallet1 = "0x1111111111111111111111111111111111111111"
+        let extWallet2 = "0x2222222222222222222222222222222222222222"
+        let watchArr: [[String: Any]] = switch mode {
+        case .empty: []
+        case .one: [["kind": "wallet", "value": extWallet1, "label": "Cold Ledger", "addedAt": "2026-12-15T00:00:00Z"]]
+        case .demo: [
+            ["kind": "wallet", "value": extWallet1, "label": "Cold Ledger (Seat NFTs)", "addedAt": "2026-12-15T00:00:00Z"],
+            ["kind": "seat", "value": "17", "label": "Primary VPS Seat", "addedAt": "2026-12-15T00:00:00Z"],
+        ]
+        case .worst: [
+            [
+                "kind": "wallet", "value": extWallet1,
+                "label": "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen",
+                "addedAt": "2026-12-15T00:00:00Z",
+            ],
+            [
+                "kind": "wallet", "value": extWallet2,
+                "label": "نور الهدى · Empty External Wallet (0 NFTs)",
+                "addedAt": "2026-12-15T00:00:00Z",
+            ],
+            [
+                "kind": "seat", "value": "\(UInt64.max)",
+                "label": "👩🏽‍💻 Priya · <script>alert(1)</script>",
+                "addedAt": "2026-12-15T00:00:00Z",
+            ],
+        ]
+        case .huge: (1...100).map { i in
+            ["kind": i % 4 == 0 ? "wallet" : "seat",
+             "value": i % 4 == 0 ? String(format: "0x%040x", i) : "\(i)",
+             "label": i == 1 ? "Benachrichtigungseinstellungen" : "Target #\(i)",
+             "addedAt": "2026-12-15T00:00:00Z"]
+        }
+        case .off: []
+        }
+        let watchlist: [IMDWatchEntry] = Self.decodeWork(watchArr) ?? []
+        let ownership: [String: IMDWalletSeatOwnership] = switch mode {
+        case .empty: [:]
+        case .one: [extWallet1: .ownsSeats([17])]
+        case .demo: [extWallet1: .ownsSeats([17, 42, 108])]
+        case .worst, .huge: [extWallet1: .ownsSeats([17, 42, 108, 512, 999, 1024]), extWallet2: .noneOwned]
+        case .off: [:]
+        }
+        let localAddr = "0x3333333333333333333333333333333333333333"
+        let walletStatus: IMDLocalWalletStatus? = mode == .empty
+            ? Self.decodeWork([
+                "configured": false,
+                "backing": [
+                    "backing": "keychain", "label": "macOS Keychain",
+                    "description": "OS-managed", "isOsManaged": true, "degradedFallback": false,
+                ],
+            ])
+            : Self.decodeWork([
+                "configured": true, "address": localAddr,
+                "backing": [
+                    "backing": isW ? "localKeyFile" : "keychain",
+                    "label": isW ? "Local Key File (Degraded)" : "macOS Keychain",
+                    "description": "Local custody",
+                    "isOsManaged": !isW, "degradedFallback": isW,
+                ],
+            ])
+        let onChain: IMDOnChainWalletStatus? = mode == .empty ? nil : Self.decodeWork([
+            "chainId": 1, "payerAddress": localAddr,
+            "payerKind": mode == .worst ? "contractUnsupported" : "eoa",
+            "tokenAddress": "0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7",
+            "tokenSymbol": "IMD", "tokenDecimals": 18,
+            "tokenBalanceAtomic": mode == .one ? "1000000000000000000" : (isW ? "0" : "42500000000000000000"),
+            "tokenBalanceDisplay": mode == .one ? "1 IMD" : (isW ? "0 IMD" : "42.5 IMD"),
+            "permit2AllowanceAtomic": isW
+                ? "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+                : "25000000000000000000",
+            "permit2AllowanceDisplay": isW ? "Unlimited (>= 2^255)" : "25 IMD",
+            "unlimitedAllowanceDetected": isW,
+            "ethBalanceWei": isW ? "100000000000000" : "25000000000000000",
+            "ethBalanceDisplay": isW ? "0.0001 ETH" : "0.025 ETH",
+            "hasMinimumGas": !isW,
+        ])
+        let policyObj: [String: Any] = [
+            "allowedChains": [1],
+            "allowedRecipients": mode == .empty ? [] : [imdCanonicalPayTo],
+            "mainnetOptInRequired": true,
+            "rules": mode == .empty ? [:] : [
+                "1:0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7": [
+                    "chainId": 1, "tokenAddress": "0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7",
+                    "perRequestCapAtomic": isW ? "123456789000000000000000000" : "5000000000000000000",
+                    "cumulativeCapAtomic": isW ? "999999999000000000000000000" : "25000000000000000000",
+                    "cumulativeSpentAtomic": isW ? "42123456700000000000000000" : "4000000000000000000",
+                ],
+            ],
+        ]
+        let policyDTO: IMDTokenSpendPolicy? = Self.decodeWork(policyObj)
+        let orderCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 6 : 2)))
+        let payStates = ["uncertain", "confirmed", "signedPending", "confirmed", "failed", "refunded"]
+        let admStates = ["pending", "refusedAfterPayment", "pending", "accepted", "expired", "notSubmitted"]
+        let ordersArr: [[String: Any]] = (0..<orderCount).map { i in
+            let pSt = payStates[i % payStates.count]
+            let aSt = admStates[i % admStates.count]
+            var payTrack: [String: Any] = [
+                "state": pSt,
+                "txHash": "0x" + String(repeating: "ab", count: 32),
+            ]
+            if pSt == "uncertain" {
+                payTrack["reason"] = "Network drop after broadcast — reconcile before retrying."
+            }
+            var admTrack: [String: Any] = ["state": aSt]
+            if aSt == "accepted" { admTrack["jobId"] = jobID.uuidString.lowercased() }
+            if aSt == "refusedAfterPayment" {
+                admTrack["reason"] = "Worker capacity exhausted during admission (<script>alert(1)</script>)."
+                admTrack["refundStatus"] = "Not verified by IMD"
+            }
+            return [
+                "operationId": "op-breakui-\(i + 1)",
+                "orderId": isW && i == 0 ? "ord-bartholomew-fitzgerald-northwind-industries-holdings-\(i + 1)" : "ord-\(i + 1)",
+                "chainId": 1, "tokenAddress": "0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7",
+                "amountAtomic": isW && i == 0 ? "1234567890000000000000000" : "4000000000000000000",
+                "payTo": imdCanonicalPayTo,
+                "paymentTrack": payTrack,
+                "admissionTrack": admTrack,
+                "createdAt": "2026-12-15T12:00:00Z", "updatedAt": "2026-12-15T12:05:00Z",
+            ]
+        }
+        let orders: [IMDOrderStatusSummary] = Self.decodeWork(ordersArr) ?? []
+        let propCount = mode == .empty ? 0 : (mode == .one ? 1 : (isW ? 12 : 1))
+        let propsArr: [[String: Any]] = (0..<propCount).map { i in
+            [
+                "proposalId": "prop-\(i + 1)", "outputKind": i % 2 == 0 ? "research_goal" : "report",
+                "brief": isW && i == 0
+                    ? "Line one: Aleksandra Wiśniewska-Kowalczyk\n"
+                        + "Line two: bartholomew.fitzgerald@northwind-industries-holdings.example.com "
+                        + "· نور الهدى <script>alert(1)</script>"
+                    : "Summarize Ethereum EIP-7702 wallet adoption metrics (#\(i + 1)).",
+                "draftCheckToken": "tok-\(i)", "boundaryNotice": "Checked locally.",
+                "state": ["state": "prepared"],
+                "createdAt": "2026-12-15T12:00:00Z", "updatedAt": "2026-12-15T12:00:00Z",
+            ]
+        }
+        let proposals: [IMDRequestProposal] = Self.decodeWork(propsArr) ?? []
+        let draftCheck: IMDDraftCheckReply? = mode == .empty ? nil : Self.decodeWork([
+            "outputKind": "research_goal", "draftCheckToken": "tok-live",
+            "disclosureScan": [
+                "passed": true, "secretCount": 0, "piiCount": 0, "findings": [],
+                "advisoryDisclaimer": "Local check passed.",
+            ],
+            "browserHandoffUrl": "https://explorer.imd.fun/requests/new",
+            "boundaryNotice": "Checked locally against secrets, PII, and private terms.",
+        ])
+        let preflight: IMDRemotePreflightResult? = mode == .empty ? nil : Self.decodeWork([
+            "kind": "research_goal", "normalizedInputHash": "0x" + String(repeating: "cd", count: 32),
+            "blockers": mode == .worst ? (1...14).map { "Blocker #\($0): Benachrichtigungseinstellungen (<script>alert(1)</script>)" } : [],
+            "suggestions": mode == .worst ? (1...8).map { "Suggestion #\($0): narrow scope for نور الهدى" } : ["Clarify date window."],
+            "planSummary": mode == .worst
+                ? "Long multi-step research plan for "
+                    + "bartholomew.fitzgerald@northwind-industries-holdings.example.com"
+                : "4-step sourced research plan.",
+            "effectiveMaxSteps": 4, "proposesPurchasedChildJobs": false,
+        ])
+        let quote: IMDPreparedQuote? = (mode == .demo || isW) ? Self.decodeWork([
+            "operationId": "op-quote-1", "requestKey": "rk-1", "orderId": "ord-quote-1",
+            "bearerSecretId": "ref-only", "resource": "https://api.imd.fun/requests/ord-quote-1/submit",
+            "requesterScopeHash": "0x" + String(repeating: "11", count: 32),
+            "policyVersion": "v1", "validAfter": 0,
+            "review": [
+                "normalizedInputHash": "0x" + String(repeating: "cd", count: 32),
+                "payer": localAddr, "quoteId": "q-1",
+                "quoteHash": "0x" + String(repeating: "22", count: 32),
+                "action": "goal.start", "chainId": 1,
+                "tokenAddress": "0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7",
+                "amountAtomic": isW ? "1234567890000000000000000" : "4000000000000000000",
+                "payTo": imdCanonicalPayTo,
+                "expiresAt": mode == .worst ? 0 : UInt64(now.addingTimeInterval(600).timeIntervalSince1970),
+            ],
+            "reviewedPayloadHash": "0x" + String(repeating: "ee", count: 32),
+        ]) : nil
+        store.applyBreakUIFixture(
+            workersSnapshot: wSnap, activitySnapshot: aSnap,
+            watchlist: watchlist, walletSeatOwnership: ownership,
+            walletStatus: walletStatus, onChainStatus: onChain,
+            journalPolicy: policyDTO, orders: orders, proposals: proposals,
+            draftCheck: draftCheck, preflight: preflight, preparedQuote: quote,
+            capabilities: Self.decodeWork([
+                "publicReadsAllowed": true, "unknownServerActions": isW ? (1...12).map { "action.v\($0)@99" } : [],
+                "summary": "Jobs v1 · Goals v1",
+            ]),
+            retryAfter: mode == .worst ? now.addingTimeInterval(120) : nil
+        )
+        cache.imd = store
         return store
     }
 }

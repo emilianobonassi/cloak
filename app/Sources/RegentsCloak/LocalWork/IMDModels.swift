@@ -384,9 +384,81 @@ struct IMDJournalSnapshot: Codable, Equatable, Sendable {
     let hasUncertain: Bool
 }
 
+/// Verified Ethereum Mainnet IMD treasury recipient (`api.imd.fun/openapi.json`).
+let imdCanonicalPayTo = "0x4e0fA57bDe726079356537e2f34D671e9F41adbc"
+
+enum IMDWatchPortfolioState: Equatable, Sendable {
+    case empty
+    case walletsOnly(Int)
+    case seatsOnly(Int)
+    case both(wallets: Int, seats: Int)
+}
+
+enum IMDWalletSeatOwnership: Equatable, Sendable {
+    case unchecked
+    case noneOwned
+    case ownsSeats([UInt64])
+}
+
+enum IMDLocalAccountReadiness: Equatable, Sendable {
+    case corrupted(String)
+    case notCreated
+    case createdUnchecked
+    case contractUnsupported
+    case needsFunding(missingIMD: Bool, missingGas: Bool)
+    case needsSpendPolicy
+    case lockedByUncertainOrders(Int)
+    case unlimitedPermit2
+    case needsPermit2
+    case ready
+}
+
+/// Parses a single target or a batch of comma/semicolon/whitespace-separated external `0x`
+/// wallets and/or numeric `#seat` IDs (1..50 items). Returns `nil` if empty or any item is invalid.
+func imdParseWatchBatch(_ raw: String) -> [IMDRoute]? {
+    let tokens = raw
+        .split { $0 == "," || $0 == ";" || $0.isWhitespace }
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    guard !tokens.isEmpty, tokens.count <= 50 else { return nil }
+    var out: [IMDRoute] = []
+    for tok in tokens {
+        guard let route = IMDRoute.lookup(tok), route.isWatchTarget else { return nil }
+        if !out.contains(route) { out.append(route) }
+    }
+    return out
+}
+
+func imdCount(_ n: Int, _ singular: String, _ plural: String? = nil) -> String {
+    "\(n.formatted()) \(n == 1 ? singular : (plural ?? "\(singular)s"))"
+}
+
+/// Exact unsigned integer string comparison (zero Double coercion).
+func imdCompareAtomic(_ lhs: String, _ rhs: String) -> ComparisonResult {
+    let aRaw = lhs.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "0" })
+    let bRaw = rhs.trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "0" })
+    let a = aRaw.isEmpty ? "0" : String(aRaw)
+    let b = bRaw.isEmpty ? "0" : String(bRaw)
+    if a.count != b.count { return a.count < b.count ? .orderedAscending : .orderedDescending }
+    if a == b { return .orderedSame }
+    return a < b ? .orderedAscending : .orderedDescending
+}
+
+private func imdGroupWholeDigits(_ whole: String) -> String {
+    guard whole.count > 3 else { return whole }
+    var grouped = ""
+    let chars = Array(whole)
+    for (idx, ch) in chars.enumerated() {
+        let remaining = chars.count - idx
+        if idx > 0 && remaining % 3 == 0 { grouped.append(",") }
+        grouped.append(ch)
+    }
+    return grouped
+}
+
 /// Exact decimal string to atomic integer string converter (zero Double/f64 coercion).
 func imdDecimalToAtomicString(_ raw: String, decimals: Int = 18) -> String? {
-    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "")
     guard !t.isEmpty, !t.hasPrefix("-"), !t.hasPrefix("+") else { return nil }
     let parts = t.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
     guard parts.count <= 2 else { return nil }
@@ -404,23 +476,34 @@ func imdDecimalToAtomicString(_ raw: String, decimals: Int = 18) -> String? {
 }
 
 /// Exact atomic integer string to human-readable token display (zero Double/f64 coercion).
-func imdFormatAtomicDisplay(_ atomic: String, decimals: Int = 18, symbol: String = "IMD") -> String {
+func imdFormatAtomicDisplay(
+    _ atomic: String,
+    decimals: Int = 18,
+    symbol: String = "IMD",
+    grouped: Bool = true
+) -> String {
     let digits = atomic.trimmingCharacters(in: .whitespacesAndNewlines)
+    let suffix = symbol.isEmpty ? "" : " \(symbol)"
     guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else {
-        return "\(atomic) \(symbol)"
+        return "\(atomic)\(suffix)"
     }
-    if decimals == 0 { return "\(digits) \(symbol)" }
+    if decimals == 0 {
+        let clean = String(digits.drop(while: { $0 == "0" }))
+        let shown = clean.isEmpty ? "0" : (grouped ? imdGroupWholeDigits(clean) : clean)
+        return "\(shown)\(suffix)"
+    }
     let padded = digits.count <= decimals
         ? String(repeating: "0", count: decimals - digits.count + 1) + digits
         : digits
     let splitIdx = padded.index(padded.endIndex, offsetBy: -decimals)
     let whole = String(padded[..<splitIdx]).drop(while: { $0 == "0" })
-    let wholeStr = whole.isEmpty ? "0" : String(whole)
+    let wholeRaw = whole.isEmpty ? "0" : String(whole)
+    let wholeStr = grouped ? imdGroupWholeDigits(wholeRaw) : wholeRaw
     let fracRaw = String(padded[splitIdx...])
     let fracTrimmed = String(fracRaw.reversed().drop(while: { $0 == "0" }).reversed())
-    if fracTrimmed.isEmpty { return "\(wholeStr) \(symbol)" }
+    if fracTrimmed.isEmpty { return "\(wholeStr)\(suffix)" }
     let shownFrac = fracTrimmed.count > 6 ? String(fracTrimmed.prefix(6)) : fracTrimmed
-    return "\(wholeStr).\(shownFrac) \(symbol)"
+    return "\(wholeStr).\(shownFrac)\(suffix)"
 }
 
 private let imdISOFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
