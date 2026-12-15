@@ -1,15 +1,15 @@
 {
-  "version": "0.11.0",
+  "version": "0.11.1",
   "platforms": {
     "windows-x86_64-nsis": {
-      "url": "https://github.com/regents-ai/cloak/releases/download/windows-0.11.0-beta.1/Regents.Cloak_0.11.0_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUUFpaM3hsRGF1YUVlU0g1ZHNGSlJzZVhvRzFRZUZlcmVvK1pTeTM0NnFnYnA4SWZSaDlndG96dGY5bENGQS9KaHJzYnFFUzRQTHhBdkRKMjZFZjI2bk9YYmFwRGh3RFFRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTYwNzcxCWZpbGU6UmVnZW50cy5DbG9ha18wLjExLjBfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMTEuMAowR09mL3ZkVEt0V0Z6K2dZK0JWNkZDMERvdmphN0NwcVlMZW1qK2x5eUcwZFdMaGd6Q3lqbzFOUy84Zk1MaUJ4V3I5TnhZRXFORkNKd3RjaU5Bd3ZDUT09Cg==",
-      "sha256": "cf5a61a1d796e576ff4d7270f38f977b990a037a9a2d6ed7ededd2e05ea96f8b"
+      "url": "https://github.com/regents-ai/cloak/releases/download/windows-0.11.1/Regents.Cloak_0.11.1_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUUFpaM3hsRGF1YUFlZGdDSGdEczRBWkErTkxKOUlTYnlITHVjdHdIYjdHdEt0YVNVL2Y5bUY1OW9yd3EzZGcreUhza1ovWEJtdzY2RjU5R1B2K2pqNW9FZlpNZTh5clFFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzA1OTQ0CWZpbGU6UmVnZW50cy5DbG9ha18wLjExLjFfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMTEuMQo4bVlHWTA1RUFyNWp1T0M3TExFU0VLdXRybDd1QVJwK29KQ1NPbHpGZkxRSG1MVjR5ZitRN1dtMnNXTzh3bGhncnNMSEY1S21mUnVydUpzVWRWMktEdz09Cg==",
+      "sha256": "14f97c18d92954ed3858a68fe03738e484f4d82b4073bdf8e78c098a01531a61"
     },
     "windows-x86_64-msi": {
-      "url": "https://github.com/regents-ai/cloak/releases/download/windows-0.11.0-beta.1/Regents.Cloak_0.11.0_x64_en-US.msi",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUUFpaM3hsRGF1YU5KNkpwdmhieEVOOXhUb3RvYVE2OFRucGw5VDlyZmNUTkJ0VHZOSlFzejl3NmpNbmUzSkJiUEN6dTdGOTFLL0kvWDFuYUtmVE1YWEhMbG5BZFlIU1F3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MTYwNzcyCWZpbGU6UmVnZW50cy5DbG9ha18wLjExLjBfeDY0X2VuLVVTLm1zaQl2ZXJzaW9uOjAuMTEuMAorZEM2bGoyOFVIcGUvUHQxSm1JWUdYKzYya0NOTGc3b3YzeXJvR2U4eDdlbzFpelhPYnRqOUhNNW85blRtNjQ4STdXQ0JMd1ZCcXBnR2pGTmtWVnVBUT09Cg==",
-      "sha256": "9c3ad7ff8f6964b0af110707da68ce54b5efa2c0961a96af47faf464c495663c"
+      "url": "https://github.com/regents-ai/cloak/releases/download/windows-0.11.1/Regents.Cloak_0.11.1_x64_en-US.msi",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUUFpaM3hsRGF1YUJWVUY2b2dadzJ3UUU0bHBuVXBPMFJzTzJORTlKZEJFd2JHeEM5cEVmOU5QV0JMOXpadW9xNzgyazc2WER5STR6dkY5amI4VFRZSFQ5U1NaaFVLc1E0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MzA1OTQ1CWZpbGU6UmVnZW50cy5DbG9ha18wLjExLjFfeDY0X2VuLVVTLm1zaQl2ZXJzaW9uOjAuMTEuMQpZa0NCTGl6ek8ramt2NkdNR05TdFZ5WmNiQnBXQlo1ZWdMcWZ1KzZwTWpIUTl5WFpsYjZhRXBweFNVTHk1OXlPRTVIZENBcWhGOUVhV0RqVC8weUpBZz09Cg==",
+      "sha256": "cd25f8cd17bd08583a4a7be6c263bf02c24999918309afb36b9e8d6d4dba15f4"
     }
   }
 }
