@@ -787,6 +787,9 @@ impl CloakRuntime {
     pub fn snapshot(&self) -> AppStateSnapshot {
         let (cfg, core_spend) = (self.door_state.config(), self.door_state.spend_snapshot());
         let (level, wallet_terms_accepted, anon_funds_terms_accepted) = (FirewallLevel::detect(&cfg.firewall_snapshot), cfg.wallet_terms_accepted(), cfg.anon_funds_terms_accepted());
+        let (secret_backing, credentials_locked, credentials_locked_reason) = self.credentials.lock().ok()
+            .map(|g| (Some(g.secret_backing_status().into()), g.is_locked(), g.locked_reason().map(str::to_string)))
+            .unwrap_or((None, false, None));
         AppStateSnapshot {
             security_profile: cfg.security_profile(), firewall_level: level,
             firewall_custom_highlights: if level == FirewallLevel::Custom { FirewallLevel::custom_highlights(&cfg.firewall_snapshot) } else { Vec::new() },
@@ -815,7 +818,9 @@ impl CloakRuntime {
             chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, orbio_tor: cfg.orbio_tor,
             config_load_error: cfg.config_load_error,
             quarantined_config_path: cfg.quarantined_config_path.map(|p| p.to_string_lossy().into_owned()),
-            secret_backing: self.credentials.lock().ok().map(|g| g.secret_backing_status().into()),
+            secret_backing,
+            credentials_locked,
+            credentials_locked_reason,
         }
     }
 
@@ -838,11 +843,11 @@ impl CloakRuntime {
     }
 
     pub fn provider_credentials_status(&self) -> Result<ProviderCredentialsStatusDto, AppError> {
-        let (has_near_key, has_venice_key, has_surplus_key, mut configured_providers, provider_key_meta, has_og_wallet, secret_backing) = {
+        let (has_near_key, has_venice_key, has_surplus_key, mut configured_providers, provider_key_meta, has_og_wallet, secret_backing, credentials_locked, credentials_locked_reason) = {
             let g = lock_state(&self.credentials)?;
             let ids = g.configured_provider_ids();
             let meta = ids.iter().filter_map(|pid| g.provider_key_meta(pid).map(|m| (pid.clone(), m.clone()))).collect();
-            (g.has_near_key(), g.has_venice_key(), g.has_surplus_key(), ids, meta, g.wallet_address_for_kind(WalletKind::OpenGradient).is_some(), Some(g.secret_backing_status().into()))
+            (g.has_near_key(), g.has_venice_key(), g.has_surplus_key(), ids, meta, g.wallet_address_for_kind(WalletKind::OpenGradient).is_some(), Some(g.secret_backing_status().into()), g.is_locked(), g.locked_reason().map(str::to_string))
         };
         let og_st = opengradient::opengradient_service(self).suite_status(self.door_state.config().security_profile(), None);
         if !matches!(og_st.auth_kind, cloak_core::opengradient::OpenGradientAuthKind::None) && !configured_providers.iter().any(|p| p == "opengradient_private") {
@@ -862,6 +867,7 @@ impl CloakRuntime {
             near_sidecar_available: near_path.is_some(), near_sidecar_path: near_path.map(|p| p.to_string_lossy().into_owned()),
             sender_sidecar_available, tor_socks_available: tor_addr.is_some(), tor_socks_addr: tor_addr.map(|a| a.to_string()),
             active_local_server_url: cfg.local_server_url.or_else(|| self.managed_llama.base_url()), secret_backing,
+            credentials_locked, credentials_locked_reason,
         })
     }
 
@@ -1628,6 +1634,16 @@ fn update_cfg_and_emit(app: &AppHandle, runtime: &CloakRuntime, mutate: impl FnO
 
 tauri_rt_cmd!(get_app_state() -> AppStateSnapshot, |rt| Ok(rt.snapshot()));
 tauri_emit_cmd!(acknowledge_corrupt_config() -> AppStateSnapshot, |_app, rt| rt.update_and_save_cfg(|c| { c.acknowledge_corrupt_config(); }));
+#[tauri::command]
+async fn retry_unlock_credentials(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
+    let rt = Arc::clone(&runtime);
+    let res = tokio::task::spawn_blocking(move || {
+        lock_state(&rt.credentials)?.try_unlock().map_err(|e| AppError::Vault(e.to_string()))
+    })
+    .await?;
+    let snap = emit_snapshot(&app, &runtime);
+    res.map(|_| snap)
+}
 #[tauri::command] fn quit_app(app: AppHandle) { shutdown_app_resources(&app, true); app.exit(0); }
 
 async fn sync_model_share_policy(data_dir: &Path, cfg: &CloakConfig) {
@@ -4952,7 +4968,7 @@ pub fn run() {
             recipes::recipe_list, recipes::recipe_save, recipes::recipe_review, recipes::recipe_send, agent_tasks::start_agent_task, agent_tasks::stop_agent_task, agent_tasks::ran_agent_chats,
             library::library_ask_local, library::library_search, library::library_renewal, library::library_open_passage, library::library_export, library::library_restore,
             list_rag_folders, add_rag_folder, remove_rag_folder, reindex_rag_folder, search_rag, get_rag_index_size, clear_rag_index,
-            get_provider_credentials_status, set_near_api_key, verify_near_tee, verify_phala, set_venice_api_key, test_venice_connection, list_provider_models,
+            get_provider_credentials_status, retry_unlock_credentials, set_near_api_key, verify_near_tee, verify_phala, set_venice_api_key, test_venice_connection, list_provider_models,
             set_provider_api_key, list_provider_definitions, get_provider_privacy_taxonomy, start_openrouter_pkce,
             list_vault_wallets, create_local_wallet, export_cloakvault, inspect_cloakvault, import_cloakvault, get_wallet_balances, quote_chain_bridge, execute_chain_bridge, list_bridge_transfers, refresh_bridge_transfer_status,
             list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
@@ -5514,6 +5530,36 @@ mod tests {
         rt.door_state.update_config(|c| { c.set_security_profile(SecurityProfile::PrivateCloud); c.spend_policy.daily_limit_micro_usd = 10_000; });
         let req = ChatTurnRequest { turn_id: Uuid::new_v4(), chat_id: "c1".into(), route: DoorRoute::Venice, model: "llama".into(), prompt: "hi".into(), history: vec![], attachments: vec![], pays: Some(VenicePays::Wallet), wording: TurnWording::Original, reviewed: None, allow_scrub_and_send: false, allow_degraded_neural: false, use_rag: false, continued: false, local_server_url: None, omit_local_context: false };
         assert!(authorize_chat_spend(&rt, &rt.door_state.config(), &req, VenicePays::Wallet, 64).is_err());
+    }
+
+    #[test]
+    fn locked_credentials_are_exposed_in_snapshot_and_recover_via_try_unlock() {
+        let dir = TempDirGuard::new("locked-creds");
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        fs::create_dir_all(&data).unwrap();
+        let cred_path = data.join("credentials.enc");
+        {
+            let mut seeded = EncryptedCredentialStore::open(&cred_path, SecretStore::new(&data)).unwrap();
+            seeded.set_near_api_key(Some("near-unlock-test-key".into())).unwrap();
+            seeded.create_wallet(WalletKind::Venice, "Base USDC").unwrap();
+        }
+        let valid_sealed = fs::read(&cred_path).unwrap();
+        fs::write(&cred_path, b"corrupt-or-locked-at-startup").unwrap();
+
+        let rt = CloakRuntime::open_in_dir(data, home);
+        let snap = rt.snapshot();
+        let cred_status = rt.provider_credentials_status().unwrap();
+        assert!(snap.credentials_locked && snap.credentials_locked_reason.is_some());
+        assert!(cred_status.credentials_locked && cred_status.credentials_locked_reason.is_some());
+        assert!(!cred_status.has_near_key);
+
+        fs::write(&cred_path, &valid_sealed).unwrap();
+        assert!(rt.credentials.lock().unwrap().try_unlock().unwrap());
+        let recovered_snap = rt.snapshot();
+        let recovered_status = rt.provider_credentials_status().unwrap();
+        assert!(!recovered_snap.credentials_locked && recovered_snap.credentials_locked_reason.is_none());
+        assert!(!recovered_status.credentials_locked && recovered_status.has_near_key);
+        assert_eq!(rt.credentials.lock().unwrap().list_wallets().len(), 1);
     }
 
     #[test]

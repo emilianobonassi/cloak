@@ -61,3 +61,17 @@ test("formatBytesProgress displays truthful MB progress for sub-100 MB downloads
   assert.equal(formatBytesProgress(Math.round(1.5 * gib), Math.round(3.1 * gib)), "1.5 of 3.1 GB");
   assert.equal(formatBytesProgress(120 * mib, 400 * mib), "120 of 400 MB");
 });
+
+test("locked credential store surfaces Retry Unlock banner without internal jargon and Windows Hello cancels on timeout", () => {
+  const appSrc = readFileSync(fileURLToPath(new URL("../src/App.tsx", import.meta.url)), "utf8");
+  const ipcSrc = readFileSync(fileURLToPath(new URL("../src/lib/ipc.ts", import.meta.url)), "utf8");
+  const libSrc = readFileSync(fileURLToPath(new URL("../src-tauri/src/lib.rs", import.meta.url)), "utf8");
+  const fundsSrc = readFileSync(fileURLToPath(new URL("../src-tauri/src/funds.rs", import.meta.url)), "utf8");
+  assert.match(appSrc, /state\.credentialsLocked/);
+  assert.match(appSrc, /cloakIpc\.retryUnlockCredentials\(\)/);
+  assert.doesNotMatch(appSrc, /fail[- ]?closed/i);
+  assert.match(ipcSrc, /retryUnlockCredentials:\s*r0<T\.AppStateSnapshot>\(\)/);
+  assert.match(libSrc, /async fn retry_unlock_credentials\(/);
+  assert.match(fundsSrc, /CancelHelloOnDrop/);
+  assert.match(fundsSrc, /op\.Cancel\(\)/);
+});

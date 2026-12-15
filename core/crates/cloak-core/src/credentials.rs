@@ -184,17 +184,20 @@ impl EncryptedCredentialStore {
         Self::open(Self::default_path(), SecretStore::default_store())
     }
 
+    fn load_payload(path: &Path, secret_store: &SecretStore) -> Result<PersistedCredentials, CredentialError> {
+        if !path.exists() {
+            return Ok(PersistedCredentials::default());
+        }
+        let mut plain = secret_store.unprotect(&fs::read(path)?, CREDENTIALS_ENTROPY)?;
+        let decoded = serde_json::from_slice::<PersistedCredentials>(&plain);
+        plain.zeroize();
+        decoded.map_err(|e| CredentialError::CorruptedStore(e.to_string()))
+    }
+
     /// Opens or initializes an encrypted credential store at `path` (fails closed on corrupt store).
     pub fn open(path: impl Into<PathBuf>, secret_store: SecretStore) -> Result<Self, CredentialError> {
         let path = path.into();
-        let payload = if path.exists() {
-            let mut plain = secret_store.unprotect(&fs::read(&path)?, CREDENTIALS_ENTROPY)?;
-            let decoded = serde_json::from_slice::<PersistedCredentials>(&plain);
-            plain.zeroize();
-            decoded.map_err(|e| CredentialError::CorruptedStore(e.to_string()))?
-        } else {
-            PersistedCredentials::default()
-        };
+        let payload = Self::load_payload(&path, &secret_store)?;
         Ok(Self { path, secret_store, payload, locked_reason: None })
     }
 
@@ -211,6 +214,26 @@ impl EncryptedCredentialStore {
 
     pub fn is_locked(&self) -> bool { self.locked_reason.is_some() }
     pub fn locked_reason(&self) -> Option<&str> { self.locked_reason.as_deref() }
+
+    /// Retries unlocking a locked store from `self.path` using the existing `SecretStore` without restarting Cloak.
+    /// Returns `Ok(true)` when a locked store transitions to unlocked, `Ok(false)` when already unlocked,
+    /// or `Err` while staying locked and preserving `credentials.enc` untouched.
+    pub fn try_unlock(&mut self) -> Result<bool, CredentialError> {
+        if !self.is_locked() {
+            return Ok(false);
+        }
+        match Self::load_payload(&self.path, &self.secret_store) {
+            Ok(payload) => {
+                self.payload = payload;
+                self.locked_reason = None;
+                Ok(true)
+            }
+            Err(err) => {
+                self.locked_reason = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
 
     fn ensure_unlocked(&self) -> Result<(), CredentialError> {
         if let Some(reason) = &self.locked_reason {
@@ -534,5 +557,37 @@ mod tests {
         assert!(locked.set_provider_api_key("venice", Some("venice-key".into())).is_err());
         assert!(locked.export_cloakvault_with_rounds("pw", &dir.path().join("out.cloakvault"), 100_000).is_err());
         assert_eq!(fs::read(&cred_path).unwrap(), b"corrupt-or-unreadable-vault-bytes");
+    }
+
+    #[test]
+    fn locked_store_recovers_wallets_and_keys_on_try_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred_path = dir.path().join("credentials.enc");
+        let mut live = EncryptedCredentialStore::open(&cred_path, SecretStore::with_local_key_file(dir.path())).unwrap();
+        live.set_near_api_key(Some("near-recovered-key-42".into())).unwrap();
+        let created = live.create_wallet(WalletKind::Venice, "Base USDC").unwrap();
+        drop(live);
+
+        let sealed_backup = fs::read(&cred_path).unwrap();
+        fs::write(&cred_path, b"temporarily-unreadable-keyring-state").unwrap();
+
+        let mut store = EncryptedCredentialStore::open_locked(
+            &cred_path,
+            SecretStore::with_local_key_file(dir.path()),
+            "keyring locked",
+        );
+        assert!(store.is_locked());
+        assert!(store.try_unlock().is_err());
+        assert!(store.is_locked());
+        assert!(store.list_wallets().is_empty());
+
+        fs::write(&cred_path, &sealed_backup).unwrap();
+        assert!(store.try_unlock().unwrap());
+        assert!(!store.is_locked());
+        assert_eq!(store.locked_reason(), None);
+        assert_eq!(store.near_api_key(), Some("near-recovered-key-42"));
+        assert_eq!(store.list_wallets().len(), 1);
+        assert_eq!(store.list_wallets()[0].address, created.address);
+        assert!(!store.try_unlock().unwrap());
     }
 }
