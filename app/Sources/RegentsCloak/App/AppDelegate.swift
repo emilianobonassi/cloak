@@ -843,7 +843,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try await compatDoorHTTPWithEvidence(route: route, suffix: suffix, method: method, body: body, fromDoor: fromDoor).data
     }
 
-    nonisolated static func compatDoorHTTPWithEvidence(route: Door.MacRoute, suffix: String, method: String, body: Data?, fromDoor: Bool = false) async throws -> (data: Data, evidenceNote: String?) {
+    nonisolated static func compatDoorHTTPWithEvidence(
+        route: Door.MacRoute,
+        suffix: String,
+        method: String,
+        body: Data?,
+        fromDoor: Bool = false,
+        onBeforeNetworkSend: (@Sendable () -> Void)? = nil
+    ) async throws -> (data: Data, evidenceNote: String?) {
         struct PreflightState: Sendable {
             let dataDir: String
             let securityProfile: SecurityProfile
@@ -1008,6 +1015,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             securityProfileRaw: pre.profile
         )
         defer { if prepared.ownsSession { prepared.session.finishTasksAndInvalidate() } }
+        onBeforeNetworkSend?()
         let (data, resp): (Data, URLResponse)
         do {
             (data, resp) = try await prepared.session.data(for: prepared.request)
@@ -1038,6 +1046,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         route: Door.MacRoute,
         suffix: String,
         body: Data,
+        onBeforeNetworkSend: (@Sendable () -> Void)? = nil,
         onLine: @Sendable (String) async -> Void
     ) async throws {
         let pre = await MainActor.run {
@@ -1064,6 +1073,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             throw CompatStreamFailure(failure: f, retryAfterSecs: nil)
         }
         defer { if prepared.ownsSession { prepared.session.invalidateAndCancel() } }
+        onBeforeNetworkSend?()
         let (bytes, resp): (URLSession.AsyncBytes, URLResponse)
         do {
             (bytes, resp) = try await prepared.session.bytes(for: prepared.request)

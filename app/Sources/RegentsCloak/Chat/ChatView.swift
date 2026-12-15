@@ -151,9 +151,7 @@ private struct ChatDetailPane: View {
         switch kind {
         case .llama: AppDelegate.current?.openLocalModels(returnTo: returnTo); case .near: AppDelegate.current?.showPrivateCloudSettings(.near, returnTo: returnTo)
         case .token:
-            if chat.usesVenice(for: activeConversation) { AppDelegate.current?.showPrivateCloudSettings(.venice, returnTo: returnTo) }
-            else if chat.usesSurplus(for: activeConversation) { AppDelegate.current?.showPrivateCloudSettings(.surplus, returnTo: returnTo) }
-            else { AppDelegate.current?.showPrivateCloudSettings(.boundless, returnTo: returnTo) }
+            AppDelegate.current?.showPrivateCloudSettings(chat.activePayProvider(for: activeConversation).cloudTab, returnTo: returnTo)
         case .v: AppDelegate.current?.showPrivateCloudSettings(.zkapi, returnTo: returnTo)
         }
     }

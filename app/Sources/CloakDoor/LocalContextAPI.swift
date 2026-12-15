@@ -709,6 +709,7 @@ enum LocalContextAPI {
                     "name": name, "arguments": args, "profile": snapshot.securityProfile,
                     "hasApiKey": snapshot.pearlHasAPIKey, "isRemoteLease": isRemote,
                     "offlineSessionEnforced": snapshot.offlineSessionEnforced,
+                    "torRunning": (snapshot.taskmarketTorSocketProvider?() ?? "").isEmpty == false,
                 ]
                 if let dir = snapshot.pearlDataDir ?? snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
                 return payload
@@ -720,6 +721,8 @@ enum LocalContextAPI {
                 case "pearl_not_configured", "pearl_unauthorized": 401
                 case "pearl_credit_exhausted", "pearl_spend_cap_exceeded": 402
                 case "pearl_model_not_found": 404
+                case "pearl_concurrency_limit", "pearl_rate_limited": 429
+                case "pearl_tor_required": 503
                 default: 400
                 }
             }

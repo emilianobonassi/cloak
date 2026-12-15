@@ -9,7 +9,7 @@ import {
 import { Disclosure, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
 import { IntegrationLogo } from "../components/ProviderLogos";
-import { AlertBanner, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
+import { AlertBanner, SectionCard, SubtlePanel, ToggleRow } from "../components/primitives";
 
 type PearlResidency = "global" | "enterpriseEu" | "enterpriseCustom";
 type PearlStorePrompts = "unknownUserDeclared" | "declaredOff" | "declaredOn";
@@ -71,6 +71,12 @@ interface PearlSnapshotDto {
   latencyMs?: number;
   stale?: boolean;
   staleReason?: string;
+  readiness?: {
+    state: string;
+    readyForInference: boolean;
+    summary: string;
+    nextStep: string;
+  };
 }
 
 interface PearlValidationResult {
@@ -134,8 +140,11 @@ export function PearlView({
 }) {
   const [snap, setSnap] = useState<PearlSnapshotDto | null>(null);
   const [keyDraft, setKeyDraft] = useState("");
+  const [replacingKey, setReplacingKey] = useState(false);
   const [residencyDraft, setResidencyDraft] = useState<PearlResidency>("global");
   const [customUrlDraft, setCustomUrlDraft] = useState("");
+  const keyInputRef = useRef<HTMLInputElement | null>(null);
+  const dailyCapInputRef = useRef<HTMLInputElement | null>(null);
   const refreshGenRef = useRef(0);
   const snapshotSeqRef = useRef(0);
   const editingCustomRef = useRef(false);
@@ -143,14 +152,20 @@ export function PearlView({
   const utcDayRef = useRef(new Date().toISOString().slice(0, 10));
   const [searchQuery, setSearchQuery] = useState("");
   const [capFilter, setCapFilter] = useState<PearlCapability | null>(null);
-  const [modelLimit, setModelLimit] = useState(50);
-  const [receiptLimit, setReceiptLimit] = useState(25);
+  const [approvalQuery, setApprovalQuery] = useState("");
+  const [receiptQuery, setReceiptQuery] = useState("");
   const [candidateDraft, setCandidateDraft] = useState('{"summary": "Ready", "confidence": 0.92}');
   const [schemaDraft, setSchemaDraft] = useState('{"type":"object","required":["summary","confidence"],"properties":{"summary":{"type":"string","minLength":1},"confidence":{"type":"number","minimum":0,"maximum":1}},"additionalProperties":false}');
   const [validation, setValidation] = useState<PearlValidationResult | null>(null);
   const [toolNameDraft, setToolNameDraft] = useState("write_file");
   const [toolArgsDraft, setToolArgsDraft] = useState('{"path":"notes.md","content":"Draft output"}');
   const [approvals, setApprovals] = useState<PearlToolItem[]>([]);
+  const approvalsRef = useRef<PearlToolItem[]>([]);
+  const updateApprovals = useCallback((updater: (prev: PearlToolItem[]) => PearlToolItem[]) => {
+    const next = updater(approvalsRef.current);
+    approvalsRef.current = next;
+    setApprovals(next);
+  }, []);
   const [dailyCapDraft, setDailyCapDraft] = useState("25.00");
   const [perReqCapDraft, setPerReqCapDraft] = useState("2.00");
   const [concurrencyDraft, setConcurrencyDraft] = useState(4);
@@ -306,13 +321,23 @@ export function PearlView({
       reason: gate.decision.reason ?? `Classified as ${RISK_LABELS[gate.riskTier]}.`,
       status,
     };
-    setApprovals((prev) => [item, ...prev].slice(0, 50));
+    updateApprovals((prev) => [item, ...prev].slice(0, 50));
   });
 
   const approveToolAct = useAsyncAction(async (item: PearlToolItem) => {
-    setError(null); setNotice(null);
-    await cloakIpc.pearlAction("approve_tool_call", { toolName: item.toolName, riskLabel: RISK_LABELS[item.riskTier] });
-    setApprovals((prev) => prev.map((x) => (x.id === item.id ? { ...x, status: "approved" } : x)));
+    setError(null);
+    setNotice(null);
+    await cloakIpc.pearlAction("approve_tool_call", {
+      toolName: item.toolName,
+      riskLabel: RISK_LABELS[item.riskTier],
+    });
+    const stillPending = approvalsRef.current.some(
+      (x) => x.id === item.id && x.status === "pendingApproval",
+    );
+    if (!stillPending) return;
+    updateApprovals((prev) =>
+      prev.map((x) => (x.id === item.id && x.status === "pendingApproval" ? { ...x, status: "approved" } : x)),
+    );
     setNotice(`Approved '${item.toolName}' after ${ownerAuthName} verification.`);
   });
 
@@ -362,9 +387,27 @@ export function PearlView({
       && (capFilter === null || m.capabilities.includes(capFilter)),
     );
   }, [models, searchQuery, capFilter]);
-  const visibleModels = filteredModels.slice(0, modelLimit);
+  const filteredApprovals = useMemo(() => {
+    const q = approvalQuery.trim().toLowerCase();
+    if (!q) return approvals;
+    return approvals.filter((item) =>
+      item.toolName.toLowerCase().includes(q)
+      || item.reason.toLowerCase().includes(q)
+      || RISK_LABELS[item.riskTier].toLowerCase().includes(q)
+      || item.canonicalArgsJson.toLowerCase().includes(q),
+    );
+  }, [approvals, approvalQuery]);
   const receipts = snap?.state.recentReceipts ?? [];
-  const visibleReceipts = receipts.slice(0, receiptLimit);
+  const filteredReceipts = useMemo(() => {
+    const q = receiptQuery.trim().toLowerCase();
+    if (!q) return receipts;
+    return receipts.filter((r) =>
+      r.modelId.toLowerCase().includes(q)
+      || r.endpointHost.toLowerCase().includes(q)
+      || r.status.toLowerCase().includes(q)
+      || r.redactedSummary.toLowerCase().includes(q),
+    );
+  }, [receipts, receiptQuery]);
   const activeResidency = profile?.residency ?? "global";
   const activeEndpoint = activeResidency === "enterpriseCustom"
     ? (profile?.customBaseUrl || "Not configured")
@@ -375,6 +418,204 @@ export function PearlView({
   const cap = profile?.dailySpendCapMicroUsd ?? 25_000_000;
   const progressPct = cap > 0 ? Math.min(100, Math.round((spent / cap) * 100)) : 0;
   const activeErr = error || loadAct.error || saveKeyAct.error || saveProfileAct.error || refreshModelsAct.error || validateAct.error || gateAct.error || approveToolAct.error || wireAct.error || clearReceiptsAct.error;
+  const err401 = Boolean(activeErr && /\[pearl_unauthorized\]|401/i.test(activeErr));
+  const err402 = Boolean(activeErr && /\[pearl_credit_exhausted\]|402/i.test(activeErr));
+  const errResidency = Boolean(activeErr && /\[pearl_residency_mismatch\]/i.test(activeErr));
+  const rState =
+    snap?.readiness?.state
+    ?? (!allowed
+      ? (offline ? "offline_blocked" : "profile_blocked")
+      : !snap?.hasApiKey
+        ? "api_key_missing"
+        : models.length === 0
+          ? "catalog_empty"
+          : "ready");
+  const focusKeyInput = () => {
+    setReplacingKey(true);
+    setTimeout(() => keyInputRef.current?.focus(), 0);
+  };
+  const guideBanner = (() => {
+    if (offline) {
+      return {
+        title: "Strict Offline Session is active",
+        body:
+          "Pearl cloud requests are paused until you end the offline session. "
+          + "Local JSON validation and tool-call gate checks still work offline.",
+        actions: (
+          <button type="button" onClick={onOpenGeneral} className="cloak-btn-secondary">
+            Preferences…
+          </button>
+        ),
+      };
+    }
+    if (state.securityProfile !== "privateCloud") {
+      return {
+        title: "Pearl requires Cloud allowed",
+        body: "Pearl uses a persistent account API key and is blocked under your current Security Profile.",
+        actions: (
+          <button type="button" onClick={onOpenGeneral} className="cloak-btn-secondary">
+            Connections…
+          </button>
+        ),
+      };
+    }
+    if (!snap?.hasApiKey) {
+      return {
+        title: "Connect your Pearl account",
+        body:
+          "1. Create an account & API key at platform.pearlresearch.ai "
+          + "(prepaid USD credits, no crypto wallet). 2. Paste your sk-prl-infapi-… key below.",
+        actions: (
+          <div className="flex flex-wrap gap-2">
+            <OutsideLink
+              href={PEARL_DASHBOARD_URL}
+              label="Get Pearl Key"
+              name="Create a Pearl account and API key"
+            />
+            <button type="button" onClick={focusKeyInput} className="cloak-btn-primary">
+              Enter Key
+            </button>
+          </div>
+        ),
+      };
+    }
+    if (err401) {
+      return {
+        title: "Pearl rejected your API key (HTTP 401)",
+        body: "Replace your saved key below or create a fresh API key at platform.pearlresearch.ai.",
+        actions: (
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={focusKeyInput} className="cloak-btn-primary">
+              Replace Key
+            </button>
+            <OutsideLink
+              href={PEARL_DASHBOARD_URL}
+              label="Pearl Keys"
+              name="Open Pearl API keys"
+            />
+          </div>
+        ),
+      };
+    }
+    if (err402) {
+      return {
+        title: "Pearl prepaid credits exhausted (HTTP 402)",
+        body: "Top up USD credits at platform.pearlresearch.ai, then click Re-test /models.",
+        actions: (
+          <div className="flex flex-wrap gap-2">
+            <OutsideLink
+              href={PEARL_DASHBOARD_URL}
+              label="Top Up Credits"
+              name="Top up Pearl USD credits"
+            />
+            <button
+              type="button"
+              disabled={refreshModelsAct.busy}
+              onClick={() => void refreshModelsAct.run()}
+              className="cloak-btn-primary"
+            >
+              Re-test /models
+            </button>
+          </div>
+        ),
+      };
+    }
+    if (rState === "residency_invalid" || errResidency) {
+      return {
+        title: "Enterprise Custom URL needs a valid HTTPS endpoint",
+        body:
+          snap?.readiness?.nextStep
+          ?? "Enter a valid public HTTPS base URL below or switch back to Global residency.",
+        actions: (
+          <button
+            type="button"
+            disabled={saveProfileAct.busy}
+            onClick={() => handleResidencyChange("global")}
+            className="cloak-btn-primary"
+          >
+            Use Global
+          </button>
+        ),
+      };
+    }
+    if (profile?.viaTor && !torRunning) {
+      return {
+        title: "Tor is stopped",
+        body:
+          "Pearl is configured to route through Tor and pauses requests "
+          + "instead of falling back to direct HTTPS silently.",
+        actions: (
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={onStartTor} className="cloak-btn-primary">
+              Start Tor
+            </button>
+            <button
+              type="button"
+              disabled={saveProfileAct.busy}
+              onClick={() => void saveProfileAct.run({ viaTor: false })}
+              className="cloak-btn-secondary"
+            >
+              Use Direct HTTPS
+            </button>
+          </div>
+        ),
+      };
+    }
+    if (rState === "catalog_empty") {
+      return {
+        title: "Load Pearl’s live model catalog",
+        body: "Your key is saved. Fetch GET /models to list the live models available on your endpoint.",
+        actions: (
+          <button
+            type="button"
+            disabled={refreshModelsAct.busy}
+            onClick={() => void refreshModelsAct.run()}
+            className="cloak-btn-primary"
+          >
+            Refresh Models
+          </button>
+        ),
+      };
+    }
+    if (rState === "model_unselected" || rState === "model_not_in_catalog") {
+      return {
+        title:
+          rState === "model_not_in_catalog"
+            ? "Selected model is unavailable"
+            : "Select a Pearl model below",
+        body:
+          snap?.readiness?.nextStep
+          ?? "Choose an available model from the live catalog below (zero silent fallback).",
+      };
+    }
+    if (rState === "spend_cap_reached") {
+      return {
+        title: "Local daily spend cap reached",
+        body:
+          snap?.readiness?.nextStep
+          ?? "Raise your local Daily Cap below or wait for the UTC midnight reset.",
+        actions: (
+          <button
+            type="button"
+            onClick={() => dailyCapInputRef.current?.focus()}
+            className="cloak-btn-secondary"
+          >
+            Adjust Daily Cap
+          </button>
+        ),
+      };
+    }
+    return null;
+  })();
+  const statusPillLabel = !allowed
+    ? "Paused"
+    : err401
+      ? "Auth error (401)"
+      : err402
+        ? "Credit exhausted (402)"
+        : snap?.hasApiKey
+          ? (models.length > 0 ? `${models.length} models` : "Key saved")
+          : "Not configured";
 
   return (
     <div className="space-y-4 select-text">
@@ -383,8 +624,8 @@ export function PearlView({
         subtitle={`${STORE_PROMPTS_META[activePosture].honesty} · Endpoint: ${activeEndpoint}`}
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <StatusPill tone={snap?.hasApiKey && allowed ? "green" : "neutral"}>
-              {!allowed ? "Paused" : snap?.hasApiKey ? (models.length > 0 ? `${models.length} models` : "Key saved") : "Not configured"}
+            <StatusPill tone={err401 || err402 ? "red" : snap?.hasApiKey && allowed && models.length > 0 ? "green" : "neutral"}>
+              {statusPillLabel}
             </StatusPill>
             <OutsideLink href={PEARL_DASHBOARD_URL} label="Top Up Credits" name="Open Pearl Research dashboard to top up USD credits" />
             <button
@@ -399,21 +640,7 @@ export function PearlView({
           </div>
         }
       >
-        {offline ? (
-          <AlertBanner tone="warn" title="Strict Offline Session is active" actions={<button type="button" onClick={onOpenGeneral} className="cloak-btn-secondary">Preferences…</button>}>
-            Pearl cloud requests are paused until you end the offline session. Local JSON validation and tool-call gate checks still work offline.
-          </AlertBanner>
-        ) : state.securityProfile !== "privateCloud" ? (
-          <AlertBanner tone="warn" title="Pearl requires Cloud allowed" actions={<button type="button" onClick={onOpenGeneral} className="cloak-btn-secondary">Connections…</button>}>
-            Pearl uses a persistent account API key and is blocked under your current Security Profile.
-          </AlertBanner>
-        ) : null}
-
-        {profile?.viaTor && !torRunning && (
-          <AlertBanner tone="warn" title="Tor is stopped" actions={<button type="button" onClick={onStartTor} className="cloak-btn-primary">Start Tor</button>}>
-            Pearl is configured to route through Tor and will not fall back to direct HTTPS while Tor is stopped.
-          </AlertBanner>
-        )}
+        {guideBanner && <AlertBanner tone="warn" title={guideBanner.title} actions={guideBanner.actions}>{guideBanner.body}</AlertBanner>}
 
         {snap?.state.quarantinedCorruptPath && (
           <AlertBanner tone="warn" title="Corrupt Pearl state file quarantined">
@@ -429,14 +656,16 @@ export function PearlView({
               <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold"><KeyRound aria-hidden="true" className="h-3.5 w-3.5" />Pearl API Key</span>
               <span className="text-[11.5px] text-sec">{snap?.hasApiKey ? "Saved in vault" : "Not saved"}</span>
             </div>
-            {snap?.hasApiKey && keyDraft === "" ? (
+            {snap?.hasApiKey && !replacingKey && keyDraft === "" ? (
               <div className="flex flex-wrap items-center gap-2">
                 <button type="button" disabled={!allowed || refreshModelsAct.busy || (Boolean(profile?.viaTor) && !torRunning)} onClick={() => void refreshModelsAct.run()} className="cloak-btn-secondary">Test /models</button>
+                <button type="button" disabled={saveKeyAct.busy} onClick={focusKeyInput} className="cloak-btn-secondary">Replace</button>
                 <button type="button" disabled={saveKeyAct.busy} onClick={() => void saveKeyAct.run(null)} className="cloak-btn-secondary text-warn">Remove Key</button>
               </div>
             ) : (
               <div className="flex flex-wrap items-center gap-2">
                 <input
+                  ref={keyInputRef}
                   type="password"
                   aria-label="Pearl API key"
                   value={keyDraft}
@@ -444,7 +673,29 @@ export function PearlView({
                   placeholder="sk-prl-infapi-…"
                   className="cloak-input min-w-[180px] flex-1 font-mono-cloak text-[12px]"
                 />
-                <button type="button" disabled={saveKeyAct.busy || keyDraft.trim() === ""} onClick={() => void saveKeyAct.run(keyDraft.trim())} className="cloak-btn-primary">Save Key</button>
+                <button
+                  type="button"
+                  disabled={saveKeyAct.busy || keyDraft.trim() === ""}
+                  onClick={() => {
+                    setReplacingKey(false);
+                    void saveKeyAct.run(keyDraft.trim());
+                  }}
+                  className="cloak-btn-primary"
+                >
+                  Save Key
+                </button>
+                {replacingKey && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReplacingKey(false);
+                      setKeyDraft("");
+                    }}
+                    className="cloak-btn-secondary"
+                  >
+                    Cancel
+                  </button>
+                )}
               </div>
             )}
             <p className="text-[11.5px] text-muted">Prepaid USD credits via Stripe at platform.pearlresearch.ai (hard HTTP 402 stop; zero crypto wallet).</p>
@@ -522,7 +773,11 @@ export function PearlView({
             placeholder="Filter live /models catalog…"
             className="cloak-input min-w-[200px] flex-1 text-[12.5px]"
           />
-          <span className="text-[12px] text-sec tabular-nums">Showing {visibleModels.length} of {filteredModels.length}</span>
+          <span className="text-[12px] text-sec tabular-nums">
+            {filteredModels.length === models.length
+              ? `${models.length} ${models.length === 1 ? "model" : "models"}`
+              : `${filteredModels.length} of ${models.length}`}
+          </span>
         </div>
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter models by capability">
           {CAP_FILTERS.map(([capKey, label]) => {
@@ -542,15 +797,36 @@ export function PearlView({
         </div>
         {models.length === 0 ? (
           <p className="text-[12.5px] text-sec">No models cached yet. Save a Pearl API key and select Refresh Models to load the live catalog.</p>
-        ) : visibleModels.length === 0 ? (
-          <p className="text-[12.5px] text-sec">No models match “{searchQuery}”.</p>
+        ) : filteredModels.length === 0 ? (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[12.5px] text-sec">
+              {searchQuery.trim() !== "" && capFilter !== null ? "No models match the active filters."
+                : capFilter !== null ? `No models advertise ${CAP_FILTERS.find(([k]) => k === capFilter)?.[1] ?? capFilter}.`
+                  : `No models match “${searchQuery.trim()}”.`}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery("");
+                setCapFilter(null);
+              }}
+              className="cloak-btn-secondary"
+            >
+              Clear filters
+            </button>
+          </div>
         ) : (
-          <div className="space-y-2">
-            {visibleModels.map((m) => {
+          <div className={filteredModels.length > 5 ? "max-h-[340px] space-y-2 overflow-y-auto pr-1" : "space-y-2"}>
+            {filteredModels.map((m) => {
               const selected = profile?.selectedModelId === m.id;
               const meta = [formatPricing(m.inputUsdPerMtok, m.outputUsdPerMtok), formatCtx(m.contextWindow), m.quantization, ...m.capabilities].filter(Boolean).join(" · ");
+              const rowClass = [
+                "flex flex-wrap items-center justify-between gap-2",
+                "[content-visibility:auto] [contain-intrinsic-size:58px]",
+                selected ? "border-[var(--accent)]" : "",
+              ].join(" ");
               return (
-                <SubtlePanel key={m.id} className={`flex flex-wrap items-center justify-between gap-2 ${selected ? "border-[var(--accent)]" : ""}`}>
+                <SubtlePanel key={m.id} className={rowClass}>
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="truncate font-mono-cloak text-[12.5px] font-semibold" title={m.id}>{m.id}</div>
                     <div className="text-[11.5px] text-sec tabular-nums [overflow-wrap:anywhere]">{meta}</div>
@@ -566,7 +842,6 @@ export function PearlView({
                 </SubtlePanel>
               );
             })}
-            <ShowMoreFooter shown={visibleModels.length} total={filteredModels.length} step={50} onMore={() => setModelLimit((n) => n + 50)} />
           </div>
         )}
       </SectionCard>
@@ -610,24 +885,77 @@ export function PearlView({
             <p className="text-[12px] text-sec">Read-only calls auto-allow; secret-bearing arguments are blocked automatically; mutating and high-risk calls require {ownerAuthName} approval.</p>
           ) : (
             <div className="space-y-2">
-              {approvals.map((item) => (
-                <SubtlePanel key={item.id} className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                    <span className="font-mono-cloak font-semibold">{item.toolName}</span>
-                    <span className="text-sec">{RISK_LABELS[item.riskTier]} · {item.status === "pendingApproval" ? "Needs approval" : item.status === "approved" ? "Approved" : item.status === "blocked" ? "Blocked" : "Denied"}</span>
-                  </div>
-                  <p className="text-[12px] text-sec">{item.reason}</p>
-                  <pre className="max-h-24 overflow-auto rounded-[6px] bg-card p-2 font-mono-cloak text-[11px]">{item.canonicalArgsJson}</pre>
-                  {item.status === "pendingApproval" && (
-                    <div className="flex flex-wrap gap-2">
-                      <button type="button" disabled={approveToolAct.busy} onClick={() => void approveToolAct.run(item)} className="cloak-btn-primary inline-flex items-center gap-1.5">
-                        <Lock aria-hidden="true" className="h-3.5 w-3.5" />Approve ({ownerAuthName})
-                      </button>
-                      <button type="button" onClick={() => setApprovals((p) => p.map((x) => (x.id === item.id ? { ...x, status: "denied" } : x)))} className="cloak-btn-secondary">Deny</button>
-                    </div>
-                  )}
-                </SubtlePanel>
-              ))}
+              {approvals.length > 5 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="search"
+                    aria-label="Filter tool approvals"
+                    value={approvalQuery}
+                    onChange={(e) => setApprovalQuery(e.target.value)}
+                    placeholder="Filter queued approvals…"
+                    className="cloak-input min-w-[200px] flex-1 text-[12px]"
+                  />
+                  <span className="text-[12px] text-sec tabular-nums">{filteredApprovals.length} of {approvals.length}</span>
+                </div>
+              )}
+              {filteredApprovals.length === 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[12px] text-sec">No tool approvals match “{approvalQuery.trim()}”.</p>
+                  <button type="button" onClick={() => setApprovalQuery("")} className="cloak-btn-secondary">Clear filter</button>
+                </div>
+              ) : (
+                <div className={filteredApprovals.length > 5 ? "max-h-[360px] space-y-2 overflow-y-auto pr-1" : "space-y-2"}>
+                  {filteredApprovals.map((item) => {
+                    const statusLabel = item.status === "pendingApproval"
+                      ? "Needs approval"
+                      : item.status === "approved"
+                        ? "Approved"
+                        : item.status === "blocked"
+                          ? "Blocked"
+                          : "Denied";
+                    return (
+                      <SubtlePanel
+                        key={item.id}
+                        className="space-y-1.5 [content-visibility:auto] [contain-intrinsic-size:120px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                          <span className="font-mono-cloak font-semibold">{item.toolName}</span>
+                          <span className="text-sec">
+                            {RISK_LABELS[item.riskTier]} · {statusLabel}
+                          </span>
+                        </div>
+                        <p className="text-[12px] text-sec">{item.reason}</p>
+                        <pre className="max-h-24 overflow-auto rounded-[6px] bg-card p-2 font-mono-cloak text-[11px]">
+                          {item.canonicalArgsJson}
+                        </pre>
+                        {item.status === "pendingApproval" && (
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={approveToolAct.busy}
+                              onClick={() => void approveToolAct.run(item)}
+                              className="cloak-btn-primary inline-flex items-center gap-1.5"
+                            >
+                              <Lock aria-hidden="true" className="h-3.5 w-3.5" />Approve ({ownerAuthName})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateApprovals((p) =>
+                                  p.map((x) => (x.id === item.id ? { ...x, status: "denied" } : x)),
+                                )
+                              }
+                              className="cloak-btn-secondary"
+                            >
+                              Deny
+                            </button>
+                          </div>
+                        )}
+                      </SubtlePanel>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -667,18 +995,39 @@ export function PearlView({
           <div className="flex items-center justify-between text-[12.5px]">
             <span className="font-medium">Estimated Today</span>
             <span className="font-mono-cloak tabular-nums">
-              {formatMicroUsd(spent)} / {formatMicroUsd(cap)}
+              {cap === 0 ? `${formatMicroUsd(spent)} spent today · No local cap` : `${formatMicroUsd(spent)} / ${formatMicroUsd(cap)}`}
               {inFlightReserved > 0 ? ` (incl. ${formatMicroUsd(inFlightReserved)} in-flight)` : ""}
             </span>
           </div>
-          <div className="h-2 w-full overflow-hidden rounded-full bg-subtle" role="progressbar" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100} aria-label="Estimated daily Pearl spend">
-            <div className={`h-full transition-all ${progressPct >= 80 ? "bg-warn" : "bg-[var(--accent)]"}`} style={{ width: `${progressPct}%` }} />
-          </div>
+          {cap > 0 && (
+            <div
+              className="h-2 w-full overflow-hidden rounded-full bg-subtle"
+              role="progressbar"
+              aria-valuenow={progressPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-label="Estimated daily Pearl spend"
+            >
+              <div
+                className={`h-full transition-all ${progressPct >= 80 ? "bg-warn" : "bg-[var(--accent)]"}`}
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          )}
         </div>
         <div className="flex flex-wrap items-end gap-2.5">
           <label className="space-y-1 text-[12px]">
             <span className="block text-sec">Daily Cap ($)</span>
-            <input aria-label="Daily spend cap in USD" value={dailyCapDraft} onChange={(e) => { editingLimitsRef.current = true; setDailyCapDraft(e.target.value); }} className="cloak-input w-[96px] font-mono-cloak text-[12px]" />
+            <input
+              ref={dailyCapInputRef}
+              aria-label="Daily spend cap in USD"
+              value={dailyCapDraft}
+              onChange={(e) => {
+                editingLimitsRef.current = true;
+                setDailyCapDraft(e.target.value);
+              }}
+              className="cloak-input w-[96px] font-mono-cloak text-[12px]"
+            />
           </label>
           <label className="space-y-1 text-[12px]">
             <span className="block text-sec">Per-Req ($)</span>
@@ -701,25 +1050,48 @@ export function PearlView({
             )}
           </div>
         </div>
-        {visibleReceipts.length === 0 ? (
+        {receipts.length === 0 ? (
           <p className="text-[12px] text-sec">No Pearl receipts recorded yet.</p>
         ) : (
           <div className="space-y-2">
-            {visibleReceipts.map((r) => (
-              <SubtlePanel key={r.id} className="space-y-1">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                  <span className="truncate font-mono-cloak font-medium" title={r.modelId}>{r.modelId}</span>
-                  <span className="font-mono-cloak tabular-nums">{r.estimatedMicroUsd != null ? formatMicroUsd(r.estimatedMicroUsd) : "—"}</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-sec">
-                  <span>{r.clientStopped ? "Client stopped" : r.partialStream ? "Partial stream" : r.status}</span>
-                  <span className="font-mono-cloak">{r.endpointHost}</span>
-                  <span>{formatDateTime(r.timestamp)}</span>
-                </div>
-                <p className="text-[11.5px] text-muted">{r.redactedSummary}</p>
-              </SubtlePanel>
-            ))}
-            <ShowMoreFooter shown={visibleReceipts.length} total={receipts.length} step={25} onMore={() => setReceiptLimit((n) => n + 25)} />
+            {receipts.length > 5 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="search"
+                  aria-label="Filter Pearl receipts"
+                  value={receiptQuery}
+                  onChange={(e) => setReceiptQuery(e.target.value)}
+                  placeholder="Filter receipts by model, host, or status…"
+                  className="cloak-input min-w-[200px] flex-1 text-[12px]"
+                />
+                <span className="text-[12px] text-sec tabular-nums">{filteredReceipts.length} of {receipts.length}</span>
+              </div>
+            )}
+            {filteredReceipts.length === 0 ? (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[12px] text-sec">No receipts match “{receiptQuery.trim()}”.</p>
+                <button type="button" onClick={() => setReceiptQuery("")} className="cloak-btn-secondary">Clear filter</button>
+              </div>
+            ) : (
+              <div className={filteredReceipts.length > 5 ? "max-h-[340px] space-y-2 overflow-y-auto pr-1" : "space-y-2"}>
+                {filteredReceipts.map((r) => (
+                  <SubtlePanel key={r.id} className="space-y-1 [content-visibility:auto] [contain-intrinsic-size:76px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                      <span className="truncate font-mono-cloak font-medium" title={r.modelId}>{r.modelId}</span>
+                      <span className="font-mono-cloak tabular-nums">
+                        {r.estimatedMicroUsd != null ? formatMicroUsd(r.estimatedMicroUsd) : "—"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-sec">
+                      <span>{r.clientStopped ? "Client stopped" : r.partialStream ? "Partial stream" : r.status}</span>
+                      <span className="font-mono-cloak">{r.endpointHost}</span>
+                      <span>{formatDateTime(r.timestamp)}</span>
+                    </div>
+                    <p className="text-[11.5px] text-muted">{r.redactedSummary}</p>
+                  </SubtlePanel>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </SectionCard>

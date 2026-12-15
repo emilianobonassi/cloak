@@ -245,9 +245,100 @@ struct PearlB9ConcurrencyTests {
         #expect(pearlStore.contains("final class PearlReservationHandle"))
         #expect(pearlStore.contains("func handlePolicyChange(settings: AppSettings)"))
         #expect(pearlStore.contains("pearl.clear_catalog"))
+        #expect(pearlStore.contains("visionAttachmentGen"))
+        #expect(pearlStore.contains("approvingToolID"))
+        #expect(pearlStore.contains("limitsDirty"))
+        #expect(pearlStore.contains("onBeforeNetworkSend"))
         #expect(pearlView.contains("await store.handlePolicyChange(settings: settings)"))
-        #expect(pearlView.contains("supervisor.torSocket == nil"))
+        #expect(pearlView.contains("supervisor.torSocket != nil"))
+        #expect(pearlView.contains("PearlActionGuide.evaluate"))
+        #expect(pearlView.contains("virtualizedList"))
+        #expect(!pearlView.contains("PagedListFooter"))
         #expect(chatSending.contains("PearlReservationHandle.reserve"))
+        #expect(chatSending.contains("onBeforeNetworkSend"))
         #expect(!privateCloud.contains("Fail-closed via Tor"))
+
+        let chatModeSetup = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Chat/ChatModeSetup.swift"),
+            encoding: .utf8
+        )
+        let chatView = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Chat/ChatView.swift"),
+            encoding: .utf8
+        )
+        let chatComposer = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Chat/ChatComposer.swift"),
+            encoding: .utf8
+        )
+        let chatModels = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Chat/Model/Chat+Models.swift"),
+            encoding: .utf8
+        )
+        #expect(chatModeSetup.contains("activePay == .pearl"))
+        #expect(chatModeSetup.contains("activePay != .boundless"))
+        #expect(chatView.contains("activePayProvider(for: activeConversation).cloudTab"))
+        #expect(chatComposer.contains("activePay.usesPearlTor"))
+        #expect(chatComposer.contains("PearlStore.syncViaTor"))
+        #expect(chatModels.contains("PearlStore.commitCatalogSnapshot"))
+        #expect(chatModels.contains("expectedKeyFingerprint: initialKeyFP"))
+        #expect(pearlStore.contains("liveFP == expectedKeyFingerprint"))
+    }
+
+    @Test("PearlActionGuide covers every blocked human state in strict priority order and PearlConnectionState.keySaved")
+    func pearlActionGuideCoversAllBlockedStates() {
+        #expect(PearlConnectionState.keySaved.badgeTitle == "Key saved")
+        #expect(!PearlConnectionState.keySaved.isConnected)
+
+        let textModel = PearlModelRecordDTO(id: "pearl/text-1", capabilities: [.chat, .tools])
+        let visionModel = PearlModelRecordDTO(id: "pearl/vision-1", capabilities: [.chat, .vision])
+        let catalog = PearlCatalogSnapshotDTO(
+            residency: .global, endpointOrigin: "inference.pearlresearch.ai",
+            keyFingerprintPrefix: "deadbeef", fetchedAt: .now, models: [textModel, visionModel]
+        )
+        let baseProfile = PearlConnectionProfileDTO(
+            residency: .global, selectedModelId: "pearl/text-1", dailySpendCapMicroUsd: 1_000_000
+        )
+
+        func eval(
+            offline: Bool = false, allowsCloud: Bool = true, hasKey: Bool = true,
+            conn: PearlConnectionState = .connected(modelCount: 2, latencyMs: 80, host: "inference.pearlresearch.ai"),
+            profile: PearlConnectionProfileDTO = baseProfile,
+            residencyDraft: PearlResidency = .global, customURL: String = "",
+            torRunning: Bool = true, cat: PearlCatalogSnapshotDTO? = catalog,
+            spent: UInt64 = 0, vision: Bool = false, doorPaused: Bool = false, wired: Bool = false
+        ) -> PearlActionGuide? {
+            PearlActionGuide.evaluate(
+                offlineSession: offline, allowsCloud: allowsCloud, profileRefusalMessage: "Blocked by profile.",
+                hasAPIKey: hasKey, connectionState: conn, profile: profile,
+                residencyDraft: residencyDraft, customBaseURLDraft: customURL,
+                torRunning: torRunning, catalog: cat, spentTodayMicroUSD: spent,
+                hasVisionAttachment: vision, doorPaused: doorPaused, hasWiredAgents: wired
+            )
+        }
+
+        #expect(eval(offline: true, hasKey: false)?.kind == .offlineSession)
+        #expect(eval(allowsCloud: false, hasKey: false)?.kind == .profileBlocked)
+        #expect(eval(hasKey: false)?.kind == .noAPIKey)
+        #expect(eval(conn: .authFailed("Invalid key"))?.kind == .authFailed)
+        #expect(eval(conn: .creditExhausted("Balance $0"))?.kind == .creditExhausted)
+        #expect(eval(residencyDraft: .enterpriseCustom, customURL: "http://127.0.0.1/v1")?.kind == .residencyInvalid)
+        #expect(eval(residencyDraft: .enterpriseCustom, customURL: "https://eu.example.com/v1")?.kind == .residencyUnapplied)
+        var torProf = baseProfile
+        torProf.viaTor = true
+        #expect(eval(profile: torProf, torRunning: false)?.kind == .torStopped)
+        #expect(eval(cat: nil)?.kind == .catalogEmpty)
+        var unselProf = baseProfile
+        unselProf.selectedModelId = nil
+        #expect(eval(profile: unselProf)?.kind == .modelUnselected)
+        var missingProf = baseProfile
+        missingProf.selectedModelId = "pearl/deleted"
+        #expect(eval(profile: missingProf)?.kind == .modelRemoved("pearl/deleted"))
+        #expect(eval(spent: 1_000_000)?.kind == .spendCapReached)
+        #expect(eval(vision: true)?.kind == .visionUnsupported)
+        var visProf = baseProfile
+        visProf.selectedModelId = "pearl/vision-1"
+        #expect(eval(profile: visProf, vision: true) == nil)
+        #expect(eval(doorPaused: true, wired: true)?.kind == .doorPaused)
+        #expect(eval() == nil)
     }
 }

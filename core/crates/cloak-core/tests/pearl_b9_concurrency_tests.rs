@@ -98,6 +98,7 @@ fn b9_clearing_and_truncating_receipts_never_resets_daily_spend_and_survives_res
         has_api_key: true,
         is_remote_lease: false,
         offline_session_enforced: false,
+        tor_running: false,
     };
     let audit =
         dispatch_pearl_mcp_tool(&mcp_ctx, "cloak_pearl_audit_receipts", &json!({})).unwrap();
@@ -422,4 +423,223 @@ fn sm8a_clear_pearl_cached_catalog_purges_models_without_resetting_spend() {
     let reloaded = load_pearl_state(dir.path());
     assert!(reloaded.cached_catalog.is_none());
     assert_eq!(reloaded.settled_today_micro_usd(now), 400_000);
+}
+
+#[test]
+fn pearl_readiness_and_action_graph_cover_every_user_state_and_tor_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_ctx = |profile: SecurityProfile,
+                    has_key: bool,
+                    offline: bool,
+                    tor_running: bool,
+                    remote: bool| {
+        PearlMcpDispatchContext {
+            data_dir: dir.path(),
+            security_profile: profile,
+            has_api_key: has_key,
+            is_remote_lease: remote,
+            offline_session_enforced: offline,
+            tor_running,
+        }
+    };
+
+    // 1. Offline Session -> offline_blocked, offline tools still callable, propose_run blocked.
+    let s_off = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, false, true, false, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_off["readiness"]["state"], "offline_blocked");
+    assert_eq!(s_off["readiness"]["readyForInference"], false);
+    assert_eq!(s_off["readiness"]["uiRoute"], "settings.general");
+    let callable_off = s_off["actionGraph"]["callableNow"].as_array().unwrap();
+    assert!(
+        callable_off
+            .iter()
+            .any(|v| v == "cloak_pearl_validate_json")
+    );
+    assert!(!callable_off.iter().any(|v| v == "cloak_pearl_propose_run"));
+
+    // 2. LocalOnly profile -> profile_blocked.
+    let s_prof = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::LocalOnly, false, false, false, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_prof["readiness"]["state"], "profile_blocked");
+
+    // 3. Missing API key (no account) -> api_key_missing with prepaid USD dashboard instructions.
+    let s_key = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, false, false, false, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_key["readiness"]["state"], "api_key_missing");
+    assert!(
+        s_key["readiness"]["nextStep"]
+            .as_str()
+            .unwrap()
+            .contains("platform.pearlresearch.ai")
+    );
+    let list_no_key = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, false, false, false, false),
+        "cloak_pearl_list_models",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(list_no_key["cached"], false);
+    assert_eq!(list_no_key["readinessState"], "api_key_missing");
+
+    // 4. Invalid Enterprise Custom residency -> residency_invalid.
+    let mut st = PearlPersistedState::default();
+    st.profile.residency = PearlResidency::EnterpriseCustom;
+    st.profile.custom_base_url = Some("http://127.0.0.1:8080/v1".into());
+    save_pearl_state(dir.path(), &st).unwrap();
+    let s_res = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, false, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_res["readiness"]["state"], "residency_invalid");
+    assert_eq!(s_res["residencyValid"], false);
+
+    // 5. Tor enabled while Tor stopped -> tor_stopped AND propose_run returns PearlError::TorRequired!
+    st.profile.residency = PearlResidency::Global;
+    st.profile.custom_base_url = None;
+    st.profile.via_tor = true;
+    st.cached_catalog = Some(sample_catalog(
+        PearlResidency::Global,
+        "inference.pearlresearch.ai",
+        "fp1234",
+        "pearl/live-1",
+    ));
+    st.profile.selected_model_id = Some("pearl/live-1".into());
+    save_pearl_state(dir.path(), &st).unwrap();
+    let s_tor = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, false, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_tor["readiness"]["state"], "tor_stopped");
+    assert_eq!(s_tor["torRunning"], false);
+    let tor_err = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, false, false),
+        "cloak_pearl_propose_run",
+        &json!({"model": "pearl/live-1", "prompt": "hello"}),
+    )
+    .unwrap_err();
+    assert_eq!(tor_err.code(), "pearl_tor_required");
+    assert_eq!(tor_err.http_status(), 503);
+
+    // 6. Catalog empty -> catalog_empty & list_models reports readinessState.
+    st.profile.via_tor = false;
+    st.cached_catalog = None;
+    save_pearl_state(dir.path(), &st).unwrap();
+    let list_empty = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, true, false),
+        "cloak_pearl_list_models",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(list_empty["readinessState"], "catalog_empty");
+    let propose_empty = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, true, false),
+        "cloak_pearl_propose_run",
+        &json!({"model": "pearl/live-1", "prompt": "hello"}),
+    )
+    .unwrap_err();
+    assert_eq!(propose_empty.code(), "pearl_model_not_found");
+    assert!(
+        propose_empty
+            .to_string()
+            .contains("no live Pearl catalog cached yet")
+    );
+
+    // 7. Model unselected vs model removed from catalog.
+    st.cached_catalog = Some(sample_catalog(
+        PearlResidency::Global,
+        "inference.pearlresearch.ai",
+        "fp1234",
+        "pearl/live-1",
+    ));
+    st.profile.selected_model_id = None;
+    save_pearl_state(dir.path(), &st).unwrap();
+    let s_unsel = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, true, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_unsel["readiness"]["state"], "model_unselected");
+
+    st.profile.selected_model_id = Some("pearl/vanished".into());
+    save_pearl_state(dir.path(), &st).unwrap();
+    let s_rem = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, true, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_rem["readiness"]["state"], "model_not_in_catalog");
+    assert_eq!(s_rem["selectedModelAvailable"], false);
+
+    // 8. Daily spend cap reached -> spend_cap_reached.
+    st.profile.selected_model_id = Some("pearl/live-1".into());
+    st.profile.daily_spend_cap_micro_usd = 100_000;
+    save_pearl_state(dir.path(), &st).unwrap();
+    let r = sample_receipt(&st.profile, Some(100_000), "completed");
+    record_pearl_receipt_durable(dir.path(), r, 0, Utc::now()).unwrap();
+    let s_cap = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, true, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_cap["readiness"]["state"], "spend_cap_reached");
+    assert_eq!(s_cap["dailyRemainingMicroUsd"], 0);
+
+    // 9. Ready -> all 6 tools callable locally, remote lease still restricts propose_run.
+    st = load_pearl_state(dir.path());
+    st.profile.daily_spend_cap_micro_usd = 5_000_000;
+    save_pearl_state(dir.path(), &st).unwrap();
+    let s_ready = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, true, false),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert_eq!(s_ready["readiness"]["state"], "ready");
+    assert_eq!(s_ready["readiness"]["readyForInference"], true);
+    assert_eq!(
+        s_ready["actionGraph"]["callableNow"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert!(
+        s_ready["actionGraph"]["blockedActions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let s_remote = dispatch_pearl_mcp_tool(
+        &base_ctx(SecurityProfile::PrivateCloud, true, false, true, true),
+        "cloak_pearl_status",
+        &json!({}),
+    )
+    .unwrap();
+    assert!(
+        !s_remote["actionGraph"]["callableNow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "cloak_pearl_propose_run")
+    );
 }

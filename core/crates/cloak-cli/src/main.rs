@@ -1766,6 +1766,7 @@ fn run_pearl(d: Option<PathBuf>, as_json: bool, action: PearlAction) -> CliRes {
         has_api_key: cloak_core::has_stored_pearl_api_key(&dir),
         is_remote_lease: false,
         offline_session_enforced: cfg.offline_session_enforced,
+        tor_running: false,
     };
     let (tool, args) = match action {
         PearlAction::Status => ("cloak_pearl_status", json!({})),
@@ -1782,7 +1783,11 @@ fn run_pearl(d: Option<PathBuf>, as_json: bool, action: PearlAction) -> CliRes {
     } else if let Some(notice) = res.get("storePromptsNotice").and_then(serde_json::Value::as_str) {
         let host = res.get("resolvedBaseUrl").and_then(serde_json::Value::as_str).unwrap_or("unconfigured");
         let models = res.get("cachedModelCount").and_then(serde_json::Value::as_u64).unwrap_or(0);
-        println!("Pearl Inference Platform ({host}) · {models} cached models · {notice}");
+        let state_label = res.pointer("/readiness/state").and_then(serde_json::Value::as_str).unwrap_or("unknown");
+        println!("Pearl Inference Platform ({host}) · {models} cached models · status: {state_label} · {notice}");
+        if state_label != "ready" && let Some(next) = res.pointer("/readiness/nextStep").and_then(serde_json::Value::as_str) {
+            println!("Next step: {next}");
+        }
     } else {
         println!("{}", serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()));
     }

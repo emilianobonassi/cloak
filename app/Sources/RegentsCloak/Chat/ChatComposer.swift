@@ -219,7 +219,10 @@ struct Compose: View {
     @ViewBuilder
     private func bottomControls(mode: Chat.Kind, agent: Bool, near: Bool, llama: Bool, neverReword: Bool, conversation: Conversation?) -> some View {
         let showModeControls = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id && chat.autoStarting?.conversation != $0.id } ?? false
-        let showTokenTor = mode == .token && !agent, showCoverToggle = mode == .v || (mode == .token && (agent || chat.settings.tokenTor))
+        let activePay = chat.activePayProvider(for: conversation)
+        let showTokenTor = mode == .token && !agent && (activePay.usesTokenTor || activePay.usesPearlTor || activePay == .primeInference)
+        let activeTorOn = chat.tokenUsesTor(for: conversation)
+        let showCoverToggle = mode == .v || (mode == .token && (agent || activeTorOn))
         let emptySetupShown = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id } ?? false
         let setupReq = emptySetupShown ? nil : ModeSetupRequirement.evaluate(chat: chat, mode: mode, agent: agent, conversation: conversation)
         let showRow = (showModeControls && mode.hasAgent) || showTokenTor || showCoverToggle || setupReq != nil || llama || near || neverReword
@@ -245,15 +248,30 @@ struct Compose: View {
                     }
                 }
                 if showTokenTor {
+                    let torRunning = chat.supervisor.phase == .running
+                    let torBusy = chat.supervisor.phase.state == .preparing
+                    let torTip = activeTorOn
+                        ? (torRunning
+                            ? "Tor is ON — hides your IP from \(activePay.shortTitle) (slower). Click for direct HTTPS."
+                            : "Tor is ON (connects through Tor on Send). Click to switch to direct HTTPS.")
+                        : "Tor is OFF — faster direct HTTPS (\(activePay.shortTitle) sees your IP). Click for Tor."
                     CompactPrivacyToggleButton(
-                        symbol: torSymbol, label: "Tor", isOn: chat.settings.tokenTor,
-                        isActive: chat.settings.tokenTor && chat.supervisor.phase == .running, isBusy: chat.settings.tokenTor && chat.supervisor.phase.state == .preparing,
-                        tip: chat.settings.tokenTor
-                            ? (chat.supervisor.phase == .running ? "Tor is ON — hides your IP from \(chat.usesVenice(for: conversation) ? "Venice" : "Boundless") (slower). Click to switch to direct HTTPS." : "Tor is ON (connects through Tor on Send). Click to switch to direct HTTPS.")
-                            : "Tor is OFF — faster direct HTTPS (provider sees your IP). Click to route through Tor."
+                        symbol: torSymbol, label: "Tor", isOn: activeTorOn,
+                        isActive: activeTorOn && torRunning, isBusy: activeTorOn && torBusy,
+                        tip: torTip
                     ) {
-                        let next = !chat.settings.tokenTor; chat.settings.tokenTor = next
-                        if next, chat.supervisor.phase != .running, chat.supervisor.phase.state != .preparing, chat.rewordingDownload.state == .installed { chat.supervisor.send(.start) }
+                        let next = !activeTorOn
+                        if activePay.usesPearlTor {
+                            chat.settings.pearlTor = next
+                            PearlStore.syncViaTor(next)
+                        } else if activePay == .primeInference {
+                            chat.settings.primeTor = next
+                        } else {
+                            chat.settings.tokenTor = next
+                        }
+                        if next, !torRunning, !torBusy, chat.rewordingDownload.state == .installed {
+                            chat.supervisor.send(.start)
+                        }
                     }
                 }
                 if showCoverToggle { CoverTrafficToggleButton(settings: chat.settings, supervisor: chat.supervisor) }

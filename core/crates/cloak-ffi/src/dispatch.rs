@@ -3229,6 +3229,7 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
                 has_api_key: jp.bool("hasApiKey", false),
                 is_remote_lease: jp.bool("isRemoteLease", false),
                 offline_session_enforced: eff_offline,
+                tor_running: jp.bool("torRunning", false),
             };
             cloak_core::dispatch_pearl_mcp_tool(&ctx, name, &args).map_err(pearl_err)
         }

@@ -759,7 +759,11 @@ async fn dispatch_mcp_tool_call(
                 ContextPermissionScope::ReadProjects
             };
             auth(scope).await?;
-            let profile = if offline { SecurityProfile::LocalOnly } else { rt.map_or(SecurityProfile::LocalOnly, |c| c.0) };
+            let profile = if offline {
+                SecurityProfile::LocalOnly
+            } else {
+                rt.as_ref().map_or(SecurityProfile::LocalOnly, |c| c.0)
+            };
             validate_remote_mcp(n, is_remote, Some(profile), offline)?;
             if offline && (is_remote || n == "cloak_pearl_propose_run") {
                 return Err(DoorFailure::new(
@@ -769,10 +773,14 @@ async fn dispatch_mcp_tool_call(
                 ));
             }
             let data_dir = backend.taskmarket_data_dir();
+            let tor_running = rt.is_some_and(|(_, port, unix)| {
+                port.is_some() || unix.as_deref().is_some_and(|s| !s.is_empty())
+            });
             let p_ctx = cloak_core::PearlMcpDispatchContext {
                 data_dir: &data_dir, security_profile: profile,
                 has_api_key: backend.pearl_has_api_key(),
                 is_remote_lease: is_remote, offline_session_enforced: offline,
+                tor_running,
             };
             cloak_core::dispatch_pearl_mcp_tool(&p_ctx, n, args)
                 .map_err(|e| mcp_err((e.http_status(), e.code(), e.to_string()), StatusCode::BAD_REQUEST))

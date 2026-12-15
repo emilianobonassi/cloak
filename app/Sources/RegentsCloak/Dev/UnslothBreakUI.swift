@@ -2038,7 +2038,32 @@ final class BreakUIStore {
         )
     }
 
+    func applyPearlFixture(to store: PearlStore) {
+        guard let snap = pearlSnapshot else { return }
+        store.profile = snap.profile
+        store.residencyDraft = snap.residencyDraft ?? snap.profile.residency
+        store.customBaseURLDraft = snap.customBaseURLDraft ?? snap.profile.customBaseUrl ?? ""
+        store.hasAPIKey = snap.hasAPIKey
+        store.connectionState = snap.connectionState
+        store.catalogState = snap.catalog.map { .loaded($0) } ?? .idle
+        store.receipts = snap.receipts
+        store.dailySpend = PearlDailySpendLedgerDTO(
+            utcDay: PearlFormatting.utcDayString(),
+            settledMicroUsd: snap.receipts.compactMap(\.estimatedMicroUsd).reduce(UInt64(0)) { acc, next in
+                let (s, ov) = acc.addingReportingOverflow(next)
+                return ov ? .max : s
+            }
+        )
+        store.inFlightReservedMicroUSD = 0
+        store.toolApprovals = snap.toolApprovals
+        store.streamState = snap.streamState
+        store.lastValidation = snap.validation
+    }
+
+    var pearlSnapshotOverride: PearlBreakUISnapshot?
+
     var pearlSnapshot: PearlBreakUISnapshot? {
+        if let override = pearlSnapshotOverride { return override }
         guard mode != .off else { return nil }
         let isW = mode == .worst || mode == .huge
         let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1_000 : (isW ? 12 : 3)))
@@ -2078,6 +2103,43 @@ final class BreakUIStore {
             : nil
         let prof = PearlConnectionProfileDTO(residency: res, selectedModelId: models.first?.id, dailySpendCapMicroUsd: isW ? 0 : 25_000_000)
         return PearlBreakUISnapshot(profile: prof, hasAPIKey: mode != .empty, connectionState: conn, catalog: cat, receipts: receipts, toolApprovals: apprs, streamState: stream, validation: val)
+    }
+}
+
+struct PearlBreakUISnapshot: Sendable {
+    let profile: PearlConnectionProfileDTO
+    let hasAPIKey: Bool
+    let connectionState: PearlConnectionState
+    let catalog: PearlCatalogSnapshotDTO?
+    let receipts: [PearlUsageReceiptDTO]
+    let toolApprovals: [PearlToolApprovalItem]
+    let streamState: PearlStreamState
+    let validation: PearlSchemaValidationResultDTO?
+    let offlineSession: Bool
+    let profileBlocked: Bool
+    let residencyDraft: PearlResidency?
+    let customBaseURLDraft: String?
+
+    init(
+        profile: PearlConnectionProfileDTO, hasAPIKey: Bool, connectionState: PearlConnectionState,
+        catalog: PearlCatalogSnapshotDTO?, receipts: [PearlUsageReceiptDTO],
+        toolApprovals: [PearlToolApprovalItem], streamState: PearlStreamState,
+        validation: PearlSchemaValidationResultDTO?,
+        offlineSession: Bool = false, profileBlocked: Bool = false,
+        residencyDraft: PearlResidency? = nil, customBaseURLDraft: String? = nil
+    ) {
+        self.profile = profile
+        self.hasAPIKey = hasAPIKey
+        self.connectionState = connectionState
+        self.catalog = catalog
+        self.receipts = receipts
+        self.toolApprovals = toolApprovals
+        self.streamState = streamState
+        self.validation = validation
+        self.offlineSession = offlineSession
+        self.profileBlocked = profileBlocked
+        self.residencyDraft = residencyDraft
+        self.customBaseURLDraft = customBaseURLDraft
     }
 }
 
@@ -2144,6 +2206,10 @@ enum BreakUISnapshotRunner {
         let s = BreakUIStore.shared, pm = s.mode, pd = s.direction; defer { s.mode = pm; s.direction = pd }
         if CommandLine.arguments.contains("--only-zcash") { runZcashBreakUISnapshots(out: out, store: s); return }
         if CommandLine.arguments.contains("--only-cloud") { runCloudBreakUISnapshots(out: out, app: app, set: AppSettings.standard, store: s); return }
+        if CommandLine.arguments.contains("--only-pearl") {
+            runPearlBreakUISnapshots(out: out, app: app, set: AppSettings.standard, store: s)
+            return
+        }
         if CommandLine.arguments.contains("--only-model-share") { runModelShareBreakUISnapshots(out: out, set: AppSettings.standard); return }
         if CommandLine.arguments.contains("--only-taskmarket") { runTaskmarketBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
         if CommandLine.arguments.contains("--only-arkhai") { runArkhaiBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
@@ -2567,6 +2633,194 @@ enum BreakUISnapshotRunner {
         let tZ = Date(); snap("15_cloud_zkapi_1000_680", out, w: 680, h: 1120, mkPriv(.zkapi)); let dtZ = Int(Date().timeIntervalSince(tZ) * 1000)
         let tB = Date(); snap("15_cloud_boundless_1000_680", out, w: 680, h: 1120, mkPriv(.boundless)); let dtB = Int(Date().timeIntervalSince(tB) * 1000)
         try? "orbio_alloc_ms=\(dtOA)\norbio_1000_ms=\(dtO)\nog_1000_ms=\(dtG)\nactivity_1000_ms=\(dtA)\nsecrets_1000_ms=\(dtS)\nzkapi_1000_ms=\(dtZ)\nboundless_1000_ms=\(dtB)\n".write(to: out.appending(path: "cloud_timings.txt"), atomically: true, encoding: .utf8)
+    }
+
+    private static func runPearlBreakUISnapshots(out: URL, app: AppDelegate, set: AppSettings, store s: BreakUIStore) {
+        let prevProfile = set.securityProfile
+        let prevOffline = set.offlineSessionEnforced
+        let prevPearlTor = set.pearlTor
+        set.securityProfile = .privateCloud
+        set.offlineSessionEnforced = false
+        set.pearlTor = false
+        defer {
+            set.securityProfile = prevProfile
+            set.offlineSessionEnforced = prevOffline
+            set.pearlTor = prevPearlTor
+            s.pearlSnapshotOverride = nil
+        }
+        let mkPearl = { () -> PearlWorkspaceView in
+            let st = PearlStore()
+            s.applyPearlFixture(to: st)
+            return PearlWorkspaceView(settings: set, supervisor: Launch.supervisor, store: st)
+        }
+        let demoModels = [
+            PearlModelRecordDTO(
+                id: "pearl/deepseek-r1-70b",
+                ownedBy: "pearl",
+                contextWindow: 131_072,
+                inputUsdPerMtok: 0.45,
+                outputUsdPerMtok: 1.35,
+                capabilities: [.chat, .tools, .reasoning, .structuredJson]
+            ),
+            PearlModelRecordDTO(
+                id: "pearl/qwen-vl-72b",
+                ownedBy: "pearl",
+                contextWindow: 131_072,
+                inputUsdPerMtok: 0.60,
+                outputUsdPerMtok: 1.80,
+                capabilities: [.chat, .vision, .tools]
+            ),
+        ]
+        let demoCat = PearlCatalogSnapshotDTO(
+            residency: .global,
+            endpointOrigin: "inference.pearlresearch.ai",
+            keyFingerprintPrefix: "deadbeef",
+            fetchedAt: .now,
+            models: demoModels
+        )
+
+        func pearlOverride(
+            profile: PearlConnectionProfileDTO = PearlConnectionProfileDTO(),
+            hasAPIKey: Bool = true,
+            connectionState: PearlConnectionState,
+            catalog: PearlCatalogSnapshotDTO? = nil,
+            receipts: [PearlUsageReceiptDTO] = [],
+            offlineSession: Bool = false,
+            residencyDraft: PearlResidency? = nil,
+            customBaseURLDraft: String? = nil
+        ) -> PearlBreakUISnapshot {
+            PearlBreakUISnapshot(
+                profile: profile,
+                hasAPIKey: hasAPIKey,
+                connectionState: connectionState,
+                catalog: catalog,
+                receipts: receipts,
+                toolApprovals: [],
+                streamState: .idle,
+                validation: nil,
+                offlineSession: offlineSession,
+                residencyDraft: residencyDraft,
+                customBaseURLDraft: customBaseURLDraft
+            )
+        }
+
+        // 1. Blocked user states across the Pearl action graph
+        s.mode = .empty
+        s.pearlSnapshotOverride = pearlOverride(hasAPIKey: false, connectionState: .unconfigured)
+        snap("p01_no_account_680_dark", out, w: 680, h: 900, mkPearl())
+        snap("p01_no_account_360_dark", out, w: 360, h: 900, mkPearl())
+
+        s.pearlSnapshotOverride = pearlOverride(connectionState: .authFailed("Invalid API key."))
+        snap("p02_auth_401_680", out, w: 680, h: 720, mkPearl())
+
+        s.pearlSnapshotOverride = pearlOverride(
+            profile: PearlConnectionProfileDTO(selectedModelId: "pearl/deepseek-r1-70b"),
+            connectionState: .creditExhausted("Prepaid balance is $0.00."),
+            catalog: demoCat
+        )
+        snap("p03_credit_402_680", out, w: 680, h: 720, mkPearl())
+
+        s.pearlSnapshotOverride = pearlOverride(
+            profile: PearlConnectionProfileDTO(viaTor: true, selectedModelId: "pearl/deepseek-r1-70b"),
+            connectionState: .keySaved,
+            catalog: demoCat
+        )
+        snap("p04_tor_stopped_680", out, w: 680, h: 720, mkPearl())
+
+        s.pearlSnapshotOverride = pearlOverride(
+            connectionState: .keySaved,
+            residencyDraft: .enterpriseCustom,
+            customBaseURLDraft: "http://127.0.0.1:8080/v1"
+        )
+        snap("p05_custom_url_invalid_680", out, w: 680, h: 720, mkPearl())
+
+        s.pearlSnapshotOverride = pearlOverride(connectionState: .keySaved)
+        snap("p06_key_saved_empty_catalog_680", out, w: 680, h: 720, mkPearl())
+
+        let connectedState = PearlConnectionState.connected(
+            modelCount: 2, latencyMs: 84, host: "inference.pearlresearch.ai"
+        )
+        s.pearlSnapshotOverride = pearlOverride(
+            profile: PearlConnectionProfileDTO(selectedModelId: "pearl/retired-v1"),
+            connectionState: connectedState,
+            catalog: demoCat
+        )
+        snap("p07_model_removed_680", out, w: 680, h: 980, mkPearl())
+
+        let capReceipt = PearlUsageReceiptDTO(
+            timestamp: .now,
+            residency: .global,
+            endpointHost: "inference.pearlresearch.ai",
+            modelId: "pearl/deepseek-r1-70b",
+            estimatedMicroUsd: 25_000_000,
+            status: "completed",
+            redactedSummary: "Daily cap reached."
+        )
+        s.pearlSnapshotOverride = pearlOverride(
+            profile: PearlConnectionProfileDTO(
+                selectedModelId: "pearl/deepseek-r1-70b",
+                dailySpendCapMicroUsd: 25_000_000
+            ),
+            connectionState: connectedState,
+            catalog: demoCat,
+            receipts: [capReceipt]
+        )
+        snap("p08_spend_cap_reached_680", out, w: 680, h: 720, mkPearl())
+
+        set.offlineSessionEnforced = true
+        s.pearlSnapshotOverride = pearlOverride(
+            connectionState: .profileBlocked("Strict Offline Session is active."),
+            catalog: demoCat,
+            offlineSession: true
+        )
+        snap("p09_offline_session_680", out, w: 680, h: 720, mkPearl())
+        set.offlineSessionEnforced = false
+
+        // 2. Full /break-ui worst-case matrix (360px, 680px Dark + Light, RTL, XXL Dynamic Type, bottom scroll)
+        s.pearlSnapshotOverride = nil
+        s.mode = .worst
+        s.direction = .ltr
+        snap("p10_worst_680_dark", out, w: 680, h: 1200, mkPearl())
+        snap("p10_worst_680_dark_bottom", out, w: 680, h: 1200, scrollEnd: true, mkPearl())
+        snap("p10_worst_680_light", out, w: 680, h: 1200, scheme: .light, mkPearl())
+        snap("p10_worst_360_dark", out, w: 360, h: 1200, mkPearl())
+        snap("p10_worst_360_dark_bottom", out, w: 360, h: 1200, scrollEnd: true, mkPearl())
+        snap("p10_worst_rtl_680", out, w: 680, h: 1200, dir: .rightToLeft, mkPearl())
+        snap("p10_worst_xxl_680", out, w: 680, h: 1200, ts: .accessibility3, mkPearl())
+
+        // 3. Huge (1,000 models + 1,000 receipts) render timing
+        s.mode = .huge
+        let tH = Date()
+        snap("p11_huge_1000_680", out, w: 680, h: 1100, mkPearl())
+        let dtH = Int(Date().timeIntervalSince(tH) * 1000)
+
+        // 4. Settings -> Cloud AI -> Pearl tab with Tor stopped
+        s.mode = .worst
+        set.pearlTor = true
+        let chat = app.conversations
+        let mkPriv = {
+            PrivateCloudPane(
+                selectedProvider: .constant(.pearl),
+                settings: set,
+                wallet: chat.wallet,
+                veniceMode: chat.veniceMode,
+                surplusMode: chat.surplusMode,
+                payer: chat.payer,
+                nearMode: chat.nearMode,
+                supervisor: Launch.supervisor,
+                download: app.download,
+                showFunds: {},
+                showGeneral: {},
+                showStatus: {}
+            ).formStyle(.grouped)
+        }
+        snap("p12_cloud_tab_360", out, w: 360, h: 860, mkPriv())
+        snap("p12_cloud_tab_680", out, w: 680, h: 860, mkPriv())
+        try? "pearl_1000_ms=\(dtH)\n".write(
+            to: out.appending(path: "pearl_timings.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
     }
 }
 #endif

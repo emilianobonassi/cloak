@@ -92,4 +92,20 @@ test("Pearl Windows/Linux IPC & UI enforce main-window, Linux Unix-socket Tor, T
   assert.match(pearlView, /editingLimitsRef\.current/);
   assert.match(pearlView, /onPearlStateUpdated/);
   assert.match(pearlView, /save_profile",\s*\{\s*patch\s*\}/);
+
+  // Action-graph unblocking & state-machine fixes across Windows/Linux PearlView + pearl.rs.
+  assert.match(pearlRs, /evaluate_pearl_readiness/);
+  assert.match(pearlRs, /"pearl_unauthorized"[\s\S]*\| "pearl_credit_exhausted"/);
+  assert.match(pearlView, /Connect your Pearl account/);
+  assert.match(pearlView, /Replace Key/);
+  assert.match(pearlView, /Re-test \/models/);
+  assert.match(pearlView, /Use Direct HTTPS/);
+  assert.match(pearlView, /Clear filters/);
+  assert.match(pearlView, /No local cap/);
+  assert.match(pearlView, /residency_invalid/);
+  assert.match(pearlView, /Use Global/);
+  assert.match(pearlView, /stillPending/);
+  assert.match(pearlView, /x\.id === item\.id && x\.status === "pendingApproval"/);
+  assert.doesNotMatch(pearlView, /ShowMoreFooter/);
+  assert.match(pearlView, /overflow-y-auto/);
 });

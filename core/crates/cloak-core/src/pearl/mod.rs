@@ -33,7 +33,7 @@ pub use catalog::{
 };
 pub use mcp::{
     PEARL_MCP_READ_TOOLS, PEARL_MCP_TOOLS, PearlMcpDispatchContext, dispatch_pearl_mcp_tool,
-    pearl_mcp_tool_definitions,
+    evaluate_pearl_readiness, pearl_mcp_tool_definitions,
 };
 pub use schema_tools::{
     MAX_SCHEMA_DEPTH, MAX_SCHEMA_PATTERN_LEN, MAX_TOOL_ARGS_BYTES, MAX_VISION_DATA_URI_BYTES,
