@@ -6,9 +6,80 @@ import SwiftUI
 
 struct GeneralPane: View {
     @Bindable var settings: AppSettings
-    let prompt: QuickPrompt; let supervisor: Supervisor; let download: ModelDownload; let updates: Updates; let openFirewall: () -> Void
+    let prompt: QuickPrompt
+    let supervisor: Supervisor
+    let download: ModelDownload
+    let updates: Updates
+    let payer: Payer
+    let openFirewall: () -> Void
     @State private var login = LoginItem.stage
     @State private var blockedVoiceDownload: (() -> Void)?
+
+    @ViewBuilder
+    private var paranoidPrerequisitesStrip: some View {
+        let localReady = settings.externalLocalSelection != nil
+            || (AppDelegate.current?.madeChat.map { $0.llamaBlock == nil } ?? false)
+            || download.state == .installed
+        let torReady = supervisor.phase == .running && supervisor.torSocket != nil
+        let torPreparing = supervisor.phase.state == .preparing
+        let coverState = supervisor.coverSessionState
+        let coverActive = coverState == .active
+        let zkapiReady = torReady && payer.state == .ready
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Automatic prerequisite checks").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            paranoidCheckRow(
+                title: "Local AI model",
+                ready: localReady,
+                statusText: localReady ? "Ready" : "Setup needed",
+                actionTitle: localReady ? nil : "Choose Local Model…"
+            ) {
+                AppDelegate.current?.openLocalModels()
+            }
+            paranoidCheckRow(
+                title: "Tor",
+                ready: torReady,
+                statusText: torReady ? "Connected" : (torPreparing ? "Connecting…" : "Stopped"),
+                actionTitle: (torReady || torPreparing || settings.offlineSessionEnforced) ? nil : "Start Tor"
+            ) {
+                supervisor.send(.start)
+            }
+            paranoidCheckRow(
+                title: "Cover traffic",
+                ready: coverActive,
+                statusText: coverActive ? "Active" : (torReady ? coverState.rawValue : "Waiting for Tor"),
+                actionTitle: (torReady && !coverActive) ? "Restart Cover" : nil
+            ) {
+                supervisor.restartProtectedCoverSession()
+            }
+            paranoidCheckRow(
+                title: "zkAPI / Anon route",
+                ready: zkapiReady,
+                statusText: zkapiReady ? "Ready" : (payer.state == .ready ? "Waiting for Tor" : "Setup needed"),
+                actionTitle: payer.state == .ready ? nil : "Set Up zkAPI…"
+            ) {
+                AppDelegate.current?.showPrivateCloudSettings(.zkapi)
+            }
+            Text("Cloak never downloads models automatically. Turning Paranoid Mode off restores your previous Connections, Tor, Cover Traffic, and Prompt Rewriting settings.")
+                .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func paranoidCheckRow(title: String, ready: Bool, statusText: String, actionTitle: String?, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: ready ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.caption).foregroundStyle(ready ? .green : .orange).accessibilityHidden(true)
+            Text(title).font(.caption.weight(.medium))
+            Spacer(minLength: 4)
+            Text(statusText).font(.caption).foregroundStyle(ready ? Color.secondary : Color.orange)
+            if let actionTitle {
+                Button(actionTitle, action: action).controlSize(.mini)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
 
     private static func phaseTone(_ state: CloakControl.State) -> Tone {
         switch state { case .running: .ready; case .preparing, .stopping: .working; case .ready, .paused: .off; case .needsAttention: .blocked }
@@ -32,9 +103,29 @@ struct GeneralPane: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Connections", selection: $settings.securityProfile) { ForEach(SecurityProfile.allCases) { Text($0.title).tag($0) } }
                         .pickerStyle(.segmented).labelsHidden().arrivalPulse(.settingsConnections, cornerRadius: 7)
+                        .disabled(settings.paranoidModeEnabled || settings.offlineSessionEnforced)
+                    if settings.paranoidModeEnabled {
+                        Label(
+                            settings.offlineSessionEnforced
+                                ? "Strict Offline Session is active — network connections stay off while Paranoid Mode is armed."
+                                : "Locked to Anon only (Tor) while Paranoid Mode is on.",
+                            systemImage: "lock.fill"
+                        )
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
                     HStack(alignment: .firstTextBaseline, spacing: 2) {
                         Text(profile.summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         InfoButton("About \(profile.title)") { VStack(alignment: .leading, spacing: 0) { BulletNote("Allowed", bullets: profile.allowedItems); BulletNote("Blocked", bullets: profile.blockedItems) } }
+                    }
+                    Divider()
+                    Row(
+                        "Paranoid Mode",
+                        note: "One-click high-security posture. Locks Anon only (Tor), Cover Traffic, and mandatory Prompt Rewriting on. Keeps your files on this Mac and sends only one reviewed abstract question when needed."
+                    ) {
+                        Switch("Paranoid Mode", isOn: $settings.paranoidModeEnabled)
+                    }
+                    if settings.paranoidModeEnabled {
+                        paranoidPrerequisitesStrip
                     }
                 }.padding(.vertical, 2)
             }

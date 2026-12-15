@@ -214,6 +214,16 @@ def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> d
     )
     obs_receipt_exists = (ROOT / "core/crates/cloak-core/src/observation_receipt.rs").is_file()
     pin_updates_exists = (ROOT / "core/crates/cloak-core/src/pin_updates.rs").is_file()
+    paranoid_rs = _read("core/crates/cloak-core/src/paranoid.rs")
+    paranoid_door_rs = _read("core/crates/cloak-door/src/server.rs")
+    paranoid_mac_swift = _read("app/Sources/RegentsCloak/Chat/ChatComposer.swift")
+    paranoid_win_tsx = _read("windows/src/views/ChatView.tsx")
+    paranoid_impl = (
+        "evaluate_paranoid_status" in paranoid_rs
+        and "verify_final_outbound_payload" in paranoid_rs
+        and "/v1/cloak/paranoid/status" in paranoid_door_rs
+    )
+    paranoid_wired = paranoid_impl and "paranoidStatusPill" in paranoid_mac_swift and "paranoidAction" in paranoid_win_tsx
 
     notable_routes = []
     for p in providers:
@@ -293,6 +303,17 @@ def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> d
         "strict_offline_pauses_updates",
         ["macos"],
         ["app/Sources/RegentsCloak/Updates.swift"],
+        records,
+    )
+    paranoid_ok, paranoid_behav = evaluate_behavioral_verification(
+        "paranoid_local_first_consultation",
+        ["rust_core", "macos", "windows", "linux"],
+        [
+            "core/crates/cloak-core/src/paranoid.rs",
+            "core/crates/cloak-door/src/server.rs",
+            "app/Sources/RegentsCloak/Chat/ChatComposer.swift",
+            "windows/src/views/ChatView.tsx",
+        ],
         records,
     )
 
@@ -528,6 +549,35 @@ def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> d
             "verificationEvidence": ["core/crates/cloak-core/src/models.rs#tests"],
             "statusTier": "implemented",
             "releaseDeltaNote": "APFS clones / Linux reflinks share unmodified blocks on the same volume with SHA-256 verification; additional storage allocates on divergence and resident/GPU memory is not shared.",
+        },
+        {
+            "id": "paranoid_local_first_consultation",
+            "pillar": "Local AI & Private Cloud",
+            "platform": "cross_platform_desktop",
+            "release": "source",
+            "featureGate": "none",
+            "runtimePackDependency": None,
+            "defaultState": "local_first_single_abstract_question_with_review",
+            "enforcementSite": "core/crates/cloak-core/src/paranoid.rs:evaluate_paranoid_status",
+            "sourceImplementation": "present" if paranoid_impl else "absent",
+            "callerWiring": {
+                "rustCore": "wired" if paranoid_impl else "absent",
+                "macos": "wired" if "paranoidStatusPill" in paranoid_mac_swift else "pending",
+                "windows": "wired" if "paranoidAction" in paranoid_win_tsx else "pending",
+                "linux": "wired" if "paranoidAction" in paranoid_win_tsx else "pending",
+                "ios": "pending",
+                "android": "pending",
+            },
+            "behavioralVerification": paranoid_behav,
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
+            "verificationEvidence": [
+                "core/crates/cloak-core/src/paranoid.rs#tests",
+                "core/crates/cloak-door/tests/paranoid_mode_e2e.rs",
+                "app/Tests/CloakTests/ParanoidModeTests.swift",
+                "scripts/bench_paranoid_comparison.py",
+            ],
+            "statusTier": status_tier(paranoid_impl, paranoid_wired, paranoid_ok),
+            "releaseDeltaNote": "Shared local-first Paranoid Mode status, single abstract question consultation, quasi-identifier disclosure review with interactive fact removal, single-worker bounded cover traffic, ApprovalBindingV3 spend lifecycle, and ObservationReceiptV2 local receipts wired across Rust, macOS, Windows 11, and Linux. Anonymous zkAPI payments remain macOS-only with no weaker substitute on Windows or Linux.",
         },
     ]
 

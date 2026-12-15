@@ -696,7 +696,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         offlineEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue)
                     )
                 },
-                taskmarketDataDir: { supportPath }),
+                taskmarketDataDir: { supportPath },
+                paranoidPolicy: { [weak self] in
+                    let s = AppSettings.standard
+                    let sup = self?.supervisor
+                    let torRunning = sup?.phase == .running
+                    let localReady = s.externalLocalSelection != nil
+                        || (self?.madeChat.map { $0.llamaBlock == nil } ?? (self?.download.state == .installed))
+                    let installedLabel: String? = s.externalLocalSelection?.serverName
+                        ?? (self?.download.state == .installed ? s.answerModel : nil)
+                    return Door.ParanoidDoorPolicy(
+                        enabled: s.paranoidModeEnabled,
+                        offlineSessionEnforced: s.offlineSessionEnforced,
+                        securityProfile: s.effectiveSecurityProfile.rawValue,
+                        localModelReady: localReady,
+                        installedModelLabel: installedLabel,
+                        torReady: torRunning,
+                        coverRequired: s.paranoidModeEnabled || s.effectiveSecurityProfile.enforcesTorAndCover || s.cover,
+                        coverState: sup?.coverSessionState.rawValue ?? "off",
+                        zkapiReady: torRunning,
+                        rewriterReady: torRunning,
+                        hostRamGb: max(1, UInt64(ProcessInfo.processInfo.physicalMemory / 1_073_741_824))
+                    )
+                }),
             port: { AppSettings.standard.doorPort })
         instance.onSecretTripwire = { prompt in
             guard AppSettings.standard.doorTripwireHUD else { return .block }

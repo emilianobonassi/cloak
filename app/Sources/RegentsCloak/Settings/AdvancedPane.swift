@@ -45,9 +45,11 @@ struct AdvancedPane: View {
             Section("Cover Traffic") {
                 Row("Cover traffic", note: "Periodically fetches random public web pages over isolated Tor circuits (~3 requests/min) to blur when your real prompts leave this Mac. Toggles live with no restart.") {
                     Switch("Cover traffic", isOn: $settings.cover)
-                        .disabled(!settings.securityProfile.allowsAnyCloud || settings.securityProfile.enforcesTorAndCover)
+                        .disabled(!settings.securityProfile.allowsAnyCloud || settings.securityProfile.enforcesTorAndCover || settings.paranoidModeEnabled)
                 }
-                if settings.securityProfile.enforcesTorAndCover {
+                if settings.paranoidModeEnabled {
+                    Label("Locked on while Paranoid Mode is on.", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
+                } else if settings.securityProfile.enforcesTorAndCover {
                     Label("Always on under \(settings.securityProfile.title).", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
                 } else if !settings.securityProfile.allowsAnyCloud {
                     Label("Off under \(settings.securityProfile.title).", systemImage: "laptopcomputer").font(.caption).foregroundStyle(.secondary)

@@ -228,4 +228,8 @@ export const cloakIpc = {
   opengradientAction: actionRpc("opengradient_action"),
   pearlAction: actionRpc("pearl_action"),
   secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),
+  paranoidAction: actionRpc<Record<string, unknown>>("paranoid_action"),
+  setParanoidMode: (enabled: boolean): Promise<T.AppStateSnapshot> => rpc("set_paranoid_mode", { enabled }),
+  getParanoidCoverStatus: (): Promise<Record<string, unknown>> => rpc("get_paranoid_cover_status"),
+  setParanoidCoverCap: (maxMb: number, stopSession = false): Promise<Record<string, unknown>> => rpc("set_paranoid_cover_cap", { maxMb, stopSession }),
 };

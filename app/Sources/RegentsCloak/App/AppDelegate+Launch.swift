@@ -99,6 +99,7 @@ extension AppDelegate {
         noticeFinishedDownloads()
         supervisor.allowStart = { AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud }
         supervisor.allowDirectCloud = { AppSettings.standard.effectiveSecurityProfile == .privateCloud }
+        supervisor.isParanoidModeLocked = { AppSettings.standard.paranoidModeEnabled }
         supervisor.runtimePacks.fundsTransportResolver = { id, allowTorAutoStart in
             switch id {
             case .zcash: try await ZcashWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
@@ -314,7 +315,7 @@ extension AppDelegate {
             }) { syncPrimeAgentProfileIfWired() }
         }
         Task { [supervisor] in
-            for await _ in Observations({ (supervisor.phase == .running, AppSettings.standard.cover) }) { supervisor.syncCover() }
+            for await _ in Observations({ (supervisor.phase == .running, AppSettings.standard.cover, AppSettings.standard.paranoidModeEnabled) }) { supervisor.syncCover() }
         }
         Task {
             for await enabled in Observations({ AppSettings.standard.clipboardSecretGuard }) {
@@ -399,7 +400,7 @@ extension AppDelegate {
             _ = try? await PersonalAgentHomeClient.reconcileJobsOnStartup(dataDir: dir)
             for await snap in Observations({
                 PolicySyncSnapshot(
-                    rawProfile: AppSettings.standard.securityProfile.rawValue,
+                    rawProfile: AppSettings.standard.effectiveSecurityProfile.rawValue,
                     offline: AppSettings.standard.offlineSessionEnforced,
                     dimensions: AgentHomeStore.liveDimensions(settings: .standard, supervisor: supervisor)
                 )

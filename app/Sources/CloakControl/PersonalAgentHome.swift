@@ -88,6 +88,7 @@ public struct PolicyDimensions: Codable, Equatable, Hashable, Sendable {
     public var neuralPiiFailClosed = true
     public var globalPrivateTermsDigest = ""
     public var spendDailyRemainingMicroUsd: UInt64?
+    public var paranoidModeEnabled: Bool? = nil
 
     public init(
         securityProfile: String = "localOnly",

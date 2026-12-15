@@ -67,6 +67,7 @@ pub mod notebooks;
 pub mod observation_receipt;
 pub mod opengradient;
 pub mod orbio;
+pub mod paranoid;
 pub mod pearl;
 pub mod permissions;
 pub mod pin_updates;
@@ -485,9 +486,9 @@ pub use state::{
     ChatTurnRequest,
     ChatTurnResponse, CloakConfig, ConnectedAppDto, ConnectedAppPolicy, ConnectedAppRecord,
     CreatedAppResponse, DEFAULT_DOOR_PORT, DoorConnectionCheck, FirewallRulePatch, FreeMemory,
-    ProofFreshness, ResponseEffort, ScrubPreviewResult, SmartPrivatePreset, SpendPolicyDto,
-    SpendPolicyPatch, VenicePays, VeniceTopUpGuard, constant_time_eq, generate_app_api_key,
-    hash_api_key, sha256,
+    ParanoidSavedPosture, ProofFreshness, ResponseEffort, ScrubPreviewResult, SmartPrivatePreset,
+    SpendPolicyDto, SpendPolicyPatch, VenicePays, VeniceTopUpGuard, constant_time_eq,
+    generate_app_api_key, hash_api_key, sha256,
 };
 pub use storage::{
     FINANCIAL_STATE_REL_PATHS, NON_FINANCIAL_DATA_REL_PATHS, PathKeyedCache, ProcessJobObject,
@@ -677,6 +678,7 @@ pub use trust_bundle::{
     sha256_file_hex, sha256_hex, verify_minisign_signature, verify_receipt_bundle_bytes,
     verify_receipt_bundle_file,
 };
+pub use paranoid::*;
 pub use pearl::{
     PEARL_API_KEY_PREFIX, PEARL_CATALOG_TTL_SECS, PEARL_DASHBOARD_URL, PEARL_EU_BASE_URL,
     PEARL_GLOBAL_BASE_URL, PEARL_MAX_RECEIPTS, PEARL_MCP_READ_TOOLS, PEARL_MCP_TOOLS,

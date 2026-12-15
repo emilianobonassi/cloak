@@ -36,7 +36,7 @@ import { CloakTileLogo } from "../components/BrandMark";
 import { ChatList } from "../components/ChatList";
 import { CloudProviderPicker } from "../components/CloudProviderPicker";
 import type { CloudProviderTab } from "../lib/navigation";
-import { ContinueDialog, Elapsed, PendingTurnRow, ReviewDialog, SentButton, SentDialog, SignatureLine, SurplusReceiptLine, signatureBorder, type ContinueOption, type ContinueSource } from "../components/ChatTurnDetails";
+import { ContinueDialog, Elapsed, ParanoidConsultationModal, PendingTurnRow, ReviewDialog, SentButton, SentDialog, SignatureLine, SurplusReceiptLine, signatureBorder, type ContinueOption, type ContinueSource, type LiveConsultationPreviewDto } from "../components/ChatTurnDetails";
 import { ConfirmModal, Modal, StatusPill } from "../components/Controls";
 import { AlertBanner, CollapsiblePills, DictationButton, ModelProgressStrip, ProgressBar, SubtlePanel } from "../components/primitives";
 import { TaskCard, taskEndTitle } from "../components/TaskCard";
@@ -48,7 +48,7 @@ const CodingAgentQuickstartModal = lazy(() => import("../components/CodingAgentQ
 interface ChatViewProps {
   history: ChatHistory; state: AppStateSnapshot; localServers: DiscoveredLocalServerDto[]; ragFolders: RagFolderDto[]; credentialsStatus: ProviderCredentialsStatusDto | null; phase3Status: Phase3RuntimeStatusDto | null;
   onRefreshState: () => Promise<void>; onStateUpdated: (next: AppStateSnapshot) => void; onRefreshLocalServers: () => Promise<DiscoveredLocalServerDto[]>;
-  onUpdateRule: (patch: FirewallRulePatch) => Promise<void>; onUpdateSettings: (patch: AppSettingsPatch, msg?: string) => Promise<void>;
+  onUpdateRule: (patch: FirewallRulePatch) => Promise<void>; onUpdateSettings: (patch: AppSettingsPatch, msg?: string) => Promise<void>; onToggleParanoidMode?: (enabled: boolean) => Promise<void>;
   onOpenGeneral: () => void; onOpenConnectedApps: () => void; onOpenLiveTraffic: () => void; onOpenLocalModels: () => void; onOpenPrivateCloud: (tab?: CloudProviderTab) => void; onOpenPhonePairing?: () => void;
   drawerOpen?: boolean; drawerOverlay?: boolean; onToggleDrawer?: () => void; onStartAgain: (part: StopPart) => Promise<void>; onStartCloak: (stop: AbortSignal) => Promise<void>;
   onAnnounce: (msg: string) => void; openRequest: ChatOpenRequest | null; onOpenRequestHandled: () => void;
@@ -216,7 +216,7 @@ function SendOptions({ blocked, neverReword, onSendOriginal, onNeverReword }: { 
 }
 
 export function ChatView({
-  history, state, localServers, ragFolders, credentialsStatus, phase3Status, onRefreshState, onStateUpdated, onRefreshLocalServers, onUpdateRule, onUpdateSettings,
+  history, state, localServers, ragFolders, credentialsStatus, phase3Status, onRefreshState, onStateUpdated, onRefreshLocalServers, onUpdateRule, onUpdateSettings, onToggleParanoidMode,
   onOpenGeneral, onOpenConnectedApps, onOpenLiveTraffic, onOpenLocalModels, onOpenPrivateCloud, onOpenPhonePairing, drawerOpen = true, drawerOverlay = false, onToggleDrawer, onStartAgain, onStartCloak, onAnnounce, openRequest, onOpenRequestHandled,
 }: ChatViewProps) {
   const zkapiReady = Boolean(phase3Status?.zkapiReady), cloakRunning = phase3Status?.torState === "running" && phase3Status?.vmState === "running";
@@ -254,6 +254,64 @@ export function ChatView({
   useLayoutEffect(() => { setAttaching(0); setAttachingRecordings(0); return () => { attachmentSession.current++; }; }, [chat.id, route]);
   const [modal, setModal] = useState<null | "projects" | "quickstart">(null), [exportedTraceIds, setExportedTraceIds] = useState<Set<string>>(() => new Set()), [traceBusy, setTraceBusy] = useState(false), [phonePairedName, setPhonePairedName] = useState<string | null>(null);
   const [trioGuideDismissed, setTrioGuideDismissed] = useLocalStorageState("sh.regents.cloak.trioGuideDismissed", false, (r) => r === "true");
+  const [paranoidStatus, setParanoidStatus] = useState<{ pillLabel: string; selectedPosture: string; liveReadiness: string; missingPrerequisite?: string | null; externalCloudAgentCaveat: string } | null>(null);
+  const [paranoidDetailsOpen, setParanoidDetailsOpen] = useState(false);
+  const [consultOpen, setConsultOpen] = useState(false);
+  const [consultDraft, setConsultDraft] = useState("");
+  const [consultPreview, setConsultPreview] = useState<LiveConsultationPreviewDto | null>(null);
+  const consultSeq = useSeqGuard();
+  useEffect(() => { void cloakIpc.paranoidAction("status", { remoteRoute: route, pendingQuestionReview: review !== null }).then((r) => setParanoidStatus(r as typeof paranoidStatus)).catch(() => {}); }, [route, state.securityProfile, state.offlineSessionEnforced, state.paranoidModeEnabled, phase3Status?.torState, review]);
+  const buildConsultationPreview = useCallback((overrideText: string) => {
+    const seq = consultSeq.next();
+    const chatId = activeChatIdRef.current;
+    const terms = [state.privateWords, state.projectProfiles.find((p) => p.id === state.activeProjectId)?.privateTerms ?? ""].join("\n").split(/[\n,]/).map((s) => s.trim()).filter((s) => s.length >= 3);
+    const localHistoryMessages = chat.messages.map((m) => m.text).filter(Boolean);
+    const localAttachments = draftFiles.map((f) => ({ name: f.name, charCount: f.text.length }));
+    void cloakIpc.paranoidAction("prepare_live_consultation", {
+      draftText: overrideText,
+      localAttachments,
+      localHistoryMessages,
+      localNotesCharCount: 0,
+      prohibitedLocalValues: localAttachments.map((a) => a.name),
+      policy: { blockSecrets: true, maskEntities: true, privateTerms: terms },
+      viaTor: true,
+      quote: {
+        model: "zkapi-default",
+        provider: "zkapi",
+        destination: "zkAPI over Tor · fresh circuit",
+        maxChargeMicroUsd: state.spendPolicy.enabled ? state.spendPolicy.perCallLimitMicroUsd : null,
+        remainingBudgetMicroUsd: state.spendPolicy.enabled ? Math.max(0, state.spendPolicy.dailyLimitMicroUsd - (state.spendSnapshot.spentTodayMicroUsd + state.spendSnapshot.reservedMicroUsd)) : null,
+        ceilingEnforceable: state.spendPolicy.enabled && !state.spendSnapshot.corruptLedgerReason,
+        stoppableNow: true,
+        privacyBoundaryNote: "zkAPI separates payment credentials from inference. The provider can still read the submitted abstract question; Cloak does not claim confidential execution or zero retention without independent evidence.",
+      },
+    }).then((res) => {
+      if (!consultSeq.isCurrent(seq) || activeChatIdRef.current !== chatId) return;
+      setConsultPreview(res as unknown as LiveConsultationPreviewDto);
+      setConsultOpen(true);
+    }).catch((err) => {
+      if (!consultSeq.isCurrent(seq) || activeChatIdRef.current !== chatId) return;
+      fail(err, chatId);
+    });
+  }, [chat.messages, consultSeq, draftFiles, state.privateWords, state.projectProfiles, state.activeProjectId, state.spendPolicy, state.spendSnapshot]);
+  const removeConsultationFact = (factId: string) => {
+    if (!consultPreview) return;
+    const chatId = activeChatIdRef.current;
+    const terms = [state.privateWords, state.projectProfiles.find((p) => p.id === state.activeProjectId)?.privateTerms ?? ""].join("\n").split(/[\n,]/).map((s) => s.trim()).filter((s) => s.length >= 3);
+    void cloakIpc.paranoidAction("remove_fact", {
+      review: consultPreview.review,
+      factId,
+      policy: { blockSecrets: true, maskEntities: true, privateTerms: terms },
+      priorUserTurns: [],
+    }).then((next) => {
+      if (activeChatIdRef.current !== chatId) return;
+      const updated = next as { questionSent?: string };
+      if (typeof updated.questionSent === "string") {
+        setConsultDraft(updated.questionSent);
+        buildConsultationPreview(updated.questionSent);
+      }
+    }).catch((err) => fail(err, chatId));
+  };
 
   const fail = (err: unknown, id = chat.id) => setError({ chat: id, text: errText(err) });
   const syncTraces = (s: NearTracesSnapshotDto) => setExportedTraceIds(new Set(s.exported.map((f) => f.chatId.toLowerCase())));
@@ -276,7 +334,11 @@ export function ChatView({
   useEffect(() => {
     setVisibleLimit(WINDOW_STEP);
     setReview((r) => (r && r.chatId !== chat.id ? null : r));
-  }, [chat.id]);
+    consultSeq.next();
+    setConsultOpen(false);
+    setConsultPreview(null);
+    setConsultDraft("");
+  }, [chat.id, consultSeq]);
   useEffect(() => {
     stopReading();
     cancelDictation();
@@ -550,11 +612,12 @@ export function ChatView({
   };
   const submitTask = async () => { cancelDictation(); const text = prompt.trim(); if (!text || busy || runBlock !== null || !hasAgent(route)) return; const chatId = chat.id, back = { text, files: draftFiles }; emptyComposer(chatId); const model = await startFromBox(chatId, true, back); if (model !== null) await runTask(chatId, route, model, text); };
   const runAgain = async (taskRoute: "zkapi" | "tempo" | "venice", model: string, text: string) => { const chatId = chat.id, s = await cloakFirst(chatId, taskRoute, true); if (s === null) await runTask(chatId, taskRoute, model, text); else if (s.stop !== null) setError({ chat: chatId, text: s.stop }); };
-  const boxDraft = (allowScrubAndSend: boolean) => {
+  const boxDraft = (allowScrubAndSend: boolean, overridePrompt?: string) => {
     cancelDictation(); const files = draftFiles; if (visionBlocked) return null;
+    const rawPrompt = overridePrompt ?? prompt;
     const defPrompt = files.every((f) => f.kind === "audio" || f.kind === "video") ? "Summarize the attached transcript and list key takeaways." : files.every((f) => f.kind === "image" && !f.text) ? "Describe what you see in the attached image." : "Summarize the attached local files.";
-    const trimmed = prompt.trim() || (files.length ? defPrompt : ""); if (!trimmed || busy || attaching > 0) return null;
-    return { prompt: trimmed, text: allowScrubAndSend && preview ? preview.scrubbed : trimmed, files, allowScrubAndSend, back: { text: prompt.trim(), files } };
+    const trimmed = rawPrompt.trim() || (files.length ? defPrompt : ""); if (!trimmed || busy || attaching > 0) return null;
+    return { prompt: trimmed, text: allowScrubAndSend && preview && overridePrompt === undefined ? preview.scrubbed : trimmed, files, allowScrubAndSend, back: { text: rawPrompt.trim(), files } };
   };
   const draftTurn = (box: NonNullable<ReturnType<typeof boxDraft>>, model: string): DraftTurn => {
     const pays = route === "venice" ? venicePays : undefined;
@@ -586,12 +649,12 @@ export function ChatView({
     if (rewordsHere && reviewsRewrites) void go(chat.id, false); else send(route, (chatId, fresh) => void go(chatId, fresh));
   };
 
-  const runReview = async (of: "box" | "unsent", expectedFp?: string) => {
+  const runReview = async (of: "box" | "unsent", expectedFp?: string, overridePrompt?: string) => {
     const targetChatId = chat.id, seq = reviewSeq.next(); setReviewBusy(true);
     try {
       const turn = await (async () => {
         if (of === "unsent") { const u = chat.unsent; if (!u) return null; const wording: TurnWording = { kind: "reworded", text: u.reworded }; return { resend: { ...u.resend, wording }, send: (fp: string) => sendUnsent(wording, fp) }; }
-        const box = boxDraft(false); if (!box) return null;
+        const box = boxDraft(false, overridePrompt); if (!box) return null;
         const listed = activeModel === "" && (route === "venice" || route === "zkapi"), model = (listed ? await cloakFirst(targetChatId, route) : null) ?? (await boxModel());
         if (typeof model !== "string") { if (model.stop !== null) setError({ chat: targetChatId, text: model.stop }); return null; }
         const draft = draftTurn(box, model); return { resend: draft.resend, send: (fp: string) => send(route, (chatId, fresh) => { emptyComposer(targetChatId); askDraft(chatId, fresh, draft, fp); }) };
@@ -814,7 +877,9 @@ export function ChatView({
                   <DictationButton dictating={dictating} transcribing={transcribing} disabled={sending} onToggle={() => void toggleDictation()} />
                   {canUseNotes && !agentChat && <button type="button" aria-pressed={useRag} onClick={() => history.setIncludeNotes((v) => !v)} title="Add matching passages from your Library folders. They are included in the request." className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11.5px] font-medium cursor-pointer transition-colors ${useRag ? "bg-ok-bg border-ok-border text-ok" : "bg-subtle border-hairline text-sec"}`}><BookOpen aria-hidden="true" className="h-3.5 w-3.5" /><span>Local notes ({formatInt(ragFolders.length)})</span></button>}
                   {!agentChat && torRule !== null && <PrivacyToggle label="Tor" on={torOn} busy={torOn && phase3Status?.torState === "bootstrapping"} tip={torTip} icon={<Waypoints aria-hidden="true" className="h-3.5 w-3.5" />} onToggle={() => void onUpdateRule({ [torRule]: !torOn })} />}
-                  {route === "zkapi" && <PrivacyToggle label="Cover Traffic" on tip="Cover Traffic is always on for zkAPI. The Sealed VM visits random public pages over Tor, so your timing is hard to read." icon={<AudioWaveform aria-hidden="true" className="h-3.5 w-3.5" />} />}
+                  {route === "zkapi" && <PrivacyToggle label="Cover Traffic" on tip="Cover Traffic is always on for zkAPI. Bounded background pages over Tor; cannot prove anonymity." icon={<AudioWaveform aria-hidden="true" className="h-3.5 w-3.5" />} />}
+                  {paranoidStatus && <button type="button" aria-expanded={paranoidDetailsOpen} onClick={() => setParanoidDetailsOpen((v) => !v)} className="inline-flex items-center gap-1 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11px] font-medium text-sec cursor-pointer hover:bg-hover"><Shield aria-hidden="true" className="h-3 w-3" />{paranoidStatus.pillLabel}</button>}
+                  {state.paranoidModeEnabled && route === "local" && !state.offlineSessionEnforced && <button type="button" disabled={!prompt.trim()} onClick={() => { setConsultDraft(prompt); buildConsultationPreview(prompt); }} className="inline-flex items-center gap-1 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11px] font-medium text-ink cursor-pointer hover:bg-hover disabled:opacity-45 disabled:cursor-not-allowed"><Lock aria-hidden="true" className="h-3 w-3" />Consult Remote (Abstract)</button>}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {agentChat && runBlock !== null && cloakStart === null && <span className="text-[12px] text-sec">{runBlock}</span>}
@@ -826,6 +891,25 @@ export function ChatView({
                     : <button type="submit" disabled={busy || boxHeld || attaching > 0 || visionBlocked || (!prompt.trim() && draftFiles.length === 0)} className={`${hasCloudSecrets ? "cloak-btn-secondary" : "cloak-btn-primary"} inline-flex items-center gap-1.5`}>{rewordsHere && reviewsRewrites ? <PencilLine aria-hidden="true" className="h-3.5 w-3.5" /> : <Send aria-hidden="true" className="h-3.5 w-3.5" />}{sending ? "Sending…" : rewordsHere && reviewsRewrites ? "Rewrite" : hasCloudSecrets ? "Test Block" : "Send"}</button>}
                 </div>
               </div>
+              {paranoidDetailsOpen && paranoidStatus && (
+                <SubtlePanel className="py-2 text-[11.5px] space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-ink">Paranoid Mode</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(state.paranoidModeEnabled)}
+                      onClick={() => void (onToggleParanoidMode ? onToggleParanoidMode(!state.paranoidModeEnabled) : cloakIpc.setParanoidMode(!state.paranoidModeEnabled).then(onStateUpdated))}
+                      className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer ${state.paranoidModeEnabled ? "bg-ok-bg border-ok-border text-ok" : "bg-card border-strong text-sec"}`}
+                    >
+                      {state.paranoidModeEnabled ? "On · Locked" : "Off"}
+                    </button>
+                  </div>
+                  <p><strong>Selected:</strong> {paranoidStatus.selectedPosture} · <strong>Live:</strong> {paranoidStatus.liveReadiness}</p>
+                  {paranoidStatus.missingPrerequisite && <p className="text-warn">{paranoidStatus.missingPrerequisite}</p>}
+                  <p className="text-muted">{paranoidStatus.externalCloudAgentCaveat}</p>
+                </SubtlePanel>
+              )}
             </form>
           </div>
 
@@ -848,7 +932,17 @@ export function ChatView({
       <Modal open={suggesting && state.securityProfile === "privateCloud"} title="Suggestions" onClose={() => setSuggesting(false)} maxWidth="max-w-xl">
         <div className="space-y-1.5">{PRESETS.map(({ preset, label, Icon }) => { const s = suggestions?.find((x) => x.preset === preset), line = !s ? "Checking…" : s.ready ? (s.route === "venice" ? SUGGESTED_VENICE[state.venicePays] : SUGGESTED_PROVIDER[s.route]) : `Add funds or a NEAR API key to use ${label.toLowerCase()} cloud routing.`; return <button key={preset} type="button" disabled={!s} onClick={() => { if (!s) return; setSuggesting(false); history.setAgentOn(false); chooseRoute(s.route); cloakIpc.updateSettings({ smartPrivatePreset: s.preset }).catch((e: unknown) => fail(e)); }} className="flex w-full items-center gap-3 rounded-[10px] border border-hairline bg-card px-3 py-2.5 text-left cursor-pointer transition-colors hover:bg-hover disabled:cursor-default disabled:hover:bg-card"><span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] bg-hover text-sec"><Icon aria-hidden="true" className="h-4 w-4" /></span><span className="min-w-0 flex-1"><span className="block text-[13px] font-medium">{label}</span><span className="block min-h-[18px] truncate text-[12px] leading-snug text-sec" title={line}>{line}</span></span></button>; })}</div>
       </Modal>
-      <ReviewDialog review={review && review.chatId === chat.id ? review.ready : null} stale={review?.stale ?? false} busy={reviewBusy} onRefresh={() => review && review.chatId === chat.id && void runReview(review.of)} onSend={() => review && review.chatId === chat.id && void runReview(review.of, review.ready.fingerprint)} onClose={() => setReview(null)} />
+      <ReviewDialog review={review && review.chatId === chat.id ? review.ready : null} stale={review?.stale ?? false} busy={reviewBusy} privateTermsRaw={[state.privateWords, state.projectProfiles.find((p) => p.id === state.activeProjectId)?.privateTerms ?? ""].join("\n")} spendPolicy={state.spendPolicy} spendSnapshot={state.spendSnapshot} onRefresh={() => review && review.chatId === chat.id && void runReview(review.of)} onApplyEditedQuestion={(txt) => { if (review?.of === "box") { setPrompt(txt); void runReview("box", undefined, txt); } }} onSend={() => review && review.chatId === chat.id && void runReview(review.of, review.ready.fingerprint)} onClose={() => setReview(null)} />
+      <ParanoidConsultationModal
+        open={consultOpen}
+        draftText={consultDraft}
+        preview={consultPreview}
+        platform={state.platform}
+        onEditDraft={(nextText) => { setConsultDraft(nextText); buildConsultationPreview(nextText); }}
+        onRemoveFact={removeConsultationFact}
+        onCopyScrubbed={(txt) => { void navigator.clipboard?.writeText(txt).catch(() => {}); onAnnounce("Copied scrubbed abstract question"); }}
+        onClose={() => setConsultOpen(false)}
+      />
       <ContinueDialog source={continuing} options={continueOptions} nearKey={Boolean(credentialsStatus?.hasNearKey)} onAddNearKey={() => { setContinuing(null); onOpenPrivateCloud(); }} onContinue={continueInCloud} onClose={() => setContinuing(null)} />
       <SentDialog key={sentFor} request={sentShown} signature={sentReply?.nearSignature} surplusReceipt={sentReply?.surplusReceipt} phalaReceipt={sentReply?.phalaReceipt} phalaProof={sentReply?.phalaProof} restoredCount={sentReply?.restoredCount} waiting={sentReply === undefined} onClose={() => setSentFor(null)} />
       {modal === "projects" && <Suspense fallback={null}><ProjectsModal open state={state} ragFolders={ragFolders} onStateUpdated={onStateUpdated} onAnnounce={onAnnounce} onClose={() => setModal(null)} /></Suspense>}

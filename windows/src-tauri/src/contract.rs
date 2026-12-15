@@ -103,7 +103,7 @@ pub_dtos! {
         prime_tor: bool, prime_team_id: Option<String>, prime_show_gateway_models: bool,
         openrouter_require_zdr: bool, openrouter_allowed_hosts: Vec<String>, openrouter_attribution: bool,
         engy_require_zdr: bool, engy_allowed_regions: Vec<String>, engy_request_toploc: bool,
-        chutes_e2ee_enabled: bool, offline_session_enforced: bool, orbio_tor: bool,
+        chutes_e2ee_enabled: bool, offline_session_enforced: bool, paranoid_mode_enabled: bool, orbio_tor: bool,
         pearl_residency: String, pearl_store_prompts: String, pearl_tor: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] config_load_error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")] quarantined_config_path: Option<String>,

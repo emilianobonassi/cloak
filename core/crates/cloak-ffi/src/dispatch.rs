@@ -280,6 +280,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
             val(ffi_runtime().block_on(cloak_core::yukon::run(profile, offline, p.via_tor, p.tor_socks_proxy.as_deref(), p.request)).map_err(|e| FfiError::new(e.code(), e.to_string()))?)
         }
         "orbio" => dispatch_orbio(op, params),
+        "paranoid" => cloak_core::dispatch_paranoid_action(op, params).map_err(|(c, m)| FfiError::new(c, m)),
         "starfish" => dispatch_starfish(op, params),
         "seal" => dispatch_seal(op, params),
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),

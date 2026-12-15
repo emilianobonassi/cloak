@@ -74,6 +74,7 @@ public final class Supervisor {
     @ObservationIgnored public let managedMlxServe: MlxServeManagedRuntime
     @ObservationIgnored public var door: ((Int32) -> Void)?
     public var allowStart: () -> Bool = { true }; public var allowDirectCloud: () -> Bool = { true }
+    public var isParanoidModeLocked: @MainActor () -> Bool = { false }
     public var persistEncryptedKVCache: () -> Bool = { false }
     public var preferredMlxEngine: () -> ManagedMlxEnginePreference = { .vmlxWorker }
 
@@ -655,11 +656,43 @@ public final class Supervisor {
     public func quit(then done: @escaping () -> Void) { quitting = done; send(.quit) }
     public func settled() async -> Phase { for await phase in Observations({ self.phase }) where phase.isSettled { return phase }; return phase }
 
+    public var coverSessionState: CoverTraffic.SessionState { coverTraffic.sessionState }
+    public var coverSessionStats: (bytes: Int, maxBytes: Int, requests: Int, maxRequests: Int, failures: Int) {
+        (coverTraffic.sessionBytes, coverTraffic.maxBytesPerSession, coverTraffic.sessionRequests, coverTraffic.maxRequestsPerSession, coverTraffic.sessionFailures)
+    }
+    public func setCoverSessionCap(megabytes: Int) {
+        coverTraffic.setSessionLimits(maxBytes: max(megabytes, 1) * 1024 * 1024, maxRequests: coverTraffic.maxRequestsPerSession)
+        syncCover()
+    }
+    @discardableResult
+    public func endProtectedCoverSession() -> Bool {
+        guard !isParanoidModeLocked() else { return false }
+        coverTraffic.endProtectedSession()
+        cover = false
+        return true
+    }
+    public func restartProtectedCoverSession() {
+        if coverTraffic.sessionState == .stoppedSessionEnded { coverTraffic.stop(nextState: .off) }
+        syncCover()
+    }
+
     public func syncCover() {
-        guard phase == .running, let socket = torSocket else { coverTraffic.stop(); cover = nil; return }
-        let on = wantsCover()
-        if on { coverTraffic.start(torSocket: socket) } else { coverTraffic.stop() }
-        cover = on
+        guard phase == .running, let socket = torSocket else {
+            coverTraffic.stop(nextState: .pausedTorDown)
+            cover = nil
+            return
+        }
+        if coverTraffic.sessionState == .stoppedSessionEnded {
+            if isParanoidModeLocked() {
+                coverTraffic.stop(nextState: .off)
+            } else {
+                cover = false
+                return
+            }
+        }
+        let on = wantsCover() || isParanoidModeLocked()
+        if on { coverTraffic.start(torSocket: socket) } else { coverTraffic.stop(nextState: .off) }
+        cover = on && coverTraffic.sessionState == .active
     }
 
     public static func followCover(changed: @escaping @MainActor () -> Bool, underWay: @escaping @MainActor () -> Bool, restart: @escaping @MainActor () -> Void) async {

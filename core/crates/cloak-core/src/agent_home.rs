@@ -236,6 +236,8 @@ pub struct PolicyDimensions {
     pub neural_pii_fail_closed: bool,
     pub global_private_terms_digest: String,
     pub spend_daily_remaining_micro_usd: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paranoid_mode_enabled: bool,
 }
 
 impl Default for PolicyDimensions {
@@ -258,6 +260,7 @@ impl Default for PolicyDimensions {
             neural_pii_fail_closed: true,
             global_private_terms_digest: String::new(),
             spend_daily_remaining_micro_usd: None,
+            paranoid_mode_enabled: false,
         }
     }
 }

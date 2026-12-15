@@ -80,7 +80,11 @@ public final class CoverLog {
 }
 
 @MainActor
+@Observable
 public final class CoverTraffic {
+    public enum SessionState: String, Sendable { case off, active, pausedCapReached, pausedTorDown, stoppedSessionEnded }
+    public static let defaultMaxBytesPerSession = 16 * 1024 * 1024
+    public static let defaultMaxRequestsPerSession = 60
     public static let defaultPool: [String] = [
         "https://en.wikipedia.org/wiki/Main_Page", "https://en.wikipedia.org/wiki/Portal:Current_events", "https://en.wikipedia.org/wiki/Special:RecentChanges",
         "https://en.wikipedia.org/wiki/Special:NewPages", "https://en.wikipedia.org/wiki/Deaths_in_2026", "https://en.wikipedia.org/wiki/2026",
@@ -104,23 +108,65 @@ public final class CoverTraffic {
     ]
 
     public let log: CoverLog
-    private var task: Task<Void, Never>?; private var activeSocket: String?; private var generation: UInt64 = 0
+    public private(set) var sessionState: SessionState = .off
+    public private(set) var sessionBytes: Int = 0
+    public private(set) var sessionRequests: Int = 0
+    public private(set) var sessionFailures: Int = 0
+    public var maxBytesPerSession: Int = defaultMaxBytesPerSession
+    public var maxRequestsPerSession: Int = defaultMaxRequestsPerSession
+    private var task: Task<Void, Never>?
+    private var activeSocket: String?
+    private var pausedSocket: String?
+    private var generation: UInt64 = 0
 
     public init(log: CoverLog = CoverLog()) { self.log = log }
-    public var isRunning: Bool { task != nil }
+    public var isRunning: Bool { task != nil && sessionState == .active }
+    public var isCapReached: Bool { sessionBytes >= maxBytesPerSession || sessionRequests >= maxRequestsPerSession }
+
+    public static func isAllowedCoverURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              let host = url.host?.lowercased(), host != "localhost", !host.hasSuffix(".local"), !host.hasSuffix(".onion") else { return false }
+        return !["zkapi.regents.sh", "api.venice.ai", "cloud-api.near.ai", "api.boundless.computer", "api.surplusintelligence.ai", "openrouter.ai", "inference.pearlresearch.ai"]
+            .contains(where: { host == $0 || host.hasSuffix(".\($0)") })
+    }
+
+    public func setSessionLimits(maxBytes: Int, maxRequests: Int) {
+        maxBytesPerSession = max(maxBytes, 64 * 1024)
+        maxRequestsPerSession = max(maxRequests, 1)
+        if sessionState == .pausedCapReached, !isCapReached, let sock = pausedSocket ?? activeSocket {
+            start(torSocket: sock)
+        }
+    }
 
     public func start(torSocket: String) {
-        if task != nil, activeSocket == torSocket { return }
-        stop(); generation &+= 1
-        let gen = generation; activeSocket = torSocket
-        let subset = Array(Self.defaultPool.shuffled().prefix(16))
+        if task != nil, activeSocket == torSocket, sessionState == .active { return }
+        if isCapReached {
+            pausedSocket = torSocket
+            stop(nextState: .pausedCapReached)
+            return
+        }
+        stop(nextState: .off)
+        generation &+= 1
+        let gen = generation
+        activeSocket = torSocket
+        pausedSocket = torSocket
+        sessionState = .active
+        let subset = Array(Self.defaultPool.compactMap(URL.init(string:)).filter(Self.isAllowedCoverURL).shuffled().prefix(16))
         task = Task.detached(priority: .background) { [weak self] in
             try? await Task.sleep(for: .milliseconds(Int.random(in: 2_000...4_000)))
             while !Task.isCancelled {
-                if let url = subset.randomElement().flatMap(URL.init(string:)) {
+                if let url = subset.randomElement() {
                     let entry = await Self.fetch(url: url, torSocket: torSocket)
                     if !Task.isCancelled {
-                        await MainActor.run { guard let self, self.generation == gen, self.task != nil else { return }; self.log.append(entry) }
+                        let stopNow: Bool = await MainActor.run {
+                            guard let self, self.generation == gen, self.task != nil else { return true }
+                            self.log.append(entry)
+                            self.sessionRequests += 1; self.sessionBytes += entry.bytes
+                            if entry.error != nil { self.sessionFailures += 1 }
+                            if self.isCapReached { self.stop(nextState: .pausedCapReached); return true }
+                            return false
+                        }
+                        if stopNow { break }
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(Int.random(in: 12_000...28_000)))
@@ -128,7 +174,19 @@ public final class CoverTraffic {
         }
     }
 
-    public func stop() { generation &+= 1; task?.cancel(); task = nil; activeSocket = nil }
+    public func stop(nextState: SessionState = .off) {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+        if nextState == .pausedCapReached {
+            pausedSocket = activeSocket ?? pausedSocket
+        } else {
+            pausedSocket = nil
+        }
+        activeSocket = nil
+        sessionState = nextState
+    }
+    public func endProtectedSession() { stop(nextState: .stoppedSessionEnded) }
 
     private nonisolated static func fetch(url: URL, torSocket: String) async -> CoverEntry {
         let started = ContinuousClock.now
