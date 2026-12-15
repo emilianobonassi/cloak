@@ -186,8 +186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             acquireWorkLease: { bytes in
                 switch await Launch.supervisor.acquireWorkLease(.antseed, estimatedBytes: bytes) {
                 case .acquired(let leaseId, _): .success(leaseId)
-                case .denied(let reason): .failure("Insufficient memory: \(reason)")
-                case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
+                case .denied(let reason): .failure(WorkLeaseFailure("Insufficient memory: \(reason)"))
+                case .unavailable(let reason): .failure(WorkLeaseFailure("Memory coordinator unavailable: \(reason)"))
                 }
             },
             releaseWorkLease: { leaseId in
@@ -215,8 +215,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // its RAM honestly without falsely claiming foreground AI paused the Malibu process.
                 switch await Launch.supervisor.acquireWorkLease(.malibu, estimatedBytes: bytes, preemptibility: "nonPreemptible") {
                 case .acquired(let leaseId, _): .success(leaseId)
-                case .denied(let reason): .failure("Insufficient memory: \(reason)")
-                case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
+                case .denied(let reason): .failure(WorkLeaseFailure("Insufficient memory: \(reason)"))
+                case .unavailable(let reason): .failure(WorkLeaseFailure("Memory coordinator unavailable: \(reason)"))
                 }
             },
             releaseWorkLease: { leaseId in
@@ -252,8 +252,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             acquireWorkLease: { bytes in
                 switch await Launch.supervisor.acquireWorkLease(.darkbloom, estimatedBytes: bytes) {
                 case .acquired(let leaseId, _): .success(leaseId)
-                case .denied(let reason): .failure("Insufficient memory: \(reason)")
-                case .unavailable(let reason): .failure("Memory coordinator unavailable: \(reason)")
+                case .denied(let reason): .failure(WorkLeaseFailure("Insufficient memory: \(reason)"))
+                case .unavailable(let reason): .failure(WorkLeaseFailure("Memory coordinator unavailable: \(reason)"))
                 }
             },
             releaseWorkLease: { leaseId in

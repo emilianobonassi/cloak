@@ -346,6 +346,7 @@ struct LocalVoiceHardeningTests {
         struct HeavyReq: Encodable { let kind, modelId: String; let estimatedBytes: UInt64 }
         struct HeavyPlan: Decodable { let blockedByInFlight: String? }
         struct AuxAcqReq: Encodable { let kind: String; let estimatedBytes: UInt64 }
+        struct AuxAcqRes: Decodable { let acquired: Bool }
         struct AuxRelReq: Encodable { let kind: String }
         struct AuxRelRes: Decodable { let evictImmediately: Bool }
         struct PressureReq: Encodable { let level: String }
@@ -363,7 +364,8 @@ struct LocalVoiceHardeningTests {
         let plan: HeavyPlan = try gov.call("acquire_heavy", params: HeavyReq(kind: "localChat", modelId: "qwen4-35b", estimatedBytes: llmBytes))
         #expect(plan.blockedByInFlight == nil)
 
-        let _: [String: Bool] = try gov.call("acquire_auxiliary", params: AuxAcqReq(kind: "supertonicVoice", estimatedBytes: voiceBytes))
+        let auxAcq: AuxAcqRes = try gov.call("acquire_auxiliary", params: AuxAcqReq(kind: "supertonicVoice", estimatedBytes: voiceBytes))
+        #expect(auxAcq.acquired)
         let duringPlayback: Snapshot = try gov.call("snapshot")
         #expect(duringPlayback.activeHeavy == "localChat")
         #expect(duringPlayback.activeAuxiliaries.contains("supertonicVoice"))

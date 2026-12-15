@@ -109,7 +109,7 @@ public final class ColonyWorker {
                 activeWorkLeaseId = id
                 leaseId = id
             case .failure(let denial):
-                fail(denial)
+                fail(denial.message)
                 return
             }
             await checkInstallation()

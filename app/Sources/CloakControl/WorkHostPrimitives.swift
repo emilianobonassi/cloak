@@ -6,6 +6,13 @@ import Security
 // MARK: - Generic Work Host Lifecycle & Control Socket Primitives
 // Reusable across Malibu, Antseed, Darkbloom, Yukon, and future P2P / Work host apps.
 
+/// Typed refusal error returned when `MemoryGovernor` denies or cannot coordinate a Work lease.
+public struct WorkLeaseFailure: Error, LocalizedError, Sendable, Equatable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
 /// Validates owner-only Unix domain control sockets (e.g., `$TMPDIR/macprovider-cli/ctl.sock`,
 /// Antseed / Darkbloom local IPC sockets) AND their immediate parent directory before probing or connecting.
 public enum WorkControlSocketPath {

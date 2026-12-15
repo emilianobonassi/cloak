@@ -1979,7 +1979,11 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
         }
         "agent_home.job_list" => val(jobs()?.list().map_err(err)?),
         "agent_home.job_reconcile_startup" => {
-            let session_id = params.get("sessionId").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or_else(cloak_core::current_runtime_session_id);
+            let session_id: &str = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(cloak_core::current_runtime_session_id());
             val(jobs()?.reconcile_abandoned_jobs(session_id, now).map_err(err)?)
         }
         "agent_home.job_upsert" => val(jobs()?.upsert(ffi_params!(params; job: cloak_core::DurableJob).job).map_err(err)?),

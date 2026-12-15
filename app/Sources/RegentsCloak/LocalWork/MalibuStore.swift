@@ -58,7 +58,7 @@ final class MalibuStore {
 
     private var refreshTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
-    @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) async -> Result<UInt64, String>
+    @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) async -> Result<UInt64, WorkLeaseFailure>
     @ObservationIgnored private let releaseWorkLease: @MainActor (UInt64) -> Void
     private var activeWorkLeaseId: UInt64?
     private var workLeaseDeniedDuringProbe = false
@@ -99,7 +99,7 @@ final class MalibuStore {
     }
 
     init(
-        acquireWorkLease: @escaping @MainActor (UInt64) async -> Result<UInt64, String> = { _ in .success(0) },
+        acquireWorkLease: @escaping @MainActor (UInt64) async -> Result<UInt64, WorkLeaseFailure> = { _ in .success(0) },
         releaseWorkLease: @escaping @MainActor (UInt64) -> Void = { _ in }
     ) {
         self.acquireWorkLease = acquireWorkLease
@@ -128,7 +128,7 @@ final class MalibuStore {
                 workLeaseDeniedDuringProbe = false
             case .failure(let denial):
                 workLeaseDeniedDuringProbe = true
-                installerMessage = "Malibu host is running outside Cloak's memory budget (\(denial)); stop Malibu manually to free unified memory."
+                installerMessage = "Malibu host is running outside Cloak's memory budget (\(denial.message)); stop Malibu manually to free unified memory."
             }
         } else {
             workLeaseDeniedDuringProbe = false
@@ -471,7 +471,7 @@ final class MalibuStore {
                 activeWorkLeaseId = leaseId
                 acquiredLeaseForInstall = leaseId
             case .failure(let denial):
-                installerMessage = "Cannot start Malibu host right now: \(denial)"
+                installerMessage = "Cannot start Malibu host right now: \(denial.message)"
                 return
             }
         }

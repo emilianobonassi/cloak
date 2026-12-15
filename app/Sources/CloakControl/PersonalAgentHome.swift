@@ -172,6 +172,38 @@ public struct ApprovalBindingV3: Codable, Equatable, Hashable, Sendable {
     public let challengeNonce: String
     public let approvingPrincipalId: UUID
     public let approvingDeviceId: String
+
+    public init(
+        schemaVersion: UInt32 = 3,
+        approvalId: UUID,
+        operationKind: String,
+        stage: ApprovalStage,
+        destination: String,
+        artifactOrArgsSha256: String,
+        maxCostMicroUsd: UInt64,
+        currency: String,
+        expiresAtRfc3339: String,
+        policyEpoch: UInt64,
+        postureHash: String,
+        challengeNonce: String,
+        approvingPrincipalId: UUID,
+        approvingDeviceId: String
+    ) {
+        self.schemaVersion = schemaVersion
+        self.approvalId = approvalId
+        self.operationKind = operationKind
+        self.stage = stage
+        self.destination = destination
+        self.artifactOrArgsSha256 = artifactOrArgsSha256
+        self.maxCostMicroUsd = maxCostMicroUsd
+        self.currency = currency
+        self.expiresAtRfc3339 = expiresAtRfc3339
+        self.policyEpoch = policyEpoch
+        self.postureHash = postureHash
+        self.challengeNonce = challengeNonce
+        self.approvingPrincipalId = approvingPrincipalId
+        self.approvingDeviceId = approvingDeviceId
+    }
 }
 
 extension PolicyDimensions {

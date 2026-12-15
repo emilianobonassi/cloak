@@ -1,3 +1,4 @@
+import CloakControl
 import Foundation
 import Observation
 
@@ -21,7 +22,7 @@ public final class DarkbloomMode {
         public var saveChosenModel: @MainActor @Sendable (String?) -> Void
         public var qosPolicy: @MainActor @Sendable () -> ServingQoSPolicy
         public var hostCondition: @Sendable () -> ServingHostCondition
-        public var acquireWorkLease: @MainActor @Sendable (UInt64) async -> Result<UInt64, String>
+        public var acquireWorkLease: @MainActor @Sendable (UInt64) async -> Result<UInt64, WorkLeaseFailure>
         public var releaseWorkLease: @MainActor @Sendable (UInt64) -> Void
         public var pollInterval, reconnectDelay: Duration
 
@@ -43,7 +44,7 @@ public final class DarkbloomMode {
             saveChosenModel: @escaping @MainActor @Sendable (String?) -> Void = { v in if let v { UserDefaults.standard.set(v, forKey: DarkbloomMode.modelKey) } else { UserDefaults.standard.removeObject(forKey: DarkbloomMode.modelKey) } },
             qosPolicy: @escaping @MainActor @Sendable () -> ServingQoSPolicy = { .default },
             hostCondition: @escaping @Sendable () -> ServingHostCondition = { ServingHostCondition(onBattery: false, thermal: .nominal, hour: 12) },
-            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) async -> Result<UInt64, String> = { _ in .success(0) },
+            acquireWorkLease: @escaping @MainActor @Sendable (UInt64) async -> Result<UInt64, WorkLeaseFailure> = { _ in .success(0) },
             releaseWorkLease: @escaping @MainActor @Sendable (UInt64) -> Void = { _ in },
             pollInterval: Duration = .seconds(5), reconnectDelay: Duration = .seconds(3)
         ) {
@@ -372,7 +373,7 @@ public final class DarkbloomMode {
                 case .failure(let denial):
                     if self.startGeneration == gen {
                         starting = false
-                        failure = DarkbloomFailure("Cannot start Darkbloom right now", detail: denial)
+                        failure = DarkbloomFailure("Cannot start Darkbloom right now", detail: denial.message)
                     }
                     return
                 }

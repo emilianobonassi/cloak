@@ -1399,6 +1399,17 @@ impl ProjectContextPackStore {
         live_policy: &PolicySnapshot,
         now: DateTime<Utc>,
     ) -> Result<HandoffCommitOutcome, AgentHomeError> {
+        let pre_proposal = self
+            .list_proposals()?
+            .into_iter()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        ensure(pre_proposal.status == ProposalStatus::Pending, || {
+            AgentHomeError::integrity(
+                "proposal_not_pending",
+                format!("Proposal is {:?}, not pending.", pre_proposal.status),
+            )
+        })?;
         let preview = self.inspect_staged_handoff(proposal_id)?;
         let outcome = self.commit_handoff_from_approved_proposal(
             proposal_id,
