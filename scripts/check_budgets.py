@@ -35,15 +35,15 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# Production-only ceiling for the Stable 0.11.0 bug-fix release train
-# (owner-authorized 2026-12-14, aligned with Cycle 4B `beta` `8e2bf383`).
-# Covers Tier A/B production security & truthfulness fixes, Stable Audit Waves
-# #1-#9, Cloud Audit B1-B8 / M1-M8, and reconciled Cloud /break-ui fixes while
-# remaining -2.8% (-9,016 LOC) below the 324,016 baseline until the next
-# simplification wave ratchets the ceiling back down. Zero LOC gaming / line
-# compression is enforced; tests, formal specs, and Dev harnesses remain
-# uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict.
-MAX_PROD_LOC = 315_000
+# Production-only ceiling for the Stable 0.11.1 security & bug-fix release train
+# (owner-authorized 2026-12-14). Covers Tier A/B security & truthfulness fixes,
+# Stable Audit Waves #1-#9, Cloud Audit B1-B8 / B12 / M1-M8, Cloud Audit §3
+# wallet/parser/credential hardening, and Cloud Model New/Private badges while
+# remaining -2.2% (-7,016 LOC) below the 324,016 baseline until the post-0.11.1
+# Benchmarks FFI consolidation wave ratchets the ceiling back down. Zero LOC
+# gaming / line compression is enforced; tests, formal specs, and Dev harnesses
+# remain uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict.
+MAX_PROD_LOC = 317_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89
