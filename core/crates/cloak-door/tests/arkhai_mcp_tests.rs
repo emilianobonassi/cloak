@@ -112,7 +112,7 @@ async fn arkhai_mcp_tools_enforce_permissions_disclosure_remote_lease_and_no_aut
         user_md: String::new(),
     });
 
-    // 1. tools/list AND REST capabilities_json() both advertise all 5 cloak_arkhai_* tools (P2-4).
+    // 1. tools/list AND REST capabilities_json() both advertise all 6 cloak_arkhai_* tools (incl. Phase 4B live listings).
     let listed = call_mcp(&allow_b, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), None).await;
     let names: Vec<&str> = listed["result"]["tools"]
         .as_array()
@@ -132,6 +132,7 @@ async fn arkhai_mcp_tools_enforce_permissions_disclosure_remote_lease_and_no_aut
         "cloak_arkhai_propose_deal",
         "cloak_arkhai_verify_hardware",
         "cloak_arkhai_deal_status",
+        "cloak_arkhai_fetch_live_listings",
     ] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
         assert!(cap_tools.iter().any(|t| t == expected), "missing capability {expected}");

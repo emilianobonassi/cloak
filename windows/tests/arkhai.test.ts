@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { brief, cents, compare, initialDraft, readDraft, requestIssue, usd, type Draft } from "../src/lib/arkhai.ts";
+import { arkhaiNetworks, brief, cents, cleanDisplay, compare, createArkhaiEpochGate, formatBroadcastStatus, formatDealStage, grouped, guardedHardwareProbeCommand, initialDraft, networkMeta, nextDealDeadlineMs, plural, readDraft, requestIssue, sampleHardwareProbe, sanitizeShellComment, shortHash, usd, type Draft } from "../src/lib/arkhai.ts";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
 
@@ -71,4 +71,60 @@ test("Arkhai readDraft fails closed on corrupted, oversized, or out-of-range sto
     store.set("bad", raw);
     assert.throws(() => readDraft("bad"));
   }
+});
+
+test("Arkhai network metadata, probe sanitization, and bounded sample hardware probe", () => {
+  assert.equal(arkhaiNetworks.length, 3);
+  assert.equal(networkMeta(undefined).id, "ethereumMainnet");
+  assert.equal(networkMeta("ethereumMainnet").chainId, 1);
+  assert.equal(networkMeta("ethereumMainnet").liveEscrowSupported, true);
+  assert.equal(networkMeta("baseSepolia").chainId, 84532);
+  assert.equal(networkMeta("baseSepolia").liveEscrowSupported, true);
+  assert.equal(networkMeta("baseMainnet").liveEscrowSupported, false);
+
+  const cmd = guardedHardwareProbeCommand("rack-1\nrm -rf /\u202Eevil", "ark-123");
+  assert.equal(cmd.split("\n").length, 2);
+  assert.ok(!cmd.includes("\u202E"));
+  assert.equal(sanitizeShellComment("a\nb\rc"), "a b c");
+
+  const sample = sampleHardwareProbe("H200", 64);
+  assert.equal(sample.truncated, true);
+  assert.equal(sample.text.split("\n").length, 16);
+
+  assert.equal(plural(0, "listing"), "0 listings");
+  assert.equal(plural(1, "listing"), "1 listing");
+  assert.equal(plural(1284, "listing"), "1,284 listings");
+  assert.equal(grouped(9999), "9,999");
+  assert.equal(cleanDisplay("   "), null);
+  assert.equal(cleanDisplay(" rack-1 "), "rack-1");
+  assert.equal(shortHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "0xaaaaaaaa…aaaaaaaa");
+  assert.equal(formatBroadcastStatus("approvePending"), "Approval pending");
+  assert.equal(formatBroadcastStatus("approveConfirmed"), "Approval confirmed");
+  assert.equal(formatBroadcastStatus("pendingReceipt"), "Confirming…");
+  assert.equal(formatDealStage("escrowLocked"), "Escrow locked");
+
+  // P1 #5, #8, #9: Monotonic epoch gate discards stale post-await writes & deal deadline scheduler filters unconfirmed live escrows
+  const gate = createArkhaiEpochGate();
+  const w1 = gate.begin("wallet");
+  const s1 = gate.begin("snapshot");
+  assert.equal(gate.isCurrent("wallet", w1), true);
+  const w2 = gate.begin("wallet");
+  assert.equal(gate.isCurrent("wallet", w1), false);
+  assert.equal(gate.isCurrent("wallet", w2), true);
+  gate.invalidateNetworkBound();
+  assert.equal(gate.isCurrent("wallet", w2), false);
+  assert.equal(gate.isCurrent("snapshot", s1), true);
+  gate.invalidateAll();
+  assert.equal(gate.isCurrent("snapshot", s1), false);
+
+  const nowMs = Date.parse("2026-12-15T12:00:00Z");
+  const nextMs = nextDealDeadlineMs([
+    { stage: "escrowLocked", liveBroadcast: true, broadcastStatus: "pendingReceipt", escrowUid: null, reclaimDeadlineUtc: "2026-12-15T12:05:00Z" },
+    { stage: "escrowLocked", liveBroadcast: true, broadcastStatus: "confirmed", escrowUid: "0x11", reclaimDeadlineUtc: "2026-12-15T13:00:00Z" },
+    { stage: "escrowLocked", liveBroadcast: false, reclaimDeadlineUtc: "2026-12-15T12:30:00Z" },
+  ], nowMs);
+  assert.equal(nextMs, Date.parse("2026-12-15T12:30:00Z"));
+  assert.equal(nextDealDeadlineMs([
+    { stage: "escrowLocked", liveBroadcast: false, reclaimDeadlineUtc: "2026-12-15T11:00:00Z" },
+  ], nowMs), nowMs);
 });

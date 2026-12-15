@@ -221,6 +221,7 @@ export const cloakIpc = {
   exportHermesCloudBundle: (profileName?: string | null, maskPii = true): Promise<T.HermesCloudBundleExportDto> => rpc("export_hermes_cloud_bundle", { profileName: profileName ?? null, maskPii }),
   createHermesRemoteMcpLease: bindOpts<{ label?: string; ttlMinutes?: number; allowContextRead?: boolean; allowMemory?: boolean; allowWriteDraft?: boolean; allowTaskmarketRead?: boolean; allowTaskmarketPropose?: boolean }, T.HermesRemoteMcpCreateOutcomeDto>("create_hermes_remote_mcp_lease"),
   taskmarketAction: actionRpc("taskmarket_action"),
+  arkhaiAction: actionRpc("arkhai_action"),
   agentHomeAction: actionRpc("agent_home_action"),
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),

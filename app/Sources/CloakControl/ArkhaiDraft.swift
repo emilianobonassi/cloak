@@ -392,4 +392,63 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
     public func verifiedBrief(displayed: String, at now: Date) -> String? {
         brief(compare(at: now)) == displayed ? displayed : nil
     }
+
+    /// Parses RFC3339 deal reclaim deadlines and returns unique sorted future instants (capped at 256)
+    /// so `TimelineView(.explicit(...))` transitions expired escrows to Reclaimable automatically.
+    public static func upcomingDealDeadlines(from isoDeadlines: [String], after now: Date) -> [Date] {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        let dates = Set(isoDeadlines.compactMap { raw -> Date? in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return nil }
+            return withFrac.date(from: t) ?? plain.date(from: t)
+        }.filter { $0.timeIntervalSinceReferenceDate.isFinite && $0 > now && $0 < Date.distantFuture })
+        return Array(dates.sorted().prefix(256))
+    }
+}
+
+/// Monotonic per-domain request epoch gate that discards stale post-`await` responses across
+/// rapid network switches, SecurityProfile/Offline toggles, VRAM clicks, and journal clears.
+public struct ArkhaiEpochGate: Equatable, Sendable {
+    public enum Domain: Sendable {
+        case snapshot, wallet, orderbook, route
+    }
+
+    public private(set) var snapshot: UInt64 = 0
+    public private(set) var wallet: UInt64 = 0
+    public private(set) var orderbook: UInt64 = 0
+    public private(set) var route: UInt64 = 0
+
+    public init() {}
+
+    public mutating func begin(_ domain: Domain) -> UInt64 {
+        switch domain {
+        case .snapshot: snapshot &+= 1; return snapshot
+        case .wallet: wallet &+= 1; return wallet
+        case .orderbook: orderbook &+= 1; return orderbook
+        case .route: route &+= 1; return route
+        }
+    }
+
+    public func isCurrent(_ token: UInt64, for domain: Domain) -> Bool {
+        switch domain {
+        case .snapshot: return token == snapshot
+        case .wallet: return token == wallet
+        case .orderbook: return token == orderbook
+        case .route: return token == route
+        }
+    }
+
+    public mutating func invalidateNetworkBound() {
+        wallet &+= 1
+        orderbook &+= 1
+        route &+= 1
+    }
+
+    public mutating func invalidateAll() {
+        snapshot &+= 1
+        invalidateNetworkBound()
+    }
 }

@@ -11,6 +11,10 @@ struct BreakUIArkhaiOverride {
     var pasteRejected = false
     var snapshot: ArkhaiSnapshotDTO? = nil
     var route: ComputeRouteRecommendationDTO? = nil
+    var walletLabel: String? = nil
+    var walletAddress: String? = nil
+    var walletStatus: ArkhaiWalletStatusDTO? = nil
+    var liveOrderbook: LiveOrderbookSnapshotDTO? = nil
     var ephemeralNodeSpec: EphemeralNodeSpecDTO? = nil
     var shieldedFundingPlan: ShieldedFundingPlanDTO? = nil
     var bountyMargin: BountyMarginReportDTO? = nil
@@ -898,6 +902,22 @@ final class BreakUIStore {
                 "shareableMarkdown": "### Arkhai Compute Proof (Redacted)", "createdAtUtc": "2026-12-13T12:05:00Z",
             ]
         }
+        if id.contains("worst") || id.contains("demo0002") || id.contains("huge0001") {
+            let liveStatus = id.contains("worst001") ? "confirmed" : (id.contains("worst002") ? "reverted" : (id.contains("worst003") ? "reclaimPending" : (id.contains("worst004") ? "approvePending" : "pendingReceipt")))
+            d["network"] = id.contains("worst002") ? "baseSepolia" : "ethereumMainnet"
+            d["liveBroadcast"] = true
+            d["escrowContract"] = "0xB2c808911E84E80156101983897Da7c80e13cB47"
+            d["tokenAddress"] = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+            d["approveTxHash"] = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            if liveStatus != "approvePending" {
+                d["escrowTxHash"] = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                d["escrowUid"] = "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+            }
+            if liveStatus == "reclaimPending" {
+                d["reclaimTxHash"] = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }
+            d["broadcastStatus"] = liveStatus
+        }
         return d
     }
 
@@ -920,7 +940,7 @@ final class BreakUIStore {
         if mode == .empty {
             return Self.decode(Self.enc([
                 "evidenceState": "unpinnedLocalSimulation",
-                "honestyNotice": "Local simulation · Alkahest contract not yet pinned — zero on-chain funds moved.",
+                "honestyNotice": "Simulation mode — no funds leave your wallet.",
                 "posture": ["securityProfile": "localOnly", "offlineSessionEnforced": false, "allowed": false, "viaTor": false, "summary": "Local-only · Zero outbound", "blockReason": "Local-only Mode blocks outbound connections."],
                 "hostRamGb": 48, "activeDealCount": 0, "reclaimableDealCount": 0, "pendingProposalCount": 0, "activeBurnCentsPerHour": 0,
                 "deals": [], "proposals": [], "contracts": [],
@@ -984,7 +1004,7 @@ final class BreakUIStore {
         }
         return Self.decode(Self.enc([
             "evidenceState": "unpinnedLocalSimulation",
-            "honestyNotice": "Local simulation · Alkahest contract not yet pinned — zero on-chain funds moved.",
+            "honestyNotice": "Simulation mode — no funds leave your wallet.",
             "posture": ["securityProfile": "anonCloud", "offlineSessionEnforced": false, "allowed": true, "viaTor": true, "summary": "Anon Cloud · Tor-routed", "blockReason": NSNull()],
             "hostRamGb": 48, "activeDealCount": activeCount, "reclaimableDealCount": reclaimableCount, "pendingProposalCount": pendingCount, "activeBurnCentsPerHour": 650,
             "deals": deals, "proposals": props, "contracts": [],
@@ -1025,18 +1045,95 @@ final class BreakUIStore {
         ]))
     }
 
+    private static func arkhaiMockLivePhase4(mode: BreakUIDatasetMode) -> (String?, String?, ArkhaiWalletStatusDTO?, LiveOrderbookSnapshotDTO?) {
+        switch mode {
+        case .off: return (nil, nil, nil, nil)
+        case .empty:
+            let book: LiveOrderbookSnapshotDTO? = Self.decode(Self.enc([
+                "registryUrl": "https://registry.example.org", "fetchedAtUtc": "2026-12-14T12:00:00Z", "fromCache": false,
+                "descriptor": ["registryUrl": "https://registry.example.org", "name": "   ", "domains": [], "admission": NSNull(), "verifiedDescriptor": true],
+                "listings": [], "droppedInjectionCount": 0, "scrubbedSecretCount": 0,
+            ]))
+            return (nil, nil, nil, book)
+        case .one:
+            let ws: ArkhaiWalletStatusDTO? = Self.decode(Self.enc([
+                "network": "baseSepolia", "chainId": 84532, "rpcUrl": "https://sepolia.base.org",
+                "walletAddress": "0x1111111111111111111111111111111111111111", "ethBalanceDisplay": "0.0500 ETH",
+                "usdcBalanceMicro": 25_000_000, "usdcBalanceDisplay": "$25.00 USDC", "usdcAllowanceDisplay": "$0.00 USDC",
+                "hasMinimumGas": true, "escrowContract": "0x235E4D9d329460fEE53A45cC6b14109bC74818AA",
+                "usdcContract": "0x036CbD53842c5426634e7929541eC2318f3dCF7e", "liveEscrowSupported": true,
+            ]))
+            let book: LiveOrderbookSnapshotDTO? = Self.decode(Self.enc([
+                "registryUrl": "https://registry.example.org", "fetchedAtUtc": "2026-12-14T12:00:00Z", "fromCache": false,
+                "descriptor": ["registryUrl": "https://registry.example.org", "name": "J", "domains": ["vms"], "admission": "public", "verifiedDescriptor": true],
+                "listings": [["listingId": "l-1", "reference": "Jo", "storefrontUrl": NSNull(), "gpu": "H200", "gpuCount": 1, "hourlyVmCents": 310, "feesCents": 0, "maxHours": 24, "settlementChains": [84532], "alkahestSupported": true, "canonicalQuoteLine": "Jo | H200 | 1 | 4 | USD | 3.10 | 0.00 | 2028-01-01T00:00Z", "warnings": []]],
+                "droppedInjectionCount": 0, "scrubbedSecretCount": 0,
+            ]))
+            return ("Taskmarket Wallet", "0x1111111111111111111111111111111111111111", ws, book)
+        case .demo:
+            let ws: ArkhaiWalletStatusDTO? = Self.decode(Self.enc([
+                "network": "ethereumMainnet", "chainId": 1, "rpcUrl": "https://ethereum-rpc.publicnode.com",
+                "walletAddress": "0x2222222222222222222222222222222222222222", "ethBalanceDisplay": "0.1420 ETH",
+                "usdcBalanceMicro": 480_000_000, "usdcBalanceDisplay": "$480.00 USDC", "usdcAllowanceDisplay": "$0.00 USDC",
+                "hasMinimumGas": true, "escrowContract": "0xB2c808911E84E80156101983897Da7c80e13cB47",
+                "usdcContract": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "liveEscrowSupported": true,
+            ]))
+            let book: LiveOrderbookSnapshotDTO? = Self.decode(Self.enc([
+                "registryUrl": "https://registry.example.org", "fetchedAtUtc": "2026-12-14T12:00:00Z", "fromCache": false,
+                "descriptor": ["registryUrl": "https://registry.example.org", "name": "Arkhai Community Registry", "domains": ["vms"], "admission": "public", "verifiedDescriptor": true],
+                "listings": [
+                    ["listingId": "l-d1", "reference": "rack-west-h200", "storefrontUrl": NSNull(), "gpu": "H200", "gpuCount": 1, "hourlyVmCents": 315, "feesCents": 150, "maxHours": 24, "settlementChains": [1, 84532], "alkahestSupported": true, "canonicalQuoteLine": "rack-west-h200 | H200 | 1 | 4 | USD | 3.15 | 1.50 | 2028-01-01T00:00Z", "warnings": []],
+                    ["listingId": "l-d2", "reference": "nordic-b200", "storefrontUrl": NSNull(), "gpu": "B200", "gpuCount": 2, "hourlyVmCents": 980, "feesCents": 200, "maxHours": 48, "settlementChains": [1], "alkahestSupported": true, "canonicalQuoteLine": "nordic-b200 | B200 | 2 | 4 | USD | 9.80 | 2.00 | 2028-01-01T00:00Z", "warnings": []],
+                ],
+                "droppedInjectionCount": 0, "scrubbedSecretCount": 0,
+            ]))
+            return ("Taskmarket Wallet", "0x2222222222222222222222222222222222222222", ws, book)
+        case .worst, .huge:
+            let n = mode == .huge ? 1_000 : 4
+            let ws: ArkhaiWalletStatusDTO? = Self.decode(Self.enc([
+                "network": "ethereumMainnet", "chainId": 1, "rpcUrl": "https://registry.example.org/rpc/v1/mainnet/9f8e7d6c5b4a",
+                "walletAddress": "0x9999999999999999999999999999999999999999", "ethBalanceDisplay": "12,840.9999 ETH",
+                "usdcBalanceMicro": 12_345_678_900_000, "usdcBalanceDisplay": "$12,345,678.90 USDC", "usdcAllowanceDisplay": "$9,999,999.00 USDC",
+                "hasMinimumGas": false, "escrowContract": "0xB2c808911E84E80156101983897Da7c80e13cB47",
+                "usdcContract": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "liveEscrowSupported": true,
+            ]))
+            let listings: [[String: Any]] = (1...n).map { i in
+                let ref = i == 1 ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : (i == 2 ? "نور الهدى · 👩🏽‍💻 Priya · Đặng Thị Ngọc Hân <script>alert(1)</script>" : (i == 3 ? "   " : "cluster-gpu-\(i)-northwind.example.com"))
+                return [
+                    "listingId": "l-w-\(i)", "reference": ref, "storefrontUrl": NSNull(),
+                    "gpu": i % 2 == 0 ? "B200" : "H200", "gpuCount": i == 1 ? 999 : 8,
+                    "hourlyVmCents": i == 1 ? 999_999_99 : 450, "feesCents": i == 1 ? 100_000 : 50,
+                    "maxHours": 9999, "settlementChains": [1, 84532], "alkahestSupported": i % 3 != 0,
+                    "canonicalQuoteLine": "seller-\(i) | H200 | 1 | 4 | USD | 4.50 | 0.50 | 2028-01-01T00:00Z", "warnings": [],
+                ]
+            }
+            let book: LiveOrderbookSnapshotDTO? = Self.decode(Self.enc([
+                "registryUrl": "https://registry.example.org/markets/compute/v1/9f8e7d6c5b4a?filter=open", "fetchedAtUtc": "2026-12-14T12:00:00Z", "fromCache": true,
+                "descriptor": ["registryUrl": "https://registry.example.org/markets/compute/v1/9f8e7d6c5b4a?filter=open", "name": "Benachrichtigungseinstellungen · Paramètres de confidentialité", "domains": ["vms"], "admission": "allowlist", "verifiedDescriptor": true],
+                "listings": listings, "droppedInjectionCount": 7, "scrubbedSecretCount": 3,
+            ]))
+            return ("OpenGradient Base Wallet", "0x9999999999999999999999999999999999999999", ws, book)
+        }
+    }
+
     var arkhaiOverride: BreakUIArkhaiOverride? {
+        let (wLabel, wAddr, wStatus, orderbook) = Self.arkhaiMockLivePhase4(mode: mode)
         switch mode {
         case .off: return nil
-        case .empty: return BreakUIArkhaiOverride(storage: .empty, snapshot: Self.arkhaiMockSnapshot(mode: .empty))
+        case .empty:
+            var ov = BreakUIArkhaiOverride(storage: .empty, snapshot: Self.arkhaiMockSnapshot(mode: .empty))
+            ov.liveOrderbook = orderbook
+            return ov
         case .one:
             var ov = Self.arkhai("1", "1", "1.00", "Jo | H200 | 1 | 1 | USD | 1.00 | 0 | 2028-01-01T00:00Z", review: 1, floor: "1.00", sellHours: "1")
             ov.snapshot = Self.arkhaiMockSnapshot(mode: .one)
+            ov.walletLabel = wLabel; ov.walletAddress = wAddr; ov.walletStatus = wStatus; ov.liveOrderbook = orderbook
             return ov
         case .demo:
             var ov = Self.arkhai("1", "2", "8.00", "gpu-west-1 | H200 | 1 | 2 | USD | 3.00 | 1.00 | 2028-01-01T00:00Z\nrack-east-2 | H200 | 1 | 2 | USD | 3.50 | 0.50 | 2028-01-01T00:00Z", review: 1, floor: "4.25", sellHours: "24")
             ov.snapshot = Self.arkhaiMockSnapshot(mode: .demo)
             ov.route = Self.arkhaiMockRoute(worst: false)
+            ov.walletLabel = wLabel; ov.walletAddress = wAddr; ov.walletStatus = wStatus; ov.liveOrderbook = orderbook
             let (spec, plan, margin) = Self.arkhaiMockExtras(worst: false)
             ov.ephemeralNodeSpec = spec; ov.shieldedFundingPlan = plan; ov.bountyMargin = margin
             return ov
@@ -1044,6 +1141,7 @@ final class BreakUIStore {
             var ov = Self.arkhai("999", "9999", "99999999.99", "bartholomew.fitzgerald@northwind-industries-holdings.example.com | H200 | 999 | 9999 | USD | 9999.99 | 10000.00 | 2028-02-29T23:59Z\nنور الهدى · 👩🏽‍💻 Priya · Đặng Thị Ngọc Hân <script>alert(1)</script> | H200 | 999 | 9999 | USD | 99999999.99 | 99999999.99 | 2028-12-31T23:59Z\nJ | H200 | 999 | 9999 | USD | 1.00 | 0 | 2025-12-31T23:59Z", review: 1, floor: "99999999.99", sellHours: "9999", pasteRejected: true)
             ov.snapshot = Self.arkhaiMockSnapshot(mode: .worst)
             ov.route = Self.arkhaiMockRoute(worst: true)
+            ov.walletLabel = wLabel; ov.walletAddress = wAddr; ov.walletStatus = wStatus; ov.liveOrderbook = orderbook
             let (spec, plan, margin) = Self.arkhaiMockExtras(worst: true)
             ov.ephemeralNodeSpec = spec; ov.shieldedFundingPlan = plan; ov.bountyMargin = margin
             return ov
@@ -1051,6 +1149,7 @@ final class BreakUIStore {
             var ov = Self.arkhai("8", "24", "100.00", String((1...60).map { "seller-\($0)-northwind.example.com | H200 | 8 | 24 | USD | 3.50 | 2.00 | 2028-01-01T00:00Z" }.joined(separator: "\n").prefix(3950)), pasteRejected: true)
             ov.snapshot = Self.arkhaiMockSnapshot(mode: .huge)
             ov.route = Self.arkhaiMockRoute(worst: true)
+            ov.walletLabel = wLabel; ov.walletAddress = wAddr; ov.walletStatus = wStatus; ov.liveOrderbook = orderbook
             let (spec, plan, margin) = Self.arkhaiMockExtras(worst: true)
             ov.ephemeralNodeSpec = spec; ov.shieldedFundingPlan = plan; ov.bountyMargin = margin
             return ov

@@ -243,4 +243,48 @@ struct ArkhaiTests {
         #expect(!probeLines[0].contains("\u{2028}"))
         #expect(probeLines[1] == "nvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader")
     }
+
+    @Test("State-machine audit P1 #5 & #8: monotonic epoch gate discards stale async responses and deal deadline scheduler sorts unique future dates")
+    func epochGateAndDealDeadlineScheduling() {
+        var gate = ArkhaiEpochGate()
+        let w1 = gate.begin(.wallet)
+        let o1 = gate.begin(.orderbook)
+        let s1 = gate.begin(.snapshot)
+        let r1 = gate.begin(.route)
+        #expect(gate.isCurrent(w1, for: .wallet))
+        #expect(gate.isCurrent(o1, for: .orderbook))
+        #expect(gate.isCurrent(s1, for: .snapshot))
+        #expect(gate.isCurrent(r1, for: .route))
+
+        // Starting a newer wallet request (e.g. switching Ethereum Mainnet -> Base Sepolia) invalidates w1 only.
+        let w2 = gate.begin(.wallet)
+        #expect(!gate.isCurrent(w1, for: .wallet))
+        #expect(gate.isCurrent(w2, for: .wallet))
+        #expect(gate.isCurrent(s1, for: .snapshot))
+
+        // Invalidating network-bound caches (e.g. clearJournal) discards wallet/orderbook/route while keeping snapshot.
+        gate.invalidateNetworkBound()
+        #expect(!gate.isCurrent(w2, for: .wallet))
+        #expect(!gate.isCurrent(o1, for: .orderbook))
+        #expect(!gate.isCurrent(r1, for: .route))
+        #expect(gate.isCurrent(s1, for: .snapshot))
+
+        // Profile/Offline change invalidates all 4 domains.
+        gate.invalidateAll()
+        #expect(!gate.isCurrent(s1, for: .snapshot))
+
+        // Deal deadline scheduling deduplicates, parses fractional & plain RFC3339, and filters past/invalid dates.
+        let iso = ISO8601DateFormatter()
+        let t0 = iso.date(from: "2026-12-13T12:00:00Z")!
+        let deadlines = ArkhaiDraft.upcomingDealDeadlines(from: [
+            "2026-12-13T11:59:59Z", // past
+            "not-a-date",
+            "2026-12-13T14:00:00.250Z",
+            "2026-12-13T13:00:00Z",
+            "2026-12-13T13:00:00Z", // duplicate
+        ], after: t0)
+        #expect(deadlines.count == 2)
+        #expect(deadlines[0] == iso.date(from: "2026-12-13T13:00:00Z"))
+        #expect(deadlines[1] > deadlines[0])
+    }
 }

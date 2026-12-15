@@ -226,8 +226,16 @@ fn classify_pkcheck_result(code: Option<i32>, stderr: &str, action_id: &str, con
     if code == Some(0) { return Ok(true); }
     let l = stderr.to_ascii_lowercase();
     if ["dismissed", "canceled", "cancelled"].iter().any(|k| l.contains(k)) { return Ok(false); }
-    if is_unregistered_polkit_action(stderr) { return Err(AppError::Vault(format!("Cloak's Polkit policy ({action_id}) is not installed on this Linux system (common in standalone AppImages), so {consequence}. Install the .deb/.rpm package or copy sh.regents.cloak.policy into /usr/share/polkit-1/actions/."))); }
-    Err(AppError::Vault(if l.contains("no authentication agent") || l.contains("not authorized") { format!("Your Linux desktop couldn't show an authentication prompt, so {consequence}. Make sure a Polkit authentication agent is running and try again.") } else { format!("Linux couldn't confirm it's you, so {consequence}. Try again.") }))
+    if is_unregistered_polkit_action(stderr) {
+        return Err(AppError::Vault(format!("Cloak's Polkit policy ({action_id}) is not installed on this Linux system (common in standalone AppImages), so {consequence}. Install the .deb/.rpm package or copy sh.regents.cloak.policy into /usr/share/polkit-1/actions/.")));
+    }
+    if l.contains("no authentication agent") {
+        return Err(AppError::Vault(format!("No Polkit authentication agent is running on this Linux desktop, so {consequence}. Start a Polkit authentication agent and try again.")));
+    }
+    if l.contains("not authorized") {
+        return Err(AppError::Vault(format!("Linux Polkit denied authorization, so {consequence}.")));
+    }
+    Err(AppError::Vault(format!("Linux couldn't confirm it's you, so {consequence}. Try again.")))
 }
 #[cfg(target_os = "linux")]
 async fn confirm_owner_for_platform(_app: &AppHandle, prompt: &str) -> Result<bool, AppError> {
@@ -876,13 +884,17 @@ mod tests {
             ("Confirm it's you to approve a 5.0 $OPG Permit2 spending cap on Base.", "sh.regents.cloak.authorize-tx"),
             ("Confirm it's you to revoke your OpenGradient $OPG Permit2 allowance on Base.", "sh.regents.cloak.authorize-tx"),
             ("Confirm it's you to authorize a paid Base $OPG x402 OpenGradient inference turn.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to lock live Arkhai Alkahest USDC escrow for ark-1.", "sh.regents.cloak.authorize-tx"),
+            ("Confirm it's you to reclaim expired Arkhai Alkahest USDC escrow for ark-1.", "sh.regents.cloak.authorize-tx"),
         ] {
             assert_eq!(polkit_action_for_prompt(p).0, exp);
         }
         assert!(matches!(classify_pkcheck_result(Some(0), "", "sh.regents.cloak.authorize-tx", "the transaction was not sent"), Ok(true)));
         for (c, s) in [(1, "Error checking for authorization: dismissed"), (2, "Authentication dialog was cancelled by user")] { assert!(matches!(classify_pkcheck_result(Some(c), s, "sh.regents.cloak.authorize-tx", "the transaction was not sent"), Ok(false))); }
         let no_agent = classify_pkcheck_result(Some(1), "Not authorized. No authentication agent found.", "sh.regents.cloak.authorize-tx", "the transaction was not sent").unwrap_err().to_string();
-        assert!(no_agent.contains("transaction was not sent") && !no_agent.contains("key stays hidden"));
+        assert!(no_agent.contains("transaction was not sent") && no_agent.contains("No Polkit authentication agent") && !no_agent.contains("key stays hidden"));
+        let denied = classify_pkcheck_result(Some(1), "Not authorized.", "sh.regents.cloak.authorize-tx", "the transaction was not sent").unwrap_err().to_string();
+        assert!(denied.contains("denied authorization") && !denied.contains("authentication agent"));
         let unreg = classify_pkcheck_result(Some(1), "Action sh.regents.cloak.authorize-tx is not registered", "sh.regents.cloak.authorize-tx", "the transaction was not sent").unwrap_err().to_string();
         assert!(unreg.contains("AppImages") && unreg.contains("sh.regents.cloak.authorize-tx") && is_unregistered_polkit_action("Action sh.regents.cloak.reveal-key is not registered") && !is_unregistered_polkit_action("dismissed"));
         assert_eq!(parse_proc_stat_start_time("4242 (regents (cloak)) S 1 4242 4242 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 4 0 987654 123456 10"), Some("987654"));
