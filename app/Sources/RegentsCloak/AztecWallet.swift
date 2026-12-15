@@ -282,8 +282,12 @@ final class AztecWallet {
         torLauncher.stop()
     }
 
-    func runtimePackTransport() async throws -> PackDownloadTransport {
+    func runtimePackTransport(allowTorAutoStart: Bool = true) async throws -> PackDownloadTransport {
         guard transportDecision == .torRequired else { return .offline }
+        if let sock = Launch.supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
+        guard allowTorAutoStart else {
+            return .torRequiredUnavailable("Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in.")
+        }
         let gen = sessionGen
         let tor = try await torLauncher.ensureRunning(
             dataDirectory: Places.support.appending(path: "Aztec Wallet/tor"),
@@ -296,6 +300,10 @@ final class AztecWallet {
             onError: { [weak self] _ in self?.torBootstrapping = false }
         )
         return .torUnixSocket(path: tor.socketPath)
+    }
+    func stopTemporaryPackTorIfIdle() {
+        guard engine == nil, !busy, !Launch.supervisor.runtimePacks.state(for: .aztec).isBusy else { return }
+        torLauncher.stop(); torBootstrapping = false
     }
 
     func installRuntimePack() async {

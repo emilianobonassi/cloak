@@ -126,8 +126,21 @@ final class ZcashWallet {
         stopTor()
         state = online ? .locked : .offline
     }
-    func runtimePackTransport() async throws -> PackDownloadTransport {
-        switch transportDecision { case .offline: .offline; case .directClearnetOptIn: .direct; case .torRequired: .torUnixSocket(path: try await ensureTor().socketPath) }
+    func runtimePackTransport(allowTorAutoStart: Bool = true) async throws -> PackDownloadTransport {
+        switch transportDecision {
+        case .offline: return .offline
+        case .directClearnetOptIn: return .direct
+        case .torRequired:
+            if let sock = Launch.supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
+            guard allowTorAutoStart else {
+                return .torRequiredUnavailable("Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in.")
+            }
+            return .torUnixSocket(path: try await ensureTor().socketPath)
+        }
+    }
+    func stopTemporaryPackTorIfIdle() {
+        guard engine == nil, !busy, !Launch.supervisor.runtimePacks.state(for: .zcash).isBusy else { return }
+        stopTor()
     }
     func installRuntimePack() async { lastError = nil; busy = true; defer { busy = false }; do { try await Launch.supervisor.runtimePacks.ensureInstalled(.zcash, transport: try await runtimePackTransport()) } catch { lastError = error.localizedDescription } }
     var hasLocalHelperBinary: Bool {

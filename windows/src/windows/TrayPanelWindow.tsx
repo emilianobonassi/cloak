@@ -138,6 +138,7 @@ export function TrayPanelWindow() {
             </button>
             <Switch
               checked={hero.isOn}
+              disabled={!state}
               label="Cloak Incognito"
               onChange={(on) => run(cloakIpc.updateSettings({ doorPaused: !on }), setState)}
             />
@@ -181,7 +182,7 @@ export function TrayPanelWindow() {
 
         {modelSlot.kind === "loading" && (
           <section aria-label="Local model loading" className={`${CARD} flex min-h-11 items-center gap-2 px-3 py-1.5`}>
-            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-info animate-pulse" />
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-info animate-pulse motion-reduce:animate-none" />
             <div className="min-w-0 flex-1"><p className="truncate text-[12px] font-medium" title={modelSlot.name}>{modelSlot.name}</p><p className="truncate text-[11px] text-sec">Loading into memory…</p></div>
           </section>
         )}

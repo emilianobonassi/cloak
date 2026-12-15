@@ -113,6 +113,8 @@ test("3-OS menu bar redesign invariants hold in TrayPanelWindow.tsx and MenuPane
   assert.match(traySrc, /useAppVersion\("0\.11\.1"\)/);
   assert.doesNotMatch(traySrc, /\bselect-none\b/, "TrayPanelWindow must never block text selection");
   assert.match(traySrc, /label="Cloak Incognito"/, "Hero On/Off switch must be present in TrayPanelWindow");
+  assert.match(traySrc, /disabled=\{!state\}/, "Hero On/Off switch must wait for initial IPC state on cold wake");
+  assert.match(traySrc, /animate-pulse\s+motion-reduce:animate-none/, "Loading pulse dot must respect reduced motion");
   assert.match(traySrc, /Download your first local model/, "0-model CTA must be present in TrayPanelWindow");
   assert.match(traySrc, /resolveConnectedAppsPill/, "Connected Apps must delegate pill state so Paused is never duplicated");
   assert.doesNotMatch(traySrc, /text:\s*"Paused"/, "TrayPanelWindow must not attach a duplicate Paused pill");

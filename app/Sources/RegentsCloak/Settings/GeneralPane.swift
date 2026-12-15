@@ -8,7 +8,6 @@ struct GeneralPane: View {
     @Bindable var settings: AppSettings
     let prompt: QuickPrompt; let supervisor: Supervisor; let download: ModelDownload; let updates: Updates; let openFirewall: () -> Void
     @State private var login = LoginItem.stage
-    @State private var trackedPackUpdateIDs: Set<Manifest.RuntimePackID> = []
     @State private var blockedVoiceDownload: (() -> Void)?
 
     private static func phaseTone(_ state: CloakControl.State) -> Tone {
@@ -28,7 +27,7 @@ struct GeneralPane: View {
                 }
             }
             UpdatesSection(updates: updates, profile: effectiveProfile)
-            runtimePackUpdatesSection(profile: effectiveProfile)
+            OptionalRuntimePacksSection(supervisor: supervisor, settings: settings)
             Section("Connections") {
                 VStack(alignment: .leading, spacing: 10) {
                     Picker("Connections", selection: $settings.securityProfile) { ForEach(SecurityProfile.allCases) { Text($0.title).tag($0) } }
@@ -149,107 +148,6 @@ struct GeneralPane: View {
         }
         .task { login = await LoginItem.fresh(); supervisor.runtimePacks.refreshAsync() }
         .onReturn { Task { login = await LoginItem.fresh() } }
-        .onChange(of: supervisor.manifest.runtimePacks.filter { supervisor.runtimePacks.state(for: $0.id).isBusy }.map(\.id), initial: true) { _, busyIDs in
-            trackedPackUpdateIDs.formUnion(busyIDs)
-        }
-    }
-
-    @ViewBuilder
-    private func runtimePackUpdatesSection(profile: SecurityProfile) -> some View {
-        let packsBlocked = profile == .localOnly || settings.offlineSessionEnforced
-        let allPacks = supervisor.manifest.runtimePacks
-        let stalePacks = allPacks.filter { pack in
-            guard supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id) else { return false }
-            if case .stalePin = supervisor.runtimePacks.state(for: pack.id) { return true }
-            return false
-        }
-        let activePacks = allPacks.filter { supervisor.runtimePacks.state(for: $0.id).isBusy }
-        let failedPacks = allPacks.filter { pack in
-            guard supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id) else { return false }
-            if case .failed = supervisor.runtimePacks.state(for: pack.id) { return true }
-            return false
-        }
-        let visiblePacks = allPacks.filter { pack in
-            switch supervisor.runtimePacks.state(for: pack.id) {
-            case .stalePin, .downloading, .extracting, .failed: true
-            case .installed, .bundled: trackedPackUpdateIDs.contains(pack.id)
-            case .notInstalled: false
-            }
-        }
-        if !visiblePacks.isEmpty {
-            Section("Runtime Pack Updates") {
-                HStack(alignment: .center, spacing: 10) {
-                    if !stalePacks.isEmpty {
-                        let totalBytes = stalePacks.reduce(Int64(0)) { $0 + Int64($1.archiveSize) }
-                        let sizeText = CloakByteFormat.string(totalBytes)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label("\(stalePacks.count) runtime \(stalePacks.count == 1 ? "pack needs" : "packs need") updating", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                                .font(.callout.weight(.semibold)).foregroundStyle(.orange)
-                            Text("Update to match this build’s verified SHA-256 pins. Progress stays visible below.")
-                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 8)
-                        Button("Update All (\(sizeText))") {
-                            for pack in stalePacks { trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id) }
-                        }
-                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(packsBlocked)
-                        .tip(packsBlocked ? "Exit Local only / Offline Session to update runtime packs." : "Download and SHA-256 verify all stale runtime packs.")
-                    } else if !activePacks.isEmpty {
-                        ProgressView().controlSize(.small)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Updating \(activePacks.count) runtime \(activePacks.count == 1 ? "pack" : "packs")…").font(.callout.weight(.semibold))
-                            Text("Downloading and checking SHA-256 pins against this build’s notarized manifest.").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        Button("Cancel All") { for pack in activePacks { supervisor.runtimePacks.cancel(pack.id) } }.controlSize(.small)
-                    } else if !failedPacks.isEmpty {
-                        Label("\(failedPacks.count) runtime \(failedPacks.count == 1 ? "pack" : "packs") failed to update", systemImage: "exclamationmark.triangle.fill")
-                            .font(.callout.weight(.semibold)).foregroundStyle(.orange)
-                        Spacer(minLength: 8)
-                        Button("Retry Failed") {
-                            for pack in failedPacks { trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id) }
-                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(packsBlocked)
-                    } else {
-                        Label("Runtime packs verified & up to date (SHA-256 matched)", systemImage: "checkmark.seal.fill")
-                            .font(.callout.weight(.semibold)).foregroundStyle(.green)
-                        Spacer(minLength: 8)
-                        Button("Dismiss") { trackedPackUpdateIDs.removeAll() }.controlSize(.small)
-                    }
-                }.padding(.vertical, 2)
-
-                ForEach(visiblePacks) { pack in
-                    let st = supervisor.runtimePacks.state(for: pack.id)
-                    let eligible = supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id)
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(alignment: .center, spacing: 8) {
-                            Text(pack.title).font(.callout.weight(.medium))
-                            RuntimePackStatusPill(state: st, verifiedLabel: true)
-                            Spacer(minLength: 8)
-                            switch st {
-                            case .stalePin:
-                                Button("Update \(CloakByteFormat.string(pack.archiveSize))") {
-                                    trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
-                                }.controlSize(.small).disabled(packsBlocked || !eligible)
-                                    .tip(eligible ? "Update \(pack.title)." : "Requires Apple Silicon and macOS 26.2 or later.")
-                            case .downloading, .extracting:
-                                Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)
-                            case .failed:
-                                Button("Retry") {
-                                    trackedPackUpdateIDs.insert(pack.id); supervisor.runtimePacks.startDownload(pack.id)
-                                }.controlSize(.small).disabled(packsBlocked || !eligible)
-                                    .tip(eligible ? "Retry \(pack.title)." : "Requires Apple Silicon and macOS 26.2 or later.")
-                            case .installed, .bundled, .notInstalled: EmptyView()
-                            }
-                        }
-                        RuntimePackStateDetail(
-                            state: st, progressLabel: "Downloading \(pack.title)",
-                            staleNote: "Installed files match an earlier Cloak release. Update to match this build’s verified SHA-256 pin.",
-                            verifiedNote: "SHA-256 verified and installed.")
-                        DownloadSourceLink(url: pack.archiveURL)
-                    }.padding(.vertical, 2)
-                }
-            }
-        }
     }
 
     private var walletBackupHealthSection: some View {

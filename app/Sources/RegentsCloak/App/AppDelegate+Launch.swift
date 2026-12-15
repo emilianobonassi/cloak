@@ -93,22 +93,55 @@ extension AppDelegate {
         noticeFinishedDownloads()
         supervisor.allowStart = { AppSettings.standard.effectiveSecurityProfile.allowsAnyCloud }
         supervisor.allowDirectCloud = { AppSettings.standard.effectiveSecurityProfile == .privateCloud }
-        supervisor.runtimePacks.fundsTransportProvider = { id in
+        supervisor.runtimePacks.fundsTransportResolver = { id, allowTorAutoStart in
             switch id {
-            case .zcash: try await ZcashWallet.shared.runtimePackTransport()
-            case .privacyPoolsV2: try await ShieldedWallet.shared.runtimePackTransport()
+            case .zcash: try await ZcashWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
+            case .privacyPoolsV2: try await ShieldedWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            case .aztec: try await AztecWallet.shared.runtimePackTransport()
+            case .aztec: try await AztecWallet.shared.runtimePackTransport(allowTorAutoStart: allowTorAutoStart)
             #endif
             default: .offline
             }
         }
-        supervisor.runtimePacks.transportProvider = { [weak supervisor] _ in
+        supervisor.runtimePacks.onPackInstallFinished = { id in
+            switch id {
+            case .privacyPoolsV2: ShieldedWallet.ifInitialized?.stopTemporaryPackTorIfHidden()
+            case .zcash: ZcashWallet.ifInitialized?.stopTemporaryPackTorIfIdle()
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            case .aztec: AztecWallet.ifInitialized?.stopTemporaryPackTorIfIdle()
+            #endif
+            default: break
+            }
+        }
+        supervisor.runtimePacks.needsTorBeforeDownload = { [weak supervisor] id in
+            let mainTorUp = !(supervisor?.torSocket ?? "").isEmpty
+            if mainTorUp { return false }
+            switch id {
+            case .privacyPoolsV2: return ShieldedWallet.shared.transportDecision == .torRequired
+            case .zcash: return ZcashWallet.shared.transportDecision == .torRequired
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            case .aztec: return AztecWallet.shared.transportDecision == .torRequired
+            #endif
+            default: return AppSettings.standard.effectiveSecurityProfile == .anonCloud
+            }
+        }
+        supervisor.runtimePacks.transportResolver = { [weak supervisor] _, allowTorAutoStart in
             switch AppSettings.standard.effectiveSecurityProfile {
             case .localOnly: return .offline
             case .anonCloud:
                 if let sock = supervisor?.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
-                return .torRequiredUnavailable("Anon only (Tor only) blocks direct downloads. Start Tor first to download runtime packs over Tor.")
+                guard allowTorAutoStart, let supervisor else {
+                    return .torRequiredUnavailable("Anon only routes all downloads over Tor. Start Tor above to download over Tor.")
+                }
+                if supervisor.phase == .paused || supervisor.phase == .ready { supervisor.send(.start) }
+                for await _ in Observations({ (supervisor.torSocket, supervisor.phase) }) {
+                    try Task.checkCancellation()
+                    if AppSettings.standard.effectiveSecurityProfile != .anonCloud { break }
+                    if let sock = supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
+                    if supervisor.phase == .paused || supervisor.phase == .ready || supervisor.phase.state == .needsAttention { break }
+                }
+                if let sock = supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
+                return .torRequiredUnavailable("Tor did not finish starting. Start Tor above to download over Tor.")
             case .privateCloud: return .direct
             }
         }

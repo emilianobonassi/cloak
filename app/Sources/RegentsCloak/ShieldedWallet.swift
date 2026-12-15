@@ -267,15 +267,21 @@ final class ShieldedWallet {
     var online: Bool { transportDecision != .offline }
     var isTorLocked: Bool { securityProfile == .anonCloud }
     var torPID: pid_t? { torLauncher.pid }
-    func runtimePackTransport() async throws -> PackDownloadTransport {
+    func runtimePackTransport(allowTorAutoStart: Bool = true) async throws -> PackDownloadTransport {
         switch transportDecision {
         case .offline: return .offline
         case .directClearnetOptIn: return .direct
         case .torRequired:
             if let sock = Launch.supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
-            guard showing else { return .torRequiredUnavailable("Privacy Pools v2 runtime pack requires Tor. Open Private Funds or start Tor first.") }
-            return .torUnixSocket(path: try await ensureTor().socketPath)
+            guard showing || allowTorAutoStart else {
+                return .torRequiredUnavailable("Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in.")
+            }
+            return .torUnixSocket(path: try await ensureTor(allowWhenHidden: allowTorAutoStart).socketPath)
         }
+    }
+    func stopTemporaryPackTorIfHidden() {
+        guard !showing, !Launch.supervisor.runtimePacks.state(for: .privacyPoolsV2).isBusy else { return }
+        stopTor()
     }
     var isTransportOffline: Bool { !online || (transportDecision == .torRequired && torPosture != .connected) }
     var phase2TransportPosture: ShieldedTransportPosture {
@@ -976,11 +982,11 @@ final class ShieldedWallet {
         torLauncher.stop()
         torPosture = !online ? .offline : (transportDecision == .directClearnetOptIn ? .directClearnet : .offline)
     }
-    private func ensureTor() async throws -> ShieldedWalletTor {
+    private func ensureTor(allowWhenHidden: Bool = false) async throws -> ShieldedWalletTor {
         try await torLauncher.ensureRunning(
             dataDirectory: torDataDirectory,
             onStart: { torPosture = .bootstrapping },
-            stillValid: { showing && transportDecision == .torRequired },
+            stillValid: { (showing || allowWhenHidden) && transportDecision == .torRequired },
             onConnected: { torPosture = .connected },
             onError: { if let msg = Self.message(for: $0) { torPosture = .failed(msg) } })
     }

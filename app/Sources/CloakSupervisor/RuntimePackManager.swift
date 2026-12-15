@@ -6,6 +6,9 @@ import Observation
 import os
 public enum PackDownloadTransport: Sendable, Equatable {
     case direct, offline, torRequiredUnavailable(String), torSocks5(host: String, port: UInt16), torHTTPConnectProxy(host: String, port: UInt16), torUnixSocket(path: String)
+    public var usesTor: Bool {
+        switch self { case .torSocks5, .torHTTPConnectProxy, .torUnixSocket: true; default: false }
+    }
 }
 private final class LoopbackUnixRelay: Sendable {
     let port: UInt16; private let listener: NWListener
@@ -80,14 +83,22 @@ private final class LoopbackUnixRelay: Sendable {
 @MainActor @Observable
 public final class RuntimePackManager {
     public enum PackState: Sendable, Equatable {
-        case bundled, installed(bytesOnDisk: Int64), stalePin(bytesOnDisk: Int64), notInstalled, downloading(bytesDone: Int64, totalBytes: Int64), extracting, failed(String)
+        case bundled, installed(bytesOnDisk: Int64), stalePin(bytesOnDisk: Int64), notInstalled, startingTor, downloading(bytesDone: Int64, totalBytes: Int64), extracting, waitingForTor(String), failed(String)
         public var isReady: Bool { switch self { case .bundled, .installed: true; default: false } }
-        public var isBusy: Bool { switch self { case .downloading, .extracting: true; default: false } }
+        public var isBusy: Bool { switch self { case .startingTor, .downloading, .extracting: true; default: false } }
+        public var isWaitingForTor: Bool { if case .waitingForTor = self { true } else { false } }
+        public var isFailed: Bool { if case .failed = self { true } else { false } }
+        public var isStale: Bool { if case .stalePin = self { true } else { false } }
     }
     public let manifest: Manifest; public let layout: Layout
     public private(set) var states: [Manifest.RuntimePackID: PackState] = [:]
+    public private(set) var activeViaTor: Set<Manifest.RuntimePackID> = []
     @ObservationIgnored public var fundsTransportProvider: (@MainActor @Sendable (Manifest.RuntimePackID) async throws -> PackDownloadTransport)?
+    @ObservationIgnored public var fundsTransportResolver: (@MainActor @Sendable (Manifest.RuntimePackID, Bool) async throws -> PackDownloadTransport)?
     @ObservationIgnored public var transportProvider: (@MainActor @Sendable (Manifest.RuntimePackID) async throws -> PackDownloadTransport)?
+    @ObservationIgnored public var transportResolver: (@MainActor @Sendable (Manifest.RuntimePackID, Bool) async throws -> PackDownloadTransport)?
+    @ObservationIgnored public var needsTorBeforeDownload: (@MainActor (Manifest.RuntimePackID) -> Bool)?
+    @ObservationIgnored public var onPackInstallFinished: (@MainActor @Sendable (Manifest.RuntimePackID) -> Void)?
     @ObservationIgnored private var inflight: [Manifest.RuntimePackID: (task: Task<Void, any Error>, prior: PackState)] = [:]
     @ObservationIgnored private var versions: [Manifest.RuntimePackID: UUID] = [:]
     @ObservationIgnored private let session: URLSession; @ObservationIgnored private let injectedSession: Bool
@@ -169,10 +180,19 @@ public final class RuntimePackManager {
     public var activeDownload: (pack: Manifest.RuntimePack, state: PackState)? {
         for pack in manifest.runtimePacks { let st = state(for: pack.id); if st.isBusy { return (pack, st) } }; return nil
     }
+    public func isDownloadingOverTor(_ id: Manifest.RuntimePackID) -> Bool { activeViaTor.contains(id) }
+    public func packNeedsTorStart(_ id: Manifest.RuntimePackID) -> Bool { needsTorBeforeDownload?(id) ?? false }
+    public func hasInstalledFilesOnDisk(_ id: Manifest.RuntimePackID) -> Bool {
+        let pins = pinsForPack(id)
+        guard manifest.pack(id) != nil, !pins.isEmpty, !pins.allSatisfy({ layout.isBundled($0) }) else { return false }
+        if id.isDirectoryPack, FileManager.default.fileExists(atPath: layout.runtimePacksRoot.appending(path: id.rawValue).path) { return true }
+        return pins.contains { FileManager.default.fileExists(atPath: layout.installedRuntimeURL($0).path) }
+    }
     public func refresh() {
         for pack in manifest.runtimePacks where !(states[pack.id]?.isBusy == true) {
             let local = computeLocalState(for: pack.id)
             if case .stalePin = states[pack.id], case .installed = local { continue }
+            if case .waitingForTor = states[pack.id], !local.isReady { continue }
             if case .failed = states[pack.id], !local.isReady { continue }
             states[pack.id] = local
         }
@@ -187,6 +207,7 @@ public final class RuntimePackManager {
                 return local
             }.value
             if version != versions[id] { continue }
+            if case .waitingForTor = states[id], !st.isReady { continue }
             if case .failed = states[id], !st.isReady { continue }
             states[id] = st
         }
@@ -194,19 +215,19 @@ public final class RuntimePackManager {
     public func isPackEligibleOnThisMac(_ id: Manifest.RuntimePackID) -> Bool {
         !id.requiresMacOS26_2Arm64 || MacHardwareProfile.supportsManagedMlxServe
     }
-    public func startDownload(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil) {
+    public func startDownload(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil, allowTorAutoStart: Bool = true) {
         guard isPackEligibleOnThisMac(id) else {
             states[id] = .failed("mlx-serve runtime pack requires Apple Silicon and macOS 26.2 or later.")
             return
         }
-        if let pack = manifest.pack(id), !state(for: id).isReady, !state(for: id).isBusy { _ = launchInstallTask(pack, explicitTransport: transport) }
+        if let pack = manifest.pack(id), !state(for: id).isReady, !state(for: id).isBusy { _ = launchInstallTask(pack, explicitTransport: transport, allowTorAutoStart: allowTorAutoStart) }
     }
     public func isVerifiedOnDisk(_ id: Manifest.RuntimePackID) async -> Bool {
         let pins = pinsForPack(id)
         guard !pins.isEmpty else { return false }
         return await Self.allPinsVerified(pins, layout: layout)
     }
-    public func ensureInstalled(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil) async throws(Failure) {
+    public func ensureInstalled(_ id: Manifest.RuntimePackID, transport: PackDownloadTransport? = nil, allowTorAutoStart: Bool = true) async throws(Failure) {
         guard isPackEligibleOnThisMac(id) else {
             throw Failure(.partMissing, "\(id.rawValue): requires Apple Silicon and macOS 26.2 or later.")
         }
@@ -220,13 +241,14 @@ public final class RuntimePackManager {
             throw Failure(.partMissing, "\(id.rawValue): runtime check interrupted. Try again.")
         }
         else if verified { states[id] = computeLocalState(for: id); return }
-        else if let pack = manifest.pack(id) { task = launchInstallTask(pack, explicitTransport: transport) }
+        else if let pack = manifest.pack(id) { task = launchInstallTask(pack, explicitTransport: transport, allowTorAutoStart: allowTorAutoStart) }
         else { throw Failure(.partMissing, "\(id.rawValue): runtime pack is not configured in manifest and its files are missing") }
         do { try await task.value } catch let f as Failure { throw f } catch is CancellationError { throw Failure(.partMissing, "\(id.rawValue): runtime download cancelled") } catch { throw Failure(.partMissing, "\(id.rawValue): \(error.localizedDescription)") }
     }
     public func cancel(_ id: Manifest.RuntimePackID) {
         if let active = inflight[id], !active.task.isCancelled {
             versions[id] = UUID()
+            activeViaTor.remove(id)
             active.task.cancel()
             states[id] = active.prior
         }
@@ -267,28 +289,44 @@ public final class RuntimePackManager {
         var sum: Int64 = 0; for case let url as URL in it { if let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true { sum += Int64(v.fileSize ?? 0) } }; return sum
     }
     private func partialArchiveURL(for id: Manifest.RuntimePackID) -> URL { layout.runtimes.appending(path: ".\(id.rawValue).tar.gz.part") }
-    private func launchInstallTask(_ pack: Manifest.RuntimePack, explicitTransport: PackDownloadTransport?) -> Task<Void, any Error> {
+    private func launchInstallTask(_ pack: Manifest.RuntimePack, explicitTransport: PackDownloadTransport?, allowTorAutoStart: Bool) -> Task<Void, any Error> {
         let id = pack.id, token = UUID(), previous = inflight[id]?.task, partURL = partialArchiveURL(for: id)
         let pins = pinsForPack(id), prior: PackState
         if case .installed(let bytes) = states[id] { prior = .stalePin(bytesOnDisk: bytes) } else { prior = state(for: id) }
         versions[id] = token
-        states[id] = .downloading(bytesDone: 0, totalBytes: Int64(pack.archiveSize))
+        let resolvingTor = explicitTransport == nil && allowTorAutoStart && (needsTorBeforeDownload?(id) ?? (id.isFundsPack && (fundsTransportResolver != nil || fundsTransportProvider != nil)))
+        states[id] = resolvingTor ? .startingTor : .downloading(bytesDone: 0, totalBytes: Int64(pack.archiveSize))
         let task = Task<Void, any Error> { [self] in
             // A cancelled writer must release the shared partial archive before retry.
             _ = await previous?.result
             defer {
                 if Task.isCancelled { try? FileManager.default.removeItem(at: partURL) }
-                if versions[id] == token { inflight[id] = nil }
+                if versions[id] == token {
+                    activeViaTor.remove(id)
+                    inflight[id] = nil
+                    onPackInstallFinished?(id)
+                }
             }
             do {
                 try Task.checkCancellation()
                 guard pins.count == pack.parts.count else { throw Failure(.partMissing, "\(id.rawValue): manifest missing one or more part pins") }
                 let resolvedTransport: PackDownloadTransport?
                 if let explicitTransport { resolvedTransport = explicitTransport }
+                else if id.isFundsPack, let resolver = self.fundsTransportResolver { resolvedTransport = try await resolver(id, allowTorAutoStart) }
                 else if id.isFundsPack, let provider = self.fundsTransportProvider { resolvedTransport = try await provider(id) }
-                else if id.isFundsPack, !self.injectedSession { throw Failure(.partMissing, "\(id.rawValue) runtime pack requires an active funds transport policy (Tor or explicit Direct opt-in); refusing clearnet download.") }
+                else if id.isFundsPack, !self.injectedSession { resolvedTransport = .torRequiredUnavailable("Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in.") }
+                else if let resolver = self.transportResolver { resolvedTransport = try await resolver(id, allowTorAutoStart) }
                 else if let provider = self.transportProvider { resolvedTransport = try await provider(id) }
                 else { resolvedTransport = nil }
+                try Task.checkCancellation()
+                guard versions[id] == token else { throw CancellationError() }
+                if case .torRequiredUnavailable(let reason) = resolvedTransport {
+                    states[id] = .waitingForTor(reason)
+                    logger.notice("runtime pack \(id.rawValue, privacy: .public) waiting for Tor: \(reason, privacy: .public)")
+                    throw Failure(.partMissing, reason)
+                }
+                if resolvedTransport?.usesTor == true { activeViaTor.insert(id) } else { activeViaTor.remove(id) }
+                states[id] = .downloading(bytesDone: 0, totalBytes: Int64(pack.archiveSize))
                 let dlSession: URLSession; let cleanup: @Sendable () -> Void
                 if let resolvedTransport { let built = try await Self.makeSessionAsync(for: resolvedTransport, protocolClasses: self.injectedSession ? self.session.configuration.protocolClasses : nil); dlSession = built.session; cleanup = built.cleanup } else { dlSession = self.session; cleanup = {} }
                 defer { cleanup() }
@@ -313,7 +351,7 @@ public final class RuntimePackManager {
             } catch {
                 try Task.checkCancellation()
                 let failure = error as? Failure ?? Failure(.partMissing, "\(id.rawValue): \(error.localizedDescription)")
-                if versions[id] == token { states[id] = .failed(failure.detail) }
+                if versions[id] == token, !states[id].map(\.isWaitingForTor).unwrapOrFalse { states[id] = .failed(failure.detail) }
                 logger.error("runtime pack \(id.rawValue, privacy: .public) failed: \(failure.detail, privacy: .public)")
                 throw failure
             }
@@ -512,5 +550,94 @@ public final class RuntimePackManager {
         let outData = out.fileHandleForReading.readDataToEndOfFile(); group.wait(); p.waitUntilExit(); let errData = errBox.withLock { $0 }
         guard p.terminationStatus == 0 else { throw Failure(.partChanged, "tar exited \(p.terminationStatus): \(String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))") }
         return String(decoding: outData, as: UTF8.self)
+    }
+}
+
+private extension Optional where Wrapped == Bool {
+    var unwrapOrFalse: Bool { self ?? false }
+}
+
+/// Pure presentation helpers for Optional Runtime Packs grouping, smart expansion, and calm Tor-gated summaries.
+public enum RuntimePackPresentation {
+    public struct GroupSlice: Equatable, Sendable {
+        public let group: Manifest.RuntimePackID.PackGroup
+        public let packs: [Manifest.RuntimePack]
+        public let shouldAutoExpand: Bool
+        public let installedCount: Int
+        public let staleCount: Int
+        public let activeCount: Int
+        public let waitingForTorCount: Int
+        public let failedCount: Int
+    }
+
+    public struct Overview: Equatable, Sendable {
+        public let groups: [GroupSlice]
+        public let activePacks: [Manifest.RuntimePack]
+        public let readyToUpdatePacks: [Manifest.RuntimePack]
+        public let torOptInStalePacks: [Manifest.RuntimePack]
+        public let waitingForTorPacks: [Manifest.RuntimePack]
+        public let failedPacks: [Manifest.RuntimePack]
+        public let allBusyStartingTor: Bool
+    }
+
+    public static func shouldAutoExpand(states: [RuntimePackManager.PackState]) -> Bool {
+        states.contains { $0.isBusy || $0.isStale || $0.isWaitingForTor || $0.isFailed }
+    }
+
+    public static func buildOverview(
+        packs: [Manifest.RuntimePack],
+        stateFor: (Manifest.RuntimePackID) -> RuntimePackManager.PackState,
+        isEligible: (Manifest.RuntimePackID) -> Bool,
+        torConnected: Bool,
+        torOnlyProfile: Bool,
+        packNeedsTor: ((Manifest.RuntimePackID) -> Bool)? = nil
+    ) -> Overview {
+        var groups: [GroupSlice] = []
+        var activePacks: [Manifest.RuntimePack] = []
+        var readyToUpdatePacks: [Manifest.RuntimePack] = []
+        var torOptInStalePacks: [Manifest.RuntimePack] = []
+        var waitingForTorPacks: [Manifest.RuntimePack] = []
+        var failedPacks: [Manifest.RuntimePack] = []
+
+        for group in Manifest.RuntimePackID.PackGroup.allCases {
+            let groupPacks = packs.filter { $0.id.packGroup == group }
+            guard !groupPacks.isEmpty else { continue }
+            let groupStates = groupPacks.map { stateFor($0.id) }
+            groups.append(GroupSlice(
+                group: group,
+                packs: groupPacks,
+                shouldAutoExpand: shouldAutoExpand(states: groupStates),
+                installedCount: groupStates.count(where: \.isReady),
+                staleCount: groupStates.count(where: \.isStale),
+                activeCount: groupStates.count(where: \.isBusy),
+                waitingForTorCount: groupStates.count(where: \.isWaitingForTor),
+                failedCount: groupStates.count(where: \.isFailed)
+            ))
+            for (pack, st) in zip(groupPacks, groupStates) {
+                if st.isBusy { activePacks.append(pack) }
+                guard isEligible(pack.id) else { continue }
+                switch st {
+                case .stalePin:
+                    let needsTorNow = packNeedsTor?(pack.id) ?? (!torConnected && (pack.id.isFundsPack || torOnlyProfile))
+                    if needsTorNow { torOptInStalePacks.append(pack) } else { readyToUpdatePacks.append(pack) }
+                case .waitingForTor:
+                    waitingForTorPacks.append(pack)
+                case .failed:
+                    failedPacks.append(pack)
+                default:
+                    break
+                }
+            }
+        }
+        let allStartingTor = !activePacks.isEmpty && activePacks.allSatisfy { stateFor($0.id) == .startingTor }
+        return Overview(
+            groups: groups,
+            activePacks: activePacks,
+            readyToUpdatePacks: readyToUpdatePacks,
+            torOptInStalePacks: torOptInStalePacks,
+            waitingForTorPacks: waitingForTorPacks,
+            failedPacks: failedPacks,
+            allBusyStartingTor: allStartingTor
+        )
     }
 }

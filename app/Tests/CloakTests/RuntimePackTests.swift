@@ -209,4 +209,122 @@ struct RuntimePackTests {
         #expect(manager.state(for: .vmlx) == .installed(bytesOnDisk: Int64(workerBytes.count)))
         #expect(try Data(contentsOf: layout.url(workerPin)) == workerBytes)
     }
+
+    @Test("RuntimePackID grouping and copy delineate Local AI, Private Cloud & Sealed Sandbox, and Private Money")
+    func runtimePackGroupsAndPublicCopy() {
+        #expect(Manifest.RuntimePackID.vmlx.packGroup == .localAI)
+        #expect(Manifest.RuntimePackID.mlxServe.packGroup == .localAI)
+        #expect(Manifest.RuntimePackID.linuxVM.packGroup == .privateCloudSandbox)
+        #expect(Manifest.RuntimePackID.orbioIncognito.packGroup == .privateCloudSandbox)
+        #expect(Manifest.RuntimePackID.privacyPoolsV2.packGroup == .privateMoney)
+        #expect(Manifest.RuntimePackID.zcash.packGroup == .privateMoney)
+        #expect(Manifest.RuntimePackID.aztec.packGroup == .privateMoney)
+        for group in Manifest.RuntimePackID.PackGroup.allCases {
+            #expect(!group.title.localizedCaseInsensitiveContains("fail-closed"))
+            #expect(!group.subtitle.localizedCaseInsensitiveContains("fail-closed"))
+            #expect(!group.subtitle.localizedCaseInsensitiveContains("fail closed"))
+        }
+        #expect(Manifest.RuntimePackID.PackGroup.privateMoney.subtitle.contains("Downloads over Tor"))
+    }
+
+    @Test("Passive Tor-unavailable pack becomes waitingForTor instead of failed, and explicit allowTorAutoStart downloads cleanly")
+    @MainActor func waitingForTorVsExplicitAutoStartAndRemoval() async throws {
+        let root = try Self.makeTempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        let bundleDir = root.appending(path: "bundle"), supportDir = root.appending(path: "support")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        let workerBytes = Data("export const ok = true;\n".utf8)
+        let archiveData = try Self.makeTarGz(files: [("anon_funds_ppv2/worker/src/worker.mjs", workerBytes)], root: root, tarArgs: ["anon_funds_ppv2"])
+        let pin = Manifest.Pin(part: .privacyPoolsWorker, path: "anon_funds_ppv2/worker/src/worker.mjs", sha256: Self.sha256Hex(workerBytes))
+        let pack = Manifest.RuntimePack(
+            id: .privacyPoolsV2, title: "Privacy Pools v2 Runtime", summary: "Opt-in worker",
+            archiveURL: URL(string: "https://example.invalid/ppv2.tar.gz")!,
+            archiveSize: archiveData.count, archiveSHA256: Self.sha256Hex(archiveData), parts: [.privacyPoolsWorker]
+        )
+        let layout = Layout(bundle: bundleDir, support: supportDir)
+        let existing = layout.installedRuntimeURL(pin)
+        try FileManager.default.createDirectory(at: existing.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("old-version".utf8).write(to: existing)
+
+        let manager = RuntimePackManager(manifest: Self.sampleManifest(pins: [pin], packs: [pack]), layout: layout, session: Self.stubSession(returning: archiveData))
+        var seenAutoStartFlags: [Bool] = []
+        var finishedIDs: [Manifest.RuntimePackID] = []
+        manager.fundsTransportResolver = { _, allowTorAutoStart in
+            seenAutoStartFlags.append(allowTorAutoStart)
+            if !allowTorAutoStart {
+                return .torRequiredUnavailable("Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in.")
+            }
+            return .direct
+        }
+        manager.onPackInstallFinished = { id in finishedIDs.append(id) }
+
+        await manager.refreshVerified()
+        #expect(manager.state(for: .privacyPoolsV2).isStale)
+        #expect(manager.hasInstalledFilesOnDisk(.privacyPoolsV2))
+
+        // Passive update without Tor must mark .waitingForTor (NOT .failed), while still throwing for ensureInstalled callers.
+        do {
+            try await manager.ensureInstalled(.privacyPoolsV2, allowTorAutoStart: false)
+            Issue.record("Expected passive ensureInstalled without Tor to throw")
+        } catch {
+            #expect(error.reason == .partMissing)
+        }
+        #expect(manager.state(for: .privacyPoolsV2).isWaitingForTor)
+        #expect(!manager.state(for: .privacyPoolsV2).isFailed)
+        #expect(manager.hasInstalledFilesOnDisk(.privacyPoolsV2))
+        #expect(seenAutoStartFlags == [false])
+
+        // Explicit Start Tor & Update (allowTorAutoStart: true) succeeds and invokes cleanup callback.
+        try await manager.ensureInstalled(.privacyPoolsV2, allowTorAutoStart: true)
+        #expect(manager.state(for: .privacyPoolsV2).isReady)
+        #expect(seenAutoStartFlags == [false, true])
+        #expect(finishedIDs == [.privacyPoolsV2, .privacyPoolsV2])
+
+        // Remove clears files from disk cleanly.
+        manager.remove(.privacyPoolsV2)
+        #expect(manager.state(for: .privacyPoolsV2) == .notInstalled)
+        #expect(!manager.hasInstalledFilesOnDisk(.privacyPoolsV2))
+    }
+
+    @Test("RuntimePackPresentation classifies Tor-gated optional packs calmly and auto-expands only actionable groups")
+    func runtimePackPresentationSmartExpansionAndClassification() {
+        let mkPack: (Manifest.RuntimePackID) -> Manifest.RuntimePack = { id in
+            Manifest.RuntimePack(id: id, title: id.rawValue, summary: "", archiveURL: URL(string: "https://example.invalid/\(id.rawValue).tar.gz")!, archiveSize: 100, archiveSHA256: "0", parts: [])
+        }
+        let packs = [mkPack(.vmlx), mkPack(.linuxVM), mkPack(.privacyPoolsV2), mkPack(.zcash)]
+        let states: [Manifest.RuntimePackID: RuntimePackManager.PackState] = [
+            .vmlx: .notInstalled,
+            .linuxVM: .installed(bytesOnDisk: 100),
+            .privacyPoolsV2: .waitingForTor("Downloads over Tor"),
+            .zcash: .stalePin(bytesOnDisk: 50),
+        ]
+        let overview = RuntimePackPresentation.buildOverview(
+            packs: packs,
+            stateFor: { states[$0] ?? .notInstalled },
+            isEligible: { _ in true },
+            torConnected: false,
+            torOnlyProfile: false
+        )
+        #expect(overview.failedPacks.isEmpty)
+        #expect(overview.readyToUpdatePacks.isEmpty)
+        #expect(overview.torOptInStalePacks.map(\.id) == [.zcash])
+        #expect(overview.waitingForTorPacks.map(\.id) == [.privacyPoolsV2])
+
+        let byGroup = Dictionary(uniqueKeysWithValues: overview.groups.map { ($0.group, $0) })
+        #expect(byGroup[.localAI]?.shouldAutoExpand == false)
+        #expect(byGroup[.privateCloudSandbox]?.shouldAutoExpand == false)
+        #expect(byGroup[.privateMoney]?.shouldAutoExpand == true)
+
+        // When Tor IS connected, stale Private Money pack becomes readyToUpdatePacks cleanly.
+        let torOverview = RuntimePackPresentation.buildOverview(
+            packs: packs,
+            stateFor: { states[$0] ?? .notInstalled },
+            isEligible: { _ in true },
+            torConnected: true,
+            torOnlyProfile: false
+        )
+        #expect(torOverview.readyToUpdatePacks.map(\.id) == [.zcash])
+        #expect(torOverview.torOptInStalePacks.isEmpty)
+        #expect(torOverview.failedPacks.isEmpty)
+    }
 }

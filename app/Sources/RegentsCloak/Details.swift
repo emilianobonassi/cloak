@@ -51,7 +51,7 @@ struct DetailsView: View {
                 LabeledContent("Credits") { Button("Open…") { AppDelegate.current.showCredits() }.controlSize(.small) }
             }
 
-            if !supervisor.manifest.runtimePacks.isEmpty { runtimePacksSection }
+            OptionalRuntimePacksSection(supervisor: supervisor, settings: settings)
             verificationSection
             negotiatedCryptoSection
 
@@ -80,76 +80,6 @@ struct DetailsView: View {
                 guard !Task.isCancelled else { break }
                 memory = sample
             } while (try? await Task.sleep(for: .seconds(3), tolerance: .milliseconds(500))) != nil
-        }
-    }
-
-    private var runtimePacksSection: some View {
-        let stalePacks = supervisor.manifest.runtimePacks.filter {
-            guard supervisor.runtimePacks.isPackEligibleOnThisMac($0.id) else { return false }
-            if case .stalePin = supervisor.runtimePacks.state(for: $0.id) { return true }
-            return false
-        }
-        let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
-        return Section {
-            if stalePacks.count > 1 {
-                let totalBytes = stalePacks.reduce(Int64(0)) { $0 + Int64($1.archiveSize) }
-                let sizeText = CloakByteFormat.string(totalBytes)
-                HStack(spacing: 10) {
-                    Label("\(stalePacks.count) runtime packs have newer verified pins.", systemImage: "arrow.triangle.2.circlepath.circle.fill")
-                        .font(.callout.weight(.medium)).foregroundStyle(.orange)
-                    Spacer(minLength: 8)
-                    Button("Update All (\(sizeText))") { for pack in stalePacks { supervisor.runtimePacks.startDownload(pack.id) } }
-                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(offline)
-                }
-            }
-            ForEach(supervisor.manifest.runtimePacks) { pack in
-                let packState = supervisor.runtimePacks.state(for: pack.id)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(pack.title).font(.callout.weight(.medium))
-                                RuntimePackStatusPill(state: packState)
-                                if case .installed(let bytes) = packState { Text(CloakByteFormat.string(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                                else if case .stalePin(let bytes) = packState { Text(CloakByteFormat.string(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
-                            }
-                            Text(pack.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            DownloadSourceLink(url: pack.archiveURL)
-                        }
-                        Spacer(minLength: 8); runtimePackAction(pack: pack, state: packState)
-                    }
-                    RuntimePackStateDetail(state: packState, staleNote: "Installed files match an earlier Cloak release. Update to match this version’s verified pin.")
-                }.padding(.vertical, 2)
-            }
-        } header: { Text("Runtimes") } footer: {
-            HStack(spacing: 2) {
-                Text("Downloaded only when needed, and checked against fingerprints built into Cloak.")
-                InfoButton("About Runtimes", note: "Each download is checked against a SHA-256 pin in Cloak's Apple-notarized manifest.")
-            }
-        }
-    }
-
-    @ViewBuilder private func runtimePackAction(pack: Manifest.RuntimePack, state: RuntimePackManager.PackState) -> some View {
-        switch state {
-        case .bundled: EmptyView()
-        case .installed:
-            let vmRunning = pack.id == .linuxVM && supervisor.phase != .paused && supervisor.phase != .ready
-            Button("Remove") { supervisor.runtimePacks.remove(pack.id) }.controlSize(.small)
-                .disabled(vmRunning)
-                .tip(vmRunning ? "Stop Cloak before removing the Linux sandbox runtime." : "Remove downloaded runtime pack from disk.")
-        case .stalePin:
-            let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
-            let unsupported = !supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id)
-            Button("Update \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }
-                .buttonStyle(.cloakProminent).controlSize(.small).disabled(offline || unsupported)
-                .tip(unsupported ? "Requires Apple Silicon and macOS 26.2 or later." : (offline ? "Switch Connections out of Local only to update runtime packs." : "Download verified update from GitHub."))
-        case .notInstalled, .failed:
-            let offline = AppSettings.standard.effectiveSecurityProfile == .localOnly
-            let unsupported = !supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id)
-            Button("\(state == .notInstalled ? "Download" : "Retry") \(CloakByteFormat.string(pack.archiveSize))") { supervisor.runtimePacks.startDownload(pack.id) }.controlSize(.small).disabled(offline || unsupported)
-                .tip(unsupported ? "Requires Apple Silicon and macOS 26.2 or later." : (offline ? "Switch Connections out of Local only to download runtime packs." : "Download verified runtime pack from GitHub."))
-        case .downloading, .extracting:
-            Button("Cancel") { supervisor.runtimePacks.cancel(pack.id) }.controlSize(.small)
         }
     }
 

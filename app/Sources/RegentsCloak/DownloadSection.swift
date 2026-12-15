@@ -32,7 +32,14 @@ struct RuntimePackInstallCard: View {
             DownloadSourceLink(url: sourceURL)
             if let pack {
                 let sizeText = CloakByteFormat.string(pack.archiveSize)
-                if case .downloading(let done, let total) = state, total > 0 {
+                if case .startingTor = state {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Starting Tor…").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 4)
+                        Button("Cancel Download", action: onCancel).controlSize(.small).fixedSize()
+                    }
+                } else if case .downloading(let done, let total) = state, total > 0 {
                     let clamped = min(max(Int64(0), done), total), pct = Int((Double(clamped) / Double(total) * 100).rounded())
                     ProgressView(value: Double(clamped), total: Double(total)).controlSize(.small).accessibilityLabel("\(title) download")
                     HStack(spacing: 8) {
@@ -57,10 +64,11 @@ struct RuntimePackInstallCard: View {
                         if let onDismiss { Button("Dismiss", action: onDismiss).controlSize(.small).fixedSize() }
                     }
                 } else {
-                    if case .failed(let msg) = state { Text(msg).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                    if case .waitingForTor(let reason) = state { Text(reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                    else if case .failed(let msg) = state { Text(msg).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                     else if let errorDetail { Text(errorDetail).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                     if !online { InlineNoticeBanner(offlineNotice, title: "Offline (Local Only)", tone: .off, symbol: "lock.fill") }
-                    let label = isStale ? "Update \(sizeText)\(suffix)" : ({ if case .failed = state { return "Retry Download (\(sizeText))" }; return "Download \(sizeText)\(suffix)" }())
+                    let label = isStale ? "Update \(sizeText)\(suffix)" : ({ if case .waitingForTor = state { return "Start Tor & Download (\(sizeText))" }; if case .failed = state { return "Retry Download (\(sizeText))" }; return "Download \(sizeText)\(suffix)" }())
                     Button(label, action: onStart).buttonStyle(.cloakProminent).controlSize(.small).disabled(!online).fixedSize()
                 }
             } else {
@@ -72,15 +80,20 @@ struct RuntimePackInstallCard: View {
 
 /// Shared status pill for a runtime pack across Details and Settings.
 struct RuntimePackStatusPill: View {
-    let state: RuntimePackManager.PackState; var verifiedLabel = false
+    let state: RuntimePackManager.PackState
+    var isOptionalTorPack = false
+    var viaTor = false
+    var verifiedLabel = false
     var body: some View {
         switch state {
         case .bundled: StatusPill(verifiedLabel ? "Verified" : "Bundled", .ready)
         case .installed: StatusPill(verifiedLabel ? "Verified" : "Installed", .ready)
-        case .stalePin: StatusPill("Update required", .attention)
+        case .stalePin: StatusPill(isOptionalTorPack ? "Optional update" : "Update available", isOptionalTorPack ? .off : .attention)
         case .notInstalled: StatusPill("Not installed", .off)
-        case .downloading: StatusPill("Downloading", .working)
+        case .startingTor: StatusPill("Starting Tor", .working)
+        case .downloading: StatusPill(viaTor ? "Downloading over Tor" : "Downloading", .working)
         case .extracting: StatusPill(verifiedLabel ? "Verifying SHA-256" : "Checking", .working)
+        case .waitingForTor: StatusPill(isOptionalTorPack ? "Waiting for Tor · Optional" : "Waiting for Tor", .off)
         case .failed: StatusPill("Failed", .attention)
         }
     }
@@ -89,24 +102,29 @@ struct RuntimePackStatusPill: View {
 /// Shared download/extract/stale/failed detail row for runtime pack lists and banners.
 struct RuntimePackStateDetail: View {
     let state: RuntimePackManager.PackState
-    var subject: String? = nil; var progressLabel = "Download"; var staleNote: String? = nil; var verifiedNote: String? = nil
+    var subject: String? = nil; var progressLabel = "Download"; var viaTor = false; var staleNote: String? = nil; var verifiedNote: String? = nil
     var body: some View {
         let suffix = subject.map { " \($0)" } ?? ""
+        let torSuffix = viaTor ? " over Tor" : ""
         switch state {
+        case .startingTor:
+            HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Starting Tor\(suffix.isEmpty ? "" : " for\(suffix)")…").font(.caption).foregroundStyle(.secondary) }
         case .downloading(let done, let total):
             if total > 0 {
                 let pct = min(100, Int((Double(done) / Double(total)) * 100.0))
                 HStack(spacing: 8) {
                     ProgressView(value: Double(done), total: Double(total)).controlSize(.small).accessibilityLabel(progressLabel)
-                    Text("\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total)) (\(pct)%)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("\(CloakByteFormat.string(done)) / \(CloakByteFormat.string(total)) (\(pct)%)\(torSuffix)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 }
             } else {
-                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Connecting and downloading\(suffix)…").font(.caption).foregroundStyle(.secondary) }
+                HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Downloading\(suffix)\(torSuffix)…").font(.caption).foregroundStyle(.secondary) }
             }
         case .extracting:
             HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Verifying SHA-256 and unpacking\(suffix)…").font(.caption).foregroundStyle(.secondary) }
+        case .waitingForTor(let reason):
+            Text(reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         case .stalePin:
-            if let staleNote { Text(staleNote).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+            if let staleNote { Text(staleNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
         case .failed(let message):
             Text(message).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         case .installed, .bundled:

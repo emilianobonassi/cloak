@@ -25,11 +25,45 @@ public struct Manifest: Codable, Sendable, Equatable {
         }
     }
     public enum RuntimePackID: String, Codable, Sendable, CaseIterable, Identifiable {
+        public enum PackGroup: String, Sendable, CaseIterable, Identifiable {
+            case localAI
+            case privateCloudSandbox
+            case privateMoney
+            public var id: String { rawValue }
+            public var title: String {
+                switch self {
+                case .localAI: "Local AI (Optional)"
+                case .privateCloudSandbox: "Private Cloud & Sealed Sandbox (Optional)"
+                case .privateMoney: "Private Money (Opt-in · Over Tor)"
+                }
+            }
+            public var subtitle: String {
+                switch self {
+                case .localAI: "Optional Apple Silicon engines — skip if you only use Cloud or GGUF."
+                case .privateCloudSandbox: "Optional isolation runtimes — only needed for Tor-routed zkAPI, Sealed Agent Box, or Orbio."
+                case .privateMoney: "Opt-in — only needed if you use Private Funds. Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in."
+                }
+            }
+            public var symbol: String {
+                switch self {
+                case .localAI: "cpu"
+                case .privateCloudSandbox: "lock.shield"
+                case .privateMoney: "shield.lefthalf.filled"
+                }
+            }
+        }
         case vmlx, linuxVM = "linux_vm", privacyPoolsV2 = "anon_funds_ppv2", zcash = "anon_funds_zcash", aztec = "anon_funds_aztec", orbioIncognito = "orbio_incognito", mlxServe = "mlx_serve"
         public var id: String { rawValue }
         public var isDirectoryPack: Bool { self == .privacyPoolsV2 || self == .zcash || self == .aztec || self == .orbioIncognito || self == .mlxServe }
         public var isFundsPack: Bool { self == .privacyPoolsV2 || self == .zcash || self == .aztec }
         public var requiresMacOS26_2Arm64: Bool { self == .mlxServe }
+        public var packGroup: PackGroup {
+            switch self {
+            case .vmlx, .mlxServe: .localAI
+            case .linuxVM, .orbioIncognito: .privateCloudSandbox
+            case .privacyPoolsV2, .zcash, .aztec: .privateMoney
+            }
+        }
     }
     public struct RuntimePack: Codable, Sendable, Equatable, Identifiable {
         public var id: RuntimePackID
