@@ -19,12 +19,60 @@ public enum LocalModelRole: String, CaseIterable, Identifiable, Codable, Sendabl
     }
 }
 
-public struct LocalModelCapabilities: Equatable, Hashable, Codable, Sendable {
-    public let images: Bool, tools: Bool, streaming: Bool, reasoningEffort: Bool
-    public init(images: Bool = false, tools: Bool = false, streaming: Bool = true, reasoningEffort: Bool = false) {
-        self.images = images; self.tools = tools; self.streaming = streaming; self.reasoningEffort = reasoningEffort
+public enum LocalModelCategory: String, CaseIterable, Identifiable, Codable, Sendable {
+    case fastDecisions, everydayAgentic, smarterSlower, scientific
+    public var id: Self { self }
+    public var title: String {
+        switch self {
+        case .fastDecisions: "Fast Decisions"
+        case .everydayAgentic: "Everyday, Agentic"
+        case .smarterSlower: "Smarter, Slower"
+        case .scientific: "Scientific"
+        }
     }
-    public var badges: [String] { [images ? "Photos" : nil, tools ? "Coding tools" : nil, reasoningEffort ? "Thinking depth" : nil].compactMap { $0 } }
+    public var subtitle: String {
+        switch self {
+        case .fastDecisions: "Fast routing, tool selection, triage, decision models, and compact helpers."
+        case .everydayAgentic: "Daily-driver chat, coding, tool calling, multimodal vision, and specialist models."
+        case .smarterSlower: "Frontier high-memory reasoning and large coding models that trade speed for depth."
+        case .scientific: "Local biology, protein dynamics, sequence embeddings, and biomedical literature models."
+        }
+    }
+    public var symbol: String {
+        switch self {
+        case .fastDecisions: "bolt"
+        case .everydayAgentic: "sparkles"
+        case .smarterSlower: "brain.head.profile"
+        case .scientific: "atom"
+        }
+    }
+}
+
+public struct LocalModelCapabilities: Equatable, Hashable, Codable, Sendable {
+    public let images: Bool, tools: Bool, streaming: Bool, reasoningEffort: Bool, decision: Bool
+    public init(images: Bool = false, tools: Bool = false, streaming: Bool = true, reasoningEffort: Bool = false, decision: Bool = false) {
+        self.images = images
+        self.tools = tools
+        self.streaming = streaming
+        self.reasoningEffort = reasoningEffort
+        self.decision = decision
+    }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        images = try c.decodeIfPresent(Bool.self, forKey: .images) ?? false
+        tools = try c.decodeIfPresent(Bool.self, forKey: .tools) ?? false
+        streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+        reasoningEffort = try c.decodeIfPresent(Bool.self, forKey: .reasoningEffort) ?? false
+        decision = try c.decodeIfPresent(Bool.self, forKey: .decision) ?? false
+    }
+    public var badges: [String] {
+        [
+            images ? "Photos" : nil,
+            tools ? "Coding tools" : nil,
+            reasoningEffort ? "Thinking depth" : nil,
+            decision ? "Fast Decisions" : nil,
+        ].compactMap { $0 }
+    }
 }
 
 public enum LocalChipTier: Int, Comparable, Codable, Sendable {
@@ -38,13 +86,56 @@ public struct TestedModelRecord: Identifiable, Equatable, Codable, Sendable {
         public var badge: String { switch self { case .verifiedDefault: "Recommended"; case .verifiedAlternative: "Verified"; case .evaluationCandidate: "In testing"; case .experimentalEngine: "Experimental" } }
     }
 
-    public let id: String, builtInModelName: String?, name: String, role: LocalModelRole, usedFor: String
+    public let id: String
+    public let builtInModelName: String?
+    public let name: String
+    public let role: LocalModelRole
+    public let catalogCategory: LocalModelCategory
+    public let usedFor: String
     public let repo: String, revision: String, license: String, engine: String, status: QualificationStatus
     public let downloadGB: Double, workingMemoryGB: Double, testedContextTokens: Int, minMacRAMGiB: Int
     public var recommendedMinChipTier: LocalChipTier = .base
     public let capabilities: LocalModelCapabilities
     public var highlightBadge: String? = nil
     public let evidence: String
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        builtInModelName = try c.decodeIfPresent(String.self, forKey: .builtInModelName)
+        name = try c.decode(String.self, forKey: .name)
+        role = try c.decode(LocalModelRole.self, forKey: .role)
+        let decodedCategory = try c.decodeIfPresent(LocalModelCategory.self, forKey: .catalogCategory)
+        catalogCategory = decodedCategory ?? Self.inferredCategory(id: id, role: role)
+        usedFor = try c.decode(String.self, forKey: .usedFor)
+        repo = try c.decode(String.self, forKey: .repo)
+        revision = try c.decode(String.self, forKey: .revision)
+        license = try c.decode(String.self, forKey: .license)
+        engine = try c.decode(String.self, forKey: .engine)
+        status = try c.decode(QualificationStatus.self, forKey: .status)
+        downloadGB = try c.decode(Double.self, forKey: .downloadGB)
+        workingMemoryGB = try c.decode(Double.self, forKey: .workingMemoryGB)
+        testedContextTokens = try c.decode(Int.self, forKey: .testedContextTokens)
+        minMacRAMGiB = try c.decode(Int.self, forKey: .minMacRAMGiB)
+        recommendedMinChipTier = try c.decodeIfPresent(LocalChipTier.self, forKey: .recommendedMinChipTier) ?? .base
+        capabilities = try c.decode(LocalModelCapabilities.self, forKey: .capabilities)
+        highlightBadge = try c.decodeIfPresent(String.self, forKey: .highlightBadge)
+        evidence = try c.decode(String.self, forKey: .evidence)
+    }
+
+    private static func inferredCategory(id: String, role: LocalModelRole) -> LocalModelCategory {
+        if role == .science { return .scientific }
+        let low = id.lowercased()
+        if role == .fastSmall || low.contains("nemotron-3.5-decision") { return .fastDecisions }
+        if low.contains("deepseek-v41-flash") || low.contains("flash-next") || low.contains("kolibri") { return .smarterSlower }
+        return .everydayAgentic
+    }
+
+    public var isExternalDecisionRuntime: Bool {
+        id == "nvidia-nemotron-3.5-decision-8b-nvfp4"
+            || engine.localizedCaseInsensitiveContains("vLLM")
+            || engine.localizedCaseInsensitiveContains("SGLang")
+    }
 
     public var repositoryURL: URL? { URL(string: "https://huggingface.co/\(repo)") }
     public var resourceSummary: String {
@@ -73,6 +164,15 @@ public enum LocalModelCatalog {
 
     private static let recordsByBuiltInName = Dictionary(records.compactMap { r in r.builtInModelName.map { ($0, r) } }, uniquingKeysWith: { first, _ in first })
     public static func builtInRecord(for modelName: String?) -> TestedModelRecord? { modelName.flatMap { recordsByBuiltInName[$0] } }
+    public static func category(forBuiltInModelName modelName: String) -> LocalModelCategory {
+        builtInRecord(for: modelName)?.catalogCategory ?? .everydayAgentic
+    }
+    public static func records(for category: LocalModelCategory) -> [TestedModelRecord] {
+        records.filter { $0.catalogCategory == category }
+    }
+    public static var externalDecisionRecord: TestedModelRecord? {
+        records.first { $0.id == "nvidia-nemotron-3.5-decision-8b-nvfp4" }
+    }
 
     public static func records(for role: LocalModelRole, memoryGiB: Int, chipTier: LocalChipTier = .pro) -> [TestedModelRecord] {
         records.filter { $0.role == role }.sorted { l, r in

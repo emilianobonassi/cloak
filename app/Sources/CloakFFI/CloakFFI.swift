@@ -217,6 +217,17 @@ public struct SmokeCheckResponseDTO: Codable, Equatable, Sendable { public let r
 public struct ModelDownloadStartDTO: Codable, Equatable, Sendable { public let taskId, modelId: String; public let totalBytes: UInt64 }
 public struct ModelDownloadProgressDetailDTO: Codable, Equatable, Sendable { public let modelId, filePath: String; public let fileIndex, totalFiles: Int; public let fileBytesDownloaded, fileTotalBytes, overallBytesDownloaded, overallTotalBytes: UInt64; public let reused: Bool }
 public struct ModelDownloadTaskSnapshotDTO: Codable, Equatable, Sendable { public let taskId, modelId, status: String; public let progress: ModelDownloadProgressDetailDTO?; public let error: String? }
+public struct CuratedModelDiskStatusDTO: Codable, Equatable, Sendable {
+    public let modelId: String
+    public let installed: Bool
+    public let verified: Bool
+    public let mismatch: Bool
+    public let installedBytes: UInt64
+    public let partialBytes: UInt64
+    public let totalBytes: UInt64
+    public let hasPartials: Bool
+    public let activeTask: ModelDownloadTaskSnapshotDTO?
+}
 public struct HfMlxInspectionDTO: Codable, Equatable, Sendable {
     public let repoId, commitSha, browserUrl: String; public let gated: Bool; public let gatedNotice, license: String?; public let mlxMetadata: MlxSnapshotMetadataDTO?
     public let artifact: ModelArtifactDTO?; public let downloadSpecs: [ModelFileSpecDTO]; public let missingIndexedShards: [String]; public let compatibility: CompatibilityVerdictDTO; public let privacyNotice: String
@@ -313,6 +324,53 @@ public extension CloakFFI {
         return try invoke("models.smoke_check_loopback", params: R(dataDir: dataDir, baseUrl: baseURL, modelId: modelID, artifactId: artifactID, hardwareSummary: hardwareSummary, runJsonFixture: runJSONFixture, persist: persist))
     }
     static func startCustomModelDownload(modelsDir: String, modelID: String, files: [ModelFileSpecDTO], securityProfile: String? = nil, offlineSessionEnforced: Bool = false) throws -> ModelDownloadStartDTO { struct R: Encodable { let modelsDir, modelId: String; let files: [ModelFileSpecDTO]; let securityProfile: String?; let offlineSessionEnforced: Bool }; return try invoke("models.download_start", params: R(modelsDir: modelsDir, modelId: modelID, files: files, securityProfile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)) }
+    static func startCuratedModelDownload(
+        modelsDir: String,
+        modelID: String,
+        securityProfile: String? = nil,
+        offlineSessionEnforced: Bool = false
+    ) throws -> ModelDownloadStartDTO {
+        struct Req: Encodable {
+            let modelsDir: String
+            let modelId: String
+            let securityProfile: String?
+            let offlineSessionEnforced: Bool
+        }
+        return try invoke(
+            "models.download_start",
+            params: Req(
+                modelsDir: modelsDir,
+                modelId: modelID,
+                securityProfile: securityProfile,
+                offlineSessionEnforced: offlineSessionEnforced
+            )
+        )
+    }
+    static func inspectCuratedModelStatus(
+        modelsDir: String,
+        modelID: String,
+        verifySha256: Bool = true
+    ) throws -> CuratedModelDiskStatusDTO {
+        struct Req: Encodable {
+            let modelsDir: String
+            let modelId: String
+            let verifySha256: Bool
+        }
+        return try invoke(
+            "models.inspect_curated_status",
+            params: Req(modelsDir: modelsDir, modelId: modelID, verifySha256: verifySha256)
+        )
+    }
+    static func deleteCuratedModel(modelsDir: String, modelID: String) throws {
+        struct Req: Encodable {
+            let modelsDir: String
+            let modelId: String
+        }
+        try invokeVoid(
+            "models.delete_preserving_shared",
+            params: Req(modelsDir: modelsDir, modelId: modelID)
+        )
+    }
     static func pollCustomModelDownload(taskID: String) throws -> ModelDownloadTaskSnapshotDTO { struct R: Encodable { let taskId: String }; return try invoke("models.download_progress", params: R(taskId: taskID)) }
     static func cancelCustomModelDownload(taskID: String) throws -> Bool { struct R: Encodable { let taskId: String }; struct O: Decodable { let cancelled: Bool }; return try (invoke("models.download_cancel", params: R(taskId: taskID)) as O).cancelled }
     static func inspectLocalMLX(dir: String, hostRamBytes: UInt64, hostFreeDiskBytes: UInt64? = nil) throws -> ModelArtifactDTO { struct R: Encodable { let dir: String; let hostRamBytes: UInt64; let hostFreeDiskBytes: UInt64? }; return try invoke("models.inspect_local_mlx", params: R(dir: dir, hostRamBytes: hostRamBytes, hostFreeDiskBytes: hostFreeDiskBytes)) }

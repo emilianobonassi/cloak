@@ -2829,6 +2829,77 @@
           "from": "deepseek-v41-flash-1214-base"
         }
       ]
+    },
+    {
+      "name": "nvidia-nemotron-3.5-decision-8b-nvfp4",
+      "role": "Fast single-pass 8B decision model (NVFP4 safetensors; NemotronForDecision, 128K context) serving /v1/systemone and /v1/decisions on NVIDIA Blackwell GPUs via vLLM or SGLang.",
+      "repo": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+      "revision": "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535",
+      "engine": "vllm/sglang",
+      "gated": false,
+      "license": "openmdw-1.1",
+      "license_name": null,
+      "base_model": [
+        "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
+      ],
+      "library": "transformers",
+      "architectures": [
+        "NemotronForDecision"
+      ],
+      "quantization": "NVFP4",
+      "total_bytes": 7107401161,
+      "files": [
+        {
+          "path": "model.safetensors",
+          "size": 7090089840,
+          "sha256": "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443"
+        },
+        {
+          "path": "tokenizer.json",
+          "size": 17077484,
+          "sha256": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"
+        },
+        {
+          "path": "tokenizer_config.json",
+          "size": 177328,
+          "sha256": "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb"
+        },
+        {
+          "path": "config.json",
+          "size": 35249,
+          "sha256": "3ee129cde6d52b14ac8c2f6b24604cefa72b5d2d3932ffdf1bc59797e214d194"
+        },
+        {
+          "path": "chat_template.jinja",
+          "size": 10498,
+          "sha256": "24901e3846b530e3ed20436b26ea1cd7b3768ab2b2645e31c47df1413ab289dc"
+        },
+        {
+          "path": "decision.json",
+          "size": 6455,
+          "sha256": "8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc"
+        },
+        {
+          "path": "decision_template.jinja",
+          "size": 474,
+          "sha256": "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8"
+        },
+        {
+          "path": "special_tokens_map.json",
+          "size": 420,
+          "sha256": "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53"
+        },
+        {
+          "path": "LICENSE",
+          "size": 2619,
+          "sha256": "2ab44b68365473c112f5092211a38f231cb23e50de68b75a13369adbd76a74df"
+        },
+        {
+          "path": "NOTICE",
+          "size": 794,
+          "sha256": "26947ba8f9a8b3c1195d8e29b90f5d62e19634c6b7441e9d0fe094257469842d"
+        }
+      ]
     }
   ]
 }

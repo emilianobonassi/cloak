@@ -12,7 +12,8 @@ pub use cloak_core::{
     VaultInspectSummary as VaultInspectResultDto, VaultWalletSummary as VaultWalletDto, VenicePays, WireOutcome,
 };
 use cloak_core::{
-    AdapterStatus, AppSpendSummary, BridgeExecutionKind, BridgeTransferRecord, ChainBalanceRow, ChainBalanceSummary, ChainId,
+    AdapterStatus, AppSpendSummary, BridgeExecutionKind, BridgeTransferRecord, CatalogCategory,
+    ChainBalanceRow, ChainBalanceSummary, ChainId,
     CloudCostEstimate, CloudCreditGlance, CloudUsageReceipt, ConnectedAppDto as CoreConnectedAppDto, CrossRailBridgePolicy,
     HyperVPreflightReport, InstalledModelStatus, ModelRole, PaymentNetworkId, RelayBridgeQuote, SpendCostSource,
     SpendFundingKind, SpendPolicy, SpendReceipt, SpendReceiptStatus, SpendSnapshot as CoreSpendSnapshot, StartupCheck,
@@ -228,7 +229,9 @@ pub_dtos!(@f
     }
     struct UnfilteredAdapterDto { id: String, repo: String, total_bytes: u64, downloaded_bytes: u64, installed: bool }
     struct GgufModelStatusDto {
-        id: String, name: String, role: String, quant: String, repo: String, filename: String, download_gb: f64, working_memory_gb: f64,
+        id: String, name: String, role: String, #[serde(default)] catalog_category: String, #[serde(default)] engine: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] external_runtime_note: Option<String>,
+        quant: String, repo: String, filename: String, download_gb: f64, working_memory_gb: f64,
         needs_memory_gb: u64, tested_context: String, capabilities: Vec<String>, has_vision_mmproj: bool, recommended: bool, installed: bool,
         downloaded_bytes: u64, total_bytes: u64, #[serde(default)] has_partials: bool, local_path: Option<String>, sha256_prefix: Option<String>, unfiltered: Option<UnfilteredAdapterDto>,
         #[serde(default)] gguf_capabilities: Vec<String>, #[serde(default)] pinned: bool, #[serde(default)] hardware_recommended: bool, #[serde(default)] is_user_override: bool,
@@ -404,14 +407,33 @@ impl From<&InstalledModelStatus> for GgufModelStatusDto {
     fn from(status: &InstalledModelStatus) -> Self {
         let spec = &status.spec;
         let role = match spec.role { ModelRole::Everyday => "everyday", ModelRole::FastSmall => "fastSmall", ModelRole::CodingTools => "codingTools", ModelRole::MoreModels => "specialist" };
+        let catalog_category = match spec.catalog_category {
+            CatalogCategory::FastDecisions => "fastDecisions",
+            CatalogCategory::EverydayAgentic => "everydayAgentic",
+            CatalogCategory::SmarterSlower => "smarterSlower",
+            CatalogCategory::Scientific => "scientific",
+        };
         let primary = spec.files.iter().find(|f| f.is_weights_gguf()).or_else(|| spec.files.first());
         let mut capabilities = Vec::new();
         if spec.has_mmproj { capabilities.push("Photos".into()); }
-        match spec.id.as_str() { "smollm2-360m-instruct" => capabilities.push("Text chat".into()), "qwen3-4b" => capabilities.extend(["Text chat".into(), "Library sources".into()]), "qwen35-4b" | "qwen38-27b" => capabilities.push("Coding tools".into()), "qwen4-35b-a3b-ud-q3" => capabilities.extend(["Text chat".into(), "Coding tools".into(), "MoE".into()]), "deepseek-v41-flash-1214-iq1m" | "deepseek-v41-flash-1214-iq1s" => capabilities.extend(["1-bit MoE".into(), "SSD-streamed Engram".into()]), _ => {} }
+        match spec.id.as_str() {
+            "nvidia-nemotron-3.5-decision-8b-nvfp4" => capabilities.extend(["Decision".into(), "NVFP4".into(), "/v1/systemone".into()]),
+            "smollm2-360m-instruct" => capabilities.push("Text chat".into()),
+            "qwen3-4b" => capabilities.extend(["Text chat".into(), "Library sources".into()]),
+            "qwen35-4b" | "qwen38-27b" => capabilities.push("Coding tools".into()),
+            "qwen4-35b-a3b-ud-q3" => capabilities.extend(["Text chat".into(), "Coding tools".into(), "MoE".into()]),
+            "deepseek-v41-flash-1214-iq1m" | "deepseek-v41-flash-1214-iq1s" => {
+                capabilities.extend(["1-bit MoE".into(), "SSD-streamed Engram".into()])
+            }
+            _ => {}
+        }
         if spec.role == ModelRole::MoreModels && spec.id.contains("cyber") { capabilities.push("Cybersecurity".into()); }
         if takes_response_effort(&spec.display_name) { capabilities.push("Thinking depth".into()); }
+        let external_runtime_note = spec.is_external_decision_runtime()
+            .then(|| "NVIDIA Blackwell GPU · vLLM / SGLang · /v1/systemone".into());
         Self {
-            id: spec.id.clone(), name: spec.display_name.clone(), role: role.into(), quant: spec.summary.clone(), repo: spec.repo.clone(),
+            id: spec.id.clone(), name: spec.display_name.clone(), role: role.into(), catalog_category: catalog_category.into(),
+            engine: spec.engine.clone(), external_runtime_note, quant: spec.summary.clone(), repo: spec.repo.clone(),
             filename: primary.map(|f| f.path.clone()).unwrap_or_default(), download_gb: ((spec.total_bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0,
             working_memory_gb: spec.memory_gib, needs_memory_gb: if spec.requires_engram_ssd_streaming() { 64 } else { (spec.memory_gib + 6.0).ceil() as u64 }, tested_context: format!("{}k", (spec.context_tokens / 1024).max(1)),
             capabilities, has_vision_mmproj: spec.has_mmproj, recommended: spec.id == "inkling-2-mini-2.6", installed: status.installed,
