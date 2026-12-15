@@ -31,7 +31,16 @@ enum Launch {
     }()
     static let networkMonitor = NetworkTrafficMonitor()
 
+    private static var isHeadlessInvocation: Bool {
+        CommandLine.arguments.contains { $0 == "--break-ui-snapshot" || $0 == "--perf-bench" }
+            || ProcessInfo.processInfo.environment["CLOAK_HEADLESS"] == "1"
+    }
+
     static func stop(_ message: String, _ remedy: String) -> Never {
+        if isHeadlessInvocation {
+            try? FileHandle.standardError.write(contentsOf: Data("\(message) \(remedy)\n".utf8))
+            exit(1)
+        }
         let alert = NSAlert()
         alert.alertStyle = .critical; alert.messageText = message; alert.informativeText = remedy
         NSApp.activate(); alert.runModal(); exit(1)
