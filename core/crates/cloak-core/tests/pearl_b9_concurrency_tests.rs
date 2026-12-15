@@ -403,13 +403,15 @@ fn sm1_midnight_utc_rollover_preserves_inflight_reservation_and_credits_settleme
 fn sm8a_clear_pearl_cached_catalog_purges_models_without_resetting_spend() {
     let dir = tempfile::tempdir().unwrap();
     let now = Utc::now();
-    let mut st = PearlPersistedState::default();
-    st.cached_catalog = Some(sample_catalog(
-        PearlResidency::Global,
-        "inference.pearlresearch.ai",
-        "fp1234567890",
-        "pearl/secret-account-model",
-    ));
+    let st = PearlPersistedState {
+        cached_catalog: Some(sample_catalog(
+            PearlResidency::Global,
+            "inference.pearlresearch.ai",
+            "fp1234567890",
+            "pearl/secret-account-model",
+        )),
+        ..Default::default()
+    };
     save_pearl_state(dir.path(), &st).unwrap();
     let r = sample_receipt(&st.profile, Some(400_000), "completed");
     record_pearl_receipt_durable(dir.path(), r, 0, now).unwrap();
