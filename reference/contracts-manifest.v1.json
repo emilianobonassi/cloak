@@ -106,7 +106,7 @@
   },
   "mcpAuthzSummary": {
     "matrixFile": "reference/mcp-authz-matrix.v1.json",
-    "domainCount": 14,
+    "domainCount": 15,
     "hardBlockedScopes": [
       "readFinancialInfo",
       "externalPublication",

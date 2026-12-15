@@ -344,5 +344,52 @@ export function endangeredRescueHint(health: string, seederCount: number, seedin
   if (seederCount <= 0) {
     return "Low availability (0 P2P · WebSeed active). Download over HTTPS, then opt in to Share (1 MiB/s) in Verified Local Bundles to preserve this swarm.";
   }
-  return "Low availability (<3 peers). Download and verify, then opt in to Share (1 MiB/s) in Verified Local Bundles to help keep this swarm alive.";
+  return "Low availability (<3 peers). Download and verify, then opt in to Share in Verified Local Bundles to help keep this swarm alive.";
+}
+
+export type HardwareFitTone = "ok" | "warn" | "err" | "muted";
+export interface HardwareFitVerdict { status: "comfortable" | "tight" | "tooLarge" | "unknown"; label: string; tone: HardwareFitTone; }
+
+export function hardwareFitVerdict(sizeBytes: number, hostRamBytes: number): HardwareFitVerdict {
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || !Number.isFinite(hostRamBytes) || hostRamBytes <= 0) {
+    return { status: "unknown", label: "Size unknown", tone: "muted" };
+  }
+  const ramGb = Math.max(1, Math.round(hostRamBytes / 1_073_741_824));
+  const ratio = sizeBytes / hostRamBytes;
+  if (ratio <= 0.55) return { status: "comfortable", label: `Fits ${ramGb} GB RAM`, tone: "ok" };
+  if (ratio <= 0.78) return { status: "tight", label: `Tight on ${ramGb} GB`, tone: "warn" };
+  return { status: "tooLarge", label: `Exceeds ${ramGb} GB RAM`, tone: "err" };
+}
+
+export function recommendedQuantId(options: SwarmQuantOption[], hostRamBytes: number): string | null {
+  const complete = options.filter((o) => o.isComplete);
+  if (complete.length === 0) return null;
+  if (!Number.isFinite(hostRamBytes) || hostRamBytes <= 0) return complete[0].id;
+  const budget = hostRamBytes * 0.6;
+  const fitting = complete.filter((o) => o.totalBytes > 0 && o.totalBytes <= budget);
+  if (fitting.length > 0) {
+    for (const tag of ["q4_k_m", "q5_k_m", "q6_k", "q8_0", "iq4_xs", "q4_k_s"]) {
+      const hit = fitting.find((o) => o.displayName.toLowerCase().includes(tag));
+      if (hit) return hit.id;
+    }
+    return fitting.reduce((a, b) => (b.totalBytes > a.totalBytes ? b : a)).id;
+  }
+  return complete.reduce((a, b) => (b.totalBytes < a.totalBytes ? b : a)).id;
+}
+
+export function formatSpeedBps(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return "—";
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} MB/s`;
+  if (bps >= 1_000) return `${Math.round(bps / 1_000)} KB/s`;
+  return `${Math.round(bps)} B/s`;
+}
+
+export function isPreviewableTextPath(relPath: string): boolean {
+  const trimmed = relPath.trim();
+  if (!trimmed || trimmed.includes("..")) return false;
+  const base = (trimmed.split("/").pop() ?? trimmed).toLowerCase();
+  if (["readme", "license", "notice", ".gitattributes"].includes(base)) return true;
+  const dot = base.lastIndexOf(".");
+  if (dot < 0) return false;
+  return ["md", "txt", "json", "py", "yaml", "yml", "jinja", "cfg", "toml", "ini", "sh", "rst", "csv"].includes(base.slice(dot + 1));
 }

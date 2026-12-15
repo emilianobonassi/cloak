@@ -2175,7 +2175,7 @@ enum BreakUISnapshotRunner {
         let prevProf = set.securityProfile, prevOff = set.offlineSessionEnforced
         defer { set.securityProfile = prevProf; set.offlineSessionEnforced = prevOff }
         set.securityProfile = .privateCloud; set.offlineSessionEnforced = false
-        let mk = { (m: BreakUIFixtureMode) in Form { ModelSharingSection(settings: set, initialExpanded: true, standalonePage: true, initialBreakUIMode: m) }.formStyle(.grouped) }
+        let mk = { (m: BreakUIFixtureMode) in ModelSwarmHubView(settings: set, initialTab: .discover, initialBreakUIMode: m) }
         snap("17_swarm_demo_680", out, w: 680, h: 1220, mk(.demo))
         snap("17_swarm_worst_680", out, w: 680, h: 1620, mk(.worst))
         snap("17_swarm_worst_320", out, w: 320, h: 1880, mk(.worst))

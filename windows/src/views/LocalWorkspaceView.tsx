@@ -12,6 +12,7 @@ import { CopyButton, FormRow, ItemRow, KvList, MetricStrip, SectionCard, StatusN
 
 const LocalModelsView = lazy(() => import("./LocalModelsView").then((m) => ({ default: m.LocalModelsView })));
 const LocalFoldersSection = lazy(() => import("./LocalModelsView").then((m) => ({ default: m.LocalFoldersSection })));
+const ModelSwarmHub = lazy(() => import("../components/ModelSwarmHub").then((m) => ({ default: m.ModelSwarmHub })));
 const OfflineData = lazy(() => import("../components/OfflineData"));
 const PrivateInboxPanel = lazy(() => import("../components/PrivateInboxPanel").then((m) => ({ default: m.PrivateInboxPanel })));
 const AiProfilePanel = lazy(() => import("../components/AiProfilePanel").then((m) => ({ default: m.AiProfilePanel })));
@@ -134,7 +135,8 @@ export default function LocalWorkspaceView({
       </header>
 
       <Suspense fallback={null}>
-        {page === "models" && <LocalModelsView state={state} localServers={localServers} onRefreshServers={refreshServers} onStateUpdated={onStateUpdated} onOpenLocalChat={onOpenLocalChat} onAnnounce={onAnnounce} />}
+        {page === "models" && <LocalModelsView state={state} localServers={localServers} onRefreshServers={refreshServers} onStateUpdated={onStateUpdated} onOpenLocalChat={onOpenLocalChat} onOpenSwarm={() => setPage("swarm")} onAnnounce={onAnnounce} />}
+        {page === "swarm" && <ModelSwarmHub state={state} onOpenLocalChat={onOpenLocalChat} onAnnounce={onAnnounce} />}
         {page === "websites" && <WebsitesView localModel={state.defaultModel} localServerUrl={state.localServerUrl} onAnnounce={onAnnounce} />}
         {page === "voice" && <WindowsWorkspaceTools platform={state.platform} folders={folders} onOpenInChat={onOpenInChat} onOpenModels={() => setPage("models")} onOpenLibrary={() => setPage("library")} />}
         {page === "inbox" && <PrivateInboxPanel folders={folders} onPromoted={() => void refreshFolders()} onAnnounce={notify} />}

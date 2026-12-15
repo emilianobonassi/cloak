@@ -314,6 +314,15 @@ impl ContextBackend for TauriContextBackend {
         let cfg = self.door_state.config();
         cfg.security_profile().enforces_tor_and_cover() || cfg.firewall_snapshot.token_tor
     }
+    fn dispatch_swarm_mcp_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        ctx: &cloak_core::DomainMcpCallContext,
+    ) -> Result<serde_json::Value, (u16, &'static str, String)> {
+        let home = cloak_core::user_home_dir().unwrap_or_else(|| self.parity.data_dir.clone());
+        cloak_model_share::mcp::dispatch_swarm_mcp_tool(&self.parity.data_dir, &home, name, args, ctx)
+    }
 }
 
 // Pillar 1 Commands: Surplus Intelligence (`@AskSurplus`)

@@ -578,9 +578,20 @@ export interface OpenFaceSelectionDto extends RepoRevision, InfohashPair {
   partIndex: number; partTotal: number; manifestSha256: string; signedPayloadSha256: string;
   archiveOnly: boolean; trustPolicyVersion: string;
 }
+export type DownloadTransportMode = "httpsOnly" | "p2pConfined" | "autoHybrid";
+export type SeedingPolicyPreset = "conservative" | "polite" | "contributor" | "custom";
+export interface SeedingPolicyDto {
+  preset: SeedingPolicyPreset;
+  uploadCapBps: number; byteBudget: number; ttlHours: number;
+  pauseOnBattery: boolean; pauseWhenActive: boolean; autoRescueEndangered: boolean; storageBudgetBytes: number;
+}
+export interface SwarmDownloadProposalDto {
+  id: string; repoId: string; infohashV2?: string | null; includePatterns?: string[];
+  rationale: string; proposedBy: string; status: string; createdAt: string; verifiedInLocalSnapshot: boolean;
+}
 export interface LiveModelShareTransferDto {
   selection: OpenFaceSelectionDto | null;
-  id: string; kind: "download-https" | "download-p2p" | "seed"; repoId: string; installId: string | null;
+  id: string; kind: "download-https" | "download-p2p" | "download-hybrid" | "seed"; repoId: string; installId: string | null;
   infohashV1: string; infohashV2: string | null; phase: string;
   downloadedBytes: number; uploadedBytes: number; totalBytes: number;
   livePeers: number; downloadSpeedBps: number; uploadSpeedBps: number; uploadCapBps: number | null;
@@ -601,6 +612,9 @@ export interface ModelShareStatusDto {
   workerBinaryAvailable?: boolean;
   seedBlocks?: Record<string, string>;
   fsProbe?: { probed: boolean; supportsSparseFiles: boolean; supportsHardLinks: boolean; warning?: string | null } | null;
+  seedingPolicy?: SeedingPolicyDto;
+  snapshotInfo?: OpenFaceSnapshotSyncDto | null;
+  pendingProposals?: SwarmDownloadProposalDto[];
 }
 export interface OpenFaceAuditedItemDto extends RepoRevision, InfohashPair, OrgTrustMeta, CodeCautionMeta {
   selection: OpenFaceSelectionDto; downloadIssue: string | null;
@@ -609,8 +623,42 @@ export interface OpenFaceAuditedItemDto extends RepoRevision, InfohashPair, OrgT
   formats: string[]; magnetUri: string; seederCount: number; trackerSeeders: number; trackerLeechers: number;
   health: string; hasTorrentBlob: boolean; locallyVerifiedWitnesses: number; validSignatureCount: number;
   trustBadge: string; verifiedWitnessLabels?: string[]; seedingEligible: boolean; seedingDenialReason: string | null;
-  summary: string; torrentUrl: string;
+  summary: string; torrentUrl: string; tags?: string[]; category?: string; createdAt?: string;
 }
+export interface OpenFaceFilePreviewDto {
+  repoId: string; revision: string; path: string; sizeBytes: number; sha256: string;
+  verified: boolean; fromCache: boolean; isPythonCode: boolean; content: string; warning?: string | null;
+}
+export interface OpenFaceEndangeredItemDto extends OrgTrustMeta {
+  repoId: string; repoType: string; revision: string; license: string | null; totalSizeBytes: number;
+  seederCount: number; infohashV1: string; infohashV2: string; magnetUri: string; health: string;
+  seedingEligible: boolean; seedingDenialReason?: string | null;
+}
+export interface OpenFaceEndangeredResponseDto {
+  mirrorUrl: string; viaTor: boolean; total: number; items: OpenFaceEndangeredItemDto[];
+}
+export interface AdoptInstallForChatDto {
+  installId: string; format: string; runtimePath: string; activated: boolean;
+  artifact: ModelArtifactDto; store: PinnedArtifactStoreDto;
+}
+export interface WeightDedupeReportDto {
+  dryRun: boolean; scannedDirs: string[]; filesScanned: number; prehashCandidates: number; filesHashed: number;
+  duplicateGroups: { sha256: string; fileSizeBytes: number; reclaimableBytes: number; canonicalPath: string; duplicatePaths: string[] }[];
+  duplicateFiles: number; reclaimableBytes: number; filesDeduped: number; reclaimedBytes: number;
+  cowUnsupportedSkipped: number; note: string;
+}
+export interface OllamaExportResultDto {
+  installId: string; modelName: string; ggufPath: string; modelfilePath: string;
+  ollamaInstalled: boolean; importedIntoOllama: boolean; commandHint: string; cliOutput?: string | null;
+}
+export interface VerifiedBep44PointerDto {
+  pubkeyHex: string; trustedOfficialWitness: boolean; saltHex: string; seq: number;
+  infohashV1: string; infohashV2: string; revision: string; sizeBytes: number;
+  timestampUnix: number; version: number; hasPickleFiles: boolean; hasPythonCode: boolean; magnetUri: string;
+}
+export type ServerlessVerifyDto =
+  | ({ kind: "bep44" } & VerifiedBep44PointerDto)
+  | { kind: "nostrNip35"; eventId: string; nostrPubkey: string; createdAt: number; repoType: string; repoId: string; subset: string; revision: string; title?: string | null; trackers: string[]; witnessPointer: VerifiedBep44PointerDto };
 export interface OpenFaceBrowseResponseDto {
   mirrorUrl: string; total: number; items: OpenFaceAuditedItemDto[]; note: string;
   nextOffset?: number; hasMore?: boolean;

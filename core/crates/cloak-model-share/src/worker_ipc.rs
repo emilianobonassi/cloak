@@ -132,6 +132,7 @@ pub struct WorkerClientHandle {
     stdin: Option<std::fs::File>,
     #[cfg(windows)]
     stdout: Option<std::io::BufReader<std::fs::File>>,
+    ipc_poisoned: bool,
 }
 
 #[cfg(any(unix, windows))]
@@ -237,7 +238,7 @@ pub async fn launch_confined_worker(cfg: WorkerLaunchConfig) -> Result<WorkerCli
         let handle = WorkerClientHandle {
             worker_pid: child.pid(), child: Some(child), nonce: nonce.clone(), job_id: cfg.job_id.clone(),
             capabilities: crate::transport::RqbitTransport::capabilities(), sandbox: posture,
-            stdin: Some(stdin), stdout: Some(std::io::BufReader::new(stdout)),
+            stdin: Some(stdin), stdout: Some(std::io::BufReader::new(stdout)), ipc_poisoned: false,
         };
         complete_worker_handshake(handle, nonce, cfg.job_id).await
     }
@@ -296,6 +297,7 @@ pub async fn launch_confined_worker(cfg: WorkerLaunchConfig) -> Result<WorkerCli
             sandbox: posture,
             stdin,
             stdout: BufReader::new(stdout),
+            ipc_poisoned: false,
         };
         complete_worker_handshake(handle, nonce, cfg.job_id).await
     }
@@ -307,6 +309,9 @@ impl WorkerClientHandle {
 
     #[cfg(any(unix, windows))]
     pub async fn send_request(&mut self, req: &WorkerIpcRequest) -> Result<WorkerIpcResponse, WorkerIpcError> {
+        if self.ipc_poisoned {
+            return Err(WorkerIpcError::Protocol("worker IPC stream poisoned after previous timeout".into()));
+        }
         let mut line = serde_json::to_vec(req).map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
         line.push(b'\n');
         // `StartSession` opens/allocates files on slow external HFS+/exFAT/SMB volumes; allow 30s
@@ -320,10 +325,19 @@ impl WorkerClientHandle {
             self.stdin.write_all(&line).await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
             self.stdin.flush().await.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
             let mut resp_line = String::new();
-            let n = tokio::time::timeout(timeout_dur, self.stdout.read_line(&mut resp_line))
-                .await
-                .map_err(|_| WorkerIpcError::Protocol("IPC response timeout".into()))?
-                .map_err(|e| WorkerIpcError::Protocol(e.to_string()))?;
+            let n = match tokio::time::timeout(timeout_dur, self.stdout.read_line(&mut resp_line)).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    self.ipc_poisoned = true;
+                    return Err(WorkerIpcError::Protocol(e.to_string()));
+                }
+                Err(_) => {
+                    // Prevent stale/partial response framing desync on subsequent calls (matches Windows).
+                    self.ipc_poisoned = true;
+                    self.force_stop().await;
+                    return Err(WorkerIpcError::Protocol("IPC response timeout".into()));
+                }
+            };
             (n, resp_line)
         };
         #[cfg(windows)]
@@ -339,8 +353,16 @@ impl WorkerClientHandle {
             });
             let (stdout, resp_line, read_res) = match tokio::time::timeout(timeout_dur, read_task).await {
                 Ok(Ok(tuple)) => tuple,
-                Ok(Err(_)) => { self.force_stop().await; return Err(WorkerIpcError::Protocol("worker IPC reader failed".into())); }
-                Err(_) => { self.force_stop().await; return Err(WorkerIpcError::Protocol("IPC response timeout".into())); }
+                Ok(Err(_)) => {
+                    self.ipc_poisoned = true;
+                    self.force_stop().await;
+                    return Err(WorkerIpcError::Protocol("worker IPC reader failed".into()));
+                }
+                Err(_) => {
+                    self.ipc_poisoned = true;
+                    self.force_stop().await;
+                    return Err(WorkerIpcError::Protocol("IPC response timeout".into()));
+                }
             };
             self.stdout = Some(stdout);
             (read_res.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?, resp_line)
@@ -360,10 +382,12 @@ impl WorkerClientHandle {
     /// Errs with `StopTimeout` when the worker could not be confirmed exited after the kill.
     pub async fn stop_bounded(mut self) -> Result<Duration, WorkerIpcError> {
         let t0 = Instant::now();
-        let _ = tokio::time::timeout(
-            Duration::from_millis(750),
-            self.send_request(&WorkerIpcRequest::Stop { nonce: self.nonce.clone(), job_id: self.job_id.clone() }),
-        ).await;
+        if !self.ipc_poisoned {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(750),
+                self.send_request(&WorkerIpcRequest::Stop { nonce: self.nonce.clone(), job_id: self.job_id.clone() }),
+            ).await;
+        }
         // Close stdin so the worker's dedicated EOF supervisor thread exits immediately if the async loop is blocked.
         #[cfg(unix)]
         let exited = {

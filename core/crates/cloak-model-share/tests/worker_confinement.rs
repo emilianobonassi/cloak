@@ -100,6 +100,10 @@ async fn assert_break_outs_refused(worker: &mut WorkerClientHandle, canary: &Pat
     assert!(permission_change.blocked, "changing permissions must be refused: {permission_change:?}");
     assert!(program_start.blocked, "starting another program must be refused: {program_start:?}");
     assert!(signal.blocked, "signalling another process must be refused: {signal:?}");
+    if cfg!(target_os = "macos") && !seed_mode {
+        assert!(tcp_bind_any_port.blocked, "macOS Seatbelt download mode must refuse TCP bind: {tcp_bind_any_port:?}");
+        assert!(tcp_bind_fixed_port.blocked, "macOS Seatbelt download mode must refuse fixed TCP bind: {tcp_bind_fixed_port:?}");
+    }
     if cfg!(target_os = "linux") {
         assert!(unix_socket.blocked, "creating a UNIX socket must be refused: {unix_socket:?}");
         assert_eq!(tcp_bind_any_port.blocked, !seed_mode, "binding a kernel-assigned port is for seeding only: {tcp_bind_any_port:?}");

@@ -5,8 +5,8 @@ export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" |
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
 export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl";
 export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = ["darkbloom", "antseed", "taskmarket", "arkhai", "yukon", "pearl"];
-export type LocalPillar = "models" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
-export type LocalPage = "models" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
+export type LocalPillar = "models" | "swarm" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
+export type LocalPage = "models" | "swarm" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
 export type CloudProviderTab =
   | "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "pearl"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
@@ -41,6 +41,7 @@ const pillar = (id: LocalPillar, label: string, subPages: ReadonlyArray<[LocalPa
   ({ id, label, defaultPage: subPages[0][0], subPages: subPages.map(([pid, plabel]) => ({ id: pid, label: plabel })) });
 export const LOCAL_PILLARS: ReadonlyArray<{ id: LocalPillar; label: string; defaultPage: LocalPage; subPages: ReadonlyArray<{ id: LocalPage; label: string }> }> = [
   pillar("models", "Models", [["models", "Models"]]),
+  pillar("swarm", "Swarm", [["swarm", "Swarm"]]),
   pillar("files", "Files", [["library", "Files & Search"], ["websites", "Websites"]]),
   pillar("voiceMedia", "Voice & Media", [["voice", "Voice & Media"]]),
   pillar("inboxProfile", "Inbox & Profile", [["inbox", "Private Inbox"], ["aiProfile", "AI Profile"], ["memoryProjects", "Memory & Projects"]]),
@@ -127,7 +128,7 @@ const PRIVATE_FUNDS: ScreenDestination = { sphere: "privateFunds" };
 const PREFS: ScreenDestination = { sphere: "settings", settingsTab: "preferences" };
 const SCREEN_ROUTES = {
   tour: { sphere: "chat", openTour: true }, chat: { sphere: "chat" },
-  local: LOCAL_MODELS, "local-models": LOCAL_MODELS, library: { sphere: "local", localPage: "library" },
+  local: LOCAL_MODELS, "local-models": LOCAL_MODELS, swarm: { sphere: "local", localPage: "swarm" }, library: { sphere: "local", localPage: "library" },
   websites: { sphere: "local", localPage: "websites" }, voice: { sphere: "local", localPage: "voice" },
   inbox: { sphere: "local", localPage: "inbox" }, profile: { sphere: "local", localPage: "aiProfile" },
   projects: MEMORY_PROJ, memory: MEMORY_PROJ, "secrets-broker": { sphere: "local", localPage: "secretsBroker" }, offline: { sphere: "local", localPage: "datasets" },

@@ -1041,6 +1041,9 @@ pub fn build_pirateface_verified_package_from_parts(
         seeding_denial_reason: (!seeding_eligible).then(|| "License is not in Cloak's permissive seeding allowlist (download-only)".into()),
         summary: String::new(),
         torrent_url,
+        tags: Vec::new(),
+        category: crate::openface::classify_repo_category("model", &lookup.repo_id, "", &[]).into(),
+        created_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
     let entry = OpenFaceCatalogEntry {
         manifest,
