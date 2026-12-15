@@ -629,6 +629,7 @@ pub fn import_python_script_bytes(
         .map_err(|e| ScienceError::InvalidState(format!("invalid UTF-8 Python file: {e}")))?;
     let mut deps = Vec::new();
     let mut warnings = Vec::new();
+    let mut body_lines: Vec<&str> = Vec::new();
     let mut in_pep723 = false;
     for line in text.lines() {
         let t = line.trim();
@@ -640,27 +641,32 @@ pub fn import_python_script_bytes(
             in_pep723 = false;
             continue;
         }
-        if in_pep723
-            && let Some(rest) = t.strip_prefix('#').map(str::trim)
-            && rest.starts_with('"')
-        {
-            let cleaned = rest.trim_end_matches(',').trim_matches('"');
-            if !cleaned.is_empty() && !cleaned.to_ascii_lowercase().starts_with("marimo==") {
-                if let Ok(valid) = validate_dependency_spec(cleaned) {
-                    if !deps.iter().any(|d: &String| d.eq_ignore_ascii_case(&valid)) {
-                        deps.push(valid);
+        if in_pep723 {
+            if let Some(rest) = t.strip_prefix('#').map(str::trim)
+                && rest.starts_with('"')
+            {
+                let cleaned = rest.trim_end_matches(',').trim_matches('"');
+                if !cleaned.is_empty() && !cleaned.to_ascii_lowercase().starts_with("marimo==") {
+                    if let Ok(valid) = validate_dependency_spec(cleaned) {
+                        if !deps.iter().any(|d: &String| d.eq_ignore_ascii_case(&valid)) {
+                            deps.push(valid);
+                        }
+                    } else {
+                        warnings.push(format!(
+                            "Skipped unsafe PEP 723 dependency spec '{cleaned}'."
+                        ));
                     }
-                } else {
-                    warnings.push(format!(
-                        "Skipped unsafe PEP 723 dependency spec '{cleaned}'."
-                    ));
                 }
             }
+            continue;
         }
+        body_lines.push(line);
     }
 
     let mut cells: Vec<NotebookCell> = Vec::new();
-    let has_percent = text.lines().any(|l| l.trim_start().starts_with("# %%"));
+    let has_percent = body_lines
+        .iter()
+        .any(|l| l.trim_start().starts_with("# %%"));
     if has_percent {
         let mut cur_type = NotebookCellType::Python;
         let mut cur_lines: Vec<String> = Vec::new();
@@ -678,7 +684,7 @@ pub fn import_python_script_bytes(
                     ));
                 }
             };
-        for line in text.lines() {
+        for line in &body_lines {
             let trimmed = line.trim_start();
             if let Some(hdr) = trimmed.strip_prefix("# %%") {
                 flush(&mut cells, cur_type, &mut cur_lines);
@@ -695,17 +701,20 @@ pub fn import_python_script_bytes(
                         .to_string(),
                 );
             } else {
-                cur_lines.push(line.to_string());
+                cur_lines.push((*line).to_string());
             }
         }
         flush(&mut cells, cur_type, &mut cur_lines);
-    } else if !text.trim().is_empty() {
-        cells.push(NotebookCell::new(
-            "cell-1",
-            "imported_script",
-            NotebookCellType::Python,
-            text.trim(),
-        ));
+    } else {
+        let joined = body_lines.join("\n");
+        if !joined.trim().is_empty() {
+            cells.push(NotebookCell::new(
+                "cell-1",
+                "imported_script",
+                NotebookCellType::Python,
+                joined.trim(),
+            ));
+        }
     }
     if cells.is_empty() {
         cells.push(NotebookCell::new(

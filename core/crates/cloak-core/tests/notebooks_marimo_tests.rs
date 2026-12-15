@@ -857,7 +857,10 @@ fn release_cut_2_py_import_marimohub_disclosure_conflicts_and_precommit_safety()
         .join("notebooks")
         .join("hub-token.owner-only.json");
     assert!(tok_file.is_file() && !dir.path().join("notebooks").join("hub-token.seal").exists());
-    assert!(cloak_core::is_blocked_sensitive_path(dir.path(), &tok_file));
+    assert!(cloak_core::taskmarket::is_blocked_sensitive_path(
+        dir.path(),
+        &tok_file
+    ));
     assert!(cfg.configured && !cfg.stores_hub_refresh_token);
     assert!(
         cfg.token_hint
