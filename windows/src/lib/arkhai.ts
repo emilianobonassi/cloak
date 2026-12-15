@@ -1,6 +1,7 @@
 export const tabs = ["Market", "My deals", "Sell", "Agents & activity"] as const;
 export const gpus = ["H200", "H100", "B200", "A100"] as const;
 export const quoteFormat = "Reference | GPU | Count | Hours | Currency | VM/hour | Total fees | Expiry UTC";
+export const DEFAULT_ARKHAI_REGISTRY_URL = "https://registry.arkhai.io";
 export const arkhaiNetworks = [
   { id: "ethereumMainnet", chainId: 1, label: "Ethereum Mainnet", liveEscrowSupported: true },
   { id: "baseSepolia", chainId: 84532, label: "Base Sepolia (Testnet)", liveEscrowSupported: true },
@@ -177,6 +178,7 @@ export interface ArkhaiUserConfigDto {
 
 export interface ArkhaiWalletStatusDto {
   hasWallet: boolean;
+  balanceChecked?: boolean;
   message?: string;
   walletLabel?: string;
   walletAddress?: string;
@@ -252,10 +254,17 @@ export interface AgentDealProposalDto {
   status: string;
 }
 
+export interface ArkhaiLocalWalletDto {
+  hasWallet: boolean;
+  walletLabel?: string | null;
+  walletAddress?: string | null;
+}
+
 export interface ArkhaiSnapshotDto {
   honestyNotice?: string;
   posture: { summary: string };
   config?: ArkhaiUserConfigDto;
+  localWallet?: ArkhaiLocalWalletDto | null;
   deals: AlkahestDealDto[];
   proposals: AgentDealProposalDto[];
 }

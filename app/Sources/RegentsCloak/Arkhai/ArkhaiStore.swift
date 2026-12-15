@@ -188,19 +188,19 @@ struct BountyMarginReportDTO: Codable, Equatable, Sendable {
 }
 
 enum ArkhaiSigningWalletKind: String, Sendable {
-    case taskmarket = "Taskmarket Wallet"
-    case venice = "Venice Base Wallet"
-    case surplus = "Surplus Base Wallet"
-    case openGradient = "OpenGradient Base Wallet"
+    case arkhai = "Arkhai Wallet"
 
     func loadKey() throws -> Data {
-        switch self {
-        case .taskmarket: try TaskmarketWalletKeychain.key()
-        case .venice: try VeniceWalletKeychain.key()
-        case .surplus: try SurplusWalletKeychain.key()
-        case .openGradient: try OpenGradientWalletKeychain.key()
-        }
+        try ArkhaiWalletKeychain.key()
     }
+}
+
+struct ArkhaiInlineFeedback: Equatable, Sendable {
+    let text: String
+    let tone: Tone
+    var offerPrivacySettings = false
+    var offerExampleFallback = false
+    var offerWalletTerms = false
 }
 
 private struct ArkhaiSnapshotEnvelope<R: Decodable & Sendable>: Decodable, Sendable {
@@ -211,6 +211,8 @@ private struct ArkhaiSnapshotEnvelope<R: Decodable & Sendable>: Decodable, Senda
 @MainActor
 @Observable
 final class ArkhaiStore {
+    static let defaultRegistryUrl = "https://registry.arkhai.io"
+
     let settings: AppSettings
     let supervisor: Supervisor?
 
@@ -231,6 +233,21 @@ final class ArkhaiStore {
     var errorMessage: String?
     var isBusy = false
     var isSubmittingEscrow = false
+    var isCreatingWallet = false
+    var isRefreshingWallet = false
+    var isFetchingListings = false
+    var isComparingOffers = false
+    var isRouting = false
+    var isSavingConfig = false
+    var isCheckingMargin = false
+    var stagingReference: String?
+    var busyDealId: String?
+    var walletFeedback: ArkhaiInlineFeedback?
+    var registryFeedback: ArkhaiInlineFeedback?
+    var compareFeedback: ArkhaiInlineFeedback?
+    var configFeedback: ArkhaiInlineFeedback?
+    var marginFeedback: ArkhaiInlineFeedback?
+    var dealFeedbackById: [String: ArkhaiInlineFeedback] = [:]
     private var activeTasks = 0
     private var activeEscrowTasks = 0
     private var epochs = ArkhaiEpochGate()
@@ -350,22 +367,45 @@ final class ArkhaiStore {
     }
 
     func resolveSigningWallet() async -> (kind: ArkhaiSigningWalletKind, address: String)? {
-        let candidates: [(ArkhaiSigningWalletKind, () async -> String?)] = [
-            (.taskmarket, { try? await TaskmarketWalletKeychain.address() }),
-            (.venice, { try? await VeniceWalletKeychain.address() }),
-            (.surplus, { try? await SurplusWalletKeychain.address() }),
-            (.openGradient, { try? await OpenGradientWalletKeychain.address() }),
-        ]
-        for (kind, fetch) in candidates {
-            if let addr = await fetch(), !addr.isEmpty {
-                activeWalletLabel = kind.rawValue
-                activeWalletAddress = addr
-                return (kind, addr)
-            }
+        if let addr = try? await ArkhaiWalletKeychain.address(), !addr.isEmpty {
+            activeWalletLabel = ArkhaiSigningWalletKind.arkhai.rawValue
+            activeWalletAddress = addr
+            return (.arkhai, addr)
         }
         activeWalletLabel = nil
         activeWalletAddress = nil
         return nil
+    }
+
+    func createArkhaiWallet() async {
+        guard !isCreatingWallet else { return }
+        if let block = ArkhaiWalletPolicy.createWalletBlockReason(walletTermsAccepted: settings.walletTermsAccepted) {
+            walletFeedback = ArkhaiInlineFeedback(text: block, tone: .attention, offerWalletTerms: true)
+            return
+        }
+        isCreatingWallet = true
+        walletFeedback = nil
+        defer { isCreatingWallet = false }
+        if let existing = await resolveSigningWallet() {
+            walletFeedback = ArkhaiInlineFeedback(
+                text: "Arkhai Wallet ready (\(existing.address.prefix(6))…\(existing.address.suffix(4))).",
+                tone: .ready
+            )
+            return
+        }
+        do {
+            let addr = try await ArkhaiWalletKeychain.provision(.create)
+            activeWalletLabel = ArkhaiSigningWalletKind.arkhai.rawValue
+            activeWalletAddress = addr
+            walletStatus = nil
+            let createdMsg = "Arkhai Wallet created (\(addr.prefix(6))…\(addr.suffix(4))). Fund with USDC + ETH on \(Self.networkTitle(selectedNetwork)) to lock live escrow."
+            walletFeedback = ArkhaiInlineFeedback(text: createdMsg, tone: .ready)
+            if settings.effectiveSecurityProfile == .privateCloud, !settings.offlineSessionEnforced {
+                await refreshWalletStatus(creationPrefix: "Arkhai Wallet created (\(addr.prefix(6))…\(addr.suffix(4)))")
+            }
+        } catch {
+            walletFeedback = ArkhaiInlineFeedback(text: error.localizedDescription, tone: .blocked)
+        }
     }
 
     func refresh() async {
@@ -379,11 +419,14 @@ final class ArkhaiStore {
     }
 
     func updateConfig(network: String? = nil, liveMode: Bool? = nil, registryUrl: String? = nil, customRpcUrl: String? = nil) async {
+        isSavingConfig = true
+        defer { isSavingConfig = false }
         var extra: [String: Any] = [:]
         if let network {
             extra["network"] = network
             _ = epochs.begin(.wallet)
             walletStatus = nil
+            walletFeedback = nil
         }
         if let liveMode { extra["liveMode"] = liveMode }
         if let registryUrl {
@@ -395,24 +438,64 @@ final class ArkhaiStore {
             extra["customRpcUrl"] = customRpcUrl
             _ = epochs.begin(.wallet)
             walletStatus = nil
+            configFeedback = nil
         }
-        await runSnapshot("arkhai.update_config", extra: extra) { (cfg: ArkhaiUserConfigDTO) in
+        let tok = epochs.begin(.snapshot)
+        do {
+            extra["includeSnapshot"] = true
+            let env: ArkhaiSnapshotEnvelope<ArkhaiUserConfigDTO> = try await call("arkhai.update_config", extra: extra)
+            guard epochs.isCurrent(tok, for: .snapshot) else { return }
+            snapshot = env.snapshot
             if network != nil || customRpcUrl != nil { self.walletStatus = nil }
-            return cfg.liveMode
-                ? "Live mode ready on \(Self.networkTitle(cfg.network))."
-                : "Simulation mode active on \(Self.networkTitle(cfg.network))."
+            if customRpcUrl != nil {
+                let cleaned = customRpcUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                configFeedback = ArkhaiInlineFeedback(
+                    text: cleaned.isEmpty ? "Reset to default HTTPS RPC." : "Saved custom HTTPS RPC.",
+                    tone: .ready
+                )
+            }
+            statusMessage = env.result.liveMode
+                ? "Live mode ready on \(Self.networkTitle(env.result.network))."
+                : "Simulation mode active on \(Self.networkTitle(env.result.network))."
+            errorMessage = nil
+        } catch {
+            if customRpcUrl != nil {
+                configFeedback = ArkhaiInlineFeedback(text: error.localizedDescription, tone: .blocked)
+            }
+            if registryUrl != nil {
+                registryFeedback = ArkhaiInlineFeedback(text: error.localizedDescription, tone: .blocked)
+            }
+            errorMessage = error.localizedDescription
         }
     }
 
-    func refreshWalletStatus() async {
+    func refreshWalletStatus(creationPrefix: String? = nil) async {
         let tok = epochs.begin(.wallet)
         let targetNetwork = selectedNetwork
-        await runBusy {
-            guard let wallet = await resolveSigningWallet() else {
-                guard epochs.isCurrent(tok, for: .wallet) else { return }
-                walletStatus = nil
-                throw NSError(domain: "Arkhai", code: 1, userInfo: [NSLocalizedDescriptionKey: "Set up an EVM wallet in Private Funds to check balances and lock live escrow."])
+        isRefreshingWallet = true
+        if creationPrefix == nil { walletFeedback = nil }
+        defer { isRefreshingWallet = false }
+        guard let wallet = await resolveSigningWallet() else {
+            guard epochs.isCurrent(tok, for: .wallet) else { return }
+            walletStatus = nil
+            walletFeedback = ArkhaiInlineFeedback(
+                text: "No Arkhai Wallet set up yet. Select Create Arkhai Wallet to create an isolated key for Ethereum Mainnet and Base Sepolia.",
+                tone: .attention
+            )
+            return
+        }
+        guard settings.effectiveSecurityProfile == .privateCloud, !settings.offlineSessionEnforced else {
+            walletStatus = nil
+            if creationPrefix == nil {
+                walletFeedback = ArkhaiInlineFeedback(
+                    text: "Live balance checks use direct HTTPS in Private Cloud. Switch off Local only, Anon only, or Offline Session to check balances.",
+                    tone: .attention,
+                    offerPrivacySettings: true
+                )
             }
+            return
+        }
+        do {
             let status: ArkhaiWalletStatusDTO = try await call("arkhai.wallet_status", extra: [
                 "network": targetNetwork,
                 "walletAddress": wallet.address,
@@ -422,14 +505,48 @@ final class ArkhaiStore {
                   settings.effectiveSecurityProfile == .privateCloud,
                   !settings.offlineSessionEnforced else { return }
             walletStatus = status
+            let text = if let prefix = creationPrefix {
+                "\(prefix) · \(Self.networkTitle(targetNetwork)): \(status.usdcBalanceDisplay) · \(status.ethBalanceDisplay). Fund with USDC + ETH to lock live escrow."
+            } else {
+                "Checked \(Self.networkTitle(targetNetwork)) · \(status.usdcBalanceDisplay) · \(status.ethBalanceDisplay)"
+            }
+            walletFeedback = ArkhaiInlineFeedback(text: text, tone: .ready)
+        } catch {
+            guard epochs.isCurrent(tok, for: .wallet) else { return }
+            if let prefix = creationPrefix {
+                walletFeedback = ArkhaiInlineFeedback(
+                    text: "\(prefix). Couldn’t check \(Self.networkTitle(targetNetwork)) balance yet: \(error.localizedDescription)",
+                    tone: .attention
+                )
+            } else {
+                walletFeedback = ArkhaiInlineFeedback(
+                    text: "Couldn’t check \(Self.networkTitle(targetNetwork)): \(error.localizedDescription)",
+                    tone: .blocked
+                )
+            }
         }
     }
 
     func fetchLiveListings(registryUrl: String, readApiKey: String, hours: Int, forceRefresh: Bool = false) async {
         let tok = epochs.begin(.orderbook)
-        await runBusy {
+        isFetchingListings = true
+        registryFeedback = nil
+        defer { isFetchingListings = false }
+        guard settings.effectiveSecurityProfile == .privateCloud, !settings.offlineSessionEnforced else {
+            registryFeedback = ArkhaiInlineFeedback(
+                text: "Live registry reads use direct HTTPS in Private Cloud. Switch off Local only, Anon only, or Offline Session, or load example offers below.",
+                tone: .attention,
+                offerPrivacySettings: true,
+                offerExampleFallback: true
+            )
+            return
+        }
+        let targetUrl = registryUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? Self.defaultRegistryUrl
+            : registryUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
             var extra: [String: Any] = [
-                "registryUrl": registryUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+                "registryUrl": targetUrl,
                 "defaultHours": max(1, hours),
                 "forceRefresh": forceRefresh,
             ]
@@ -441,12 +558,32 @@ final class ArkhaiStore {
                   !settings.offlineSessionEnforced else { return }
             liveOrderbook = book
             let dropNote = book.droppedInjectionCount > 0 ? " (\(book.droppedInjectionCount) unsafe rows filtered)" : ""
-            statusMessage = "Loaded \(ArkhaiDraft.plural(book.listings.count, singular: "listing"))\(book.fromCache ? " (cached)" : "")\(dropNote)."
+            if book.listings.isEmpty {
+                registryFeedback = ArkhaiInlineFeedback(
+                    text: "Connected to \(targetUrl), but 0 open GPU listings are published right now.\(dropNote) Try Example Offers below to test the full escrow flow.",
+                    tone: .attention,
+                    offerExampleFallback: true
+                )
+            } else {
+                registryFeedback = ArkhaiInlineFeedback(
+                    text: "Loaded \(ArkhaiDraft.plural(book.listings.count, singular: "open listing")) from \(targetUrl)\(book.fromCache ? " (cached)" : "")\(dropNote).",
+                    tone: .ready
+                )
+            }
+        } catch {
+            guard epochs.isCurrent(tok, for: .orderbook) else { return }
+            registryFeedback = ArkhaiInlineFeedback(
+                text: "\(error.localizedDescription). Enter another SCM Registry HTTPS URL above, or load Example Offers below.",
+                tone: .attention,
+                offerExampleFallback: true
+            )
         }
     }
 
     func routeIntent(vramGb: Int, hours: Int, budgetCents: Int, privateWeights: Bool, dedicatedVm: Bool) async {
         let tok = epochs.begin(.route)
+        isRouting = true
+        defer { isRouting = false }
         await runBusy(clearError: false) {
             let rec: ComputeRouteRecommendationDTO = try await call("arkhai.route_intent", extra: [
                 "requiredVramGb": max(1, vramGb), "hours": max(1, hours), "maxBudgetCents": max(0, budgetCents),
@@ -458,6 +595,9 @@ final class ArkhaiStore {
     }
 
     func extractAndScrub(rawInput: String, gpu: ArkhaiDraft.GPU, count: Int, hours: Int) async -> QuoteExtractionResultDTO? {
+        isComparingOffers = true
+        compareFeedback = nil
+        defer { isComparingOffers = false }
         var out: QuoteExtractionResultDTO?
         await runBusy {
             var extra: [String: Any] = ["rawInput": rawInput, "defaultGpu": gpu.rawValue, "defaultCount": max(1, count), "defaultHours": max(1, hours)]
@@ -487,6 +627,8 @@ final class ArkhaiStore {
     }
 
     func stageDeal(reference: String, gpu: String, count: Int, hours: Int, hourlyVmCents: Int, feesCents: Int, liveBroadcast: Bool) async {
+        stagingReference = reference
+        defer { stagingReference = nil }
         let net = selectedNetwork
         await runSnapshot("arkhai.create_deal", extra: [
             "reference": reference,
@@ -531,8 +673,8 @@ final class ArkhaiStore {
                 "dealId": deal.dealId, "expectedDigestB": deal.approvalDigestB, "ownerAuthVerified": true,
                 "liveBroadcast": false, "includeSnapshot": true,
             ])
-            guard epochs.isCurrent(tok, for: .snapshot) else { return }
             signingDeal = nil
+            guard epochs.isCurrent(tok, for: .snapshot) else { return }
             snapshot = env.snapshot
             statusMessage = "Simulated escrow locked. No funds left your wallet."
         }
@@ -546,13 +688,20 @@ final class ArkhaiStore {
     ) async {
         let tok = epochs.begin(.snapshot)
         await runEscrowBusy {
+            if let termsBlock = ArkhaiWalletPolicy.liveSigningBlockReason(walletTermsAccepted: settings.walletTermsAccepted) {
+                walletFeedback = ArkhaiInlineFeedback(text: termsBlock, tone: .attention, offerWalletTerms: true)
+                throw NSError(domain: "Arkhai", code: 1, userInfo: [NSLocalizedDescriptionKey: termsBlock])
+            }
             guard settings.effectiveSecurityProfile == .privateCloud, !settings.offlineSessionEnforced else {
                 throw NSError(domain: "Arkhai", code: 2, userInfo: [NSLocalizedDescriptionKey: "Live escrow uses regular internet in Private Cloud. Switch off Local only, Anon only, or Offline Session to continue."])
             }
             guard let wallet = await resolveSigningWallet() else {
-                throw NSError(domain: "Arkhai", code: 3, userInfo: [NSLocalizedDescriptionKey: "Set up an EVM wallet in Private Funds before locking live escrow."])
+                throw NSError(domain: "Arkhai", code: 3, userInfo: [NSLocalizedDescriptionKey: "Create a dedicated Arkhai Wallet in Network & Wallet before locking live escrow."])
             }
             try await OwnerAuth.authenticateForSigning(reason: authReason, bypassGrace: true)
+            if let termsBlock = ArkhaiWalletPolicy.liveSigningBlockReason(walletTermsAccepted: settings.walletTermsAccepted) {
+                throw NSError(domain: "Arkhai", code: 1, userInfo: [NSLocalizedDescriptionKey: termsBlock])
+            }
             guard settings.effectiveSecurityProfile == .privateCloud, !settings.offlineSessionEnforced else {
                 throw NSError(domain: "Arkhai", code: 4, userInfo: [NSLocalizedDescriptionKey: "Security profile changed during verification. Review again."])
             }
@@ -582,9 +731,9 @@ final class ArkhaiStore {
                 return try CloakFFI.invokeRawJSONData(op, rawParamsJSON: raw)
             }.value
             let env = try JSONDecoder().decode(ArkhaiSnapshotEnvelope<R>.self, from: outData)
+            let msg = onSuccess(env.result)
             guard epochs.isCurrent(tok, for: .snapshot) else { return }
             snapshot = env.snapshot
-            let msg = onSuccess(env.result)
             statusMessage = (msg?.isEmpty == false) ? msg : nil
         }
     }
@@ -623,18 +772,24 @@ final class ArkhaiStore {
             struct Broadcast: Decodable, Sendable { let reclaimTxHash: String; let confirmed: Bool; let status: String }
             let broadcast: Broadcast
         }
+        busyDealId = deal.dealId
+        defer { busyDealId = nil }
         await runAuthenticatedLiveWalletOp(
             op: "arkhai.live_reclaim_escrow",
             authReason: "Reclaim expired Alkahest USDC escrow on \(Self.networkTitle(deal.network)) for \(deal.dealId)",
             extra: ["dealId": deal.dealId]
         ) { (resp: LiveReclaimResp) -> String? in
             if resp.broadcast.confirmed {
-                return "USDC reclaimed to your wallet."
+                dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(text: "USDC reclaimed to your Arkhai Wallet.", tone: .ready)
+                return "USDC reclaimed to your Arkhai Wallet."
             }
             if resp.broadcast.status == "reclaimReverted" {
-                self.errorMessage = "Reclaim transaction reverted on \(Self.networkTitle(deal.network)). Confirm the deadline has passed and check status."
+                let err = "Reclaim transaction reverted on \(Self.networkTitle(deal.network)). Confirm the deadline has passed and check status."
+                self.errorMessage = err
+                dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(text: err, tone: .blocked)
                 return nil
             }
+            dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(text: "Reclaim submitted. Select Check Status in a moment.", tone: .working)
             return "Reclaim submitted. Check status in a moment."
         }
     }
@@ -644,23 +799,36 @@ final class ArkhaiStore {
             struct Rec: Decodable, Sendable { let txHash: String; let status: String; let escrowUid: String? }
             let receipt: Rec
         }
+        busyDealId = dealId
+        defer { busyDealId = nil }
         await runSnapshot("arkhai.reconcile_onchain", extra: ["dealId": dealId]) { (resp: RecResp) in
             let uidNote = resp.receipt.escrowUid.map { " · UID \($0.prefix(14))…" } ?? ""
-            return "Receipt \(resp.receipt.txHash.prefix(12))… is \(resp.receipt.status)\(uidNote)."
+            let msg = "Receipt \(resp.receipt.txHash.prefix(12))… is \(resp.receipt.status)\(uidNote)."
+            dealFeedbackById[dealId] = ArkhaiInlineFeedback(text: msg, tone: resp.receipt.status == "reverted" ? .blocked : .ready)
+            return msg
         }
     }
 
     func verifyHardware(dealId: String, rawText: String) async {
+        busyDealId = dealId
+        defer { busyDealId = nil }
         await runSnapshot("arkhai.verify_hardware", extra: ["dealId": dealId, "rawText": rawText]) { (updated: AlkahestDealDTO) in
-            updated.hardwareReport?.passed == true
+            let passed = updated.hardwareReport?.passed == true
+            let msg = passed
                 ? "Hardware verified. Proof and receipt are ready to copy."
                 : "Hardware mismatch detected. Escrow is eligible for full reclaim."
+            dealFeedbackById[dealId] = ArkhaiInlineFeedback(text: msg, tone: passed ? .ready : .blocked)
+            return msg
         }
     }
 
     func settleOrReclaim(dealId: String, action: String) async {
+        busyDealId = dealId
+        defer { busyDealId = nil }
         await runSnapshot("arkhai.settle_or_reclaim", extra: ["dealId": dealId, "action": action]) { (u: AlkahestDealDTO) in
-            u.stage == "reclaimed" ? "Simulated escrow reclaimed." : "Simulated escrow settled."
+            let msg = u.stage == "reclaimed" ? "Simulated escrow reclaimed ($0 loss)." : "Simulated escrow settled."
+            dealFeedbackById[dealId] = ArkhaiInlineFeedback(text: msg, tone: .ready)
+            return msg
         }
     }
 
@@ -690,7 +858,14 @@ final class ArkhaiStore {
     }
 
     func evaluateBountyMargin(payoutCents: Int, costCents: Int) async {
-        await runBusy { bountyMargin = try await call("arkhai.check_bounty_margin", extra: ["bountyId": "regents-bounty", "bountyPayoutCents": max(1, payoutCents), "computeCostCents": max(0, costCents)]) }
+        isCheckingMargin = true
+        marginFeedback = nil
+        defer { isCheckingMargin = false }
+        await runBusy {
+            let report: BountyMarginReportDTO = try await call("arkhai.check_bounty_margin", extra: ["bountyId": "regents-bounty", "bountyPayoutCents": max(1, payoutCents), "computeCostCents": max(0, costCents)])
+            bountyMargin = report
+            marginFeedback = ArkhaiInlineFeedback(text: report.rationale, tone: report.withinSafeMargin ? .ready : .attention)
+        }
     }
 
     func clearJournal() async {
@@ -705,6 +880,10 @@ final class ArkhaiStore {
             fundingPlanDealId = nil
             bountyMargin = nil
             liveOrderbook = nil
+            registryFeedback = nil
+            compareFeedback = nil
+            marginFeedback = nil
+            dealFeedbackById.removeAll()
             return "Deals and history cleared."
         }
     }

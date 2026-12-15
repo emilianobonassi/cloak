@@ -57,7 +57,7 @@ const COMPAT_SUMMARIES: Record<CompatTab, string> = {
   chutes: "Standard HTTPS is kept strictly separate from attested end-to-end encryption — Cloak never silently falls back to standard HTTPS.",
 };
 const isCompatTab = (tab: CloudProviderTab): tab is CompatTab => tab in COMPAT_SUMMARIES;
-const WALLET_KINDS: VaultWalletKind[] = ["venice", "surplus", "opengradient", "tempo", "arc"];
+const WALLET_KINDS: VaultWalletKind[] = ["venice", "surplus", "opengradient", "arkhai", "tempo", "arc"];
 const TUNNEL_LABELS: Record<string, string> = { running: "SSH running", connecting: "Connecting…", retrying: "Reconnecting…", error: "Tunnel error" };
 const mutedNote = (text: string, title?: string) => <span className="text-[11.5px] text-muted shrink-0" title={title}>{text}</span>;
 const pill = (tone: "green" | "amber" | "red", text: string, opts?: { icon?: ReactNode; title?: string }) => <StatusPill tone={tone} icon={opts?.icon} title={opts?.title}>{text}</StatusPill>;

@@ -18,6 +18,8 @@ use crate::privacy_shield::PrivacyShield;
 use crate::security_profile::SecurityProfile;
 use crate::taskmarket::scan_brief_for_prompt_injection;
 
+pub const DEFAULT_ARKHAI_REGISTRY_URL: &str = "https://registry.arkhai.io";
+
 const DESCRIPTOR_PATH: &str = "/.well-known/arkhai/registry-descriptor.json";
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_CACHE_ENTRIES: usize = 8;
@@ -119,7 +121,13 @@ async fn bounded_get_json(
         .await
         .map_err(|e| ArkhaiError::coded("transport_error", format!("{label} failed: {e}")))?;
     if !resp.status().is_success() {
-        return Err(ArkhaiError::coded("transport_error", format!("{label} HTTP {}", resp.status())));
+        let code = resp.status().as_u16();
+        let detail = if resp.status().is_redirection() || code == 404 {
+            format!("{label} returned HTTP {code} (not serving open listings at this URL yet)")
+        } else {
+            format!("{label} HTTP {}", resp.status())
+        };
+        return Err(ArkhaiError::coded("transport_error", detail));
     }
     let mut buf = Vec::new();
     while let Some(chunk) = resp

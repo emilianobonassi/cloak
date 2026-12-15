@@ -287,4 +287,12 @@ struct ArkhaiTests {
         #expect(deadlines[0] == iso.date(from: "2026-12-13T13:00:00Z"))
         #expect(deadlines[1] > deadlines[0])
     }
+
+    @Test("P1-1: ArkhaiWalletPolicy blocks wallet creation and live signing until Wallet Terms are accepted")
+    func walletTermsGatePolicy() {
+        #expect(ArkhaiWalletPolicy.createWalletBlockReason(walletTermsAccepted: false)?.contains("Wallet Terms") == true)
+        #expect(ArkhaiWalletPolicy.liveSigningBlockReason(walletTermsAccepted: false)?.contains("Wallet Terms") == true)
+        #expect(ArkhaiWalletPolicy.createWalletBlockReason(walletTermsAccepted: true) == nil)
+        #expect(ArkhaiWalletPolicy.liveSigningBlockReason(walletTermsAccepted: true) == nil)
+    }
 }

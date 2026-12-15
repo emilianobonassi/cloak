@@ -313,6 +313,7 @@ fn wallet_missing(kind: WalletKind) -> AppError {
             WalletKind::OpenGradient => "Create an OpenGradient Base wallet first.",
             WalletKind::Taskmarket => "Create a dedicated Taskmarket wallet first.",
             WalletKind::Poidh => "Create a dedicated POIDH Work Wallet first.",
+            WalletKind::Arkhai => "Create a dedicated Arkhai wallet first.",
         }
         .into(),
     )

@@ -17,7 +17,7 @@ export type VenicePays = "wallet" | "key";
 export type ProofFreshness = "everyMessage" | "tenMinutes" | "oneHour";
 export type FreeMemory = "twoMinutes" | "fiveMinutes" | "fifteenMinutes" | "oneHour" | "never";
 export type SmartPrivatePreset = "fast" | "coding" | "reasoning";
-export type VaultWalletKind = "tempo" | "venice" | "surplus" | "arc" | "opengradient" | "zkapi";
+export type VaultWalletKind = "tempo" | "venice" | "surplus" | "arc" | "opengradient" | "arkhai" | "zkapi";
 export type BridgeAsset = "arcUSDC" | "baseUSDC" | "tempoUSDCe" | "ethereumETH";
 export type StopPart = "tor" | "vm";
 export type VoiceNoteSource = "liveMic" | "importedAudio";
@@ -412,7 +412,7 @@ export interface TaskmarketSnapshotDto {
 export const RESPONSE_EFFORT_META: Record<ResponseEffort, { title: string; detail: string }> = { low: { title: "Quick", detail: "Brief reasoning for quick everyday replies" }, medium: { title: "Standard", detail: "Standard reasoning for everyday coding and writing" }, high: { title: "Thorough", detail: "Thorough reasoning for hard math, debugging, and architecture" } };
 export const FREE_MEMORY_OPTS: Array<{ value: FreeMemory; label: string }> = [{ value: "twoMinutes", label: "2 min" }, { value: "fiveMinutes", label: "5 min" }, { value: "fifteenMinutes", label: "15 min" }, { value: "oneHour", label: "1 hour" }, { value: "never", label: "Never" }];
 export const PROOF_FRESHNESS_OPTS: Array<{ value: ProofFreshness; label: string }> = [{ value: "everyMessage", label: "Every message" }, { value: "tenMinutes", label: "10 minutes" }, { value: "oneHour", label: "1 hour" }];
-export const VAULT_WALLET_KIND_META: Record<VaultWalletKind, { label: string; asset: string }> = { tempo: { label: "Tempo", asset: "USDC.e on Tempo" }, venice: { label: "Venice", asset: "USDC on Base" }, surplus: { label: "Surplus", asset: "USDC on Base (isolated)" }, arc: { label: "Arc", asset: "USDC on Arc Mainnet" }, opengradient: { label: "OpenGradient", asset: "$OPG + ETH gas on Base (isolated)" }, zkapi: { label: "zkAPI", asset: "ETH on Ethereum Mainnet" } };
+export const VAULT_WALLET_KIND_META: Record<VaultWalletKind, { label: string; asset: string }> = { tempo: { label: "Tempo", asset: "USDC.e on Tempo" }, venice: { label: "Venice", asset: "USDC on Base" }, surplus: { label: "Surplus", asset: "USDC on Base (isolated)" }, arc: { label: "Arc", asset: "USDC on Arc Mainnet" }, opengradient: { label: "OpenGradient", asset: "$OPG + ETH gas on Base (isolated)" }, arkhai: { label: "Arkhai", asset: "USDC + ETH gas on Ethereum Mainnet / Base Sepolia (isolated)" }, zkapi: { label: "zkAPI", asset: "ETH on Ethereum Mainnet" } };
 const usdBridge = (displayName: string, shortLabel: string, symbol: string, gasSummary: string) => ({ displayName, shortLabel, symbol, isUsdStablecoin: true, gasSummary, presets: ["5", "10", "25"] });
 export const BRIDGE_ASSET_META: Record<BridgeAsset, { displayName: string; shortLabel: string; symbol: string; isUsdStablecoin: boolean; gasSummary: string; presets: string[] }> = {
   arcUSDC: usdBridge("Arc · USDC", "Arc", "USDC", "Paid in Arc USDC, no ETH needed"), baseUSDC: usdBridge("Base · USDC (Venice)", "Base", "USDC", "Gasless EIP-3009 permit ($0.00 Base ETH needed)"),

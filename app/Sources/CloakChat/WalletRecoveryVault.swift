@@ -12,9 +12,9 @@ public enum WalletRecoveryVault {
     public static let defaultRounds: UInt32 = 600_000
     public static let minimumPassphraseLength = 12
     public static let fileExtension = "cloakvault"
-    public static let zcashNonOverlapWarning = "EVM .cloakvault v1 backups cover Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, and POIDH keys — they do not include Zcash 24-word recovery seeds."
+    public static let zcashNonOverlapWarning = "EVM .cloakvault v1 backups cover Venice, Surplus, Boundless, Arc, OpenGradient, Taskmarket, POIDH, and Arkhai keys — they do not include Zcash 24-word recovery seeds."
     public enum WalletKind: String, Codable, CaseIterable, Identifiable, Sendable {
-        case venice, surplus, tempo, arc, opengradient, taskmarket, poidh
+        case venice, surplus, tempo, arc, opengradient, taskmarket, poidh, arkhai
         public var id: String { rawValue }
         private var metadata: (title: String, networkLabel: String, chainID: UInt64) {
             switch self {
@@ -25,6 +25,7 @@ public enum WalletRecoveryVault {
             case .opengradient: ("OpenGradient Base Wallet", "Base (chainID 8453 · $OPG · Isolated)", PaymentNetwork.base.chainID)
             case .taskmarket: ("Taskmarket Wallet", "Base / Tempo (USDC / OUSD)", PaymentNetwork.base.chainID)
             case .poidh: ("POIDH Work Wallet", "Ethereum / Base / Arbitrum (ETH)", PaymentNetwork.base.chainID)
+            case .arkhai: ("Arkhai Wallet", "Ethereum Mainnet / Base Sepolia (USDC)", 1)
             }
         }
         public var title: String { metadata.title }

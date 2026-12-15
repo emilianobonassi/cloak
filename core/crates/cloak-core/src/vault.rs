@@ -134,10 +134,11 @@ pub enum WalletKind {
     OpenGradient,
     Taskmarket,
     Poidh,
+    Arkhai,
 }
 
 impl WalletKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Venice,
         Self::Tempo,
         Self::Arc,
@@ -145,6 +146,7 @@ impl WalletKind {
         Self::OpenGradient,
         Self::Taskmarket,
         Self::Poidh,
+        Self::Arkhai,
     ];
 
     pub const fn title(self) -> &'static str {
@@ -156,6 +158,7 @@ impl WalletKind {
             Self::OpenGradient => "OpenGradient Base Wallet",
             Self::Taskmarket => "Taskmarket Wallet",
             Self::Poidh => "POIDH Work Wallet",
+            Self::Arkhai => "Arkhai Wallet",
         }
     }
 
@@ -164,6 +167,7 @@ impl WalletKind {
             Self::Venice | Self::Surplus | Self::OpenGradient | Self::Taskmarket | Self::Poidh => 8453,
             Self::Tempo => 4217,
             Self::Arc => 5042,
+            Self::Arkhai => 1,
         }
     }
 
@@ -171,6 +175,7 @@ impl WalletKind {
         match self {
             Self::Taskmarket => matches!(cid, 8453 | 84532 | 4217 | 42431),
             Self::Poidh => matches!(cid, 1 | 8453 | 42161),
+            Self::Arkhai => matches!(cid, 1 | 84532 | 8453),
             _ => cid == self.chain_id(),
         }
     }
@@ -355,16 +360,19 @@ mod tests {
         assert!(matches!(WalletRecoveryVault::seal(&mismatched, "long-enough-passphrase", 100_000, now), Err(VaultError::InvalidEntry(m)) if m.contains("does not match address")));
         let oor = [VaultEntry::new(WalletKind::Arc, "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf", "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")];
         assert!(matches!(WalletRecoveryVault::seal(&oor, "long-enough-passphrase", 100_000, now), Err(VaultError::InvalidEntry(m)) if m.contains("secp256k1 scalar range")));
-        // WL7 + A3: allow multiple distinct wallets of same kind AND Taskmarket wallet across chains
+        // WL7 + A3: allow multiple distinct wallets of same kind AND Taskmarket + Arkhai wallets across chains
         let mut tm = entry_for_key(WalletKind::Taskmarket, "0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
         tm.chain_id = 84532;
+        let mut ark = entry_for_key(WalletKind::Arkhai, "0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+        ark.chain_id = 84532;
         let mut multi = vec![
             entry_for_key(WalletKind::Venice, "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
             entry_for_key(WalletKind::Venice, "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             tm,
+            ark,
         ];
         let sealed = WalletRecoveryVault::seal(&multi, "long-enough-passphrase", 100_000, now).unwrap();
-        assert_eq!(WalletRecoveryVault::open(&sealed, "long-enough-passphrase").unwrap().entries.len(), 3);
+        assert_eq!(WalletRecoveryVault::open(&sealed, "long-enough-passphrase").unwrap().entries.len(), 4);
         multi.push(multi[0].clone());
         assert!(matches!(WalletRecoveryVault::seal(&multi, "long-enough-passphrase", 100_000, now), Err(VaultError::InvalidEntry(m)) if m.contains("Duplicate")));
     }

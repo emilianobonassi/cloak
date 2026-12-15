@@ -3620,34 +3620,15 @@ fn require_expected_policy_epoch(params: &Value, live: &cloak_core::PolicySnapsh
     Ok(expected_epoch)
 }
 fn resolve_arkhai_evm_wallet(rt: &CloakRuntime, include_key: bool) -> Option<(String, String, Option<zeroize::Zeroizing<String>>)> {
-    let tm_seal = rt.data_dir.join("taskmarket").join("wallet.seal");
-    if tm_seal.is_file() {
-        if include_key {
-            if let Ok(Some(mut tm)) = cloak_core::TaskmarketController::export_wallet_entry_in(&rt.data_dir) {
-                let key = zeroize::Zeroizing::new(std::mem::take(&mut tm.private_key_hex));
-                return Some(("Taskmarket Wallet".into(), tm.address.clone(), Some(key)));
-            }
-        } else if let Ok(ctrl) = cloak_core::TaskmarketController::open(rt.data_dir.clone())
-            && let Some(addr) = ctrl.config.wallet.wallet_address
-            && cloak_core::vault::is_valid_evm_address(&addr)
-        {
-            return Some(("Taskmarket Wallet".into(), addr, None));
-        }
-    }
     let g = lock_state(&rt.credentials).ok()?;
-    for (kind, label) in [
-        (WalletKind::Venice, "Venice Base Wallet"),
-        (WalletKind::Surplus, "Surplus Base Wallet"),
-        (WalletKind::OpenGradient, "OpenGradient Base Wallet"),
-    ] {
-        if let Some(addr) = g.wallet_address_for_kind(kind) {
-            let key = include_key.then(|| g.wallet_private_key_for_kind(kind).map(|k| zeroize::Zeroizing::new(k.to_string()))).flatten();
-            if !include_key || key.is_some() {
-                return Some((label.into(), addr.to_string(), key));
-            }
-        }
+    let addr = g.wallet_address_for_kind(WalletKind::Arkhai)?;
+    let key = include_key
+        .then(|| g.wallet_private_key_for_kind(WalletKind::Arkhai).map(|k| zeroize::Zeroizing::new(k.to_string())))
+        .flatten();
+    if include_key && key.is_none() {
+        return None;
     }
-    None
+    Some(("Arkhai Wallet".into(), addr.to_string(), key))
 }
 #[tauri::command]
 async fn arkhai_action(
@@ -3662,6 +3643,12 @@ async fn arkhai_action(
     }
     run_arkhai_action_with_app(&runtime, Some(&app), &action, params).await
 }
+fn arkhai_local_wallet_json(rt: &CloakRuntime) -> Value {
+    match resolve_arkhai_evm_wallet(rt, false) {
+        Some((label, addr, _)) => json!({ "hasWallet": true, "walletLabel": label, "walletAddress": addr }),
+        None => json!({ "hasWallet": false }),
+    }
+}
 pub(crate) async fn run_arkhai_action_with_app(
     rt: &CloakRuntime,
     app: Option<&AppHandle>,
@@ -3674,13 +3661,47 @@ pub(crate) async fn run_arkhai_action_with_app(
     }
     let cfg = rt.door_state.config();
     let has_tor = rt.tor_manager.socks_addr().is_some();
+    if op == "create_wallet" {
+        crate::funds::ensure_wallet_terms(&cfg)?;
+        let existing = resolve_arkhai_evm_wallet(rt, false);
+        let (label, addr) = if let Some((l, a, _)) = existing {
+            (l, a)
+        } else {
+            let mut g = lock_state(&rt.credentials)?;
+            let summary = g
+                .create_wallet(WalletKind::Arkhai, "Arkhai Wallet")
+                .map_err(|e| AppError::Vault(e.to_string()))?;
+            drop(g);
+            if let Some(app_handle) = app {
+                sync_tray_and_emit(app_handle, &rt.snapshot());
+            }
+            ("Arkhai Wallet".to_string(), summary.address)
+        };
+        return Ok(json!({
+            "hasWallet": true,
+            "walletLabel": label,
+            "walletAddress": addr,
+            "balanceChecked": false,
+            "message": "Dedicated Arkhai Wallet ready for Ethereum Mainnet and Base Sepolia."
+        }));
+    }
     if op == "wallet_status" {
         let Some((label, addr, _)) = resolve_arkhai_evm_wallet(rt, false) else {
             return Ok(json!({
                 "hasWallet": false,
-                "message": "Create a Taskmarket, Venice, Surplus, or OpenGradient EVM wallet in Private Funds first."
+                "balanceChecked": false,
+                "message": "No Arkhai Wallet set up yet. Select Create Arkhai Wallet to generate a dedicated Ethereum Mainnet / Base Sepolia key."
             }));
         };
+        if let Err(err) = cloak_core::arkhai::evm::require_direct_https_posture(cfg.security_profile(), cfg.offline_session_enforced) {
+            return Ok(json!({
+                "hasWallet": true,
+                "walletLabel": label,
+                "walletAddress": addr,
+                "balanceChecked": false,
+                "message": err.to_string()
+            }));
+        }
         if let Some(obj) = params.as_object_mut() {
             obj.entry("walletAddress").or_insert_with(|| json!(addr));
         }
@@ -3692,6 +3713,7 @@ pub(crate) async fn run_arkhai_action_with_app(
         if let Some(obj) = out.as_object_mut() {
             obj.insert("hasWallet".into(), json!(true));
             obj.insert("walletLabel".into(), json!(label));
+            obj.insert("balanceChecked".into(), json!(true));
         }
         return Ok(out);
     }
@@ -3718,7 +3740,7 @@ pub(crate) async fn run_arkhai_action_with_app(
         cloak_core::arkhai::evm::require_direct_https_posture(cfg.security_profile(), cfg.offline_session_enforced)
             .map_err(|e| AppError::SecurityProfileBlocked(e.to_string()))?;
         let (_, expected_addr, _) = resolve_arkhai_evm_wallet(rt, false)
-            .ok_or_else(|| AppError::NotFound("Create a Taskmarket, Venice, Surplus, or OpenGradient EVM wallet in Private Funds first.".into()))?;
+            .ok_or_else(|| AppError::NotFound("Create a dedicated Arkhai Wallet first.".into()))?;
         let deal_id = params.get("dealId").and_then(Value::as_str).unwrap_or("deal");
         let prompt = if op == "live_lock_escrow" {
             format!("Confirm it's you to lock live Arkhai Alkahest USDC escrow for {deal_id}.")
@@ -3740,19 +3762,31 @@ pub(crate) async fn run_arkhai_action_with_app(
             obj.insert("ownerAuthVerified".into(), json!(true));
         }
         let fresh_tor = rt.tor_manager.socks_addr().is_some();
-        return cloak_core::arkhai::dispatch_arkhai_live_wallet_action(
+        let mut out = cloak_core::arkhai::dispatch_arkhai_live_wallet_action(
             &rt.data_dir, op, params, &addr, key_hex, fresh_cfg.security_profile(), fresh_cfg.offline_session_enforced, fresh_tor, Utc::now(),
         )
         .await
-        .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())));
+        .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?;
+        if let Some(snap) = out.get_mut("snapshot").and_then(Value::as_object_mut) {
+            snap.insert("localWallet".into(), arkhai_local_wallet_json(rt));
+        }
+        return Ok(out);
     }
     let fresh_cfg = rt.door_state.config();
     let fresh_tor = rt.tor_manager.socks_addr().is_some();
-    cloak_core::dispatch_arkhai_action_async(
+    let mut out = cloak_core::dispatch_arkhai_action_async(
         &rt.data_dir, op, params, fresh_cfg.security_profile(), fresh_cfg.offline_session_enforced, fresh_tor, Utc::now(),
     )
     .await
-    .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))
+    .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?;
+    if op == "snapshot" {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("localWallet".into(), arkhai_local_wallet_json(rt));
+        }
+    } else if let Some(snap) = out.get_mut("snapshot").and_then(Value::as_object_mut) {
+        snap.insert("localWallet".into(), arkhai_local_wallet_json(rt));
+    }
+    Ok(out)
 }
 #[tauri::command]
 async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
@@ -6608,8 +6642,38 @@ mod tests {
         let locked = run_arkhai_action_with_app(&rt, None, "approve_step_b", json!({ "dealId": sim_id, "expectedDigestB": sim["approvalDigestB"], "ownerAuthVerified": true, "liveBroadcast": true })).await.unwrap();
         assert_eq!(locked["stage"], json!("escrowLocked"));
 
-        // Wallet status without any wallet reports hasWallet=false cleanly.
+        // Wallet isolation: Venice Base wallet is NEVER reused for Arkhai SCM.
+        {
+            let mut creds = lock_state(&rt.credentials).unwrap();
+            creds.create_wallet(WalletKind::Venice, "Venice Base Wallet").unwrap();
+        }
         let ws = run_arkhai_action_with_app(&rt, None, "wallet_status", json!({})).await.unwrap();
         assert_eq!(ws["hasWallet"], json!(false));
+
+        // Dedicated Arkhai wallet creation requires wallet terms, then yields an isolated Arkhai Wallet.
+        assert!(run_arkhai_action_with_app(&rt, None, "create_wallet", json!({})).await.is_err());
+        let _ = rt.door_state.update_config(|c| {
+            c.wallet_terms_version = cloak_core::CURRENT_WALLET_TERMS_VERSION;
+            c.wallet_terms_accepted_at = Some("2026-12-15T00:00:00Z".into());
+        });
+        let created = run_arkhai_action_with_app(&rt, None, "create_wallet", json!({})).await.unwrap();
+        assert_eq!(created["hasWallet"], json!(true));
+        assert_eq!(created["walletLabel"], json!("Arkhai Wallet"));
+        let arkhai_addr = created["walletAddress"].as_str().unwrap().to_string();
+        assert!(arkhai_addr.starts_with("0x") && arkhai_addr.len() == 42);
+        // Second call is idempotent and returns the same dedicated address.
+        let again = run_arkhai_action_with_app(&rt, None, "create_wallet", json!({})).await.unwrap();
+        assert_eq!(again["walletAddress"], json!(arkhai_addr));
+
+        // P1-2: snapshot exposes localWallet immediately on mount and wallet_status remains readable offline (LocalOnly).
+        let _ = rt.door_state.update_config(|c| c.set_security_profile(SecurityProfile::LocalOnly));
+        let snap_offline = run_arkhai_action_with_app(&rt, None, "snapshot", json!({})).await.unwrap();
+        assert_eq!(snap_offline["localWallet"]["hasWallet"], json!(true));
+        assert_eq!(snap_offline["localWallet"]["walletAddress"], json!(arkhai_addr));
+        let ws_offline = run_arkhai_action_with_app(&rt, None, "wallet_status", json!({})).await.unwrap();
+        assert_eq!(ws_offline["hasWallet"], json!(true));
+        assert_eq!(ws_offline["walletAddress"], json!(arkhai_addr));
+        assert_eq!(ws_offline["balanceChecked"], json!(false));
+        assert_eq!(cloak_core::arkhai::DEFAULT_ARKHAI_REGISTRY_URL, "https://registry.arkhai.io");
     }
 }

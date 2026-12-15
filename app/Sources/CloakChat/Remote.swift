@@ -58,6 +58,7 @@ public enum SurplusWalletKeychain: EVMWalletKeychainNamespace { public static le
 public enum ArcWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.arc-wallet", label: "Regents Cloak Arc wallet") }
 public enum TaskmarketWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.taskmarket-wallet", label: "Regents Cloak Taskmarket wallet") }
 public enum OpenGradientWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.opengradient-wallet", label: "Regents Cloak OpenGradient Base wallet") }
+public enum ArkhaiWalletKeychain: EVMWalletKeychainNamespace { public static let storage = EVMWalletKeychain(serviceName: "sh.regents.cloak.arkhai-wallet", label: "Regents Cloak Arkhai wallet") }
 
 public enum WalletPresence: Sendable, Equatable {
     case looking, unreadable, absent, creating, held(address: String)

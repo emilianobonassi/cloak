@@ -32,10 +32,120 @@ extension View {
     }
 }
 
+/// Clearly bordered, unmistakably editable single-line text input for grouped macOS Forms & DisclosureGroups.
+struct ArkhaiBorderedField: View {
+    let title: String
+    let placeholder: String
+    @Binding var text: String
+    var isSecure = false
+    var monospaced = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Group {
+                if isSecure {
+                    SecureField("", text: $text, prompt: Text(verbatim: placeholder))
+                } else {
+                    TextField("", text: $text, prompt: Text(verbatim: placeholder))
+                }
+            }
+            .textFieldStyle(.plain)
+            .font(monospaced ? .callout.monospaced() : .callout)
+            .autocorrectionDisabled()
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cloakTextWell(cornerRadius: 7)
+            .environment(\.layoutDirection, .leftToRight)
+            .accessibilityLabel(title)
+        }
+    }
+}
+
+struct ArkhaiBusyLabel: View {
+    let title: String
+    let busyTitle: String
+    var symbol: String? = nil
+    let isBusy: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if isBusy {
+                ProgressView().controlSize(.small).scaleEffect(0.75)
+                Text(verbatim: busyTitle)
+            } else if let symbol {
+                Image(systemName: symbol)
+                Text(verbatim: title)
+            } else {
+                Text(verbatim: title)
+            }
+        }
+    }
+}
+
+struct ArkhaiFeedbackLine: View {
+    let feedback: ArkhaiInlineFeedback
+    var onOpenPrivacySettings: (() -> Void)? = nil
+    var onTryExamples: (() -> Void)? = nil
+    var onReviewWalletTerms: (() -> Void)? = nil
+
+    private var tint: Color {
+        switch feedback.tone {
+        case .ready: .green
+        case .working: .accentColor
+        case .attention: .orange
+        case .blocked: .red
+        case .off: .secondary
+        }
+    }
+
+    private var icon: String {
+        switch feedback.tone {
+        case .ready: "checkmark.circle.fill"
+        case .working: "arrow.triangle.2.circlepath"
+        case .attention: "exclamationmark.triangle.fill"
+        case .blocked: "xmark.octagon.fill"
+        case .off: "info.circle"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: icon).foregroundStyle(tint).font(.callout)
+                arkhaiVerbatimNote(feedback.text, font: .callout, color: feedback.tone == .off ? .secondary : .primary)
+            }
+            if feedback.offerPrivacySettings || feedback.offerExampleFallback || feedback.offerWalletTerms {
+                TMFlowLayout(spacing: 8) {
+                    if feedback.offerWalletTerms, let onReviewWalletTerms {
+                        Button("Review Wallet Terms…", action: onReviewWalletTerms)
+                            .buttonStyle(.cloakProminent).controlSize(.small)
+                    }
+                    if feedback.offerPrivacySettings, let onOpenPrivacySettings {
+                        Button("Open Privacy Settings", action: onOpenPrivacySettings)
+                            .buttonStyle(.cloakPush).controlSize(.small)
+                    }
+                    if feedback.offerExampleFallback, let onTryExamples {
+                        Button("Try Example Offers", action: onTryExamples)
+                            .buttonStyle(.cloakProminent).controlSize(.small)
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
 struct ArkhaiOfferComparisonCard: View {
     let row: ArkhaiDraft.Quote
     let budgetLimitCents: Int?
     let isSelected: Bool
+    var isStaging = false
     let now: Date
     let onReview: () -> Void
     let onStageDeal: (() -> Void)?
@@ -94,8 +204,11 @@ struct ArkhaiOfferComparisonCard: View {
                 let refSuffix = row.reference.isEmpty ? "" : ", \(row.reference)"
                 TMFlowLayout(spacing: 8) {
                     if let onStageDeal {
-                        Button("Start Escrow", action: onStageDeal).buttonStyle(.cloakProminent).controlSize(.small)
-                            .accessibilityLabel("Start Alkahest escrow, offer \(row.id)\(refSuffix)")
+                        Button(action: onStageDeal) {
+                            ArkhaiBusyLabel(title: "Start Escrow", busyTitle: "Preparing…", isBusy: isStaging)
+                        }
+                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(isStaging)
+                        .accessibilityLabel("Start Alkahest escrow, offer \(row.id)\(refSuffix)")
                     }
                     Button(title, action: onReview).buttonStyle(.cloakPush).controlSize(.small)
                         .accessibilityLabel("\(title), offer \(row.id)\(refSuffix)")
@@ -235,6 +348,8 @@ struct LocalVsBurstRouterCard: View {
     @Binding var requiredVramGb: Int
     @Binding var preferPrivateWeights: Bool
     @Binding var needsDedicatedVm: Bool
+    var isEvaluating = false
+    var appliedNotice: String? = nil
     let onEvaluate: () -> Void
     let onApplyRecommended: (ArkhaiDraft.GPU, Int) -> Void
 
@@ -243,9 +358,12 @@ struct LocalVsBurstRouterCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
-                Text(verbatim: "Choose the best place to run your workload").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "Compare running your LLM locally vs. bursting to Arkhai SCM or cloud rails").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             } trailing: {
-                StatusPill("\(MacHardwareProfile.current.memoryGiB) GB Unified Memory", .off, symbol: "laptopcomputer")
+                HStack(spacing: 6) {
+                    if isEvaluating { ProgressView().controlSize(.small).scaleEffect(0.75) }
+                    StatusPill("\(MacHardwareProfile.current.memoryGiB) GB System Memory", .off, symbol: "cpu")
+                }
             }
             TMFlowLayout(spacing: 6) {
                 ForEach([24, 80, 141, 320], id: \.self) { gb in
@@ -296,8 +414,13 @@ struct LocalVsBurstRouterCard: View {
                         let gpu: ArkhaiDraft.GPU = requiredVramGb > 141 ? .B200 : (requiredVramGb > 80 ? .H200 : .H100)
                         let perGpu = gpu == .B200 ? 180 : (gpu == .H200 ? 141 : 80)
                         let count = max(1, (requiredVramGb + perGpu - 1) / perGpu)
-                        Button("Use \(ArkhaiDraft.grouped(count)) × \(gpu.rawValue)") { onApplyRecommended(gpu, count) }
-                            .buttonStyle(.cloakProminent).controlSize(.small).monospacedDigit().padding(.top, 2)
+                        TMFlowLayout(spacing: 8) {
+                            Button("Use \(ArkhaiDraft.grouped(count)) × \(gpu.rawValue)") { onApplyRecommended(gpu, count) }
+                                .buttonStyle(.cloakProminent).controlSize(.small).monospacedDigit()
+                            if let appliedNotice {
+                                StatusPill(appliedNotice, .ready, symbol: "checkmark.circle.fill")
+                            }
+                        }.padding(.top, 2)
                     }
                 }
             }
@@ -353,7 +476,9 @@ struct ArkhaiEscrowSheet: View {
                         if stepADone {
                             StatusPill("Confirmed", .ready, symbol: "checkmark.circle.fill")
                         } else {
-                            Button("Confirm Terms", action: onApproveStepA).buttonStyle(.cloakProminent).controlSize(.small).disabled(isBusy)
+                            Button(action: onApproveStepA) {
+                                ArkhaiBusyLabel(title: "Confirm Terms", busyTitle: "Confirming…", isBusy: isBusy)
+                            }.buttonStyle(.cloakProminent).controlSize(.small).disabled(isBusy)
                         }
                     }
                 }
@@ -390,7 +515,12 @@ struct ArkhaiEscrowSheet: View {
                 TMFlowLayout(spacing: 8) {
                     Button("Cancel") { if !isBusy { onClose() } }.keyboardShortcut(.cancelAction).disabled(isBusy).fixedSize()
                     Button(action: onAuthenticateStepB) {
-                        Label(isLive ? "Lock \(amountText) USDC" : "Lock with Touch ID", systemImage: "touchid")
+                        ArkhaiBusyLabel(
+                            title: isLive ? "Lock \(amountText) USDC" : "Lock with Touch ID",
+                            busyTitle: isLive ? "Locking USDC…" : "Locking…",
+                            symbol: "touchid",
+                            isBusy: isBusy
+                        )
                     }
                     .buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!stepADone || isBusy).fixedSize()
                     .accessibilityLabel(isLive ? "Authenticate with Touch ID and lock \(amountText) USDC in Alkahest escrow" : "Authenticate with Touch ID and lock simulated escrow")

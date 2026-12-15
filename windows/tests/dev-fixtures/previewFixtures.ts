@@ -179,16 +179,20 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
   const snap = {
     honestyNotice: isW ? "Live on Ethereum Mainnet over direct HTTPS. Every escrow and reclaim requires owner approval." : "Simulation mode — no funds leave your wallet.",
     posture: { summary: securityProfile === "privateCloud" ? "Private Cloud · Direct HTTPS" : "Local only · Offline" },
-    config: { network: "ethereumMainnet", liveMode: isW, registryUrl: isW ? "https://registry.example.org/markets/compute/v1/9f8e7d6c5b4a?filter=open" : null, customRpcUrl: null },
+    config: { network: "ethereumMainnet", liveMode: isW, registryUrl: isW ? "https://registry.arkhai.io/markets/compute/v1/9f8e7d6c5b4a?filter=open" : null, customRpcUrl: null },
+    localWallet: dataset === "empty" ? { hasWallet: false } : { hasWallet: true, walletLabel: "Arkhai Wallet", walletAddress: "0x2222222222222222222222222222222222222222" },
     activeDealCount: count, reclaimableDealCount: count > 2 ? 1 : 0, pendingProposalCount: count, deals, proposals,
   };
   const wrap = (result: unknown) => (p.includeSnapshot ? { result, snapshot: snap } : result);
   if (action === "snapshot") return snap;
+  if (action === "create_wallet") {
+    return { hasWallet: true, walletLabel: "Arkhai Wallet", walletAddress: "0x2222222222222222222222222222222222222222", message: "Dedicated Arkhai Wallet ready for Ethereum Mainnet and Base Sepolia." };
+  }
   if (action === "wallet_status") {
     return dataset === "empty"
-      ? { hasWallet: false, message: "Set up an EVM wallet in Private Funds first." }
+      ? { hasWallet: false, message: "No Arkhai Wallet set up yet. Select Create Arkhai Wallet to generate a dedicated Ethereum Mainnet / Base Sepolia key." }
       : {
-          hasWallet: true, walletLabel: isW ? "OpenGradient Base Wallet" : "Taskmarket Wallet",
+          hasWallet: true, walletLabel: "Arkhai Wallet",
           walletAddress: "0x2222222222222222222222222222222222222222", network: "ethereumMainnet", chainId: 1,
           rpcUrl: "https://ethereum-rpc.publicnode.com", ethBalanceDisplay: isW ? "12,840.9999 ETH" : "0.1420 ETH",
           usdcBalanceMicro: isW ? 12_345_678_900_000 : 480_000_000,
@@ -198,8 +202,8 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
   }
   if (action === "fetch_live_listings") {
     return {
-      registryUrl: "https://registry.example.org", fetchedAtUtc: "2026-12-14T12:00:00Z", fromCache: false,
-      descriptor: { registryUrl: "https://registry.example.org", name: isW ? "Benachrichtigungseinstellungen · Paramètres" : "Arkhai Community Registry", domains: ["vms"], admission: "public", verifiedDescriptor: true },
+      registryUrl: "https://registry.arkhai.io", fetchedAtUtc: "2026-12-14T12:00:00Z", fromCache: false,
+      descriptor: { registryUrl: "https://registry.arkhai.io", name: isW ? "Benachrichtigungseinstellungen · Paramètres" : "Arkhai Community Registry", domains: ["vms"], admission: "public", verifiedDescriptor: true },
       listings: Array.from({ length: count }, (_, idx) => {
         const i = idx + 1;
         return {

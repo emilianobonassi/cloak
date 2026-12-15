@@ -81,12 +81,17 @@ private struct ArkhaiPlanner: View {
     @State private var probeTextByDeal: [String: String] = [:]
     @State private var bountyPayoutUSD = "500.00"
     @State private var bountyComputeUSD = "120.00"
-    @State private var registryUrlInput = ""
+    @State private var registryUrlInput = ArkhaiStore.defaultRegistryUrl
     @State private var registryReadKey = ""
     @State private var customRpcInput = ""
-    @State private var lastSyncedRegistryUrl = ""
+    @State private var lastSyncedRegistryUrl = ArkhaiStore.defaultRegistryUrl
     @State private var lastSyncedCustomRpcUrl = ""
     @State private var lastReconciledDeadlineCount = 0
+    @State private var routerAppliedNotice: String?
+    @State private var walletAddrCopiedAt: Date?
+    @State private var pendingScrollTarget: String?
+    @State private var scrollNonce = 0
+    @State private var showWalletTermsSheet = false
 
     init(parent: ArkhaiView, key: String) {
         self.parent = parent
@@ -221,29 +226,40 @@ private struct ArkhaiPlanner: View {
                 let expiredActiveDeals = activeDealDeadlines.filter {
                     ArkhaiDraft.upcomingDealDeadlines(from: [$0], after: now).isEmpty
                 }.count
-                Form {
-                    if let notice { InlineNoticeBanner(notice.text, tone: notice.tone, onDismiss: { self.notice = nil }) }
-                    if let err = store.errorMessage { InlineNoticeBanner(err, tone: .blocked, symbol: "xmark.octagon.fill", onDismiss: { store.errorMessage = nil }) }
-                    else if let msg = store.statusMessage, !msg.isEmpty { InlineNoticeBanner(msg, tone: .ready, symbol: "checkmark.shield.fill", onDismiss: { store.statusMessage = nil }) }
-                    if showSettings { settingsSection }
-                    else if storage == .corrupt { corruptSection }
-                    else {
-                        switch value.tab {
-                        case .market: market(value, rows, now: now)
-                        case .deals: deals(value, rows)
-                        case .sell: sell(value)
-                        case .agents: agents(value, rows)
+                ScrollViewReader { scrollProxy in
+                    Form {
+                        if let notice { InlineNoticeBanner(notice.text, tone: notice.tone, onDismiss: { self.notice = nil }) }
+                        if let err = store.errorMessage { InlineNoticeBanner(err, tone: .blocked, symbol: "xmark.octagon.fill", onDismiss: { store.errorMessage = nil }) }
+                        else if let msg = store.statusMessage, !msg.isEmpty { InlineNoticeBanner(msg, tone: .ready, symbol: "checkmark.shield.fill", onDismiss: { store.statusMessage = nil }) }
+                        if showSettings { settingsSection }
+                        else if storage == .corrupt { corruptSection }
+                        else {
+                            switch value.tab {
+                            case .market: market(value, rows, now: now)
+                            case .deals: deals(value, rows)
+                            case .sell: sell(value)
+                            case .agents: agents(value, rows)
+                            }
                         }
                     }
-                }
-                .formStyle(.grouped)
-                .scrollContentBackground(.hidden)
-                .contentMargins(.top, 8, for: .scrollContent)
-                .id(showSettings ? "settings" : value.tab.rawValue)
-                .onChange(of: expiredActiveDeals) { _, count in
-                    guard count > 0, count != lastReconciledDeadlineCount else { return }
-                    lastReconciledDeadlineCount = count
-                    Task { await store.refresh() }
+                    .formStyle(.grouped)
+                    .scrollContentBackground(.hidden)
+                    .contentMargins(.top, 8, for: .scrollContent)
+                    .id(showSettings ? "settings" : value.tab.rawValue)
+                    .onChange(of: scrollNonce) { _, _ in
+                        guard let target = pendingScrollTarget else { return }
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(80))
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo(target, anchor: .top)
+                            }
+                        }
+                    }
+                    .onChange(of: expiredActiveDeals) { _, count in
+                        guard count > 0, count != lastReconciledDeadlineCount else { return }
+                        lastReconciledDeadlineCount = count
+                        Task { await store.refresh() }
+                    }
                 }
             }
         }
@@ -263,6 +279,23 @@ private struct ArkhaiPlanner: View {
             )
             .applyBreakUILayoutDirection()
         }
+        .sheet(isPresented: $showWalletTermsSheet) {
+            WalletTermsGateView(settings: parent.settings, readOnly: parent.settings.walletTermsAccepted) {
+                showWalletTermsSheet = false
+            }
+            .frame(minWidth: 320, idealWidth: 640, maxWidth: 680, minHeight: 420, idealHeight: 580)
+        }
+        .onChange(of: parent.settings.walletTermsAccepted) { _, accepted in
+            if accepted {
+                showWalletTermsSheet = false
+                if store.walletFeedback?.offerWalletTerms == true {
+                    store.walletFeedback = ArkhaiInlineFeedback(
+                        text: "Wallet Terms accepted. Select Create Arkhai Wallet to set up your dedicated key.",
+                        tone: .ready
+                    )
+                }
+            }
+        }
         .task(id: [parent.settings.effectiveSecurityProfile.rawValue, "\(parent.settings.offlineSessionEnforced)", parent.supervisor?.torSocket ?? ""]) {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if resolvedOverride != nil { return }
@@ -270,9 +303,10 @@ private struct ArkhaiPlanner: View {
             store.handleEnvironmentChange(profile: parent.settings.effectiveSecurityProfile, offline: parent.settings.offlineSessionEnforced)
             await store.refresh()
             let savedReg = store.snapshot?.config?.registryUrl ?? ""
-            if registryUrlInput == lastSyncedRegistryUrl {
-                registryUrlInput = savedReg
-                lastSyncedRegistryUrl = savedReg
+            let effectiveReg = savedReg.isEmpty ? ArkhaiStore.defaultRegistryUrl : savedReg
+            if registryUrlInput == lastSyncedRegistryUrl || registryUrlInput.isEmpty {
+                registryUrlInput = effectiveReg
+                lastSyncedRegistryUrl = effectiveReg
                 if !savedReg.isEmpty { showRegistry = true }
             }
             let savedRpc = store.snapshot?.config?.customRpcUrl ?? ""
@@ -285,6 +319,14 @@ private struct ArkhaiPlanner: View {
                 vramGb: routerVramGb, hours: val.hoursValue ?? 4, budgetCents: val.limit ?? 0,
                 privateWeights: routerPrivateWeights, dedicatedVm: routerDedicatedVm
             )
+        }
+        .task(id: walletAddrCopiedAt) {
+            guard walletAddrCopiedAt != nil, (try? await Task.sleep(for: .seconds(1.5))) != nil else { return }
+            walletAddrCopiedAt = nil
+        }
+        .task(id: routerAppliedNotice) {
+            guard routerAppliedNotice != nil, (try? await Task.sleep(for: .seconds(2.5))) != nil else { return }
+            routerAppliedNotice = nil
         }
         .onChange(of: notice?.id) { _, _ in
             if let message = notice?.text { AccessibilityNotification.Announcement(message).post() }
@@ -362,15 +404,37 @@ private struct ArkhaiPlanner: View {
                 arkhaiVerbatimNote("Drafts, offers, and deal history stay private on this Mac. Enter public offer terms only.", font: .callout)
                 arkhaiVerbatimNote("Live Alkahest escrow supports Ethereum Mainnet and Base Sepolia over regular internet in Private Cloud. Base Mainnet is USDC balance read-only until Alkahest deploys there. Tor routing for Anon only is coming next.", font: .callout)
             }
-            Section("Custom RPC (Optional)") {
-                TextField("HTTPS RPC URL", text: $customRpcInput, prompt: placeholder("https://sepolia.base.org"))
-                Button("Save RPC") {
+            Section("Arkhai Wallet & Custom RPC") {
+                if let addr = activeWalletAddress {
+                    LabeledContent("Arkhai Wallet") {
+                        Text(verbatim: addr).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    }
+                    ExportPrivateKeyButton(title: "Arkhai Wallet", address: addr, loadKey: { try ArkhaiWalletKeychain.key() })
+                } else {
+                    Button { Task { await store.createArkhaiWallet() } } label: {
+                        ArkhaiBusyLabel(title: "Create Arkhai Wallet", busyTitle: "Creating…", symbol: "wallet.bifold", isBusy: store.isCreatingWallet)
+                    }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isCreatingWallet)
+                    if let wfb = store.walletFeedback {
+                        ArkhaiFeedbackLine(
+                            feedback: wfb,
+                            onOpenPrivacySettings: { AppDelegate.current?.showSettings(on: .general) },
+                            onReviewWalletTerms: { showWalletTermsSheet = true }
+                        )
+                    }
+                }
+                ArkhaiBorderedField(title: "Custom HTTPS RPC URL (optional)", placeholder: "https://sepolia.base.org", text: $customRpcInput, monospaced: true)
+                Button {
                     Task {
                         await store.updateConfig(customRpcUrl: customRpcInput)
                         if store.errorMessage == nil { lastSyncedCustomRpcUrl = customRpcInput.trimmingCharacters(in: .whitespacesAndNewlines) }
                     }
+                } label: {
+                    ArkhaiBusyLabel(title: "Save RPC", busyTitle: "Saving…", isBusy: store.isSavingConfig)
                 }
-                    .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isSavingConfig)
+                if let cfgFb = store.configFeedback {
+                    ArkhaiFeedbackLine(feedback: cfgFb)
+                }
             }
             Section("Resources") {
                 TMFlowLayout(spacing: 8) {
@@ -467,8 +531,14 @@ private struct ArkhaiPlanner: View {
                 TMFlowLayout(spacing: 6) {
                     if let label = activeWalletLabel, let addr = activeWalletAddress {
                         StatusPill("\(label) · \(addr.prefix(6))…\(addr.suffix(4))", .ready, symbol: "wallet.bifold")
+                        Button {
+                            Clipboard.copy(addr)
+                            walletAddrCopiedAt = .now
+                        } label: {
+                            Label(walletAddrCopiedAt == nil ? "Copy" : "Copied", systemImage: walletAddrCopiedAt == nil ? "doc.on.doc" : "checkmark")
+                        }.buttonStyle(.cloakPush).controlSize(.small)
                     } else {
-                        arkhaiVerbatimNote("No EVM wallet set up yet.", font: .callout)
+                        arkhaiVerbatimNote("No dedicated Arkhai Wallet set up yet.", font: .callout)
                     }
                     if let ws = activeWalletStatus {
                         StatusPill(ws.usdcBalanceDisplay, .ready, symbol: "dollarsign.circle", truncatable: false)
@@ -478,73 +548,69 @@ private struct ArkhaiPlanner: View {
             } trailing: {
                 if activeWalletAddress != nil {
                     Button { Task { await store.refreshWalletStatus() } } label: {
-                        Label("Refresh", systemImage: "arrow.clockwise")
-                    }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
-                } else if let onNavigateSphere = parent.onNavigateSphere {
-                    Button("Open Private Funds") { onNavigateSphere(.privateFunds) }
-                        .buttonStyle(.cloakPush).controlSize(.small)
+                        ArkhaiBusyLabel(title: "Refresh", busyTitle: "Checking…", symbol: "arrow.clockwise", isBusy: store.isRefreshingWallet)
+                    }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isRefreshingWallet)
+                } else {
+                    Button { Task { await store.createArkhaiWallet() } } label: {
+                        ArkhaiBusyLabel(title: "Create Arkhai Wallet", busyTitle: "Creating…", symbol: "wallet.bifold", isBusy: store.isCreatingWallet)
+                    }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isCreatingWallet)
                 }
+            }
+            if let wfb = store.walletFeedback {
+                ArkhaiFeedbackLine(
+                    feedback: wfb,
+                    onOpenPrivacySettings: { AppDelegate.current?.showSettings(on: .general) },
+                    onReviewWalletTerms: { showWalletTermsSheet = true }
+                )
             }
         }
 
-        Section("Mac vs. Arkhai") {
-            LocalVsBurstRouterCard(
-                recommendation: activeRoute, requiredVramGb: $routerVramGb,
-                preferPrivateWeights: $routerPrivateWeights, needsDedicatedVm: $routerDedicatedVm,
-                onEvaluate: {
-                    Task { await store.routeIntent(vramGb: routerVramGb, hours: value.hoursValue ?? 4, budgetCents: value.limit ?? 0, privateWeights: routerPrivateWeights, dedicatedVm: routerDedicatedVm) }
-                },
-                onApplyRecommended: { gpu, count in
-                    var next = value
-                    next.gpu = gpu
-                    next.count = "\(count)"
-                    if next.hours.isEmpty { next.hours = "4" }
-                    if next.ceiling.isEmpty { next.ceiling = "25.00" }
-                    fields.wrappedValue = next
-                    postNotice("Applied \(ArkhaiDraft.grouped(count)) × \(gpu.rawValue) to your request.", tone: .ready)
-                }
-            )
-        }
-
-        Section("Compare Offers") {
-            Picker("GPU", selection: fields.gpu) {
-                ForEach(ArkhaiDraft.GPU.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) }
-            }
-            TextField("GPU count", text: fields.count, prompt: placeholder("1")).monospacedDigit()
-            TextField("Hours", text: fields.hours, prompt: placeholder("4")).monospacedDigit()
-            TextField("Budget limit (USD)", text: fields.ceiling, prompt: placeholder("25.00")).monospacedDigit()
-            ArkhaiSmartExtractSection(
-                rawPaste: $rawSmartPaste, extraction: store.lastExtraction, isBusy: store.isBusy,
-                onApplyDuration: { hrs in
-                    var next = value
-                    next.hours = "\(hrs)"
-                    fields.wrappedValue = next
-                },
-                onExtractAndScrub: { Task { await extractAndApplyQuotes(raw: rawSmartPaste, value: value) } },
-                onLoadAndCompareSample: {
-                    rawSmartPaste = Self.sampleSlackOffers
-                    var next = value
-                    next.gpu = .H200
-                    next.count = "1"
-                    next.hours = "4"
-                    if next.ceiling.isEmpty { next.ceiling = "25.00" }
-                    fields.wrappedValue = next
-                    Task { await extractAndApplyQuotes(raw: Self.sampleSlackOffers, value: next) }
-                }
-            )
+        Section("Arkhai SCM Inventory") {
             DisclosureGroup("Connect Live Registry", isExpanded: $showRegistry) {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("Registry HTTPS URL", text: $registryUrlInput, prompt: placeholder("https://registry.example.org"))
-                    SecureField("Read API key (optional, never saved)", text: $registryReadKey)
-                    Button("Fetch Listings") {
-                        Task {
-                            if !registryUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                await store.updateConfig(registryUrl: registryUrlInput)
-                                if store.errorMessage == nil { lastSyncedRegistryUrl = registryUrlInput.trimmingCharacters(in: .whitespacesAndNewlines) }
+                VStack(alignment: .leading, spacing: 10) {
+                    ArkhaiBorderedField(
+                        title: "Registry HTTPS URL",
+                        placeholder: ArkhaiStore.defaultRegistryUrl,
+                        text: $registryUrlInput,
+                        monospaced: true
+                    )
+                    ArkhaiBorderedField(
+                        title: "Read API key (optional, never saved)",
+                        placeholder: "Paste bearer token if registry requires auth",
+                        text: $registryReadKey,
+                        isSecure: true,
+                        monospaced: true
+                    )
+                    TMFlowLayout(spacing: 8) {
+                        Button {
+                            let targetUrl = registryUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? ArkhaiStore.defaultRegistryUrl
+                                : registryUrlInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if registryUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                registryUrlInput = targetUrl
                             }
-                            await store.fetchLiveListings(registryUrl: registryUrlInput, readApiKey: registryReadKey, hours: value.hoursValue ?? 4, forceRefresh: true)
+                            Task {
+                                await store.updateConfig(registryUrl: targetUrl)
+                                if store.errorMessage == nil { lastSyncedRegistryUrl = targetUrl }
+                                await store.fetchLiveListings(registryUrl: targetUrl, readApiKey: registryReadKey, hours: value.hoursValue ?? 4, forceRefresh: true)
+                            }
+                        } label: {
+                            ArkhaiBusyLabel(title: "Fetch Listings", busyTitle: "Fetching…", symbol: "arrow.down.circle", isBusy: store.isFetchingListings)
+                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isFetchingListings)
+                        if registryUrlInput.trimmingCharacters(in: .whitespacesAndNewlines) != ArkhaiStore.defaultRegistryUrl {
+                            Button("Use Default Registry") {
+                                registryUrlInput = ArkhaiStore.defaultRegistryUrl
+                                store.registryFeedback = ArkhaiInlineFeedback(text: "Restored default registry (\(ArkhaiStore.defaultRegistryUrl)). Select Fetch Listings to query.", tone: .off)
+                            }.buttonStyle(.cloakPush).controlSize(.small)
                         }
-                    }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || registryUrlInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    if let rfb = store.registryFeedback {
+                        ArkhaiFeedbackLine(
+                            feedback: rfb,
+                            onOpenPrivacySettings: { AppDelegate.current?.showSettings(on: .general) },
+                            onTryExamples: { loadAndCompareSample(value) }
+                        )
+                    }
                     if let book = activeLiveOrderbook {
                         if let desc = book.descriptor {
                             let regName = ArkhaiDraft.cleanDisplay(desc.name) ?? ArkhaiDraft.cleanDisplay(desc.registryUrl) ?? "SCM Registry"
@@ -569,7 +635,7 @@ private struct ArkhaiPlanner: View {
                                             .font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
                                     }
                                     TMFlowLayout(spacing: 8) {
-                                        Button("Start Escrow") {
+                                        Button {
                                             Task {
                                                 let live = store.liveModeEnabled && ArkhaiStore.liveEscrowSupported(for: store.selectedNetwork)
                                                 await store.stageDeal(
@@ -579,13 +645,18 @@ private struct ArkhaiPlanner: View {
                                                     liveBroadcast: live
                                                 )
                                             }
-                                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
+                                        } label: {
+                                            ArkhaiBusyLabel(title: "Start Escrow", busyTitle: "Preparing…", isBusy: store.stagingReference == item.reference)
+                                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.stagingReference != nil)
                                         Button("Compare") {
                                             var next = value
+                                            if next.hours.isEmpty { next.hours = "4" }
+                                            if next.ceiling.isEmpty { next.ceiling = "25.00" }
                                             let existing = next.quotes.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
                                             next.quotes = (existing.prefix(2) + [item.canonicalQuoteLine]).joined(separator: "\n")
                                             fields.wrappedValue = next
-                                            postNotice("Added \(itemRef) to comparison.", tone: .ready)
+                                            store.compareFeedback = ArkhaiInlineFeedback(text: "Added \(itemRef) to Offer Comparison below.", tone: .ready)
+                                            scrollTo("arkhai-offer-comparison")
                                         }.buttonStyle(.cloakPush).controlSize(.small)
                                     }
                                 }.padding(.vertical, 3)
@@ -593,8 +664,41 @@ private struct ArkhaiPlanner: View {
                             arkhaiPagedRow(shown: visibleListings.count, total: book.listings.count, limit: $listingsLimit, singular: "listing")
                         }
                     }
-                }.padding(.top, 4)
+                }.padding(.top, 6)
             }.font(.callout)
+            Picker("GPU", selection: fields.gpu) {
+                ForEach(ArkhaiDraft.GPU.allCases, id: \.self) { Text(verbatim: $0.rawValue).tag($0) }
+            }
+            TextField("GPU count", text: fields.count, prompt: placeholder("1")).monospacedDigit()
+            TextField("Hours", text: fields.hours, prompt: placeholder("4")).monospacedDigit()
+            TextField("Budget limit (USD)", text: fields.ceiling, prompt: placeholder("25.00")).monospacedDigit()
+            ArkhaiSmartExtractSection(
+                rawPaste: $rawSmartPaste, extraction: store.lastExtraction, feedback: store.compareFeedback, isBusy: store.isComparingOffers,
+                onApplyDuration: { hrs in
+                    var next = value
+                    next.hours = "\(hrs)"
+                    fields.wrappedValue = next
+                },
+                onExtractAndScrub: {
+                    let trimmed = rawSmartPaste.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        if !rows.isEmpty {
+                            let eligible = rows.filter { $0.reason == nil }
+                            let lowest = eligible.compactMap(\.total).min().map { " · Lowest: \(ArkhaiDraft.usd($0))" } ?? ""
+                            store.compareFeedback = ArkhaiInlineFeedback(
+                                text: "Showing \(ArkhaiDraft.plural(rows.count, singular: "normalized offer")) below\(lowest).",
+                                tone: .ready
+                            )
+                            scrollTo("arkhai-offer-comparison")
+                        } else {
+                            loadAndCompareSample(value)
+                        }
+                        return
+                    }
+                    Task { await extractAndApplyQuotes(raw: rawSmartPaste, value: value) }
+                },
+                onLoadAndCompareSample: { loadAndCompareSample(value) }
+            )
             DisclosureGroup(rows.isEmpty ? "Edit Normalized Quotes" : "Edit Normalized Quotes (\(rows.count))", isExpanded: $showRawQuotes) {
                 VStack(alignment: .leading, spacing: 6) {
                     let bytes = value.quotes.utf8.count
@@ -610,19 +714,32 @@ private struct ArkhaiPlanner: View {
                     if pasteRejected { InlineNoticeBanner(Self.pasteError, tone: .blocked, onDismiss: { pasteRejected = false }) }
                 }.padding(.top, 4)
             }.font(.callout)
-            if let issue = value.requestIssue {
-                arkhaiVerbatimNote(issue, font: .caption)
-            } else {
-                Button("Prepare Review Brief") { fields.tab.wrappedValue = .agents }.buttonStyle(.cloakPush).controlSize(.small)
+            TMFlowLayout(spacing: 8) {
+                Button("Prepare Review Brief") {
+                    if value.requestIssue != nil {
+                        var next = value
+                        if next.countValue == nil { next.count = "1" }
+                        if next.hoursValue == nil { next.hours = "4" }
+                        if next.limit == nil { next.ceiling = "25.00" }
+                        fields.wrappedValue = next
+                    }
+                    fields.tab.wrappedValue = .agents
+                }.buttonStyle(.cloakPush).controlSize(.small)
+                if let issue = value.requestIssue {
+                    arkhaiVerbatimNote(issue, font: .caption)
+                }
             }
         }
+        .id("arkhai-scm-inventory")
 
         if !rows.isEmpty {
             Section("Offer Comparison") {
                 arkhaiVerbatimNote("Sorted by all-in total. Delivered hardware is verified after escrow locks.", font: .caption)
                 ForEach(rows) { row in
+                    let refKey = row.reference.isEmpty ? "quote-\(row.id)" : row.reference
                     ArkhaiOfferComparisonCard(
-                        row: row, budgetLimitCents: value.limit, isSelected: value.review == row.id, now: now,
+                        row: row, budgetLimitCents: value.limit, isSelected: value.review == row.id,
+                        isStaging: store.stagingReference == refKey, now: now,
                         onReview: {
                             guard key == ArkhaiView.scope(parent.settings), draft == value,
                                   let updated = value.selectReview(row.id, at: .now) else {
@@ -636,19 +753,71 @@ private struct ArkhaiPlanner: View {
                     )
                 }
             }
+            .id("arkhai-offer-comparison")
+        }
+
+        Section("Local LLM Comparison") {
+            LocalVsBurstRouterCard(
+                recommendation: activeRoute, requiredVramGb: $routerVramGb,
+                preferPrivateWeights: $routerPrivateWeights, needsDedicatedVm: $routerDedicatedVm,
+                isEvaluating: store.isRouting, appliedNotice: routerAppliedNotice,
+                onEvaluate: {
+                    Task { await store.routeIntent(vramGb: routerVramGb, hours: value.hoursValue ?? 4, budgetCents: value.limit ?? 0, privateWeights: routerPrivateWeights, dedicatedVm: routerDedicatedVm) }
+                },
+                onApplyRecommended: { gpu, count in
+                    var next = value
+                    next.gpu = gpu
+                    next.count = "\(count)"
+                    if next.hours.isEmpty { next.hours = "4" }
+                    if next.ceiling.isEmpty { next.ceiling = "25.00" }
+                    fields.wrappedValue = next
+                    routerAppliedNotice = "Applied \(ArkhaiDraft.grouped(count)) × \(gpu.rawValue)"
+                    scrollTo("arkhai-scm-inventory")
+                }
+            )
         }
     }
 
+    private func scrollTo(_ target: String) {
+        pendingScrollTarget = target
+        scrollNonce &+= 1
+    }
+
+    private func loadAndCompareSample(_ value: ArkhaiDraft) {
+        rawSmartPaste = Self.sampleSlackOffers
+        var next = value
+        next.gpu = .H200
+        next.count = "1"
+        next.hours = "4"
+        if next.ceiling.isEmpty { next.ceiling = "25.00" }
+        fields.wrappedValue = next
+        Task { await extractAndApplyQuotes(raw: Self.sampleSlackOffers, value: next) }
+    }
+
     private func extractAndApplyQuotes(raw: String, value: ArkhaiDraft) async {
-        guard let ex = await store.extractAndScrub(rawInput: raw, gpu: value.gpu, count: value.countValue ?? 1, hours: value.hoursValue ?? 4) else { return }
+        var prepared = value
+        if prepared.countValue == nil { prepared.count = "1" }
+        if prepared.hoursValue == nil { prepared.hours = "4" }
+        if prepared.limit == nil { prepared.ceiling = "25.00" }
+        guard let ex = await store.extractAndScrub(rawInput: raw, gpu: prepared.gpu, count: prepared.countValue ?? 1, hours: prepared.hoursValue ?? 4) else { return }
         if !ex.canonicalQuotesText.isEmpty {
             let lineCount = ex.canonicalQuotesText.split(whereSeparator: \.isNewline).count
-            var next = value
+            var next = prepared
             next.quotes = ex.canonicalQuotesText
             fields.wrappedValue = next
-            postNotice("Compared \(ArkhaiDraft.plural(lineCount, singular: "offer")) locally.", tone: .ready)
+            let matched = next.compare(at: Date()).filter { $0.reason == nil }
+            let lowest = matched.compactMap(\.total).min().map { " · Lowest: \(ArkhaiDraft.usd($0)) total" } ?? ""
+            store.compareFeedback = ArkhaiInlineFeedback(
+                text: "Compared \(ArkhaiDraft.plural(lineCount, singular: "offer")) locally\(lowest) — see Offer Comparison below.",
+                tone: .ready
+            )
+            scrollTo("arkhai-offer-comparison")
         } else if !ex.injectionFlagged && !ex.disclosureBlocked {
-            postNotice("No GPU offers found. Include an hourly USD price such as $3.15/hr.", tone: .attention)
+            store.compareFeedback = ArkhaiInlineFeedback(
+                text: "No GPU offers found in that text. Include an hourly USD price like $3.15/hr, or load Example Offers.",
+                tone: .attention,
+                offerExampleFallback: true
+            )
         }
     }
 

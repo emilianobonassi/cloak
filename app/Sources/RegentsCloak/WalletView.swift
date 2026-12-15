@@ -517,6 +517,7 @@ struct ExistingWalletSheet: View {
                     ("Arc", { try await ArcWalletKeychain.address() }, { try ArcWalletKeychain.key() }),
                     ("OpenGradient", { try await OpenGradientWalletKeychain.address() }, { try OpenGradientWalletKeychain.key() }),
                     ("Taskmarket", { try await TaskmarketWalletKeychain.address() }, { try TaskmarketWalletKeychain.key() }),
+                    ("Arkhai", { try await ArkhaiWalletKeychain.address() }, { try ArkhaiWalletKeychain.key() }),
                 ]
                 var results: [(slot: String, address: String, loadKey: @Sendable () throws -> Data)] = []
                 for (slot, addrFn, keyFn) in candidates where slot != excludeSlot {

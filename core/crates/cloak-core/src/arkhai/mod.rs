@@ -8,7 +8,7 @@ pub use evm::{
     BroadcastEscrowOutcome, BroadcastReclaimOutcome, ETH_MAINNET_CHAIN_ID, OnchainReceiptStatus,
 };
 pub use mcp::{ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context};
-pub use registry::{LiveOrderbookListing, LiveOrderbookSnapshot, LiveRegistryDescriptor};
+pub use registry::{DEFAULT_ARKHAI_REGISTRY_URL, LiveOrderbookListing, LiveOrderbookSnapshot, LiveRegistryDescriptor};
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -429,7 +429,7 @@ pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommend
     let posture = evaluate_arkhai_network_posture(req.security_profile, req.offline_session_enforced, req.has_tor_socket);
     let hrs = u64::from(req.hours.clamp(1, 9_999));
     let usable = (ram.saturating_mul(70) / 100).max(4);
-    let host_label = if cfg!(target_os = "macos") { "Mac" } else { "device" };
+    let host_label = "device";
     let fits_ram = u64::from(req.required_vram_gb) <= usable;
     let local_ok = fits_ram && !req.needs_dedicated_vm;
     let gpu = match req.required_vram_gb { 142.. => ArkhaiGpu::B200, 81..=141 => ArkhaiGpu::H200, 49..=80 => ArkhaiGpu::H100, _ => ArkhaiGpu::A100 };

@@ -7,6 +7,7 @@ import SwiftUI
 struct ArkhaiSmartExtractSection: View {
     @Binding var rawPaste: String
     let extraction: QuoteExtractionResultDTO?
+    let feedback: ArkhaiInlineFeedback?
     let isBusy: Bool
     let onApplyDuration: (Int) -> Void
     let onExtractAndScrub: () -> Void
@@ -31,11 +32,18 @@ struct ArkhaiSmartExtractSection: View {
                     .font(.caption).foregroundStyle(rawBytes > 16_384 ? .red : (rawBytes >= 14_745 ? .orange : .secondary)).monospacedDigit()
             }
             TMFlowLayout(spacing: 8) {
-                Button(action: onExtractAndScrub) { Label("Compare Offers", systemImage: "sparkles") }
-                    .buttonStyle(.cloakProminent).controlSize(.small)
-                    .disabled(isBusy || rawPaste.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Try Example Offers", action: onLoadAndCompareSample)
-                    .buttonStyle(.cloakPush).controlSize(.small).disabled(isBusy)
+                Button(action: onExtractAndScrub) {
+                    ArkhaiBusyLabel(title: "Compare Offers", busyTitle: "Comparing…", symbol: "sparkles", isBusy: isBusy)
+                }
+                .buttonStyle(.cloakProminent).controlSize(.small)
+                .disabled(isBusy)
+                Button(action: onLoadAndCompareSample) {
+                    ArkhaiBusyLabel(title: "Try Example Offers", busyTitle: "Loading…", isBusy: isBusy)
+                }
+                .buttonStyle(.cloakPush).controlSize(.small).disabled(isBusy)
+            }
+            if let feedback {
+                ArkhaiFeedbackLine(feedback: feedback, onTryExamples: onLoadAndCompareSample)
             }
             if let ex = extraction {
                 let capped: ([String]) -> String = { items in
@@ -185,6 +193,7 @@ struct ArkhaiAlkahestDealsSection: View {
             if let rtx = ArkhaiDraft.cleanDisplay(deal.reclaimTxHash) {
                 CopyableAddressRow("Reclaim Tx", value: rtx) { onCopyText(rtx, "Reclaim hash copied") }
             }
+            let dealBusy = store.busyDealId == deal.dealId
             TMFlowLayout(spacing: 8) {
                 if deal.stage == "demand" {
                     Button { store.signingDeal = deal } label: {
@@ -194,21 +203,24 @@ struct ArkhaiAlkahestDealsSection: View {
                     Button("Verify Hardware") { expandedProbes.insert(deal.dealId) }
                         .buttonStyle(.cloakProminent).controlSize(.small)
                 } else if deal.stage == "fulfilled" && !deal.isLive {
-                    Button("Settle Escrow") { Task { await store.settleOrReclaim(dealId: deal.dealId, action: "settle") } }
-                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
+                    Button { Task { await store.settleOrReclaim(dealId: deal.dealId, action: "settle") } } label: {
+                        ArkhaiBusyLabel(title: "Settle Escrow", busyTitle: "Settling…", isBusy: dealBusy)
+                    }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy)
                 } else if deal.stage == "reclaimable" || deal.stage == "disputed" {
                     if deal.isLive {
                         Button { Task { await store.authenticateAndReclaimLiveEscrow(deal: deal) } } label: {
-                            Label("Reclaim USDC", systemImage: "touchid")
-                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || deal.escrowUid == nil)
+                            ArkhaiBusyLabel(title: "Reclaim USDC", busyTitle: "Reclaiming…", symbol: "touchid", isBusy: dealBusy)
+                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy || deal.escrowUid == nil)
                     } else {
-                        Button("Reclaim Full Escrow") { Task { await store.settleOrReclaim(dealId: deal.dealId, action: "reclaim") } }
-                            .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
+                        Button { Task { await store.settleOrReclaim(dealId: deal.dealId, action: "reclaim") } } label: {
+                            ArkhaiBusyLabel(title: "Reclaim Full Escrow", busyTitle: "Reclaiming…", isBusy: dealBusy)
+                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy)
                     }
                 }
                 if deal.isLive && (deal.escrowTxHash != nil || deal.approveTxHash != nil || deal.reclaimTxHash != nil) {
-                    Button("Check Status") { Task { await store.reconcileOnchain(dealId: deal.dealId) } }
-                        .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                    Button { Task { await store.reconcileOnchain(dealId: deal.dealId) } } label: {
+                        ArkhaiBusyLabel(title: "Check Status", busyTitle: "Checking…", isBusy: dealBusy)
+                    }.buttonStyle(.cloakPush).controlSize(.small).disabled(dealBusy)
                 }
                 Menu("More") {
                     Button("Private Node Setup") { Task { await store.loadEphemeralNodeSpec(dealId: deal.dealId) } }
@@ -216,28 +228,53 @@ struct ArkhaiAlkahestDealsSection: View {
                 }
                 .menuStyle(.borderlessButton).controlSize(.small).fixedSize()
             }
+            if let dealFeedback = store.dealFeedbackById[deal.dealId] {
+                ArkhaiFeedbackLine(feedback: dealFeedback)
+            }
             if canProbe {
                 DisclosureGroup("Verify delivered hardware", isExpanded: probeOpen) {
                     VStack(alignment: .leading, spacing: 7) {
                         TextEditor(text: probe)
                             .arkhaiCodeEditorBox(font: .caption.monospaced(), minHeight: 54, maxHeight: 104, label: "Paste nvidia-smi CSV for \(deal.dealId)")
                         TMFlowLayout(spacing: 8) {
-                            Button("Verify Hardware") { Task { await store.verifyHardware(dealId: deal.dealId, rawText: probe.wrappedValue) } }
-                                .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy || probe.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button {
+                                let trimmed = probe.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if trimmed.isEmpty {
+                                    store.dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(
+                                        text: "Paste nvidia-smi output above, or select Try Valid \(deal.gpu) or Try Spoofed GPU first.",
+                                        tone: .attention
+                                    )
+                                    return
+                                }
+                                Task { await store.verifyHardware(dealId: deal.dealId, rawText: trimmed) }
+                            } label: {
+                                ArkhaiBusyLabel(title: "Verify Hardware", busyTitle: "Verifying…", isBusy: dealBusy)
+                            }
+                            .buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy)
                             Button("Copy SSH Command") {
                                 onCopyText(
                                     ArkhaiDraft.guardedHardwareProbeCommand(reference: deal.reference, dealId: deal.dealId),
                                     "Hardware check command copied"
                                 )
+                                store.dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(text: "Hardware check SSH command copied.", tone: .ready)
                             }.buttonStyle(.cloakPush).controlSize(.small)
                             Button("Try Valid \(deal.gpu)") {
                                 let sample = ArkhaiDraft.sampleHardwareProbe(gpu: deal.gpu, count: Int(deal.gpuCount))
                                 probe.wrappedValue = sample.text
-                                if sample.truncated {
-                                    onNotice("Sample capped at 16 lines to keep editing smooth; paste full output for larger clusters.", .off)
-                                }
+                                store.dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(
+                                    text: sample.truncated
+                                        ? "Loaded valid \(deal.gpu) sample (capped at 16 lines). Select Verify Hardware to test."
+                                        : "Loaded valid \(deal.gpu) probe. Select Verify Hardware to confirm.",
+                                    tone: .off
+                                )
                             }.buttonStyle(.cloakPush).controlSize(.small)
-                            Button("Try Spoofed GPU") { probe.wrappedValue = "NVIDIA L40S, 48 GiB, ECC Off" }.buttonStyle(.cloakPush).controlSize(.small)
+                            Button("Try Spoofed GPU") {
+                                probe.wrappedValue = "NVIDIA L40S, 48 GiB, ECC Off"
+                                store.dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(
+                                    text: "Loaded spoofed GPU probe (L40S 48 GiB). Select Verify Hardware to trigger mismatch + reclaim.",
+                                    tone: .attention
+                                )
+                            }.buttonStyle(.cloakPush).controlSize(.small)
                         }
                     }.padding(.top, 4)
                 }.font(.callout)
@@ -267,6 +304,7 @@ struct ArkhaiAgentsFabricSection: View {
     @State private var proposalsLimit = 20
     @State private var expandedProposals: Set<String> = []
     @State private var showMcpDetails = false
+    @State private var agentPromptCopiedAt: Date?
     @Environment(\.layoutDirection) private var layoutDirection
 
     private static let mcpTools = [
@@ -283,9 +321,16 @@ struct ArkhaiAgentsFabricSection: View {
             TMFlowLayout(spacing: 8) {
                 Button {
                     Clipboard.copy("Use Cloak MCP tools cloak_arkhai_fetch_live_listings, cloak_arkhai_route_intent, and cloak_arkhai_compare_quotes to check whether my workload fits locally or needs an Arkhai H200 burst, then call cloak_arkhai_propose_deal so I can approve with Touch ID.")
+                    agentPromptCopiedAt = .now
                     onNotice("Agent prompt copied.", .ready)
-                } label: { Label("Copy Agent Prompt", systemImage: "doc.on.doc") }
+                } label: {
+                    Label(agentPromptCopiedAt == nil ? "Copy Agent Prompt" : "Prompt Copied", systemImage: agentPromptCopiedAt == nil ? "doc.on.doc" : "checkmark")
+                }
                 .buttonStyle(.cloakProminent).controlSize(.small)
+                .task(id: agentPromptCopiedAt) {
+                    guard agentPromptCopiedAt != nil, (try? await Task.sleep(for: .seconds(1.5))) != nil else { return }
+                    agentPromptCopiedAt = nil
+                }
                 if let onNavigateSphere {
                     Button("Connected Apps") { onNavigateSphere(.connectedApps) }.buttonStyle(.cloakPush).controlSize(.small)
                 }
@@ -366,18 +411,22 @@ struct ArkhaiAgentsFabricSection: View {
         }
         Section("Bounty Margin") {
             arkhaiVerbatimNote("Keep compute costs under 60% of a bounty payout.", font: .callout)
-            TextField("Bounty payout (USD)", text: $bountyPayoutUSD, prompt: Text(verbatim: "500.00")).monospacedDigit()
-            TextField("Compute cap (USD)", text: $bountyComputeUSD, prompt: Text(verbatim: "120.00")).monospacedDigit()
-            Button("Check Margin") {
+            ArkhaiBorderedField(title: "Bounty payout (USD)", placeholder: "500.00", text: $bountyPayoutUSD)
+            ArkhaiBorderedField(title: "Compute cap (USD)", placeholder: "120.00", text: $bountyComputeUSD)
+            Button {
                 guard let payout = ArkhaiDraft.cents(bountyPayoutUSD),
                       let cost = ArkhaiDraft.cents(bountyComputeUSD, allowZero: true)
                 else {
-                    onNotice("Enter valid USD amounts.", .attention)
+                    store.marginFeedback = ArkhaiInlineFeedback(text: "Enter valid USD amounts (for example, 500.00 and 120.00).", tone: .attention)
                     return
                 }
                 Task { await store.evaluateBountyMargin(payoutCents: payout, costCents: cost) }
-            }.buttonStyle(.cloakPush).controlSize(.small)
-            if let m = activeMargin {
+            } label: {
+                ArkhaiBusyLabel(title: "Check Margin", busyTitle: "Checking…", isBusy: store.isCheckingMargin)
+            }.buttonStyle(.cloakPush).controlSize(.small).disabled(store.isCheckingMargin)
+            if let feedback = store.marginFeedback {
+                ArkhaiFeedbackLine(feedback: feedback)
+            } else if let m = activeMargin {
                 arkhaiVerbatimBanner(m.rationale, color: m.withinSafeMargin ? .green : .orange, symbol: m.withinSafeMargin ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
             }
             if onNavigateSphere != nil || onOpenWorkTab != nil {

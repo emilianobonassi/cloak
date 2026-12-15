@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { arkhaiNetworks, brief, cents, cleanDisplay, compare, createArkhaiEpochGate, formatBroadcastStatus, formatDealStage, grouped, guardedHardwareProbeCommand, initialDraft, networkMeta, nextDealDeadlineMs, plural, readDraft, requestIssue, sampleHardwareProbe, sanitizeShellComment, shortHash, usd, type Draft } from "../src/lib/arkhai.ts";
+import { arkhaiNetworks, brief, cents, cleanDisplay, compare, createArkhaiEpochGate, DEFAULT_ARKHAI_REGISTRY_URL, formatBroadcastStatus, formatDealStage, grouped, guardedHardwareProbeCommand, initialDraft, networkMeta, nextDealDeadlineMs, plural, readDraft, requestIssue, sampleHardwareProbe, sanitizeShellComment, shortHash, usd, type Draft } from "../src/lib/arkhai.ts";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
 
@@ -74,6 +74,7 @@ test("Arkhai readDraft fails closed on corrupted, oversized, or out-of-range sto
 });
 
 test("Arkhai network metadata, probe sanitization, and bounded sample hardware probe", () => {
+  assert.equal(DEFAULT_ARKHAI_REGISTRY_URL, "https://registry.arkhai.io");
   assert.equal(arkhaiNetworks.length, 3);
   assert.equal(networkMeta(undefined).id, "ethereumMainnet");
   assert.equal(networkMeta("ethereumMainnet").chainId, 1);

@@ -452,3 +452,13 @@ public struct ArkhaiEpochGate: Equatable, Sendable {
         invalidateNetworkBound()
     }
 }
+
+public enum ArkhaiWalletPolicy: Sendable {
+    public static func createWalletBlockReason(walletTermsAccepted: Bool) -> String? {
+        walletTermsAccepted ? nil : "Review and accept Wallet Terms before creating a dedicated Arkhai Wallet."
+    }
+
+    public static func liveSigningBlockReason(walletTermsAccepted: Bool) -> String? {
+        walletTermsAccepted ? nil : "Review and accept Wallet Terms before signing live on-chain Arkhai transactions."
+    }
+}
