@@ -9,6 +9,8 @@
 
 use std::{
     fmt,
+    fs::OpenOptions,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, atomic::{AtomicU64, Ordering}},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -27,7 +29,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     security_profile::SecurityProfile,
-    storage::{SecretStore, StorageError, remove_file_if_exists},
+    storage::{SecretStore, StorageError, remove_file_if_exists, set_owner_only_file_permissions},
 };
 
 pub const DEFAULT_REGENTS_API_BASE: &str = "https://regents.sh";
@@ -37,6 +39,7 @@ const SEALED_ENTROPY: &[u8] = b"sh.regents.cloak.regents-account.v1";
 const SESSION_FILENAME: &str = "regents-account.sealed";
 const MAX_REGENTS_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TECHTREE_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
+const TECHTREE_PACKAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Frozen v1 scopes requested during QR / browser device linking.
 pub const DEFAULT_V1_SCOPES: &[&str] = &["identity:read", "devices:pair", "wallets:read"];
@@ -339,6 +342,42 @@ fn validate_techtree_order_id(order_id: &str) -> Result<String, RegentsAccountEr
     Ok(trimmed.to_owned())
 }
 
+fn parse_sha256_hex(raw: &str) -> Option<String> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    (normalized.len() == 64 && normalized.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(normalized)
+}
+
+fn is_windows_reserved_device_name(filename: &str) -> bool {
+    let stem = filename.split('.').next().unwrap_or(filename);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_package_filename(raw: Option<&str>, order_id: &str) -> String {
     let base = raw
         .and_then(|s| s.rsplit(['/', '\\']).next())
@@ -352,6 +391,8 @@ fn sanitize_package_filename(raw: Option<&str>, order_id: &str) -> String {
     let trimmed = cleaned.trim_start_matches('.');
     let mut name = if trimmed.is_empty() {
         format!("techtree-order-{}.tar.gz", &order_id[..order_id.len().min(8)])
+    } else if is_windows_reserved_device_name(trimmed) {
+        format!("pkg-{trimmed}")
     } else {
         trimmed.to_owned()
     };
@@ -370,22 +411,144 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn choose_non_colliding_path(dest_dir: &Path, filename: &str) -> PathBuf {
-    let candidate = dest_dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
+fn random_hex_16() -> Result<String, RegentsAccountError> {
+    let mut raw = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| RegentsAccountError::Crypto("CSPRNG failed generating package temp suffix".into()))?;
+    Ok(hex_lower(&raw))
+}
+
+fn path_is_occupied(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
-    let stem = filename.strip_suffix(".tar.gz").unwrap_or(filename);
-    for idx in 2..=999u32 {
-        let next = dest_dir.join(format!("{stem}-{idx}.tar.gz"));
-        if !next.exists() {
-            return next;
+}
+
+fn is_hard_link_unsupported(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(1 | 50)) {
+        return true;
+    }
+    false
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file guard active")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
-    dest_dir.join(format!(
-        "{stem}-{}.tar.gz",
-        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-    ))
+}
+
+fn create_unique_owner_only_temp(
+    dest_dir: &Path,
+    filename: &str,
+) -> Result<(TempFileGuard, std::fs::File), RegentsAccountError> {
+    for _ in 0..16 {
+        let suffix = random_hex_16()?;
+        let tmp_path = dest_dir.join(format!(".{filename}.{suffix}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(file) => return Ok((TempFileGuard::new(tmp_path), file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Could not create a unique temporary file for downloaded package.",
+    )
+    .into())
+}
+
+fn save_verified_package_atomically(
+    dest_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, RegentsAccountError> {
+    std::fs::create_dir_all(dest_dir)?;
+    let (mut tmp_guard, mut tmp_file) = create_unique_owner_only_temp(dest_dir, filename)?;
+    tmp_file.write_all(bytes)?;
+    tmp_file.sync_all()?;
+    drop(tmp_file);
+    set_owner_only_file_permissions(tmp_guard.path())?;
+
+    let stem = filename.strip_suffix(".tar.gz").unwrap_or(filename);
+    let mut candidates = Vec::with_capacity(1015);
+    candidates.push(dest_dir.join(filename));
+    for idx in 2..=999u32 {
+        candidates.push(dest_dir.join(format!("{stem}-{idx}.tar.gz")));
+    }
+    for _ in 0..16 {
+        let suffix = random_hex_16()?;
+        candidates.push(dest_dir.join(format!("{stem}-{}.tar.gz", &suffix[..8])));
+    }
+
+    for candidate in candidates {
+        if path_is_occupied(&candidate)? {
+            continue;
+        }
+        match std::fs::hard_link(tmp_guard.path(), &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(tmp_guard.path());
+                tmp_guard.disarm();
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if is_hard_link_unsupported(&e) => {
+                if path_is_occupied(&candidate)? {
+                    continue;
+                }
+                match std::fs::rename(tmp_guard.path(), &candidate) {
+                    Ok(()) => {
+                        tmp_guard.disarm();
+                        return Ok(candidate);
+                    }
+                    Err(re) if re.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(re) => return Err(re.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Could not allocate a unique filename for downloaded Techtree package.",
+    )
+    .into())
 }
 
 #[derive(Debug, Serialize)]
@@ -1015,7 +1178,8 @@ impl RegentsAccountManager {
     }
 
     /// Downloads a verified Techtree `.tar.gz` package for `order_id` into `dest_dir`,
-    /// failing closed if `X-Package-SHA256` or `expected_sha256` does not match the payload bytes.
+    /// requiring a valid 64-character hex `X-Package-SHA256` header (and matching
+    /// `expected_sha256` when supplied) before writing anything to disk.
     pub async fn download_techtree_order_package(
         &self,
         profile: SecurityProfile,
@@ -1026,12 +1190,21 @@ impl RegentsAccountManager {
     ) -> Result<RegentsTechtreeDownloadResult, RegentsAccountError> {
         assert_profile_allows_regents_account(profile)?;
         let safe_id = validate_techtree_order_id(order_id)?;
+        let expected_sha = match expected_sha256 {
+            Some(raw) => Some(parse_sha256_hex(raw).ok_or_else(|| {
+                RegentsAccountError::Protocol(
+                    "Order SHA-256 checksum is missing or malformed; download blocked.".into(),
+                )
+            })?),
+            None => None,
+        };
         let (epoch_before, session) = self.load_active_session_locked()?;
         let path = format!("/api/v1/account/techtree/orders/{safe_id}/package");
         let url = self.endpoint_url(&path)?;
         let req = self
             .client
             .get(url)
+            .timeout(TECHTREE_PACKAGE_DOWNLOAD_TIMEOUT)
             .bearer_auth(&session.device_session_token)
             .header(reqwest::header::ACCEPT, "application/gzip, application/octet-stream, */*");
         let (status, mut resp) = self.send_checked(req).await?;
@@ -1054,15 +1227,32 @@ impl RegentsAccountManager {
             .headers()
             .get("x-package-sha256")
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+            .and_then(parse_sha256_hex)
+            .ok_or_else(|| {
+                RegentsAccountError::Protocol(
+                    "Downloaded Techtree package is missing a valid X-Package-SHA256 checksum header."
+                        .into(),
+                )
+            })?;
+        if let Some(ref exp) = expected_sha
+            && exp != &header_sha
+        {
+            return Err(RegentsAccountError::Protocol(
+                "Downloaded Techtree package SHA-256 header did not match order digest.".into(),
+            ));
+        }
+        if resp.content_length().is_some_and(|len| len > MAX_TECHTREE_PACKAGE_BYTES as u64) {
+            return Err(RegentsAccountError::Protocol(
+                "Techtree package exceeded 32 MiB size limit.".into(),
+            ));
+        }
         let header_filename = resp
             .headers()
             .get(reqwest::header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .and_then(|cd| {
                 cd.split("filename=").nth(1).map(|rest| {
-                    rest.trim().trim_matches('"').split(';').next().unwrap_or("").trim().to_owned()
+                    rest.split(';').next().unwrap_or("").trim().trim_matches(['"', '\'']).to_owned()
                 })
             });
 
@@ -1076,44 +1266,46 @@ impl RegentsAccountManager {
             bytes.extend_from_slice(&chunk);
         }
 
-        let computed_sha = hex_lower(digest::digest(&digest::SHA256, &bytes).as_ref());
-        if let Some(ref srv_sha) = header_sha
-            && srv_sha != &computed_sha
-        {
-            return Err(RegentsAccountError::Protocol(
-                "Downloaded Techtree package failed X-Package-SHA256 verification.".into(),
-            ));
-        }
-        if let Some(exp) = expected_sha256.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
-            && exp != computed_sha
-        {
-            return Err(RegentsAccountError::Protocol(
-                "Downloaded Techtree package SHA-256 did not match order digest.".into(),
-            ));
-        }
-
-        std::fs::create_dir_all(dest_dir)?;
         let filename = sanitize_package_filename(
             preferred_filename.or(header_filename.as_deref()),
             &safe_id,
         );
-        let final_path = choose_non_colliding_path(dest_dir, &filename);
-        let tmp_path = dest_dir.join(format!(".{filename}.tmp"));
-        std::fs::write(&tmp_path, &bytes)?;
-        std::fs::rename(&tmp_path, &final_path)?;
-
-        let final_name = final_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&filename)
-            .to_owned();
-        Ok(RegentsTechtreeDownloadResult {
-            order_id: safe_id,
-            saved_path: final_path.to_string_lossy().into_owned(),
-            filename: final_name,
-            sha256: computed_sha,
-            size_bytes: bytes.len(),
+        let dest_dir_owned = dest_dir.to_path_buf();
+        let order_id_owned = safe_id;
+        tokio::task::spawn_blocking(move || {
+            let computed_sha = hex_lower(digest::digest(&digest::SHA256, &bytes).as_ref());
+            if computed_sha != header_sha {
+                return Err(RegentsAccountError::Protocol(
+                    "Downloaded Techtree package failed X-Package-SHA256 verification.".into(),
+                ));
+            }
+            if let Some(ref exp) = expected_sha
+                && (exp != &computed_sha || exp != &header_sha)
+            {
+                return Err(RegentsAccountError::Protocol(
+                    "Downloaded Techtree package SHA-256 did not match order digest.".into(),
+                ));
+            }
+            let final_path = save_verified_package_atomically(&dest_dir_owned, &filename, &bytes)?;
+            let final_name = final_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&filename)
+                .to_owned();
+            Ok(RegentsTechtreeDownloadResult {
+                order_id: order_id_owned,
+                saved_path: final_path.to_string_lossy().into_owned(),
+                filename: final_name,
+                sha256: computed_sha,
+                size_bytes: bytes.len(),
+            })
         })
+        .await
+        .map_err(|e| {
+            RegentsAccountError::Io(std::io::Error::other(format!(
+                "Techtree package verification worker failed: {e}"
+            )))
+        })?
     }
     /// Disconnects the Regents account. Always wipes the local sealed session token first,
     /// and best-effort revokes the server token when `SecurityProfile` allows cloud integrations.
@@ -1309,6 +1501,21 @@ mod tests {
                                     b"tampered-bytes".to_vec(),
                                 )
                             }
+                            "/api/v1/account/techtree/orders/33333333-3333-4333-8333-333333333333/package"
+                                if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) =>
+                            {
+                                (200, "application/gzip", String::new(), b"missing-header-bytes".to_vec())
+                            }
+                            "/api/v1/account/techtree/orders/44444444-4444-4444-8444-444444444444/package"
+                                if auth.as_deref().is_some_and(|t| st.active_tokens.contains_key(t)) =>
+                            {
+                                (
+                                    200,
+                                    "application/gzip",
+                                    "X-Package-SHA256: not-64-hex-chars\r\n".to_owned(),
+                                    b"malformed-header-bytes".to_vec(),
+                                )
+                            }
                             "/api/v1/cloak/device-link/revoke" => {
                                 if let Some(tok) = auth { st.active_tokens.remove(&tok); }
                                 (200, "application/json", String::new(), serde_json::json!({"revoked": true}).to_string().into_bytes())
@@ -1495,7 +1702,7 @@ mod tests {
         assert_eq!(result.sha256, orders[0].package_sha256.clone().unwrap());
         assert_eq!(fs::read(&result.saved_path).unwrap(), b"mock-gzip-tempo-skill-uplift");
 
-        // Mismatched X-Package-SHA256 must fail closed and write no file.
+        // Mismatched X-Package-SHA256 must reject and write no file.
         let bad_dir = tempfile::tempdir().unwrap();
         let err = mgr
             .download_techtree_order_package(
@@ -1510,11 +1717,113 @@ mod tests {
         assert!(matches!(err, RegentsAccountError::Protocol(_)));
         assert_eq!(fs::read_dir(bad_dir.path()).unwrap().count(), 0);
 
+        // Missing or malformed X-Package-SHA256 (even with expected_sha256 = None) must reject with zero files written.
+        for bad_order_id in [
+            "33333333-3333-4333-8333-333333333333",
+            "44444444-4444-4444-8444-444444444444",
+        ] {
+            let err = mgr
+                .download_techtree_order_package(
+                    SecurityProfile::PrivateCloud,
+                    bad_order_id,
+                    None,
+                    Some("unverified.tar.gz"),
+                    bad_dir.path(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RegentsAccountError::Protocol(_)));
+            assert_eq!(fs::read_dir(bad_dir.path()).unwrap().count(), 0);
+        }
+
+        // Malformed or mismatched expected_sha256 must also reject with zero files written.
+        for bad_expected in [
+            "",
+            "not-valid-hex",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        ] {
+            let err = mgr
+                .download_techtree_order_package(
+                    SecurityProfile::PrivateCloud,
+                    &orders[0].id,
+                    Some(bad_expected),
+                    Some("mismatch.tar.gz"),
+                    bad_dir.path(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RegentsAccountError::Protocol(_)));
+            assert_eq!(fs::read_dir(bad_dir.path()).unwrap().count(), 0);
+        }
+
         // Path-traversal order ID must be rejected locally.
         let bad_id = mgr
             .download_techtree_order_package(SecurityProfile::PrivateCloud, "../etc/passwd", None, None, bad_dir.path())
             .await
             .unwrap_err();
         assert!(matches!(bad_id, RegentsAccountError::InvalidEndpoint(_)));
+
+        // Concurrent downloads with the same preferred filename must produce two distinct files and zero leftover .tmp files.
+        let race_dir = tempfile::tempdir().unwrap();
+        let (r1, r2) = tokio::join!(
+            mgr.download_techtree_order_package(
+                SecurityProfile::PrivateCloud,
+                &orders[0].id,
+                orders[0].package_sha256.as_deref(),
+                Some("race-pkg.tar.gz"),
+                race_dir.path(),
+            ),
+            mgr.download_techtree_order_package(
+                SecurityProfile::PrivateCloud,
+                &orders[0].id,
+                orders[0].package_sha256.as_deref(),
+                Some("race-pkg.tar.gz"),
+                race_dir.path(),
+            ),
+        );
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert_ne!(r1.saved_path, r2.saved_path);
+        let entries: Vec<String> = fs::read_dir(race_dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|n| !n.ends_with(".tmp")));
+
+        // Dangling symlinks must be treated as occupied, never clobbered, and files must be owner-only (0o600 on Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+            let sym_dir = tempfile::tempdir().unwrap();
+            let dangling_target = sym_dir.path().join("nonexistent-victim");
+            let occupied_link = sym_dir.path().join("symlink-pkg.tar.gz");
+            symlink(&dangling_target, &occupied_link).unwrap();
+
+            let saved = mgr
+                .download_techtree_order_package(
+                    SecurityProfile::PrivateCloud,
+                    &orders[0].id,
+                    orders[0].package_sha256.as_deref(),
+                    Some("symlink-pkg.tar.gz"),
+                    sym_dir.path(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(saved.filename, "symlink-pkg-2.tar.gz");
+            assert!(fs::symlink_metadata(&occupied_link).unwrap().file_type().is_symlink());
+            assert!(!dangling_target.exists(), "dangling symlink target must never be created");
+            let mode = fs::metadata(&saved.saved_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn sanitize_package_filename_guards_windows_reserved_device_names() {
+        assert_eq!(sanitize_package_filename(Some("CON.tar.gz"), "11111111"), "pkg-CON.tar.gz");
+        assert_eq!(sanitize_package_filename(Some("nul"), "11111111"), "pkg-nul.tar.gz");
+        assert_eq!(sanitize_package_filename(Some("com1.zip"), "11111111"), "pkg-com1.zip.tar.gz");
+        assert_eq!(sanitize_package_filename(Some("LPT9.tar.gz"), "11111111"), "pkg-LPT9.tar.gz");
+        assert_eq!(sanitize_package_filename(Some("..aux"), "11111111"), "pkg-aux.tar.gz");
+        assert_eq!(sanitize_package_filename(Some("console.tar.gz"), "11111111"), "console.tar.gz");
     }
 }

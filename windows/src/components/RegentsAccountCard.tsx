@@ -22,6 +22,8 @@ const POLL_FAIL: Record<string, string> = {
   expired: "This QR code expired. Generate a new code to continue.",
   consumed: "This QR code was already used. Generate a new code to retry.",
 };
+const isAuthSessionError = (msg: string) => /revoked|expired|unauthori[sz]ed|no regents account/i.test(msg);
+
 const DeviceIcon = ({ platform }: { platform: string }) => {
   const l = platform.toLowerCase(), Icon = l.includes("ios") || l.includes("android") || l.includes("phone") ? Smartphone : l.includes("web") ? Globe : Laptop;
   return <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />;
@@ -32,13 +34,41 @@ export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = f
   const [pending, setPending] = useState<PendingDeviceLinkDto | null>(null), [sheetError, setSheetError] = useState<string | null>(null);
   const [techtreeOrders, setTechtreeOrders] = useState<RegentsTechtreeOrderDto[]>([]);
   const [downloadedByOrder, setDownloadedByOrder] = useState<Record<string, RegentsTechtreeDownloadResultDto>>({});
-  const act = useKeyedAsync(), linkSeq = useSeqGuard();
+  const act = useKeyedAsync(), linkSeq = useSeqGuard(), ordersSeq = useSeqGuard();
+  const { setError: setActError, clearError: clearActError } = act;
 
-  const loadTechtreeOrders = useCallback(async () => {
-    try { setTechtreeOrders(await cloakIpc.listRegentsTechtreeOrders()); } catch { /* keep last */ }
-  }, []);
   const loadStatus = useCallback(async () => { try { setStatus(await cloakIpc.getRegentsAccountState()); } catch { /* keep last */ } }, []);
-  useEffect(() => { void loadStatus(); if (securityProfile !== "privateCloud" || offlineSessionEnforced) { linkSeq.invalidate(); setSheetOpen(false); setPending(null); setSheetError(null); setTechtreeOrders([]); } }, [securityProfile, offlineSessionEnforced, loadStatus, linkSeq]);
+  const loadTechtreeOrders = useCallback(async () => {
+    const seq = ordersSeq.next();
+    try {
+      const orders = await cloakIpc.listRegentsTechtreeOrders();
+      if (!ordersSeq.isCurrent(seq)) return;
+      setTechtreeOrders(orders);
+      clearActError();
+    } catch (err) {
+      if (!ordersSeq.isCurrent(seq)) return;
+      const msg = errText(err);
+      setActError(msg);
+      if (isAuthSessionError(msg)) {
+        setTechtreeOrders([]);
+        setDownloadedByOrder({});
+        void loadStatus();
+      }
+    }
+  }, [ordersSeq, setActError, clearActError, loadStatus]);
+  useEffect(() => {
+    void loadStatus();
+    if (securityProfile !== "privateCloud" || offlineSessionEnforced) {
+      linkSeq.invalidate();
+      ordersSeq.invalidate();
+      setSheetOpen(false);
+      setPending(null);
+      setSheetError(null);
+      setTechtreeOrders([]);
+      setDownloadedByOrder({});
+      clearActError();
+    }
+  }, [securityProfile, offlineSessionEnforced, loadStatus, linkSeq, ordersSeq, clearActError]);
 
   const allowed = isRegentsAccountAllowed(securityProfile, status?.allowedInCurrentProfile, offlineSessionEnforced);
   useEffect(() => { if (allowed && status?.connected) void loadTechtreeOrders(); }, [allowed, status?.connected, loadTechtreeOrders]);
@@ -77,9 +107,18 @@ export function RegentsAccountCard({ securityProfile, offlineSessionEnforced = f
     onAnnounce(msg);
   });
   const downloadOrderPackage = (order: RegentsTechtreeOrderDto) => void act.run(`dl:${order.id}`, async () => {
-    const saved = await cloakIpc.downloadRegentsTechtreePackage(order.id, order.packageSha256 ?? null, order.packageFilename ?? null);
-    setDownloadedByOrder((prev) => ({ ...prev, [order.id]: saved }));
-    onAnnounce(`Verified and saved ${saved.filename} (${saved.sha256.slice(0, 12)}…) to ${saved.savedPath}.`);
+    try {
+      const saved = await cloakIpc.downloadRegentsTechtreePackage(order.id, order.packageSha256 ?? null, order.packageFilename ?? null);
+      setDownloadedByOrder((prev) => ({ ...prev, [order.id]: saved }));
+      onAnnounce(`Verified and saved ${saved.filename} (${saved.sha256.slice(0, 12)}…) to ${saved.savedPath}.`);
+    } catch (err) {
+      if (isAuthSessionError(errText(err))) {
+        setTechtreeOrders([]);
+        setDownloadedByOrder({});
+        void loadStatus();
+      }
+      throw err;
+    }
   });
   const account = status?.connected ? status.account : null;
 

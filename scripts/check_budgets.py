@@ -36,14 +36,15 @@ BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
 # Production-only ceiling for the Stable 0.11.1 security & bug-fix release train
-# (owner-authorized 2026-12-14). Covers Tier A/B security & truthfulness fixes,
-# Stable Audit Waves #1-#9, Cloud Audit B1-B8 / B12 / M1-M8, Cloud Audit §3
-# wallet/parser/credential hardening, and Cloud Model New/Private badges while
-# remaining -2.2% (-7,016 LOC) below the 324,016 baseline until the post-0.11.1
+# (owner-authorized 2026-12-15, directive #22). Covers Tier A/B security &
+# truthfulness fixes, Stable Audit Waves #1-#9, Cloud Audit B1-B8 / B12 / M1-M8,
+# Cloud Audit §3 wallet/parser/credential hardening, Cloud Model New/Private
+# badges, and verified Techtree uplift package downloads + hardening while
+# remaining -1.5% (-5,016 LOC) below the 324,016 baseline until the post-0.11.1
 # Benchmarks FFI consolidation wave ratchets the ceiling back down. Zero LOC
 # gaming / line compression is enforced; tests, formal specs, and Dev harnesses
 # remain uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS remain strict.
-MAX_PROD_LOC = 317_000
+MAX_PROD_LOC = 319_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89

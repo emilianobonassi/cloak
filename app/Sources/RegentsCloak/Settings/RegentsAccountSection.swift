@@ -16,7 +16,11 @@ struct RegentsAccountSection: View {
     @State private var notice: String?
 
     private var offline: Bool { settings.offlineSessionEnforced }
-    private var isAllowed: Bool { profile.allowsCloudIntegrations && !offline }
+    private var liveProfile: SecurityProfile { settings.effectiveSecurityProfile }
+    private var isAllowed: Bool { profile.allowsCloudIntegrations && liveProfile.allowsCloudIntegrations && !offline }
+    private var pausedNotice: String {
+        offline ? "Paused while Offline Session is on." : "Paused under \((!liveProfile.allowsCloudIntegrations ? liveProfile : profile).title)."
+    }
 
     private func makeClient() -> RegentsAccountClient? {
         do { return try RegentsAccountClient() }
@@ -84,11 +88,11 @@ struct RegentsAccountSection: View {
             if isAllowed && (status?.connected ?? false) { Task { await refreshTechtreeOrders() } }
         }
         .onChange(of: profile) { _, next in
-            if !next.allowsCloudIntegrations { showingLinkSheet = false; techtreeOrders = [] }
+            if !next.allowsCloudIntegrations { showingLinkSheet = false; techtreeOrders = []; downloadedByOrder = [:] }
             reloadLocalStatus()
         }
         .onChange(of: settings.offlineSessionEnforced) { _, isOffline in
-            if isOffline { showingLinkSheet = false; techtreeOrders = [] }
+            if isOffline { showingLinkSheet = false; techtreeOrders = []; downloadedByOrder = [:] }
             reloadLocalStatus()
         }
         .sheet(isPresented: $showingLinkSheet) {
@@ -106,30 +110,39 @@ struct RegentsAccountSection: View {
     private func reloadLocalStatus() { status = try? RegentsAccountClient().status(in: profile) }
 
     private func refreshAccount() async {
-        guard isAllowed else { notice = "Paused while Offline Session is on."; return }
+        guard isAllowed else { notice = pausedNotice; return }
         guard let client = makeClient() else { return }
         busy = true; defer { busy = false; reloadLocalStatus() }
         do {
             _ = try await client.refreshSummary(profile: profile)
-            techtreeOrders = (try? await client.fetchTechtreeOrders(profile: profile)) ?? techtreeOrders
+            guard isAllowed else { techtreeOrders = []; downloadedByOrder = [:]; notice = pausedNotice; return }
+            let orders = try await client.fetchTechtreeOrders(profile: profile)
+            guard isAllowed else { techtreeOrders = []; downloadedByOrder = [:]; notice = pausedNotice; return }
+            techtreeOrders = orders
             notice = "Updated \(Date.now.formatted(date: .omitted, time: .standard))."
-        } catch { notice = error.localizedDescription }
+        } catch {
+            if isAllowed { notice = error.localizedDescription }
+        }
     }
 
     private func refreshTechtreeOrders() async {
-        guard isAllowed else { notice = "Paused while Offline Session is on."; return }
+        guard isAllowed else { notice = pausedNotice; return }
         guard let client = makeClient() else { return }
-        busy = true; defer { busy = false }
+        busy = true; defer { busy = false; reloadLocalStatus() }
         do {
-            techtreeOrders = try await client.fetchTechtreeOrders(profile: profile)
-            notice = techtreeOrders.isEmpty ? "No Techtree uplift deliveries yet." : "Loaded \(techtreeOrders.count) Techtree order(s)."
-        } catch { notice = error.localizedDescription }
+            let orders = try await client.fetchTechtreeOrders(profile: profile)
+            guard isAllowed else { techtreeOrders = []; downloadedByOrder = [:]; notice = pausedNotice; return }
+            techtreeOrders = orders
+            notice = orders.isEmpty ? "No Techtree uplift deliveries yet." : "Loaded \(orders.count) Techtree order(s)."
+        } catch {
+            if isAllowed { notice = error.localizedDescription }
+        }
     }
 
     private func downloadTechtreePackage(_ order: RegentsTechtreeOrder) async {
-        guard isAllowed else { notice = "Paused while Offline Session is on."; return }
+        guard isAllowed else { notice = pausedNotice; return }
         guard let client = makeClient() else { return }
-        downloadingOrderId = order.id; defer { downloadingOrderId = nil }
+        downloadingOrderId = order.id; defer { downloadingOrderId = nil; reloadLocalStatus() }
         do {
             let saved = try await client.downloadTechtreeOrderPackage(
                 profile: profile,
@@ -137,9 +150,12 @@ struct RegentsAccountSection: View {
                 expectedSha256: order.packageSha256,
                 preferredFilename: order.packageFilename
             )
+            guard isAllowed else { techtreeOrders = []; downloadedByOrder = [:]; notice = pausedNotice; return }
             downloadedByOrder[order.id] = saved
             notice = "Verified and saved \(saved.filename) (SHA-256 \(saved.sha256.prefix(12))…) to Downloads."
-        } catch { notice = error.localizedDescription }
+        } catch {
+            if isAllowed { notice = error.localizedDescription }
+        }
     }
 
     private func disconnectAccount() async {

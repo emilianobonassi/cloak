@@ -1,6 +1,7 @@
 import CloakControl
 import CloakFFI
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -228,27 +229,57 @@ public struct KeychainRegentsAccountStorage: RegentsAccountSessionStorage {
     }
 }
 
+public enum RegentsAccountLimits {
+    public static let maxJSONResponseBytes = 2 * 1024 * 1024
+    public static let maxTechtreePackageBytes = 32 * 1024 * 1024
+}
+
+private func formatByteLimit(_ bytes: Int) -> String {
+    bytes % (1024 * 1024) == 0 ? "\(bytes / (1024 * 1024)) MiB" : "\(bytes) bytes"
+}
+
 public struct RegentsHTTPResponse: Sendable {
     public let statusCode: Int, body: Data, headers: [String: String]
     public init(statusCode: Int, body: Data, headers: [String: String] = [:]) {
-        self.statusCode = statusCode; self.body = body; self.headers = headers
+        self.statusCode = statusCode; self.body = body
+        var normalized: [String: String] = [:]
+        for (k, v) in headers { normalized[k.lowercased()] = v }
+        self.headers = normalized
     }
 }
 
-public protocol RegentsAccountTransport: Sendable { func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse }
+public protocol RegentsAccountTransport: Sendable {
+    func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse
+    func send(_ request: URLRequest, maxResponseBytes: Int) async throws(RegentsAccountError) -> RegentsHTTPResponse
+}
+
+public extension RegentsAccountTransport {
+    func send(_ request: URLRequest, maxResponseBytes: Int) async throws(RegentsAccountError) -> RegentsHTTPResponse {
+        let resp = try await send(request)
+        guard resp.body.count <= maxResponseBytes else {
+            throw .protocolError("response exceeded \(formatByteLimit(maxResponseBytes)) limit")
+        }
+        return resp
+    }
+}
 
 public final class NoRedirectRegentsTransport: RegentsAccountTransport, Sendable {
-    private static let maxResponseBytes = 32 * 1024 * 1024
+    public static let defaultMaxResponseBytes = RegentsAccountLimits.maxJSONResponseBytes
     private let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 20, resourceTimeout: 60) {
         $0.httpCookieAcceptPolicy = .never
     }
     public init() {}
 
     public func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse {
+        try await send(request, maxResponseBytes: Self.defaultMaxResponseBytes)
+    }
+
+    public func send(_ request: URLRequest, maxResponseBytes: Int) async throws(RegentsAccountError) -> RegentsHTTPResponse {
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else { throw RegentsAccountError.protocolError("non-HTTP response") }
-            guard data.count <= Self.maxResponseBytes else { throw RegentsAccountError.protocolError("response exceeded 32 MiB limit") }
+            let (data, http) = try await session.cloakBoundedData(for: request, maxBytes: maxResponseBytes)
+            guard data.count <= maxResponseBytes else {
+                throw RegentsAccountError.protocolError("response exceeded \(formatByteLimit(maxResponseBytes)) limit")
+            }
             var normalizedHeaders: [String: String] = [:]
             for (k, v) in http.allHeaderFields {
                 if let ks = k as? String, let vs = v as? String {
@@ -256,7 +287,15 @@ public final class NoRedirectRegentsTransport: RegentsAccountTransport, Sendable
                 }
             }
             return RegentsHTTPResponse(statusCode: http.statusCode, body: data, headers: normalizedHeaders)
-        } catch let err as RegentsAccountError { throw err } catch { throw .network(error.localizedDescription) }
+        } catch let err as RegentsAccountError {
+            throw err
+        } catch let err as URLError where err.code == .dataLengthExceedsMaximum {
+            throw .protocolError("response exceeded \(formatByteLimit(maxResponseBytes)) limit")
+        } catch let err as URLError where err.code == .badServerResponse {
+            throw .protocolError("non-HTTP response")
+        } catch {
+            throw .network(error.localizedDescription)
+        }
     }
 }
 
@@ -494,9 +533,25 @@ public struct RegentsAccountClient: Sendable {
               safeId.unicodeScalars.allSatisfy({ CharacterSet(charactersIn: "0123456789abcdefABCDEF-").contains($0) })
         else { throw .invalidEndpoint("Invalid Techtree order id.") }
 
+        let expectedSha: String?
+        if let rawExpected = expectedSha256 {
+            guard let parsed = Self.parseSHA256Hex(rawExpected) else {
+                throw .protocolError("Order SHA-256 checksum is missing or malformed; download blocked.")
+            }
+            expectedSha = parsed
+        } else {
+            expectedSha = nil
+        }
+
         let session = try loadActiveSession()
         let path = "api/v1/account/techtree/orders/\(safeId)/package"
-        let resp = try await sendRequest(path: path, method: "GET", bearer: session.deviceSessionToken, accept: "application/gzip, application/octet-stream, */*")
+        let resp = try await sendRequest(
+            path: path,
+            method: "GET",
+            bearer: session.deviceSessionToken,
+            accept: "application/gzip, application/octet-stream, */*",
+            maxResponseBytes: RegentsAccountLimits.maxTechtreePackageBytes
+        )
         if resp.statusCode == 401 || resp.statusCode == 403 {
             clearSessionIfMatches(session.deviceSessionToken)
             throw .challengeRejected("Regents session was revoked; local session cleared.")
@@ -504,13 +559,16 @@ public struct RegentsAccountClient: Sendable {
         if resp.statusCode == 409 { throw .protocolError("This Techtree order package is not delivered yet.") }
         guard (200..<300).contains(resp.statusCode) else { throw .network("Techtree package download returned HTTP \(resp.statusCode).") }
 
+        guard let rawHeaderSha = resp.headers["x-package-sha256"],
+              let headerSha = Self.parseSHA256Hex(rawHeaderSha)
+        else {
+            throw .protocolError("Downloaded Techtree package is missing a valid X-Package-SHA256 checksum header.")
+        }
         let computedSha = SHA256.hash(data: resp.body).map { String(format: "%02x", $0) }.joined()
-        if let headerSha = resp.headers["x-package-sha256"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           !headerSha.isEmpty, headerSha != computedSha {
+        guard computedSha == headerSha else {
             throw .protocolError("Downloaded Techtree package failed X-Package-SHA256 verification.")
         }
-        if let expected = expectedSha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           !expected.isEmpty, expected != computedSha {
+        if let expectedSha, expectedSha != headerSha || expectedSha != computedSha {
             throw .protocolError("Downloaded Techtree package SHA-256 did not match order digest.")
         }
 
@@ -521,15 +579,18 @@ public struct RegentsAccountClient: Sendable {
         }
         let filename = Self.sanitizePackageFilename(preferredFilename ?? headerFilename, orderId: safeId)
         let dir = destinationDirectory ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let dest = Self.nonCollidingURL(in: dir, filename: filename)
-            try resp.body.write(to: dest, options: .atomic)
-            return RegentsTechtreeDownloadResult(orderId: safeId, savedURL: dest, filename: dest.lastPathComponent, sha256: computedSha, sizeBytes: resp.body.count)
-        } catch {
-            throw .storage("Could not save downloaded package: \(error.localizedDescription)")
-        }
+        let dest = try Self.saveVerifiedPackageAtomically(data: resp.body, in: dir, filename: filename)
+        return RegentsTechtreeDownloadResult(orderId: safeId, savedURL: dest, filename: dest.lastPathComponent, sha256: computedSha, sizeBytes: resp.body.count)
     }
+
+    private static func parseSHA256Hex(_ raw: String) -> String? {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.utf8.count == 64,
+              normalized.utf8.allSatisfy({ (0x30...0x39).contains($0) || (0x61...0x66).contains($0) })
+        else { return nil }
+        return normalized
+    }
+
     private static func sanitizePackageFilename(_ raw: String?, orderId: String) -> String {
         let last = raw?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
@@ -539,15 +600,103 @@ public struct RegentsAccountClient: Sendable {
         if !cleaned.hasSuffix(".tar.gz") { cleaned += ".tar.gz" }
         return cleaned
     }
-    private static func nonCollidingURL(in dir: URL, filename: String) -> URL {
+
+    private static func pathIsOccupied(_ url: URL) -> Bool {
+        var st = stat()
+        if lstat(url.path, &st) == 0 { return true }
+        return errno != ENOENT
+    }
+
+    static func nonCollidingURL(in dir: URL, filename: String) -> URL {
         let first = dir.appendingPathComponent(filename)
-        if !FileManager.default.fileExists(atPath: first.path) { return first }
+        if !pathIsOccupied(first) { return first }
         let stem = filename.hasSuffix(".tar.gz") ? String(filename.dropLast(7)) : filename
         for idx in 2...999 {
             let next = dir.appendingPathComponent("\(stem)-\(idx).tar.gz")
-            if !FileManager.default.fileExists(atPath: next.path) { return next }
+            if !pathIsOccupied(next) { return next }
         }
-        return dir.appendingPathComponent("\(stem)-\(Int(Date().timeIntervalSince1970)).tar.gz")
+        let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+        return dir.appendingPathComponent("\(stem)-\(suffix).tar.gz")
+    }
+
+    private static func saveVerifiedPackageAtomically(data: Data, in dir: URL, filename: String) throws(RegentsAccountError) -> URL {
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            throw .storage("Could not prepare download folder: \(error.localizedDescription)")
+        }
+
+        var tmpURL: URL?
+        var fd: Int32 = -1
+        for _ in 0..<16 {
+            let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            let candidate = dir.appendingPathComponent(".\(filename).\(suffix).tmp")
+            let opened = Darwin.open(candidate.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+            if opened >= 0 {
+                tmpURL = candidate
+                fd = opened
+                break
+            }
+            if errno == EEXIST { continue }
+            throw .storage("Could not create temporary package file: \(String(cString: strerror(errno)))")
+        }
+        guard let tempPath = tmpURL, fd >= 0 else {
+            throw .storage("Could not allocate a unique temporary package file.")
+        }
+
+        var keepTemp = false
+        defer { if !keepTemp { _ = Darwin.unlink(tempPath.path) } }
+
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        let writeErr: Int32? = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return nil }
+            var offset = 0
+            while offset < rawBuf.count {
+                let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return errno
+                }
+                offset += written
+            }
+            return nil
+        }
+        let syncErr: Int32? = writeErr == nil && Darwin.fsync(fd) != 0 ? errno : nil
+        let closeErr: Int32? = Darwin.close(fd) != 0 ? errno : nil
+        if let err = writeErr ?? syncErr ?? closeErr {
+            throw .storage("Could not write downloaded package: \(String(cString: strerror(err)))")
+        }
+
+        let stem = filename.hasSuffix(".tar.gz") ? String(filename.dropLast(7)) : filename
+        var candidates: [URL] = [dir.appendingPathComponent(filename)]
+        candidates.reserveCapacity(1015)
+        for idx in 2...999 {
+            candidates.append(dir.appendingPathComponent("\(stem)-\(idx).tar.gz"))
+        }
+        for _ in 0..<16 {
+            let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
+            candidates.append(dir.appendingPathComponent("\(stem)-\(suffix).tar.gz"))
+        }
+
+        for candidate in candidates {
+            if pathIsOccupied(candidate) { continue }
+            if Darwin.link(tempPath.path, candidate.path) == 0 {
+                return candidate
+            }
+            let linkErr = errno
+            if linkErr == EEXIST { continue }
+            if linkErr == ENOTSUP || linkErr == EOPNOTSUPP || linkErr == EXDEV || linkErr == ENOSYS {
+                if pathIsOccupied(candidate) { continue }
+                if Darwin.renamex_np(tempPath.path, candidate.path, UInt32(RENAME_EXCL)) == 0 {
+                    keepTemp = true
+                    return candidate
+                }
+                if errno == EEXIST { continue }
+                throw .storage("Could not place downloaded package: \(String(cString: strerror(errno)))")
+            }
+            throw .storage("Could not save downloaded package: \(String(cString: strerror(linkErr)))")
+        }
+        throw .storage("Could not allocate a unique filename for downloaded Techtree package.")
     }
     @discardableResult
     public func disconnect(profile: SecurityProfile) async throws(RegentsAccountError) -> Bool {
@@ -559,13 +708,22 @@ public struct RegentsAccountClient: Sendable {
         return (try? await transport.send(req)).map { (200..<300).contains($0.statusCode) } ?? false
     }
 
-    private func sendRequest(path: String, method: String, bearer: String? = nil, bodyData: Data? = nil, accept: String? = nil) async throws(RegentsAccountError) -> RegentsHTTPResponse {
+    private func sendRequest(
+        path: String,
+        method: String,
+        bearer: String? = nil,
+        bodyData: Data? = nil,
+        accept: String? = nil,
+        maxResponseBytes: Int = NoRedirectRegentsTransport.defaultMaxResponseBytes
+    ) async throws(RegentsAccountError) -> RegentsHTTPResponse {
         let endpoint = apiBase.appending(path: path); try Self.validateURL(endpoint, allowLoopbackHTTP: allowLoopbackHTTPForTests)
         var req = URLRequest(url: endpoint); req.httpMethod = method
         if let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
         if let accept { req.setValue(accept, forHTTPHeaderField: "Accept") }
         if let bodyData { req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = bodyData }
-        let resp = try await transport.send(req); if (300..<400).contains(resp.statusCode) { throw .httpsRequired }; return resp
+        let resp = try await transport.send(req, maxResponseBytes: maxResponseBytes)
+        if (300..<400).contains(resp.statusCode) { throw .httpsRequired }
+        return resp
     }
 
     private func encodeJSON<T: Encodable>(_ value: T, error message: String) throws(RegentsAccountError) -> Data { do { return try JSONEncoder().encode(value) } catch { throw .protocolError(message) } }

@@ -1,5 +1,6 @@
 @testable import CloakChat
 import CryptoKit
+import Darwin
 import Foundation
 import Testing
 private final class InMemoryRegentsStorage: RegentsAccountSessionStorage, @unchecked Sendable {
@@ -31,9 +32,15 @@ private actor MockRegentsTransport: RegentsAccountTransport {
     var overrideQRUrl: String?
     var pollHTTPStatusOverride: Int?
     var onSummary: (@Sendable () -> Void)?
+    var oversizedDirectory = false
+    var largePackageBytes: Int?
     func setApproved(_ value: Bool) { approved = value }
     func configure(qrUrl: String? = nil, pollStatus: Int? = nil, onSummary: (@Sendable () -> Void)? = nil) {
         overrideQRUrl = qrUrl; pollHTTPStatusOverride = pollStatus; self.onSummary = onSummary
+    }
+    func configureLimits(oversizedDirectory: Bool = false, largePackageBytes: Int? = nil) {
+        self.oversizedDirectory = oversizedDirectory
+        self.largePackageBytes = largePackageBytes
     }
     func send(_ request: URLRequest) async throws(RegentsAccountError) -> RegentsHTTPResponse {
         requestCount += 1
@@ -123,6 +130,9 @@ private actor MockRegentsTransport: RegentsAccountTransport {
             return RegentsHTTPResponse(statusCode: 200, body: Data("{\"ok\":true}".utf8))
         }
         if path.hasSuffix("/cloak/directory") {
+            if oversizedDirectory {
+                return RegentsHTTPResponse(statusCode: 200, body: Data(repeating: 0x20, count: 2 * 1024 * 1024 + 1))
+            }
             return RegentsHTTPResponse(statusCode: 200, body: Data(#"{"privyUserId":"did:privy:swift001","desktopActiveAtKeyboard":true,"cloakDesktops":[{"deviceId":"dev_mac_swift","platform":"macos","label":"MacBook Pro","boxPubKeyB64Url":"mockBox","tailscaleOrigin":"https://mbp.tailnet.ts.net:8443","fingerprint":"0123456789abcdef","activeAtKeyboard":true,"lastSeenAtUnix":2000000100}],"cloudSprites":[{"id":7,"spriteName":"dev-sprite","url":"https://dev.sprites.dev","status":"stopped","observedAt":"2026-12-09T14:00:00Z","wakeOnOpenOnly":true}],"siwaAgents":[{"id":"agt_1","name":"Hermes","harness":"hermes","wallet":"0x2222222222222222222222222222222222222222","lastContactAt":null}]}"#.utf8))
         }
         if path.hasSuffix("/cloak/inbox") {
@@ -152,6 +162,25 @@ private actor MockRegentsTransport: RegentsAccountTransport {
                 statusCode: 200,
                 body: Data("tampered-swift-package".utf8),
                 headers: ["x-package-sha256": String(repeating: "0", count: 64)]
+            )
+        }
+        if path.hasSuffix("/account/techtree/orders/33333333-3333-4333-8333-333333333333/package") {
+            return RegentsHTTPResponse(statusCode: 200, body: Data("missing-header-swift-package".utf8))
+        }
+        if path.hasSuffix("/account/techtree/orders/44444444-4444-4444-8444-444444444444/package") {
+            return RegentsHTTPResponse(
+                statusCode: 200,
+                body: Data("malformed-header-swift-package".utf8),
+                headers: ["x-package-sha256": "not-64-hex-chars"]
+            )
+        }
+        if path.hasSuffix("/account/techtree/orders/55555555-5555-4555-8555-555555555555/package") {
+            let payload = Data(repeating: 0x41, count: largePackageBytes ?? (3 * 1024 * 1024))
+            let sha = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            return RegentsHTTPResponse(
+                statusCode: 200,
+                body: payload,
+                headers: ["x-package-sha256": sha]
             )
         }
         return RegentsHTTPResponse(statusCode: 404, body: Data("{}".utf8))
@@ -339,5 +368,104 @@ struct RegentsAccountTests {
             Issue.record("Expected SHA-256 mismatch error")
         } catch RegentsAccountError.protocolError {}
         #expect(!FileManager.default.fileExists(atPath: badDir.path))
+
+        // Missing or malformed X-Package-SHA256 must be rejected (even with expectedSha256 == nil) with zero files written.
+        for badOrderId in [
+            "33333333-3333-4333-8333-333333333333",
+            "44444444-4444-4444-8444-444444444444",
+        ] {
+            do {
+                _ = try await client.downloadTechtreeOrderPackage(
+                    profile: .privateCloud,
+                    orderId: badOrderId,
+                    expectedSha256: nil,
+                    destinationDirectory: badDir
+                )
+                Issue.record("Expected protocolError for missing/malformed X-Package-SHA256 on \(badOrderId)")
+            } catch RegentsAccountError.protocolError {}
+            #expect(!FileManager.default.fileExists(atPath: badDir.path))
+        }
+
+        // Malformed or mismatched expectedSha256 must also reject with zero files written.
+        for badExpected in ["", "not-hex", String(repeating: "f", count: 64)] {
+            do {
+                _ = try await client.downloadTechtreeOrderPackage(
+                    profile: .privateCloud,
+                    orderId: orders[0].id,
+                    expectedSha256: badExpected,
+                    destinationDirectory: badDir
+                )
+                Issue.record("Expected protocolError for bad expectedSha256 \(badExpected)")
+            } catch RegentsAccountError.protocolError {}
+            #expect(!FileManager.default.fileExists(atPath: badDir.path))
+        }
+
+        // Dangling symlinks must be treated as occupied (never clobbered), and saved packages use 0o600 permissions.
+        let symDir = tmpDir.appendingPathComponent("sym", isDirectory: true)
+        try FileManager.default.createDirectory(at: symDir, withIntermediateDirectories: true)
+        let danglingTarget = symDir.appendingPathComponent("nonexistent-victim")
+        let occupiedLink = symDir.appendingPathComponent("base-x402-skill.tar.gz")
+        try FileManager.default.createSymbolicLink(at: occupiedLink, withDestinationURL: danglingTarget)
+        #expect(RegentsAccountClient.nonCollidingURL(in: symDir, filename: "base-x402-skill.tar.gz").lastPathComponent == "base-x402-skill-2.tar.gz")
+
+        let symSaved = try await client.downloadTechtreeOrderPackage(
+            profile: .privateCloud,
+            orderId: orders[0].id,
+            expectedSha256: orders[0].packageSha256,
+            preferredFilename: "base-x402-skill.tar.gz",
+            destinationDirectory: symDir
+        )
+        #expect(symSaved.filename == "base-x402-skill-2.tar.gz")
+        var linkStat = stat()
+        #expect(lstat(occupiedLink.path, &linkStat) == 0 && (linkStat.st_mode & S_IFMT) == S_IFLNK)
+        #expect(!FileManager.default.fileExists(atPath: danglingTarget.path))
+        var fileStat = stat()
+        #expect(lstat(symSaved.savedURL.path, &fileStat) == 0 && (fileStat.st_mode & 0o777) == 0o600)
+        let symDirEntries = try FileManager.default.contentsOfDirectory(atPath: symDir.path)
+        #expect(symDirEntries.allSatisfy { !$0.hasSuffix(".tmp") })
+    }
+
+    @Test("Preserves 2 MiB JSON response cap while allowing up to 32 MiB for Techtree package downloads")
+    func enforcesSeparateJSONAndPackageResponseLimits() async throws {
+        #expect(NoRedirectRegentsTransport.defaultMaxResponseBytes == 2 * 1024 * 1024)
+        #expect(RegentsAccountLimits.maxJSONResponseBytes == 2 * 1024 * 1024)
+        #expect(RegentsAccountLimits.maxTechtreePackageBytes == 32 * 1024 * 1024)
+
+        let storage = InMemoryRegentsStorage(), transport = MockRegentsTransport()
+        let client = try RegentsAccountClient(storage: storage, transport: transport, nowUnix: { 2_000_000_000 })
+        let pending = try await client.startDeviceLink(profile: .privateCloud, deviceLabel: "MacBook Pro", cloakVersion: "0.11.1")
+        await transport.setApproved(true)
+        _ = try await client.pollDeviceLink(profile: .privateCloud, pending: pending)
+
+        // JSON API endpoint exceeding 2 MiB must be rejected.
+        await transport.configureLimits(oversizedDirectory: true)
+        do {
+            _ = try await client.fetchDirectory(profile: .privateCloud)
+            Issue.record("Expected protocolError when JSON response exceeds 2 MiB")
+        } catch RegentsAccountError.protocolError {}
+
+        // Techtree package download > 2 MiB (e.g. 3 MiB) must succeed within the 32 MiB package cap.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("cloak-techtree-cap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        await transport.configureLimits(oversizedDirectory: false, largePackageBytes: 3 * 1024 * 1024)
+        let saved = try await client.downloadTechtreeOrderPackage(
+            profile: .privateCloud,
+            orderId: "55555555-5555-4555-8555-555555555555",
+            destinationDirectory: tmpDir
+        )
+        #expect(saved.sizeBytes == 3 * 1024 * 1024)
+
+        // Techtree package download exceeding 32 MiB must be rejected without writing to disk.
+        let overDir = tmpDir.appendingPathComponent("over", isDirectory: true)
+        await transport.configureLimits(oversizedDirectory: false, largePackageBytes: 32 * 1024 * 1024 + 1)
+        do {
+            _ = try await client.downloadTechtreeOrderPackage(
+                profile: .privateCloud,
+                orderId: "55555555-5555-4555-8555-555555555555",
+                destinationDirectory: overDir
+            )
+            Issue.record("Expected protocolError when package exceeds 32 MiB")
+        } catch RegentsAccountError.protocolError {}
+        #expect(!FileManager.default.fileExists(atPath: overDir.path))
     }
 }
