@@ -35,15 +35,14 @@ ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REV = "100896de"
 BASELINE_TOTAL_LOC = 375_162
 BASELINE_PROD_LOC = 324_016
-# Cycle 5 origin/beta assembly: 12 Watchdog-passed feature lanes per Sean's owner
-# authorization; origin/main remains 319,000. Covers Cloud /break-ui, dev-gated
-# Zama v1, Arkhai SCM 3B/4A/4B, Darkbloom 10x Console, Pearl B9-B11, NEAR E2EE v4,
-# Yukon Phase 2-3, Tacit/STARFISH V2/PQAI, POIDH 10x, IMD Paid Core & Flow PR4/5,
-# Bio/Molecule/Notebooks, and dev-gated SEAL Phase 3 (+~2,200 working headroom
-# above 364,759 prod LOC). Zero LOC gaming / line compression is enforced; tests,
-# formal specs, and Dev harnesses remain uncapped; MIN_TLA_MODELS/MIN_TLA_CONFIGS
-# remain strict.
-MAX_PROD_LOC = 367_000
+# Cycle 5.1 runway per Sean's owner authorization: 400,000 prod LOC ceiling so
+# Watchdog-passed feature lanes merge cleanly without artificial batching stalls.
+# Discipline remains strict: be sparing, functional, and smart about LOC (reuse
+# shared helpers, delete superseded code, avoid speculative scaffolding) while
+# zero LOC gaming / line compression is enforced by scripts/check_cloak_guards.py.
+# Tests, formal specs, and Dev harnesses remain uncapped; MIN_TLA_MODELS and
+# MIN_TLA_CONFIGS remain strict.
+MAX_PROD_LOC = 400_000
 
 MIN_TLA_MODELS = 19
 MIN_TLA_CONFIGS = 89

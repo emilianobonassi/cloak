@@ -54,6 +54,12 @@ fn seal_dispatch_available_in_prod_with_mainnet_locked_and_aztec_excluded() {
     assert_eq!(mainnet["ok"], false, "{mainnet}");
     assert_eq!(mainnet["error"]["code"], "seal_mainnet_blocked");
 
+    let tmp = std::env::temp_dir();
+    let cfg_path = tmp.join("seal-config.json");
+    let db_path = tmp.join("seal-wallet.json");
+    let key_file = tmp.join("seal.key");
+    let work_dir = tmp.join("seal-work");
+
     // LocalOnly fail-closed on command planning
     let local_blocked = invoke(
         "seal.plan_command",
@@ -63,10 +69,10 @@ fn seal_dispatch_available_in_prod_with_mainnet_locked_and_aztec_excluded() {
             "offlineSessionEnforced": false,
             "torSocksProxy": "socks5h://127.0.0.1:9050",
             "rpcUrl": "https://ethereum-sepolia-rpc.publicnode.com",
-            "configPath": "/tmp/seal-config.json",
-            "dbPath": "/tmp/seal-wallet.json",
-            "keyFile": "/tmp/seal.key",
-            "workDir": "/tmp/seal-work"
+            "configPath": cfg_path,
+            "dbPath": db_path,
+            "keyFile": key_file,
+            "workDir": work_dir
         }),
     );
     assert_eq!(local_blocked["ok"], false, "{local_blocked}");
@@ -87,10 +93,10 @@ fn seal_dispatch_available_in_prod_with_mainnet_locked_and_aztec_excluded() {
             "offlineSessionEnforced": false,
             "torSocksProxy": null,
             "rpcUrl": "https://ethereum-sepolia-rpc.publicnode.com",
-            "configPath": "/tmp/seal-config.json",
-            "dbPath": "/tmp/seal-wallet.json",
-            "keyFile": "/tmp/seal.key",
-            "workDir": "/tmp/seal-work"
+            "configPath": cfg_path,
+            "dbPath": db_path,
+            "keyFile": key_file,
+            "workDir": work_dir
         }),
     );
     assert_eq!(missing_tor["ok"], false, "{missing_tor}");
@@ -111,10 +117,10 @@ fn seal_dispatch_available_in_prod_with_mainnet_locked_and_aztec_excluded() {
             "offlineSessionEnforced": false,
             "torSocksProxy": "socks5h://127.0.0.1:9050",
             "rpcUrl": "https://ethereum-sepolia-rpc.publicnode.com",
-            "configPath": "/tmp/seal-config.json",
-            "dbPath": "/tmp/seal-wallet.json",
-            "keyFile": "/tmp/seal.key",
-            "workDir": "/tmp/seal-work"
+            "configPath": cfg_path,
+            "dbPath": db_path,
+            "keyFile": key_file,
+            "workDir": work_dir
         }),
     );
     assert_eq!(overridden["ok"], false, "{overridden}");

@@ -684,8 +684,10 @@ pub fn validate_seal_address(raw: &str) -> Result<SealAddressSummary, SealError>
 
     let pk_bytes = &bytes[1..33];
     let non_canonical_pk = pk_bytes
-        .chunks_exact(4)
-        .any(|l| u32::from_be_bytes([l[0], l[1], l[2], l[3]]) >= 0x7f00_0001);
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|l| u32::from_be_bytes(*l) >= 0x7f00_0001);
     ensure(
         !non_canonical_pk,
         "seal_address_field",
@@ -834,11 +836,11 @@ pub fn parse_balance_envelope(raw_stdout: &str) -> Result<SealBalanceSnapshot, S
     })
 }
 
-fn validate_seatbelt_literal(raw: &str) -> Result<(), SealError> {
+fn validate_path_chars(raw: &str, allow_backslash: bool) -> Result<(), SealError> {
+    let has_bad = raw.contains(['\0', '\n', '\r', '"', '(', ')', ';'])
+        || (!allow_backslash && raw.contains('\\'));
     ensure(
-        !raw.is_empty()
-            && !has_forbidden_control_or_bidi(raw)
-            && !raw.contains(['\0', '\n', '\r', '"', '\\', '(', ')', ';']),
+        !raw.is_empty() && !has_forbidden_control_or_bidi(raw) && !has_bad,
         "seal_unsafe_path",
         "Path contains disallowed Seatbelt metacharacters.",
     )
@@ -851,7 +853,7 @@ pub(crate) fn validate_safe_path(raw: &str, check_symlinks: bool) -> Result<Stri
         "seal_unsafe_path",
         "Path must not start with '-'.",
     )?;
-    validate_seatbelt_literal(trimmed)?;
+    validate_path_chars(trimmed, cfg!(windows))?;
     let path = Path::new(trimmed);
     ensure(
         path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir)),
@@ -915,7 +917,7 @@ pub(crate) fn canonicalize_seatbelt_path(raw: &str) -> Result<String, SealError>
         }
         out.unwrap_or_else(|| PathBuf::from(raw).to_string_lossy().into_owned())
     };
-    validate_seatbelt_literal(&resolved)?;
+    validate_path_chars(&resolved, false)?;
     Ok(resolved)
 }
 
@@ -1041,13 +1043,19 @@ pub fn build_cli_invocation(
     let db = validate_safe_path(db_path, true)?;
     let kf = validate_safe_path(key_file, true)?;
     let is_local_export = matches!(action, SealAction::AccountExport { .. });
-    let (tor_env, sbpl) = if is_local_export {
+    let tor_env = if is_local_export {
         let _ = validate_endpoint_url(rpc_url, false)?;
-        (String::new(), build_offline_seatbelt_profile(work_dir)?)
+        String::new()
     } else {
-        let (tor, _) = enforce_network_policy(profile, offline, tor_socks_proxy, rpc_url)?;
-        let sbpl = build_seatbelt_profile(work_dir, &tor)?;
-        (tor, sbpl)
+        enforce_network_policy(profile, offline, tor_socks_proxy, rpc_url)?.0
+    };
+    let sbpl = if cfg!(windows) {
+        validate_safe_path(work_dir, true)?;
+        String::new()
+    } else if is_local_export {
+        build_offline_seatbelt_profile(work_dir)?
+    } else {
+        build_seatbelt_profile(work_dir, &tor_env)?
     };
 
     let mut argv = vec![
@@ -1068,6 +1076,13 @@ pub fn build_cli_invocation(
             !cond || touch_id_confirmed,
             "seal_touch_id_required",
             format!("Touch ID approval is required before {what}."),
+        )
+    };
+    let req_min = |cond: bool, val: &Option<String>, field: &str| {
+        ensure(
+            !cond || val.is_some(),
+            "seal_min_required",
+            format!("Run a dry-run quote first and pass {field} when executing."),
         )
     };
     let push_opt = |av: &mut Vec<String>,
@@ -1137,11 +1152,7 @@ pub fn build_cli_invocation(
             execute,
         } => {
             tid(*execute, "executing a deposit")?;
-            ensure(
-                !*execute || min_shares.is_some(),
-                "seal_min_required",
-                "Run a dry-run deposit quote first and pass minShares when executing.",
-            )?;
+            req_min(*execute, min_shares, "minShares")?;
             (req_tid, on_chain) = (*execute, *execute);
             argv.extend([
                 "deposit".into(),
@@ -1161,11 +1172,7 @@ pub fn build_cli_invocation(
             execute,
         } => {
             tid(*execute, "executing a withdrawal")?;
-            ensure(
-                !*execute || min_assets.is_some(),
-                "seal_min_required",
-                "Run a dry-run withdrawal quote first and pass minAssets when executing.",
-            )?;
+            req_min(*execute, min_assets, "minAssets")?;
             (req_tid, on_chain) = (*execute, *execute);
             argv.extend([
                 "withdraw".into(),
@@ -1189,11 +1196,7 @@ pub fn build_cli_invocation(
             execute,
         } => {
             tid(*execute, "converting to/from Aave V3")?;
-            ensure(
-                !*execute || min_shares.is_some(),
-                "seal_min_required",
-                "Run a dry-run conversion quote first and pass minShares when executing.",
-            )?;
+            req_min(*execute, min_shares, "minShares")?;
             (req_tid, on_chain) = (*execute, *execute);
             argv.extend([
                 "convert".into(),

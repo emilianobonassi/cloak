@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -25,9 +26,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, oneshot, watch};
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "macos")]
+use crate::seal::MAX_CLI_OUTPUT_BYTES;
 use crate::seal::{
-    MAX_BACKUP_BYTES, MAX_CLI_OUTPUT_BYTES, SealAction, SealBackupReceipt, SealBalanceSnapshot,
-    SealError, SealProverMemoryStatus, build_cli_invocation, build_loopback_rpc_seatbelt_profile,
+    MAX_BACKUP_BYTES, SealAction, SealBackupReceipt, SealBalanceSnapshot, SealError,
+    SealProverMemoryStatus, build_cli_invocation, build_loopback_rpc_seatbelt_profile,
     canonical_sepolia_config_json, canonicalize_seatbelt_path, check_prover_memory_with_reserved,
     ensure, err, parse_balance_envelope, parse_cli_envelope, redact_seal_secrets,
     reject_http_redirect_status, validate_encrypted_backup_bytes, validate_safe_path,
@@ -41,6 +44,7 @@ pub const MAX_SEAL_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_RPC_HEADER_BYTES: usize = 16 * 1024;
 const MAX_RPC_REQUEST_BYTES: usize = 1_048_576;
 const MAX_RPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
 const MAX_STDERR_BYTES: usize = 65_536;
 const ALLOWED_RPC_METHODS: &[&str] = &[
     "eth_chainId",
@@ -260,6 +264,13 @@ fn map_err<E: std::fmt::Display>(
     move |e| SealError::new(code, format!("{ctx}: {e}"))
 }
 
+fn seal_cancelled() -> SealError {
+    SealError::new(
+        "seal_cancelled",
+        "SEAL worker stopped because security policy changed or Private Funds closed.",
+    )
+}
+
 fn open_nofollow(path: &str, dir: bool) -> Result<File, SealError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
@@ -268,6 +279,7 @@ fn open_nofollow(path: &str, dir: bool) -> Result<File, SealError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | if dir { libc::O_DIRECTORY } else { 0 });
     }
+    let _ = dir;
     opts.open(path)
         .map_err(map_err("seal_io_error", "Cannot open path safely"))
 }
@@ -334,7 +346,12 @@ pub fn prepare_owner_only_dir(path: &Path) -> Result<PathBuf, SealError> {
                 .map_err(map_err("seal_unsafe_path", "fchmod 0700 failed"))?;
         }
     }
-    Ok(PathBuf::from(canonicalize_seatbelt_path(&clean)?))
+    let _ = existed;
+    if cfg!(windows) {
+        Ok(fs::canonicalize(&dir).unwrap_or(dir))
+    } else {
+        Ok(PathBuf::from(canonicalize_seatbelt_path(&clean)?))
+    }
 }
 
 fn read_regular_file_nofollow_with_mode(
@@ -906,6 +923,7 @@ async fn handle_rpc_conn(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 async fn read_bounded_pipe<R: tokio::io::AsyncRead + Unpin>(
     mut r: R,
     max_bytes: usize,
@@ -929,19 +947,11 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     let (_cancel_guard, mut cancel_rx) = register_exec_cancel(&work_dir, !is_offline_export);
     let dir_lock = work_dir_mutex(&work_dir);
     let _db_guard = tokio::select! {
-        _ = cancel_rx.changed() => {
-            return err(
-                "seal_cancelled",
-                "SEAL worker stopped because security policy changed or Private Funds closed.",
-            );
-        }
+        _ = cancel_rx.changed() => return Err(seal_cancelled()),
         guard = dir_lock.lock() => guard,
     };
     if *cancel_rx.borrow() {
-        return err(
-            "seal_cancelled",
-            "SEAL worker stopped because security policy changed or Private Funds closed.",
-        );
+        return Err(seal_cancelled());
     }
 
     let state_dir = prepare_owner_only_dir(&work_dir.join("state"))?;
@@ -1140,7 +1150,11 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     {
         invocation.argv[idx + 1] = bridge.url();
     }
-    let sbpl = build_loopback_rpc_seatbelt_profile(&state_dir.to_string_lossy(), bridge.port)?;
+    let sbpl = if cfg!(target_os = "macos") {
+        build_loopback_rpc_seatbelt_profile(&state_dir.to_string_lossy(), bridge.port)?
+    } else {
+        String::new()
+    };
     let proc_res = run_sandboxed_process(
         &staged_bin_path,
         &invocation.argv,
@@ -1277,6 +1291,20 @@ impl Drop for ProcessGroupGuard {
 }
 
 #[cfg(target_os = "macos")]
+async fn kill_worker(
+    out_abort: &tokio::task::AbortHandle,
+    err_abort: &tokio::task::AbortHandle,
+    pg_guard: &mut ProcessGroupGuard,
+    child: &mut tokio::process::Child,
+) {
+    out_abort.abort();
+    err_abort.abort();
+    pg_guard.kill_now();
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+#[cfg(target_os = "macos")]
 async fn run_sandboxed_process(
     binary: &Path,
     argv: &[String],
@@ -1286,10 +1314,7 @@ async fn run_sandboxed_process(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), SealError> {
     if *cancel_rx.borrow() {
-        return err(
-            "seal_cancelled",
-            "SEAL worker stopped because security policy changed or Private Funds closed.",
-        );
+        return Err(seal_cancelled());
     }
     let mut child = tokio::process::Command::new("/usr/bin/sandbox-exec")
         .arg("-p")
@@ -1339,51 +1364,33 @@ async fn run_sandboxed_process(
     });
     let (out_abort, err_abort) = (out_task.abort_handle(), err_task.abort_handle());
     if *cancel_rx.borrow() {
-        out_abort.abort();
-        err_abort.abort();
-        pg_guard.kill_now();
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return err(
-            "seal_cancelled",
-            "SEAL worker stopped because security policy changed or Private Funds closed.",
-        );
+        kill_worker(&out_abort, &err_abort, &mut pg_guard, &mut child).await;
+        return Err(seal_cancelled());
     }
+    let wait_err = |e: std::io::Error| {
+        SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
+    };
     let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let (status, stdout_bytes) = tokio::select! {
             _ = cancel_rx.changed() => {
-                out_abort.abort();
-                err_abort.abort();
-                pg_guard.kill_now();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return err(
-                    "seal_cancelled",
-                    "SEAL worker stopped because security policy changed or Private Funds closed.",
-                );
+                kill_worker(&out_abort, &err_abort, &mut pg_guard, &mut child).await;
+                return Err(seal_cancelled());
             }
             out = &mut out_task => {
                 let Ok(bytes) = out.unwrap_or(Ok(Vec::new())) else {
-                    err_abort.abort();
-                    pg_guard.kill_now();
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    kill_worker(&out_abort, &err_abort, &mut pg_guard, &mut child).await;
                     return err(
                         "seal_output_too_large",
                         "SEAL worker output exceeded 1 MiB safety limit.",
                     );
                 };
-                let status = child.wait().await.map_err(|e| {
-                    SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
-                })?;
+                let status = child.wait().await.map_err(wait_err)?;
                 // Reap any orphaned grandchildren that could keep pipes open past worker exit.
                 pg_guard.kill_now();
                 (status, bytes)
             }
             status_res = child.wait() => {
-                let status = status_res.map_err(|e| {
-                    SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
-                })?;
+                let status = status_res.map_err(wait_err)?;
                 // Worker exited while stdout may still be held open by an orphaned grandchild.
                 pg_guard.kill_now();
                 let bytes = match tokio::time::timeout(Duration::from_secs(2), out_task).await {
@@ -1416,11 +1423,7 @@ async fn run_sandboxed_process(
     match wait_res {
         Ok(res) => res,
         Err(_) => {
-            out_abort.abort();
-            err_abort.abort();
-            pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_worker(&out_abort, &err_abort, &mut pg_guard, &mut child).await;
             err(
                 "seal_worker_timeout",
                 "SEAL worker timed out and was stopped.",
