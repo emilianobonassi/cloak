@@ -187,7 +187,8 @@ public struct ColonyExternalAppStatus: Equatable, Sendable {
     public var collisionNotice: String? {
         guard isRunning else { return nil }
         let names = matchedProcesses.isEmpty ? "AntseedColony.app" : matchedProcesses.joined(separator: ", ")
-        return "External Colony worker detected (\(names)). Quit it from the menu bar before starting Cloak’s built-in worker so both do not drop in and out of the pool or collide on unified memory."
+        return "External Colony worker detected (\(names)). Quit it from the menu bar before starting Cloak’s built-in "
+            + "worker so both do not drop in and out of the pool or collide on unified memory."
     }
 }
 
@@ -212,7 +213,8 @@ public struct ColonyNetworkConflictStatus: Equatable, Sendable {
             parts.append(ifaces)
         }
         if systemProxyEnabled { parts.append("system HTTP/SOCKS proxy") }
-        return "Active \(parts.joined(separator: " and ")) detected. If connecting to the pool stalls, pause VPN, proxy, or firewall apps and retry."
+        return "Active \(parts.joined(separator: " and ")) detected. If connecting to the pool stalls, "
+            + "pause VPN, proxy, or firewall apps and retry."
     }
 }
 
@@ -383,9 +385,16 @@ public enum ColonyEnvironmentDiagnostics {
         if let leaseBytes = worker.activeLeaseBytes {
             lines.append("Active MemoryGovernor lease: \(ColonyMemorySizing.formattedGiB(leaseBytes))")
         }
-        lines.append("External Colony app running: \(worker.externalColony.isRunning ? "YES (\(worker.externalColony.matchedProcesses.joined(separator: ", ")))" : "no")")
+        let extSummary = worker.externalColony.isRunning
+            ? "YES (\(worker.externalColony.matchedProcesses.joined(separator: ", ")))"
+            : "no"
+        lines.append("External Colony app running: \(extSummary)")
         lines.append("VPN/Proxy conflict hint: \(worker.networkConflicts.diagnosticHint ?? "none detected")")
-        lines.append("Host conditions: battery=\(worker.hostConditions.onBattery), lowPower=\(worker.hostConditions.lowPowerMode), thermalHigh=\(worker.hostConditions.thermalSeriousOrCritical), ramOK=\(worker.hostConditions.ramHeadroomSufficient)")
+        let hc = worker.hostConditions
+        lines.append(
+            "Host conditions: battery=\(hc.onBattery), lowPower=\(hc.lowPowerMode), "
+                + "thermalHigh=\(hc.thermalSeriousOrCritical), ramOK=\(hc.ramHeadroomSufficient)"
+        )
         if let prot = worker.protection {
             lines.append("Protection: \(prot.summary)")
         }
@@ -426,7 +435,9 @@ public enum AntseedLiveHostMonitor {
         if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
            let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] {
             onBattery = sources.contains { src in
-                (IOPSGetPowerSourceDescription(info, src)?.takeUnretainedValue() as? [String: Any])?[kIOPSPowerSourceStateKey as String] as? String == (kIOPSBatteryPowerValue as String)
+                let desc = IOPSGetPowerSourceDescription(info, src)?.takeUnretainedValue() as? [String: Any]
+                let powerState = desc?[kIOPSPowerSourceStateKey as String] as? String
+                return powerState == (kIOPSBatteryPowerValue as String)
             }
         }
         #endif
@@ -565,7 +576,8 @@ public enum AntseedActionGraph {
                 id: "colony.model",
                 status: .actionNeeded,
                 title: "Start a local chat model",
-                detail: "No local model server is running yet. Start a model in Cloak Models (mlx-serve / llama-server), Ollama, or LM Studio.",
+                detail: "No local model server is running yet. Start a model in Cloak Models "
+                    + "(mlx-serve / llama-server), Ollama, or LM Studio.",
                 buttonLabel: "Open Models",
                 intent: .openLocalModels
             ))
@@ -624,7 +636,8 @@ public enum AntseedActionGraph {
                 id: "use.wallet",
                 status: .blocked,
                 title: "Wallet is locked (passphrase / Antseed Desktop)",
-                detail: "Cloak cannot sign with a passphrase-locked wallet. You can still browse Network offers or use Cloak’s built-in Colony tab.",
+                detail: "Cloak cannot sign with a passphrase-locked wallet. "
+                    + "You can still browse Network offers or use Cloak’s built-in Colony tab.",
                 buttonLabel: "Open Built-in Colony",
                 intent: .switchToColony
             ))
@@ -647,7 +660,8 @@ public enum AntseedActionGraph {
                     id: "use.fund",
                     status: .actionNeeded,
                     title: "Account not funded yet ($0 USDC)",
-                    detail: "Send at least $1 USDC on Base to \(ShieldedWalletAddressShortener.short(address)) for paid models, or try free offers on Network first.",
+                    detail: "Send at least $1 USDC on Base to \(ShieldedWalletAddressShortener.short(address)) "
+                        + "for paid models, or try free offers on Network first.",
                     buttonLabel: "Browse Free Offers",
                     intent: .browseFreeOffers
                 ))
@@ -668,7 +682,8 @@ public enum AntseedActionGraph {
                 id: "use.buyer",
                 status: .actionNeeded,
                 title: "Start local Antseed buyer",
-                detail: "Starts http://127.0.0.1:\(Antseed.buyerPort)/v1 for Cloak Try, Chat, and connected coding agents (Claude Code, Codex, OpenCode).",
+                detail: "Starts http://127.0.0.1:\(Antseed.buyerPort)/v1 for Cloak Try, Chat, "
+                    + "and connected coding agents (Claude Code, Codex, OpenCode).",
                 buttonLabel: "Start Buyer",
                 intent: .startBuyer
             ))
@@ -716,7 +731,8 @@ public enum AntseedActionGraph {
                 id: "serve.list",
                 status: .actionNeeded,
                 title: "Save a model to list",
-                detail: "Choose a local model below and click Save before starting direct P2P serving (or use Colony for zero-CLI pool sharing).",
+                detail: "Choose a local model below and click Save before starting direct P2P serving "
+                    + "(or use Colony for zero-CLI pool sharing).",
                 buttonLabel: "Open Colony",
                 intent: .switchToColony
             ))
@@ -816,7 +832,8 @@ public enum AntseedActionGraph {
                     id: "ants.balance",
                     status: .actionNeeded,
                     title: "No ANTS balance yet",
-                    detail: "Send ANTS on Base to your Antseed wallet or earn rewards via Colony / P2P serving before staking with a seller pool.",
+                    detail: "Send ANTS on Base to your Antseed wallet or earn rewards via Colony / P2P serving "
+                        + "before staking with a seller pool.",
                     buttonLabel: "Copy Wallet Address",
                     intent: .copyWalletAddress
                 ))

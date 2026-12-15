@@ -394,7 +394,10 @@ public final class ColonyPaymentLedger {
         var closed = false
         enum CodingKeys: String, CodingKey { case paid, credited, settledCost, owed, provisional, checkpoints, interrupted, closed }
     }
-    private struct Snapshot: Codable { var channels: [String: Account]; var order: [String] }
+    private struct Snapshot: Codable {
+        var channels: [String: Account]
+        var order: [String]
+    }
 
     private static let maxChannels = 10_000, maxCheckpoints = 16, maxProvisional = 64
     private let file: URL?
@@ -437,7 +440,10 @@ public final class ColonyPaymentLedger {
         }
         order.append(key)
         defer { save() }
-        guard !acc.closed else { accounts[key] = acc; return "Channel is closed" }
+        guard !acc.closed else {
+            accounts[key] = acc
+            return "Channel is closed"
+        }
         if attributed > acc.paid {
             acc.paid = attributed
             acc.checkpoints.append(Checkpoint(cumulative: cumulative, attributed: attributed))

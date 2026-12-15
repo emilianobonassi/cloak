@@ -2,6 +2,7 @@ import CloakControl
 import Foundation
 import Observation
 import os
+import Synchronization
 
 // MARK: - Pool WebSocket Transport
 
@@ -360,18 +361,31 @@ public final class ColonyWorker {
     }
 
     private func receiveWithTimeout(_ conn: any ColonyPoolConnection, timeout: Duration) async throws -> String {
-        try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask { try await conn.receive() }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                conn.close()
-                throw AntseedFailure("Pool timed out", detail: "The pool did not answer within \(timeout.components.seconds) seconds.")
+        let timedOut = Mutex(false)
+        let timeoutFailure = AntseedFailure(
+            "Pool timed out",
+            detail: "The pool did not answer within \(timeout.components.seconds) seconds."
+        )
+        do {
+            return try await withThrowingTaskGroup(of: String.self) { group in
+                group.addTask { try await conn.receive() }
+                group.addTask {
+                    try await Task.sleep(for: timeout)
+                    timedOut.withLock { $0 = true }
+                    conn.close()
+                    throw timeoutFailure
+                }
+                guard let first = try await group.next() else {
+                    throw AntseedFailure("Pool closed", detail: "Connection ended before answering.")
+                }
+                group.cancelAll()
+                return first
             }
-            guard let first = try await group.next() else {
-                throw AntseedFailure("Pool closed", detail: "Connection ended before answering.")
+        } catch {
+            if timedOut.withLock({ $0 }) {
+                throw timeoutFailure
             }
-            group.cancelAll()
-            return first
+            throw error
         }
     }
 
@@ -413,7 +427,10 @@ public final class ColonyWorker {
         let timeout = parts.colonyProbeTimeout
         poolProbeTask?.cancel()
         poolProbeTask = Task { [weak self] in
-            defer { self?.probingPool = false; self?.poolProbeTask = nil }
+            defer {
+                self?.probingPool = false
+                self?.poolProbeTask = nil
+            }
             guard let self else { return }
             let conn = self.transport.open(url)
             defer { conn.close() }
@@ -524,7 +541,10 @@ public final class ColonyWorker {
             let leaseId: UInt64
             switch await parts.acquireWorkLease(requiredLeaseBytes) {
             case .success(let id):
-                if Task.isCancelled { parts.releaseWorkLease(id); return }
+                if Task.isCancelled {
+                    parts.releaseWorkLease(id)
+                    return
+                }
                 activeWorkLeaseId = id
                 activeLeaseBytes = requiredLeaseBytes
                 leaseId = id
@@ -533,7 +553,10 @@ public final class ColonyWorker {
                 return
             }
             let models = await parts.localModels()
-            guard !Task.isCancelled else { releaseWorkLeaseIfHeld(expectedLeaseId: leaseId); return }
+            guard !Task.isCancelled else {
+                releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
+                return
+            }
             guard parts.allowsCloud(), parts.allowsServing(), selection == plan.trimmed(), models.contains(model) else {
                 releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
                 fail("Setup changed. Refresh your models and check your privacy mode.")
@@ -549,7 +572,8 @@ public final class ColonyWorker {
             estimate = nil
             estimateProblem = nil
             backoffSeconds = 1
-            record("Built-in Colony worker ready (\(workerKeys.address.prefix(10))… · \(ColonyMemorySizing.formattedGiB(requiredLeaseBytes)) lease). Connecting to pool.")
+            let leaseText = ColonyMemorySizing.formattedGiB(requiredLeaseBytes)
+            record("Built-in Colony worker ready (\(workerKeys.address.prefix(10))… · \(leaseText) lease). Connecting to pool.")
             openPoolSocket()
         }
     }
@@ -673,11 +697,16 @@ public final class ColonyWorker {
 
     private func teardownConnectionAndDrainRequests() async {
         connectionGeneration &+= 1
-        reconnectTask?.cancel(); reconnectTask = nil
-        pingTask?.cancel(); pingTask = nil
-        statsPollTask?.cancel(); statsPollTask = nil
-        poolCodeTask?.cancel(); poolCodeTask = nil
-        receiveTask?.cancel(); receiveTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        statsPollTask?.cancel()
+        statsPollTask = nil
+        poolCodeTask?.cancel()
+        poolCodeTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
 
         let inFlight = Array(activeRequests.values)
         for t in inFlight { t.cancel() }
@@ -700,10 +729,14 @@ public final class ColonyWorker {
             fail("Invalid pool URL.")
             return
         }
-        reconnectTask?.cancel(); reconnectTask = nil
-        pingTask?.cancel(); pingTask = nil
-        statsPollTask?.cancel(); statsPollTask = nil
-        receiveTask?.cancel(); receiveTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        statsPollTask?.cancel()
+        statsPollTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
         connection?.close()
 
         connectionGeneration &+= 1
@@ -748,9 +781,12 @@ public final class ColonyWorker {
     private func scheduleReconnect(reason: String) {
         guard phase != .stopping && phase != .stopped else { return }
         connectionGeneration &+= 1
-        pingTask?.cancel(); pingTask = nil
-        statsPollTask?.cancel(); statsPollTask = nil
-        receiveTask?.cancel(); receiveTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        statsPollTask?.cancel()
+        statsPollTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
         for t in activeRequests.values { t.cancel() }
         activeRequests.removeAll()
         sentOutput.removeAll()
@@ -892,7 +928,9 @@ public final class ColonyWorker {
                 || (!accepted.isEmpty && !accepted.contains(session.plan.service))
                 || (acceptedPresent && accepted.isEmpty)
             if !userPaused && refusedExplicitly {
-                await stop(reason: "Pool declined \(session.plan.service). Confirm the service name, model revision, and free request limit.")
+                await stop(
+                    reason: "Pool declined \(session.plan.service). Confirm the service name, model revision, and free request limit."
+                )
                 return
             }
             let pct = Double(bps) / 100.0
@@ -901,7 +939,8 @@ public final class ColonyWorker {
             self.session?.share = shareText
             phase = userPaused ? .paused : .sharing
             if poolIsFreePool && session.plan.freePerHour == 0 {
-                message = "This pool prices \(session.plan.service) at $0 (Free pool), while Free requests is 0/hr. Stop, raise Free requests above 0, and restart to serve buyer traffic."
+                message = "This pool prices \(session.plan.service) at $0 (Free pool), while Free requests is 0/hr. "
+                    + "Stop, raise Free requests above 0, and restart to serve buyer traffic."
             } else {
                 message = nil
             }
@@ -1011,21 +1050,28 @@ public final class ColonyWorker {
               frame["path"] as? String == ColonyE2E.routePath,
               let bodyB64 = frame["body"] as? String,
               let body = Data(base64Encoded: bodyB64) else {
-            await failReq("Unsupported route"); return
+            await failReq("Unsupported route")
+            return
         }
-        guard ColonyE2E.isSealed(body) else { await failReq(ColonyE2E.Failure.notEncrypted.localizedDescription); return }
+        guard ColonyE2E.isSealed(body) else {
+            await failReq(ColonyE2E.Failure.notEncrypted.localizedDescription)
+            return
+        }
         guard let session, let workerKeys = keys, phase == .sharing else {
-            await failReq("Worker is not currently sharing"); return
+            await failReq("Worker is not currently sharing")
+            return
         }
 
         let sealed: ColonyE2E.SealedRequest
         do {
             sealed = try ColonyE2E.inspectRequest(body, workerAddress: workerKeys.address, crypto: crypto)
         } catch {
-            await failReq(error.localizedDescription); return
+            await failReq(error.localizedDescription)
+            return
         }
         guard sealed.model == session.plan.service else {
-            await failReq("Not serving \(sealed.model)"); return
+            await failReq("Not serving \(sealed.model)")
+            return
         }
 
         let isCheck = frame["check"] as? Bool == true
@@ -1037,7 +1083,11 @@ public final class ColonyWorker {
                 let hadStarted = startedStreams.remove(id) != nil
                 if let owed {
                     if let answered, !Task.isCancelled {
-                        let cost = owed.price.costUnits(promptTokens: answered.prompt, cachedTokens: answered.cached, completionTokens: answered.completion)
+                        let cost = owed.price.costUnits(
+                            promptTokens: answered.prompt,
+                            cachedTokens: answered.cached,
+                            completionTokens: answered.completion
+                        )
                         ledger.sent(id, channel: owed.channel, cost: cost)
                     } else if answered != nil || hadOutput || hadStarted {
                         ledger.interrupted(channel: owed.channel)
@@ -1061,15 +1111,18 @@ public final class ColonyWorker {
                 admittedKind = "check"
             case .free:
                 guard let binding = sealed.bindingHex, let exp = sealed.expires else {
-                    await failReq("Free requests must be signed by the buyer"); return
+                    await failReq("Free requests must be signed by the buyer")
+                    return
                 }
                 if let dup = gate.claimOnce(bindingHex: binding, expires: Date(timeIntervalSince1970: TimeInterval(exp))) {
-                    await failReq(dup); return
+                    await failReq(dup)
+                    return
                 }
                 gate.recordFreeAccepted()
                 admittedKind = "free"
             case .refused(let reason):
-                await failReq(reason); return
+                await failReq(reason)
+                return
             case .full:
                 admittedKind = "free"
                 break
@@ -1079,7 +1132,8 @@ public final class ColonyWorker {
                   let binding = sealed.bindingHex, let exp = sealed.expires,
                   let price = prices[sealed.model], price.isChargeable,
                   let poolSeller = session.poolSeller else {
-                await failReq("Missing price, channel, or pool seller for paid request"); return
+                await failReq("Missing price, channel, or pool seller for paid request")
+                return
             }
             // Wait briefly for in-flight pool contract verification if still checking.
             if poolCodeVerdict == .checking, let codeTask = poolCodeTask {
@@ -1091,21 +1145,29 @@ public final class ColonyWorker {
                     let cid = try await chain.chainId()
                     let explicitDevnetOverride = !session.plan.trimmedCustomRPC.isEmpty && !session.plan.trimmedChannelsOverride.isEmpty
                     if !explicitDevnetOverride && cid != session.plan.chain.defaultChainId {
-                        await failReq("RPC chain \(cid) does not match selected network \(session.plan.chain.rawValue) (\(session.plan.chain.defaultChainId))"); return
+                        let netName = session.plan.chain.rawValue
+                        let expectedId = session.plan.chain.defaultChainId
+                        await failReq("RPC chain \(cid) does not match selected network \(netName) (\(expectedId))")
+                        return
                     }
                     guard let chAddr = ColonyContractConfig.trustedChannels(chainId: cid, override: session.plan.channelsOverride) else {
-                        await failReq("No trusted AntseedChannels contract for chain \(cid)"); return
+                        await failReq("No trusted AntseedChannels contract for chain \(cid)")
+                        return
                     }
                     trustedChainId = cid
                     trustedChannels = chAddr
                 }
                 guard let chAddr = trustedChannels, let cid = trustedChainId else {
-                    await failReq("Channels contract unavailable"); return
+                    await failReq("Channels contract unavailable")
+                    return
                 }
                 let state = try await chain.channelState(channel: channel, buyer: buyer, pool: poolSeller, channels: chAddr)
                 if state.closed { ledger.markClosed(channel: channel) }
                 guard state.belongs == true else {
-                    await failReq(state.belongs == false ? "Channel does not belong to this buyer and pool" : "Channel not visible on-chain yet; retry shortly")
+                    let belongMsg = state.belongs == false
+                        ? "Channel does not belong to this buyer and pool"
+                        : "Channel not visible on-chain yet; retry shortly"
+                    await failReq(belongMsg)
                     return
                 }
                 channelDeposits[channel.lowercased()] = state.deposit
@@ -1118,7 +1180,10 @@ public final class ColonyWorker {
                         signatureHex: pay.signatureHex, buyer: buyer, worker: workerKeys.address,
                         deposit: state.deposit, chainId: cid, channelsAddress: chAddr
                     )
-                    if let verified { attributed = verified.attributed; cumulative = verified.cumulative }
+                    if let verified {
+                        attributed = verified.attributed
+                        cumulative = verified.cumulative
+                    }
                 }
 
                 var credited: UInt64 = 0
@@ -1126,7 +1191,8 @@ public final class ColonyWorker {
                 case .verified?:
                     if let credit = try await chain.poolCredit(channel: channel, worker: workerKeys.address, pool: poolSeller) {
                         guard credit.channels?.lowercased() == chAddr.lowercased() else {
-                            await failReq("Pool settles on a different Channels contract"); return
+                            await failReq("Pool settles on a different Channels contract")
+                            return
                         }
                         ledger.reconcile(channel: channel, settled: credit.settled, credited: credit.credited, held: credit.held)
                         attributed = ColonyPaymentLedger.redeemable(
@@ -1140,20 +1206,24 @@ public final class ColonyWorker {
                 case .unverified?:
                     attributed = 0
                 case .checking?, .unreadable?, nil:
-                    await failReq("Could not verify the pool's contract yet; retry shortly"); return
+                    await failReq("Could not verify the pool's contract yet; retry shortly")
+                    return
                 }
 
                 guard !Task.isCancelled, connectionGeneration == gen, connection === conn, phase == .sharing else { return }
                 if let refused = ledger.admit(channel: channel, attributed: attributed, cumulative: cumulative, credited: credited) {
-                    await failReq(refused); return
+                    await failReq(refused)
+                    return
                 }
                 if let dup = gate.claimOnce(bindingHex: binding, expires: Date(timeIntervalSince1970: TimeInterval(exp))) {
                     ledger.released(channel: channel)
-                    await failReq(dup); return
+                    await failReq(dup)
+                    return
                 }
                 owed = (channel, price)
             } catch {
-                await failReq("On-chain channel check failed: \(error.localizedDescription)"); return
+                await failReq("On-chain channel check failed: \(error.localizedDescription)")
+                return
             }
         }
 
@@ -1163,10 +1233,12 @@ public final class ColonyWorker {
         do {
             opened = try ColonyE2E.decrypt(sealed, key: workerKeys.encryption)
         } catch {
-            await failReq(error.localizedDescription); return
+            await failReq(error.localizedDescription)
+            return
         }
         guard var inner = try? JSONSerialization.jsonObject(with: opened.body) as? [String: Any] else {
-            await failReq("Decrypted request is not a JSON object"); return
+            await failReq("Decrypted request is not a JSON object")
+            return
         }
         switch admittedKind {
         case "check":
@@ -1194,30 +1266,52 @@ public final class ColonyWorker {
         }
         guard let forwardedBody = try? JSONSerialization.data(withJSONObject: inner),
               let baseURL = URL(string: session.model.baseURL) else {
-            await failReq("Could not prepare local model request"); return
+            await failReq("Could not prepare local model request")
+            return
         }
 
         _ = await send(["t": "accepted", "id": id], on: conn, generation: gen)
 
         do {
-            let result = try await inference.complete(baseURL: baseURL, requestBody: forwardedBody, stream: stream) { [weak self] eventLine, usageJSON in
+            let result = try await inference.complete(
+                baseURL: baseURL,
+                requestBody: forwardedBody,
+                stream: stream
+            ) { [weak self] eventLine, usageJSON in
                 guard let self else { throw CancellationError() }
                 let started = await MainActor.run { self.startedStreams.insert(id).inserted }
                 if started {
-                    let ok = await self.send(["t": "response-start", "id": id, "status": 200, "headers": ["content-type": "text/event-stream"]], on: conn, generation: gen)
+                    let startFrame: [String: Any] = [
+                        "t": "response-start",
+                        "id": id,
+                        "status": 200,
+                        "headers": ["content-type": "text/event-stream"],
+                    ]
+                    let ok = await self.send(startFrame, on: conn, generation: gen)
                     if !ok { throw CancellationError() }
                 }
                 let usageObj = usageJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                 let sealedChunk = try opened.sealer.sealEvent(eventLine, status: 200, usage: usageObj)
                 await MainActor.run { _ = self.sentOutput.insert(id) }
-                let ok = await self.send(["t": "response-chunk", "id": id, "data": sealedChunk.base64EncodedString()], on: conn, generation: gen)
+                let chunkFrame: [String: Any] = [
+                    "t": "response-chunk",
+                    "id": id,
+                    "data": sealedChunk.base64EncodedString(),
+                ]
+                let ok = await self.send(chunkFrame, on: conn, generation: gen)
                 if !ok { throw CancellationError() }
             }
 
             switch result {
             case .streamed(let status, let counts):
                 if !startedStreams.contains(id) {
-                    _ = await send(["t": "response-start", "id": id, "status": status, "headers": ["content-type": "text/event-stream"]], on: conn, generation: gen)
+                    let startFrame: [String: Any] = [
+                        "t": "response-start",
+                        "id": id,
+                        "status": status,
+                        "headers": ["content-type": "text/event-stream"],
+                    ]
+                    _ = await send(startFrame, on: conn, generation: gen)
                     startedStreams.insert(id)
                 }
                 let tail = try opened.sealer.finish(status: status)
@@ -1231,19 +1325,35 @@ public final class ColonyWorker {
                 let usageObj = usageJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                 let sealedBody = try opened.sealer.sealBody(bodyData, status: status, usage: usageObj)
                 if sealedBody.count > ColonyE2E.maxBufferedAnswerBytes {
-                    let errPayload = Data(#"{"error":{"message":"Response exceeds pool buffered limit","type":"invalid_request_error"}}"#.utf8)
+                    let errMsg = #"{"error":{"message":"Response exceeds pool buffered limit","type":"invalid_request_error"}}"#
+                    let errPayload = Data(errMsg.utf8)
                     let sealedErr = try opened.sealer.sealBody(errPayload, status: 413, usage: nil)
-                    if await send(["t": "response-start", "id": id, "status": 413, "headers": ["content-type": "application/json"]], on: conn, generation: gen) {
+                    let errStart: [String: Any] = [
+                        "t": "response-start",
+                        "id": id,
+                        "status": 413,
+                        "headers": ["content-type": "application/json"],
+                    ]
+                    if await send(errStart, on: conn, generation: gen) {
                         for chunk in ColonyE2E.chunkFrames(sealedErr, id: id) { _ = await send(chunk, on: conn, generation: gen) }
                         _ = await send(["t": "response-end", "id": id], on: conn, generation: gen)
                     }
                     return
                 }
-                guard await send(["t": "response-start", "id": id, "status": status, "headers": ["content-type": "application/json"]], on: conn, generation: gen) else { return }
+                let okStart: [String: Any] = [
+                    "t": "response-start",
+                    "id": id,
+                    "status": status,
+                    "headers": ["content-type": "application/json"],
+                ]
+                guard await send(okStart, on: conn, generation: gen) else { return }
                 var allSent = true
                 for chunk in ColonyE2E.chunkFrames(sealedBody, id: id) {
                     sentOutput.insert(id)
-                    if !(await send(chunk, on: conn, generation: gen)) { allSent = false; break }
+                    if !(await send(chunk, on: conn, generation: gen)) {
+                        allSent = false
+                        break
+                    }
                 }
                 if allSent, await send(["t": "response-end", "id": id], on: conn, generation: gen) {
                     answered = counts
@@ -1287,7 +1397,10 @@ public final class ColonyWorker {
         }
         let timeout = parts.colonyProbeTimeout
         inquiry = Task { [weak self] in
-            defer { self?.inquiry = nil; self?.cancellingReport = false }
+            defer {
+                self?.inquiry = nil
+                self?.cancellingReport = false
+            }
             guard let self else { return }
             let conn = self.transport.open(url)
             defer { conn.close() }

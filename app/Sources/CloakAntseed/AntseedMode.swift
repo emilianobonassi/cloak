@@ -285,7 +285,8 @@ public final class AntseedMode {
             startedAt[role] = nil
             if role == .buyer { clearBuyer() }
             if role == .seller {
-                sellerStatus = nil; sellerPaymentsOff = false
+                sellerStatus = nil
+                sellerPaymentsOff = false
                 releaseSellerWorkLeaseIfHeld()
             }
             save()
@@ -433,7 +434,10 @@ public final class AntseedMode {
     public func startSeller(paymentsOff: Bool) {
         guard parts.allowsServing(), tool != nil, procs[.seller] == nil, seller != .outside, sellerLaunch == nil else { return }
         if colony.active {
-            seller = .failed(AntseedFailure("Colony is active", detail: "Stop Antseed Colony before starting the direct P2P Seller so both do not compete for unified memory."))
+            seller = .failed(AntseedFailure(
+                "Colony is active",
+                detail: "Stop Antseed Colony before starting the direct P2P Seller so both do not compete for unified memory."
+            ))
             return
         }
         sellerConsecutiveMisses = 0
@@ -768,7 +772,10 @@ public final class AntseedMode {
                 ? "Security posture changed during owner authorization. Choose All modes and retry."
                 : "Antseed setup or wallet changed during owner authorization. Review and retry."
             activity.insert(
-                Entry(id: id, action: action, title: title, startedAt: .now, owner: owner, state: .failed, lines: [reason], transactions: []),
+                Entry(
+                    id: id, action: action, title: title, startedAt: .now, owner: owner,
+                    state: .failed, lines: [reason], transactions: []
+                ),
                 at: 0
             )
             trimActivity()
@@ -785,7 +792,10 @@ public final class AntseedMode {
                 livePostureHash: postPolicy.postureHash
             ) {
                 activity.insert(
-                    Entry(id: id, action: action, title: title, startedAt: .now, owner: owner, state: .failed, lines: [drift], transactions: []),
+                    Entry(
+                        id: id, action: action, title: title, startedAt: .now, owner: owner,
+                        state: .failed, lines: [drift], transactions: []
+                    ),
                     at: 0
                 )
                 trimActivity()

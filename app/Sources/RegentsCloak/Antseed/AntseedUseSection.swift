@@ -79,7 +79,11 @@ struct AntseedUseSection: View {
                 Button("Select in Try") { model = match.id; selection = nil }.fixedSize().disabled(asking)
             } else {
                 AntseedAdaptiveRow {
-                    Text(running ? "This model hasn’t appeared in the buyer’s list yet." : "Start the buyer to check availability. No prompt will be sent.")
+                    Text(
+                        running
+                            ? "This model hasn’t appeared in the buyer’s list yet."
+                            : "Start the buyer to check availability. No prompt will be sent."
+                    )
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } trailing: {
                     if running {
@@ -127,7 +131,10 @@ struct AntseedUseSection: View {
             funds(address)
         } else if mode.wallet == .missing {
             Section("Add Funds") {
-                Text("Start the buyer above to create your Antseed Base wallet address. Once created, send at least $1 USDC on Base (or start with Free offers on Network).")
+                Text(
+                    "Start the buyer above to create your Antseed Base wallet address. "
+                        + "Once created, send at least $1 USDC on Base (or start with Free offers on Network)."
+                )
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 TMFlowLayout(spacing: 8) {
                     if !running { Button("Start Buyer to Create Wallet") { mode.startBuyer() }.buttonStyle(.cloakProminent).fixedSize() }

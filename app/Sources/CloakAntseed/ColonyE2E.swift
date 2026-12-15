@@ -11,9 +11,16 @@ public protocol ColonyCryptoClient: Sendable {
     func addressFromPrivateKey(_ privateKeyHex: String) throws -> String
     func keccak256Hex(_ data: Data) throws -> String
     func personalSignUTF8(privateKeyHex: String, message: String) throws -> String
-    func verifyBuyerBinding(workers: [String], channelHex: String, exp: UInt64, ciphertext: Data, sigHex: String, claimedBuyer: String) throws -> (valid: Bool, bindingHex: String?)
-    func verifySpendingAuth(channelHex: String, cumulativeAmount: String, metadataHex: String, signatureHex: String, buyer: String, worker: String, deposit: UInt64, chainId: UInt64, channelsAddress: String) throws -> (attributed: UInt64, cumulative: UInt64)
-    func signPayoutAuth(privateKeyHex: String, chainId: UInt64, pool: String, worker: String, payout: String, nonce: UInt64, deadline: UInt64) throws -> ColonyPayoutLink
+    func verifyBuyerBinding(
+        workers: [String], channelHex: String, exp: UInt64, ciphertext: Data, sigHex: String, claimedBuyer: String
+    ) throws -> (valid: Bool, bindingHex: String?)
+    func verifySpendingAuth(
+        channelHex: String, cumulativeAmount: String, metadataHex: String, signatureHex: String,
+        buyer: String, worker: String, deposit: UInt64, chainId: UInt64, channelsAddress: String
+    ) throws -> (attributed: UInt64, cumulative: UInt64)
+    func signPayoutAuth(
+        privateKeyHex: String, chainId: UInt64, pool: String, worker: String, payout: String, nonce: UInt64, deadline: UInt64
+    ) throws -> ColonyPayoutLink
 }
 
 public struct LiveColonyCryptoClient: ColonyCryptoClient {
@@ -55,7 +62,10 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
             let exp: UInt64
             let ciphertextBase64, sigHex, claimedBuyer: String
         }
-        struct Out: Decodable { let valid: Bool; let bindingHex: String? }
+        struct Out: Decodable {
+            let valid: Bool
+            let bindingHex: String?
+        }
         let out: Out = try CloakFFI.invoke("colony_crypto.verify_buyer_binding", params: In(
             workers: workers, channelHex: channelHex, exp: exp,
             ciphertextBase64: ciphertext.base64EncodedString(), sigHex: sigHex, claimedBuyer: claimedBuyer
@@ -96,7 +106,10 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
             let deadline: UInt64
             let signature: String
         }
-        struct Out: Decodable { let code: String; let payload: Payload }
+        struct Out: Decodable {
+            let code: String
+            let payload: Payload
+        }
         let out: Out = try CloakFFI.invoke("colony_crypto.sign_payout_auth", params: In(
             privateKeyHex: privateKeyHex, chainId: chainId, pool: pool, worker: worker,
             payout: payout, nonce: nonce, deadline: deadline
@@ -142,7 +155,8 @@ public struct ColonyWorkerKeys: Sendable {
 
         public var errorDescription: String? {
             switch self {
-            case .keychainUnavailable(let s): "Could not read the Colony worker key from Keychain (status \(s)). Unlock your Keychain and retry."
+            case .keychainUnavailable(let s):
+                "Could not read the Colony worker key from Keychain (status \(s)). Unlock your Keychain and retry."
             case .corruptKeyMaterial: "Stored Colony worker key is unreadable. Cloak will not overwrite it automatically."
             }
         }
@@ -162,7 +176,11 @@ public struct ColonyWorkerKeys: Sendable {
         crypto: any ColonyCryptoClient = LiveColonyCryptoClient()
     ) throws -> ColonyWorkerKeys {
         let service = KeychainStore.service("sh.regents.cloak.colony.worker")
-        let ethQuery: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "ethereum-identity"]
+        let ethQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: "ethereum-identity",
+        ]
         let existing = KeychainStore.readData(matching: ethQuery, migrationLabel: "Cloak Antseed Colony Worker Key")
         let privHex: String
         let addr: String
@@ -175,7 +193,11 @@ public struct ColonyWorkerKeys: Sendable {
             addr = derived
         } else if existing.status == errSecItemNotFound {
             let generated = try crypto.generateWorkerKey()
-            let saved = KeychainStore.addUnique(base: ethQuery, label: "Cloak Antseed Colony Worker Key", data: Data(generated.privateKeyHex.utf8))
+            let saved = KeychainStore.addUnique(
+                base: ethQuery,
+                label: "Cloak Antseed Colony Worker Key",
+                data: Data(generated.privateKeyHex.utf8)
+            )
             guard saved == errSecSuccess else { throw KeyError.keychainUnavailable(saved) }
             privHex = generated.privateKeyHex
             addr = generated.address
@@ -187,7 +209,13 @@ public struct ColonyWorkerKeys: Sendable {
         if signed && SecureEnclave.isAvailable {
             let encKey = try loadOrCreateSEAgreement(service: service, account: "e2e-p256")
             let attKey = try loadOrCreateSESigning(service: service, account: "attest-p256")
-            return ColonyWorkerKeys(privateKeyHex: privHex, address: addr, encryption: encKey, attestation: ColonyAttestationSigner(attKey), appBound: true)
+            return ColonyWorkerKeys(
+                privateKeyHex: privHex,
+                address: addr,
+                encryption: encKey,
+                attestation: ColonyAttestationSigner(attKey),
+                appBound: true
+            )
         }
         return ColonyWorkerKeys(
             privateKeyHex: privHex,
@@ -215,7 +243,11 @@ public struct ColonyWorkerKeys: Sendable {
     }
 
     private static func loadOrCreateSEAgreement(service: String, account: String) throws -> SecureEnclave.P256.KeyAgreement.PrivateKey {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
         let read = KeychainStore.readData(matching: q)
         if read.status == errSecSuccess, let blob = read.data {
             guard let key = try? SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob) else {
@@ -231,7 +263,11 @@ public struct ColonyWorkerKeys: Sendable {
     }
 
     private static func loadOrCreateSESigning(service: String, account: String) throws -> SecureEnclave.P256.Signing.PrivateKey {
-        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
         let read = KeychainStore.readData(matching: q)
         if read.status == errSecSuccess, let blob = read.data {
             guard let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: blob) else {
@@ -317,7 +353,13 @@ public enum ColonyE2E {
     }
 
     public static func keyCertificateMessage(pool: String, keyHex: String, expires: Int, attestationKeyHex: String) -> String {
-        "antseed-worker-key/v2\npool:\(pool.lowercased())\nkey:\(keyHex.lowercased())\nexpires:\(expires)\nattestation-key:\(attestationKeyHex.lowercased())"
+        [
+            "antseed-worker-key/v2",
+            "pool:\(pool.lowercased())",
+            "key:\(keyHex.lowercased())",
+            "expires:\(expires)",
+            "attestation-key:\(attestationKeyHex.lowercased())",
+        ].joined(separator: "\n")
     }
 
     public static func isSealed(_ body: Data) -> Bool {
@@ -681,7 +723,8 @@ public enum ColonyUsageParser {
         } else if let i = intVal("input_tokens") {
             let cacheCreate = intVal("cache_creation_input_tokens") ?? 0
             let cacheRead = intVal("cache_read_input_tokens") ?? 0
-            // Anthropic input_tokens excludes cache_read/creation; OpenAI Responses input_tokens includes input_tokens_details.cached_tokens.
+            // Anthropic input_tokens excludes cache_read/creation;
+            // OpenAI Responses input_tokens includes input_tokens_details.cached_tokens.
             prompt = raw["input_tokens_details"] != nil ? i : (i + cacheCreate + cacheRead)
         } else {
             prompt = 0

@@ -40,6 +40,7 @@ const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   deepinfra: "Direct DeepInfra server with no gateway middleman.",
   akashml: "Direct AkashML server (temporary processing with up to 30-day error-log exception).",
   malibu: "Malibu Client — Apple Silicon inference pool with your API key (1M free tokens/day; hosts see plaintext, no compute proofs).",
+  antseed: "Antseed P2P Buyer — local loopback proxy (127.0.0.1:8377) paid from your Base USDC buyer deposit; serving peers read prompt plaintext.",
   chutes: "Chutes — standard HTTPS is not end-to-end encrypted; encrypted mode is currently blocked.",
   orbio_incognito: "Encrypted single-prompt private text verified offline via your Orbio account (key custody not independently verified).",
   orbio_gateway: "Standard Orbio cloud models (streaming, tools, and vision — not privately verified).",

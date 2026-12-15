@@ -697,8 +697,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 boundlessAttribution: { AppSettings.boundlessAttribution(in: .standard) },
                 neuralDetector: NeuralPIIManager.shared.detector,
                 autoFailoverRoutes: { primary in
-                    guard AppSettings.smartAutoFailover(in: .standard), primary.isCloud, !primary.requiresStrictPrivacyBoundary, primary != .pearl, primary != .antseed,
-                          !(primary == .chutes && UserDefaults.standard.bool(forKey: AppSettings.Key.chutesE2EEEnabled.rawValue)) else { return [] }
+                    guard AppSettings.smartAutoFailover(in: .standard),
+                          primary.isCloud,
+                          !primary.requiresStrictPrivacyBoundary,
+                          primary != .pearl,
+                          primary != .antseed,
+                          !(primary == .chutes && UserDefaults.standard.bool(forKey: AppSettings.Key.chutesE2EEEnabled.rawValue)) else {
+                        return []
+                    }
                     let preset = UserDefaults.standard.string(forKey: AppSettings.Key.smartPrivatePreset.rawValue).flatMap { SmartPrivatePreset(rawValue: $0) } ?? .coding
                     let plan = SmartPrivateRouter.plan(preset: preset, availability: .init(nearReady: true, veniceReady: true, surplusReady: true, boundlessReady: true, zkapiReady: true), profile: AppSettings.effectiveSecurityProfile(in: .standard), health: SmartRouterHealthTracker.shared.snapshot())
                     return plan.orderedRails.compactMap { rail -> Door.MacRoute? in
@@ -1254,11 +1260,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if err.status == errSecItemNotFound {
                     if requiresKey {
                         if useTor { session.invalidateAndCancel() }
-                        throw CloakDoor.Failure(401, route == .pearl ? "pearl_not_configured" : "provider_not_configured", "Save a \(route.providerName) API key in Settings → Cloud first.")
+                        let code = route == .pearl ? "pearl_not_configured" : "provider_not_configured"
+                        throw CloakDoor.Failure(401, code, "Save a \(route.providerName) API key in Settings → Cloud first.")
                     }
                 } else {
                     if useTor { session.invalidateAndCancel() }
-                    throw CloakDoor.Failure(401, "keychain_error", "Could not read \(route.providerName) API key from macOS Keychain (\(err.description)).")
+                    let msg = "Could not read \(route.providerName) API key from macOS Keychain (\(err.description))."
+                    throw CloakDoor.Failure(401, "keychain_error", msg)
                 }
             }
         }

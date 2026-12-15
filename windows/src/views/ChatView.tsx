@@ -58,7 +58,7 @@ type BoxBack = NonNullable<RewordStop["back"]>;
 type ReadyReview = Extract<ChatTurnReview, { state: "ready" }>;
 const COMPAT_ROUTES = [
   "pearl", "prime_inference", "openrouter", "engy", "deepinfra", "akashml",
-  "malibu", "chutes", "orbio_incognito", "orbio_gateway",
+  "malibu", "antseed", "chutes", "orbio_incognito", "orbio_gateway",
   "opengradient_private", "opengradient_verified",
 ] as const;
 type CompatRoute = (typeof COMPAT_ROUTES)[number];
@@ -83,6 +83,7 @@ const SUGGESTED_PROVIDER: Record<Exclude<CloudRoute, "venice">, string> = {
   deepinfra: "DeepInfra · Direct cloud with your API key",
   akashml: "AkashML · Direct cloud (30-day error log note)",
   malibu: "Malibu · Apple Silicon pool (1M free tokens/day, API key)",
+  antseed: "Antseed P2P · Local buyer proxy (127.0.0.1:8377), Base USDC deposit",
   chutes: "Chutes · Cloud inference with your API key",
   orbio_incognito: "Orbio Incognito · Encrypted private chat", orbio_gateway: "Orbio Gateway · Standard cloud sign-in",
   opengradient_private: "OpenGradient Private · Encrypted chat, no wallet needed", opengradient_verified: "OpenGradient Verified · Secure hardware, paid per request",
@@ -100,7 +101,17 @@ const cloudChoices = (route: CloudRoute, rows: ModelRow[]): ModelChoice[] => row
 const simplePicker = (route: CloudRoute, rows: ModelRow[], empty: string): ModelPicker => { const c = cloudChoices(route, rows); return { rows: c, red: [], status: c.length ? null : empty, note: null }; };
 type PartialLists = Partial<ModelLists>;
 type CloudRouteSpec = { parse: (raw: unknown) => ModelLists[CloudRoute]; picker: (l: PartialLists, ctx: { allTiers: boolean; filter: string; nearFailed: boolean }) => ModelPicker; defaultModel: (l: PartialLists, saved: string | undefined, allTiers: boolean) => string };
-const compatSpec = (r: CompatRoute): CloudRouteSpec => ({ parse: parseCompatModels, picker: (l) => simplePicker(r, l[r] ?? [], `Save your ${DOOR_ROUTE_META[r].label} key in Cloud AI to load models.`), defaultModel: (l, s) => s ?? l[r]?.[0]?.id ?? "" });
+const compatSpec = (r: CompatRoute): CloudRouteSpec => ({
+  parse: parseCompatModels,
+  picker: (l) => simplePicker(
+    r,
+    l[r] ?? [],
+    r === "antseed"
+      ? "Start the local Antseed P2P buyer (127.0.0.1:8377) to load models."
+      : `Save your ${DOOR_ROUTE_META[r].label} key in Cloud AI to load models.`,
+  ),
+  defaultModel: (l, s) => s ?? l[r]?.[0]?.id ?? "",
+});
 const CLOUD_ROUTES: Record<CloudRoute, CloudRouteSpec> = {
   near: { parse: parseNearModels, picker: (l, { nearFailed }) => { const m = l.near ?? NEAR_CATALOG; return { rows: cloudChoices("near", nearRows(m.filter((x) => !x.red))), red: cloudChoices("near", nearRows(m.filter((x) => x.red))), status: null, note: nearFailed ? "Couldn't refresh live NEAR catalog; showing verified default models." : null }; }, defaultModel: (_l, s) => s ?? NEAR_DEFAULT_MODEL },
   phala: { parse: parseCompatModels, picker: (l) => simplePicker("phala", l.phala ?? [], "Phala models will appear when Cloak can reach Phala."), defaultModel: (_l, s) => s ?? PHALA_DEFAULT_MODEL },

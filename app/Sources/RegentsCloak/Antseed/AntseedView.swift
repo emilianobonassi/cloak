@@ -529,7 +529,9 @@ private struct AntseedActivitySection: View {
                             .padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         } label: { label(entry) }
                     }
-                    ForEach(entry.transactions.prefix(10), id: \.self) { DownloadSourceLink(url: $0).environment(\.layoutDirection, .leftToRight) }
+                    ForEach(entry.transactions.prefix(10), id: \.self) {
+                        DownloadSourceLink(url: $0).environment(\.layoutDirection, .leftToRight)
+                    }
                     if entry.transactions.count > 10 {
                         Text(verbatim: "+\((entry.transactions.count - 10).formatted()) more transactions in log")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()

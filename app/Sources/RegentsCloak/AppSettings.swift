@@ -267,7 +267,8 @@ final class AppSettings {
         case .venice: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Venice")
         case .surplus: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Surplus")
         case .tempo: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Boundless")
-        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl:
+        case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl:
             profile.allowsTokenInference ? nil : profile.refusalMessage(for: route.providerName)
         }
     }

@@ -283,7 +283,10 @@ public struct ColonyPlan: Codable, Equatable, Sendable {
             if ch == "'" || ch == "\"" {
                 quote = ch
             } else if ch.isWhitespace {
-                if !cur.isEmpty { out.append(cur); cur = "" }
+                if !cur.isEmpty {
+                    out.append(cur)
+                    cur = ""
+                }
             } else {
                 cur.append(ch)
             }
@@ -376,7 +379,15 @@ public struct ColonyEstimate: Equatable, Sendable {
     public let connectedSecondsLast7Days: Int
     public let readAt: Date
 
-    public init(today: String, week: String, total: String, requests: Int, outputTokens: Int = 0, connectedSecondsLast7Days: Int = 0, readAt: Date = .now) {
+    public init(
+        today: String,
+        week: String,
+        total: String,
+        requests: Int,
+        outputTokens: Int = 0,
+        connectedSecondsLast7Days: Int = 0,
+        readAt: Date = .now
+    ) {
         self.today = today
         self.week = week
         self.total = total
@@ -448,7 +459,8 @@ public enum ColonyPoolCodeVerdict: Equatable, Sendable {
     public var notice: String? {
         switch self {
         case .unverified: "Pool contract bytecode does not match a known AntseedColonyPool. Paid attribution will not clear unpaid answers."
-        case .noContract: "This pool has no pool contract (typical for Free pools or direct sellers). Payout links and on-chain claims are unavailable."
+        case .noContract:
+            "This pool has no pool contract (typical for Free pools or direct sellers). Payout links and on-chain claims are unavailable."
         case .unreadable: "Could not read the pool contract over RPC yet. Paid requests are paused until verified."
         case .checking, .verified: nil
         }
@@ -496,7 +508,11 @@ public struct ColonyProtectionStatus: Equatable, Sendable {
         if hardened { return "Hardened Mac attestation active (Secure Enclave key, SIP on, confidential engine)." }
         if teamId == nil { return "Development build: standard E2EE active; not attested as a hardened build." }
         if !sip { return "System Integrity Protection is off." }
-        if !engineConfidential { return "Built-in E2EE active (\(keyAppBound ? "Secure Enclave" : "software") key). Local model server runs without TensorFold execution witness, so pools requiring hardened engine attestation may not route confidential-only jobs here." }
+        if !engineConfidential {
+            let keyKind = keyAppBound ? "Secure Enclave" : "software"
+            return "Built-in E2EE active (\(keyKind) key). Local model server runs without TensorFold execution witness, "
+                + "so pools requiring hardened engine attestation may not route confidential-only jobs here."
+        }
         return "Standard E2EE active (Secure Enclave key: \(keyAppBound ? "yes" : "no"))."
     }
 }

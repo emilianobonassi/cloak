@@ -60,9 +60,13 @@ struct AntseedColonySection: View {
             }
             hostReadinessRow
             if !worker.active {
-                if let reason = worker.readiness(model: chosen) { note(reason) }
-                else {
-                    note("Built directly into Cloak — no Antseed Colony app or Node.js required. Uses direct wss:// outside Tor with end-to-end encryption to this Mac, and pauses automatically if Cloak local AI needs memory.")
+                if let reason = worker.readiness(model: chosen) {
+                    note(reason)
+                } else {
+                    note(
+                        "Built directly into Cloak — no Antseed Colony app or Node.js required. Uses direct wss:// outside Tor "
+                            + "with end-to-end encryption to this Mac, and pauses automatically if Cloak local AI needs memory."
+                    )
                 }
             } else if let session = worker.session, worker.phase != .starting {
                 AntseedKeyValueRow(title: "Service", value: session.plan.service, monospaced: true, ltr: true)
@@ -252,11 +256,18 @@ struct AntseedColonySection: View {
                             .buttonStyle(.bordered)
                             .tint(selected ? .accentColor : (fits ? .secondary : .orange))
                             .disabled(!fits)
-                            .help(fits ? "\(offer.service) · \(offer.model)" : "Needs ~\(offer.estimatedMinMemoryGiB ?? 0) GB unified memory on this Mac (\(offer.service)).")
+                            .help(
+                                fits
+                                    ? "\(offer.service) · \(offer.model)"
+                                    : "Needs ~\(offer.estimatedMinMemoryGiB ?? 0) GB unified memory on this Mac (\(offer.service))."
+                            )
                         }
                     }
                     if worker.poolOffers.count > Self.defaultVisiblePoolOffers {
-                        Button(showAllPoolOffers ? "Show fewer models" : "Show \(hiddenCount.formatted()) more (\(worker.poolOffers.count.formatted()) total)") {
+                        let toggleLabel = showAllPoolOffers
+                            ? "Show fewer models"
+                            : "Show \(hiddenCount.formatted()) more (\(worker.poolOffers.count.formatted()) total)"
+                        Button(toggleLabel) {
                             showAllPoolOffers.toggle()
                         }
                         .controlSize(.small).monospacedDigit()
@@ -274,7 +285,10 @@ struct AntseedColonySection: View {
                 Text("Base Sepolia").tag(ColonyPlan.Chain.test)
             }
             Stepper(value: $worker.plan.freePerHour, in: 0...10_000, step: 10) {
-                let value = Text(worker.plan.freePerHour == 0 ? "Off" : "Up to \(worker.plan.freePerHour.formatted()) per hour").monospacedDigit()
+                let freeLabel = worker.plan.freePerHour == 0
+                    ? "Off"
+                    : "Up to \(worker.plan.freePerHour.formatted()) per hour"
+                let value = Text(freeLabel).monospacedDigit()
                 ViewThatFits(in: .horizontal) {
                     LabeledContent("Free requests") { value }
                     VStack(alignment: .leading, spacing: 2) {
@@ -285,7 +299,8 @@ struct AntseedColonySection: View {
             }.accessibilityIdentifier("colony.free")
             let freeQuotaCopy = worker.plan.freePerHour == 1
                 ? "Serves up to 1 free buyer request per hour (one at a time). Pool health checks always run."
-                : "Serves up to \(worker.plan.freePerHour.formatted()) free buyer requests per hour (one at a time). Pool health checks always run."
+                : "Serves up to \(worker.plan.freePerHour.formatted()) free buyer requests per hour "
+                    + "(one at a time). Pool health checks always run."
             note(
                 worker.plan.freePerHour == 0
                     ? "Free requests are off — Free pools need a limit > 0 to send traffic."
@@ -298,7 +313,12 @@ struct AntseedColonySection: View {
                     .lineLimit(1...3)
                     .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
                 if !worker.plan.trimmedPin.isEmpty, let prob = worker.plan.pinProblem { note(prob, warning: true) }
-                TextField("Custom RPC (optional)", text: $worker.plan.customRPC, prompt: Text("https://base.gateway.tenderly.co"), axis: .vertical)
+                TextField(
+                    "Custom RPC (optional)",
+                    text: $worker.plan.customRPC,
+                    prompt: Text("https://base.gateway.tenderly.co"),
+                    axis: .vertical
+                )
                     .lineLimit(1...3)
                     .autocorrectionDisabled().environment(\.layoutDirection, .leftToRight)
                 if !worker.plan.trimmedCustomRPC.isEmpty, let prob = worker.plan.rpcProblem { note(prob, warning: true) }
@@ -318,10 +338,18 @@ struct AntseedColonySection: View {
                 Picker("Model", selection: $worker.plan.modelID) {
                     Text("Choose").tag("")
                     if !worker.plan.modelID.isEmpty && chosen == nil { Text("Unavailable").tag(worker.plan.modelID) }
-                    ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").lineLimit(1).truncationMode(.middle).tag($0.id) }
+                    ForEach(mode.localModels) {
+                        Text(verbatim: "\($0.model) · \($0.server)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .tag($0.id)
+                    }
                 }.accessibilityIdentifier("colony.model")
             } else {
-                note("Start a chat model in Cloak’s local mlx-serve / llama-server, Ollama, LM Studio, Basalt Mac, or TensorFold, then refresh.")
+                note(
+                    "Start a chat model in Cloak’s local mlx-serve / llama-server, Ollama, LM Studio, "
+                        + "Basalt Mac, or TensorFold, then refresh."
+                )
             }
             let chatAction: some View = Group {
                 if let chat, chosen != chat {
@@ -413,14 +441,43 @@ struct AntseedColonySection: View {
                     }
                 }
                 if let report = worker.estimate {
-                    AntseedKeyValueRow(title: "Today", value: "\(AntseedFormat.groupDecimalString(report.today)) USDC", ltr: true, allowTruncation: false).monospacedDigit()
-                    AntseedKeyValueRow(title: "7 days", value: "\(AntseedFormat.groupDecimalString(report.week)) USDC", ltr: true, allowTruncation: false).monospacedDigit()
-                    AntseedKeyValueRow(title: "All time", value: "\(AntseedFormat.groupDecimalString(report.total)) USDC", ltr: true, allowTruncation: false).monospacedDigit()
-                    AntseedKeyValueRow(title: "Total requests", value: report.requests.formatted(), ltr: true, allowTruncation: false).monospacedDigit()
+                    AntseedKeyValueRow(
+                        title: "Today",
+                        value: "\(AntseedFormat.groupDecimalString(report.today)) USDC",
+                        ltr: true,
+                        allowTruncation: false
+                    ).monospacedDigit()
+                    AntseedKeyValueRow(
+                        title: "7 days",
+                        value: "\(AntseedFormat.groupDecimalString(report.week)) USDC",
+                        ltr: true,
+                        allowTruncation: false
+                    ).monospacedDigit()
+                    AntseedKeyValueRow(
+                        title: "All time",
+                        value: "\(AntseedFormat.groupDecimalString(report.total)) USDC",
+                        ltr: true,
+                        allowTruncation: false
+                    ).monospacedDigit()
+                    AntseedKeyValueRow(
+                        title: "Total requests",
+                        value: report.requests.formatted(),
+                        ltr: true,
+                        allowTruncation: false
+                    ).monospacedDigit()
                     if report.outputTokens > 0 {
-                        AntseedKeyValueRow(title: "Output tokens", value: report.outputTokens.formatted(), ltr: true, allowTruncation: false).monospacedDigit()
+                        AntseedKeyValueRow(
+                            title: "Output tokens",
+                            value: report.outputTokens.formatted(),
+                            ltr: true,
+                            allowTruncation: false
+                        ).monospacedDigit()
                     }
-                    AntseedKeyValueRow(title: "Last report", value: AntseedFormat.timestamp(report.readAt, seconds: true), allowTruncation: false).monospacedDigit()
+                    AntseedKeyValueRow(
+                        title: "Last report",
+                        value: AntseedFormat.timestamp(report.readAt, seconds: true),
+                        allowTruncation: false
+                    ).monospacedDigit()
                 }
                 if let issue = worker.estimateProblem { note(issue, warning: true) }
                 if worker.reading {
@@ -512,7 +569,10 @@ struct AntseedColonySection: View {
         case .refreshLocalModels:
             guard !refreshing else { return }
             refreshing = true
-            Task { await mode.refreshModels(); refreshing = false }
+            Task {
+                await mode.refreshModels()
+                refreshing = false
+            }
         case .useChatModel:
             if let chat { worker.plan.modelID = chat.id }
         case .recheckExternalColony: worker.refreshEnvironmentDiagnostics(model: chosen)
@@ -573,7 +633,10 @@ struct AntseedColonySection: View {
                 .controlSize(.small).fixedSize().accessibilityIdentifier("colony.copyDiagnostics")
             }
         }
-        .help("Copies Colony session events and optional AntseedColonyFree/activity.log tail with private pool URLs, wallet addresses, and secrets automatically scrubbed.")
+        .help(
+            "Copies Colony session events and optional AntseedColonyFree/activity.log tail "
+                + "with private pool URLs, wallet addresses, and secrets automatically scrubbed."
+        )
     }
 
     private func openJoinFilePanel() {
@@ -590,7 +653,8 @@ struct AntseedColonySection: View {
                 joinImportMessage = err
                 joinImportIsError = true
             } else {
-                joinImportMessage = "Imported pool settings from \(url.lastPathComponent). Click Inspect Pool Models to view accepted models."
+                joinImportMessage = "Imported pool settings from \(url.lastPathComponent). "
+                    + "Click Inspect Pool Models to view accepted models."
                 joinImportIsError = false
                 worker.probePoolOffers()
             }

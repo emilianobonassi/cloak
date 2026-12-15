@@ -89,7 +89,10 @@ struct AntseedAntsSection: View {
                 if knownNoRewards {
                     Text("No pending rewards to claim.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else if knownNoGas {
-                    Text("Add a little ETH on Base for gas before claiming rewards.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    Text("Add a little ETH on Base for gas before claiming rewards.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } trailing: {
                 HStack(spacing: 8) {
@@ -106,7 +109,10 @@ struct AntseedAntsSection: View {
             } trailing: {
                 HStack(spacing: 8) {
                     if mode.loadingAnts { ProgressView().controlSize(.mini).accessibilityLabel("Loading ANTS") }
-                    Button("Refresh") { Task { await mode.refreshAnts() } }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || mode.loadingAnts)
+                    Button("Refresh") { Task { await mode.refreshAnts() } }
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(!mode.canUseWallet || mode.loadingAnts)
                 }
             }
         }
@@ -185,7 +191,10 @@ struct AntseedAntsSection: View {
                 AntseedPressPill(mode: mode) { if case .extend(position.id, _) = $0 { true } else { false } }
                 Button("Extend") { lock = .extend(position) }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || knownNoGas)
                 AntseedPressPill(mode: mode) { if case .maxLock(position.id, _) = $0 { true } else { false } }
-                Button(position.maxLocked == true ? "Max Lock Off" : "Max Lock") { maxLock(position) }.controlSize(.small).fixedSize().disabled(!mode.canUseWallet || knownNoGas)
+                Button(position.maxLocked == true ? "Max Lock Off" : "Max Lock") { maxLock(position) }
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(!mode.canUseWallet || knownNoGas)
                 AntseedPressPill(mode: mode) { $0 == .withdrawPreview(positions: [position.id]) }
                 Button("Withdraw") {
                     guard mode.canUseWallet, !previewing else { return }
@@ -294,8 +303,12 @@ private struct AntseedLockSheet: View {
                         Text("Amount").foregroundStyle(.secondary)
                     } trailing: {
                         HStack(spacing: 6) {
-                            TextField("Amount", text: $amount, prompt: Text("100")).labelsHidden().textFieldStyle(.roundedBorder)
-                                .monospacedDigit().environment(\.layoutDirection, .leftToRight).frame(minWidth: 100, idealWidth: 150, maxWidth: 180)
+                            TextField("Amount", text: $amount, prompt: Text("100"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .monospacedDigit()
+                                .environment(\.layoutDirection, .leftToRight)
+                                .frame(minWidth: 100, idealWidth: 150, maxWidth: 180)
                             Text("ANTS").foregroundStyle(.secondary).fixedSize()
                         }
                     }

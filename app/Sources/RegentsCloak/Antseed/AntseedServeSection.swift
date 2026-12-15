@@ -62,7 +62,12 @@ struct AntseedServeSection: View {
             } else {
                 Picker("Model", selection: $modelID) {
                     Text("Choose").tag(String?.none)
-                    ForEach(mode.localModels) { Text(verbatim: "\($0.model) · \($0.server)").lineLimit(1).truncationMode(.middle).tag(Optional($0.id)) }
+                    ForEach(mode.localModels) {
+                        Text(verbatim: "\($0.model) · \($0.server)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .tag(Optional($0.id))
+                    }
                 }.disabled(saving)
                 if let chosen {
                     Text(verbatim: "\(chosen.model) · \(chosen.baseURL)").font(.callout).textSelection(.enabled)
@@ -162,7 +167,10 @@ struct AntseedServeSection: View {
             }
             if let status = mode.sellerStatus, mode.seller == .on || mode.seller == .outside {
                 let rawState = status.state?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                AntseedKeyValueRow(title: "State", value: rawState.isEmpty ? "—" : rawState.replacingOccurrences(of: "_", with: " ").capitalized)
+                let stateValue = rawState.isEmpty
+                    ? "—"
+                    : rawState.replacingOccurrences(of: "_", with: " ").capitalized
+                AntseedKeyValueRow(title: "State", value: stateValue)
                 LabeledContent("Peers") { Text(verbatim: status.peerCount?.formatted() ?? "—").monospacedDigit() }
                 LabeledContent("Earned today") { Text(verbatim: status.earningsToday.flatMap(Double.init).map(AntseedFormat.usd) ?? "—").monospacedDigit() }
                 LabeledContent("Tokens today") { Text(verbatim: status.tokensToday?.formatted() ?? "—").monospacedDigit() }

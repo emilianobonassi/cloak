@@ -168,7 +168,8 @@ pub fn classify_routing_outcome(
             false,
         );
     }
-    // Conservative unknown vendor outcome: allow fallback only when caller permits (never Pearl or Antseed), do not fabricate a 120s outage.
+    // Conservative unknown vendor outcome: allow fallback only when caller permits
+    // (never Pearl or Antseed), do not fabricate a 120s outage.
     mk(RoutingOutcomeKind::Unavailable, 0, false, !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed), false, false)
 }
 
