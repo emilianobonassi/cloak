@@ -4666,10 +4666,23 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         .map_err(|e| AppError::Runtime(format!("taskmarket open join error: {e}")))??;
     let cfg = rt.door_state.config();
     let live_policy = taskmarket_auth::observe_live_policy(rt, &cfg)?;
-    let (profile, tor_port, tor_unix) = (cfg.effective_security_profile(), rt.tor_manager.socks_addr().map(|a| a.port()), rt.tor_manager.status().unix_socks_path);
-    let effective_port = c.config.tor_socks_port.or(tor_port);
-    if c.config.security_profile != profile || c.config.tor_socks_port != effective_port || c.config.tor_socks_unix_path != tor_unix {
-        c.config.security_profile = profile; c.config.tor_socks_port = effective_port; c.config.tor_socks_unix_path = tor_unix.clone();
+    let (profile, tor_port, tor_unix) = (
+        cfg.effective_security_profile(),
+        rt.tor_manager.socks_addr().map(|a| a.port()),
+        rt.tor_manager.status().unix_socks_path,
+    );
+    let effective_port = tor_port;
+    let profile_changed = c.config.security_profile != profile;
+    if profile_changed
+        || c.config.tor_socks_port != effective_port
+        || c.config.tor_socks_unix_path != tor_unix
+    {
+        c.config.security_profile = profile;
+        c.config.tor_socks_port = effective_port;
+        c.config.tor_socks_unix_path = tor_unix.clone();
+        if profile_changed {
+            c.invalidate_cache();
+        }
         let _ = c.save_config();
     }
     if cloak_core::taskmarket::is_shared_taskmarket_action(action) {
@@ -4709,7 +4722,8 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         TaskmarketHostCmd::UpdateConfig(mut p) => {
             if app.is_some() && p.require_biometric_on_financial_ops == Some(false) {
                 return Err(AppError::Vault(format!(
-                    "{} verification is always required for consequential Taskmarket actions and cannot be disabled.",
+                    "{} verification is always required for Taskmarket actions that spend funds \
+                     or change agreements and cannot be turned off.",
                     taskmarket_auth::owner_auth_os_label()
                 )));
             }
@@ -4762,7 +4776,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
                 taskmarket_auth::verify_owner_and_recheck_epoch(rt, app_ref, &prompt, &live_policy).await?;
             }
             let pk = load_cloud_wallet_key(rt, &kind, "unsupported Cloak wallet kind")?;
-            tm_val(c.import_dedicated_wallet(pk.to_string())?)
+            tm_val(c.reuse_cloak_wallet(pk.to_string())?)
         }
         TaskmarketHostCmd::BaseTransferTor { source_kind, gas_sponsor_kind, chain_id, to, asset, amount_atomic } => {
             if gas_sponsor_kind.as_deref().is_some_and(|s| !s.trim().is_empty()) {

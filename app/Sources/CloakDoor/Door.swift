@@ -340,7 +340,7 @@ public final class Door {
     @ObservationIgnored private var memories: [SessionKey: Memory] = [:]; @ObservationIgnored private var memorySessionOrder: [SessionKey] = []
     @ObservationIgnored private var redactionMaps: [SessionKey: RedactionMap] = [:]; @ObservationIgnored private var redactionSessionOrder: [SessionKey] = []; @ObservationIgnored private var probeFingerprints: Set<Data> = []
     @ObservationIgnored private var memoryTurns: [SessionKey: Task<Void, Never>] = [:]; @ObservationIgnored private var appFlush: Task<Void, Never>?; @ObservationIgnored private var modelsCache: [MacRoute: (data: Data, at: Date)] = [:]
-    @ObservationIgnored private var boxes: [UUID: (pass: String, fingerprint: Data, payment: Payment)] = [:]
+    @ObservationIgnored private var boxes: [UUID: (pass: String, fingerprint: Data, route: MacRoute)] = [:]
 
     private static let probeAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, modelsCacheTTL: TimeInterval = 60, maxSessionScopes = 64
     private static let cloudSwitchedOff = Failure(403, "private_cloud_off", "Private cloud was switched off for this app before sending. Try the request again.")
@@ -546,6 +546,15 @@ public final class Door {
         return hdr == "economy" || hdr == "auto-economy" || lower == "cloak-auto-economy" || lower == "cloak/cloak-auto-economy" || lower == "auto-economy"
     }
 
+    private static func isVirtualModelAlias(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "cloak-auto-economy"
+            || lower == "cloak/cloak-auto-economy"
+            || lower == "auto-economy"
+            || lower == "cloak-local-only"
+            || lower == "cloak/cloak-local-only"
+    }
+
     private func touchRedactionSession(_ key: SessionKey) {
         guard key.session != nil else { return }
         redactionSessionOrder.removeAll { $0 == key }; redactionSessionOrder.append(key)
@@ -569,8 +578,19 @@ public final class Door {
     }
 
     public func pass(for conversation: UUID, paying payment: Payment) -> String? {
-        guard state == .open else { return nil }; if let b = boxes[conversation] { return b.pass }
-        let p = Pass.make(); boxes[conversation] = (p, Pass.fingerprint(p), payment); return p
+        let route: MacRoute = switch payment {
+        case .zkapi: .zkapi
+        case .tempo: .tempo
+        case .venice: .venice
+        }
+        return pass(for: conversation, route: route)
+    }
+    public func pass(for conversation: UUID, route: MacRoute) -> String? {
+        guard state == .open else { return nil }
+        if let b = boxes[conversation] { return b.pass }
+        let p = Pass.make()
+        boxes[conversation] = (p, Pass.fingerprint(p), route)
+        return p
     }
     public func reworded(for conversation: UUID) -> String? {
         guard boxes[conversation] != nil, let user = memories[SessionKey(app: conversation, session: nil)]?.transcript.last(where: { $0.user != nil })?.user else { return nil }
@@ -752,8 +772,7 @@ public final class Door {
         if case .guest = side {
             var found: (UUID, MacRoute)?
             for (c, b) in boxes where Pass.same(b.fingerprint, presented) {
-                let r: MacRoute = switch b.payment { case .zkapi: .zkapi; case .tempo: .tempo; case .venice: .venice }
-                found = (c, r)
+                found = (c, b.route)
             }
             guard let found else { throw .pass }; return found
         }
@@ -930,10 +949,12 @@ public final class Door {
 
     private func resolveModel(route: MacRoute, askedModel: String, ordered: [String], forced: String?, side: Side, anthropic: Bool) throws(Failure) -> String {
         let ids = Set(ordered)
+        let isVirtualAlias = Self.isVirtualModelAlias(askedModel)
         switch route {
         case .pearl:
             if let forced, ids.contains(forced) { return forced }
             if ids.contains(askedModel) { return askedModel }
+            if isVirtualAlias, let first = ordered.first { return first }
             throw Failure(404, "pearl_model_not_found", "Model '\(askedModel)' is not in Pearl's live /models catalog. Refresh models and choose an available model explicitly.")
         case .local, .near, .venice, .surplus, .phala, .primeInference, .openRouter, .engy, .deepInfra,
              .akashMl, .malibu, .antseed, .chutes, .orbioIncognito, .orbioGateway,
@@ -951,7 +972,7 @@ public final class Door {
             throw Failure(503, msg.0, msg.1)
         case .tempo, .zkapi:
             if side == .mac, let forced, ids.contains(forced) { return forced }; if ids.contains(askedModel) { return askedModel }
-            guard anthropic else { throw Failure(404, "model_not_found", "The provider has no model \(askedModel).") }
+            guard anthropic || isVirtualAlias else { throw Failure(404, "model_not_found", "The provider has no model \(askedModel).") }
             if let pref = parts.preferredModel(route == .tempo ? .tempo : .zkapi), ids.contains(pref) { return pref }
             if let first = ordered.first { return first }; throw Failure(404, "model_not_found", "The provider lists no models right now.")
         }
@@ -997,10 +1018,17 @@ public final class Door {
             let retryRaw = request.headers["x-cloak-retry-count"] ?? request.headers["x-cloak-local-retry"]
             let retryCnt = UInt32(retryRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
             var marginOk = true
+            var marginReason: String? = nil
             let tmDir = parts.taskmarketDataDir() ?? parts.contextProvider(appRecord?.policy.projectID).taskmarketDataDir
             if let tid = taskID, let tmDir, !tmDir.isEmpty,
                let chk = try? CloakFFI.checkTaskMarginBudget(dataDir: tmDir, taskID: tid, estimatedMicroUSD: 1), !chk.allowed {
                 marginOk = false
+                marginReason = chk.reason
+            }
+            if !marginOk && !localOk {
+                let fallback = "Task '\(taskID ?? "")' cloud inference margin cap reached and no local model is ready; "
+                    + "install a local model ($0) or raise your margin cap."
+                throw Failure(402, "task_margin_budget_exhausted", marginReason ?? fallback)
             }
             let offlineEnforced = parts.remoteMCPPolicy().offlineEnforced
             if let dec = try? CloakFFI.classifyEconomyRoute(requestJSON: reqJSON, securityProfile: profileStr, offlineEnforced: offlineEnforced, appLocalOnly: appLocalOnly, localAvailable: localOk, cloudAvailable: cloudOk, priorLocalFailures: retryCnt, taskMarginAllowsCloud: marginOk) {
