@@ -350,7 +350,11 @@ impl SecretsBroker {
             let Some(msg) = recv_agent_msg_while(&mut client, gen_running) else { break };
             if !gen_running.load(Ordering::SeqCst) { break; }
             let is_gone = || !gen_running.load(Ordering::SeqCst) || transport::is_hung_up(&client);
-            let mut up = |body: &[u8]| -> Option<Vec<u8>> { if !gen_running.load(Ordering::SeqCst) { return None; } if upstream.is_none() { upstream = transport::connect_upstream(&self.upstream_agent_path); } let u = upstream.as_mut()?; send_agent_msg(u, body).ok()?; recv_agent_msg(u) };
+            let mut up = |body: &[u8]| -> Option<Vec<u8>> {
+                if !gen_running.load(Ordering::SeqCst) { return None; }
+                if upstream.is_none() { upstream = transport::connect_upstream(&self.upstream_agent_path); }
+                let u = upstream.as_mut()?; send_agent_msg(u, body).ok()?; recv_agent_msg(u)
+            };
             let reply = self.handle_agent_message(&msg, &mut st, &mut up, &is_gone);
             if !gen_running.load(Ordering::SeqCst) || send_agent_msg(&mut client, &reply).is_err() { break; }
         }

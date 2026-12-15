@@ -349,7 +349,7 @@ const MAX_STAGED_FILES: usize = 256;
 const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STAGED_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STAGED_DEPTH: usize = 32;
-const MAX_RECIPE_BUNDLE_BYTES: usize = 1 * 1024 * 1024;
+const MAX_RECIPE_BUNDLE_BYTES: usize = 1024 * 1024;
 
 fn read_staged_file_capped(path: &Path, max_bytes: u64) -> Result<Vec<u8>, StudioError> {
     use std::io::Read as _;

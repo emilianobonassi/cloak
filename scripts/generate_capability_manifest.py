@@ -40,7 +40,8 @@ def compute_files_sha256(rel_paths: list[str], root: Path = ROOT) -> str:
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         if p.is_file():
-            h.update(p.read_bytes())
+            # Normalize CRLF -> LF so Windows core.autocrlf checkouts hash identically to macOS/Linux.
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
         else:
             h.update(b"<MISSING>")
         h.update(b"\0")

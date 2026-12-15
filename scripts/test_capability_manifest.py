@@ -56,6 +56,22 @@ class CapabilityManifestTests(unittest.TestCase):
         ):
             self.assertEqual(by_id[cap_id]["statusTier"], "implemented")
 
+    def test_compute_files_sha256_normalizes_crlf_line_endings(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lf_dir = root / "lf"
+            crlf_dir = root / "crlf"
+            lf_dir.mkdir()
+            crlf_dir.mkdir()
+            (lf_dir / "sample.rs").write_bytes(b"fn main() {\n    println!(\"ok\");\n}\n")
+            (crlf_dir / "sample.rs").write_bytes(b"fn main() {\r\n    println!(\"ok\");\r\n}\r\n")
+            self.assertEqual(
+                gcm.compute_files_sha256(["sample.rs"], root=lf_dir),
+                gcm.compute_files_sha256(["sample.rs"], root=crlf_dir),
+            )
+
     def test_missing_failed_stale_or_wrong_platform_evidence_cannot_promote(self) -> None:
         tracked = [
             "core/crates/cloak-core/src/agent_home.rs",

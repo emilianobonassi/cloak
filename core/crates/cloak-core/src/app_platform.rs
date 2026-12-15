@@ -1125,6 +1125,7 @@ pub struct PendingProposalsSnapshot {
     pub items: Vec<PendingProposalItem>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn proposal_item(
     id: impl Into<String>, domain: (&str, &str, &str, &str), target_id: Option<String>,
     title: impl Into<String>, exact_effect: impl Into<String>, proposed_by: impl Into<String>,

@@ -200,10 +200,17 @@ fn unix_stop_disconnects_open_agent_stream_and_allows_rapid_restart() {
 
     broker.stop();
     let mut byte = [0u8; 1];
-    let n = client
-        .read(&mut byte)
-        .expect("stopped broker should close idle agent stream promptly");
-    assert_eq!(n, 0, "expected EOF on agent stream after broker.stop()");
+    match client.read(&mut byte) {
+        Ok(0) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!(
+            "stopped broker should close idle agent stream promptly (EOF or reset), got: {other:?}"
+        ),
+    }
 
     // Rapid restart immediately after stop must bind fresh sockets cleanly without old loop interference.
     broker.start("devbox").expect("rapid restart broker");
