@@ -3401,7 +3401,11 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, ctx: &agent_home_policy:
         }
         "job_list" => to_val(cloak_core::JobJournal::open(dir).map_err(map_err)?.list().map_err(map_err)?),
         "job_reconcile_startup" => {
-            let session_id = params.get("sessionId").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or_else(cloak_core::current_runtime_session_id);
+            let session_id: &str = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(cloak_core::current_runtime_session_id());
             to_val(cloak_core::JobJournal::open(dir).map_err(map_err)?.reconcile_abandoned_jobs(session_id, now).map_err(map_err)?)
         }
         "job_request_stop" => to_val(cloak_core::JobJournal::open(dir).map_err(map_err)?.request_stop(parse_uuid("jobId")?, now).map_err(map_err)?),

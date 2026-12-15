@@ -265,12 +265,25 @@ public final class Supervisor {
             case "localChat":
                 let evictedId = model.modelId
                 if !excludingManagedMlxServe {
-                    let activeId = managedMlxSnapshot?.modelID ?? (await managedMlxServe.activeModelID)
+                    let activeId: String?
+                    if let snapId = managedMlxSnapshot?.modelID {
+                        activeId = snapId
+                    } else {
+                        activeId = await managedMlxServe.activeModelID
+                    }
                     let pendingId = await managedMlxServe.pendingModelID
                     let mlxMatches = evictedId.isEmpty
                         || activeId == evictedId
                         || pendingId == evictedId
-                    if mlxMatches && (managedMlxSnapshot != nil || (await managedMlxServe.isActiveOrStarting)) {
+                    let mlxNeedsStop: Bool
+                    if !mlxMatches {
+                        mlxNeedsStop = false
+                    } else if managedMlxSnapshot != nil {
+                        mlxNeedsStop = true
+                    } else {
+                        mlxNeedsStop = await managedMlxServe.isActiveOrStarting
+                    }
+                    if mlxNeedsStop {
                         await managedMlxServe.stop()
                         clearManagedMlxSnapshotLocally()
                     }
@@ -285,7 +298,12 @@ public final class Supervisor {
                     let activeId = await managedMlxServe.activeModelID
                     mlxStillMatches = activeId.map { evictedId.isEmpty || $0 == evictedId } ?? false
                 } else {
-                    let activeId = managedMlxSnapshot?.modelID ?? (await managedMlxServe.activeModelID)
+                    let activeId: String?
+                    if let snapId = managedMlxSnapshot?.modelID {
+                        activeId = snapId
+                    } else {
+                        activeId = await managedMlxServe.activeModelID
+                    }
                     let pendingId = await managedMlxServe.pendingModelID
                     mlxStillMatches = (activeId.map { evictedId.isEmpty || $0 == evictedId } ?? false)
                         || (pendingId.map { evictedId.isEmpty || $0 == evictedId } ?? false)

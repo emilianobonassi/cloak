@@ -29,12 +29,11 @@ enum SecurityPlanesBreakUIFixtures {
         let authHash = "sha256:" + String(repeating: "a4", count: 32)
         let dims = PolicyDimensions(
             securityProfile: mode == .worst ? "privateCloud" : "localOnly",
-            appsPaused: mode == .worst,
             offlineSessionEnforced: mode == .one,
             torRunning: mode == .demo || mode == .worst,
-            requireTorForCloud: true,
-            requireTorForWork: true,
-            servingEnabled: mode == .worst
+            appsPaused: mode == .worst,
+            servingEnabled: mode == .worst,
+            requireTorForWork: true
         )
         let policy = PolicySnapshot(
             policyEpoch: mode == .huge ? 1_284 : (mode == .worst ? 42 : 1),

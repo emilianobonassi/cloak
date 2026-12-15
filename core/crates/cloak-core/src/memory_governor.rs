@@ -866,10 +866,8 @@ impl MemoryGovernor {
                 return Err(AdmissionDenied::new(estimated_bytes, budget, g.total_bytes(), reason, preempt_tokens, em_res, ea_res));
             }
         }
-        let lease_id = g
-            .work_leases
-            .get(&kind)
-            .map_or_else(|| g.alloc_work_lease_id(), |s| s.lease_id);
+        let existing_lease_id = g.work_leases.get(&kind).map(|s| s.lease_id);
+        let lease_id = existing_lease_id.unwrap_or_else(|| g.alloc_work_lease_id());
         g.work_leases.insert(
             kind,
             WorkLeaseSlot {
