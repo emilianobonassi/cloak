@@ -1,5 +1,7 @@
 # Regents Cloak — Engineering Build, Evaluation & Runbook
 
+**Mac, Windows & Linux 0.11.1 (Stable release line, 2026-12-14).** Ships strict `Local only` zero-egress enforcement, OS biometric owner auth across all value-moving wallet/bridge/Taskmarket/Agent Home operations, Linux Secret Service locked-keyring protection, Cloud Audit `B1`–`B8`/`B12`/`M1`–`M8`, 23 parser resource-limit bounds, 4-language RFC 8785 JCS conformance, and Cloud Model 7-day `New` & `Private` badges.
+
 For the Mac 0.11.0 beta, inspect a Taskmarket brief, switch networks and retry. Confirm that a missing task ID, mismatched network or absent instructions leaves the workspace unchanged. Check a successful copy and a refused copy. A workspace or launch request alone cannot prove the tool started.
 
 For Windows and Linux 0.11.0-beta.1, open two Taskmarket drafts with the same title. Edit both and switch between them. Verify the text and attachments stay with the correct conversation.

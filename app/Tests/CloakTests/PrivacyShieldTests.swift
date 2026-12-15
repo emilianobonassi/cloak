@@ -536,8 +536,10 @@ struct PrivacyShieldTests {
         #expect(launchSrc.contains("LoraTrainer.shared.stopActive()"))
 
         let aztecSrc = try String(contentsOf: appRoot.appending(path: "Sources/RegentsCloak/AztecWallet.swift"), encoding: .utf8)
-        #expect(aztecSrc.contains("URLSession.cloakEphemeralNoRedirect("))
-        #expect(aztecSrc.contains("bypassProxies: true"))
+        let aztecEngineSrc = try String(contentsOf: appRoot.appending(path: "Sources/CloakChat/AztecWalletEngine.swift"), encoding: .utf8)
+        #expect(aztecSrc.contains("AztecBrokerHTTP.makeSandboxLoopbackSession()"))
+        #expect(aztecEngineSrc.contains("URLSession.cloakEphemeralNoRedirect("))
+        #expect(aztecEngineSrc.contains("bypassProxies: true"))
 
         for rel in [
             "Sources/RegentsCloak/App/RegentsCloakApp.swift",

@@ -1,5 +1,7 @@
 # Regents Cloak Formal State-Machine & Policy Checks (`Everystate` + `OpenShell Z3`)
 
+**Mac, Windows & Linux 0.11.1 (Stable release line, 2026-12-14).** Unified `reference/formal-catalog.json` reports **47 Everystate TLA+ models (219 configs)**, **6 decisive OpenShell Z3 containment checks**, and **13 Lean 4 `CloakPPv2` theorems** (`179` trace checks) across macOS, Windows, and Linux Trust & Proofs surfaces. Formal checks verify modeled invariants in CI and do not substitute for desktop clean-installer verification or an external security audit.
+
 **Mac 0.11.0 Beta · pending.** The model suite is unchanged. Verify the task, network and copy feedback in the app separately.
 
 **Windows and Linux 0.11.0-beta.1 · pending.** Verify draft recovery and the destination shown in Chat on each platform. The formal models do not exercise the desktop interface.

@@ -537,7 +537,7 @@ def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> d
         "releases": {
             "macos": {
                 "version": mac_ver,
-                "channel": "beta",
+                "channel": "stable",
                 "betaUpdateFeed": mac_release.get("beta_update_feed"),
                 "stableUpdateFeed": mac_release.get("update_feed"),
             },

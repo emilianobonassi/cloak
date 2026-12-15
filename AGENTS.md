@@ -1,9 +1,8 @@
 # Regents Cloak: agent instructions
 
-Live published desktop builds as of `2026-12-14`:
-- **macOS Stable:** `0.10.10 (919)` (Homebrew tap remains at `0.10.8 (774)`).
-- **macOS Beta (`app/beta-appcast.xml`):** `0.11.0 Beta (1188)` (`10 MB` delta from `1115`; full `Regents-Cloak-0.11.0-1188.dmg`).
-- **Windows 11 & Linux prereleases:** `windows-0.11.0-beta.1` and `linux-0.11.0-beta.1` (published `beta.1` snapshots; later unshipped `main` commits are not inside `beta.1` until the next independently verified platform release).
+Live published desktop release line as of `2026-12-14`:
+- **macOS Stable:** `0.11.1` (superseding `0.10.10 (919)` Stable and `0.11.0 (1188)` Beta, with Homebrew tap updated automatically on Stable publish).
+- **Windows 11 & Linux (`0.11.1`):** Cut from the exact same `origin/main` `0.11.1` revision via `windows-hyperv-boot.yml` and `linux-release.yml` (superseding `windows-0.11.0-beta.1` and `linux-0.11.0-beta.1`; `0.11.1 > 0.11.0` enables automatic Tauri v2 in-app updates for both `0.10.x` and `0.11.0-beta.1` Windows testers).
 
 Verify each platform's release record, signed artifact, and download independently before announcing availability. Never describe unshipped `main` commits as released.
 
@@ -40,7 +39,7 @@ Build 878 introduced the separate Mac Beta feed (`0.11.0 Beta (1188)` is live on
 
 Run every applicable gate before pushing to `main`:
 
-1. **Size and formal coverage.** `scripts/check_budgets.py` gates production code only (`<= 315,000` prod LOC ceiling in `scripts/check_budgets.py`, excluding tests, `formal/`, `app/Sources/RegentsCloak/Dev/`, and Rust inline `#[cfg(test)]` blocks); `total_loc` is reported for visibility and never capped. Maintain working headroom during major integration waves and ratchet `MAX_PROD_LOC` down after each simplification wave. Require `BUDGET_GATE_OK`, preserve all formal models and configurations, and never compress formatting or delete tests to make a change fit.
+1. **Size and formal coverage.** `scripts/check_budgets.py` gates production code only (`<= 317,000` prod LOC ceiling in `scripts/check_budgets.py`, excluding tests, `formal/`, `app/Sources/RegentsCloak/Dev/`, and Rust inline `#[cfg(test)]` blocks); `total_loc` is reported for visibility and never capped. Maintain working headroom during major integration waves and ratchet `MAX_PROD_LOC` down after each simplification wave. Require `BUDGET_GATE_OK`, preserve all formal models and configurations, and never compress formatting or delete tests to make a change fit.
 2. **Memory & Sealed VM Floor Gate (`scripts/bench_memory.py --static-checks`, alias `--smoke`):** Must report **13/13 `[OK]`** (note: `--static-checks` / `--smoke` verifies static source/config invariants only and does **not** measure runtime memory; use `--live-pid` / `--live-tree-pid` for fail-closed physical memory measurements). Permanently enforces:
    - macOS Sealed VM boots at **`>= 2048 MiB`** (`Guest.defaultMemorySize = 2048 << 20`) with **`>= 512 MiB`** idle virtio-balloon floor (`Guest.idleBalloonTargetBytes = 512 << 20`) so Linux's 50%-RAM `tmpfs` cap (`1024 MiB`) never hits `ENOSPC` unpacking the ~285 MiB initrd during `/init` `switch_root`.
    - Windows Hyper-V boots at **`2048 MiB`** (`AllowOvercommit: true`) with `512 MiB` idle / `256 MiB` min dynamic memory.

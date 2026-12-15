@@ -1,5 +1,5 @@
-Cloak 0.11.0 for Mac · Beta
+Cloak 0.11.1 for Mac · Stable
 
-- Adds 19 routes (Pearl v2, Malibu, Phala, Orbio, OpenGradient), 85 live MCP tools, and Agent Home Stage 3 (cloak home).
-- Adds managed mlx-serve, OpenFace v0.4.0 Swarm, Bio/marimo v2, Yukon, POIDH v3, Benchmarks FFI, and cloak capabilities.
-- Hardens Private Funds Tor/ENS & Chainlink guards, Funding/Arc/Venice offline parity, and Windows AppContainer sandbox.
+- Adds Agent Home, OpenFace Swarm, Bio/marimo, Yukon, Pearl, Malibu, USB clear-signing, and 7-day New/Private badges.
+- Hardens wallets, strict Local-only zero egress, memory/job durability, 23 parser bounds, and Surplus SSE streaming.
+- Fixes macOS Voice/Summarizer bugs, Arkhai routing, Pearl redirects, and syncs 4-language JCS & 47 TLA+ proof data.
