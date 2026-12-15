@@ -256,7 +256,7 @@ struct LocalWorkWorkspaceView: View {
                 chatAvailable: chatAvailable,
                 onExternalURL: { confirmExternalURL = $0 },
                 onOpenPrivateFunds: {
-                    AppDelegate.current?.showShieldedWallet(rail: .evm)
+                    AppDelegate.current?.showShieldedWallet(rail: .privacyPools)
                 }
             ) { id, brief, attachmentURL in
                 let label = "POIDH \(id.label)"
