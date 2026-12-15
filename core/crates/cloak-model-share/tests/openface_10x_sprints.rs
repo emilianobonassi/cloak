@@ -17,12 +17,17 @@ use cloak_core::{
     ArtifactProvenance, BenchModel, DomainMcpCallContext, ModelFileSpec, SecurityProfile,
     all_domain_mcp_tool_definitions, collect_pending_proposals, domain_mcp_registry,
 };
-use cloak_model_share::fastfetch::{download_files_fastfetch_tuned, validate_fastfetch_url};
-use cloak_model_share::mcp::{dispatch_swarm_mcp_tool, list_swarm_proposals, resolve_swarm_proposal};
+use cloak_model_share::fastfetch::{
+    FastFetchSources, FastFetchTuning, download_files_fastfetch_tuned, validate_fastfetch_url,
+};
+use cloak_model_share::mcp::{
+    dispatch_swarm_mcp_tool, list_swarm_proposals, resolve_swarm_proposal,
+};
 use cloak_model_share::openface::{
     ControlPlaneContext, DEFAULT_OPENFACE_MIRROR, OPENFACE_SCHEMA_VERSION, OpenFaceBrowseQuery,
-    OpenFaceCatalogEntry, OpenFaceError, classify_repo_category, fetch_openface_endangered_slim,
-    fetch_verified_file_preview, is_previewable_text_path, pack_openface_hybrid_bytes,
+    OpenFaceCatalogEntry, OpenFaceError, OpenFacePreviewRequest, classify_repo_category,
+    fetch_openface_endangered_slim, fetch_verified_file_preview, is_previewable_text_path,
+    pack_openface_hybrid_bytes,
 };
 use cloak_model_share::runtime::{
     SeedingPolicyConfig, SeedingPolicyPreset, ShareRuntimeManager, adopt_install_for_local_chat,
@@ -47,14 +52,12 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-#[allow(clippy::too_many_arguments)]
 fn make_snapshot_line(
     repo_id: &str,
     repo_type: &str,
     summary: &str,
     tags: &[&str],
-    seeders: u64,
-    health: &str,
+    (seeders, health): (u64, &str),
     created_at: &str,
     files: &[(&str, &[u8])],
 ) -> String {
@@ -107,7 +110,11 @@ fn write_custom_mirror_snapshot(data_dir: &Path, lines: &[String]) {
         verified_entries: lines.len(),
         rejected_entries: 0,
     };
-    fs::write(dir.join("catalog-snapshot.meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    fs::write(
+        dir.join("catalog-snapshot.meta.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
 }
 
 /// Minimal valid GGUF v3 binary header accepted by `inspect_local_gguf_file` (magic + v3 + 0 tensors + 1 KV).
@@ -138,18 +145,19 @@ fn sprint1_sqlite_fts5_index_categories_sort_sanitization_and_sha_lookup() {
             "model",
             "Fast local coding assistant",
             &["code", "gguf"],
-            120,
-            "healthy",
+            (120, "healthy"),
             "2026-12-10T00:00:00Z",
-            &[("Qwen3-Coder-Q4_K_M.gguf", &coder_weights), ("LICENSE", b"Apache-2.0")],
+            &[
+                ("Qwen3-Coder-Q4_K_M.gguf", &coder_weights),
+                ("LICENSE", b"Apache-2.0"),
+            ],
         ),
         make_snapshot_line(
             "BAAI/bge-m3-embeddings",
             "model",
             "Multilingual dense embeddings",
             &["embeddings"],
-            2,
-            "endangered",
+            (2, "endangered"),
             "2026-12-12T00:00:00Z",
             &[("model.safetensors", &[1u8; 4096]), ("LICENSE", b"MIT")],
         ),
@@ -158,8 +166,7 @@ fn sprint1_sqlite_fts5_index_categories_sort_sanitization_and_sha_lookup() {
             "model",
             "Speech recognition audio model",
             &["audio"],
-            45,
-            "healthy",
+            (45, "healthy"),
             "2026-12-14T00:00:00Z",
             &[("model.safetensors", &[2u8; 1024]), ("LICENSE", b"MIT")],
         ),
@@ -167,8 +174,14 @@ fn sprint1_sqlite_fts5_index_categories_sort_sanitization_and_sha_lookup() {
     write_custom_mirror_snapshot(tmp.path(), &lines);
 
     assert!(snapshot_local_status(tmp.path()).is_some());
-    assert_eq!(classify_repo_category("dataset", "org/d", "", &[]), "dataset");
-    assert_eq!(classify_repo_category("model", "Qwen/Qwen3-Coder", "", &[]), "coding");
+    assert_eq!(
+        classify_repo_category("dataset", "org/d", "", &[]),
+        "dataset"
+    );
+    assert_eq!(
+        classify_repo_category("model", "Qwen/Qwen3-Coder", "", &[]),
+        "coding"
+    );
 
     // 1. FTS5 search + automatic SQLite index materialization.
     let res = search_local_snapshot(
@@ -183,7 +196,11 @@ fn sprint1_sqlite_fts5_index_categories_sort_sanitization_and_sha_lookup() {
     assert_eq!(res.items.len(), 1);
     assert_eq!(res.items[0].item.repo_id, "Qwen/Qwen3-Coder-7B-GGUF");
     assert_eq!(res.items[0].item.category, "coding");
-    assert!(tmp.path().join("model-share/openface-cache/catalog-snapshot.sqlite").is_file());
+    assert!(
+        tmp.path()
+            .join("model-share/openface-cache/catalog-snapshot.sqlite")
+            .is_file()
+    );
 
     // 2. Category + Sort ("smallest" puts whisper 1 KiB first; "endangered" puts BAAI first; "newest" puts whisper first).
     let smallest = search_local_snapshot(
@@ -195,7 +212,10 @@ fn sprint1_sqlite_fts5_index_categories_sort_sanitization_and_sha_lookup() {
         },
     )
     .unwrap();
-    assert_eq!(smallest.items[0].item.repo_id, "openai/whisper-large-v3-turbo");
+    assert_eq!(
+        smallest.items[0].item.repo_id,
+        "openai/whisper-large-v3-turbo"
+    );
 
     let endangered = search_local_snapshot(
         tmp.path(),
@@ -218,7 +238,10 @@ fn sprint1_sqlite_fts5_index_categories_sort_sanitization_and_sha_lookup() {
     )
     .unwrap();
     assert_eq!(audio_only.items.len(), 1);
-    assert_eq!(audio_only.items[0].item.repo_id, "openai/whisper-large-v3-turbo");
+    assert_eq!(
+        audio_only.items[0].item.repo_id,
+        "openai/whisper-large-v3-turbo"
+    );
 
     // 3. Adversarial FTS5 operator input must never error.
     let weird = search_local_snapshot(
@@ -260,7 +283,9 @@ async fn sprint1_verified_file_preview_and_tamper_rejection() {
     let p_clone = py_body.clone();
     tokio::spawn(async move {
         for _ in 0..4 {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             let mut req_buf = [0u8; 2048];
             let n = sock.read(&mut req_buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&req_buf[..n]);
@@ -281,16 +306,23 @@ async fn sprint1_verified_file_preview_and_tamper_rejection() {
     });
 
     let base = format!("http://{addr}");
-    // Blocked under LocalOnly!
+    let preview_req =
+        |rel_path: &'static str, expected_sha256: &'static str| OpenFacePreviewRequest {
+            data_dir: None,
+            mirror_url: Some(base.as_str()),
+            repo_type: "model",
+            repo_id: "Qwen/Demo",
+            revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            subset: "",
+            rel_path,
+            expected_sha256,
+        };
     let denied = fetch_verified_file_preview(
-        None,
-        Some(&base),
-        "model",
-        "Qwen/Demo",
-        &"a".repeat(40),
-        "",
-        "README.md",
-        &readme_sha,
+        OpenFacePreviewRequest {
+            rel_path: "README.md",
+            expected_sha256: &readme_sha,
+            ..preview_req("README.md", "")
+        },
         ControlPlaneContext {
             tor_socks_proxy: None,
             via_tor: false,
@@ -308,7 +340,12 @@ async fn sprint1_verified_file_preview_and_tamper_rejection() {
         offline_session_enforced: false,
     };
     let prev = fetch_verified_file_preview(
-        None, Some(&base), "model", "Qwen/Demo", &"a".repeat(40), "", "README.md", &readme_sha, ok_ctx,
+        OpenFacePreviewRequest {
+            rel_path: "README.md",
+            expected_sha256: &readme_sha,
+            ..preview_req("README.md", "")
+        },
+        ok_ctx,
     )
     .await
     .unwrap();
@@ -317,7 +354,12 @@ async fn sprint1_verified_file_preview_and_tamper_rejection() {
 
     // Second read hits the in-memory LRU cache without touching network.
     let cached = fetch_verified_file_preview(
-        None, Some(&base), "model", "Qwen/Demo", &"a".repeat(40), "", "README.md", &readme_sha, ok_ctx,
+        OpenFacePreviewRequest {
+            rel_path: "README.md",
+            expected_sha256: &readme_sha,
+            ..preview_req("README.md", "")
+        },
+        ok_ctx,
     )
     .await
     .unwrap();
@@ -325,7 +367,12 @@ async fn sprint1_verified_file_preview_and_tamper_rejection() {
 
     // Python file flags `is_python_code` + warning.
     let py_prev = fetch_verified_file_preview(
-        None, Some(&base), "model", "Qwen/Demo", &"a".repeat(40), "", "modeling.py", &py_sha, ok_ctx,
+        OpenFacePreviewRequest {
+            rel_path: "modeling.py",
+            expected_sha256: &py_sha,
+            ..preview_req("modeling.py", "")
+        },
+        ok_ctx,
     )
     .await
     .unwrap();
@@ -333,10 +380,18 @@ async fn sprint1_verified_file_preview_and_tamper_rejection() {
 
     // Tampered response fails SHA-256 verification.
     let tampered = fetch_verified_file_preview(
-        None, Some(&base), "model", "Qwen/Demo", &"a".repeat(40), "", "tampered.md", &readme_sha, ok_ctx,
+        OpenFacePreviewRequest {
+            rel_path: "tampered.md",
+            expected_sha256: &readme_sha,
+            ..preview_req("tampered.md", "")
+        },
+        ok_ctx,
     )
     .await;
-    assert!(matches!(tampered, Err(OpenFaceError::VerificationFailed(_))));
+    assert!(matches!(
+        tampered,
+        Err(OpenFaceError::VerificationFailed(_))
+    ));
 }
 
 #[test]
@@ -344,12 +399,22 @@ fn sprint1_adopt_for_chat_and_sprint2_ollama_export_and_seeding_policy() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src-gguf");
     fs::create_dir_all(&src).unwrap();
-    fs::write(src.join("demo-Q4_K_M.gguf"), minimal_valid_gguf_bytes("qwen2")).unwrap();
+    fs::write(
+        src.join("demo-Q4_K_M.gguf"),
+        minimal_valid_gguf_bytes("qwen2"),
+    )
+    .unwrap();
     fs::write(src.join("LICENSE"), b"Apache-2.0\n").unwrap();
 
     let mgr = ShareRuntimeManager::default();
     let inst = mgr
-        .pack_local_dir_for_sharing(tmp.path(), &src, "Qwen/Qwen3-Demo-GGUF", &"b".repeat(40), "Apache-2.0")
+        .pack_local_dir_for_sharing(
+            tmp.path(),
+            &src,
+            "Qwen/Qwen3-Demo-GGUF",
+            &"b".repeat(40),
+            "Apache-2.0",
+        )
         .unwrap();
 
     // Sprint 1: 1-click Adopt & Run pins into PinnedArtifactStore and activates!
@@ -365,22 +430,44 @@ fn sprint1_adopt_for_chat_and_sprint2_ollama_export_and_seeding_policy() {
     assert!(adopted.activated);
     assert!(adopted.artifact.files_verified);
     assert_eq!(adopted.artifact.display_name, "Qwen/Qwen3-Demo-GGUF");
-    assert!(matches!(adopted.artifact.provenance, ArtifactProvenance::LocalFile { .. }));
-    assert_eq!(adopted.store.active_artifact_id.as_deref(), Some(adopted.artifact.artifact_id.as_str()));
+    assert!(matches!(
+        adopted.artifact.provenance,
+        ArtifactProvenance::LocalFile { .. }
+    ));
+    assert_eq!(
+        adopted.store.active_artifact_id.as_deref(),
+        Some(adopted.artifact.artifact_id.as_str())
+    );
 
     // Sprint 2: Ollama Modelfile export creates D10-isolated CoW copy + 0600 Modelfile.
     assert!(validate_ollama_model_name("../evil").is_err());
     assert!(validate_ollama_modelfile_path(Path::new("/tmp/bad\"#path.gguf")).is_err());
-    let ollama = export_install_to_ollama(tmp.path(), &inst.install_id, Some("qwen3-demo:q4"), false).unwrap();
+    let ollama =
+        export_install_to_ollama(tmp.path(), &inst.install_id, Some("qwen3-demo:q4"), false)
+            .unwrap();
     assert_eq!(ollama.model_name, "qwen3-demo:q4");
     assert!(Path::new(&ollama.modelfile_path).is_file());
-    assert!(fs::read_to_string(&ollama.modelfile_path).unwrap().starts_with("FROM "));
-    assert_ne!(Path::new(&ollama.gguf_path), inst.payload_dir.join("demo-Q4_K_M.gguf"));
+    assert!(
+        fs::read_to_string(&ollama.modelfile_path)
+            .unwrap()
+            .starts_with("FROM ")
+    );
+    assert_ne!(
+        Path::new(&ollama.gguf_path),
+        inst.payload_dir.join("demo-Q4_K_M.gguf")
+    );
 
     // Sprint 2: Seeding policy preset persistence + clamping.
-    let saved = save_seeding_policy(tmp.path(), SeedingPolicyConfig::for_preset(SeedingPolicyPreset::Contributor)).unwrap();
+    let saved = save_seeding_policy(
+        tmp.path(),
+        SeedingPolicyConfig::for_preset(SeedingPolicyPreset::Contributor),
+    )
+    .unwrap();
     assert_eq!(saved.upload_cap_bps, 20 << 20);
-    assert_eq!(load_seeding_policy(tmp.path()).preset, SeedingPolicyPreset::Contributor);
+    assert_eq!(
+        load_seeding_policy(tmp.path()).preset,
+        SeedingPolicyPreset::Contributor
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -391,10 +478,18 @@ async fn sprint2_fastfetch_parallel_ranges_ssrf_and_endangered_slim() {
     assert!(validate_fastfetch_url("https://[fd00::1]/model.gguf", false).is_err());
     assert!(validate_fastfetch_url("https://[::ffff:127.0.0.1]/model.gguf", false).is_err());
     assert!(validate_fastfetch_url("https://user:pass@huggingface.co/a", false).is_err());
-    assert!(validate_fastfetch_url("https://huggingface.co/Qwen/Qwen3/resolve/main/m.gguf", false).is_ok());
+    assert!(
+        validate_fastfetch_url(
+            "https://huggingface.co/Qwen/Qwen3/resolve/main/m.gguf",
+            false
+        )
+        .is_ok()
+    );
 
     // Local Range-capable server proving parallel chunk fetches + SHA-256 verification.
-    let payload: Vec<u8> = (0..(128 * 1024usize)).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+    let payload: Vec<u8> = (0..(128 * 1024usize))
+        .map(|i| ((i * 29 + 7) % 251) as u8)
+        .collect();
     let payload_sha = hex::encode(Sha256::digest(&payload));
     let range_hits = Arc::new(AtomicUsize::new(0));
 
@@ -404,7 +499,9 @@ async fn sprint2_fastfetch_parallel_ranges_ssrf_and_endangered_slim() {
     let hits_c = Arc::clone(&range_hits);
     tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             let data = Arc::clone(&data);
             let hits_c = Arc::clone(&hits_c);
             tokio::spawn(async move {
@@ -432,14 +529,18 @@ async fn sprint2_fastfetch_parallel_ranges_ssrf_and_endangered_slim() {
                             "seeder_count": 1,
                             "health": "endangered"
                         }]
-                    })).unwrap();
+                    }))
+                    .unwrap();
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = sock.write_all(hdr.as_bytes()).await;
                     let _ = sock.write_all(&body).await;
-                } else if let Some(line) = req.lines().find(|l| l.to_ascii_lowercase().starts_with("range: bytes=")) {
+                } else if let Some(line) = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range: bytes="))
+                {
                     hits_c.fetch_add(1, Ordering::Relaxed);
                     let spec = line.split('=').nth(1).unwrap().trim();
                     let (s, e) = spec.split_once('-').unwrap();
@@ -472,14 +573,18 @@ async fn sprint2_fastfetch_parallel_ranges_ssrf_and_endangered_slim() {
     download_files_fastfetch_tuned(
         tmp.path(),
         &specs,
-        &base,
-        &[],
-        &[],
-        32 * 1024, // 32 KiB threshold
-        32 * 1024, // 32 KiB chunks -> 4 parallel chunks
-        4,
+        FastFetchSources {
+            base_url: &base,
+            extra_webseed_bases: &[],
+            reuse_roots: &[],
+        },
+        FastFetchTuning {
+            range_threshold: 32 * 1024, // 32 KiB threshold
+            chunk_size: 32 * 1024,      // 32 KiB chunks -> 4 parallel chunks
+            max_workers: 4,
+            allow_loopback: true,
+        },
         &mut stop_rx,
-        true,
         |_| {},
     )
     .await
@@ -536,7 +641,8 @@ fn sprint2_head_tail_prehash_and_cow_dedupe_protects_payloads() {
     assert_eq!(p1, p2);
     assert_ne!(p1, p3);
 
-    let dry = scan_and_dedupe_local_weights(&data_dir, &[cache_a.clone(), cache_b.clone()], false).unwrap();
+    let dry = scan_and_dedupe_local_weights(&data_dir, &[cache_a.clone(), cache_b.clone()], false)
+        .unwrap();
     assert!(dry.dry_run);
     assert_eq!(dry.duplicate_groups.len(), 1);
     assert_eq!(dry.reclaimable_bytes, 96 * 1024);
@@ -562,9 +668,8 @@ fn sprint3_bep44_signed_dht_and_nostr_nip35_dual_crypto_bridge() {
     let sc = SEC_FLAG_PICKLE | SEC_FLAG_PYTHON;
     let now = Utc::now().timestamp();
     // Canonical sorted bencoded payload: i1, i2, r, sc, sz, ts, v
-    let raw_v = format!(
-        "d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci{sc}e2:szi123456e2:tsi{now}e1:vi1ee"
-    );
+    let raw_v =
+        format!("d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci{sc}e2:szi123456e2:tsi{now}e1:vi1ee");
     let seq = now;
     let sign_buf = bep44_signing_buffer(&salt, seq, raw_v.as_bytes());
     let sig_hex = hex::encode(key.sign(&sign_buf).as_ref());
@@ -576,7 +681,8 @@ fn sprint3_bep44_signed_dht_and_nostr_nip35_dual_crypto_bridge() {
         sig: sig_hex,
         v_hex: hex::encode(raw_v.as_bytes()),
     };
-    let verified = verify_bep44_record(&rec, Some(("model", "Qwen/Qwen3-8B", "")), &[&pub_hex], now).unwrap();
+    let verified =
+        verify_bep44_record(&rec, Some(("model", "Qwen/Qwen3-8B", "")), &[&pub_hex], now).unwrap();
     assert!(verified.trusted_official_witness);
     assert!(verified.has_pickle_files && verified.has_python_code);
     assert_eq!(verified.size_bytes, 123456);
@@ -600,7 +706,13 @@ fn sprint3_bep44_signed_dht_and_nostr_nip35_dual_crypto_bridge() {
             vec!["title".into(), "Qwen/Qwen3-8B".into()],
             vec!["x".into(), i1.clone()],
             vec!["i".into(), format!("btmh:1220{i2}")],
-            vec!["openface_repo".into(), "model".into(), "Qwen/Qwen3-8B".into(), "".into(), rev.clone()],
+            vec![
+                "openface_repo".into(),
+                "model".into(),
+                "Qwen/Qwen3-8B".into(),
+                "".into(),
+                rev.clone(),
+            ],
             vec!["openface_witness".into(), pub_hex.clone(), rec_b64],
         ],
         content: "Verified OpenFace swarm pointer".into(),
@@ -617,7 +729,9 @@ fn sprint3_bep44_signed_dht_and_nostr_nip35_dual_crypto_bridge() {
     // Tampered infohash in Nostr `x` tag fails cross-check against signed BEP-44 proof.
     ev.tags[1][1] = "9".repeat(40);
     ev.id = compute_nostr_event_id(&ev).unwrap();
-    assert!(verify_nostr_nip35_event(&serde_json::to_string(&ev).unwrap(), &[&pub_hex], now).is_err());
+    assert!(
+        verify_nostr_nip35_event(&serde_json::to_string(&ev).unwrap(), &[&pub_hex], now).is_err()
+    );
 }
 
 #[test]
@@ -628,10 +742,16 @@ fn sprint3_swarm_mcp_tools_local_only_proposals_and_bench_model_provenance() {
     bm.openface_repo_id = Some("Qwen/Qwen3-8B-GGUF".into());
     let encoded = serde_json::to_string(&bm).unwrap();
     let decoded: BenchModel = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(decoded.openface_infohash_v2.as_deref(), Some("c".repeat(64).as_str()));
+    assert_eq!(
+        decoded.openface_infohash_v2.as_deref(),
+        Some("c".repeat(64).as_str())
+    );
 
     // 2. All 6 cloak_swarm_* tools registered & strictly local-only (`remote_safe == false`).
-    let desc = domain_mcp_registry().iter().find(|d| d.domain_id == "model_swarm").unwrap();
+    let desc = domain_mcp_registry()
+        .iter()
+        .find(|d| d.domain_id == "model_swarm")
+        .unwrap();
     assert!(!desc.remote_safe && !desc.remote_propose_safe);
     let defs = all_domain_mcp_tool_definitions();
     for tool in [
@@ -642,7 +762,10 @@ fn sprint3_swarm_mcp_tools_local_only_proposals_and_bench_model_provenance() {
         "cloak_swarm_export_hf_cache",
         "cloak_swarm_dedupe_scan",
     ] {
-        assert!(defs.iter().any(|d| d["name"] == tool), "missing MCP tool {tool}");
+        assert!(
+            defs.iter().any(|d| d["name"] == tool),
+            "missing MCP tool {tool}"
+        );
     }
 
     let tmp = tempfile::tempdir().unwrap();
@@ -657,11 +780,21 @@ fn sprint3_swarm_mcp_tools_local_only_proposals_and_bench_model_provenance() {
         private_terms: Vec::new(),
         private_corpus: Vec::new(),
     };
-    let blocked = dispatch_swarm_mcp_tool(tmp.path(), tmp.path(), "cloak_swarm_status", &json!({}), &remote_ctx);
+    let blocked = dispatch_swarm_mcp_tool(
+        tmp.path(),
+        tmp.path(),
+        "cloak_swarm_status",
+        &json!({}),
+        &remote_ctx,
+    );
     assert_eq!(blocked.unwrap_err().0, 403);
 
     // 3. Local agent can propose a download -> surfaces in `collect_pending_proposals` -> owner can dismiss.
-    let local_ctx = DomainMcpCallContext { is_remote: false, caller_label: Some("Claude Code".into()), ..remote_ctx };
+    let local_ctx = DomainMcpCallContext {
+        is_remote: false,
+        caller_label: Some("Claude Code".into()),
+        ..remote_ctx
+    };
     let secret_blocked = dispatch_swarm_mcp_tool(
         tmp.path(),
         tmp.path(),
@@ -688,10 +821,16 @@ fn sprint3_swarm_mcp_tools_local_only_proposals_and_bench_model_provenance() {
     assert_eq!(list_swarm_proposals(tmp.path()).unwrap().len(), 1);
 
     let inbox = collect_pending_proposals(tmp.path(), SecurityProfile::PrivateCloud, false, 1);
-    assert!(inbox.items.iter().any(|i| i.id == prop_id && i.domain_id == "model_swarm"));
+    assert!(
+        inbox
+            .items
+            .iter()
+            .any(|i| i.id == prop_id && i.domain_id == "model_swarm")
+    );
 
     assert!(resolve_swarm_proposal(tmp.path(), &prop_id, "dismissed").unwrap());
-    let inbox_after = collect_pending_proposals(tmp.path(), SecurityProfile::PrivateCloud, false, 1);
+    let inbox_after =
+        collect_pending_proposals(tmp.path(), SecurityProfile::PrivateCloud, false, 1);
     assert!(!inbox_after.items.iter().any(|i| i.id == prop_id));
 
     // 4. MCP `cloak_swarm_dedupe_scan` refuses Cloak `data_dir`, `~/.ssh`, and arbitrary non-cache dirs,
@@ -766,9 +905,16 @@ fn state_machine_audit_bencode_canonical_fts5_sort_and_dedupe_protection() {
     assert!(verify_bep44_record(&sign_bep44(bad_zero.as_bytes()), None, &[], now).is_err());
     let bad_lead = format!("d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci01e2:szi100e2:tsi{now}e1:vi1ee");
     assert!(verify_bep44_record(&sign_bep44(bad_lead.as_bytes()), None, &[], now).is_err());
-    let bad_future_ts = format!("d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci0e2:szi100e2:tsi{}e1:vi1ee", now + 48 * 3600);
+    let bad_future_ts = format!(
+        "d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci0e2:szi100e2:tsi{}e1:vi1ee",
+        now + 48 * 3600
+    );
     assert!(verify_bep44_record(&sign_bep44(bad_future_ts.as_bytes()), None, &[], now).is_err());
-    let deep_nest = format!("d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci0e2:szi100e2:tsi{now}e1:vi1e1:z{}{}e", "l".repeat(20), "e".repeat(20));
+    let deep_nest = format!(
+        "d2:i140:{i1}2:i264:{i2}1:r40:{rev}2:sci0e2:szi100e2:tsi{now}e1:vi1e1:z{}{}e",
+        "l".repeat(20),
+        "e".repeat(20)
+    );
     assert!(verify_bep44_record(&sign_bep44(deep_nest.as_bytes()), None, &[], now).is_err());
 
     // 2. Dedupe excludes ALL of `data_dir` (wallet, credentials, science, model-share) and sensitive host dirs (~/.ssh).
@@ -785,8 +931,16 @@ fn state_machine_audit_bencode_canonical_fts5_sort_and_dedupe_protection() {
         fs::write(d.join("a.gguf"), &blob).unwrap();
         fs::write(d.join("b.gguf"), &blob).unwrap();
     }
-    let rep = scan_and_dedupe_local_weights(&data_root, &[share_sub, wallet_sub, ssh_sub, tmp.path().to_path_buf()], true).unwrap();
-    assert_eq!(rep.files_scanned, 0, "entire data_dir and sensitive host dirs like .ssh must be skipped by dedupe");
+    let rep = scan_and_dedupe_local_weights(
+        &data_root,
+        &[share_sub, wallet_sub, ssh_sub, tmp.path().to_path_buf()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        rep.files_scanned, 0,
+        "entire data_dir and sensitive host dirs like .ssh must be skipped by dedupe"
+    );
 
     // 3. Explicit `most_seeded` sort is respected even when `query` is non-empty!
     let lines = vec![
@@ -795,8 +949,7 @@ fn state_machine_audit_bencode_canonical_fts5_sort_and_dedupe_protection() {
             "model",
             "Small local chat model",
             &["chat"],
-            2,
-            "endangered",
+            (2, "endangered"),
             "2026-12-10T00:00:00Z",
             &[("model.gguf", &[1u8; 4096]), ("LICENSE", b"Apache-2.0")],
         ),
@@ -805,8 +958,7 @@ fn state_machine_audit_bencode_canonical_fts5_sort_and_dedupe_protection() {
             "model",
             "Popular local chat model",
             &["chat"],
-            900,
-            "healthy",
+            (900, "healthy"),
             "2026-12-10T00:00:00Z",
             &[("model.gguf", &[2u8; 4096]), ("LICENSE", b"Apache-2.0")],
         ),
@@ -819,7 +971,8 @@ fn state_machine_audit_bencode_canonical_fts5_sort_and_dedupe_protection() {
             sort_by: Some("most_seeded".into()),
             ..Default::default()
         },
-    ).unwrap();
+    )
+    .unwrap();
     assert_eq!(sorted.items.len(), 2);
     assert_eq!(sorted.items[0].item.repo_id, "community/Qwen3-Popular");
 }
@@ -837,8 +990,14 @@ fn part_a_audit_seatbelt_ssrf_ipv6_cgnat_and_coordinator_lease_recovery() {
         readonly_seed_dir: None,
         worker_exe_path: PathBuf::from("/usr/bin/true"),
     });
-    assert!(!dl_sbpl.contains("(allow network-inbound)"), "download profile must forbid network-inbound");
-    assert!(!dl_sbpl.contains("(allow network-bind)\n"), "download profile must forbid unrestricted TCP bind");
+    assert!(
+        !dl_sbpl.contains("(allow network-inbound)"),
+        "download profile must forbid network-inbound"
+    );
+    assert!(
+        !dl_sbpl.contains("(allow network-bind)\n"),
+        "download profile must forbid unrestricted TCP bind"
+    );
     assert!(dl_sbpl.contains("(allow network-bind (local udp \"*:*\"))"));
 
     let seed_sbpl = build_macos_seatbelt_profile(&SandboxConfig {
@@ -861,7 +1020,10 @@ fn part_a_audit_seatbelt_ssrf_ipv6_cgnat_and_coordinator_lease_recovery() {
         "2001:db8::1",
     ] {
         let ip: IpAddr = bad.parse().unwrap();
-        assert!(is_prohibited_public_ip(ip), "expected {bad} to be prohibited");
+        assert!(
+            is_prohibited_public_ip(ip),
+            "expected {bad} to be prohibited"
+        );
     }
     assert!(validate_public_tracker_url("http://[::ffff:127.0.0.1]:6969/announce").is_err());
     assert!(validate_public_tracker_url("http://evil.localhost:6969/announce").is_err());
@@ -883,7 +1045,8 @@ fn part_a_audit_seatbelt_ssrf_ipv6_cgnat_and_coordinator_lease_recovery() {
         Some(16_384),
         &[],
         &[],
-    ).unwrap();
+    )
+    .unwrap();
     let entry: OpenFaceCatalogEntry = serde_json::from_value(json!({
         "manifest": {
             "schema_version": cloak_model_share::openface::OPENFACE_SCHEMA_VERSION,
@@ -901,35 +1064,103 @@ fn part_a_audit_seatbelt_ssrf_ipv6_cgnat_and_coordinator_lease_recovery() {
             "created_at": Utc::now(),
         },
         "has_torrent_blob": true
-    })).unwrap();
+    }))
+    .unwrap();
     let pkg = cloak_model_share::openface::build_verified_package_from_parts(
         DEFAULT_OPENFACE_MIRROR,
         entry,
         packed.torrent_bytes,
-    ).unwrap();
+    )
+    .unwrap();
 
     let data_dir = tmp.path().join("data");
     let mut coord = ModelDistributionCoordinator::open(&data_dir).unwrap();
-    coord.sync_policy(SecurityProfile::PrivateCloud, false).unwrap();
-    let plan = coord.plan_install(&pkg.artifact, &pkg.binding, Some(&pkg.rights), pkg.audited.trust_badge, None, true).unwrap();
-    let job = coord.start_install_job("audit-pause-1", &plan, cloak_core::ModelTransferSource::HttpsProvisioning, 100 << 20, true, 3600).unwrap();
+    coord
+        .sync_policy(SecurityProfile::PrivateCloud, false)
+        .unwrap();
+    let plan = coord
+        .plan_install(
+            &pkg.artifact,
+            &pkg.binding,
+            Some(&pkg.rights),
+            pkg.audited.trust_badge,
+            None,
+            true,
+        )
+        .unwrap();
+    let job = coord
+        .start_install_job(
+            "audit-pause-1",
+            &plan,
+            cloak_core::ModelTransferSource::HttpsProvisioning,
+            100 << 20,
+            true,
+            3600,
+        )
+        .unwrap();
     // Policy downgrade pauses the job AND releases lease-job-<id> so discard_staging & retry work immediately!
-    let (_, paused, _) = coord.sync_policy(SecurityProfile::LocalOnly, false).unwrap();
+    let (_, paused, _) = coord
+        .sync_policy(SecurityProfile::LocalOnly, false)
+        .unwrap();
     assert_eq!(paused, vec![job.job_id.clone()]);
-    assert!(coord.discard_staging(&job.job_id).is_ok(), "discard_staging must not be wedged after sync_policy pause");
-    coord.sync_policy(SecurityProfile::PrivateCloud, false).unwrap();
-    let plan2 = coord.plan_install(&pkg.artifact, &pkg.binding, Some(&pkg.rights), pkg.audited.trust_badge, None, true).unwrap();
-    let job2 = coord.start_install_job("audit-retry-2", &plan2, cloak_core::ModelTransferSource::HttpsProvisioning, 100 << 20, true, 3600).unwrap();
+    assert!(
+        coord.discard_staging(&job.job_id).is_ok(),
+        "discard_staging must not be wedged after sync_policy pause"
+    );
+    coord
+        .sync_policy(SecurityProfile::PrivateCloud, false)
+        .unwrap();
+    let plan2 = coord
+        .plan_install(
+            &pkg.artifact,
+            &pkg.binding,
+            Some(&pkg.rights),
+            pkg.audited.trust_badge,
+            None,
+            true,
+        )
+        .unwrap();
+    let job2 = coord
+        .start_install_job(
+            "audit-retry-2",
+            &plan2,
+            cloak_core::ModelTransferSource::HttpsProvisioning,
+            100 << 20,
+            true,
+            3600,
+        )
+        .unwrap();
     fs::write(job2.staging_dir.join("model.gguf"), &weights).unwrap();
     fs::write(job2.staging_dir.join("LICENSE"), license).unwrap();
 
     // Crash after AfterPayloadPromote -> reopen MUST clean orphan payload_dir!
-    assert!(coord.commit_staged_job_with_crash_hook(&job2.job_id, &pkg.artifact, &pkg.binding, &pkg.torrent_bytes, None, Some(CrashPoint::AfterPayloadPromote)).is_err());
-    let orphan_payload_dir = coord.journal.pending_txs.values().next().unwrap().payload_dir.clone();
+    assert!(
+        coord
+            .commit_staged_job_with_crash_hook(
+                &job2.job_id,
+                &pkg.artifact,
+                &pkg.binding,
+                &pkg.torrent_bytes,
+                None,
+                Some(CrashPoint::AfterPayloadPromote)
+            )
+            .is_err()
+    );
+    let orphan_payload_dir = coord
+        .journal
+        .pending_txs
+        .values()
+        .next()
+        .unwrap()
+        .payload_dir
+        .clone();
     assert!(orphan_payload_dir.exists());
     drop(coord);
 
     let reopened = ModelDistributionCoordinator::open(&data_dir).unwrap();
-    assert!(!orphan_payload_dir.exists(), "restart recovery must clean orphan payload_dir left by interrupted commit");
+    assert!(
+        !orphan_payload_dir.exists(),
+        "restart recovery must clean orphan payload_dir left by interrupted commit"
+    );
     assert!(reopened.journal.installs.is_empty());
 }

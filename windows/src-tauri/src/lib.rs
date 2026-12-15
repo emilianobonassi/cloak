@@ -4012,7 +4012,13 @@ fn share_control_ctx<'a>(cfg: &CloakConfig, tor_proxy: Option<&'a str>, via_tor:
 rt_cmds! {
     async
     browse_openface_catalog(
-        mirror_url: Option<String>, query: Option<String>, category: Option<String>, health: Option<String>, sort_by: Option<String>, limit: Option<u32>, offset: Option<u32>,
+        mirror_url: Option<String>,
+        query: Option<String>,
+        category: Option<String>,
+        health: Option<String>,
+        sort_by: Option<String>,
+        limit: Option<u32>,
+        offset: Option<u32>,
         max_size_bytes: Option<u64>, safe_only: Option<bool>, official_only: Option<bool>, via_tor: Option<bool>, offline_snapshot_only: Option<bool>
     ) -> Value, |rt| {
         let cfg = rt.door_state.config();
@@ -4064,7 +4070,12 @@ rt_cmds! {
     start_pirateface_download(
         repo_id: String, quant: Option<String>, include_patterns: Option<Vec<String>>, license_hint: Option<String>,
         expected_revision: Option<String>, expected_infohash: Option<String>, expected_manifest_fingerprint: Option<String>,
-        api_base: Option<String>, use_p2p: bool, transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>, allow_dht: Option<bool>, via_tor: Option<bool>, explicit_p2p_consent: bool
+        api_base: Option<String>,
+        use_p2p: bool,
+        transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>,
+        allow_dht: Option<bool>,
+        via_tor: Option<bool>,
+        explicit_p2p_consent: bool
     ) -> Value, |rt| {
         let cfg = rt.door_state.config();
         let st = cloak_model_share::runtime::global_share_runtime()
@@ -4076,7 +4087,15 @@ rt_cmds! {
             }).await.map_err(|e| AppError::Runtime(e.to_string()))?;
         platform_io::to_json_value(st)
     };
-    start_openface_download(selection: cloak_model_share::openface::OpenFaceSelection, include_patterns: Option<Vec<String>>, use_p2p: bool, transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>, allow_dht: Option<bool>, via_tor: Option<bool>, explicit_p2p_consent: bool) -> Value, |rt| {
+    start_openface_download(
+        selection: cloak_model_share::openface::OpenFaceSelection,
+        include_patterns: Option<Vec<String>>,
+        use_p2p: bool,
+        transport_mode: Option<cloak_model_share::runtime::DownloadTransportMode>,
+        allow_dht: Option<bool>,
+        via_tor: Option<bool>,
+        explicit_p2p_consent: bool
+    ) -> Value, |rt| {
         let cfg = rt.door_state.config();
         let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(Some(&selection.mirror_url));
         let st = cloak_model_share::runtime::global_share_runtime()
@@ -4093,11 +4112,22 @@ rt_cmds! {
     ) -> Value, |rt| {
         let (cfg, tor_proxy) = (rt.door_state.config(), platform_io::tor_socks5h_proxy(rt));
         let tor_routed = via_tor.unwrap_or(false) || cloak_model_share::openface::mirror_url_is_tor_onion(mirror_url.as_deref());
+        let req = cloak_model_share::openface::OpenFacePreviewRequest {
+            data_dir: Some(&rt.data_dir),
+            mirror_url: mirror_url.as_deref(),
+            repo_type: repo_type.as_deref().unwrap_or("model"),
+            repo_id: &repo_id,
+            revision: &revision,
+            subset: subset.as_deref().unwrap_or(""),
+            rel_path: &path,
+            expected_sha256: &expected_sha256,
+        };
         let res = cloak_model_share::openface::fetch_verified_file_preview(
-            Some(&rt.data_dir), mirror_url.as_deref(), repo_type.as_deref().unwrap_or("model"),
-            &repo_id, &revision, subset.as_deref().unwrap_or(""), &path, &expected_sha256,
+            req,
             share_control_ctx(&cfg, tor_proxy.as_deref(), Some(tor_routed)),
-        ).await.map_err(|e| AppError::Runtime(e.to_string()))?;
+        )
+        .await
+        .map_err(|e| AppError::Runtime(e.to_string()))?;
         platform_io::to_json_value(res)
     };
     get_openface_endangered_slim(mirror_url: Option<String>, limit: Option<u32>, via_tor: Option<bool>) -> Value, |rt| {
@@ -4145,7 +4175,13 @@ rt_cmds! {
     adopt_model_share_for_chat(install_id: String, set_active: Option<bool>) -> Value, |rt| {
         let ram = cloak_core::detect_system_memory_gib().unwrap_or(16).saturating_mul(1_073_741_824);
         let free_disk = cloak_model_share::runtime::available_volume_bytes(&rt.data_dir);
-        let res = cloak_model_share::runtime::adopt_install_for_local_chat(&rt.data_dir, &install_id, ram, free_disk, set_active.unwrap_or(true))
+        let res = cloak_model_share::runtime::adopt_install_for_local_chat(
+            &rt.data_dir,
+            &install_id,
+            ram,
+            free_disk,
+            set_active.unwrap_or(true),
+        )
             .map_err(AppError::Model)?;
         platform_io::to_json_value(res)
     };
@@ -4160,7 +4196,12 @@ rt_cmds! {
         platform_io::to_json_value(res)
     };
     export_model_share_ollama(install_id: String, model_name: Option<String>, invoke_cli: Option<bool>) -> Value, |rt| {
-        let res = cloak_model_share::storage_interop::export_install_to_ollama(&rt.data_dir, &install_id, model_name.as_deref(), invoke_cli.unwrap_or(false))
+        let res = cloak_model_share::storage_interop::export_install_to_ollama(
+            &rt.data_dir,
+            &install_id,
+            model_name.as_deref(),
+            invoke_cli.unwrap_or(false),
+        )
             .map_err(|e| AppError::Runtime(e.to_string()))?;
         platform_io::to_json_value(res)
     };
@@ -4177,7 +4218,12 @@ rt_cmds! {
 }
 
 #[tauri::command]
-async fn verify_openface_serverless(payload_json: String, expected_repo_type: Option<String>, expected_repo_id: Option<String>, expected_subset: Option<String>) -> Result<Value, AppError> {
+async fn verify_openface_serverless(
+    payload_json: String,
+    expected_repo_type: Option<String>,
+    expected_repo_id: Option<String>,
+    expected_subset: Option<String>,
+) -> Result<Value, AppError> {
     tokio::task::spawn_blocking(move || {
         let expected = expected_repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|id| {
             (expected_repo_type.as_deref().unwrap_or("model"), id, expected_subset.as_deref().unwrap_or(""))
@@ -5510,7 +5556,15 @@ pub fn run() {
             list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
             list_pinned_model_artifacts, pin_model_artifact, remove_pinned_model_artifact, set_active_pinned_model_artifact, inspect_local_gguf, inspect_hf_gguf_repo, search_hf_gguf_repos, run_local_model_smoke_check, install_hf_model_artifact,
             get_model_share_status, show_model_share_install, inspect_local_torrent, browse_openface_catalog, sync_openface_snapshot, find_openface_sha256, get_pirateface_home, lookup_pirateface_repo, start_pirateface_download, start_openface_download, start_model_share_seed, stop_model_share, export_model_share_hf_cache, list_cross_seed_roots, scan_cross_seed_dirs, ingest_cross_seed_match,
-            preview_openface_file, get_openface_endangered_slim, verify_openface_serverless, adopt_model_share_for_chat, set_model_share_seeding_policy, dedupe_local_model_weights, export_model_share_ollama, pack_local_dir_for_sharing, resolve_swarm_proposal,
+            preview_openface_file,
+            get_openface_endangered_slim,
+            verify_openface_serverless,
+            adopt_model_share_for_chat,
+            set_model_share_seeding_policy,
+            dedupe_local_model_weights,
+            export_model_share_ollama,
+            pack_local_dir_for_sharing,
+            resolve_swarm_proposal,
             get_platform_isolation_posture, run_local_model_extended_eval, compare_local_model_profiles, check_local_offline_readiness, export_model_recipe_bundle, import_model_recipe_bundle, build_owned_device_scope,
             download_gguf_model, pause_gguf_download, cancel_gguf_download, download_unfiltered_adapter, delete_gguf_model, started_commands, show_gguf_model,
             get_managed_llama_status, start_managed_llama, stop_managed_llama, get_phase3_runtime_status, start_tor_daemon, stop_tor_daemon, start_zkapi_vm, stop_zkapi_vm,

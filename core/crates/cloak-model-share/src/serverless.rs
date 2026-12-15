@@ -129,7 +129,9 @@ pub fn bep44_signing_buffer(salt: &[u8], seq: i64, raw_v: &[u8]) -> Vec<u8> {
 
 fn parse_bencode_payload_dict(raw: &[u8]) -> Result<Bep44DecodedPayload, OpenFaceError> {
     if raw.len() < 2 || raw[0] != b'd' || raw[raw.len() - 1] != b'e' {
-        return Err(OpenFaceError::VerificationFailed("BEP-44 value must be a bencoded dictionary".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "BEP-44 value must be a bencoded dictionary".into(),
+        ));
     }
     let mut pos = 1usize;
     let end = raw.len() - 1;
@@ -141,7 +143,9 @@ fn parse_bencode_payload_dict(raw: &[u8]) -> Result<Bep44DecodedPayload, OpenFac
         if let Some(prev) = &prev_key
             && key.as_slice() <= prev.as_slice()
         {
-            return Err(OpenFaceError::VerificationFailed("BEP-44 payload dict keys not strictly sorted".into()));
+            return Err(OpenFaceError::VerificationFailed(
+                "BEP-44 payload dict keys not strictly sorted".into(),
+            ));
         }
         prev_key = Some(key.clone());
         match key.as_slice() {
@@ -156,7 +160,9 @@ fn parse_bencode_payload_dict(raw: &[u8]) -> Result<Bep44DecodedPayload, OpenFac
         }
     }
     if pos != end {
-        return Err(OpenFaceError::VerificationFailed("trailing bytes in BEP-44 payload".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "trailing bytes in BEP-44 payload".into(),
+        ));
     }
     Ok(out)
 }
@@ -173,20 +179,25 @@ struct Bep44DecodedPayload {
 }
 
 fn bytes_to_utf8(b: Vec<u8>) -> Result<String, OpenFaceError> {
-    String::from_utf8(b).map_err(|_| OpenFaceError::VerificationFailed("non-UTF8 field in BEP-44 payload".into()))
+    String::from_utf8(b)
+        .map_err(|_| OpenFaceError::VerificationFailed("non-UTF8 field in BEP-44 payload".into()))
 }
 
 fn read_benc_bytes(raw: &[u8], pos: &mut usize, end: usize) -> Result<Vec<u8>, OpenFaceError> {
     let colon = raw[*pos..end]
         .iter()
         .position(|&b| b == b':')
-        .ok_or_else(|| OpenFaceError::VerificationFailed("malformed bencode string length".into()))?;
+        .ok_or_else(|| {
+            OpenFaceError::VerificationFailed("malformed bencode string length".into())
+        })?;
     let len_bytes = &raw[*pos..*pos + colon];
     if len_bytes.is_empty()
         || !len_bytes.iter().all(|b| b.is_ascii_digit())
         || (len_bytes.len() > 1 && len_bytes[0] == b'0')
     {
-        return Err(OpenFaceError::VerificationFailed("non-canonical bencode string length".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "non-canonical bencode string length".into(),
+        ));
     }
     let len_str = std::str::from_utf8(len_bytes)
         .map_err(|_| OpenFaceError::VerificationFailed("non-ASCII bencode string length".into()))?;
@@ -195,7 +206,9 @@ fn read_benc_bytes(raw: &[u8], pos: &mut usize, end: usize) -> Result<Vec<u8>, O
         .map_err(|_| OpenFaceError::VerificationFailed("invalid bencode string length".into()))?;
     *pos += colon + 1;
     if *pos + len > end {
-        return Err(OpenFaceError::VerificationFailed("truncated bencode byte string".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "truncated bencode byte string".into(),
+        ));
     }
     let slice = raw[*pos..*pos + len].to_vec();
     *pos += len;
@@ -204,7 +217,9 @@ fn read_benc_bytes(raw: &[u8], pos: &mut usize, end: usize) -> Result<Vec<u8>, O
 
 fn read_benc_i64(raw: &[u8], pos: &mut usize, end: usize) -> Result<i64, OpenFaceError> {
     if *pos >= end || raw[*pos] != b'i' {
-        return Err(OpenFaceError::VerificationFailed("expected bencode integer".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "expected bencode integer".into(),
+        ));
     }
     *pos += 1;
     let e_rel = raw[*pos..end]
@@ -213,15 +228,23 @@ fn read_benc_i64(raw: &[u8], pos: &mut usize, end: usize) -> Result<i64, OpenFac
         .ok_or_else(|| OpenFaceError::VerificationFailed("unterminated bencode integer".into()))?;
     let num_bytes = &raw[*pos..*pos + e_rel];
     if num_bytes.is_empty() {
-        return Err(OpenFaceError::VerificationFailed("empty bencode integer".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "empty bencode integer".into(),
+        ));
     }
-    let digits = if num_bytes[0] == b'-' { &num_bytes[1..] } else { num_bytes };
+    let digits = if num_bytes[0] == b'-' {
+        &num_bytes[1..]
+    } else {
+        num_bytes
+    };
     if digits.is_empty()
         || !digits.iter().all(|b| b.is_ascii_digit())
         || (num_bytes == b"-0")
         || (digits.len() > 1 && digits[0] == b'0')
     {
-        return Err(OpenFaceError::VerificationFailed("non-canonical bencode integer".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "non-canonical bencode integer".into(),
+        ));
     }
     let num_str = std::str::from_utf8(num_bytes)
         .map_err(|_| OpenFaceError::VerificationFailed("non-ASCII bencode integer".into()))?;
@@ -234,17 +257,27 @@ fn read_benc_i64(raw: &[u8], pos: &mut usize, end: usize) -> Result<i64, OpenFac
 
 fn read_benc_u64(raw: &[u8], pos: &mut usize, end: usize) -> Result<u64, OpenFaceError> {
     let v = read_benc_i64(raw, pos, end)?;
-    u64::try_from(v).map_err(|_| OpenFaceError::VerificationFailed("negative unsigned bencode field".into()))
+    u64::try_from(v)
+        .map_err(|_| OpenFaceError::VerificationFailed("negative unsigned bencode field".into()))
 }
 
 const MAX_BENC_DEPTH: usize = 16;
 
-fn skip_benc_value(raw: &[u8], pos: &mut usize, end: usize, depth: usize) -> Result<(), OpenFaceError> {
+fn skip_benc_value(
+    raw: &[u8],
+    pos: &mut usize,
+    end: usize,
+    depth: usize,
+) -> Result<(), OpenFaceError> {
     if depth >= MAX_BENC_DEPTH {
-        return Err(OpenFaceError::VerificationFailed("BEP-44 bencode nesting depth exceeded".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "BEP-44 bencode nesting depth exceeded".into(),
+        ));
     }
     if *pos >= end {
-        return Err(OpenFaceError::VerificationFailed("unexpected EOF in bencode".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "unexpected EOF in bencode".into(),
+        ));
     }
     match raw[*pos] {
         b'i' => {
@@ -257,7 +290,9 @@ fn skip_benc_value(raw: &[u8], pos: &mut usize, end: usize, depth: usize) -> Res
                 skip_benc_value(raw, pos, end, depth + 1)?;
             }
             if *pos >= end {
-                return Err(OpenFaceError::VerificationFailed("unterminated bencode list".into()));
+                return Err(OpenFaceError::VerificationFailed(
+                    "unterminated bencode list".into(),
+                ));
             }
             *pos += 1;
             Ok(())
@@ -267,14 +302,20 @@ fn skip_benc_value(raw: &[u8], pos: &mut usize, end: usize, depth: usize) -> Res
             let mut prev_k: Option<Vec<u8>> = None;
             while *pos < end && raw[*pos] != b'e' {
                 let k = read_benc_bytes(raw, pos, end)?;
-                if let Some(prev) = &prev_k && k.as_slice() <= prev.as_slice() {
-                    return Err(OpenFaceError::VerificationFailed("nested bencode dict keys not sorted".into()));
+                if let Some(prev) = &prev_k
+                    && k.as_slice() <= prev.as_slice()
+                {
+                    return Err(OpenFaceError::VerificationFailed(
+                        "nested bencode dict keys not sorted".into(),
+                    ));
                 }
                 prev_k = Some(k);
                 skip_benc_value(raw, pos, end, depth + 1)?;
             }
             if *pos >= end {
-                return Err(OpenFaceError::VerificationFailed("unterminated bencode dict".into()));
+                return Err(OpenFaceError::VerificationFailed(
+                    "unterminated bencode dict".into(),
+                ));
             }
             *pos += 1;
             Ok(())
@@ -283,7 +324,9 @@ fn skip_benc_value(raw: &[u8], pos: &mut usize, end: usize, depth: usize) -> Res
             let _ = read_benc_bytes(raw, pos, end)?;
             Ok(())
         }
-        _ => Err(OpenFaceError::VerificationFailed("unknown bencode token".into())),
+        _ => Err(OpenFaceError::VerificationFailed(
+            "unknown bencode token".into(),
+        )),
     }
 }
 
@@ -307,10 +350,13 @@ pub fn verify_bep44_record(
         )));
     }
     let pub_bytes = parse_canonical_ed25519_pubkey(&rec.k).ok_or_else(|| {
-        OpenFaceError::VerificationFailed("BEP-44 public key is non-canonical, small-order, or invalid".into())
+        OpenFaceError::VerificationFailed(
+            "BEP-44 public key is non-canonical, small-order, or invalid".into(),
+        )
     })?;
-    let sig_bytes = hex::decode(rec.sig.trim())
-        .map_err(|_| OpenFaceError::VerificationFailed("BEP-44 signature is not valid hex".into()))?;
+    let sig_bytes = hex::decode(rec.sig.trim()).map_err(|_| {
+        OpenFaceError::VerificationFailed("BEP-44 signature is not valid hex".into())
+    })?;
     if sig_bytes.len() != 64 || !is_canonical_ed25519_point(&sig_bytes[..32]) {
         return Err(OpenFaceError::VerificationFailed(
             "BEP-44 Ed25519 signature has invalid length or non-canonical R point".into(),
@@ -319,7 +365,9 @@ pub fn verify_bep44_record(
     let salt_bytes = hex::decode(rec.salt.trim())
         .map_err(|_| OpenFaceError::VerificationFailed("BEP-44 salt is not valid hex".into()))?;
     if salt_bytes.len() > 64 {
-        return Err(OpenFaceError::VerificationFailed("BEP-44 salt exceeds 64-byte limit".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "BEP-44 salt exceeds 64-byte limit".into(),
+        ));
     }
     if let Some((rt, repo_id, subset)) = expected_repo {
         let want = bep44_salt_for_repo(rt, repo_id, subset);
@@ -340,9 +388,9 @@ pub fn verify_bep44_record(
 
     let sign_buf = bep44_signing_buffer(&salt_bytes, rec.seq, &raw_v);
     let verifier = UnparsedPublicKey::new(&ED25519, &pub_bytes);
-    verifier
-        .verify(&sign_buf, &sig_bytes)
-        .map_err(|_| OpenFaceError::VerificationFailed("BEP-44 Ed25519 signature verification failed".into()))?;
+    verifier.verify(&sign_buf, &sig_bytes).map_err(|_| {
+        OpenFaceError::VerificationFailed("BEP-44 Ed25519 signature verification failed".into())
+    })?;
 
     let payload = parse_bencode_payload_dict(&raw_v)?;
     if payload.v != 1 {
@@ -393,8 +441,15 @@ pub fn verify_bep44_record(
 
 /// Computes canonical NIP-01 event ID: `sha256([0,"<pubkey>",<created_at>,<kind>,<tags>,<content>])`.
 pub fn compute_nostr_event_id(ev: &NostrEventRaw) -> Result<String, OpenFaceError> {
-    let canonical = serde_json::to_string(&(0u8, &ev.pubkey, ev.created_at, ev.kind, &ev.tags, &ev.content))
-        .map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
+    let canonical = serde_json::to_string(&(
+        0u8,
+        &ev.pubkey,
+        ev.created_at,
+        ev.kind,
+        &ev.tags,
+        &ev.content,
+    ))
+    .map_err(|e| OpenFaceError::InvalidPayload(e.to_string()))?;
     Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
@@ -416,7 +471,9 @@ pub fn verify_nostr_nip35_event(
         )));
     }
     if !is_hex(&ev.pubkey, 64) || !is_hex(&ev.id, 64) {
-        return Err(OpenFaceError::VerificationFailed("Nostr event has invalid pubkey or id".into()));
+        return Err(OpenFaceError::VerificationFailed(
+            "Nostr event has invalid pubkey or id".into(),
+        ));
     }
     let expected_id = compute_nostr_event_id(&ev)?;
     if !expected_id.eq_ignore_ascii_case(&ev.id) {
@@ -434,10 +491,17 @@ pub fn verify_nostr_nip35_event(
     let mut witness_tag: Option<(String, String)> = None;
 
     for tag in &ev.tags {
-        let Some(k) = tag.first().map(String::as_str) else { continue };
+        let Some(k) = tag.first().map(String::as_str) else {
+            continue;
+        };
         match k {
             "openface_repo" if tag.len() >= 5 => {
-                repo_tag = Some((tag[1].clone(), tag[2].clone(), tag[3].clone(), tag[4].clone()));
+                repo_tag = Some((
+                    tag[1].clone(),
+                    tag[2].clone(),
+                    tag[3].clone(),
+                    tag[4].clone(),
+                ));
             }
             "x" if tag.len() >= 2 => tag_v1 = Some(tag[1].trim().to_ascii_lowercase()),
             "i" if tag.len() >= 2 => {
@@ -448,14 +512,19 @@ pub fn verify_nostr_nip35_event(
             "title" if tag.len() >= 2 => title = Some(tag[1].clone()),
             "tracker" if tag.len() >= 2 => trackers.push(tag[1].clone()),
             "openface_witness" if tag.len() >= 3 => {
-                witness_tag = Some((tag[1].trim().to_ascii_lowercase(), tag[2].trim().to_string()));
+                witness_tag = Some((
+                    tag[1].trim().to_ascii_lowercase(),
+                    tag[2].trim().to_string(),
+                ));
             }
             _ => {}
         }
     }
 
     let (repo_type, repo_id, subset, revision) = repo_tag.ok_or_else(|| {
-        OpenFaceError::VerificationFailed("Nostr NIP-35 event missing required openface_repo tag".into())
+        OpenFaceError::VerificationFailed(
+            "Nostr NIP-35 event missing required openface_repo tag".into(),
+        )
     })?;
     let (witness_pk, witness_b64) = witness_tag.ok_or_else(|| {
         OpenFaceError::VerificationFailed(
@@ -467,11 +536,12 @@ pub fn verify_nostr_nip35_event(
             "openface_witness payload exceeds 8 KiB limit".into(),
         ));
     }
-    let decoded = BASE64_STD
-        .decode(witness_b64.as_bytes())
-        .map_err(|_| OpenFaceError::VerificationFailed("openface_witness base64 decode failed".into()))?;
-    let bep44: Bep44Record = serde_json::from_slice(&decoded)
-        .map_err(|e| OpenFaceError::VerificationFailed(format!("embedded BEP-44 record invalid: {e}")))?;
+    let decoded = BASE64_STD.decode(witness_b64.as_bytes()).map_err(|_| {
+        OpenFaceError::VerificationFailed("openface_witness base64 decode failed".into())
+    })?;
+    let bep44: Bep44Record = serde_json::from_slice(&decoded).map_err(|e| {
+        OpenFaceError::VerificationFailed(format!("embedded BEP-44 record invalid: {e}"))
+    })?;
     if !bep44.k.trim().eq_ignore_ascii_case(&witness_pk) {
         return Err(OpenFaceError::VerificationFailed(
             "openface_witness tag pubkey disagrees with embedded BEP-44 key".into(),
@@ -527,7 +597,8 @@ pub fn verify_serverless_pointer_json(
     let trimmed = raw_json.trim();
     if trimmed.is_empty() || trimmed.len() > 64 * 1024 {
         return Err(OpenFaceError::InvalidPayload(
-            "Provide a BEP-44 JSON record or Nostr NIP-35 kind:2003 event JSON (max 64 KiB).".into(),
+            "Provide a BEP-44 JSON record or Nostr NIP-35 kind:2003 event JSON (max 64 KiB)."
+                .into(),
         ));
     }
     let val: serde_json::Value = serde_json::from_str(trimmed)
@@ -539,7 +610,12 @@ pub fn verify_serverless_pointer_json(
     } else if val.get("v_hex").is_some() && val.get("k").is_some() {
         let rec: Bep44Record = serde_json::from_value(val)
             .map_err(|e| OpenFaceError::InvalidPayload(format!("Invalid BEP-44 record: {e}")))?;
-        let ptr = verify_bep44_record(&rec, expected_repo, OFFICIAL_OPENFACE_WITNESS_KEYS, now_unix)?;
+        let ptr = verify_bep44_record(
+            &rec,
+            expected_repo,
+            OFFICIAL_OPENFACE_WITNESS_KEYS,
+            now_unix,
+        )?;
         Ok(VerifiedServerlessPointer::Bep44(ptr))
     } else {
         Err(OpenFaceError::InvalidPayload(

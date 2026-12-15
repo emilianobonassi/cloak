@@ -774,7 +774,7 @@ public enum SwarmClientLogic {
     /// (preferring Q4_K_M / Q5_K_M / Q6_K / Q8_0 over extreme tiny quants when headroom exists).
     public static func recommendedQuantID(options: [SwarmQuantOption], hostRamBytes: UInt64) -> String? {
         guard hostRamBytes > 0 else { return options.first(where: \.isComplete)?.id }
-        let budget = UInt64(Double(hostRamBytes) * 0.60)
+        let budget = (hostRamBytes / 100) * 60
         let complete = options.filter(\.isComplete)
         guard !complete.isEmpty else { return nil }
         let fitting = complete.filter { $0.totalBytes > 0 && $0.totalBytes <= budget }

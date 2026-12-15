@@ -833,7 +833,10 @@ pub fn swarm_mcp_tool_definitions() -> Vec<Value> {
         ),
         mcp_tool_def(
             "cloak_swarm_status",
-            "Read-only status of Cloak OpenFace & ModelTorrent Swarm: verified local bundles, active transfers, seeding policy preset, and sandbox posture.",
+            concat!(
+                "Read-only status of Cloak OpenFace & ModelTorrent Swarm: ",
+                "verified local bundles, active transfers, seeding policy preset, and sandbox posture."
+            ),
             json!({}),
             &[],
             true,
@@ -849,11 +852,18 @@ pub fn swarm_mcp_tool_definitions() -> Vec<Value> {
         ),
         mcp_tool_def(
             "cloak_swarm_propose_download",
-            "Create a pending owner-review proposal in Cloak's Proposals inbox to download a verified OpenFace model or quant (never downloads without owner approval).",
+            concat!(
+                "Create a pending owner-review proposal in Cloak's Proposals inbox to download ",
+                "a verified OpenFace model or quant (never downloads without owner approval)."
+            ),
             json!({
                 "repoId": { "type": "string", "description": "OpenFace repository org/name (e.g. Qwen/Qwen3-8B-GGUF)." },
                 "infohashV2": { "type": "string", "description": "Optional 64-hex BEP-52 infohash_v2 pin." },
-                "includePatterns": { "type": "array", "items": { "type": "string" }, "description": "Optional selective quant patterns (e.g. [\"*Q4_K_M*.gguf\"])." },
+                "includePatterns": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional selective quant patterns (e.g. [\"*Q4_K_M*.gguf\"])."
+                },
                 "rationale": { "type": "string", "description": "Short reason shown to the owner in Cloak's Proposals inbox." }
             }),
             &["repoId"],
@@ -861,7 +871,10 @@ pub fn swarm_mcp_tool_definitions() -> Vec<Value> {
         ),
         mcp_tool_def(
             "cloak_swarm_export_hf_cache",
-            "Export an already-committed, SHA-256-verified Cloak Swarm bundle into the standard Hugging Face Hub cache using Copy-on-Write clones.",
+            concat!(
+                "Export an already-committed, SHA-256-verified Cloak Swarm bundle ",
+                "into the standard Hugging Face Hub cache using Copy-on-Write clones."
+            ),
             json!({
                 "installId": { "type": "string", "description": "Committed installId from cloak_swarm_status." },
                 "preserveExistingRef": { "type": "boolean" }
@@ -871,9 +884,16 @@ pub fn swarm_mcp_tool_definitions() -> Vec<Value> {
         ),
         mcp_tool_def(
             "cloak_swarm_dedupe_scan",
-            "Dry-run scan of opt-in local AI model caches (Hugging Face, Ollama, LM Studio, llama.cpp, ComfyUI) to report byte-identical duplicate weights and reclaimable GB (never mutates files).",
+            concat!(
+                "Dry-run scan of opt-in local AI model caches (Hugging Face, Ollama, LM Studio, ",
+                "llama.cpp, ComfyUI) to report byte-identical duplicate weights and reclaimable GB (never mutates files)."
+            ),
             json!({
-                "dirs": { "type": "array", "items": { "type": "string" }, "description": "Optional directory overrides; omits to scan standard AI cache roots." }
+                "dirs": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional directory overrides; omits to scan standard AI cache roots."
+                }
             }),
             &[],
             true,

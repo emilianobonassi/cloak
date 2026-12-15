@@ -353,8 +353,16 @@ impl WorkerClientHandle {
             });
             let (stdout, resp_line, read_res) = match tokio::time::timeout(timeout_dur, read_task).await {
                 Ok(Ok(tuple)) => tuple,
-                Ok(Err(_)) => { self.ipc_poisoned = true; self.force_stop().await; return Err(WorkerIpcError::Protocol("worker IPC reader failed".into())); }
-                Err(_) => { self.ipc_poisoned = true; self.force_stop().await; return Err(WorkerIpcError::Protocol("IPC response timeout".into())); }
+                Ok(Err(_)) => {
+                    self.ipc_poisoned = true;
+                    self.force_stop().await;
+                    return Err(WorkerIpcError::Protocol("worker IPC reader failed".into()));
+                }
+                Err(_) => {
+                    self.ipc_poisoned = true;
+                    self.force_stop().await;
+                    return Err(WorkerIpcError::Protocol("IPC response timeout".into()));
+                }
             };
             self.stdout = Some(stdout);
             (read_res.map_err(|e| WorkerIpcError::Protocol(e.to_string()))?, resp_line)

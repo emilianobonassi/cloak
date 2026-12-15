@@ -62,7 +62,11 @@ struct SwarmProposalDTO: Decodable, Identifiable, Sendable {
 
 struct ModelShareStatusDTO: Decodable, Sendable {
     struct Posture: Decodable, Sendable { let platform, sandboxMode, detail: String; let sandboxEnforced: Bool }
-    struct Caps: Decodable, Sendable { let engineName, engineVersion: String; let disableUploadCompiled: Bool; let hybridV1V2Interop: Bool? }
+    struct Caps: Decodable, Sendable {
+        let engineName, engineVersion: String
+        let disableUploadCompiled: Bool
+        let hybridV1V2Interop: Bool?
+    }
     struct FsProbe: Decodable, Sendable { let probed, supportsSparseFiles, supportsHardLinks: Bool; let warning: String? }
     struct Install: Decodable, Identifiable, Sendable {
         let installId, artifactId, groupId, runtimeViewDir: String
@@ -76,7 +80,11 @@ struct ModelShareStatusDTO: Decodable, Sendable {
         var selection: OpenFaceSelection?
         var includePatterns: [String]? = nil
     }
-    let posture: Posture; let capabilities: Caps; let coordinator: Coord; var liveTransfers: [Transfer]?; let workerBinaryAvailable: Bool?
+    let posture: Posture
+    let capabilities: Caps
+    let coordinator: Coord
+    var liveTransfers: [Transfer]?
+    let workerBinaryAvailable: Bool?
     var seedBlocks: [String: String]? = nil
     var fsProbe: FsProbe? = nil
     var seedingPolicy: SeedingPolicyDTO? = nil
@@ -90,11 +98,20 @@ struct OpenFaceBrowseDTO: Decodable, Sendable {
     struct Item: Decodable, Identifiable, Sendable {
         let repoId, repoType, revision, upstreamUrl, infohashV1, infohashV2, health, trustBadge, summary, torrentUrl: String
         let license, seedingDenialReason: String?; let totalSizeBytes, seederCount, trackerSeeders: UInt64
-        let fileCount, locallyVerifiedWitnesses: Int; let formats, pickleWarningFiles: [String]; let hasTorrentBlob, seedingEligible: Bool
-        var hasPythonCode: Bool? = nil; var pythonWarningFiles: [String]? = nil; var verifiedWitnessLabels: [String]? = nil
-        var selection: OpenFaceSelection?; var files: [File]?; var downloadIssue: String?; var validSignatureCount: Int?
+        let fileCount, locallyVerifiedWitnesses: Int
+        let formats, pickleWarningFiles: [String]
+        let hasTorrentBlob, seedingEligible: Bool
+        var hasPythonCode: Bool? = nil
+        var pythonWarningFiles: [String]? = nil
+        var verifiedWitnessLabels: [String]? = nil
+        var selection: OpenFaceSelection?
+        var files: [File]?
+        var downloadIssue: String?
+        var validSignatureCount: Int?
         var isOfficialOrg: Bool? = nil; var typosquatOf: String? = nil
-        var tags: [String]? = nil; var category: String? = nil; var createdAt: String? = nil
+        var tags: [String]? = nil
+        var category: String? = nil
+        var createdAt: String? = nil
         var id: String { selection?.id ?? "\(repoType):\(repoId):\(revision):\(infohashV1):\(torrentUrl)" }
         var issue: String? {
             if let downloadIssue { return downloadIssue }
@@ -102,13 +119,18 @@ struct OpenFaceBrowseDTO: Decodable, Sendable {
             return nil
         }
     }
-    let mirrorUrl, note: String; let total: UInt64; let stats: Stats?; let items: [Item]
+    let mirrorUrl, note: String
+    let total: UInt64
+    let stats: Stats?
+    let items: [Item]
     var nextOffset: UInt64? = nil; var hasMore: Bool? = nil
 }
 
 struct OpenFaceFilePreviewDTO: Decodable, Sendable {
     let repoId, revision, path, sha256, content: String
-    let sizeBytes: Int; let verified, fromCache, isPythonCode: Bool; let warning: String?
+    let sizeBytes: Int
+    let verified, fromCache, isPythonCode: Bool
+    let warning: String?
 }
 
 struct OpenFaceEndangeredDTO: Decodable, Sendable {
@@ -118,7 +140,10 @@ struct OpenFaceEndangeredDTO: Decodable, Sendable {
         let totalSizeBytes, seederCount: UInt64; let isOfficialOrg, seedingEligible: Bool
         var id: String { "\(repoId):\(infohashV2)" }
     }
-    let mirrorUrl: String; let viaTor: Bool; let total: Int; let items: [Row]
+    let mirrorUrl: String
+    let viaTor: Bool
+    let total: Int
+    let items: [Row]
 }
 
 struct PirateFaceHomeDTO: Decodable, Sendable {
@@ -129,8 +154,14 @@ struct PirateFaceHomeDTO: Decodable, Sendable {
         var isOfficialOrg: Bool? = nil; var typosquatOf: String? = nil
         var id: String { "\(repoId):\(infohash)" }
     }
-    struct NeedsSeeder: Decodable, Identifiable, Sendable { let repoId: String; let requestCount: UInt64; var id: String { repoId } }
-    let spotlights: [Spotlight]; let needsSeeders: [NeedsSeeder]; let note: String
+    struct NeedsSeeder: Decodable, Identifiable, Sendable {
+        let repoId: String
+        let requestCount: UInt64
+        var id: String { repoId }
+    }
+    let spotlights: [Spotlight]
+    let needsSeeders: [NeedsSeeder]
+    let note: String
 }
 
 struct PirateFaceLookupDTO: Decodable, Sendable {
@@ -138,18 +169,31 @@ struct PirateFaceLookupDTO: Decodable, Sendable {
     struct QuantSummary: Decodable, Identifiable, Sendable { let quantId, label: String; var id: String { quantId } }
     let repoId, revision, infohash, note: String; let license, activeQuant: String?
     let seeders, leechers: UInt64; let hfBacked, hasPythonCode, seedingEligible, openfaceWitnessVerified: Bool
-    let files: [FileRef]; let quants: [QuantSummary]; let pickleWarningFiles, pythonWarningFiles: [String]
-    var manifestFingerprint: String? = nil; var isOfficialOrg: Bool? = nil; var typosquatOf: String? = nil
+    let files: [FileRef]
+    let quants: [QuantSummary]
+    let pickleWarningFiles, pythonWarningFiles: [String]
+    var manifestFingerprint: String? = nil
+    var isOfficialOrg: Bool? = nil
+    var typosquatOf: String? = nil
 }
 
 struct LocalTorrentInspectDTO: Decodable, Sendable {
     struct Tor: Decodable, Sendable {
         let name, infohashV1, rawInfoSha256, totalBytesDecimal, trustBadge: String
-        let infohashV2: String?; let isHybridV2: Bool?; let paddingFileCount: Int?; let fileCount: Int
+        let infohashV2: String?
+        let isHybridV2: Bool?
+        let paddingFileCount: Int?
+        let fileCount: Int
         let pickleWarningFiles: [String]?; let installPermitted: Bool
     }
-    struct Mag: Decodable, Sendable { let infohashV1, trustBadge, note: String; let infohashV2, displayName: String?; let isHybridV2: Bool? }
-    let kind: String; let torrent: Tor?; let magnet: Mag?
+    struct Mag: Decodable, Sendable {
+        let infohashV1, trustBadge, note: String
+        let infohashV2, displayName: String?
+        let isHybridV2: Bool?
+    }
+    let kind: String
+    let torrent: Tor?
+    let magnet: Mag?
 }
 
 struct Sha256FindResponseDTO: Decodable, Sendable {
@@ -169,11 +213,15 @@ struct Sha256FindResponseDTO: Decodable, Sendable {
 struct ServerlessVerifyDTO: Decodable, Sendable {
     struct Pointer: Decodable, Sendable {
         let pubkeyHex, saltHex, infohashV1, infohashV2, revision, magnetUri: String
-        let trustedOfficialWitness, hasPickleFiles, hasPythonCode: Bool; let seq: Int64; let sizeBytes: UInt64
+        let trustedOfficialWitness, hasPickleFiles, hasPythonCode: Bool
+        let seq: Int64
+        let sizeBytes: UInt64
     }
     let kind: String
     // Flatten fields via custom decoding for serde tagged enum `Bep44` vs `NostrNip35`.
-    let repoId: String?; let eventId: String?; let pointer: Pointer
+    let repoId: String?
+    let eventId: String?
+    let pointer: Pointer
     enum CodingKeys: String, CodingKey {
         case kind, repoId, eventId, witnessPointer
         case pubkeyHex, saltHex, infohashV1, infohashV2, revision, magnetUri, trustedOfficialWitness, hasPickleFiles, hasPythonCode, seq, sizeBytes
@@ -207,11 +255,17 @@ private struct HfCacheExportDTO: Decodable, Sendable { let snapshotPath, repoId:
 private struct OllamaExportDTO: Decodable, Sendable { let modelName, modelfilePath, commandHint: String; let ollamaInstalled, importedIntoOllama: Bool }
 private struct AdoptChatDTO: Decodable, Sendable { let installId, format, runtimePath: String; let activated: Bool }
 private struct DiscoveredModelRootDTO: Decodable, Identifiable, Sendable { let label, path: String; var id: String { path } }
-private struct CrossSeedMatchedFileDTO: Codable, Identifiable, Sendable { let manifestPath, localPath, sha256: String; let sizeBytes: UInt64; var id: String { "\(manifestPath):\(sha256)" } }
+private struct CrossSeedMatchedFileDTO: Codable, Identifiable, Sendable {
+    let manifestPath, localPath, sha256: String
+    let sizeBytes: UInt64
+    var id: String { "\(manifestPath):\(sha256)" }
+}
 private struct CrossSeedRepoMatchDTO: Decodable, Identifiable, Sendable {
     let repoId, revision, infohashV2: String; let license, typosquatOf, seedingDenialReason: String?
     let isOfficialOrg, seedingEligible, fullMatch, alreadyInstalled: Bool
-    let matchedFiles: [CrossSeedMatchedFileDTO]; let matchedBytes: UInt64; let totalFiles: Int
+    let matchedFiles: [CrossSeedMatchedFileDTO]
+    let matchedBytes: UInt64
+    let totalFiles: Int
     var id: String { "\(infohashV2):\(revision)" }
 }
 private struct CrossSeedScanResultDTO: Decodable, Sendable {
@@ -221,11 +275,15 @@ private struct CrossSeedScanResultDTO: Decodable, Sendable {
 private struct CrossSeedIngestDTO: Decodable, Sendable { let repoId: String; let filesIngested, cowClones: Int }
 private struct DedupeReportDTO: Decodable, Sendable {
     struct Group: Decodable, Identifiable, Sendable {
-        let sha256, canonicalPath: String; let fileSizeBytes, reclaimableBytes: UInt64; let duplicatePaths: [String]
+        let sha256, canonicalPath: String
+        let fileSizeBytes, reclaimableBytes: UInt64
+        let duplicatePaths: [String]
         var id: String { sha256 }
     }
     let dryRun: Bool; let filesScanned, prehashCandidates, filesHashed, duplicateFiles, filesDeduped, cowUnsupportedSkipped: Int
-    let reclaimableBytes, reclaimedBytes: UInt64; let duplicateGroups: [Group]; let note: String
+    let reclaimableBytes, reclaimedBytes: UInt64
+    let duplicateGroups: [Group]
+    let note: String
 }
 
 // MARK: - OpenFace Model Hub (Full-Bleed Native macOS View)
@@ -247,7 +305,11 @@ struct ModelSwarmHubView: View {
         case httpsOnly = "Fast HTTPS (8×)", autoHybrid = "Hybrid P2P + HTTPS", p2pConfined = "Confined P2P"
         var id: Self { self }
         var wireValue: String {
-            switch self { case .httpsOnly: "httpsOnly"; case .autoHybrid: "autoHybrid"; case .p2pConfined: "p2pConfined" }
+            switch self {
+                case .httpsOnly: "httpsOnly"
+                case .autoHybrid: "autoHybrid"
+                case .p2pConfined: "p2pConfined"
+            }
         }
         var needsP2P: Bool { self != .httpsOnly }
     }
@@ -407,7 +469,7 @@ struct ModelSwarmHubView: View {
     #endif
 
     private var hostRamBytes: UInt64 { max(UInt64(8) << 30, MacHardwareProfile.current.memoryBytes) }
-    private var maxFitBytes: UInt64 { UInt64(Double(hostRamBytes) * 0.65) }
+    private var maxFitBytes: UInt64 { (hostRamBytes / 100) * 65 }
     private var torSocketAvailable: Bool { Launch.supervisor.torSocket != nil }
     private var mirrorIsOnion: Bool { mirrorURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().contains(".onion") }
     private var posture: SwarmPostureDecision {
@@ -524,7 +586,10 @@ struct ModelSwarmHubView: View {
         #endif
         .onChange(of: inspectInput) { _, _ in
             inspectSeq += 1
-            inspectResult = nil; sha256FindResult = nil; serverlessResult = nil; inspectError = nil
+            inspectResult = nil
+            sha256FindResult = nil
+            serverlessResult = nil
+            inspectError = nil
             lastInspectedSha256 = ""; sha256OnlineLoading = false
         }
         .onChange(of: settings.securityProfile) { _, _ in
@@ -608,7 +673,11 @@ struct ModelSwarmHubView: View {
             }
             // Source & Privacy bar
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { sourceControls; Spacer(minLength: 4); syncControls }
+                HStack(spacing: 8) {
+                    sourceControls
+                    Spacer(minLength: 4)
+                    syncControls
+                }
                 VStack(alignment: .leading, spacing: 6) { sourceControls; syncControls }
             }
             // 4-Tab Hub Switcher (scrolls gracefully on narrow widths / 200% text)
@@ -700,7 +769,9 @@ struct ModelSwarmHubView: View {
                     if settings.securityProfile != .anonCloud { useTorControlPlane = false }
                 }
                 sourcePill("Tor .onion", active: !offlineSnapshotOnly && mirrorIsOnion) {
-                    offlineSnapshotOnly = false; mirrorURL = Self.openFaceOnionURL; useTorControlPlane = true
+                    offlineSnapshotOnly = false
+                    mirrorURL = Self.openFaceOnionURL
+                    useTorControlPlane = true
                 }
                 Toggle("Via Tor", isOn: $useTorControlPlane).toggleStyle(.checkbox).controlSize(.small)
                     .disabled(offlineSnapshotOnly)
@@ -792,7 +863,11 @@ struct ModelSwarmHubView: View {
                         Button("Use Local Snapshot") { offlineSnapshotOnly = true; runBrowse(append: false) }.controlSize(.small)
                     }
                     if posture.canOfferClearnetOpenFaceSwitch {
-                        Button("Use openface.co") { offlineSnapshotOnly = false; mirrorURL = "https://openface.co"; useTorControlPlane = false }.controlSize(.small)
+                        Button("Use openface.co") {
+                            offlineSnapshotOnly = false
+                            mirrorURL = "https://openface.co"
+                            useTorControlPlane = false
+                        }.controlSize(.small)
                     }
                 }.padding(10).background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
@@ -1434,14 +1509,30 @@ struct ModelSwarmHubView: View {
                         policyPresetButton("Contributor", id: "contributor", detail: "20 MiB/s · 100 GiB · 7d")
                     }
                 }
+                let pauseBatteryBinding = Binding<Bool>(
+                    get: { seedingPolicy.pauseOnBattery },
+                    set: {
+                        var p = seedingPolicy
+                        p.pauseOnBattery = $0
+                        savePolicy(p)
+                    }
+                )
+                let pauseActiveBinding = Binding<Bool>(
+                    get: { seedingPolicy.pauseWhenActive },
+                    set: {
+                        var p = seedingPolicy
+                        p.pauseWhenActive = $0
+                        savePolicy(p)
+                    }
+                )
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 14) {
-                        Toggle("Pause on battery", isOn: Binding(get: { seedingPolicy.pauseOnBattery }, set: { var p = seedingPolicy; p.pauseOnBattery = $0; savePolicy(p) })).toggleStyle(.checkbox).controlSize(.small)
-                        Toggle("Pause while chatting/coding", isOn: Binding(get: { seedingPolicy.pauseWhenActive }, set: { var p = seedingPolicy; p.pauseWhenActive = $0; savePolicy(p) })).toggleStyle(.checkbox).controlSize(.small)
+                        Toggle("Pause on battery", isOn: pauseBatteryBinding).toggleStyle(.checkbox).controlSize(.small)
+                        Toggle("Pause while chatting/coding", isOn: pauseActiveBinding).toggleStyle(.checkbox).controlSize(.small)
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Toggle("Pause on battery", isOn: Binding(get: { seedingPolicy.pauseOnBattery }, set: { var p = seedingPolicy; p.pauseOnBattery = $0; savePolicy(p) })).toggleStyle(.checkbox).controlSize(.small)
-                        Toggle("Pause while chatting/coding", isOn: Binding(get: { seedingPolicy.pauseWhenActive }, set: { var p = seedingPolicy; p.pauseWhenActive = $0; savePolicy(p) })).toggleStyle(.checkbox).controlSize(.small)
+                        Toggle("Pause on battery", isOn: pauseBatteryBinding).toggleStyle(.checkbox).controlSize(.small)
+                        Toggle("Pause while chatting/coding", isOn: pauseActiveBinding).toggleStyle(.checkbox).controlSize(.small)
                     }
                 }
             }.padding(12).background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 10))
@@ -1521,7 +1612,9 @@ struct ModelSwarmHubView: View {
     private func policyPresetButton(_ title: String, id: String, detail: String) -> some View {
         let on = seedingPolicy.preset == id
         return Button {
-            var next = seedingPolicy; next.preset = id; savePolicy(next)
+            var next = seedingPolicy
+            next.preset = id
+            savePolicy(next)
         } label: {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.caption.weight(.semibold))
@@ -1698,10 +1791,18 @@ struct ModelSwarmHubView: View {
 
     private func syncSnapshot(forceRefresh: Bool, offlineOnly: Bool) {
         snapshotSeq += 1; let seq = snapshotSeq
-        if !offlineOnly { snapshotSyncing = true; actionError = nil; actionMessage = nil }
+        if !offlineOnly {
+            snapshotSyncing = true
+            actionError = nil
+            actionMessage = nil
+        }
         struct Req: Encodable, Sendable {
-            let dataDir: String; let mirrorUrl: String?; let torSocksProxy: String?
-            let viaTor, forceRefresh, offlineOnly: Bool; let securityProfile: String; let offlineSessionEnforced: Bool
+            let dataDir: String
+            let mirrorUrl: String?
+            let torSocksProxy: String?
+            let viaTor, forceRefresh, offlineOnly: Bool
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
         }
         let req = Req(
             dataDir: Launch.layout.support.path, mirrorUrl: mirrorURL, torSocksProxy: effectiveTorProxy,
@@ -1740,9 +1841,17 @@ struct ModelSwarmHubView: View {
             browseResult = nil
         }
         struct Req: Encodable, Sendable {
-            let dataDir: String; let mirrorUrl: String?; let query: String; let repoType, category, health, sortBy: String?
-            let limit, offset: Int; let maxSizeBytes: UInt64?; let safeOnly, officialOnly: Bool
-            let securityProfile: String; let offlineSessionEnforced: Bool; let torSocksProxy: String?; let viaTor, offlineSnapshotOnly: Bool
+            let dataDir: String
+            let mirrorUrl: String?
+            let query: String
+            let repoType, category, health, sortBy: String?
+            let limit, offset: Int
+            let maxSizeBytes: UInt64?
+            let safeOnly, officialOnly: Bool
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
+            let torSocksProxy: String?
+            let viaTor, offlineSnapshotOnly: Bool
         }
         let req = Req(
             dataDir: Launch.layout.support.path, mirrorUrl: offlineSnapshotOnly ? nil : mirrorURL, query: searchQuery,
@@ -1767,8 +1876,13 @@ struct ModelSwarmHubView: View {
     private func loadVerifiedPreview(item: OpenFaceBrowseDTO.Item, file: OpenFaceBrowseDTO.File) {
         let seq = previewState.begin(path: file.path)
         struct Req: Encodable, Sendable {
-            let dataDir: String; let mirrorUrl: String?; let repoType, repoId, revision, subset, path, expectedSha256: String
-            let torSocksProxy: String?; let viaTor: Bool; let securityProfile: String; let offlineSessionEnforced: Bool
+            let dataDir: String
+            let mirrorUrl: String?
+            let repoType, repoId, revision, subset, path, expectedSha256: String
+            let torSocksProxy: String?
+            let viaTor: Bool
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
         }
         let req = Req(
             dataDir: Launch.layout.support.path, mirrorUrl: item.selection?.mirrorUrl ?? mirrorURL,
@@ -1789,8 +1903,13 @@ struct ModelSwarmHubView: View {
         actionError = nil; actionMessage = nil
         checking[choice.id] = choice
         struct Req: Encodable, Sendable {
-            let dataDir, securityProfile: String; let selection: OpenFaceSelection; let includePatterns: [String]
-            let useP2p: Bool; let transportMode: String; let allowDht: Bool; let torSocksProxy: String?
+            let dataDir, securityProfile: String
+            let selection: OpenFaceSelection
+            let includePatterns: [String]
+            let useP2p: Bool
+            let transportMode: String
+            let allowDht: Bool
+            let torSocksProxy: String?
             let viaTor, offlineSessionEnforced, explicitP2pConsent: Bool
         }
         let viaTor = posture.effectiveControlPlaneTor || choice.mirrorUrl.lowercased().contains(".onion")
@@ -1816,7 +1935,13 @@ struct ModelSwarmHubView: View {
     private func loadPirateFaceHome() {
         pirateFaceSeq += 1; let seq = pirateFaceSeq
         pirateFaceLoading = true; pirateFaceError = nil
-        struct Req: Encodable, Sendable { let dataDir: String; let torSocksProxy: String?; let viaTor: Bool; let securityProfile: String; let offlineSessionEnforced: Bool }
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let torSocksProxy: String?
+            let viaTor: Bool
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
+        }
         let req = Req(dataDir: Launch.layout.support.path, torSocksProxy: effectiveTorProxy, viaTor: posture.effectiveControlPlaneTor, securityProfile: settings.securityProfile.rawValue, offlineSessionEnforced: settings.offlineSessionEnforced)
         invokeShareFFI("models.pirateface_home", params: req) { (res: Result<PirateFaceHomeDTO, Error>) in
             guard seq == pirateFaceSeq else { return }
@@ -1830,7 +1955,13 @@ struct ModelSwarmHubView: View {
 
     private func inspectPirateFaceRepo(repoId: String, quant: String?, licenseHint: String?, estimatedBytes: UInt64) {
         let seq = pirateFaceState.beginLookup(licenseHint: licenseHint, estimatedBytes: estimatedBytes)
-        struct Req: Encodable, Sendable { let dataDir, repoId: String; let quant, torSocksProxy: String?; let viaTor: Bool; let securityProfile: String; let offlineSessionEnforced: Bool }
+        struct Req: Encodable, Sendable {
+            let dataDir, repoId: String
+            let quant, torSocksProxy: String?
+            let viaTor: Bool
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
+        }
         let req = Req(dataDir: Launch.layout.support.path, repoId: repoId, quant: quant, torSocksProxy: effectiveTorProxy, viaTor: posture.effectiveControlPlaneTor, securityProfile: settings.securityProfile.rawValue, offlineSessionEnforced: settings.offlineSessionEnforced)
         invokeShareFFI("models.pirateface_lookup", params: req) { (res: Result<PirateFaceLookupDTO, Error>) in
             switch res {
@@ -1845,8 +1976,14 @@ struct ModelSwarmHubView: View {
         startingPirateFaceRepos.insert(lookup.repoId)
         struct Req: Encodable, Sendable {
             let dataDir, repoId: String; let quant, licenseHint, expectedRevision, expectedInfohash, expectedManifestFingerprint: String?
-            let includePatterns: [String]; let useP2p: Bool; let transportMode: String; let allowDht: Bool
-            let torSocksProxy: String?; let viaTor: Bool; let securityProfile: String; let offlineSessionEnforced, explicitP2pConsent: Bool
+            let includePatterns: [String]
+            let useP2p: Bool
+            let transportMode: String
+            let allowDht: Bool
+            let torSocksProxy: String?
+            let viaTor: Bool
+            let securityProfile: String
+            let offlineSessionEnforced, explicitP2pConsent: Bool
         }
         let req = Req(
             dataDir: Launch.layout.support.path, repoId: lookup.repoId, quant: lookup.activeQuant, licenseHint: lookup.license,
@@ -1859,7 +1996,10 @@ struct ModelSwarmHubView: View {
         invokeShareFFI("models.pirateface_download", params: req) { (res: Result<ModelShareStatusDTO.Transfer, Error>) in
             startingPirateFaceRepos.remove(lookup.repoId)
             switch res {
-            case .success(let t): actionMessage = "Started \(transport.rawValue) for \(t.repoId)."; selectedTab = .library; loadStatus()
+            case .success(let t):
+                actionMessage = "Started \(transport.rawValue) for \(t.repoId)."
+                selectedTab = .library
+                loadStatus()
             case .failure(let err): actionError = SwarmClientLogic.friendlyError(err.localizedDescription)
             }
         }
@@ -1868,7 +2008,14 @@ struct ModelSwarmHubView: View {
     private func loadEndangeredSlim() {
         endangeredSeq += 1; let seq = endangeredSeq
         endangeredLoading = true; endangeredError = nil
-        struct Req: Encodable, Sendable { let mirrorUrl: String?; let limit: Int; let torSocksProxy: String?; let viaTor: Bool; let securityProfile: String; let offlineSessionEnforced: Bool }
+        struct Req: Encodable, Sendable {
+            let mirrorUrl: String?
+            let limit: Int
+            let torSocksProxy: String?
+            let viaTor: Bool
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
+        }
         let req = Req(mirrorUrl: mirrorURL, limit: 40, torSocksProxy: effectiveTorProxy, viaTor: posture.effectiveControlPlaneTor, securityProfile: settings.securityProfile.rawValue, offlineSessionEnforced: settings.offlineSessionEnforced)
         invokeShareFFI("models.openface_endangered_slim", params: req) { (res: Result<OpenFaceEndangeredDTO, Error>) in
             guard seq == endangeredSeq else { return }
@@ -1882,7 +2029,12 @@ struct ModelSwarmHubView: View {
 
     private func adoptBundleForChat(_ inst: ModelShareStatusDTO.Install) {
         adoptingIDs.insert(inst.installId); actionError = nil
-        struct Req: Encodable, Sendable { let dataDir, installId: String; let hostRamBytes: UInt64; let hostFreeDiskBytes: UInt64?; let setActive: Bool }
+        struct Req: Encodable, Sendable {
+            let dataDir, installId: String
+            let hostRamBytes: UInt64
+            let hostFreeDiskBytes: UInt64?
+            let setActive: Bool
+        }
         invokeShareFFI("models.share_adopt_for_chat", params: Req(dataDir: Launch.layout.support.path, installId: inst.installId, hostRamBytes: hostRamBytes, hostFreeDiskBytes: freeDiskBytes, setActive: true)) { (res: Result<AdoptChatDTO, Error>) in
             adoptingIDs.remove(inst.installId)
             switch res {
@@ -1922,7 +2074,13 @@ struct ModelSwarmHubView: View {
 
     private func startSeeding(_ inst: ModelShareStatusDTO.Install) {
         startingSeedIDs.insert(inst.installId); actionError = nil
-        struct Req: Encodable, Sendable { let dataDir, installId: String; let uploadCapBps: UInt64; let allowDht: Bool; let securityProfile: String; let offlineSessionEnforced, explicitSeedConsent: Bool }
+        struct Req: Encodable, Sendable {
+            let dataDir, installId: String
+            let uploadCapBps: UInt64
+            let allowDht: Bool
+            let securityProfile: String
+            let offlineSessionEnforced, explicitSeedConsent: Bool
+        }
         let req = Req(dataDir: Launch.layout.support.path, installId: inst.installId, uploadCapBps: seedingPolicy.uploadCapBps, allowDht: true, securityProfile: settings.securityProfile.rawValue, offlineSessionEnforced: settings.offlineSessionEnforced, explicitSeedConsent: true)
         invokeShareFFI("models.share_start_seed", params: req) { (res: Result<ModelShareStatusDTO.Transfer, Error>) in
             startingSeedIDs.remove(inst.installId)
@@ -1949,7 +2107,11 @@ struct ModelSwarmHubView: View {
         guard !dedupeLoading else { return }
         dedupeSeq += 1; let seq = dedupeSeq
         dedupeLoading = true; dedupeError = nil
-        struct Req: Encodable, Sendable { let dataDir: String; let dirs: [String]; let applyCow: Bool }
+        struct Req: Encodable, Sendable {
+            let dataDir: String
+            let dirs: [String]
+            let applyCow: Bool
+        }
         invokeShareFFI("models.share_dedupe_weights", params: Req(dataDir: Launch.layout.support.path, dirs: [], applyCow: applyCow)) { (res: Result<DedupeReportDTO, Error>) in
             guard seq == dedupeSeq else { return }
             dedupeLoading = false
@@ -1967,11 +2129,17 @@ struct ModelSwarmHubView: View {
         invokeShareFFI("models.cross_seed_roots", params: Empty()) { (rootsRes: Result<[DiscoveredModelRootDTO], Error>) in
             guard seq == crossSeedScanSeq else { return }
             guard case .success(let roots) = rootsRes else {
-                crossSeedScanning = false; crossSeedError = "Could not discover local AI model folders."; return
+                crossSeedScanning = false
+                crossSeedError = "Could not discover local AI model folders."
+                return
             }
             crossSeedRoots = roots
             let dirs = roots.map(\.path) + (crossSeedCustomDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [crossSeedCustomDir.trimmingCharacters(in: .whitespacesAndNewlines)])
-            guard !dirs.isEmpty else { crossSeedScanning = false; crossSeedError = "No standard AI cache folders found on this Mac."; return }
+            guard !dirs.isEmpty else {
+                crossSeedScanning = false
+                crossSeedError = "No standard AI cache folders found on this Mac."
+                return
+            }
             struct ScanReq: Encodable, Sendable { let dataDir: String; let dirs: [String] }
             invokeShareFFI("models.cross_seed_scan", params: ScanReq(dataDir: Launch.layout.support.path, dirs: dirs)) { (res: Result<CrossSeedScanResultDTO, Error>) in
                 guard seq == crossSeedScanSeq else { return }
@@ -2020,7 +2188,10 @@ struct ModelSwarmHubView: View {
         let trimmed = inspectInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         inspectSeq += 1; let seq = inspectSeq
-        inspectError = nil; inspectResult = nil; sha256FindResult = nil; serverlessResult = nil
+        inspectError = nil
+        inspectResult = nil
+        sha256FindResult = nil
+        serverlessResult = nil
         if trimmed.hasPrefix("{") {
             struct Req: Encodable, Sendable { let payloadJson: String }
             invokeShareFFI("models.openface_verify_serverless", params: Req(payloadJson: trimmed)) { (res: Result<ServerlessVerifyDTO, Error>) in
@@ -2049,7 +2220,14 @@ struct ModelSwarmHubView: View {
     private func runSha256Lookup(sha256: String, includePirateface: Bool) {
         inspectSeq += 1; let seq = inspectSeq
         sha256OnlineLoading = includePirateface; lastInspectedSha256 = sha256
-        struct Req: Encodable, Sendable { let dataDir, sha256: String; let includePirateface: Bool; let torSocksProxy: String?; let viaTor: Bool; let securityProfile: String; let offlineSessionEnforced: Bool }
+        struct Req: Encodable, Sendable {
+            let dataDir, sha256: String
+            let includePirateface: Bool
+            let torSocksProxy: String?
+            let viaTor: Bool
+            let securityProfile: String
+            let offlineSessionEnforced: Bool
+        }
         let req = Req(dataDir: Launch.layout.support.path, sha256: sha256, includePirateface: includePirateface, torSocksProxy: includePirateface ? effectiveTorProxy : nil, viaTor: includePirateface && posture.effectiveControlPlaneTor, securityProfile: settings.securityProfile.rawValue, offlineSessionEnforced: settings.offlineSessionEnforced)
         invokeShareFFI("models.openface_find_sha256", params: req) { (res: Result<Sha256FindResponseDTO, Error>) in
             guard seq == inspectSeq else { return }
@@ -2063,7 +2241,9 @@ struct ModelSwarmHubView: View {
 
     private func pickPackFolder() {
         let panel = NSOpenPanel()
-        panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
             packFolder = url.path
             if packRepoId.isEmpty { packRepoId = "local/\(url.lastPathComponent)" }
@@ -2076,7 +2256,9 @@ struct ModelSwarmHubView: View {
         let repo = packRepoId.trimmingCharacters(in: .whitespacesAndNewlines)
         let rev = packRevision.trimmingCharacters(in: .whitespacesAndNewlines)
         let safeRev = (rev.count == 40 && rev.allSatisfy(\.isHexDigit)) ? rev.lowercased() : String(repeating: "0", count: 40)
-        packing = true; packError = nil; packMessage = nil
+        packing = true
+        packError = nil
+        packMessage = nil
         struct Req: Encodable, Sendable { let dataDir, sourceDir, repoId, revisionSha, licenseSpdx: String }
         invokeShareFFI("models.share_pack_local_dir", params: Req(dataDir: Launch.layout.support.path, sourceDir: dir, repoId: repo, revisionSha: safeRev, licenseSpdx: packLicense)) { (res: Result<ModelShareStatusDTO.Install, Error>) in
             packing = false

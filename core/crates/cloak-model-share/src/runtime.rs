@@ -28,7 +28,7 @@ use crate::coordinator::{
     ActiveShareRecord, CommittedInstallRecord, CoordinatorError, CoordinatorJournal, DataDirFsProbe,
     ModelDistributionCoordinator, REVOKED_BY_POLICY, SharingState,
 };
-use crate::fastfetch::{FastFetchProgress, download_files_fastfetch};
+use crate::fastfetch::{FastFetchProgress, FastFetchSources, download_files_fastfetch};
 use crate::mcp::{SwarmDownloadProposal, list_swarm_proposals};
 use crate::openface::{
     ControlPlaneContext, OPENFACE_DEFAULT_TRACKERS, OpenFaceCatalogEntry, OpenFaceError,
@@ -1228,12 +1228,12 @@ impl ShareRuntimeManager {
                         mgr.run_https_download_task(&data_dir, &job_id, &staging_dir, &pkg, &mut stop).await
                     }
                     DownloadTransportMode::P2pConfined => {
-                        mgr.run_p2p_download_task(&job_id, &staging_dir, &pkg, allow_dht, None, &mut stop, &mut worker).await
+                        mgr.run_p2p_download_task(&job_id, &staging_dir, &pkg, (allow_dht, None), &mut stop, &mut worker).await
                     }
                     DownloadTransportMode::AutoHybrid => {
                         let p2p_try = if pkg.audited.seeder_count > 0 || !hf_backed {
                             let warmup = hf_backed.then(|| Duration::from_secs(HYBRID_P2P_WARMUP_SECS));
-                            mgr.run_p2p_download_task(&job_id, &staging_dir, &pkg, allow_dht, warmup, &mut stop, &mut worker).await
+                            mgr.run_p2p_download_task(&job_id, &staging_dir, &pkg, (allow_dht, warmup), &mut stop, &mut worker).await
                         } else {
                             Err("no active seeders reported; switching to parallel HTTPS WebSeed".into())
                         };
@@ -1247,7 +1247,9 @@ impl ShareRuntimeManager {
                                         return {
                                             let _ = exited.send(false);
                                             let owned = mgr.release_handle(&job_id);
-                                            let _ = mgr.with_coordinator(&data_dir, |c| c.record_job_stop(&job_id, false, UNCONFIRMED_STOP));
+                                            let _ = mgr.with_coordinator(&data_dir, |c| {
+                                                c.record_job_stop(&job_id, false, UNCONFIRMED_STOP)
+                                            });
                                             if owned {
                                                 mgr.update_status(&job_id, |s| {
                                                     s.phase = "failed".into();
@@ -1346,9 +1348,11 @@ impl ShareRuntimeManager {
         download_files_fastfetch(
             staging_dir,
             &specs,
-            base_url,
-            &[],
-            &reuse,
+            FastFetchSources {
+                base_url,
+                extra_webseed_bases: &[],
+                reuse_roots: &reuse,
+            },
             stop,
             false,
             move |p: FastFetchProgress| {
@@ -1368,14 +1372,12 @@ impl ShareRuntimeManager {
 
     /// Downloads through a confined worker (`disable-upload`). The worker goes into `worker` the moment it
     /// launches, so the caller always stops it, whatever this returns.
-    #[allow(clippy::too_many_arguments)]
     async fn run_p2p_download_task(
         &self,
         job_id: &str,
         staging_dir: &Path,
         pkg: &OpenFaceVerifiedPackage,
-        allow_dht: bool,
-        hybrid_warmup_timeout: Option<Duration>,
+        (allow_dht, hybrid_warmup_timeout): (bool, Option<Duration>),
         stop: &mut watch::Receiver<bool>,
         worker: &mut Option<WorkerClientHandle>,
     ) -> Result<(), String> {

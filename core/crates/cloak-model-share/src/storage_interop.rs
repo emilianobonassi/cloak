@@ -1222,11 +1222,10 @@ fn cow_replace_only_independent_inode(
     {
         use std::os::unix::fs::PermissionsExt as _;
         use std::os::unix::io::AsRawFd as _;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
+        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
         let orig_mode = dst_meta.permissions().mode() & 0o777;
         if let (Ok(in_f), Ok(out_f)) = (open_regular_nofollow(src), File::create(&tmp)) {
-            #[allow(clippy::unnecessary_cast)]
-            let rc = unsafe { libc::ioctl(out_f.as_raw_fd(), FICLONE as _, in_f.as_raw_fd()) };
+            let rc = unsafe { libc::ioctl(out_f.as_raw_fd(), FICLONE, in_f.as_raw_fd()) };
             drop(out_f);
             drop(in_f);
             if rc == 0 {
@@ -1405,7 +1404,10 @@ pub fn scan_and_dedupe_local_weights(
 
     duplicate_groups.sort_by(|a, b| b.reclaimable_bytes.cmp(&a.reclaimable_bytes));
     let note = if !apply_cow {
-        "Dry-run complete. Apply deduplication uses OS Copy-on-Write clones (APFS clonefile / Linux FICLONE) with independent inodes — never hard-links across writable caches."
+        concat!(
+            "Dry-run complete. Apply deduplication uses OS Copy-on-Write clones ",
+            "(APFS clonefile / Linux FICLONE) with independent inodes — never hard-links across writable caches."
+        )
     } else if cow_unsupported_skipped > 0 {
         "Deduplicated where OS Copy-on-Write cloning was supported; skipped volumes without CoW support to keep each app's cache isolated."
     } else {
@@ -1539,7 +1541,11 @@ pub fn export_install_to_ollama(
     }
     if gguf_pins.len() > 1 {
         return Err(OpenFaceError::InvalidPayload(
-            "Ollama Modelfile export supports single-file GGUF bundles (multi-shard GGUFs must be merged or run directly in Cloak Chat).".into(),
+            concat!(
+                "Ollama Modelfile export supports single-file GGUF bundles ",
+                "(multi-shard GGUFs must be merged or run directly in Cloak Chat)."
+            )
+            .into(),
         ));
     }
     let pin = gguf_pins[0];

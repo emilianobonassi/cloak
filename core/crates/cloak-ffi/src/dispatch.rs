@@ -871,8 +871,19 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
             let eff_profile = if synced.synced { synced.security_profile } else { p.security_profile };
             let eff_offline = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-            let wants_p2p = p.use_p2p || matches!(p.transport_mode, Some(cloak_model_share::runtime::DownloadTransportMode::P2pConfined | cloak_model_share::runtime::DownloadTransportMode::AutoHybrid));
-            let src = if wants_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
+            let wants_p2p = p.use_p2p
+                || matches!(
+                    p.transport_mode,
+                    Some(
+                        cloak_model_share::runtime::DownloadTransportMode::P2pConfined
+                            | cloak_model_share::runtime::DownloadTransportMode::AutoHybrid
+                    )
+                );
+            let src = if wants_p2p {
+                cloak_core::ModelTransferSource::P2pDownload
+            } else {
+                cloak_core::ModelTransferSource::HttpsProvisioning
+            };
             cloak_core::check_model_transfer_allowed(eff_profile, eff_offline, src, "Pirate Face model download")
                 .map_err(|e| FfiError::new("pirateface_download_error", e))?;
             cloak_model_share::openface::check_control_plane_policy(
@@ -928,8 +939,19 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             let synced = active_model_policy().lock().unwrap_or_else(|e| e.into_inner()).clone();
             let eff_profile = if synced.synced { synced.security_profile } else { p.security_profile };
             let eff_offline = p.offline_session_enforced || (synced.synced && synced.offline_session_enforced);
-            let wants_p2p = p.use_p2p || matches!(p.transport_mode, Some(cloak_model_share::runtime::DownloadTransportMode::P2pConfined | cloak_model_share::runtime::DownloadTransportMode::AutoHybrid));
-            let src = if wants_p2p { cloak_core::ModelTransferSource::P2pDownload } else { cloak_core::ModelTransferSource::HttpsProvisioning };
+            let wants_p2p = p.use_p2p
+                || matches!(
+                    p.transport_mode,
+                    Some(
+                        cloak_model_share::runtime::DownloadTransportMode::P2pConfined
+                            | cloak_model_share::runtime::DownloadTransportMode::AutoHybrid
+                    )
+                );
+            let src = if wants_p2p {
+                cloak_core::ModelTransferSource::P2pDownload
+            } else {
+                cloak_core::ModelTransferSource::HttpsProvisioning
+            };
             cloak_core::check_model_transfer_allowed(eff_profile, eff_offline, src, "OpenFace model download")
                 .map_err(|e| FfiError::new("openface_download_error", e))?;
             let tor_routed = p.via_tor || cloak_model_share::openface::mirror_url_is_tor_onion(Some(&p.selection.mirror_url));
@@ -1043,17 +1065,19 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 profile: eff_prof,
                 offline_session_enforced: eff_off,
             };
-            val(ffi_runtime().block_on(cloak_model_share::openface::fetch_verified_file_preview(
-                Some(&dir),
-                p.mirror_url.as_deref(),
-                p.repo_type.as_deref().unwrap_or("model"),
-                &p.repo_id,
-                &p.revision,
-                p.subset.as_deref().unwrap_or(""),
-                &p.path,
-                &p.expected_sha256,
-                ctx,
-            )).map_err(|e| FfiError::failed("openface_preview_error", e))?)
+            let req = cloak_model_share::openface::OpenFacePreviewRequest {
+                data_dir: Some(&dir),
+                mirror_url: p.mirror_url.as_deref(),
+                repo_type: p.repo_type.as_deref().unwrap_or("model"),
+                repo_id: &p.repo_id,
+                revision: &p.revision,
+                subset: p.subset.as_deref().unwrap_or(""),
+                rel_path: &p.path,
+                expected_sha256: &p.expected_sha256,
+            };
+            val(ffi_runtime()
+                .block_on(cloak_model_share::openface::fetch_verified_file_preview(req, ctx))
+                .map_err(|e| FfiError::failed("openface_preview_error", e))?)
         }
         "models.openface_endangered_slim" => {
             let p = ffi_params!(default params;

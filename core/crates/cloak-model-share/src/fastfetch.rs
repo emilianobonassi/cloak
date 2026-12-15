@@ -53,7 +53,9 @@ pub fn validate_fastfetch_url(raw: &str, allow_loopback: bool) -> Result<Url, Op
         )));
     }
     if parsed.username() != "" || parsed.password().is_some() {
-        return Err(OpenFaceError::InvalidMirror("credentials in download URL are forbidden".into()));
+        return Err(OpenFaceError::InvalidMirror(
+            "credentials in download URL are forbidden".into(),
+        ));
     }
     let origin = format!(
         "{}://{}{}",
@@ -61,15 +63,19 @@ pub fn validate_fastfetch_url(raw: &str, allow_loopback: bool) -> Result<Url, Op
         parsed.host_str().unwrap_or(""),
         parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
     );
-    let _ = validate_control_plane_base_url(Some(&origin), &origin, false, false, "Download mirror")?;
+    let _ =
+        validate_control_plane_base_url(Some(&origin), &origin, false, false, "Download mirror")?;
     if parsed.scheme() == "http" && !allow_loopback {
-        return Err(OpenFaceError::InvalidMirror("non-HTTPS download URL rejected".into()));
+        return Err(OpenFaceError::InvalidMirror(
+            "non-HTTPS download URL rejected".into(),
+        ));
     }
     Ok(parsed)
 }
 
 fn fastfetch_http_client() -> Result<reqwest::Client, OpenFaceError> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
     let res = CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .no_proxy()
@@ -81,7 +87,9 @@ fn fastfetch_http_client() -> Result<reqwest::Client, OpenFaceError> {
             .build()
             .map_err(|e| e.to_string())
     });
-    res.as_ref().cloned().map_err(|e| OpenFaceError::Network(e.clone()))
+    res.as_ref()
+        .cloned()
+        .map_err(|e| OpenFaceError::Network(e.clone()))
 }
 
 async fn send_with_safe_redirects(
@@ -97,19 +105,27 @@ async fn send_with_safe_redirects(
         if let Some(rng) = range_header {
             req = req.header(reqwest::header::RANGE, rng);
         }
-        let resp = req.send().await.map_err(|e| OpenFaceError::Network(e.to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| OpenFaceError::Network(e.to_string()))?;
         if resp.status().is_redirection()
-            && let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+            && let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
         {
-            let next = cur
-                .join(loc.trim())
-                .map_err(|e| OpenFaceError::InvalidMirror(format!("invalid redirect location: {e}")))?;
+            let next = cur.join(loc.trim()).map_err(|e| {
+                OpenFaceError::InvalidMirror(format!("invalid redirect location: {e}"))
+            })?;
             cur = validate_fastfetch_url(next.as_str(), allow_loopback)?;
             continue;
         }
         return Ok((resp, cur));
     }
-    Err(OpenFaceError::Network("too many redirects while downloading model file".into()))
+    Err(OpenFaceError::Network(
+        "too many redirects while downloading model file".into(),
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +144,9 @@ async fn probe_best_source(
     let mut best: Option<ProbeResult> = None;
     let mut last_err = None;
     for url in candidates {
-        match send_with_safe_redirects(client, reqwest::Method::HEAD, url, None, allow_loopback).await {
+        match send_with_safe_redirects(client, reqwest::Method::HEAD, url, None, allow_loopback)
+            .await
+        {
             Ok((resp, resolved)) if resp.status().is_success() => {
                 let accepts_ranges = resp
                     .headers()
@@ -140,7 +158,11 @@ async fn probe_best_source(
                     .get(reqwest::header::CONTENT_LENGTH)
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.trim().parse::<u64>().ok());
-                let candidate = ProbeResult { resolved_url: resolved, accepts_ranges, content_length };
+                let candidate = ProbeResult {
+                    resolved_url: resolved,
+                    accepts_ranges,
+                    content_length,
+                };
                 let score = |p: &ProbeResult| -> u8 {
                     let exact_len = p.content_length == Some(expected_size);
                     match (p.accepts_ranges, exact_len) {
@@ -172,12 +194,22 @@ async fn probe_best_source(
     // Some CDNs disable HEAD while allowing GET; fall back to the first valid URL.
     if let Some(first) = candidates.first() {
         let resolved = validate_fastfetch_url(first, allow_loopback)?;
-        return Ok(ProbeResult { resolved_url: resolved, accepts_ranges: false, content_length: Some(expected_size) });
+        return Ok(ProbeResult {
+            resolved_url: resolved,
+            accepts_ranges: false,
+            content_length: Some(expected_size),
+        });
     }
-    Err(OpenFaceError::Network(last_err.unwrap_or_else(|| "no download URLs available".into())))
+    Err(OpenFaceError::Network(
+        last_err.unwrap_or_else(|| "no download URLs available".into()),
+    ))
 }
 
-fn verify_file_sha256(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<bool, OpenFaceError> {
+fn verify_file_sha256(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<bool, OpenFaceError> {
     let meta = fs::symlink_metadata(path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected_size {
         return Ok(false);
@@ -186,7 +218,9 @@ fn verify_file_sha256(path: &Path, expected_size: u64, expected_sha256: &str) ->
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
-        let n = f.read(&mut buf).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| OpenFaceError::Io(e.to_string()))?;
         if n == 0 {
             break;
         }
@@ -209,14 +243,21 @@ fn try_reuse_local_file(
             checks.push(root.join(name));
         }
         for candidate in checks {
-            let Ok(meta) = fs::symlink_metadata(&candidate) else { continue };
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
             if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != expected_size {
                 continue;
             }
             if verify_file_sha256(&candidate, expected_size, expected_sha256).unwrap_or(false) {
                 if let Ok(mode) = cow_clone_or_atomic_copy(&candidate, dst, 0o600) {
                     let _ = mode as u8;
-                    if matches!(mode, CowTransferMode::ApfsClonefile | CowTransferMode::LinuxFiclone | CowTransferMode::AtomicCopy) {
+                    if matches!(
+                        mode,
+                        CowTransferMode::ApfsClonefile
+                            | CowTransferMode::LinuxFiclone
+                            | CowTransferMode::AtomicCopy
+                    ) {
                         return true;
                     }
                 }
@@ -244,7 +285,13 @@ fn part_path_for(dst: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn load_valid_bitmap(path: &Path, expected_sha: &str, total_size: u64, chunk_size: u64, num_chunks: usize) -> Option<PartBitmap> {
+fn load_valid_bitmap(
+    path: &Path,
+    expected_sha: &str,
+    total_size: u64,
+    chunk_size: u64,
+    num_chunks: usize,
+) -> Option<PartBitmap> {
     let raw = fs::read(path).ok()?;
     let bm: PartBitmap = serde_json::from_slice(&raw).ok()?;
     if bm.sha256.eq_ignore_ascii_case(expected_sha)
@@ -282,7 +329,8 @@ async fn download_single_stream(
         if *stop.borrow() {
             return Err(OpenFaceError::Stopped);
         }
-        let send_fut = send_with_safe_redirects(client, reqwest::Method::GET, url, None, allow_loopback);
+        let send_fut =
+            send_with_safe_redirects(client, reqwest::Method::GET, url, None, allow_loopback);
         let send_res = tokio::select! {
             biased;
             _ = wait_flag(stop) => return Err(OpenFaceError::Stopped),
@@ -328,7 +376,8 @@ async fn download_single_stream(
                             "download stream exceeded expected size ({expected_size} bytes)"
                         )));
                     }
-                    f.write_all(&chunk).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+                    f.write_all(&chunk)
+                        .map_err(|e| OpenFaceError::Io(e.to_string()))?;
                     written = next_written;
                     on_delta(chunk.len().min(i64::MAX as usize) as i64);
                 }
@@ -348,7 +397,9 @@ async fn download_single_stream(
             on_delta(-(written.min(i64::MAX as u64) as i64));
         }
         if !failed && written != expected_size {
-            last_err = Some(format!("truncated response: got {written} of {expected_size} bytes"));
+            last_err = Some(format!(
+                "truncated response: got {written} of {expected_size} bytes"
+            ));
         }
         tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
     }
@@ -358,25 +409,57 @@ async fn download_single_stream(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub struct FastFetchSources<'a> {
+    pub base_url: &'a str,
+    pub extra_webseed_bases: &'a [String],
+    pub reuse_roots: &'a [PathBuf],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FastFetchTuning {
+    pub range_threshold: u64,
+    pub chunk_size: u64,
+    pub max_workers: usize,
+    pub allow_loopback: bool,
+}
+
+impl Default for FastFetchTuning {
+    fn default() -> Self {
+        Self {
+            range_threshold: FASTFETCH_RANGE_THRESHOLD_BYTES,
+            chunk_size: FASTFETCH_CHUNK_SIZE_BYTES,
+            max_workers: FASTFETCH_MAX_WORKERS,
+            allow_loopback: false,
+        }
+    }
+}
+
 async fn download_parallel_ranges(
     client: &reqwest::Client,
     resolved_url: &Url,
     part_path: &Path,
-    expected_size: u64,
-    expected_sha256: &str,
-    chunk_size: u64,
-    max_workers: usize,
-    allow_loopback: bool,
+    spec: &ModelFileSpec,
+    tuning: FastFetchTuning,
     stop: watch::Receiver<bool>,
     on_delta: Arc<dyn Fn(i64) + Send + Sync>,
 ) -> Result<(), OpenFaceError> {
+    let expected_size = spec.size;
+    let expected_sha256 = spec.sha256.as_str();
+    let chunk_size = tuning.chunk_size;
+    let max_workers = tuning.max_workers;
+    let allow_loopback = tuning.allow_loopback;
     let num_chunks = expected_size.div_ceil(chunk_size) as usize;
     let bm_path = bitmap_path_for(part_path);
     let bitmap = if part_path.is_file()
         && fs::metadata(part_path).is_ok_and(|m| m.len() == expected_size)
-        && let Some(existing) = load_valid_bitmap(&bm_path, expected_sha256, expected_size, chunk_size, num_chunks)
-    {
+        && let Some(existing) = load_valid_bitmap(
+            &bm_path,
+            expected_sha256,
+            expected_size,
+            chunk_size,
+            num_chunks,
+        ) {
         existing
     } else {
         let f = OpenOptions::new()
@@ -385,7 +468,8 @@ async fn download_parallel_ranges(
             .truncate(true)
             .open(part_path)
             .map_err(|e| OpenFaceError::Io(e.to_string()))?;
-        f.set_len(expected_size).map_err(|e| OpenFaceError::Io(e.to_string()))?;
+        f.set_len(expected_size)
+            .map_err(|e| OpenFaceError::Io(e.to_string()))?;
         let fresh = PartBitmap {
             sha256: expected_sha256.to_ascii_lowercase(),
             total_size: expected_size,
@@ -424,7 +508,9 @@ async fn download_parallel_ranges(
             .map_err(|e| OpenFaceError::Io(e.to_string()))?,
     ));
     let (abort_tx, abort_rx) = watch::channel(false);
-    let worker_count = max_workers.clamp(1, FASTFETCH_MAX_WORKERS).min(num_chunks.max(1));
+    let worker_count = max_workers
+        .clamp(1, FASTFETCH_MAX_WORKERS)
+        .min(num_chunks.max(1));
     let mut handles = Vec::with_capacity(worker_count);
 
     for _ in 0..worker_count {
@@ -485,12 +571,16 @@ async fn download_parallel_ranges(
                         Ok((r, _)) => r,
                         Err(e) => {
                             last_err = Some(e.to_string());
-                            tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                            tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1)))
+                                .await;
                             continue;
                         }
                     };
                     if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                        last_err = Some(format!("expected HTTP 206 Partial Content, got {}", resp.status()));
+                        last_err = Some(format!(
+                            "expected HTTP 206 Partial Content, got {}",
+                            resp.status()
+                        ));
                         tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
                         continue;
                     }
@@ -518,7 +608,8 @@ async fn download_parallel_ranges(
                         match c {
                             Ok(Some(b)) => {
                                 if buf.len().saturating_add(b.len()) > expected_len {
-                                    stream_err = Some("range response exceeded chunk length".to_string());
+                                    stream_err =
+                                        Some("range response exceeded chunk length".to_string());
                                     break;
                                 }
                                 buf.extend_from_slice(&b);
@@ -548,7 +639,12 @@ async fn download_parallel_ranges(
                     if reported > 0 {
                         on_delta(-(reported.min(i64::MAX as u64) as i64));
                     }
-                    last_err = stream_err.or_else(|| Some(format!("short range read ({} != {expected_len})", buf.len())));
+                    last_err = stream_err.or_else(|| {
+                        Some(format!(
+                            "short range read ({} != {expected_len})",
+                            buf.len()
+                        ))
+                    });
                     tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
                 }
                 if !chunk_ok {
@@ -572,7 +668,9 @@ async fn download_parallel_ranges(
             }
             Err(e) => {
                 if first_err.is_none() {
-                    first_err = Some(OpenFaceError::Transfer(format!("fastfetch worker join error: {e}")));
+                    first_err = Some(OpenFaceError::Transfer(format!(
+                        "fastfetch worker join error: {e}"
+                    )));
                 }
             }
         }
@@ -588,13 +686,10 @@ async fn download_parallel_ranges(
 /// Downloads a set of SHA-256-pinned model files into `staging_dir` using parallel HTTP Range
 /// requests for large files (`>= 8 MiB`), resumable `.part` + bitmap tracking, SSRF-hardened
 /// redirect resolution, live EWMA download speed reporting, and mandatory SHA-256 verification.
-#[allow(clippy::too_many_arguments)]
 pub async fn download_files_fastfetch(
     staging_dir: &Path,
     specs: &[ModelFileSpec],
-    base_url: &str,
-    extra_webseed_bases: &[String],
-    reuse_roots: &[PathBuf],
+    sources: FastFetchSources<'_>,
     stop: &mut watch::Receiver<bool>,
     allow_loopback: bool,
     on_progress: impl Fn(FastFetchProgress) + Send + Sync + 'static,
@@ -602,33 +697,36 @@ pub async fn download_files_fastfetch(
     download_files_fastfetch_tuned(
         staging_dir,
         specs,
-        base_url,
-        extra_webseed_bases,
-        reuse_roots,
-        FASTFETCH_RANGE_THRESHOLD_BYTES,
-        FASTFETCH_CHUNK_SIZE_BYTES,
-        FASTFETCH_MAX_WORKERS,
+        sources,
+        FastFetchTuning {
+            allow_loopback,
+            ..FastFetchTuning::default()
+        },
         stop,
-        allow_loopback,
         on_progress,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn download_files_fastfetch_tuned(
     staging_dir: &Path,
     specs: &[ModelFileSpec],
-    base_url: &str,
-    extra_webseed_bases: &[String],
-    reuse_roots: &[PathBuf],
-    range_threshold: u64,
-    chunk_size: u64,
-    max_workers: usize,
+    sources: FastFetchSources<'_>,
+    tuning: FastFetchTuning,
     stop: &mut watch::Receiver<bool>,
-    allow_loopback: bool,
     on_progress: impl Fn(FastFetchProgress) + Send + Sync + 'static,
 ) -> Result<(), OpenFaceError> {
+    let FastFetchSources {
+        base_url,
+        extra_webseed_bases,
+        reuse_roots,
+    } = sources;
+    let FastFetchTuning {
+        range_threshold,
+        chunk_size,
+        max_workers: _,
+        allow_loopback,
+    } = tuning;
     fs::create_dir_all(staging_dir).map_err(|e| OpenFaceError::Io(e.to_string()))?;
     let total_bytes: u64 = specs.iter().map(|s| s.size).sum();
     let downloaded = Arc::new(AtomicU64::new(0));
@@ -648,7 +746,12 @@ pub async fn download_files_fastfetch_tuned(
                 let mut prev = downloaded.load(Ordering::Relaxed);
                 loop {
                     let next = prev.saturating_sub(sub);
-                    match downloaded.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    match downloaded.compare_exchange_weak(
+                        prev,
+                        next,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    ) {
                         Ok(_) => break next,
                         Err(actual) => prev = actual,
                     }
@@ -665,7 +768,11 @@ pub async fn download_files_fastfetch_tuned(
                 if dt >= Duration::from_millis(150) || cur >= total_bytes {
                     let secs = dt.as_secs_f64().max(0.05);
                     let inst = (cur.saturating_sub(last_b) as f64 / secs) as u64;
-                    let next_bps = if ewma_bps == 0 { inst } else { ((ewma_bps as f64 * 0.65) + (inst as f64 * 0.35)) as u64 };
+                    let next_bps = if ewma_bps == 0 {
+                        inst
+                    } else {
+                        ((ewma_bps as f64 * 0.65) + (inst as f64 * 0.35)) as u64
+                    };
                     *guard = (Instant::now(), cur, next_bps);
                     on_progress(FastFetchProgress {
                         downloaded_bytes: cur,
@@ -733,11 +840,8 @@ pub async fn download_files_fastfetch_tuned(
                 &client,
                 &probe.resolved_url,
                 &part_path,
-                spec.size,
-                &spec.sha256,
-                chunk_size,
-                max_workers,
-                allow_loopback,
+                spec,
+                tuning,
                 stop.clone(),
                 report.clone(),
             )

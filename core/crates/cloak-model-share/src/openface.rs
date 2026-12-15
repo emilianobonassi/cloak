@@ -2120,15 +2120,45 @@ pub fn classify_repo_category(repo_type: &str, repo_id: &str, summary: &str, tag
         summary.to_ascii_lowercase(),
         tags.iter().map(|t| t.to_ascii_lowercase()).collect::<Vec<_>>().join(" ")
     );
-    if hay.contains("embed") || hay.contains("bge-") || hay.contains("e5-") || hay.contains("rerank") || hay.contains("sentence-transformers") {
+    if ["embed", "bge-", "e5-", "rerank", "sentence-transformers"].iter().any(|k| hay.contains(k)) {
         "embeddings"
-    } else if hay.contains("whisper") || hay.contains("parakeet") || hay.contains("tts") || hay.contains("kokoro") || hay.contains("audio") || hay.contains("speech") || hay.contains("asr") {
+    } else if ["whisper", "parakeet", "tts", "kokoro", "audio", "speech", "asr"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
         "audio"
-    } else if hay.contains("flux") || hay.contains("sdxl") || hay.contains("stable-diffusion") || hay.contains("diffusers") || hay.contains("text-to-image") || hay.contains("video") || hay.contains("wan2") || hay.contains("ltx") {
+    } else if [
+        "flux",
+        "sdxl",
+        "stable-diffusion",
+        "diffusers",
+        "text-to-image",
+        "video",
+        "wan2",
+        "ltx",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+    {
         "image"
-    } else if hay.contains("vision") || hay.contains("-vl") || hay.contains("vl-") || hay.contains("llava") || hay.contains("pixtral") || hay.contains("ocr") || hay.contains("multimodal") || hay.contains("image-text") {
+    } else if [
+        "vision",
+        "-vl",
+        "vl-",
+        "llava",
+        "pixtral",
+        "ocr",
+        "multimodal",
+        "image-text",
+    ]
+    .iter()
+    .any(|k| hay.contains(k))
+    {
         "vision"
-    } else if hay.contains("coder") || hay.contains("code") || hay.contains("codestral") || hay.contains("starcoder") || hay.contains("deepseek-coder") || hay.contains("devstral") {
+    } else if ["coder", "code", "codestral", "starcoder", "deepseek-coder", "devstral"]
+        .iter()
+        .any(|k| hay.contains(k))
+    {
         "coding"
     } else {
         "chat"
@@ -2239,22 +2269,36 @@ fn try_read_verified_local_preview(
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct OpenFacePreviewRequest<'a> {
+    pub data_dir: Option<&'a Path>,
+    pub mirror_url: Option<&'a str>,
+    pub repo_type: &'a str,
+    pub repo_id: &'a str,
+    pub revision: &'a str,
+    pub subset: &'a str,
+    pub rel_path: &'a str,
+    pub expected_sha256: &'a str,
+}
+
 /// Fetches a single small text/code file (`README.md`, `config.json`, `*.py`, `LICENSE`) up to
 /// 512 KiB, verifies `SHA-256(bytes) == expected_sha256` locally before returning text, and
 /// enforces strict Cloak control-plane policy (zero clearnet fallback under Tor/`AnonCloud` or
 /// `LocalOnly`, while still serving committed local files offline).
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_verified_file_preview(
-    data_dir: Option<&Path>,
-    mirror_url: Option<&str>,
-    repo_type: &str,
-    repo_id: &str,
-    revision: &str,
-    subset: &str,
-    rel_path: &str,
-    expected_sha256: &str,
+    req: OpenFacePreviewRequest<'_>,
     ctx: ControlPlaneContext<'_>,
 ) -> Result<OpenFaceFilePreview, OpenFaceError> {
+    let OpenFacePreviewRequest {
+        data_dir,
+        mirror_url,
+        repo_type,
+        repo_id,
+        revision,
+        subset,
+        rel_path,
+        expected_sha256,
+    } = req;
     if !is_previewable_text_path(rel_path) {
         return Err(OpenFaceError::InvalidPayload(format!(
             "File '{rel_path}' is not an allowed text/code preview type (binaries, HTML, SVG, and JS are blocked)."
@@ -2311,7 +2355,11 @@ pub async fn fetch_verified_file_preview(
             }
             Ok((resp, winner)) if tor_routed => {
                 return Err(OpenFaceError::Network(format!(
-                    "Preview is unavailable on Tor mirror {winner} (HTTP {}; .onion mirrors disable live preview to avoid clearnet correlation).",
+                    concat!(
+                        "Preview is unavailable on Tor mirror {} ",
+                        "(HTTP {}; .onion mirrors disable live preview to avoid clearnet correlation)."
+                    ),
+                    winner,
                     resp.status()
                 )));
             }

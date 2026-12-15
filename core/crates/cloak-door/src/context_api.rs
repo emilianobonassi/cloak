@@ -110,7 +110,12 @@ pub trait ContextBackend: Send + Sync {
     fn pearl_has_api_key(&self) -> bool { cloak_core::has_stored_pearl_api_key(&self.taskmarket_data_dir()) }
     fn private_terms(&self) -> Vec<String> { Vec::new() }
     fn route_via_tor(&self) -> bool { false }
-    fn dispatch_swarm_mcp_tool(&self, name: &str, _args: &Value, _ctx: &DomainMcpCallContext) -> Result<Value, (u16, &'static str, String)> {
+    fn dispatch_swarm_mcp_tool(
+        &self,
+        name: &str,
+        _args: &Value,
+        _ctx: &DomainMcpCallContext,
+    ) -> Result<Value, (u16, &'static str, String)> {
         Err((501, "swarm_mcp_unavailable", format!("OpenFace Swarm MCP tool '{name}' is not attached to this backend.")))
     }
 }
@@ -656,13 +661,26 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                 tokio::task::spawn_blocking(move || backend_c.dispatch_swarm_mcp_tool(&tool_name, &args_owned, &ctx))
                                     .await
                                     .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "swarm_mcp_join", e.to_string()))
-                                    .and_then(|r| r.map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg)))
+                                    .and_then(|r| {
+                                        r.map_err(|(st, code, msg)| {
+                                            DoorFailure::new(
+                                                StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST),
+                                                code,
+                                                msg,
+                                            )
+                                        })
+                                    })
                             }
                             Err(e) => Err(e),
                         }
                     }
                 }
-                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| !matches!(d.domain_id, "taskmarket" | "imd" | "pearl" | "poidh" | "model_swarm")) => {
+                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| {
+                    !matches!(
+                        d.domain_id,
+                        "taskmarket" | "imd" | "pearl" | "poidh" | "model_swarm"
+                    )
+                }) => {
                     let is_remote = allowed_tools.is_some();
                     let action = args.get("action").and_then(Value::as_str);
                     let required_scopes: &[ContextPermissionScope] = match n {
