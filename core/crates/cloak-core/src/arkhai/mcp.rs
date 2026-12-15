@@ -45,7 +45,12 @@ pub fn arkhai_mcp_tool_definitions() -> Vec<Value> {
         tool_def("cloak_arkhai_route_intent", "Score Local Apple Silicon ($0) vs Private Cloud vs Antseed vs Arkhai SCM.", &[("workloadLabel", "string"), ("requiredVramGb", "integer"), ("hours", "integer"), ("maxBudgetCents", "integer"), ("preferPrivateWeights", "boolean"), ("needsDedicatedVm", "boolean")], &["requiredVramGb", "hours"]),
         tool_def("cloak_arkhai_propose_deal", "Queue an Alkahest escrow proposal with JCS digests for Touch ID review (zero spend).", &[("reference", "string"), ("gpu", "string"), ("gpuCount", "integer"), ("hours", "integer"), ("hourlyVmCents", "integer"), ("feesCents", "integer"), ("rationale", "string")], &["reference", "gpu", "gpuCount", "hours", "hourlyVmCents"]),
         tool_def("cloak_arkhai_verify_hardware", "Verify an nvidia-smi or JSON hardware probe against a staged deal (read-only).", &[("dealId", "string"), ("rawText", "string"), ("gpuModel", "string"), ("gpuCount", "integer"), ("vramGbPerGpu", "integer"), ("eccEnabled", "boolean")], &["dealId"]),
-        tool_def("cloak_arkhai_deal_status", "Read active Arkhai deals, proposals, and posture (zero wallet balance access).", &[], &[]),
+        tool_def(
+            "cloak_arkhai_deal_status",
+            "Read active Arkhai deals, proposals, posture, and actionGraph (next human step; zero wallet balance access).",
+            &[],
+            &[],
+        ),
         tool_def("cloak_arkhai_fetch_live_listings", "Fetch and scrub open GPU listings from the owner-configured SCM registry over direct HTTPS (Private Cloud only; updates live router pricing).", &[("defaultHours", "integer"), ("forceRefresh", "boolean")], &[]),
     ]
 }
@@ -112,24 +117,51 @@ pub fn dispatch_arkhai_mcp_tool_with_context(
                 contract_address: None, chain_id: None, live_broadcast: false, proposal_source: Some(caller.into()),
             };
             let proposal = ArkhaiJournal::open(data_dir).map_err(map_err)?.record_agent_proposal(caller, ctx.is_remote, &req, rationale, now).map_err(map_err)?;
-            Ok(json!({ "proposal": proposal, "ownerApprovalRequired": true, "fundsAuthorized": false, "honestyNotice": ARKHAI_SIMULATION_HONESTY_NOTICE }))
+            Ok(json!({
+                "proposal": proposal, "ownerApprovalRequired": true, "fundsAuthorized": false,
+                "honestyNotice": ARKHAI_SIMULATION_HONESTY_NOTICE,
+                "nextStep": "Owner must approve in Work -> Arkhai SCM -> Agents -> Pending Proposals (or Agent Home) before escrow locks."
+            }))
         }
         "cloak_arkhai_verify_hardware" => {
             let deal = ArkhaiJournal::open(data_dir).map_err(map_err)?.get_deal(s_req("dealId")?).map_err(map_err)?;
             let probe = serde_json::from_value(args.clone()).map_err(|e| (400, "invalid_input", e.to_string()))?;
             let report = evaluate_hardware_probe(deal.terms.gpu, deal.terms.gpu_count, &probe, now);
             let receipt = build_deal_receipt(&deal, &report).map_err(map_err)?;
-            Ok(json!({ "dealId": deal.deal_id, "readOnlyPreview": true, "hardwareReport": report, "receipt": receipt }))
+            let next_human = if report.passed {
+                "Owner can record this probe in Work -> Arkhai SCM -> Deals -> Verify Hardware to mark the deal Fulfilled."
+            } else {
+                "Hardware mismatch — owner can record this probe in Deals to flag Disputed and prepare reclaim."
+            };
+            Ok(json!({
+                "dealId": deal.deal_id,
+                "stage": deal.stage,
+                "readOnlyPreview": true,
+                "hardwareReport": report,
+                "receipt": receipt,
+                "nextStep": next_human,
+            }))
         }
         "cloak_arkhai_deal_status" => to_json(ArkhaiJournal::open(data_dir).map_err(map_err)?.snapshot(posture, now).map_err(map_err)?),
         "cloak_arkhai_fetch_live_listings" => {
-            let cfg = ArkhaiJournal::open(data_dir).map_err(map_err)?.config().unwrap_or_default();
+            let cfg = ArkhaiJournal::open(data_dir).map_err(map_err)?.config().map_err(map_err)?;
             let configured = cfg
                 .registry_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| (403u16, "registry_not_configured", "Configure an approved SCM Registry URL in Cloak Arkhai first; coding agents cannot query arbitrary URLs.".into()))?;
+                .ok_or_else(|| {
+                    (
+                        403u16,
+                        "registry_not_configured",
+                        concat!(
+                            "Configure an approved SCM Registry URL in Work -> Arkhai SCM -> ",
+                            "Connect Live Registry (default https://registry.arkhai.io), or use ",
+                            "cloak_arkhai_compare_quotes / cloak_arkhai_route_intent."
+                        )
+                        .into(),
+                    )
+                })?;
             if let Some(requested) = args.get("registryUrl").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
                 && !requested.eq_ignore_ascii_case(configured)
             {

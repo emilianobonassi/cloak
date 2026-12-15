@@ -716,6 +716,29 @@ pub struct ArkhaiUserConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ArkhaiActionBlocker {
+    pub code: String,
+    pub summary: String,
+    pub human_action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArkhaiActionGraph {
+    pub stage: String,
+    pub headline: String,
+    pub next_step: String,
+    pub blockers: Vec<ArkhaiActionBlocker>,
+    pub available_agent_tools: Vec<String>,
+    pub blocked_agent_tools: Vec<ArkhaiActionBlocker>,
+    pub expired_demand_count: usize,
+    pub expired_proposal_count: usize,
+    pub in_flight_tx_count: usize,
+    pub disputed_awaiting_deadline_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ArkhaiSnapshot {
     pub evidence_state: ArkhaiEvidenceState,
     pub honesty_notice: String,
@@ -727,6 +750,7 @@ pub struct ArkhaiSnapshot {
     pub pending_proposal_count: usize,
     pub deals: Vec<AlkahestDeal>,
     pub proposals: Vec<AgentDealProposal>,
+    pub action_graph: ArkhaiActionGraph,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -901,6 +925,148 @@ pub struct ArkhaiJournal {
     journal: OwnerOnlyJournal<JournalState>,
 }
 
+fn build_action_graph(
+    s: &JournalState,
+    posture: &ArkhaiNetworkPosture,
+    now: DateTime<Utc>,
+) -> ArkhaiActionGraph {
+    let is_in_flight = |d: &AlkahestDeal| {
+        matches!(
+            d.broadcast_status.as_deref(),
+            Some("approvePending" | "pendingReceipt" | "reclaimPending" | "lockSubmitting" | "reclaimSubmitting")
+        )
+    };
+    let is_expired = |utc: &str| parse_utc(utc).is_some_and(|dl| now >= dl);
+    let in_flight_tx_count = s.deals.iter().filter(|d| d.live_broadcast && is_in_flight(d)).count();
+    let expired_demand_count = s.deals.iter().filter(|d| {
+        d.stage == AlkahestStage::Demand && !is_in_flight(d) && is_expired(&d.terms.reclaim_deadline_utc)
+    }).count();
+    let active_demand_count = s.deals.iter().filter(|d| {
+        d.stage == AlkahestStage::Demand && !is_in_flight(d) && !is_expired(&d.terms.reclaim_deadline_utc)
+    }).count();
+    let verify_count = s.deals.iter().filter(|d| {
+        matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck)
+            && (!d.live_broadcast || d.broadcast_status.as_deref() == Some("confirmed") || d.escrow_uid.is_some())
+    }).count();
+    let disputed_awaiting_deadline_count = s.deals.iter().filter(|d| {
+        d.live_broadcast && d.stage == AlkahestStage::Disputed && !is_expired(&d.terms.reclaim_deadline_utc)
+    }).count();
+    let reclaim_ready_count = s.deals.iter().filter(|d| {
+        !is_in_flight(d)
+            && (d.stage == AlkahestStage::Reclaimable
+                || (d.stage == AlkahestStage::Disputed
+                    && (!d.live_broadcast || is_expired(&d.terms.reclaim_deadline_utc))))
+    }).count();
+    let live_pending_proposals = s.proposals.iter().filter(|p| {
+        p.status == ArkhaiProposalStatus::PendingOwnerApproval && !is_expired(&p.terms.reclaim_deadline_utc)
+    }).count();
+    let expired_proposal_count = s.proposals.iter().filter(|p| {
+        p.status == ArkhaiProposalStatus::PendingOwnerApproval && is_expired(&p.terms.reclaim_deadline_utc)
+    }).count();
+
+    let mut blockers = Vec::new();
+    let push = |out: &mut Vec<ArkhaiActionBlocker>, code: &str, summary: String, action: &str| {
+        out.push(ArkhaiActionBlocker { code: code.into(), summary, human_action: action.into() });
+    };
+    if s.config.live_mode && !posture.allowed {
+        let reason = posture.block_reason.clone().unwrap_or_else(|| "Outbound network blocked.".into());
+        push(&mut blockers, "posture_blocked", reason, "Use Private Cloud (Offline off) or Simulation.");
+    }
+    if s.config.live_mode && !s.config.network.live_escrow_supported() {
+        let msg = format!("Alkahest escrow is not deployed on {} yet.", s.config.network.label());
+        push(&mut blockers, "read_only_network", msg, "Switch Network to Ethereum Mainnet or Base Sepolia.");
+    }
+    if in_flight_tx_count > 0 {
+        let msg = format!("{in_flight_tx_count} on-chain transaction(s) awaiting confirmation.");
+        push(&mut blockers, "in_flight_tx", msg, "Open Deals and select Check Status before retrying.");
+    }
+    if reclaim_ready_count > 0 {
+        let msg = format!("{reclaim_ready_count} escrow(s) eligible for 100% reclaim.");
+        push(&mut blockers, "reclaim_ready", msg, "Open Deals and select Reclaim to recover funds.");
+    }
+    if disputed_awaiting_deadline_count > 0 {
+        let msg = format!("{disputed_awaiting_deadline_count} live disputed deal(s) awaiting reclaim deadline.");
+        push(&mut blockers, "disputed_awaiting_deadline", msg, "Wait for the reclaim countdown in Deals.");
+    }
+    if expired_demand_count > 0 {
+        let msg = format!("{expired_demand_count} staged demand(s) passed their deadline.");
+        push(&mut blockers, "expired_demand", msg, "Open Deals to re-stage fresh terms or dismiss.");
+    }
+    if expired_proposal_count > 0 {
+        let msg = format!("{expired_proposal_count} agent proposal(s) expired before approval.");
+        push(&mut blockers, "expired_proposal", msg, "Dismiss expired proposals in Agents.");
+    }
+
+    let mut available_agent_tools: Vec<String> = [
+        "cloak_arkhai_compare_quotes",
+        "cloak_arkhai_route_intent",
+        "cloak_arkhai_propose_deal",
+        "cloak_arkhai_deal_status",
+    ].into_iter().map(String::from).collect();
+    let mut blocked_agent_tools = Vec::new();
+    if !s.deals.is_empty() {
+        available_agent_tools.push("cloak_arkhai_verify_hardware".into());
+    } else {
+        push(
+            &mut blocked_agent_tools,
+            "cloak_arkhai_verify_hardware",
+            "No staged or active deal exists yet.".into(),
+            "Stage a deal first or propose one via cloak_arkhai_propose_deal.",
+        );
+    }
+    let has_reg = s.config.registry_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    if posture.allowed && has_reg {
+        available_agent_tools.push("cloak_arkhai_fetch_live_listings".into());
+    } else if !posture.allowed {
+        let reason = posture.block_reason.clone().unwrap_or_else(|| "Registry fetches blocked by posture.".into());
+        push(
+            &mut blocked_agent_tools,
+            "cloak_arkhai_fetch_live_listings",
+            reason,
+            "Use Private Cloud (Offline off), or call cloak_arkhai_compare_quotes with pasted offers.",
+        );
+    } else {
+        push(
+            &mut blocked_agent_tools,
+            "cloak_arkhai_fetch_live_listings",
+            "No owner-approved SCM Registry URL is saved yet.".into(),
+            "Open Work -> Arkhai SCM -> Connect Live Registry (default https://registry.arkhai.io).",
+        );
+    }
+
+    let (stage, headline, next_step) = if s.config.live_mode && !posture.allowed {
+        ("postureBlocked", "Live mode paused by privacy posture".into(), "Open Privacy Settings or use Simulation.")
+    } else if s.config.live_mode && !s.config.network.live_escrow_supported() {
+        ("readOnlyNetwork", "Base Mainnet is read-only for Arkhai".into(), "Switch to Ethereum Mainnet or Base Sepolia.")
+    } else if in_flight_tx_count > 0 {
+        ("awaitingConfirmation", format!("{in_flight_tx_count} transaction(s) confirming"), "Open Deals -> Check Status.")
+    } else if reclaim_ready_count > 0 {
+        ("reclaimAttention", format!("{reclaim_ready_count} escrow(s) ready to reclaim"), "Open Deals to reclaim 100%.")
+    } else if live_pending_proposals > 0 {
+        ("reviewProposals", format!("{live_pending_proposals} agent proposal(s) waiting"), "Open Agents to review.")
+    } else if verify_count > 0 {
+        ("readyToVerify", format!("{verify_count} escrow(s) ready for hardware check"), "Open Deals -> Verify Hardware.")
+    } else if active_demand_count > 0 {
+        ("readyToLock", format!("{active_demand_count} staged deal(s) ready to lock"), "Open Deals -> Review & Lock.")
+    } else if s.deals.is_empty() {
+        ("readyToCompare", "No escrows created yet".into(), "Connect a registry or try example offers in Market.")
+    } else {
+        ("activePortfolio", format!("{} deal(s) tracked", s.deals.len()), "Compare offers or inspect receipts in Deals.")
+    };
+    ArkhaiActionGraph {
+        stage: stage.into(),
+        headline,
+        next_step: next_step.into(),
+        blockers,
+        available_agent_tools,
+        blocked_agent_tools,
+        expired_demand_count,
+        expired_proposal_count,
+        in_flight_tx_count,
+        disputed_awaiting_deadline_count,
+    }
+}
+
 impl ArkhaiJournal {
     pub fn open(data_dir: &Path) -> Result<Self, ArkhaiError> {
         Ok(Self {
@@ -1029,6 +1195,7 @@ impl ArkhaiJournal {
             ARKHAI_SIMULATION_HONESTY_NOTICE.into()
         };
         let has_confirmed_live = s.deals.iter().any(|d| d.evidence_state == ArkhaiEvidenceState::LiveVerified);
+        let action_graph = build_action_graph(&s, &posture, now);
         Ok(ArkhaiSnapshot {
             evidence_state: if has_confirmed_live {
                 ArkhaiEvidenceState::LiveVerified
@@ -1046,6 +1213,7 @@ impl ArkhaiJournal {
             pending_proposal_count: s.proposals.iter().filter(|p| p.status == ArkhaiProposalStatus::PendingOwnerApproval).count(),
             deals: s.deals,
             proposals: s.proposals,
+            action_graph,
         })
     }
 
@@ -1089,7 +1257,7 @@ impl ArkhaiJournal {
     }
 
     pub fn create_deal(&self, mut req: CreateDealRequest, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
-        let saved_net = self.config().map(|c| c.network).unwrap_or_default();
+        let saved_net = self.config()?.network;
         let net = match req.chain_id {
             Some(cid) => ArkhaiNetwork::from_chain_id(cid)
                 .ok_or_else(|| ArkhaiError::coded("unpinned_contract", format!("unsupported chainId {cid}")))?,
@@ -1355,6 +1523,40 @@ impl ArkhaiJournal {
         })
     }
 
+    pub fn dismiss_deal(&self, deal_id: &str) -> Result<bool, ArkhaiError> {
+        self.mutate(|s| {
+            let idx = s.deals.iter().position(|d| d.deal_id == deal_id)
+                .ok_or_else(|| ArkhaiError::coded("not_found", deal_id))?;
+            let d = &s.deals[idx];
+            let in_flight = matches!(
+                d.broadcast_status.as_deref(),
+                Some(
+                    "lockSubmitting"
+                        | "approvePending"
+                        | "pendingReceipt"
+                        | "reclaimPending"
+                        | "reclaimSubmitting"
+                )
+            );
+            ensure(
+                !in_flight,
+                "in_flight",
+                "Cannot dismiss a deal while an on-chain transaction is in flight.",
+            )?;
+            ensure(
+                d.stage == AlkahestStage::Demand
+                    && d.approve_tx_hash.is_none()
+                    && d.escrow_tx_hash.is_none()
+                    && d.reclaim_tx_hash.is_none()
+                    && d.escrow_uid.is_none(),
+                "invalid_transition",
+                "Only un-broadcasted Demand deals can be dismissed.",
+            )?;
+            s.deals.remove(idx);
+            Ok(true)
+        })
+    }
+
     pub fn clear_journal(&self) -> Result<(), ArkhaiError> {
         self.mutate(|s| {
             s.deals.clear();
@@ -1418,6 +1620,11 @@ pub fn dispatch_arkhai_action(
             Ok(json!({ "proposal": proposal, "deal": deal }))
         }
         "reconcile" => Ok(json!({ "transitioned": j()?.reconcile(now)? })),
+        "dismiss_deal" => {
+            let deal_id = req("dealId")?;
+            let _in_flight = ArkhaiLiveDealGuard::acquire(data_dir, deal_id)?;
+            Ok(json!({ "dismissed": j()?.dismiss_deal(deal_id)? }))
+        }
         "clear_journal" => {
             j()?.clear_journal()?;
             registry::clear_live_orderbook_cache();
@@ -1465,7 +1672,7 @@ pub async fn dispatch_arkhai_action_async(
     let include_snapshot = b("includeSnapshot");
     let posture = evaluate_arkhai_network_posture(security_profile, offline_session_enforced, has_tor_socket);
     let j = ArkhaiJournal::open(data_dir)?;
-    let cfg = j.config().unwrap_or_default();
+    let cfg = j.config()?;
     let op = action.strip_prefix("arkhai.").unwrap_or(action);
 
     let res = match op {
@@ -1573,7 +1780,7 @@ pub async fn dispatch_arkhai_live_wallet_action(
     let include_snapshot = b("includeSnapshot");
     let posture = evaluate_arkhai_network_posture(security_profile, offline_session_enforced, has_tor_socket);
     let j = ArkhaiJournal::open(data_dir)?;
-    let cfg = j.config().unwrap_or_default();
+    let cfg = j.config()?;
     let op = action.strip_prefix("arkhai.").unwrap_or(action);
 
     let res = match op {

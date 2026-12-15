@@ -187,8 +187,9 @@ async fn arkhai_mcp_tools_enforce_permissions_disclosure_remote_lease_and_no_aut
     assert_eq!(sc["ownerApprovalRequired"], json!(true));
     assert_eq!(sc["fundsAuthorized"], json!(false));
     assert_eq!(sc["proposal"]["status"], json!("pendingOwnerApproval"));
+    assert!(sc["nextStep"].as_str().unwrap_or("").contains("Agents"));
 
-    // 5. deal_status reflects pending proposal and contains no wallet balance fields.
+    // 5. deal_status reflects pending proposal, exposes actionGraph guidance, and contains no wallet balance fields.
     let status = call_mcp(
         &allow_b,
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cloak_arkhai_deal_status","arguments":{}}}),
@@ -198,6 +199,10 @@ async fn arkhai_mcp_tools_enforce_permissions_disclosure_remote_lease_and_no_aut
     let status_sc = &status["result"]["structuredContent"];
     assert_eq!(status_sc["pendingProposalCount"], json!(1));
     assert!(status_sc.get("walletBalance").is_none());
+    assert!(status_sc.get("walletAddress").is_none());
+    assert_eq!(status_sc["actionGraph"]["stage"], json!("reviewProposals"));
+    assert!(status_sc["actionGraph"]["availableAgentTools"].as_array().unwrap().iter().any(|v| v == "cloak_arkhai_compare_quotes"));
+    assert!(status_sc["actionGraph"]["blockedAgentTools"].as_array().unwrap().iter().any(|v| v["code"] == "cloak_arkhai_fetch_live_listings"));
 
     // 6. Remote MCP lease fails closed under AnonCloud (P1-2c) and enforces read-only scope under PrivateCloud.
     let lease = create_remote_mcp_lease(

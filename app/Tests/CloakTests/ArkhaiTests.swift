@@ -295,4 +295,69 @@ struct ArkhaiTests {
         #expect(ArkhaiWalletPolicy.createWalletBlockReason(walletTermsAccepted: true) == nil)
         #expect(ArkhaiWalletPolicy.liveSigningBlockReason(walletTermsAccepted: true) == nil)
     }
+
+    @Test("State-machine action graph: deal action states, next-action priority across onboarding states, and dedup listing merge")
+    func dealActionStatesNextActionAndMergeListingQuote() {
+        let iso = ISO8601DateFormatter()
+        let now = iso.date(from: "2026-12-15T12:00:00Z")!
+        let past = "2026-12-15T11:00:00Z"
+        let future = "2026-12-15T14:00:00Z"
+
+        #expect(ArkhaiDealActionState.evaluate(stage: "demand", isLive: false, broadcastStatus: nil, escrowUid: nil, reclaimDeadlineUtc: past, now: now) == .demandExpired)
+        #expect(ArkhaiDealActionState.evaluate(stage: "demand", isLive: true, broadcastStatus: "approvePending", escrowUid: nil, reclaimDeadlineUtc: future, now: now) == .awaitingApproveTx)
+        #expect(ArkhaiDealActionState.evaluate(stage: "demand", isLive: true, broadcastStatus: "approveConfirmed", escrowUid: nil, reclaimDeadlineUtc: future, now: now) == .readyToLock(resumeAfterApprove: true))
+        #expect(ArkhaiDealActionState.evaluate(stage: "escrowLocked", isLive: true, broadcastStatus: "pendingReceipt", escrowUid: nil, reclaimDeadlineUtc: future, now: now) == .awaitingEscrowConfirm)
+        #expect(ArkhaiDealActionState.evaluate(stage: "escrowLocked", isLive: true, broadcastStatus: "confirmed", escrowUid: "0x11", reclaimDeadlineUtc: future, now: now) == .readyToVerifyHardware)
+        #expect(ArkhaiDealActionState.evaluate(stage: "fulfilled", isLive: false, broadcastStatus: nil, escrowUid: nil, reclaimDeadlineUtc: future, now: now) == .fulfilledSim)
+        #expect(ArkhaiDealActionState.evaluate(stage: "fulfilled", isLive: true, broadcastStatus: "confirmed", escrowUid: "0x11", reclaimDeadlineUtc: future, now: now) == .fulfilledLive)
+        let disputedWait = ArkhaiDealActionState.evaluate(stage: "disputed", isLive: true, broadcastStatus: "confirmed", escrowUid: "0x11", reclaimDeadlineUtc: future, now: now)
+        if case .disputedWaitingDeadline(let rem) = disputedWait { #expect(rem.contains("2h")) } else { Issue.record("expected disputedWaitingDeadline") }
+        #expect(ArkhaiDealActionState.evaluate(stage: "disputed", isLive: true, broadcastStatus: "confirmed", escrowUid: "0x11", reclaimDeadlineUtc: past, now: now) == .readyToReclaim)
+        #expect(ArkhaiDealActionState.evaluate(stage: "disputed", isLive: false, broadcastStatus: nil, escrowUid: nil, reclaimDeadlineUtc: future, now: now) == .readyToReclaim)
+        #expect(ArkhaiDealActionState.evaluate(stage: "reclaimable", isLive: true, broadcastStatus: "reclaimPending", escrowUid: "0x11", reclaimDeadlineUtc: past, now: now) == .awaitingReclaimConfirm)
+        #expect(ArkhaiDealActionState.evaluate(stage: "settled", isLive: false, broadcastStatus: nil, escrowUid: nil, reclaimDeadlineUtc: past, now: now) == .terminal(settled: true))
+
+        // Next-action priority across onboarding & portfolio states
+        #expect(ArkhaiDraft.nextAction(liveMode: true, network: "ethereumMainnet", postureAllowed: false, walletTermsAccepted: false, hasWallet: false, walletChecked: false, hasMinGas: false, usdcMicro: 0, dealStates: [], pendingLiveProposals: 0, hasQuotes: false)?.kind == .openPrivacySettings)
+        #expect(ArkhaiDraft.nextAction(liveMode: true, network: "baseMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: true, hasMinGas: true, usdcMicro: 100, dealStates: [], pendingLiveProposals: 0, hasQuotes: false)?.kind == .switchToMainnet)
+        #expect(ArkhaiDraft.nextAction(liveMode: true, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: false, hasWallet: false, walletChecked: false, hasMinGas: false, usdcMicro: 0, dealStates: [], pendingLiveProposals: 0, hasQuotes: false)?.kind == .reviewWalletTerms)
+        #expect(ArkhaiDraft.nextAction(liveMode: true, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: false, walletChecked: false, hasMinGas: false, usdcMicro: 0, dealStates: [], pendingLiveProposals: 0, hasQuotes: false)?.kind == .createWallet)
+        #expect(ArkhaiDraft.nextAction(liveMode: true, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: false, hasMinGas: false, usdcMicro: 0, dealStates: [], pendingLiveProposals: 0, hasQuotes: false)?.kind == .checkBalances)
+        #expect(ArkhaiDraft.nextAction(liveMode: true, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: true, hasMinGas: false, usdcMicro: 0, dealStates: [], pendingLiveProposals: 0, hasQuotes: false)?.kind == .fundWallet)
+        #expect(ArkhaiDraft.nextAction(liveMode: false, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: true, hasMinGas: true, usdcMicro: 100, dealStates: [.awaitingEscrowConfirm, .readyToReclaim], pendingLiveProposals: 1, hasQuotes: true)?.kind == .checkPendingTx)
+        #expect(ArkhaiDraft.nextAction(liveMode: false, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: true, hasMinGas: true, usdcMicro: 100, dealStates: [.readyToReclaim], pendingLiveProposals: 1, hasQuotes: true)?.kind == .reclaimDeal)
+        #expect(ArkhaiDraft.nextAction(liveMode: false, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: true, hasMinGas: true, usdcMicro: 100, dealStates: [.demandExpired], pendingLiveProposals: 0, hasQuotes: false)?.kind == .lockDeal)
+        #expect(ArkhaiDraft.nextAction(liveMode: false, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: true, hasMinGas: true, usdcMicro: 100, dealStates: [], pendingLiveProposals: 0, hasQuotes: false)?.primaryLabel == "Try Example Offers")
+        #expect(ArkhaiDraft.nextAction(liveMode: false, network: "ethereumMainnet", postureAllowed: true, walletTermsAccepted: true, hasWallet: true, walletChecked: true, hasMinGas: true, usdcMicro: 100, dealStates: [.terminal(settled: true)], pendingLiveProposals: 0, hasQuotes: false) == nil)
+
+        // mergeListingQuote deduplicates canonical NFC references and keeps <= 3 rows
+        let line1 = "Cafe\u{0301} | H200 | 1 | 4 | USD | 3.15 | 0.00 | 2028-01-01T00:00Z"
+        let line2 = "rack-b | H200 | 1 | 4 | USD | 3.20 | 0.00 | 2028-01-01T00:00Z"
+        let updated = "Caf\u{00E9} | H200 | 1 | 4 | USD | 2.95 | 0.00 | 2028-01-01T00:00Z"
+        let merged = ArkhaiDraft.mergeListingQuote(existing: "\(line1)\n\(line2)", newLine: updated)
+        #expect(merged.split(whereSeparator: \.isNewline).count == 2)
+        #expect(merged.contains("2.95"))
+        #expect(!merged.contains("3.15"))
+
+        // P0-3, P0-4, P1-2, P1-3(1): restage mode resolution, dismiss guard, and env epoch vs snapshot epoch isolation
+        #expect(!ArkhaiDraft.resolvedRestageLiveMode(requestedLive: false, liveModeEnabled: true, network: "ethereumMainnet"))
+        #expect(!ArkhaiDraft.resolvedRestageLiveMode(requestedLive: nil, liveModeEnabled: false, network: "ethereumMainnet"))
+        #expect(ArkhaiDraft.resolvedRestageLiveMode(requestedLive: nil, liveModeEnabled: true, network: "ethereumMainnet"))
+        #expect(!ArkhaiDraft.resolvedRestageLiveMode(requestedLive: true, liveModeEnabled: true, network: "baseMainnet"))
+
+        #expect(ArkhaiDraft.canDismissDeal(stage: "demand", approveTxHash: nil, escrowTxHash: nil, reclaimTxHash: nil, escrowUid: nil, broadcastStatus: "simulated"))
+        #expect(!ArkhaiDraft.canDismissDeal(stage: "demand", approveTxHash: "0xabc", escrowTxHash: nil, reclaimTxHash: nil, escrowUid: nil, broadcastStatus: "approveConfirmed"))
+        #expect(!ArkhaiDraft.canDismissDeal(stage: "demand", approveTxHash: nil, escrowTxHash: nil, reclaimTxHash: nil, escrowUid: nil, broadcastStatus: "lockSubmitting"))
+        #expect(!ArkhaiDraft.canDismissDeal(stage: "escrowLocked", approveTxHash: nil, escrowTxHash: nil, reclaimTxHash: nil, escrowUid: nil, broadcastStatus: "simulated"))
+
+        var gate = ArkhaiEpochGate()
+        let env0 = gate.env
+        let sA = gate.begin(.snapshot)
+        let sB = gate.begin(.snapshot)
+        #expect(!gate.isCurrent(sA, for: .snapshot))
+        #expect(gate.isCurrent(sB, for: .snapshot))
+        #expect(gate.isCurrentEnv(env0))
+        gate.invalidateAll()
+        #expect(!gate.isCurrentEnv(env0))
+    }
 }

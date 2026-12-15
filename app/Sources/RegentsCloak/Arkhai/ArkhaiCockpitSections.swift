@@ -63,6 +63,7 @@ struct ArkhaiSmartExtractSection: View {
 struct ArkhaiAlkahestDealsSection: View {
     let store: ArkhaiStore
     let deals: [AlkahestDealDTO]
+    let now: Date
     let ephemeralSpecOverride: EphemeralNodeSpecDTO?
     let fundingPlanOverride: ShieldedFundingPlanDTO?
     @Binding var probeTextByDeal: [String: String]
@@ -148,7 +149,11 @@ struct ArkhaiAlkahestDealsSection: View {
             "\(ArkhaiDraft.grouped(Int(deal.hours))) h",
             CloakDateFormat.isoTimestamp(deal.reclaimDeadlineUtc).map { "Reclaim after \($0)" },
         ].compactMap { $0 }
-        let canProbe = ["escrowLocked", "arbiterCheck", "disputed"].contains(deal.stage)
+        let dealAction = ArkhaiDealActionState.evaluate(
+            stage: deal.stage, isLive: deal.isLive, broadcastStatus: deal.broadcastStatus,
+            escrowUid: deal.escrowUid, reclaimDeadlineUtc: deal.reclaimDeadlineUtc, now: now
+        )
+        let canProbe = dealAction == .readyToVerifyHardware || deal.stage == "disputed"
         return VStack(alignment: .leading, spacing: 8) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
                 TMFlowLayout(spacing: 6) {
@@ -190,20 +195,48 @@ struct ArkhaiAlkahestDealsSection: View {
             if let rtx = ArkhaiDraft.cleanDisplay(deal.reclaimTxHash) {
                 CopyableAddressRow("Reclaim Tx", value: rtx) { onCopyText(rtx, "Reclaim hash copied") }
             }
-            let dealBusy = store.busyDealId == deal.dealId
+            let dealBusy = store.isDealBusy(deal.dealId)
+            let canDismiss = ArkhaiDraft.canDismissDeal(
+                stage: deal.stage,
+                approveTxHash: deal.approveTxHash,
+                escrowTxHash: deal.escrowTxHash,
+                reclaimTxHash: deal.reclaimTxHash,
+                escrowUid: deal.escrowUid,
+                broadcastStatus: deal.broadcastStatus
+            )
             TMFlowLayout(spacing: 8) {
-                if deal.stage == "demand" {
+                switch dealAction {
+                case .readyToLock(let resume):
                     Button { store.signingDeal = deal } label: {
-                        Label("Review & Lock", systemImage: "touchid")
+                        Label(resume ? "Resume Lock USDC" : "Review & Lock", systemImage: "touchid")
                     }.buttonStyle(.cloakProminent).controlSize(.small)
-                } else if deal.stage == "escrowLocked" && !probeOpen.wrappedValue {
-                    Button("Verify Hardware") { expandedProbes.insert(deal.dealId) }
-                        .buttonStyle(.cloakProminent).controlSize(.small)
-                } else if deal.stage == "fulfilled" && !deal.isLive {
+                case .demandExpired:
+                    CalmStatusLabel("Deadline Passed", .attention, symbol: "clock.badge.xmark")
+                    Button { Task { await store.restageDeal(deal) } } label: {
+                        ArkhaiBusyLabel(title: "Re-stage Fresh Terms", busyTitle: "Re-staging…", isBusy: dealBusy)
+                    }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy)
+                    if canDismiss {
+                        Button("Dismiss", role: .destructive) { Task { await store.dismissDeal(dealId: deal.dealId) } }
+                            .buttonStyle(.cloakPush).controlSize(.small).disabled(dealBusy)
+                    }
+                case .awaitingApproveTx, .awaitingEscrowConfirm, .awaitingReclaimConfirm:
+                    Button { Task { await store.reconcileOnchain(dealId: deal.dealId) } } label: {
+                        ArkhaiBusyLabel(title: "Check Status", busyTitle: "Checking…", isBusy: dealBusy)
+                    }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy)
+                case .readyToVerifyHardware:
+                    if !probeOpen.wrappedValue {
+                        Button("Verify Hardware") { expandedProbes.insert(deal.dealId) }
+                            .buttonStyle(.cloakProminent).controlSize(.small)
+                    }
+                case .fulfilledSim:
                     Button { Task { await store.settleOrReclaim(dealId: deal.dealId, action: "settle") } } label: {
                         ArkhaiBusyLabel(title: "Settle Escrow", busyTitle: "Settling…", isBusy: dealBusy)
                     }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy)
-                } else if deal.stage == "reclaimable" || deal.stage == "disputed" {
+                case .fulfilledLive:
+                    CalmStatusLabel("Verified · Provider Release Ready", .ready, symbol: "checkmark.seal")
+                case .disputedWaitingDeadline(let remaining):
+                    CalmStatusLabel("Reclaim unlocks \(remaining)", .attention, symbol: "clock")
+                case .readyToReclaim:
                     if deal.isLive {
                         Button { Task { await store.authenticateAndReclaimLiveEscrow(deal: deal) } } label: {
                             ArkhaiBusyLabel(title: "Reclaim USDC", busyTitle: "Reclaiming…", symbol: "touchid", isBusy: dealBusy)
@@ -213,8 +246,17 @@ struct ArkhaiAlkahestDealsSection: View {
                             ArkhaiBusyLabel(title: "Reclaim Full Escrow", busyTitle: "Reclaiming…", isBusy: dealBusy)
                         }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy)
                     }
+                case .terminal:
+                    EmptyView()
                 }
-                if deal.isLive && (deal.escrowTxHash != nil || deal.approveTxHash != nil || deal.reclaimTxHash != nil) {
+                let isInFlightAction = [
+                    ArkhaiDealActionState.awaitingApproveTx,
+                    .awaitingEscrowConfirm,
+                    .awaitingReclaimConfirm,
+                ].contains(dealAction)
+                if deal.isLive && !isInFlightAction
+                    && (deal.escrowTxHash != nil || deal.approveTxHash != nil || deal.reclaimTxHash != nil)
+                {
                     Button { Task { await store.reconcileOnchain(dealId: deal.dealId) } } label: {
                         ArkhaiBusyLabel(title: "Check Status", busyTitle: "Checking…", isBusy: dealBusy)
                     }.buttonStyle(.cloakPush).controlSize(.small).disabled(dealBusy)
@@ -222,11 +264,19 @@ struct ArkhaiAlkahestDealsSection: View {
                 Menu("More") {
                     Button("Private Node Setup") { Task { await store.loadEphemeralNodeSpec(dealId: deal.dealId) } }
                     Button("Private Funding Plan") { Task { await store.loadShieldedFundingPlan(dealId: deal.dealId) } }
+                    if canDismiss && dealAction != .demandExpired {
+                        Button("Dismiss Draft Deal", role: .destructive) {
+                            Task { await store.dismissDeal(dealId: deal.dealId) }
+                        }
+                    }
                 }
                 .menuStyle(.borderlessButton).controlSize(.small).fixedSize()
             }
             if let dealFeedback = store.dealFeedbackById[deal.dealId] {
-                ArkhaiFeedbackLine(feedback: dealFeedback)
+                ArkhaiFeedbackLine(
+                    feedback: dealFeedback,
+                    onOpenPrivacySettings: { AppDelegate.current?.showSettings(on: .general) }
+                )
             }
             if canProbe {
                 DisclosureGroup("Verify delivered hardware", isExpanded: probeOpen) {
@@ -290,7 +340,9 @@ struct ArkhaiAlkahestDealsSection: View {
 struct ArkhaiAgentsFabricSection: View {
     let store: ArkhaiStore
     let doorPort: UInt16
+    let now: Date
     let proposals: [AgentDealProposalDTO]
+    let actionGraph: ArkhaiActionGraphDTO?
     let bountyMarginOverride: BountyMarginReportDTO?
     @Binding var bountyPayoutUSD: String
     @Binding var bountyComputeUSD: String
@@ -362,6 +414,11 @@ struct ArkhaiAgentsFabricSection: View {
                                 .environment(\.layoutDirection, .leftToRight).help(tool)
                         }
                     }
+                    if let blocked = actionGraph?.blockedAgentTools, !blocked.isEmpty {
+                        ForEach(blocked) { item in
+                            arkhaiVerbatimNote("Blocked · \(item.code): \(item.humanAction)", font: .caption, color: .orange)
+                        }
+                    }
                 }.padding(.top, 4)
             }.font(.callout)
         }
@@ -376,6 +433,7 @@ struct ArkhaiAgentsFabricSection: View {
                     let propTitle = ref.map { "\u{2068}\(caller)\u{2069} \(arrow) \u{2068}\($0)\u{2069}" } ?? "\u{2068}\(caller)\u{2069}"
                     let rationale = ArkhaiDraft.cleanDisplay(prop.rationale)
                     let isExpanded = expandedProposals.contains(prop.proposalId)
+                    let propExpired = ArkhaiDraft.isDeadlineExpired(prop.reclaimDeadlineUtc, at: now)
                     let propMeta = ["\(ArkhaiDraft.grouped(Int(prop.gpuCount))) × \(prop.gpu)", "\(ArkhaiDraft.grouped(Int(prop.hours))) h", rationale].compactMap { $0 }.joined(separator: " · ")
                     VStack(alignment: .leading, spacing: 6) {
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
@@ -383,6 +441,7 @@ struct ArkhaiAgentsFabricSection: View {
                                 Text(verbatim: propTitle).font(.callout.weight(.semibold)).monospacedDigit().textSelection(.enabled)
                                     .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
                                 if prop.isRemote { CalmStatusLabel("Remote", .working) }
+                                if propExpired { CalmStatusLabel("Expired", .attention, symbol: "clock.badge.xmark") }
                             }
                         } trailing: {
                             Text(verbatim: ArkhaiDraft.usd(Int(clamping: prop.totalCents))).font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
@@ -394,10 +453,16 @@ struct ArkhaiAgentsFabricSection: View {
                                 .buttonStyle(.link).font(.caption2)
                         }
                         TMFlowLayout(spacing: 8) {
-                            Button("Review & Stage") { Task { await store.resolveProposal(proposalId: prop.proposalId, approve: true) } }
+                            if !propExpired {
+                                Button("Review & Stage") {
+                                    Task { await store.resolveProposal(proposalId: prop.proposalId, approve: true) }
+                                }
                                 .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
-                            Button("Decline", role: .destructive) { Task { await store.resolveProposal(proposalId: prop.proposalId, approve: false) } }
-                                .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                            }
+                            Button(propExpired ? "Dismiss Expired" : "Decline", role: .destructive) {
+                                Task { await store.resolveProposal(proposalId: prop.proposalId, approve: false) }
+                            }
+                            .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
                         }
                     }.padding(.vertical, 3)
                 }

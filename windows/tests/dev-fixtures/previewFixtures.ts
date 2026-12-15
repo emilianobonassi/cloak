@@ -133,24 +133,25 @@ function handleTaskmarket(action: string, p: Record<string, unknown>, securityPr
 
 function handleArkhai(action: string, p: Record<string, unknown>, dataset: string, securityProfile: T.SecurityProfile): unknown {
   const isW = dataset === "worst" || dataset === "huge";
-  const count = dataset === "empty" ? 0 : dataset === "one" ? 1 : dataset === "huge" ? 1_000 : (isW ? 4 : 2);
+  const count = dataset === "empty" ? 0 : dataset === "one" ? 1 : dataset === "huge" ? 1_000 : (isW ? 5 : 2);
   const worstRef = "bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى <script>alert(1)</script>";
   const deals = Array.from({ length: count }, (_, idx) => {
     const i = idx + 1;
-    const live = isW || i === 2;
-    const status = i === 1 ? "confirmed" : i === 2 ? "reverted" : i === 3 ? "reclaimPending" : "approvePending";
+    const live = (isW && i !== 5) || i === 2;
+    const status = i === 1 ? "confirmed" : i === 2 ? "reverted" : i === 3 ? "reclaimPending" : i === 4 ? "approvePending" : "simulated";
     return {
       dealId: `ark-${dataset}-${String(i).padStart(4, "0")}`,
-      reference: isW ? (i === 1 ? worstRef : i === 2 ? "👩🏽‍💻 Priya · Đặng Thị Ngọc Hân" : i === 3 ? "   " : "J") : (i === 1 ? "rack-west-h200" : "nordic-b200"),
-      gpu: i % 2 === 0 ? "B200" : "H200", gpuCount: isW && i === 1 ? 999 : 2, hours: isW && i === 1 ? 9999 : 4,
+      reference: isW ? (i === 1 ? worstRef : i === 2 ? "👩🏽‍💻 Priya · Đặng Thị Ngọc Hân" : i === 3 ? "   " : i === 4 ? "J" : "expired-rack-eu") : (i === 1 ? "rack-west-h200" : "nordic-b200"),
+      gpu: i % 2 === 0 ? "B200" : "H200", gpuCount: isW && i === 1 ? 999 : (i === 5 ? 1 : 2), hours: isW && i === 1 ? 9999 : (i === 5 ? 1 : 4),
+      hourlyVmCents: 315, feesCents: 150,
       totalCents: isW && i === 1 ? 99_999_999 : 1_410,
       capU256Hex: "0x0000000000000000000000000000000000000000000000000000000000d72760",
-      reclaimDeadlineUtc: i === 3 && isW ? "" : "2028-01-01T00:00:00Z",
+      reclaimDeadlineUtc: i === 3 && isW ? "" : (i === 5 && isW ? "2020-01-01T00:00:00Z" : "2028-01-01T00:00:00Z"),
       approvalDigestA: "sha256:1111111111111111111111111111111111111111111111111111111111111111",
       approvalDigestB: "sha256:2222222222222222222222222222222222222222222222222222222222222222",
       arbiterKind: "hardwareTruthProbe",
       stage: i === 1 ? "fulfilled" : i === 2 ? "disputed" : i === 3 ? "reclaimable" : "demand",
-      stepAApprovedAtUtc: i === 4 ? null : "2026-12-14T12:01:00Z",
+      stepAApprovedAtUtc: i >= 4 ? null : "2026-12-14T12:01:00Z",
       proposalSource: i === 2 ? "Codex" : null,
       network: i === 2 ? "baseSepolia" : "ethereumMainnet",
       liveBroadcast: live,
@@ -170,18 +171,27 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
       callerLabel: isW && i === 1 ? "Codex · نور الهدى <script>alert(1)</script>" : "Claude Code",
       isRemote: i % 2 === 1,
       reference: isW && i === 1 ? worstRef : `seller-${i}.example.org`,
-      gpu: i % 2 === 0 ? "B200" : "H200", gpuCount: isW && i === 1 ? 999 : 1, hours: isW && i === 1 ? 9999 : 4,
+      gpu: i % 2 === 0 ? "B200" : "H200", gpuCount: isW && i === 1 ? 999 : 1, hours: isW && i === 1 ? 9999 : (i === 2 ? 1 : 4),
       totalCents: isW && i === 1 ? 99_999_999 : 1_410,
+      reclaimDeadlineUtc: isW && i === 3 ? "2020-01-01T00:00:00Z" : "2028-01-01T00:00:00Z",
       rationale: isW && i === 1 ? "Burst LoRA run for Q3 Board Deck — FINAL v12 [approved by legal]" : "Best all-in H200 offer under cap.",
       status: "pendingOwnerApproval",
     };
   });
   const snap = {
     honestyNotice: isW ? "Live on Ethereum Mainnet over direct HTTPS. Every escrow and reclaim requires owner approval." : "Simulation mode — no funds leave your wallet.",
-    posture: { summary: securityProfile === "privateCloud" ? "Private Cloud · Direct HTTPS" : "Local only · Offline" },
+    posture: { allowed: securityProfile === "privateCloud", summary: securityProfile === "privateCloud" ? "Private Cloud · Direct HTTPS" : "Local only · Offline" },
     config: { network: "ethereumMainnet", liveMode: isW, registryUrl: isW ? "https://registry.arkhai.io/markets/compute/v1/9f8e7d6c5b4a?filter=open" : null, customRpcUrl: null },
     localWallet: dataset === "empty" ? { hasWallet: false } : { hasWallet: true, walletLabel: "Arkhai Wallet", walletAddress: "0x2222222222222222222222222222222222222222" },
     activeDealCount: count, reclaimableDealCount: count > 2 ? 1 : 0, pendingProposalCount: count, deals, proposals,
+    actionGraph: {
+      stage: isW ? "awaitingConfirmation" : "readyToCompare",
+      headline: isW ? "2 transaction(s) confirming on-chain" : "No escrows created yet",
+      nextStep: isW ? "Open Deals and select Check Status." : "Try example offers in Market.",
+      blockers: [],
+      availableAgentTools: ["cloak_arkhai_compare_quotes", "cloak_arkhai_route_intent", "cloak_arkhai_propose_deal", "cloak_arkhai_deal_status"],
+      blockedAgentTools: isW ? [{ code: "cloak_arkhai_fetch_live_listings", summary: "No owner-approved SCM Registry URL is saved yet.", humanAction: "Connect Live Registry in Market." }] : [],
+    },
   };
   const wrap = (result: unknown) => (p.includeSnapshot ? { result, snapshot: snap } : result);
   if (action === "snapshot") return snap;
@@ -211,7 +221,8 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
           storefrontUrl: null, gpu: i % 2 === 0 ? "B200" : "H200", gpuCount: isW && i === 1 ? 999 : 1,
           hourlyVmCents: isW && i === 1 ? 99_999_999 : 315, feesCents: 150, maxHours: 9999,
           settlementChains: [1, 84532], alkahestSupported: true,
-          canonicalQuoteLine: `rack-west-${i} | H200 | 1 | 4 | USD | 3.15 | 1.50 | 2028-01-01T00:00Z`, warnings: [],
+          canonicalQuoteLine: `rack-west-${i} | H200 | 1 | 4 | USD | 3.15 | 1.50 | 2028-01-01T00:00Z`,
+          warnings: isW && i === 1 ? ["Auto-renewal clause detected — confirm fixed-term cap."] : [],
         };
       }),
       droppedInjectionCount: isW ? 7 : 0, scrubbedSecretCount: isW ? 3 : 0,
@@ -233,6 +244,7 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
   if (action === "check_bounty_margin") return { withinSafeMargin: !isW, rationale: isW ? "Compute exceeds 60% margin cap." : "Compute is 24% of bounty — within 60% cap." };
   if (action === "ephemeral_node_spec") return { engine: "vllm", transport: "WireGuard ephemeral tunnel", leaseExpiresUtc: "2028-01-01T00:00:00Z", allowed: true, blockReason: null, launchCommand: "vllm serve Qwen/Qwen3-32B-FP8 --host 127.0.0.1 --port 8000 --tensor-parallel-size 2" };
   if (action === "shielded_funding_plan") return { exactU256Hex: "0x0000000000000000000000000000000000000000000000000000000000d72760", privacyRail: "Privacy Pools v2 → Fresh Ephemeral Buyer Address", ephemeralBuyerNote: "Exact exit ($0.00 dust) breaks vault linkability." };
+  if (action === "dismiss_deal") return wrap({ dismissed: true });
   if (action === "reconcile_onchain") return wrap({ receipt: { txHash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", status: "confirmed" } });
   return wrap(deals[0] ?? { cleared: true });
 }

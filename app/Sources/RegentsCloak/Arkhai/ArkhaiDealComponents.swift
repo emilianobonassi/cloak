@@ -42,15 +42,10 @@ struct ArkhaiBorderedField: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(verbatim: title)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+            Text(verbatim: title).font(.caption.weight(.medium)).foregroundStyle(.secondary)
             Group {
-                if isSecure {
-                    SecureField("", text: $text, prompt: Text(verbatim: placeholder))
-                } else {
-                    TextField("", text: $text, prompt: Text(verbatim: placeholder))
-                }
+                if isSecure { SecureField("", text: $text, prompt: Text(verbatim: placeholder)) }
+                else { TextField("", text: $text, prompt: Text(verbatim: placeholder)) }
             }
             .textFieldStyle(.plain)
             .font(monospaced ? .callout.monospaced() : .callout)
@@ -76,10 +71,8 @@ struct ArkhaiBusyLabel: View {
             if isBusy {
                 ProgressView().controlSize(.small).scaleEffect(0.75)
                 Text(verbatim: busyTitle)
-            } else if let symbol {
-                Image(systemName: symbol)
-                Text(verbatim: title)
             } else {
+                if let symbol { Image(systemName: symbol) }
                 Text(verbatim: title)
             }
         }
@@ -92,27 +85,18 @@ struct ArkhaiFeedbackLine: View {
     var onTryExamples: (() -> Void)? = nil
     var onReviewWalletTerms: (() -> Void)? = nil
 
-    private var tint: Color {
+    private var style: (Color, String) {
         switch feedback.tone {
-        case .ready: .green
-        case .working: .accentColor
-        case .attention: .orange
-        case .blocked: .red
-        case .off: .secondary
-        }
-    }
-
-    private var icon: String {
-        switch feedback.tone {
-        case .ready: "checkmark.circle.fill"
-        case .working: "arrow.triangle.2.circlepath"
-        case .attention: "exclamationmark.triangle.fill"
-        case .blocked: "xmark.octagon.fill"
-        case .off: "info.circle"
+        case .ready: (.green, "checkmark.circle.fill")
+        case .working: (.accentColor, "arrow.triangle.2.circlepath")
+        case .attention: (.orange, "exclamationmark.triangle.fill")
+        case .blocked: (.red, "xmark.octagon.fill")
+        case .off: (.secondary, "info.circle")
         }
     }
 
     var body: some View {
+        let (tint, icon) = style
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: icon).foregroundStyle(tint).font(.callout)
@@ -122,21 +106,23 @@ struct ArkhaiFeedbackLine: View {
                 TMFlowLayout(spacing: 8) {
                     if feedback.offerWalletTerms, let onReviewWalletTerms {
                         Button("Review Wallet Terms…", action: onReviewWalletTerms)
-                            .buttonStyle(.cloakProminent).controlSize(.small)
+                            .buttonStyle(.cloakProminent)
+                            .controlSize(.small)
                     }
                     if feedback.offerPrivacySettings, let onOpenPrivacySettings {
                         Button("Open Privacy Settings", action: onOpenPrivacySettings)
-                            .buttonStyle(.cloakPush).controlSize(.small)
+                            .buttonStyle(.cloakPush)
+                            .controlSize(.small)
                     }
                     if feedback.offerExampleFallback, let onTryExamples {
                         Button("Try Example Offers", action: onTryExamples)
-                            .buttonStyle(.cloakProminent).controlSize(.small)
+                            .buttonStyle(.cloakProminent)
+                            .controlSize(.small)
                     }
                 }
             }
         }
-        .padding(9)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9).frame(maxWidth: .infinity, alignment: .leading)
         .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
@@ -278,14 +264,21 @@ struct AlkahestLifecycleRail: View {
         TMFlowLayout(spacing: 8) {
             ForEach(Array(Self.stages.enumerated()), id: \.offset) { idx, title in
                 let done = idx < activeIndex || stage == "settled"
+                let failedVerify = stage == "disputed" && idx == 2
                 let current = idx == activeIndex && !issue
+                let iconName = failedVerify
+                    ? "xmark.circle.fill"
+                    : (done ? "checkmark.circle.fill" : (current ? "circle.inset.filled" : "circle"))
+                let iconColor: Color = failedVerify
+                    ? .red
+                    : (done ? .green : (current ? .accentColor : .secondary.opacity(0.55)))
                 HStack(spacing: 4) {
-                    Image(systemName: done ? "checkmark.circle.fill" : (current ? "circle.inset.filled" : "circle"))
+                    Image(systemName: iconName)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(done ? Color.green : (current ? Color.accentColor : Color.secondary.opacity(0.55)))
+                        .foregroundStyle(iconColor)
                     Text(verbatim: title)
-                        .font(.caption.weight(current || done ? .medium : .regular))
-                        .foregroundStyle(done || current ? .primary : .secondary)
+                        .font(.caption.weight(current || done || failedVerify ? .medium : .regular))
+                        .foregroundStyle(failedVerify ? .red : (done || current ? .primary : .secondary))
                     if idx < Self.stages.count - 1 {
                         Image(systemName: "chevron.forward")
                             .font(.system(size: 8, weight: .semibold))
@@ -295,7 +288,9 @@ struct AlkahestLifecycleRail: View {
                     }
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("\(title), \(done ? "completed" : (current ? "current step" : "upcoming"))")
+                .accessibilityLabel(
+                    "\(title), \(failedVerify ? "failed" : (done ? "completed" : (current ? "current step" : "upcoming")))"
+                )
             }
             if stage == "disputed" { CalmStatusLabel("Disputed · Reclaimable", .blocked, symbol: "exclamationmark.octagon.fill") }
             if stage == "reclaimable" { CalmStatusLabel("Expired · Reclaimable", .attention, symbol: "arrow.uturn.backward.circle.fill") }
@@ -411,7 +406,9 @@ struct LocalVsBurstRouterCard: View {
                         )
                     }
                     if rec.recommendedRail == "arkhaiScm" {
-                        let gpu: ArkhaiDraft.GPU = requiredVramGb > 141 ? .B200 : (requiredVramGb > 80 ? .H200 : .H100)
+                        let gpu: ArkhaiDraft.GPU = requiredVramGb > 141
+                            ? .B200
+                            : (requiredVramGb > 80 ? .H200 : (requiredVramGb > 48 ? .H100 : .A100))
                         let perGpu = gpu == .B200 ? 180 : (gpu == .H200 ? 141 : 80)
                         let count = max(1, (requiredVramGb + perGpu - 1) / perGpu)
                         TMFlowLayout(spacing: 8) {
@@ -432,6 +429,10 @@ struct ArkhaiEscrowSheet: View {
     let deal: AlkahestDealDTO
     let isBusy: Bool
     let errorMessage: String?
+    var liveBlockReason: String? = nil
+    var liveBlockActionLabel: String? = nil
+    var onLiveBlockAction: (() -> Void)? = nil
+    var onSwitchToSimulation: (() -> Void)? = nil
     let onApproveStepA: () -> Void
     let onAuthenticateStepB: () -> Void
     let onClose: () -> Void
@@ -455,21 +456,31 @@ struct ArkhaiEscrowSheet: View {
         ActionSheetChrome(
             title: isLive ? "Lock Alkahest Escrow" : "Simulate Alkahest Escrow",
             subtitle: isLive ? "\(ArkhaiStore.networkTitle(deal.network)) · Direct HTTPS" : "Simulation · No funds leave your wallet",
-            symbol: "lock.shield.fill",
-            symbolTint: isLive ? .accentColor : .secondary,
-            width: 540,
-            maxHeight: 620,
-            onDismissRequest: { if !isBusy { onClose() } }
+            symbol: "lock.shield.fill", symbolTint: isLive ? .accentColor : .secondary,
+            width: 540, maxHeight: 620, onDismissRequest: { if !isBusy { onClose() } }
         ) {
             CalmStatusLabel(isLive ? ArkhaiStore.networkTitle(deal.network) : "Simulation", isLive ? .working : .off, symbol: isLive ? "network" : "shield")
         } content: {
             Form {
-                if let errorMessage {
-                    Section { arkhaiVerbatimBanner(errorMessage, color: .red, symbol: "xmark.octagon.fill") }
+                if let errorMessage { Section { arkhaiVerbatimBanner(errorMessage, color: .red, symbol: "xmark.octagon.fill") } }
+                if isLive, let block = liveBlockReason {
+                    Section("Action Needed Before Locking") {
+                        arkhaiVerbatimBanner(block, color: .orange, symbol: "exclamationmark.triangle.fill")
+                        TMFlowLayout(spacing: 8) {
+                            if let lbl = liveBlockActionLabel, let act = onLiveBlockAction {
+                                Button(lbl, action: act).buttonStyle(.cloakProminent).controlSize(.small)
+                            }
+                            if let sim = onSwitchToSimulation {
+                                Button("Use Simulation Instead", action: sim).buttonStyle(.cloakPush).controlSize(.small)
+                            }
+                        }
+                    }
                 }
                 Section("1. Compute Terms") {
                     row("Provider", ArkhaiDraft.cleanDisplay(deal.reference).map { "\u{2068}\($0)\u{2069}" } ?? "Unspecified")
-                    row("Hardware", "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu) · \(ArkhaiDraft.grouped(Int(deal.hours))) hours · Fixed term")
+                    let hwDesc = "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu)"
+                    let termDesc = ArkhaiDraft.plural(Int(deal.hours), singular: "hour")
+                    row("Hardware", "\(hwDesc) · \(termDesc) · Fixed term")
                     row("Verification", arbiterLabel)
                     AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
                         Text(verbatim: "Terms confirmation").foregroundStyle(.secondary)
@@ -484,18 +495,14 @@ struct ArkhaiEscrowSheet: View {
                     }
                 }
                 Section("2. Escrow Protection") {
-                    if isLive {
-                        row("Network", ArkhaiStore.networkTitle(deal.network))
-                    }
+                    if isLive { row("Network", ArkhaiStore.networkTitle(deal.network)) }
                     row("Maximum cost", isLive ? usdcAmountText : "\(amountText) (simulated)")
                     row("Reclaim deadline", CloakDateFormat.isoTimestamp(deal.reclaimDeadlineUtc) ?? "Unspecified")
                     InlineNoticeBanner(
                         isLive
                             ? "Live mode locks bounded USDC and supports 100% on-chain reclaim after the deadline (automated on-chain arbiter release is planned next). Worst-case exposure after reclaim: \(ArkhaiDraft.usd(Int(clamping: deal.maxExposureAfterReclaimCents)))."
                             : "If verified hardware isn’t delivered before the deadline, you can reclaim 100% of the escrow. Worst-case exposure after reclaim: \(ArkhaiDraft.usd(Int(clamping: deal.maxExposureAfterReclaimCents))).",
-                        title: isLive ? "Bounded USDC Escrow" : "Local Simulation",
-                        tone: .ready,
-                        symbol: "checkmark.shield.fill"
+                        title: isLive ? "Bounded USDC Escrow" : "Local Simulation", tone: .ready, symbol: "checkmark.shield.fill"
                     )
                     DisclosureGroup("Cryptographic Details", isExpanded: $showCryptoDetails) {
                         VStack(alignment: .leading, spacing: 8) {
@@ -505,8 +512,7 @@ struct ArkhaiEscrowSheet: View {
                             digest("Step A Digest", deal.approvalDigestA)
                             digest("Step B Digest", deal.approvalDigestB)
                         }.padding(.top, 4)
-                    }
-                    .font(.callout)
+                    }.font(.callout)
                 }
             }.formStyle(.grouped)
         } footer: {
@@ -523,8 +529,15 @@ struct ArkhaiEscrowSheet: View {
                             isBusy: isBusy
                         )
                     }
-                    .buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!stepADone || isBusy).fixedSize()
-                    .accessibilityLabel(isLive ? "Authenticate with Touch ID and lock \(usdcAmountText) in Alkahest escrow" : "Authenticate with Touch ID and lock simulated escrow")
+                    .buttonStyle(.cloakProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!stepADone || isBusy || (isLive && liveBlockReason != nil))
+                    .fixedSize()
+                    .accessibilityLabel(
+                        isLive
+                            ? "Authenticate with Touch ID and lock \(usdcAmountText) in Alkahest escrow"
+                            : "Authenticate with Touch ID and lock simulated escrow"
+                    )
                 }
             }
         }.modalEditingGuard(isBusy)

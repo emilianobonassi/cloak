@@ -1485,13 +1485,14 @@ final class BreakUIStore {
 
     private static func arkhaiMockProposal(
         id: String, caller: String, reference: String, gpu: String = "H200", count: Int = 2,
-        hours: Int = 4, totalCents: Int = 2_530, rationale: String, isRemote: Bool = false
+        hours: Int = 4, totalCents: Int = 2_530, rationale: String, isRemote: Bool = false,
+        deadline: String = "2028-01-01T00:00:00Z"
     ) -> [String: Any] {
         [
             "proposalId": id, "callerLabel": caller, "isRemote": isRemote, "reference": reference,
             "gpu": gpu, "gpuCount": count, "hours": hours, "hourlyVmCents": 620, "feesCents": 50, "totalCents": totalCents,
             "capU256Hex": "0x0000000000000000000000000000000000000000000000000000000001820dd0",
-            "reclaimDeadlineUtc": "2028-01-01T00:00:00Z",
+            "reclaimDeadlineUtc": deadline,
             "approvalDigestA": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
             "approvalDigestB": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
             "rationale": rationale, "status": "pendingOwnerApproval", "createdAtUtc": "2026-12-13T12:00:00Z",
@@ -1556,20 +1557,36 @@ final class BreakUIStore {
                 arkhaiMockDeal(id: "ark-worst002", reference: "👩🏽‍💻 Priya · Đặng Thị Ngọc Hân", gpu: "B200", count: 8, hours: 168, totalCents: 43_995_600, stage: "disputed", source: "Hermes Remote", failedProbe: true),
                 arkhaiMockDeal(id: "ark-worst003", reference: "   ", gpu: "H100", count: 1, hours: 1, totalCents: 240, stage: "reclaimable", deadline: "", source: nil),
                 arkhaiMockDeal(id: "ark-worst004", reference: "J", gpu: "A100", count: 1, hours: 1, totalCents: 135, stage: "demand", source: "OpenCode"),
+                arkhaiMockDeal(
+                    id: "ark-exp00005", reference: "expired-rack-eu", gpu: "H200", count: 1, hours: 1,
+                    totalCents: 315, stage: "demand", deadline: "2020-01-01T00:00:00Z", source: "Codex"
+                ),
             ]
             props = [
                 arkhaiMockProposal(id: "prop-worst01", caller: "Codex · نور الهدى <script>alert(1)</script>", reference: worstRef, count: 999, hours: 9999, totalCents: 99_999_999, rationale: "Burst LoRA run for Q3 Board Deck — FINAL v12 [approved by legal] (https://evil.test)", isRemote: true),
                 arkhaiMockProposal(id: "prop-worst02", caller: "👩🏽‍💻 Priya · Đặng Thị Ngọc Hân", reference: "   ", count: 1, hours: 1, totalCents: 100, rationale: "   ", isRemote: false),
-                arkhaiMockProposal(id: "prop-worst03", caller: "J", reference: "Benachrichtigungseinstellungen-cluster-west", gpu: "B200", count: 8, hours: 72, totalCents: 316_800, rationale: "Verifying plural badge + wrapping.", isRemote: true),
+                arkhaiMockProposal(
+                    id: "prop-worst03", caller: "J", reference: "Benachrichtigungseinstellungen-cluster-west",
+                    gpu: "B200", count: 8, hours: 72, totalCents: 316_800, rationale: "Expired quote stress test.",
+                    isRemote: true, deadline: "2020-01-01T00:00:00Z"
+                ),
             ]
             activeCount = 1_284; reclaimableCount = 42; pendingCount = 3
         }
+        let blockedTools: [[String: Any]] = mode == .worst
+            ? [[
+                "code": "cloak_arkhai_fetch_live_listings",
+                "summary": "No owner-approved SCM Registry URL is saved yet.",
+                "humanAction": "Connect Live Registry in Market.",
+            ]]
+            : []
         return Self.decode(Self.enc([
             "evidenceState": "unpinnedLocalSimulation",
             "honestyNotice": "Simulation mode — no funds leave your wallet.",
             "posture": ["securityProfile": "anonCloud", "offlineSessionEnforced": false, "allowed": true, "viaTor": true, "summary": "Anon Cloud · Tor-routed", "blockReason": NSNull()],
             "hostRamGb": 48, "activeDealCount": activeCount, "reclaimableDealCount": reclaimableCount, "pendingProposalCount": pendingCount, "activeBurnCentsPerHour": 650,
             "deals": deals, "proposals": props, "contracts": [],
+            "actionGraph": ["blockedAgentTools": blockedTools],
         ]))
     }
 
@@ -1666,7 +1683,8 @@ final class BreakUIStore {
                     "gpu": i % 2 == 0 ? "B200" : "H200", "gpuCount": i == 1 ? 999 : 8,
                     "hourlyVmCents": i == 1 ? 999_999_99 : 450, "feesCents": i == 1 ? 100_000 : 50,
                     "maxHours": 9999, "settlementChains": [1, 84532], "alkahestSupported": i % 3 != 0,
-                    "canonicalQuoteLine": "seller-\(i) | H200 | 1 | 4 | USD | 4.50 | 0.50 | 2028-01-01T00:00Z", "warnings": [],
+                    "canonicalQuoteLine": "seller-\(i) | H200 | 1 | 4 | USD | 4.50 | 0.50 | 2028-01-01T00:00Z",
+                    "warnings": i == 1 ? ["Auto-renewal clause detected — confirm fixed-term cap.", "Preemption SLA unverified."] : [],
                 ]
             }
             let book: LiveOrderbookSnapshotDTO? = Self.decode(Self.enc([
