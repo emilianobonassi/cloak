@@ -141,7 +141,8 @@ async fn stateless_session_serves_lean_pcs_status_and_synthetic_provers_without_
             &noop_report,
         )
         .await
-        .unwrap_err();
+        .err()
+        .expect("real_wallet_note must be rejected");
     assert!(matches!(blocked.code, Code::NonZkPrototypeGuard));
 
     let whir = session
