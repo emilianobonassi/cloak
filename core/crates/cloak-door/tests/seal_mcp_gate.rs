@@ -205,7 +205,9 @@ async fn seal_mcp_tools_strictly_match_dev_private_funds_feature_and_enforce_sco
         )
         .await;
         let valid_text = valid["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(valid_text.contains("\"length\":1758"));
+        let valid_val: Value = serde_json::from_str(valid_text).unwrap();
+        assert_eq!(valid_val["length"], 1758);
+        assert_eq!(valid_val["suite"], 1);
 
         let bad = call_mcp(
             &allow_b,
