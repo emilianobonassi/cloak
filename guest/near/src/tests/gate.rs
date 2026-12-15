@@ -17,7 +17,7 @@ use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::chat::{send, send_with_options, send_with_policy};
+use crate::chat::{send, send_stream_with_options, send_with_options, send_with_policy};
 use crate::e2ee::{ReplyKey, SealKey};
 use crate::signature::{expected_signature_text, SignatureKind, SignatureOutcome};
 use crate::{GpuProof, IntelProof, Passed, Proof, Proxy, Route, SocksAddr, Stop, TcbStatus, TlsSession};
@@ -353,13 +353,55 @@ fn nears_version_4_vector_matches_the_request_and_opens_the_reply() {
     assert_eq!(f("endpoint_path"), "/v1/chat/completions");
     let model = SealKey::from_ed25519(&fixed_hex(f("model_public_key_hex"))).unwrap();
     let published = hex::decode(f("request_ciphertext_hex")).unwrap();
-    let (sealed, resp) = model.seal_v4_with_parts(
+    let (sealed, resp) = model.seal_v4_with_stream_parts(
         f("request_json").as_bytes(), fixed_hex(f("canonical_reply_public_key_hex")), f("model"),
-        v["unix_secs"].as_u64().unwrap(), (fixed_hex(f("request_nonce_hex")), [0x66; 32], published[32..56].try_into().unwrap()),
+        v["unix_secs"].as_u64().unwrap(), false, (fixed_hex(f("request_nonce_hex")), [0x66; 32], published[32..56].try_into().unwrap()),
     ).unwrap();
     assert_eq!(sealed, f("request_ciphertext_hex"));
     let opened: Value = serde_json::from_slice(&resp.open_v4(f("response_ciphertext_hex")).unwrap()).unwrap();
     assert_eq!(opened, v["response_json"]);
+
+    // Official NEAR E2EE v4 Ed25519 streaming request + SSE event/end/abort vectors.
+    let stream_pub = hex::decode(f("stream_request_ciphertext_hex")).unwrap();
+    let (stream_sealed, stream_resp) = model.seal_v4_with_stream_parts(
+        f("stream_request_json").as_bytes(),
+        fixed_hex(f("canonical_reply_public_key_hex")),
+        f("model"),
+        v["unix_secs"].as_u64().unwrap(),
+        true,
+        (fixed_hex(f("request_nonce_hex")), [0x67; 32], stream_pub[32..56].try_into().unwrap()),
+    ).unwrap();
+    assert_eq!(stream_sealed, f("stream_request_ciphertext_hex"));
+
+    let mut opener = stream_resp.stream_opener();
+    let events = v["sse_events"].as_array().unwrap();
+    for ev in events {
+        let plain = opener.open_event(ev["ciphertext_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap(), ev["plaintext"]);
+    }
+    assert_eq!(opener.seen_chunks(), 2);
+    let count = opener.open_end(v["sse_end"]["ciphertext_hex"].as_str().unwrap()).unwrap();
+    assert_eq!(count, v["sse_end"]["plaintext"]["chunk_count"].as_u64().unwrap());
+    assert!(opener.is_finished());
+
+    // Abort vector after 1 chunk (chunk_seq = 1).
+    let (_, abort_resp) = model.seal_v4_with_stream_parts(
+        f("stream_request_json").as_bytes(),
+        fixed_hex(f("canonical_reply_public_key_hex")),
+        f("model"),
+        v["unix_secs"].as_u64().unwrap(),
+        true,
+        (fixed_hex(f("request_nonce_hex")), [0x67; 32], stream_pub[32..56].try_into().unwrap()),
+    ).unwrap();
+    let mut abort_opener = abort_resp.stream_opener();
+    let first = abort_opener.open_event(events[0]["ciphertext_hex"].as_str().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&first).unwrap(), events[0]["plaintext"]);
+    let abort = abort_opener.open_abort(v["sse_abort"]["ciphertext_hex"].as_str().unwrap()).unwrap();
+    assert_eq!(abort.chunk_count, 1);
+    assert_eq!(abort.message, "Upstream request failed");
+    assert_eq!(abort.error_type.as_deref(), Some("upstream_error"));
+    assert_eq!(abort.code, Some(json!(502)));
+    assert!(abort_opener.is_finished());
 }
 
 #[test]
@@ -477,4 +519,282 @@ fn unavailable_response_signature_respects_require_signature_policy() {
     let err = send_with_options(&proof(pinned()), &gate_route(addr), &roots(), MODEL, API_KEY, &body, false, true).unwrap_err();
     assert!(matches!(err, Stop::Reply(_)) && err.to_string().contains("required response signature unavailable"), "{err:?}");
     let _ = h.join().unwrap();
+}
+
+fn padme_block_len(len: usize, block: usize) -> usize {
+    let exp = len.ilog2();
+    let padme_block = 1usize << (exp - (u32::BITS - exp.leading_zeros()));
+    len.next_multiple_of(block.max(padme_block))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_v4_stream_frame(
+    session: &Session,
+    salt: [u8; 16],
+    nonce: [u8; 24],
+    frame_kind: u8,
+    chunk_seq: u64,
+    is_final: u8,
+    inner_plain: &[u8],
+    bad_padding: bool,
+) -> String {
+    let info = [b"nearai-e2ee-response-key-v4\x02".as_slice(), &session.reply_public, &[0], &session.request_nonce].concat();
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(&salt), &session.shared).expand(&info, &mut key).unwrap();
+    let aad = [
+        b"nearai-e2ee-response-v4\x02".as_slice(), &session.reply_public, &[0], &session.request_nonce, &[0],
+        &salt, b"\0/v1/chat/completions", &[0, 1, 0, frame_kind, 0], &chunk_seq.to_be_bytes(), &[is_final],
+    ].concat();
+    let mut frame = (inner_plain.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(inner_plain);
+    frame.resize(padme_block_len(frame.len(), 64), 0);
+    if bad_padding {
+        assert!(frame.len() > inner_plain.len() + 4);
+        *frame.last_mut().unwrap() = 0x42;
+    }
+    let ct = XChaCha20Poly1305::new(&key.into())
+        .encrypt(&XNonce::from(nonce), Payload { msg: &frame, aad: &aad }).unwrap();
+    hex::encode([salt.as_slice(), &nonce, &ct].concat())
+}
+
+fn write_http_sse_chunked(tls: &mut StreamOwned<ServerConnection, TcpStream>, frames: &[String]) -> Vec<u8> {
+    write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw_body = Vec::new();
+    for frame in frames {
+        let bytes = frame.as_bytes();
+        raw_body.extend_from_slice(bytes);
+        write!(tls, "{:x}\r\n", bytes.len()).unwrap();
+        tls.write_all(bytes).unwrap();
+        tls.write_all(b"\r\n").unwrap();
+        tls.flush().unwrap();
+    }
+    tls.write_all(b"0\r\n\r\n").unwrap();
+    tls.conn.send_close_notify();
+    tls.flush().unwrap();
+    raw_body
+}
+
+fn stream_request_body() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "stream ping"}],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "temperature": 0.2
+    })).unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum StreamPlan {
+    Happy,
+    AbortAfterOne,
+    SaltChanged,
+    DroppedChunk,
+    WrongChunkCount,
+    DoneWithoutEnd,
+    PrematureEof,
+    TrailingEventAfterEnd,
+    PlaintextDowngrade,
+    UnauthenticatedErrorEvent,
+    BadPadding,
+    ZeroChunkEnd,
+}
+
+fn stream_stand_in(plan: StreamPlan, sig_plan: SignaturePlan) -> (SocketAddr, JoinHandle<Seen>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = server_config();
+    let h = thread::spawn(move || {
+        let mut tls = accept_tls(&listener, config.clone(), 30, Some((b"gate", b"check")));
+        let (head, body) = read_request(&mut tls);
+        let (inner, session) = open_request(&head, &body);
+        assert_eq!(inner["stream"], json!(true));
+        let salt = [0x5au8; 16];
+        let c0 = serde_json::to_vec(&json!({
+            "id": "chatcmpl-stream-1", "object": "chat.completion.chunk", "created": 1796050001, "model": MODEL,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hel"}, "finish_reason": null}]
+        })).unwrap();
+        let c1 = serde_json::to_vec(&json!({
+            "id": "chatcmpl-stream-1", "object": "chat.completion.chunk", "created": 1796050001, "model": MODEL,
+            "choices": [{"index": 0, "delta": {"content": "lo!"}, "finish_reason": "stop"}]
+        })).unwrap();
+        let c2 = serde_json::to_vec(&json!({
+            "id": "chatcmpl-stream-1", "object": "chat.completion.chunk", "created": 1796050001, "model": MODEL,
+            "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        })).unwrap();
+
+        let ev = |s: [u8; 16], seq: u64, n: u8, p: &[u8], bad_pad: bool| {
+            format!(
+                "data: {}\n\n",
+                json!({
+                    "id": "outer-untrusted-id",
+                    "encrypted_event": seal_v4_stream_frame(&session, s, [n; 24], 0x02, seq, 0, p, bad_pad)
+                })
+            )
+        };
+        let end_frame = |seq: u64, count: u64| {
+            let p = serde_json::to_vec(&json!({"chunk_count": count})).unwrap();
+            format!("data: {}\n\n", json!({"encrypted_end": seal_v4_stream_frame(&session, salt, [0xee; 24], 0x03, seq, 1, &p, false)}))
+        };
+        let abort_frame = |seq: u64, count: u64| {
+            let p = serde_json::to_vec(&json!({
+                "chunk_count": count,
+                "error": {"message": "Upstream enclave timeout", "type": "upstream_error", "code": 504}
+            })).unwrap();
+            format!("data: {}\n\n", json!({"encrypted_abort": seal_v4_stream_frame(&session, salt, [0xab; 24], 0x04, seq, 1, &p, false)}))
+        };
+
+        let frames: Vec<String> = match plan {
+            StreamPlan::Happy => vec![
+                ": keepalive\n\n".into(),
+                ev(salt, 0, 0x10, &c0, false),
+                ev(salt, 1, 0x11, &c1, false),
+                ev(salt, 2, 0x12, &c2, false),
+                end_frame(3, 3),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::AbortAfterOne => vec![
+                ev(salt, 0, 0x10, &c0, false),
+                abort_frame(1, 1),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::SaltChanged => vec![
+                ev(salt, 0, 0x10, &c0, false),
+                ev([0x99u8; 16], 1, 0x11, &c1, false),
+                end_frame(2, 2),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::DroppedChunk => vec![
+                ev(salt, 0, 0x10, &c0, false),
+                ev(salt, 2, 0x12, &c2, false),
+                end_frame(3, 3),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::WrongChunkCount => vec![
+                ev(salt, 0, 0x10, &c0, false),
+                end_frame(1, 2),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::DoneWithoutEnd => vec![
+                ev(salt, 0, 0x10, &c0, false),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::PrematureEof => vec![
+                ev(salt, 0, 0x10, &c0, false),
+            ],
+            StreamPlan::TrailingEventAfterEnd => vec![
+                ev(salt, 0, 0x10, &c0, false),
+                end_frame(1, 1),
+                ev(salt, 1, 0x11, &c1, false),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::PlaintextDowngrade => vec![
+                format!("data: {}\n\n", String::from_utf8(c0).unwrap()),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::UnauthenticatedErrorEvent => vec![
+                ev(salt, 0, 0x10, &c0, false),
+                "event: error\ndata: {\"message\":\"mitm error\"}\n\n".into(),
+            ],
+            StreamPlan::BadPadding => vec![
+                ev(salt, 0, 0x10, &c0, true),
+                end_frame(1, 1),
+                "data: [DONE]\n\n".into(),
+            ],
+            StreamPlan::ZeroChunkEnd => vec![
+                end_frame(0, 0),
+                "data: [DONE]\n\n".into(),
+            ],
+        };
+        let raw_body = write_http_sse_chunked(&mut tls, &frames);
+        drop(tls);
+
+        let sig_head = (!matches!(sig_plan, SignaturePlan::None)).then(|| {
+            let mut sig_tls = accept_tls(&listener, config, 30, Some((b"gate", b"check")));
+            let (s_head, _) = read_request(&mut sig_tls);
+            let sig_body = match sig_plan {
+                SignaturePlan::None => unreachable!(),
+                SignaturePlan::ProviderTee => sig_json("provider_tee", &expected_signature_text(&body, &raw_body, Some(MODEL)).0, &model_signing_key()),
+                SignaturePlan::Gateway => sig_json("gateway", &expected_signature_text(&body, &raw_body, None).0, &gateway_signing_key()),
+                SignaturePlan::TamperedHash => sig_json("provider_tee", &expected_signature_text(&body, b"tampered-sse", Some(MODEL)).0, &model_signing_key()),
+                SignaturePlan::WrongSignerKey => sig_json("provider_tee", &expected_signature_text(&body, &raw_body, Some(MODEL)).0, &Ed25519KeyPair::from_seed_unchecked(&[0x99; 32]).unwrap()),
+                SignaturePlan::UnavailableErrorCode => serde_json::to_vec(&json!({"error_code": "SIGNATURE_NOT_AVAILABLE"})).unwrap(),
+            };
+            write_http_json(&mut sig_tls, "200 OK", &sig_body);
+            s_head
+        });
+        Seen { head, body, reply_body: raw_body, sig_head }
+    });
+    (addr, h)
+}
+
+#[test]
+fn authenticated_streaming_verifies_chunks_end_and_exact_wire_signature() {
+    let (addr, h) = stream_stand_in(StreamPlan::Happy, SignaturePlan::ProviderTee);
+    let mut chunks = Vec::new();
+    let (tls, sig, count) = send_stream_with_options(
+        &proof(pinned()), &gate_route(addr), &roots(), MODEL, API_KEY, &stream_request_body(), true, true,
+        |c| { chunks.push(c); true },
+    ).unwrap();
+    let seen = h.join().unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(chunks.len(), 3);
+    assert_eq!(chunks[0]["choices"][0]["delta"]["content"], "Hel");
+    assert_eq!(chunks[1]["choices"][0]["delta"]["content"], "lo!");
+    assert_eq!(chunks[2]["usage"]["total_tokens"], 7);
+    assert!(tls.is_hybrid_pqc());
+    assert_eq!(header(&seen.head, "accept"), Some("text/event-stream"));
+    assert_eq!(header(&seen.head, "x-encryption-version"), Some("4"));
+    assert_eq!(
+        seen.sig_head.as_deref().and_then(|s| s.split("\r\n").next()),
+        Some("GET /v1/signature/chatcmpl-stream-1?signing_algo=ed25519 HTTP/1.1"),
+    );
+    let (_, exp_req_h, exp_resp_h) = expected_signature_text(&seen.body, &seen.reply_body, Some(MODEL));
+    match sig {
+        SignatureOutcome::Verified { kind, chat_id, request_hash, response_hash, .. } => {
+            assert_eq!((kind, chat_id.as_str(), request_hash, response_hash),
+                (SignatureKind::ProviderTee, "chatcmpl-stream-1", exp_req_h, exp_resp_h));
+        }
+        other => panic!("expected verified streaming provider_tee signature, got {other:?}"),
+    }
+}
+
+#[test]
+fn authenticated_streaming_abort_skips_signature_and_surfaces_enclave_error() {
+    let (addr, h) = stream_stand_in(StreamPlan::AbortAfterOne, SignaturePlan::None);
+    let mut chunks = Vec::new();
+    let err = send_stream_with_options(
+        &proof(pinned()), &gate_route(addr), &roots(), MODEL, API_KEY, &stream_request_body(), false, true,
+        |c| { chunks.push(c); true },
+    ).unwrap_err();
+    let seen = h.join().unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert!(matches!(err, Stop::Reply(_)), "{err:?}");
+    assert!(err.to_string().contains("Upstream enclave timeout"), "{err}");
+    assert!(seen.sig_head.is_none());
+}
+
+#[test]
+fn streaming_rejects_salt_swap_drops_truncation_plaintext_downgrade_and_tampered_sig() {
+    for (label, plan, sig_plan) in [
+        ("salt changed", StreamPlan::SaltChanged, SignaturePlan::None),
+        ("dropped chunk", StreamPlan::DroppedChunk, SignaturePlan::None),
+        ("wrong chunk_count", StreamPlan::WrongChunkCount, SignaturePlan::None),
+        ("DONE without encrypted_end", StreamPlan::DoneWithoutEnd, SignaturePlan::None),
+        ("premature EOF", StreamPlan::PrematureEof, SignaturePlan::None),
+        ("event after encrypted_end", StreamPlan::TrailingEventAfterEnd, SignaturePlan::None),
+        ("plaintext downgrade", StreamPlan::PlaintextDowngrade, SignaturePlan::None),
+        ("unauthenticated event: error", StreamPlan::UnauthenticatedErrorEvent, SignaturePlan::None),
+        ("bad padding", StreamPlan::BadPadding, SignaturePlan::None),
+        ("zero-chunk encrypted_end", StreamPlan::ZeroChunkEnd, SignaturePlan::None),
+        ("tampered wire signature", StreamPlan::Happy, SignaturePlan::TamperedHash),
+    ] {
+        let (addr, h) = stream_stand_in(plan, sig_plan);
+        let err = send_stream_with_options(
+            &proof(pinned()), &gate_route(addr), &roots(), MODEL, API_KEY, &stream_request_body(), false, false,
+            |_| true,
+        ).unwrap_err();
+        assert!(matches!(err, Stop::Reply(_)), "{label}: {err:?}");
+        let _ = h.join().unwrap();
+    }
 }

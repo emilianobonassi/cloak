@@ -487,6 +487,7 @@ mod tests {
         assert_eq!(reg.get("engy").unwrap().privacy_matrix.verification_status, VerificationStatus::ProofReceivedUnverified);
         assert!(reg.get("chutes").unwrap().supported_platforms.windows);
         assert!(reg.get("zkapi").unwrap().supported_platforms.macos && !reg.get("zkapi").unwrap().supported_platforms.windows && !reg.get("zkapi").unwrap().supported_platforms.linux);
+        assert!(reg.get("near").unwrap().capabilities.streaming);
         assert!(reg.get("surplus").unwrap().capabilities.streaming);
         let inc = reg.get("orbio_incognito").unwrap();
         assert_eq!(inc.protocol, ProtocolFamily::OrbioIncognitoV1);

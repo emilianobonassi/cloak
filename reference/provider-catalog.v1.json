@@ -44,8 +44,8 @@
       "requiredProfile": "privateCloud",
       "torSupport": "testedSupported",
       "supportsLiveModels": true,
-      "capabilities": { "streaming": false, "tools": true, "structuredOutputs": true, "vision": false, "promptCaching": false, "zdrParameter": false, "regionFilter": false, "proofParameter": true, "upstreamCancellation": false },
-      "cancellationSemantics": "providerDependent",
+      "capabilities": { "streaming": true, "tools": true, "structuredOutputs": true, "vision": false, "promptCaching": false, "zdrParameter": false, "regionFilter": false, "proofParameter": true, "upstreamCancellation": false },
+      "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": { "macos": true, "linux": true, "windows": true },
       "privacyMatrix": {
         "executionLocation": "directCloudHost",
@@ -784,7 +784,7 @@
         "providerId": "near",
         "catalogIds": ["near"],
         "modes": [
-          { "id": "confidential", "label": "Confidential TEE", "baseEnforcedTags": ["e2ee", "attested", "zdr"], "upstreamTags": [], "torGate": "nearTor", "runnableByDefault": true, "caveat": "Cloak excludes non-TEE third-party models and verifies Intel TDX/GPU attestation locally. API key remains account-linked." }
+          { "id": "confidential", "label": "Confidential TEE · E2EE v4", "baseEnforcedTags": ["e2ee", "attested", "zdr"], "upstreamTags": [], "torGate": "nearTor", "runnableByDefault": true, "caveat": "Whole-body E2EE v4 (prompts, tools, parameters, and authenticated streaming replies) with Padme padding, local Intel TDX/GPU attestation, and exact wire-byte model TEE receipts. API key remains account-linked; default model keys are KMS-derived." }
         ]
       },
       {

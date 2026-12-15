@@ -150,6 +150,9 @@ public actor Near {
     public typealias Key = @Sendable () throws -> String
 
     private let helper: URL, sha256: String, queue = DispatchSerialQueue(label: "sh.regents.cloak.near"), current = Mutex<Process?>(nil)
+    private let activeStreams = Mutex<[ObjectIdentifier: Process]>([:])
+    private nonisolated static let maxBufferedStreamBytes = 16 * 1024 * 1024
+    private nonisolated static let streamIOQueue = DispatchQueue(label: "sh.regents.cloak.near.stream-io", qos: .userInitiated, attributes: .concurrent)
     private var running: Running?
     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
     public init(helper: URL, sha256: String) { self.helper = helper; self.sha256 = sha256 }
@@ -165,7 +168,7 @@ public actor Near {
             guard !parsed.isEmpty else { throw NearStop(kind: .fetch, sent: false, text: "NEAR returned no ready Confidential TEE models") }
             return parsed
         case .stopped(let s): throw s
-        case .passed, .replied: throw NearStop(kind: .helper, sent: false, text: "the helper answered a models request unexpectedly")
+        case .passed, .replied, .chunk: throw NearStop(kind: .helper, sent: false, text: "the helper answered a models request unexpectedly")
         }
     }
 
@@ -174,7 +177,7 @@ public actor Near {
         switch try answer(line, asking: false) {
         case .passed(let proof): return proof
         case .stopped(let s): throw s
-        case .replied, .models: throw NearStop(kind: .helper, sent: false, text: "the helper answered a check unexpectedly")
+        case .replied, .models, .chunk: throw NearStop(kind: .helper, sent: false, text: "the helper answered a check unexpectedly")
         }
     }
 
@@ -189,10 +192,47 @@ public actor Near {
         return (text, proof, Self.tokens(in: completion), sig)
     }
 
+    public nonisolated func askStream(
+        model: String = Near.model, route: NearRoute, proofAge: ProofFreshness, key: @escaping Key, turn: UUID, in conversation: Conversation,
+        requireSignature: Bool = false, requirePostQuantumTLS: Bool = false,
+        onDelta: @escaping @Sendable (String) -> Void = { _ in }
+    ) async throws -> (text: String, proof: NearProof, tokens: Tokens?, signature: NearResponseSignature?) {
+        guard let messages = Remote.messages(for: turn, in: conversation) else { throw NearStop(kind: .request, sent: false, text: "the turn is not in the conversation") }
+        let targetModel = model.isEmpty ? Self.model : model
+        let body: [String: Any] = ["model": targetModel, "messages": messages, "stream": true, "stream_options": ["include_usage": true]]
+        let wireLine = try Self.buildAskStreamLine(
+            model: targetModel, body: body, route: route, proofAge: proofAge, key: key,
+            requireSignature: requireSignature, requirePostQuantumTLS: requirePostQuantumTLS
+        )
+        struct Acc { var fullText = ""; var usageTokens: Tokens? }
+        let acc = Mutex(Acc())
+        let (proof, sig) = try await runDetachedStream(wireLine: wireLine, withholdUntilVerified: requireSignature) { chunkData in
+            if let chunk = try? JSONSerialization.jsonObject(with: chunkData) as? [String: Any] {
+                var pieceToEmit: String?
+                if let choices = chunk["choices"] as? [[String: Any]], let first = choices.first,
+                   let delta = first["delta"] as? [String: Any], let piece = delta["content"] as? String, !piece.isEmpty {
+                    pieceToEmit = piece
+                }
+                let tok = Self.tokens(in: chunkData)
+                acc.withLock { st in
+                    if let p = pieceToEmit { st.fullText += p }
+                    if let tok { st.usageTokens = tok }
+                }
+                if let p = pieceToEmit { onDelta(p) }
+            }
+        }
+        let (trimmed, usageTokens) = acc.withLock { ($0.fullText.trimmingCharacters(in: .whitespacesAndNewlines), $0.usageTokens) }
+        guard !trimmed.isEmpty else { throw NearStop(kind: .reply, sent: true, text: "the reply carried no text") }
+        return (trimmed, proof, usageTokens, sig)
+    }
+
     private nonisolated static let allowedTopLevelKeys: Set<String> = ["model", "stream", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "seed", "stop", "presence_penalty", "frequency_penalty", "parallel_tool_calls", "messages", "tools", "tool_choice"]
     private nonisolated static let allowedMessageKeys: Set<String> = ["role", "tool_call_id", "content", "name", "reasoning_content", "reasoning", "refusal", "tool_calls"]
 
-    public nonisolated static func sanitizedChatPayload(from body: Data, defaultModel: String = Near.model, allowedModels: Set<String> = Set(NearModel.defaultCatalog.map(\.id))) throws(NearStop) -> [String: Any] {
+    public nonisolated static func sanitizedChatPayload(
+        from body: Data, defaultModel: String = Near.model,
+        allowedModels: Set<String> = Set(NearModel.defaultCatalog.map(\.id)), stream: Bool = false
+    ) throws(NearStop) -> [String: Any] {
         guard let raw = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw NearStop(kind: .request, sent: false, text: "request body did not read as JSON") }
         var payload: [String: Any] = [:]; for (k, v) in raw where allowedTopLevelKeys.contains(k) && !(v is NSNull) { payload[k] = v }
         guard let rawMessages = payload["messages"] as? [[String: Any]], !rawMessages.isEmpty else { throw NearStop(kind: .request, sent: false, text: "request must include a nonempty messages array") }
@@ -223,7 +263,9 @@ public actor Near {
         }
         let fallback = defaultModel.isEmpty ? Self.model : defaultModel, requested = (raw["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         payload["model"] = (requested.map { !$0.isEmpty && allowedModels.contains($0) } == true) ? requested! : fallback
-        payload["stream"] = false; return payload
+        payload["stream"] = stream
+        if stream { payload["stream_options"] = ["include_usage": true] }
+        return payload
     }
 
     public func complete(
@@ -231,8 +273,123 @@ public actor Near {
         route: NearRoute, proofAge: ProofFreshness, key: Key, body: Data, requireSignature: Bool = false, requirePostQuantumTLS: Bool = false
     ) throws(NearStop) -> Data {
         var allowed = allowedModels; if !defaultModel.isEmpty { allowed.insert(defaultModel) }
-        let payload = try Self.sanitizedChatPayload(from: body, defaultModel: defaultModel, allowedModels: allowed)
+        let payload = try Self.sanitizedChatPayload(from: body, defaultModel: defaultModel, allowedModels: allowed, stream: false)
         return try askRaw(model: (payload["model"] as? String) ?? Self.model, body: payload, route: route, proofAge: proofAge, key: key, requireSignature: requireSignature, requirePostQuantumTLS: requirePostQuantumTLS).0
+    }
+
+    private nonisolated static func buildAskStreamLine(
+        model: String, body: [String: Any], route: NearRoute, proofAge: ProofFreshness,
+        key: Key, requireSignature: Bool, requirePostQuantumTLS: Bool
+    ) throws(NearStop) -> Data {
+        let secret: String; do { secret = try key() } catch { throw NearStop(kind: .key, sent: false, text: "\(error)") }
+        var req: [String: Any] = ["request": "ask_stream", "model": model, "route": route.line, "proof_age": proofAge.rawValue, "key": secret, "body": body]
+        if requirePostQuantumTLS { req["require_pq"] = true }
+        if requireSignature { req["require_signature"] = true }
+        guard var wireLine = try? JSONSerialization.data(withJSONObject: req, options: .withoutEscapingSlashes) else {
+            throw NearStop(kind: .line, sent: false, text: "cannot build the line")
+        }
+        wireLine.append(0x0a)
+        return wireLine
+    }
+
+    public nonisolated func completeStream(
+        defaultModel: String = Near.model, allowedModels: Set<String> = Set(NearModel.defaultCatalog.map(\.id)),
+        route: NearRoute, proofAge: ProofFreshness, key: @escaping Key, body: Data, requireSignature: Bool = false, requirePostQuantumTLS: Bool = false,
+        onChunk: @escaping @Sendable (Data) async throws -> Void
+    ) async throws -> (proof: NearProof, signature: NearResponseSignature?) {
+        var allowed = allowedModels; if !defaultModel.isEmpty { allowed.insert(defaultModel) }
+        let payload = try Self.sanitizedChatPayload(from: body, defaultModel: defaultModel, allowedModels: allowed, stream: true)
+        let targetModel = (payload["model"] as? String) ?? Self.model
+        let wireLine = try Self.buildAskStreamLine(model: targetModel, body: payload, route: route, proofAge: proofAge, key: key, requireSignature: requireSignature, requirePostQuantumTLS: requirePostQuantumTLS)
+        return try await runDetachedStream(wireLine: wireLine, withholdUntilVerified: requireSignature, onChunk: onChunk)
+    }
+
+    private nonisolated func runDetachedStream(
+        wireLine: Data,
+        withholdUntilVerified: Bool,
+        onChunk: @escaping @Sendable (Data) async throws -> Void
+    ) async throws -> (proof: NearProof, signature: NearResponseSignature?) {
+        try Task.checkCancellation()
+        let streamRunning = try await detachRunningForStream()
+        let proc = streamRunning.process
+        let procKey = ObjectIdentifier(proc)
+        let cancelTarget = Mutex<Process?>(proc)
+        var restored = false
+        defer {
+            cancelTarget.withLock { $0 = nil }
+            activeStreams.withLock { _ = $0.removeValue(forKey: procKey) }
+            if !restored { Self.terminateDetachedProcess(streamRunning) }
+        }
+
+        let (proof, sig, bufferedChunks): (NearProof, NearResponseSignature?, [Data]) = try await withTaskCancellationHandler {
+            try await Self.writeLineOffPool(wireLine, to: streamRunning)
+            var buffered: [Data] = []
+            var bufferedBytes = 0
+            while true {
+                try Task.checkCancellation()
+                guard let line = await Self.readLineOffPool(from: streamRunning) else {
+                    try Task.checkCancellation()
+                    throw NearStop(kind: .ended, sent: true, text: "the helper quit")
+                }
+                let decodedAns: Answer = try Self.decodeAnswerLine(line, asking: true)
+                switch decodedAns {
+                case .chunk:
+                    let chunkData = try Self.extractChunkJSON(from: line)
+                    if withholdUntilVerified {
+                        bufferedBytes += chunkData.count
+                        if bufferedBytes > Self.maxBufferedStreamBytes {
+                            throw NearStop(kind: .reply, sent: true, text: "NEAR stream exceeded 16 MiB safety buffer before verification")
+                        }
+                        buffered.append(chunkData)
+                    } else {
+                        try await onChunk(chunkData)
+                    }
+                case .replied(let proof, let sig):
+                    cancelTarget.withLock { $0 = nil }
+                    restored = true
+                    await restoreRunningAfterStream(streamRunning)
+                    return (proof, sig, buffered)
+                case .stopped(let s):
+                    cancelTarget.withLock { $0 = nil }
+                    restored = true
+                    await restoreRunningAfterStream(streamRunning)
+                    throw s
+                case .passed, .models:
+                    throw NearStop(kind: .helper, sent: true, text: "the helper answered an ask_stream unexpectedly")
+                }
+            }
+        } onCancel: {
+            cancelTarget.withLock { $0 }?.terminate()
+        }
+
+        if withholdUntilVerified {
+            for chunk in bufferedChunks {
+                try Task.checkCancellation()
+                try await onChunk(chunk)
+            }
+        }
+        return (proof, sig)
+    }
+
+    private nonisolated static func writeLineOffPool(_ wireLine: Data, to running: Running) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+            streamIOQueue.async {
+                do {
+                    try running.input.write(contentsOf: wireLine)
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: NearStop(kind: .ended, sent: false, text: "cannot write to the helper: \(error)"))
+                }
+            }
+        }
+    }
+
+    private nonisolated static func readLineOffPool(from running: Running) async -> Data? {
+        await withCheckedContinuation { cont in
+            streamIOQueue.async {
+                cont.resume(returning: running.line())
+            }
+        }
     }
 
     private func askRaw(model: String, body: [String: Any], route: NearRoute, proofAge: ProofFreshness, key: Key, requireSignature: Bool, requirePostQuantumTLS: Bool) throws(NearStop) -> (Data, NearProof, NearResponseSignature?) {
@@ -244,11 +401,11 @@ public actor Near {
         switch try answer(line, asking: true) {
         case .replied(let proof, let sig): return (try Self.extractReplyJSON(from: line), proof, sig)
         case .stopped(let s): throw s
-        case .passed, .models: throw NearStop(kind: .helper, sent: true, text: "the helper answered an ask unexpectedly")
+        case .passed, .models, .chunk: throw NearStop(kind: .helper, sent: true, text: "the helper answered an ask unexpectedly")
         }
     }
 
-    private static func tokens(in completion: Data) -> Tokens? {
+    private nonisolated static func tokens(in completion: Data) -> Tokens? {
         struct Comp: Decodable { struct Usage: Decodable { let prompt_tokens: Int, completion_tokens: Int }; let usage: Usage }
         guard let u = try? JSONDecoder().decode(Comp.self, from: completion).usage, u.prompt_tokens >= 0, u.completion_tokens >= 0 else { return nil }
         return Tokens(input: u.prompt_tokens, output: u.completion_tokens)
@@ -257,6 +414,8 @@ public actor Near {
     public nonisolated func stop() {
         let proc: Process? = current.withLock { let p = $0; $0 = nil; return p }
         proc?.terminate()
+        let streams = activeStreams.withLock { let all = Array($0.values); $0.removeAll(); return all }
+        streams.forEach { $0.terminate() }
         if let proc { Task { await self.dropIfMatching(proc) } }
     }
 
@@ -277,12 +436,48 @@ public actor Near {
         return completion
     }
 
+    static func extractChunkJSON(from line: Data) throws(NearStop) -> Data {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any], let chunk = obj["chunk"] as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: chunk, options: [.withoutEscapingSlashes]) else {
+            throw NearStop(kind: .helper, sent: true, text: "the helper's stream chunk did not read")
+        }
+        return data
+    }
+
     private func answer(_ line: Data, asking: Bool) throws(NearStop) -> Answer { try decoded(line, asking: asking) }
 
-    func decoded<A: Decodable>(_ line: Data, asking: Bool) throws(NearStop) -> A {
+    private nonisolated static func decodeAnswerLine<A: Decodable>(_ line: Data, asking: Bool) throws(NearStop) -> A {
         let dec = JSONDecoder(); dec.keyDecodingStrategy = .convertFromSnakeCase; dec.dateDecodingStrategy = .secondsSince1970
-        guard let ans = try? dec.decode(A.self, from: line) else { drop(); throw NearStop(kind: .helper, sent: asking, text: "the helper's answer did not read") }
+        guard let ans = try? dec.decode(A.self, from: line) else { throw NearStop(kind: .helper, sent: asking, text: "the helper's answer did not read") }
         return ans
+    }
+
+    func decoded<A: Decodable>(_ line: Data, asking: Bool) throws(NearStop) -> A {
+        do throws(NearStop) { return try Self.decodeAnswerLine(line, asking: asking) }
+        catch { drop(); throw error }
+    }
+
+    private func detachRunningForStream() throws(NearStop) -> Running {
+        let r = try start()
+        activeStreams.withLock { $0[ObjectIdentifier(r.process)] = r.process }
+        self.running = nil
+        current.withLock { if $0 === r.process { $0 = nil } }
+        return r
+    }
+
+    private func restoreRunningAfterStream(_ r: Running) {
+        guard r.process.isRunning else { Self.terminateDetachedProcess(r); return }
+        if self.running == nil {
+            self.running = r
+            current.withLock { $0 = r.process }
+        } else {
+            Self.terminateDetachedProcess(r)
+        }
+    }
+
+    private nonisolated static func terminateDetachedProcess(_ r: Running) {
+        if r.process.isRunning { r.process.terminate() }
+        try? r.input.close(); try? r.output.close()
     }
 
     private func start() throws(NearStop) -> Running {
@@ -314,7 +509,7 @@ public actor Near {
         current.withLock { if $0 === droppedProc { $0 = nil } }
     }
 
-    private final class Running {
+    private final class Running: @unchecked Sendable {
         let process: Process, input: FileHandle, output: FileHandle; private var pending = Data()
         init(process: Process, input: FileHandle, output: FileHandle) { self.process = process; self.input = input; self.output = output }
         func line() -> Data? {
@@ -326,13 +521,14 @@ public actor Near {
     }
 
     private enum Answer: Decodable {
-        case models, passed(NearProof), replied(NearProof, NearResponseSignature?), stopped(NearStop)
+        case models, passed(NearProof), chunk, replied(NearProof, NearResponseSignature?), stopped(NearStop)
         enum CodingKeys: String, CodingKey { case answer, sent, proof, signature, stop, code, text }
         init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             switch try c.decode(String.self, forKey: .answer) {
             case "models": self = .models
             case "passed": self = .passed(try c.decode(NearProof.self, forKey: .proof))
+            case "chunk": self = .chunk
             case "replied": self = .replied(try c.decode(NearProof.self, forKey: .proof), try c.decodeIfPresent(NearResponseSignature.self, forKey: .signature))
             case "stopped": self = .stopped(try NearStop.decodeHelperStop(from: decoder))
             default: throw DecodingError.dataCorruptedError(forKey: .answer, in: c, debugDescription: "not an answer")

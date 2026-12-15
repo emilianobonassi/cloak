@@ -1513,7 +1513,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     } else {
         None
     };
-    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::Surplus | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
+    let is_streaming_compat = streaming && matches!(wire, WireFormat::ChatCompletions) && matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Surplus | DoorRoute::PrimeInference | DoorRoute::OpenRouter | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::OrbioGateway | DoorRoute::Pearl);
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
         if let Some(ref mut g) = pearl_guard { g.mark_sent(); }
@@ -1537,7 +1537,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             while let Some(ev) = {
                 tokio::select! {
                     biased;
-                    _ = tx.closed(), if route == DoorRoute::Local => { client_disconnected = true; None }
+                    _ = tx.closed(), if matches!(route, DoorRoute::Local | DoorRoute::Near) => { client_disconnected = true; None }
                     event = rx.recv() => event,
                 }
             } {

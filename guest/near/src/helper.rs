@@ -1,6 +1,7 @@
 //! JSON-lines protocol for the `cloak-near` helper binary: NEAR AI Cloud and
 //! Phala's private inference gateway.
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,8 +11,9 @@ use serde_json::error::Category;
 use serde_json::Value;
 
 use crate::{
-    ask_with_options, check_with_policy, fetch_models, phala_ask, phala_check, phala_models, Kept, PhalaPins,
-    PhalaProof, Pins, Proof, Proxy, Receipt, Route, Routes, SignatureOutcome, SocksAddr, Stop, TlsSession,
+    ask_stream_with_options, ask_with_options, check_with_policy, fetch_models, phala_ask,
+    phala_check, phala_models, Kept, PhalaPins, PhalaProof, Pins, Proof, Proxy, Receipt, Route,
+    Routes, SignatureOutcome, SocksAddr, Stop, TlsSession,
 };
 
 const PASSWORD: &str = "cloak";
@@ -22,6 +24,11 @@ enum Request {
     Models { route: RouteLine, #[serde(default)] require_pq: bool },
     Check { model: String, route: RouteLine, proof_age: u64, #[serde(default)] require_pq: bool },
     Ask {
+        model: String, route: RouteLine, proof_age: u64, key: String, body: Value,
+        #[serde(default)] require_pq: bool, #[serde(default)] require_signature: bool,
+    },
+    #[serde(rename = "ask_stream")]
+    AskStream {
         model: String, route: RouteLine, proof_age: u64, key: String, body: Value,
         #[serde(default)] require_pq: bool, #[serde(default)] require_signature: bool,
     },
@@ -63,6 +70,12 @@ enum Answer {
     Passed { sent: bool, proof: ProofLine },
     Replied {
         sent: bool, proof: ProofLine, reply: Value,
+        #[serde(skip_serializing_if = "Option::is_none")] signature: Option<SignatureOutcome>,
+    },
+    Chunk { chunk: Value },
+    #[serde(rename = "replied")]
+    StreamReplied {
+        sent: bool, proof: ProofLine, chunk_count: u64,
         #[serde(skip_serializing_if = "Option::is_none")] signature: Option<SignatureOutcome>,
     },
     #[serde(rename = "passed")]
@@ -146,11 +159,61 @@ impl PhalaProofLine {
 }
 
 pub fn respond(line: &[u8], pins: &Pins, phala_pins: &PhalaPins, kept: &mut Kept) -> String {
-    let answer = match serde_json::from_slice::<Request>(line) {
-        Ok(req) => run(req, pins, phala_pins, kept),
-        Err(e) => Answer::Stopped { sent: false, stop: "line", code: None, text: unreadable(&e) },
-    };
-    serde_json::to_string(&answer).expect("an answer serializes")
+    let mut last = String::new();
+    let _ = respond_streaming(line, pins, phala_pins, kept, &mut |out| {
+        last = out.to_owned();
+        Ok(())
+    });
+    last
+}
+
+pub fn respond_streaming(
+    line: &[u8],
+    pins: &Pins,
+    phala_pins: &PhalaPins,
+    kept: &mut Kept,
+    emit: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    match serde_json::from_slice::<Request>(line) {
+        Ok(Request::AskStream { model, route, proof_age, key, body, require_pq, require_signature }) => {
+            let mut write_err: Option<io::Error> = None;
+            let body_bytes = serde_json::to_vec(&body).expect("JSON serializes");
+            let res = ask_stream_with_options(
+                &route.routes(), &model, &key, &body_bytes,
+                pins, kept, Duration::from_secs(proof_age), require_pq, require_signature,
+                |chunk| {
+                    let out = serde_json::to_string(&Answer::Chunk { chunk }).expect("a chunk serializes");
+                    if let Err(err) = emit(&out) {
+                        write_err = Some(err);
+                        false
+                    } else {
+                        true
+                    }
+                },
+            );
+            if let Some(err) = write_err {
+                return Err(err);
+            }
+            let terminal = match res {
+                Ok(a) => Answer::StreamReplied {
+                    sent: true,
+                    proof: ProofLine::of(&a.proof, a.proof_passed_at, a.tls.as_ref()),
+                    chunk_count: a.chunk_count,
+                    signature: a.signature,
+                },
+                Err(s) => stopped(&s),
+            };
+            emit(&serde_json::to_string(&terminal).expect("an answer serializes"))
+        }
+        Ok(req) => {
+            let answer = run(req, pins, phala_pins, kept);
+            emit(&serde_json::to_string(&answer).expect("an answer serializes"))
+        }
+        Err(e) => {
+            let answer = Answer::Stopped { sent: false, stop: "line", code: None, text: unreadable(&e) };
+            emit(&serde_json::to_string(&answer).expect("an answer serializes"))
+        }
+    }
 }
 
 fn run(request: Request, pins: &Pins, phala_pins: &PhalaPins, kept: &mut Kept) -> Answer {
@@ -182,6 +245,7 @@ fn run(request: Request, pins: &Pins, phala_pins: &PhalaPins, kept: &mut Kept) -
                 Err(s) => stopped(&s),
             }
         }
+        Request::AskStream { .. } => unreachable!("handled by respond_streaming"),
         Request::PhalaModels { route, require_pq } => match phala_models(&route.routes().service, require_pq) {
             Ok(models) => Answer::Models { sent: false, models },
             Err(s) => stopped(&s),

@@ -200,6 +200,7 @@ extension Chat {
         stops[id] = nil
         answering.removeValue(forKey: id)?.task.cancel()
         veniceMode.stop(in: conversation)
+        for turn in conversation.turns { nearMode.stop(turn.id) }
         agent.stop(id)
         identities[id] = nil
         privacyMaps[id] = nil

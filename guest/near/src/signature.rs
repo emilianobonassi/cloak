@@ -88,9 +88,13 @@ struct SignaturePayload {
     #[serde(default)] signing_algo: Option<String>,
 }
 
-pub fn expected_signature_text(request_bytes: &[u8], response_bytes: &[u8], model: Option<&str>) -> (String, String, String) {
-    let req_hash = hex::encode(Sha256::digest(request_bytes));
-    let resp_hash = hex::encode(Sha256::digest(response_bytes));
+pub fn expected_signature_text_from_hashes(
+    request_sha256: &[u8; 32],
+    response_sha256: &[u8; 32],
+    model: Option<&str>,
+) -> (String, String, String) {
+    let req_hash = hex::encode(request_sha256);
+    let resp_hash = hex::encode(response_sha256);
     let text = match model {
         Some(m) => format!("{m}:{req_hash}:{resp_hash}"),
         None => format!("{req_hash}:{resp_hash}"),
@@ -98,9 +102,24 @@ pub fn expected_signature_text(request_bytes: &[u8], response_bytes: &[u8], mode
     (text, req_hash, resp_hash)
 }
 
+pub fn expected_signature_text(request_bytes: &[u8], response_bytes: &[u8], model: Option<&str>) -> (String, String, String) {
+    let req_sha256: [u8; 32] = Sha256::digest(request_bytes).into();
+    let resp_sha256: [u8; 32] = Sha256::digest(response_bytes).into();
+    expected_signature_text_from_hashes(&req_sha256, &resp_sha256, model)
+}
+
 pub fn verify_response_signature(
     payload_bytes: &[u8], chat_id: &str, model: &str,
     request_bytes: &[u8], response_bytes: &[u8], proof: &Proof,
+) -> Result<VerifiedSignature, SignatureError> {
+    let req_sha256: [u8; 32] = Sha256::digest(request_bytes).into();
+    let resp_sha256: [u8; 32] = Sha256::digest(response_bytes).into();
+    verify_response_signature_digests(payload_bytes, chat_id, model, &req_sha256, &resp_sha256, proof)
+}
+
+pub fn verify_response_signature_digests(
+    payload_bytes: &[u8], chat_id: &str, model: &str,
+    request_sha256: &[u8; 32], response_sha256: &[u8; 32], proof: &Proof,
 ) -> Result<VerifiedSignature, SignatureError> {
     let p: SignaturePayload = serde_json::from_slice(payload_bytes)
         .map_err(|_| SignatureError::Invalid("signature response is not valid JSON".into()))?;
@@ -123,8 +142,8 @@ pub fn verify_response_signature(
     let addr_hex = p.signing_address.as_deref().ok_or_else(|| SignatureError::Invalid("signature omitted signing_address".into()))?;
 
     let (expected_text, request_hash, response_hash) = match kind {
-        SignatureKind::ProviderTee => expected_signature_text(request_bytes, response_bytes, Some(model)),
-        SignatureKind::Gateway => expected_signature_text(request_bytes, response_bytes, None),
+        SignatureKind::ProviderTee => expected_signature_text_from_hashes(request_sha256, response_sha256, Some(model)),
+        SignatureKind::Gateway => expected_signature_text_from_hashes(request_sha256, response_sha256, None),
     };
     if text != expected_text {
         return Err(SignatureError::Invalid("signed text does not match the exact request and response SHA-256 hashes".into()));
@@ -149,9 +168,9 @@ pub fn verify_response_signature(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fetch_and_verify_signature(
+pub(crate) fn fetch_and_verify_signature_digests(
     proof: &Proof, route: &Route, roots: &RootCertStore, model: &str, chat_id: &str,
-    api_key: &str, request_bytes: &[u8], response_bytes: &[u8], require_pq: bool,
+    api_key: &str, request_sha256: &[u8; 32], response_sha256: &[u8; 32], require_pq: bool,
 ) -> Result<VerifiedSignature, SignatureError> {
     if chat_id.is_empty() {
         return Err(SignatureError::Unavailable("completion reply omitted `id`".into()));
@@ -173,7 +192,7 @@ pub(crate) fn fetch_and_verify_signature(
             None, SIGNATURE_LIMIT,
         ).map_err(|e| SignatureError::Unavailable(format!("signature request failed: {e}")))?;
         match ans.status {
-            200 => return verify_response_signature(&ans.body, chat_id, model, request_bytes, response_bytes, proof),
+            200 => return verify_response_signature_digests(&ans.body, chat_id, model, request_sha256, response_sha256, proof),
             404 if attempt < NOT_FOUND_RETRIES => {
                 sleep(Duration::from_millis(250 * u64::from(attempt)));
                 attempt += 1;

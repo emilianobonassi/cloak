@@ -202,6 +202,11 @@ fn provider_catalog_platform_flags_and_streaming_match_runtime_gates() {
     ctx.chutes_e2ee_enabled = true;
     assert!(reg.evaluated_modes_for("chutes", &ctx).iter().all(|m| !m.runnable));
 
+    let near = reg.get("near").expect("near provider");
+    assert!(near.capabilities.streaming, "NEAR AI supports E2EE v4 authenticated SSE streaming");
+    let near_mode = reg.evaluated_modes_for("near", &RuntimePrivacyContext::default()).into_iter().find(|m| m.id == "confidential").expect("near confidential mode");
+    assert!(near_mode.label.contains("E2EE v4"), "NEAR mode label should reflect E2EE v4: {}", near_mode.label);
+
     let surplus = reg.get("surplus").expect("surplus provider");
     assert!(surplus.capabilities.streaming, "Surplus CloakDoor supports incremental SSE streaming");
 }

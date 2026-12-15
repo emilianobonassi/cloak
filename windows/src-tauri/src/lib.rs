@@ -265,7 +265,7 @@ pub struct CloakRuntime {
     active_tripwire_reply: Mutex<Option<(String, oneshot::Sender<TripwireDecision>)>>,
     tripwire_gate: tokio::sync::Mutex<()>,
     workspace_runs: recipes::WorkspaceRuns, agent_tasks: agent_tasks::AgentTasks, guest_tor: agent_tasks::GuestTor,
-    chat_turns: Mutex<HashMap<Uuid, watch::Sender<bool>>>, chat_identities: Mutex<HashMap<String, (DoorRoute, String, Instant)>>,
+    chat_turns: Mutex<HashMap<Uuid, (DoorRoute, watch::Sender<bool>)>>, chat_identities: Mutex<HashMap<String, (DoorRoute, String, Instant)>>,
     downloads: Mutex<HashMap<String, Option<oneshot::Sender<DownloadStop>>>>, model_stop: Mutex<Option<ModelStopDto>>,
     quick_bar_refusal: Mutex<Option<String>>, update_found: Mutex<Option<String>>, trust_state: trust_proofs::TrustState,
     expiry_nudge: tokio::sync::Notify, parity: Arc<parity_070::Parity070State>,
@@ -689,6 +689,16 @@ impl CloakRuntime {
             std::thread::sleep(Duration::from_millis(20));
         }
         shutdown_near_helper();
+    }
+
+    fn stop_cloud_chat_turns(&self, only_near: bool) {
+        if let Ok(turns) = self.chat_turns.lock() {
+            for (route, stop) in turns.values() {
+                if (!only_near && route.is_cloud()) || *route == DoorRoute::Near {
+                    stop.send_replace(true);
+                }
+            }
+        }
     }
 
     pub fn door_port(&self) -> u16 { self.door_state.config().door_port }
@@ -1687,13 +1697,19 @@ fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntim
 async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<AppStateSnapshot, AppError> {
     let prev_tor = runtime.door_state.config().firewall_snapshot.token_tor;
     let updated = runtime.door_state.update_config(|c| { c.set_security_profile(profile); enforce_core_profile_invariants(c); });
-    if !updated.security_profile().allows_near() { runtime.trust_state.clear_checks(); }
+    if !updated.security_profile().allows_near() {
+        runtime.trust_state.clear_checks();
+        runtime.stop_cloud_chat_turns(true);
+        shutdown_near_helper();
+    }
     runtime.save_config_and_sync(&updated)?;
     sync_model_share_policy(&runtime.data_dir, &updated).await;
     if !updated.security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
         teardown_restricted_cloud_integrations(&app, &runtime);
     }
     if !updated.security_profile().allows_any_cloud() {
+        runtime.stop_cloud_chat_turns(false);
+        shutdown_near_helper();
         if let Some(c) = app.try_state::<Arc<Control>>() { c.force_local_only().await; return Ok(runtime.snapshot()); }
         let rt = Arc::clone(&runtime);
         let _ = tokio::task::spawn_blocking(move || { let _ = rt.stop_tor_daemon_internal(); let _ = rt.stop_zkapi_vm_internal(); }).await;
@@ -1824,6 +1840,9 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
         if cfg.offline_session_enforced {
             let voice = Arc::clone(&runtime.supertonic_voice);
             tauri::async_runtime::spawn(async move { let _ = voice.pause_download_async().await; });
+            runtime.trust_state.clear_checks();
+            runtime.stop_cloud_chat_turns(false);
+            shutdown_near_helper();
             if !was_offline {
                 if let Some(c) = app.try_state::<Arc<Control>>() {
                     c.force_local_only().await;
@@ -2066,14 +2085,14 @@ rt_cmds! { async
 #[tauri::command]
 async fn send_chat_turn(request: ChatTurnRequest, on_reply: Channel<String>, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<ChatTurnResponse, AppError> {
     let (turn, (stop, stopped)) = (request.turn_id, watch::channel(false));
-    lock_state(&runtime.chat_turns)?.insert(turn, stop);
+    lock_state(&runtime.chat_turns)?.insert(turn, (request.route, stop));
     let response = answer_chat_turn(request, &on_reply, stopped, &app, &runtime).await;
     lock_state(&runtime.chat_turns)?.remove(&turn);
     response
 }
 
 tauri_rt_cmd!(stop_chat_turn(turn_id: Uuid) -> (), |rt| {
-    if let Some(stop) = lock_state(&rt.chat_turns)?.get(&turn_id) { stop.send_replace(true); }
+    if let Some((_, stop)) = lock_state(&rt.chat_turns)?.get(&turn_id) { stop.send_replace(true); }
     Ok(())
 });
 async fn stop_pressed(mut stopped: watch::Receiver<bool>) { let _ = stopped.wait_for(|s| *s).await; }
@@ -2289,7 +2308,10 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             match (near_key, NearRoute::pick(fw.near_tor, rt.tor_manager.socks_addr()), near_client(DoorRoute::Near).await) {
                 (None, _, _) => ctx.not_sent(NEAR_KEY_WORDS, g, "No NEAR key"),
                 (Some(_), None, _) => ctx.not_sent(NEAR_TOR_WORDS, g, "Tor isn't running"),
-                (Some(key), Some(via), Ok(client)) => match unless_stopped(ctx.stopped, async { ctx.announce(); client.ask(model, &key, ctx.body, via, cfg.proof_freshness.seconds(), false, fw.near_require_signature).await }).await {
+                (Some(key), Some(via), Ok(client)) if fw.near_require_signature => match unless_stopped(ctx.stopped, async {
+                    ctx.announce();
+                    client.ask(model, &key, ctx.body, via, cfg.proof_freshness.seconds(), false, true).await
+                }).await {
                     None => ctx.stopped("NEAR TEE", g),
                     Some(Ok(res)) => {
                         rt.trust_state.check_passed(model, &res.proof, fw.near_tor);
@@ -2307,6 +2329,74 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                         }
                     }
                 },
+                (Some(key), Some(via), Ok(client)) => {
+                    let streamed_any = Arc::new(AtomicBool::new(false));
+                    let sa = Arc::clone(&streamed_any);
+                    match unless_stopped(ctx.stopped, async {
+                        ctx.announce();
+                        let mut handle = client.ask_stream(
+                            model, &key, ctx.body, via, cfg.proof_freshness.seconds(), false, false,
+                            None,
+                        ).await?;
+                        let mut shown = StreamingUnscrubber::new(ctx.redaction_map.clone());
+                        let (mut raw_text, mut tokens, mut completed, mut failed_msg) = (String::new(), None, false, None::<String>);
+                        while let Some(ev) = handle.rx.recv().await {
+                            match ev {
+                                cloak_door::StreamEvent::TextDelta { text: d } => {
+                                    raw_text.push_str(&d);
+                                    let display = if ctx.restores { shown.push(&d) } else { d };
+                                    if !display.is_empty() {
+                                        sa.store(true, Ordering::SeqCst);
+                                        let _ = on_reply.send(display);
+                                    }
+                                }
+                                cloak_door::StreamEvent::Completed { usage, .. } => {
+                                    completed = true;
+                                    tokens = usage.and_then(|u| Some(Tokens { input: u.prompt_tokens?, output: u.completion_tokens? }));
+                                }
+                                cloak_door::StreamEvent::Failed { message, .. } => {
+                                    failed_msg = Some(message);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let meta = match handle.outcome.await {
+                            Ok(Ok(meta)) => meta,
+                            Ok(Err(stop)) => return Err(stop),
+                            Err(_) => return Err(cloak_door::NearAskStop {
+                                failure: cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "near_failed", failed_msg.unwrap_or_else(|| "NEAR stream ended before completion.".into())),
+                                sent: true, signature_block: None,
+                            }),
+                        };
+                        if !completed {
+                            return Err(cloak_door::NearAskStop {
+                                failure: cloak_door::DoorFailure::new(reqwest::StatusCode::BAD_GATEWAY, "near_failed", failed_msg.unwrap_or_else(|| "NEAR stream ended before completion.".into())),
+                                sent: true, signature_block: None,
+                            });
+                        }
+                        Ok((raw_text, tokens, meta))
+                    }).await {
+                        None => ctx.stopped("NEAR TEE", g),
+                        Some(Ok((raw_ans, tokens, meta))) => {
+                            rt.trust_state.check_passed(model, &meta.proof, fw.near_tor);
+                            let att = meta.proof.summary();
+                            g.push(att.clone());
+                            let (ans, rc) = if ctx.restores { ctx.redaction_map.restore_counting(&raw_ans) } else { (raw_ans, 0) };
+                            CloudReply { tokens, restored_count: rc as u32, ..CloudReply::completed("NEAR TEE", model, Some(ans).filter(|t| !t.trim().is_empty()), Some(meta.signature.into()), Some(att), g) }
+                        }
+                        Some(Err(stop)) => {
+                            note_failure("near", &stop.failure);
+                            if trust_proofs::stop_drops_check(stop.failure.code) { rt.trust_state.check_stopped(model, stop.failure.code); }
+                            let f = if stop.sent { ChatTurnFailure::MayHaveSent } else { ChatTurnFailure::NotSent };
+                            match stop.signature_block {
+                                Some(b) if streamed_any.load(Ordering::SeqCst) => CloudReply { near_signature: Some(b.into()), ..CloudReply::failed(f, "Cloak cleared this NEAR reply because its signature check failed after streaming.".into(), g, "NEAR reply cleared after signature check failed".into()) },
+                                Some(b) => CloudReply { near_signature: Some(b.into()), ..CloudReply::failed(f, "Cloak blocked this NEAR reply before showing it.".into(), g, "NEAR reply blocked by its signature check".into()) },
+                                None => CloudReply::failed(f, format!("NEAR stopped before it answered. {}", stop.failure.message), g, "NEAR didn't answer".into()),
+                            }
+                        }
+                    }
+                }
                 (Some(_), Some(_), Err(err)) => { note_failure("near", &err); rt.trust_state.check_stopped(model, err.code); ctx.not_sent(&format!("Nothing was sent. {}", err.message), g, "NEAR helper missing") }
             }
         }
