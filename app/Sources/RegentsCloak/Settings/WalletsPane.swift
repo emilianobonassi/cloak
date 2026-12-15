@@ -251,7 +251,7 @@ struct WalletsPane: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text("Secrets & SSH Broker").fontWeight(.medium)
-                    StatusPill(tunnelActive ? (sb?.tunnelState.badgeTitle ?? "SSH running") : (brokerRunning ? "Local Ready" : "Stopped"), tunnelActive ? (sb?.tunnelState.badgeTone ?? .working) : (brokerRunning ? .ready : .off)).fixedSize()
+                    CalmStatusLabel(tunnelActive ? (sb?.tunnelState.badgeTitle ?? "SSH running") : (brokerRunning ? "Local Ready" : "Stopped"), tunnelActive ? (sb?.tunnelState.badgeTone ?? .working) : (brokerRunning ? .ready : .off)).fixedSize()
                 }
                 Text("Touch ID approval for 1Password secrets & hostbound SSH keys on remote Linux cloud VMs or local agents (credited to nearai/op-broker, MIT).")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -430,7 +430,7 @@ private struct CloudProviderGalleryCard: View {
                         if let statusAmount {
                             Text(verbatim: statusAmount).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.82).truncationMode(.tail).help(statusAmount)
                         } else if let statusPill {
-                            StatusPill(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false)
+                            CalmStatusLabel(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false)
                         }
                         Spacer(minLength: 4)
                         Color.clear.frame(width: utilityReserve, height: 22)

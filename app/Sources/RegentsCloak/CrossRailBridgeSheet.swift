@@ -227,7 +227,7 @@ struct CrossRailBridgeSheet: View {
                     VStack(alignment: .trailing, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(verbatim: quote.formattedTotalFeeUSD).font(.callout.monospacedDigit())
-                            if quote.executionKind == .baseEip3009Permit { StatusPill("Gasless", .ready).fixedSize() }
+                            if quote.executionKind == .baseEip3009Permit { CalmStatusLabel("Gasless", .ready, truncatable: false, sep: true) }
                         }
                         if let detail = quote.feeDetailSummary { Text(verbatim: detail).font(.caption2).foregroundStyle(.secondary).monospacedDigit() }
                     }
@@ -274,7 +274,7 @@ struct CrossRailBridgeSheet: View {
                     }
                     Spacer(minLength: 6)
                     CopyButton("Copy transfer reference", side: 20, text: refHash).help(refHash)
-                    statusPill(r.status).fixedSize().layoutPriority(1)
+                    statusLabel(r.status).layoutPriority(1)
                     Button { Task { await refreshStatus(for: r.requestId) } } label: {
                         if checkingIDs.contains(r.requestId) { ProgressView().controlSize(.mini) } else { Text("Check") }
                     }.controlSize(.small).fixedSize().layoutPriority(1).disabled(checkingIDs.contains(r.requestId))
@@ -286,16 +286,16 @@ struct CrossRailBridgeSheet: View {
         }
     }
 
-    private func statusPill(_ status: String) -> StatusPill {
+    private func statusLabel(_ status: String) -> CalmStatusLabel {
         let cleaned = status.trimmingCharacters(in: .whitespacesAndNewlines)
         switch cleaned.lowercased() {
-        case "": return StatusPill("Pending", .working)
-        case "success": return StatusPill("Success", .ready)
-        case "failure", "failed": return StatusPill("Failed", .blocked)
-        case "refund", "refunded": return StatusPill("Refunded", .attention)
-        case "awaiting_eth_confirm": return StatusPill("To confirm", .attention)
-        case "submitting", "submitted_unconfirmed": return StatusPill("Unconfirmed", .attention)
-        default: return StatusPill(cleaned.replacingOccurrences(of: "_", with: " ").capitalized, .working)
+        case "": return CalmStatusLabel("Pending", .working, truncatable: false)
+        case "success": return CalmStatusLabel("Success", .ready, truncatable: false)
+        case "failure", "failed": return CalmStatusLabel("Failed", .blocked, truncatable: false)
+        case "refund", "refunded": return CalmStatusLabel("Refunded", .attention, truncatable: false)
+        case "awaiting_eth_confirm": return CalmStatusLabel("To confirm", .attention, truncatable: false)
+        case "submitting", "submitted_unconfirmed": return CalmStatusLabel("Unconfirmed", .attention, truncatable: false)
+        default: return CalmStatusLabel(cleaned.replacingOccurrences(of: "_", with: " ").capitalized, .working, truncatable: false)
         }
     }
 

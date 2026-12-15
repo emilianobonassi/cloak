@@ -63,7 +63,7 @@ struct LibraryAnswersView: View {
         HStack(alignment: .center, spacing: 10) {
             Text("Library").font(.title.weight(.semibold))
             if let project = settings.activeProjectProfile {
-                StatusPill(project.name, .ready, symbol: "folder.badge.gearshape").accessibilityLabel("Project \(project.name)")
+                CalmStatusLabel(project.name, .ready, symbol: "folder.badge.gearshape", truncatable: false, sep: true).accessibilityLabel("Project \(project.name)")
             }
             Spacer()
             WorkspaceModelStatusPill(chat: chat)
@@ -93,7 +93,7 @@ struct LibraryAnswersView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text("Folders").font(.subheadline.weight(.semibold)); Spacer()
-                    if indexing { StatusPill("Indexing", .working) }
+                    if indexing { CalmStatusLabel("Indexing", .working, truncatable: false) }
                     else if let stats = indexReport?.stats {
                         let sizeText = CloakByteFormat.string(stats.databaseBytes)
                         let fileWord = stats.fileCount == 1 ? "file" : "files"
@@ -132,9 +132,9 @@ struct LibraryAnswersView: View {
             }
             Spacer(minLength: 8)
             if isDenied {
-                StatusPill("No access", .blocked)
+                CalmStatusLabel("No access", .blocked, truncatable: false)
                 Button("Privacy Settings…", action: openFilesPrivacySettings).controlSize(.small)
-            } else if isMissing { StatusPill("Missing", .attention) }
+            } else if isMissing { CalmStatusLabel("Missing", .attention, truncatable: false) }
             Button(role: .destructive) { removeFolder(folderPath) } label: { Label("Remove", systemImage: "minus.circle").labelStyle(.iconOnly) }
                 .buttonStyle(.borderless).accessibilityLabel("Remove folder \(name)").tip("Remove \(name) from Library")
         }.padding(.vertical, 2)
@@ -198,7 +198,7 @@ struct LibraryAnswersView: View {
 
     private var streamingCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) { Text("Answer").font(.headline); StatusPill(answerStage?.label ?? "Answering", .working); ProgressView().controlSize(.small); Spacer() }
+            HStack(spacing: 8) { Text("Answer").font(.headline); CalmStatusLabel(answerStage?.label ?? "Answering", .working, truncatable: false, sep: true); ProgressView().controlSize(.small); Spacer() }
             if !partialAnswer.isEmpty { Text(partialAnswer).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
         }
         .padding(12)
@@ -351,35 +351,35 @@ struct WorkspaceModelStatusPill: View {
     var body: some View {
         if chat.settings.externalLocalSelection != nil {
             HStack(spacing: 6) {
-                StatusPill("External model", .attention)
+                CalmStatusLabel("External model", .attention, truncatable: false)
                 if inlineActions, let openModels { Button("Models…", action: openModels).controlSize(.small) }
             }
         } else if WorkspaceAnswer.usesAppleFoundation(chat: chat) {
             let fm = AppleFoundationEngine.currentStatus()
-            if fm.isAvailable { StatusPill("Apple Intelligence", .ready, symbol: "sparkles") }
+            if fm.isAvailable { CalmStatusLabel("Apple Intelligence", .ready, symbol: "sparkles", truncatable: false) }
             else {
                 HStack(spacing: 6) {
-                    StatusPill("Apple AI: \(fm.pillLabel)", fm == .modelNotReady ? .working : .attention)
+                    CalmStatusLabel("Apple AI: \(fm.pillLabel)", fm == .modelNotReady ? .working : .attention, truncatable: false)
                     if inlineActions { Button("Use Cloak Model") { chat.settings.localUseAppleFoundationModels = false }.controlSize(.small) }
                 }
             }
         } else if let download = chat.answerDownload {
             switch (download.state, chat.llamaBlock) {
-            case (.installed, nil): StatusPill(download.model.label, .ready, symbol: "cpu")
-            case (.downloading, _), (.waitingForNetwork, _), (.retrying, _): StatusPill("Downloading", .working)
-            case (_, .mac) where !inlineActions: StatusPill("Too large", .attention)
+            case (.installed, nil): CalmStatusLabel(download.model.label, .ready, symbol: "cpu", truncatable: false)
+            case (.downloading, _), (.waitingForNetwork, _), (.retrying, _): CalmStatusLabel("Downloading", .working, truncatable: false)
+            case (_, .mac) where !inlineActions: CalmStatusLabel("Too large", .attention, truncatable: false)
             case (_, .engineUnavailable):
                 HStack(spacing: 6) {
-                    StatusPill("Engine needed", .attention)
+                    CalmStatusLabel("Engine needed", .attention, truncatable: false)
                     if inlineActions, let openModels { Button("Models…", action: openModels).controlSize(.small) }
                 }
             default:
                 HStack(spacing: 6) {
-                    StatusPill("Model needed", .attention)
+                    CalmStatusLabel("Model needed", .attention, truncatable: false)
                     if inlineActions, let openModels { Button("Models…", action: openModels).controlSize(.small) }
                 }
             }
-        } else { StatusPill("No model", .off) }
+        } else { CalmStatusLabel("No model", .off, truncatable: false) }
     }
 }
 
@@ -425,8 +425,8 @@ struct WorkspaceGroundedAnswerCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text(title).font(.headline)
-                StatusPill(result.modelLabel, .ready, symbol: "cpu")
-                if showAgentBadge && result.usedAgentSelection { StatusPill("Agent checked", .ready, symbol: "checkmark.shield") }
+                CalmStatusLabel(result.modelLabel, .ready, symbol: "cpu", truncatable: false, sep: true)
+                if showAgentBadge && result.usedAgentSelection { CalmStatusLabel("Agent checked", .ready, symbol: "checkmark.shield", truncatable: false, sep: true) }
                 Spacer()
                 if let copyAccessibilityLabel {
                     CopyActionButton("Copy", text: result.formattedWithCitations).controlSize(.small).accessibilityLabel(copyAccessibilityLabel)

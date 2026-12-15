@@ -70,8 +70,8 @@ struct SecretsBrokerPane: View {
                 VStack(alignment: .leading, spacing: 4) {
                     TMFlowLayout(spacing: 6) {
                         Text("Secrets & SSH Broker").font(.headline).fixedSize(horizontal: false, vertical: true)
-                        StatusPill(service.isRunning ? "Running" : "Stopped", service.isRunning ? .ready : .off).fixedSize()
-                        if service.policy.error != nil { StatusPill("Policy error", .attention).fixedSize() }
+                        CalmStatusLabel(service.isRunning ? "Running" : "Stopped", service.isRunning ? .ready : .off).fixedSize()
+                        if service.policy.error != nil { CalmStatusLabel("Policy error", .attention).fixedSize() }
                     }
                     Text("Touch ID approval on this Mac for 1Password secrets, hostbound SSH keys, and Git signing — zero plaintext credentials stored on agents or remote VMs.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -160,7 +160,7 @@ struct SecretsBrokerPane: View {
             VStack(alignment: .leading, spacing: 8) {
                 TMFlowLayout(spacing: 6) {
                     Text("Remote Linux / Cloud VM (Reverse SSH Tunnel)").font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                    StatusPill(service.tunnelState.badgeTitle, service.tunnelState.badgeTone).fixedSize()
+                    CalmStatusLabel(service.tunnelState.badgeTitle, service.tunnelState.badgeTone).fixedSize()
                 }
                 let trimmedHost = service.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
                 let hostInvalid = !trimmedHost.isEmpty && (trimmedHost.hasPrefix("-") || trimmedHost.contains(where: \.isWhitespace))
@@ -390,7 +390,7 @@ struct SecretsBrokerPane: View {
                                 TMFlowLayout(spacing: 6) {
                                     Text(verbatim: a.hosts.joined(separator: ", ")).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help(a.hosts.joined(separator: ", "))
                                     let ttlLabel = a.secondsLeft == 0 ? "< 1 min" : "\(((a.secondsLeft + 59) / 60).formatted()) min left"
-                                    StatusPill(ttlLabel, a.secondsLeft == 0 ? .attention : .ready).monospacedDigit().fixedSize()
+                                    CalmStatusLabel(ttlLabel, a.secondsLeft == 0 ? .attention : .ready).monospacedDigit().fixedSize()
                                 }
                                 Text(verbatim: "ID \(a.id) · Keys: \(a.keys.joined(separator: ", ")) · \(a.why)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
@@ -411,7 +411,7 @@ struct SecretsBrokerPane: View {
             } else {
                 ForEach(service.recentAudit.prefix(10)) { e in
                     HStack(spacing: 8) {
-                        StatusPill(e.decision, auditTone(e.decision)).fixedSize()
+                        CalmStatusLabel(e.decision, auditTone(e.decision)).fixedSize()
                         VStack(alignment: .leading, spacing: 1) {
                             Text(verbatim: e.summary).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(e.summary)
                             Text(verbatim: "\(e.kind) · \(e.host) · \(e.ts)").font(.caption2.monospacedDigit()).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)

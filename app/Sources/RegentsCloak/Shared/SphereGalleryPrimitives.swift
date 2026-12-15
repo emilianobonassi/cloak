@@ -58,10 +58,11 @@ struct SphereFilterPill: View {
                 Text(verbatim: title).lineLimit(1)
             }
             .font(.caption.weight(active ? .semibold : .medium))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(active ? Color.accentColor : Color.primary.opacity(0.07), in: Capsule())
-            .foregroundStyle(active ? Color.white : Color.primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(active ? Color(nsColor: .controlBackgroundColor) : Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(active ? 0.16 : 0.08), lineWidth: 0.75))
+            .foregroundStyle(active ? Color.primary : Color.secondary)
             .fixedSize()
         }
         .buttonStyle(.plain)

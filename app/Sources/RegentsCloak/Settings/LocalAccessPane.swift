@@ -38,7 +38,7 @@ struct LocalAccessPane: View {
                 let fmStatus = AppleFoundationEngine.currentStatus()
                 Row("Apple Foundation Models", note: fmStatus.explanation) {
                     HStack(spacing: 8) {
-                        StatusPill(fmStatus.pillLabel, fmStatus.isAvailable ? .ready : (fmStatus == .modelNotReady ? .working : .off))
+                        CalmStatusLabel(fmStatus.pillLabel, fmStatus.isAvailable ? .ready : (fmStatus == .modelNotReady ? .working : .off), truncatable: false)
                         Switch("Apple Foundation Models", isOn: $settings.localUseAppleFoundationModels)
                     }
                 }
@@ -59,8 +59,8 @@ struct LocalAccessPane: View {
             Section {
                 if let project = settings.activeProjectProfile {
                     HStack(spacing: 6) {
-                        StatusPill("Project: \(project.name)", .ready, symbol: "folder.badge.gearshape")
-                        Text("Library and Local use this project’s folders instead of the list below.").font(.caption).foregroundStyle(.secondary)
+                        CalmStatusLabel("Project: \(project.name)", .ready, symbol: "folder.badge.gearshape", truncatable: false)
+                        Text("· Library and Local use this project’s folders instead of the list below.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 ApprovedFoldersRows(folders: $settings.localApprovedFolders, emptyText: "No folders yet. Local and the Quick Bar can search text, PDFs and code in folders you add.")
@@ -75,7 +75,7 @@ struct LocalAccessPane: View {
                 }
                 if isReindexingRAG || !settings.localApprovedFolders.isEmpty || ragStats.chunkCount > 0 {
                     HStack(spacing: 8) {
-                        if isReindexingRAG { StatusPill("Indexing", .working) }
+                        if isReindexingRAG { CalmStatusLabel("Indexing", .working, truncatable: false) }
                         else {
                             Text("Index: \(ragStats.fileCount.formatted()) \(ragStats.fileCount == 1 ? "file" : "files") · \(CloakByteFormat.string(ragStats.databaseBytes))")
                                 .font(.caption).foregroundStyle(.secondary).monospacedDigit()
@@ -116,7 +116,7 @@ struct LocalAccessPane: View {
                 Switch(title, isOn: isOn)
                 if status == .denied || status == .restricted {
                     HStack(spacing: 4) {
-                        StatusPill(status.label, .blocked)
+                        CalmStatusLabel(status.label, .blocked, truncatable: false)
                         Button("Open Settings") {
                             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(privacyPane)") { NSWorkspace.shared.open(url) }
                         }.controlSize(.mini)

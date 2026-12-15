@@ -98,9 +98,9 @@ struct ModeSetupPill: View {
     var body: some View {
         Button { requirement.open(funds: openFunds, nearSettings: openNearSettings, localModels: openLocalModels) } label: {
             HStack(spacing: 4) {
-                StatusPill(requirement.badge, requirement.tone)
+                CalmStatusLabel(requirement.badge, requirement.tone, truncatable: false)
                 Image(systemName: "chevron.right").font(.system(size: chevronSize, weight: .semibold)).foregroundStyle(.secondary)
-            }.contentShape(.capsule)
+            }.contentShape(Rectangle())
         }.buttonStyle(.plain).tip(requirement.detail).accessibilityLabel("\(requirement.badge). \(requirement.buttonTitle)")
     }
 }

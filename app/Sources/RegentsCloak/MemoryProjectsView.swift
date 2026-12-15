@@ -61,12 +61,12 @@ struct MemoryProjectsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text("Memory & Projects").font(.title.weight(.semibold))
-                    if let active = settings.activeProjectProfile { StatusPill(active.name, .ready, symbol: "folder.badge.gearshape") }
+                    if let active = settings.activeProjectProfile { CalmStatusLabel(active.name, .ready, symbol: "folder.badge.gearshape", truncatable: false, sep: true) }
                 }
                 Text("Keep per-project folders, Firewall words, and Hermes-compatible Memory in one place with version rollback.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            if let checkpointNotice { StatusPill(checkpointNotice, .ready) }
+            if let checkpointNotice { CalmStatusLabel(checkpointNotice, .ready, truncatable: false) }
             Button("Save Checkpoint") {
                 if KnowledgeSnapshotCoordinator.capture(reason: "Manual checkpoint", settings: settings, force: true) != nil {
                     checkpointNotice = "Saved · \(Date.now.formatted(date: .omitted, time: .standard))"
@@ -119,7 +119,7 @@ struct MemoryProjectsView: View {
 
     private var memorySection: some View {
         SectionGroup("Memory") {
-            StatusPill(settings.localUseMemory ? "Shared with Local" : "Off", settings.localUseMemory ? .ready : .off)
+            CalmStatusLabel(settings.localUseMemory ? "Shared with Local" : "Off", settings.localUseMemory ? .ready : .off, truncatable: false)
             Toggle("Use in Local Chat", isOn: $settings.localUseMemory).toggleStyle(.switch).controlSize(.small)
             Toggle("Hermes sync", isOn: $settings.localSyncHermesMemory).toggleStyle(.switch).controlSize(.small)
         } content: {

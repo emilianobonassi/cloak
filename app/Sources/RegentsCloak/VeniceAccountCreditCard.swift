@@ -99,7 +99,7 @@ struct VeniceAccountCreditSection: View {
                         infoRow("Key expiry") {
                             HStack(spacing: 6) {
                                 Text(CloakDateFormat.timestamp(exp)).monospacedDigit().foregroundStyle(expired ? .red : (soon ? .orange : .secondary)).lineLimit(1)
-                                if expired { StatusPill("Expired", .blocked).fixedSize() } else if soon { StatusPill("Soon", .attention).fixedSize() }
+                                if expired { CalmStatusLabel("Expired", .blocked).fixedSize() } else if soon { CalmStatusLabel("Soon", .attention).fixedSize() }
                             }
                         }
                     }
@@ -175,12 +175,12 @@ struct VeniceAccountCreditSection: View {
         }.font(.callout).onAppear { if watchAddressInput.isEmpty { watchAddressInput = venice.settings.veniceStakingWatchAddress } }
     }
 
-    private func statusPill(for r: VeniceMode.AccountReadiness) -> StatusPill {
+    private func statusPill(for r: VeniceMode.AccountReadiness) -> CalmStatusLabel {
         switch r {
-        case .ready: StatusPill("Ready", .ready); case .zeroCredit: StatusPill("No credit", .attention)
-        case .expired: StatusPill("Key expired", .blocked); case .accessDenied: StatusPill("Access denied", .blocked)
-        case .checkFailed: StatusPill("Check failed", .attention); case .uncheckedSaved: StatusPill("Key saved", .off)
-        case .noKey: StatusPill("Key missing", .attention); case .keychainUnreadable: StatusPill("Keychain error", .attention)
+        case .ready: CalmStatusLabel("Ready", .ready); case .zeroCredit: CalmStatusLabel("No credit", .attention)
+        case .expired: CalmStatusLabel("Key expired", .blocked); case .accessDenied: CalmStatusLabel("Access denied", .blocked)
+        case .checkFailed: CalmStatusLabel("Check failed", .attention); case .uncheckedSaved: CalmStatusLabel("Key saved", .off)
+        case .noKey: CalmStatusLabel("Key missing", .attention); case .keychainUnreadable: CalmStatusLabel("Keychain error", .attention)
         }
     }
 

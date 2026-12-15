@@ -48,7 +48,7 @@ struct TrustProofsSheet: View {
             symbol: "checkmark.shield.fill", symbolTint: .green, width: 620, height: 660,
             onDismissRequest: onClose
         ) {
-            StatusPill(settings.offlineSessionEnforced ? "Offline Session" : settings.securityProfile.title, settings.effectiveSecurityProfile == .localOnly ? .ready : .working)
+            CalmStatusLabel(settings.offlineSessionEnforced ? "Offline Session" : settings.securityProfile.title, settings.effectiveSecurityProfile == .localOnly ? .ready : .working)
         } content: {
             Form {
                 teeSection
@@ -107,21 +107,21 @@ struct TrustProofsSheet: View {
                     if let proof = near.proof {
                         let stale = near.isProofStale()
                         VStack(alignment: .leading, spacing: 3) {
-                            StatusPill(stale ? "Stale" : "Verified", stale ? .attention : .ready).fixedSize()
+                            CalmStatusLabel(stale ? "Stale" : "Verified", stale ? .attention : .ready).fixedSize()
                             Text(verbatim: "\(near.selectedModel.name) · \(proof.modelServers.formatted()) server\(proof.modelServers == 1 ? "" : "s"), \(proof.gpus.formatted()) GPU\(proof.gpus == 1 ? "" : "s") · checked \(CloakDateFormat.relative(proof.passedAt))\(stale ? " (rechecks before next send)" : "")")
                                 .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
-                    } else if near.checking != nil { StatusPill("Checking", .working).fixedSize() }
+                    } else if near.checking != nil { CalmStatusLabel("Checking", .working).fixedSize() }
                     else if near.route == nil {
                         let starting = supervisor.phase.state == .preparing
                         VStack(alignment: .leading, spacing: 3) {
-                            StatusPill(starting ? "Starting Tor" : "Tor Stopped", starting ? .working : .off).fixedSize()
+                            CalmStatusLabel(starting ? "Starting Tor" : "Tor Stopped", starting ? .working : .off).fixedSize()
                             Text(starting ? "Bootstrapping isolated Tor circuits before hardware checks run…" : "Start Tor to run hardware checks through Tor, or turn off Tor for NEAR AI.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 3) {
-                            StatusPill("Not checked", .off).fixedSize()
+                            CalmStatusLabel("Not checked", .off).fixedSize()
                             Text(freshnessNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -422,9 +422,9 @@ struct TrustProofsSheet: View {
                     Text(verbatim: subtitle).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(subtitle)
                 }
                 let controls = HStack(spacing: 6) {
-                    if let sig = receipt.nearSignature { StatusPill(sig.badgeLabel, sig.isVerified ? .ready : .attention).fixedSize() }
+                    if let sig = receipt.nearSignature { CalmStatusLabel(sig.badgeLabel, sig.isVerified ? .ready : .attention).fixedSize() }
                     if let phala = receipt.phala {
-                        StatusPill("Phala ACI · \(phala.proof.commit)", .ready)
+                        CalmStatusLabel("Phala ACI · \(phala.proof.commit)", .ready)
                             .fixedSize()
                             .tip("Verified Phala gateway attestation (\(phala.proof.appId)) and signed receipt \(phala.receipt.id).")
                     }

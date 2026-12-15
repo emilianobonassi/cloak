@@ -190,7 +190,7 @@ struct LocalPowerToolsSheet: View {
                                 .font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.middle)
                         }.tip("\(item.displayName)\n\(item.path)")
                         Spacer(minLength: 6)
-                        if item.alreadyPinned { StatusPill("Pinned", .ready).fixedSize() }
+                        if item.alreadyPinned { CalmStatusLabel("Pinned", .ready, truncatable: false) }
                         else { Button("Adopt") { adopt(item) }.controlSize(.small).fixedSize().disabled(busy).tip("Zero-copy pin without duplicating gigabytes on SSD.") }
                     }
                 }
@@ -214,8 +214,8 @@ struct LocalPowerToolsSheet: View {
             Stepper("Iterations: \(loraIters.formatted())", value: $loraIters, in: 20...1000, step: 20).monospacedDigit()
                 .disabled(loraRunning).tip("Trains with mlx_lm.lora and gradient checkpointing.")
             let hot = thermal == .serious || thermal == .critical
-            let thermalPill = StatusPill(hot ? "High thermal pressure" : "Thermal OK", hot ? .attention : .ready)
-                .fixedSize().tip("macOS reports thermal pressure. Cloak doesn’t pause training automatically.")
+            let thermalStatus = CalmStatusLabel(hot ? "High thermal pressure" : "Thermal OK", hot ? .attention : .ready, truncatable: false)
+                .tip("macOS reports thermal pressure. Cloak doesn’t pause training automatically.")
             let trainAction = Group {
                 if trainer.stopping { Text("Stopping…") }
                 else if loraRunning { Button("Stop") { trainer.stop(sheetID) }.controlSize(.small).fixedSize() }
@@ -227,8 +227,8 @@ struct LocalPowerToolsSheet: View {
                 }
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { thermalPill; Spacer(minLength: 8); trainAction }
-                VStack(alignment: .leading, spacing: 6) { thermalPill; HStack { Spacer(minLength: 0); trainAction } }
+                HStack(spacing: 8) { thermalStatus; Spacer(minLength: 8); trainAction }
+                VStack(alignment: .leading, spacing: 6) { thermalStatus; HStack { Spacer(minLength: 0); trainAction } }
             }
             if let latest = effLoraMetrics.last {
                 let total = max(loraTotal ?? loraIters, Int(latest.iter))
@@ -258,7 +258,7 @@ struct LocalPowerToolsSheet: View {
                 if let r = effSpecReport {
                     let ratioText = r.speedupRatio.isFinite ? " (\(r.speedupRatio.formatted(.number.precision(.fractionLength(2))))x)" : ""
                     HStack(alignment: .top, spacing: 8) {
-                        StatusPill(r.keepEnabled ? "Recommended\(ratioText)" : "Not recommended", r.keepEnabled ? .ready : .off).fixedSize()
+                        CalmStatusLabel(r.keepEnabled ? "Recommended\(ratioText)" : "Not recommended", r.keepEnabled ? .ready : .off, truncatable: false)
                         Text(verbatim: r.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }

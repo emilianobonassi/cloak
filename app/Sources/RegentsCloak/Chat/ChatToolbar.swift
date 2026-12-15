@@ -998,12 +998,9 @@ private struct CloudProviderPickerRow: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                             if !newModelNames.isEmpty {
-                                Text("New")
-                                    .font(.system(size: 9, weight: .semibold))
+                                Text("· New")
+                                    .font(.caption2.weight(.semibold))
                                     .foregroundStyle(Color.accentColor)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
                                     .fixedSize()
                                     .help(newModelsTooltip)
                             }
@@ -1087,11 +1084,11 @@ private struct LocalModelPickerRow: View {
                     }.contentShape(.rect)
                 }.buttonStyle(.plain)
                 if selected { Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityHidden(true) }
-                if download.state == .installed { StatusPill(status.text, status.tone).fixedSize() }
+                if download.state == .installed { CalmStatusLabel(status.text, status.tone, truncatable: false) }
             }
             if download.state != .installed {
                 HStack {
-                    if download.hasTransfer { StatusPill(status.text, status.tone) }
+                    if download.hasTransfer { CalmStatusLabel(status.text, status.tone) }
                     else {
                         let size = DownloadSection.text(download.total)
                         Text(availDiskText.isEmpty ? size : "\(size) · \(availDiskText) available")
@@ -1134,7 +1131,7 @@ struct RoutePickerRow: View {
                     if !subtitle.isEmpty { Text(subtitle).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 }
                 Spacer(minLength: 4)
-                if let state { StatusPill(state.text, state.tone) }
+                if let state { CalmStatusLabel(state.text, state.tone) }
                 if selected { Image(systemName: "checkmark").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor).padding(.top, 2).accessibilityHidden(true) }
             }
             .padding(.horizontal, 8).padding(.vertical, 6)

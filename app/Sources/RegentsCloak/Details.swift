@@ -23,7 +23,7 @@ struct DetailsView: View {
             if let crash = recentCrash {
                 Section {
                     ActionRow(title: "Crash Report", subtitle: "Saved on this Mac on \(crash.date.formatted(date: .abbreviated, time: .shortened)). Cloak never sends it; you can copy a safe version.", symbol: "exclamationmark.triangle.fill", symbolTint: .orange) {
-                        StatusPill(crash.processName, .attention)
+                        CalmStatusLabel(crash.processName, .attention, truncatable: false)
                         Button("View Report…") { showingDiagnostics = true }.controlSize(.small)
                     }
                 }
@@ -32,13 +32,13 @@ struct DetailsView: View {
             Section {
                 LabeledContent("Release", value: status.release)
                 LabeledContent("Rewriter") {
-                    HStack(spacing: 6) { Text(status.model.label); if supervisor.resting { StatusPill("Unloaded", .off) } }
+                    HStack(spacing: 6) { Text(status.model.label); if supervisor.resting { CalmStatusLabel("Unloaded", .off, sep: true) } }
                 }
                 LabeledContent("Memory") {
                     switch memory.map(\.total) {
                     case .some(let total?): Text(Memory.text(total))
-                    case .some(nil): StatusPill("Unknown", .off)
-                    case nil: StatusPill("Measuring", .working)
+                    case .some(nil): CalmStatusLabel("Unknown", .off)
+                    case nil: CalmStatusLabel("Measuring", .working)
                     }
                 }
                 LabeledContent("Last check") { lastCheck(status.check) }
@@ -88,13 +88,13 @@ struct DetailsView: View {
             LabeledContent("NEAR") {
                 if let latest = near.cryptoSessions.first {
                     HStack(spacing: 2) {
-                        StatusPill(latest.isHybridPostQuantum ? "Post-quantum" : "Classical", latest.isHybridPostQuantum ? .ready : .off)
+                        CalmStatusLabel(latest.isHybridPostQuantum ? "Post-quantum" : "Classical", latest.isHybridPostQuantum ? .ready : .off)
                         InfoButton("About NEAR encryption") {
                             BulletNote([latest.tlsProtocol, latest.tlsKeyExchange, latest.tlsCipherSuite, latest.routeLabel].compactMap(\.self).joined(separator: " · "),
                                        bullets: near.cryptoSessions.dropFirst().prefix(4).map { "\($0.recordedAt.formatted(date: .omitted, time: .shortened)) · \($0.routeLabel) · \($0.tlsProtocol) · \($0.tlsKeyExchange)" })
                         }
                     }
-                } else { StatusPill("None yet", .off) }
+                } else { CalmStatusLabel("None yet", .off) }
             }
         } header: { Text("Encryption") } footer: { Text("Read from NEAR's connection and kept in memory on this Mac. Nothing is sent.") }
     }
@@ -103,14 +103,14 @@ struct DetailsView: View {
         Section {
             if let v = verification {
                 if let sha = v.binarySHA256 { CopyableMonoRow(label: "Fingerprint", value: sha, copyTitle: "Copy fingerprint") }
-                else { LabeledContent("Fingerprint") { StatusPill("Unavailable", .off) } }
+                else { LabeledContent("Fingerprint") { CalmStatusLabel("Unavailable", .off) } }
                 let sigTone: Tone = v.signaturePosture.isTrustedDeveloperID ? .ready : (v.signaturePosture.isSignedAndValid ? .attention : .blocked)
                 if let cdHash = v.cdHash {
                     CopyableMonoRow(label: "Apple Signature", value: cdHash, copyTitle: "Copy signature hash", maxWidth: 165, pill: (v.signaturePosture.pillTitle, sigTone))
-                } else { LabeledContent("Apple Signature") { StatusPill(v.signaturePosture.pillTitle, sigTone) } }
+                } else { LabeledContent("Apple Signature") { CalmStatusLabel(v.signaturePosture.pillTitle, sigTone) } }
                 if let fp = v.pqPublicKeyFingerprint {
                     CopyableMonoRow(label: "Release Key", value: fp, copyTitle: "Copy release key fingerprint", maxWidth: 165, pill: ("Pinned", .ready))
-                } else { LabeledContent("Release Key") { StatusPill("Not enrolled", .off) } }
+                } else { LabeledContent("Release Key") { CalmStatusLabel("Not enrolled", .off) } }
                 LabeledContent("Compare") {
                     HStack(spacing: 8) {
                         Button { confirmExternalURL = ReleaseVerification.githubReleasesURL } label: { Label("GitHub Releases", systemImage: "arrow.up.right.square") }.controlSize(.small)
@@ -133,12 +133,12 @@ struct DetailsView: View {
                         }
                     }.padding(.vertical, 2)
                 }
-            } else { LabeledContent("Fingerprint") { StatusPill("Calculating", .working) } }
+            } else { LabeledContent("Fingerprint") { CalmStatusLabel("Calculating", .working) } }
         } header: { Text("Verification") } footer: { Text("Read from this copy of Cloak just now. Compare it with GitHub Releases and the website.").foregroundStyle(.secondary) }
     }
 
     @ViewBuilder private func lastCheck(_ check: StatusDocument.Check?) -> some View {
-        if let check { HStack(spacing: 6) { Text(check.at.formatted(date: .omitted, time: .shortened)).monospacedDigit(); StatusPill(check.passed ? "Checked" : "Failed", check.passed ? .ready : .blocked) } }
-        else { StatusPill("Not yet", .off) }
+        if let check { HStack(spacing: 6) { Text(check.at.formatted(date: .omitted, time: .shortened)).monospacedDigit(); CalmStatusLabel(check.passed ? "Checked" : "Failed", check.passed ? .ready : .blocked, sep: true) } }
+        else { CalmStatusLabel("Not yet", .off) }
     }
 }

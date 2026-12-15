@@ -61,7 +61,7 @@ struct AIProfileView: View {
         HStack(alignment: .center, spacing: 10) {
             HStack(spacing: 8) {
                 Text("AI Profile").font(.title.weight(.semibold))
-                if !pendingItems.isEmpty { StatusPill("\(pendingItems.count) to review", .attention) }
+                if !pendingItems.isEmpty { CalmStatusLabel("\(pendingItems.count) to review", .attention, truncatable: false, sep: true) }
             }
             Spacer()
             Button("History…") { showingHistory = true }
@@ -72,7 +72,7 @@ struct AIProfileView: View {
 
     private var reviewQueueSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) { Text("Review Queue").font(.headline); StatusPill("\(pendingItems.count) pending", .attention) }
+            HStack(spacing: 8) { Text("Review Queue").font(.headline); CalmStatusLabel("\(pendingItems.count) pending", .attention, truncatable: false, sep: true) }
             VStack(spacing: 0) {
                 ForEach(Array(pendingItems.enumerated()), id: \.element.id) { idx, item in
                     if idx > 0 { Divider() }
@@ -276,14 +276,14 @@ private struct AIProfileCandidateRow: View {
                     TextField("Candidate text", text: $draftText, axis: .vertical).textFieldStyle(.roundedBorder).lineLimit(1...4)
                 }
             } else {
-                HStack(alignment: .top, spacing: 8) {
-                    StatusPill(draftCategory.title, .off)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    CalmStatusLabel(draftCategory.title, .off, truncatable: false)
                     Text(draftText).font(.callout.weight(.medium)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text(AIProfileView.provenanceLine(for: item)).font(.caption2).foregroundStyle(.secondary)
-                ForEach(item.provenance.flags, id: \.self) { StatusPill($0, .attention) }
+                ForEach(item.provenance.flags, id: \.self) { CalmStatusLabel($0, .attention, truncatable: false, sep: true) }
             }
             if let quote = item.provenance.quote, !quote.isEmpty {
                 Text("Source quote: “\(quote)”").font(.caption).foregroundStyle(.secondary).italic().textSelection(.enabled)
@@ -392,7 +392,7 @@ struct ConversationImportSheet: View {
                 }
                 Text("·").foregroundStyle(.secondary).accessibilityHidden(true)
                 Text(countLabel).font(.callout.weight(.medium).monospacedDigit()).fixedSize()
-                if result.totalSecretWarnings > 0 { StatusPill("\(result.totalSecretWarnings.formatted()) with secrets", .attention).fixedSize() }
+                if result.totalSecretWarnings > 0 { CalmStatusLabel("\(result.totalSecretWarnings.formatted()) with secrets", .attention, truncatable: false, sep: true) }
                 Spacer(minLength: 0)
             }
             HStack(spacing: 8) {
@@ -424,8 +424,8 @@ struct ConversationImportSheet: View {
                                 if let date = conv.effectiveDate { Text(date.formatted(date: .abbreviated, time: .omitted)).font(.caption2).foregroundStyle(.secondary) }
                                 if conv.hasSecretWarnings {
                                     let first = conv.secretKinds.first ?? "secret", extra = conv.secretKinds.count - 1
-                                    StatusPill(extra > 0 ? "Redacts \(first) +\(extra.formatted())" : "Redacts \(first)", .attention)
-                                        .fixedSize().help(conv.secretKinds.joined(separator: ", "))
+                                    CalmStatusLabel(extra > 0 ? "Redacts \(first) +\(extra.formatted())" : "Redacts \(first)", .attention, truncatable: false, sep: true)
+                                        .help(conv.secretKinds.joined(separator: ", "))
                                 }
                             }
                         }

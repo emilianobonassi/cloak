@@ -107,8 +107,7 @@ struct CreditsView: View {
     }
 
     private func licenseBadge(_ license: String) -> some View {
-        Text(license).font(.caption2.weight(.medium)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-            .padding(.horizontal, 6).padding(.vertical, 1).background(.quaternary.opacity(0.7), in: Capsule())
+        Text("· \(license)").font(.caption).foregroundStyle(.secondary).lineLimit(1).fixedSize()
     }
 
     private func section(_ title: String, entries: [Entry]) -> some View {

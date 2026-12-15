@@ -47,11 +47,11 @@ struct CloudActivityView: View {
                 HStack(spacing: 10) {
                     Text(summaryFootnote(for: current)).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: true, vertical: false)
                     Spacer(minLength: 6)
-                    if current.unresolvedCount > 0 { StatusPill("\(current.unresolvedCount.formatted()) unresolved", .attention).fixedSize().help("Interrupted or unpriced replies where exact provider cost could not be established.") }
+                    if current.unresolvedCount > 0 { CalmStatusLabel("\(current.unresolvedCount.formatted()) unresolved", .attention).fixedSize().help("Interrupted or unpriced replies where exact provider cost could not be established.") }
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     Text(summaryFootnote(for: current)).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                    if current.unresolvedCount > 0 { StatusPill("\(current.unresolvedCount.formatted()) unresolved", .attention).fixedSize().help("Interrupted or unpriced replies where exact provider cost could not be established.") }
+                    if current.unresolvedCount > 0 { CalmStatusLabel("\(current.unresolvedCount.formatted()) unresolved", .attention).fixedSize().help("Interrupted or unpriced replies where exact provider cost could not be established.") }
                 }
             }
         } header: {
@@ -104,7 +104,7 @@ struct CloudActivityView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(verbatim: ev.providerName).font(.callout.weight(.medium)).lineLimit(1).layoutPriority(1)
-                                Text(ev.source.label).font(.caption2.weight(.medium)).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false).padding(.horizontal, 6).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule())
+                                Text("· \(ev.source.label)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false)
                             }
                             if hasService {
                                 Text(verbatim: ev.serviceLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
@@ -116,7 +116,7 @@ struct CloudActivityView: View {
                         }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         VStack(alignment: .trailing, spacing: 4) {
                             Text(verbatim: ev.formattedAmount).font(.callout.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(ev.isUnresolved ? .orange : .primary)
-                            StatusPill(ev.statusDisplay, tone(for: ev)).fixedSize(horizontal: true, vertical: false)
+                            CalmStatusLabel(ev.statusDisplay, tone(for: ev)).fixedSize(horizontal: true, vertical: false)
                         }.fixedSize(horizontal: true, vertical: false)
                     }.padding(.vertical, 2).help(tipParts.joined(separator: " · "))
                 }

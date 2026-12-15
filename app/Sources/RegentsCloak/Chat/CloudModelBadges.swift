@@ -1,25 +1,22 @@
 import CloakChat
 import SwiftUI
 
-/// Compact 7-day `New` pill for newly launched or newly discovered dynamic cloud models.
+/// Compact 7-day `New` indicator for newly launched or newly discovered dynamic cloud models.
 struct CloudModelNewBadge: View {
     let badge: CloudModelFreshness.Badge
     var compact: Bool = false
 
     var body: some View {
         Text("New")
-            .font(compact ? .system(size: 9.5, weight: .semibold) : .caption2.weight(.semibold))
+            .font(compact ? .system(size: 10, weight: .semibold) : .caption.weight(.semibold))
             .foregroundStyle(Color.accentColor)
-            .padding(.horizontal, compact ? 5 : 6)
-            .padding(.vertical, compact ? 1 : 2)
-            .background(Color.accentColor.opacity(0.14), in: Capsule())
             .fixedSize()
             .help(badge.tooltip)
             .accessibilityLabel("New model. \(badge.tooltip)")
     }
 }
 
-/// Calm, honest privacy posture pill shown wherever a cloud model is listed or displayed.
+/// Calm, honest privacy posture indicator shown wherever a cloud model is listed or displayed.
 struct CloudModelPrivacyPill: View {
     let badge: CloudModelPrivacyBadge
     var compact: Bool = false
@@ -34,20 +31,13 @@ struct CloudModelPrivacyPill: View {
     var body: some View {
         HStack(spacing: 3) {
             Image(systemName: badge.symbol)
-                .font(compact ? .system(size: 8.5, weight: .semibold) : .caption2.weight(.semibold))
+                .font(compact ? .system(size: 9.5, weight: .medium) : .caption2.weight(.medium))
+                .foregroundStyle(tint)
                 .accessibilityHidden(true)
             Text(badge.label)
-                .font(compact ? .system(size: 9.5, weight: .medium) : .caption2.weight(.medium))
+                .font(compact ? .system(size: 10, weight: .medium) : .caption.weight(.medium))
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, compact ? 5 : 6)
-        .padding(.vertical, compact ? 1 : 2)
-        .background(tint.opacity(badge.isCurrentlyPrivate ? 0.13 : 0.09), in: Capsule())
-        .overlay {
-            if !badge.isCurrentlyPrivate {
-                Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.75)
-            }
         }
         .fixedSize()
         .help(badge.tooltip)
@@ -148,17 +138,7 @@ private struct ServingOptionCard: View {
                     Spacer(minLength: 4)
                     if let badge = option.badge {
                         let isWarning = option.requiresSetup || option.disablesSharedTor
-                        Text(badge)
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(isWarning ? Color.orange : (option.isRecommended ? Color.green : Color.secondary))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                (isWarning ? Color.orange : (option.isRecommended ? Color.green : Color.primary))
-                                    .opacity(isWarning || option.isRecommended ? 0.14 : 0.07),
-                                in: Capsule()
-                            )
-                            .fixedSize()
+                        CalmStatusLabel(badge, isWarning ? .attention : (option.isRecommended ? .ready : .off), truncatable: false)
                     }
                 }
                 .contentShape(Rectangle())

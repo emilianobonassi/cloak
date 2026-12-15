@@ -131,7 +131,7 @@ struct WalletView: View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
                 HStack(spacing: 12) {
-                    HStack(spacing: 6) { Text("Funds").font(.headline).fixedSize(); StatusPill("Beta", .attention).fixedSize() }.fixedSize()
+                    HStack(spacing: 6) { Text("Funds").font(.headline).fixedSize(); CalmStatusLabel("Beta", .attention, truncatable: false, sep: true) }.fixedSize()
                     Spacer(minLength: 10)
                     if visibleTabs.count == 1, let only = visibleTabs.first { Text(only.title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary) }
                     WhyCryptoButton(tab: tab)
@@ -205,7 +205,7 @@ struct WalletView: View {
                         }
                     } actions: {
                         HStack(spacing: 8) {
-                            if activity30d.unresolvedCount > 0 { StatusPill("\(activity30d.unresolvedCount.formatted()) unknown", .attention).fixedSize() }
+                            if activity30d.unresolvedCount > 0 { CalmStatusLabel("\(activity30d.unresolvedCount.formatted()) unknown", .attention, truncatable: false) }
                             Button("View Activity") { tab = .activity }.controlSize(.small).fixedSize()
                         }
                     }.padding(.vertical, 2)
@@ -220,7 +220,7 @@ struct WalletView: View {
                         }
                     } actions: {
                         HStack(spacing: 8) {
-                            StatusPill(row.statusText, row.isReady ? .ready : .off).fixedSize()
+                            CalmStatusLabel(row.statusText, row.isReady ? .ready : .off, truncatable: false)
                             Button("Manage") {
                                 tab = switch row.id { case .boundless: .boundless; case .near: .near; case .surplus: .surplus; case .venice: .venice; case .zkapi: .zkapi }
                             }.controlSize(.small).fixedSize()
@@ -400,7 +400,6 @@ private struct FundsTabPill: View {
                 Text(title).font(.callout.weight(selected ? .semibold : .regular)).foregroundStyle(selected ? .primary : .secondary).lineLimit(1)
                 if badgeCount > 0 {
                     Text(badgeCount > 999 ? "999+" : badgeCount.formatted()).font(.caption2.weight(.semibold)).monospacedDigit().foregroundStyle(.orange)
-                        .padding(.horizontal, 5).padding(.vertical, 1).background(Color.orange.opacity(0.16), in: Capsule())
                 }
             }.padding(.horizontal, 10).padding(.vertical, 4)
                 .background(selected ? Color(nsColor: .controlBackgroundColor) : (hovering ? Color.primary.opacity(0.05) : .clear), in: shape)
@@ -822,7 +821,7 @@ struct VeniceFundsSections: View {
             if venice.hasKey == true {
                 LabeledContent("Inference API Key") {
                     HStack(spacing: 8) {
-                        StatusPill("Saved", .ready).fixedSize()
+                        CalmStatusLabel("Saved", .ready, truncatable: false)
                         Button("Remove", role: .destructive) { confirmingRemoveKey = true }.fixedSize().disabled(keyBusy)
                     }
                 }
@@ -988,7 +987,7 @@ struct NearPayment: View {
         Section {
             LabeledContent("Key") {
                 HStack(spacing: 6) {
-                    StatusPill(key.word, key.tone).fixedSize()
+                    CalmStatusLabel(key.word, key.tone, truncatable: false)
                     if reading { ProgressView().controlSize(.mini) }
                     else if unread { SymbolButton("Try Again", symbol: "arrow.clockwise") { Task { await read() } }.overhanging() }
                     if mode.hasKey == false { Button("Set Up Key…", action: openSettings).controlSize(.small).fixedSize() }
@@ -1091,7 +1090,7 @@ struct BetaWalletNotice: View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).padding(.top, 1).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) { Text("Wallet Notice").font(.callout.weight(.semibold)); StatusPill("Beta", .attention).fixedSize() }
+                HStack(spacing: 6) { Text("Wallet Notice").font(.callout.weight(.semibold)); CalmStatusLabel("Beta", .attention, truncatable: false, sep: true) }
                 let detail = includeZkAPILimit
                     ? "Keep balances small, back up or withdraw funds before wiping your Mac, and note the 30-day protocol limit on untouched Anon Inference deposits."
                     : "Keep balances small — wallet keys stay on this Mac only (never synced to iCloud), so wiping or losing this Mac without a backup permanently loses funds."

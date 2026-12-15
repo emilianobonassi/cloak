@@ -91,10 +91,10 @@ struct ModelRow: View {
                 Text(record.map { "Needs at least \($0.minMacRAMGiB) GB of memory." } ?? "This Mac can’t run the model.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            let statusGroup = HStack(spacing: 8) {
-                StatusPill(status.text, status.tone).fixedSize()
+            let statusGroup = HStack(spacing: 6) {
+                CalmStatusLabel(status.text, status.tone, truncatable: false)
                 if !download.isUnderWay && (download.done == 0 || download.state == .installed) {
-                    Text(DownloadSection.text(download.total)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
+                    Text("· \(DownloadSection.text(download.total))").font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize()
                 }
             }
             let actionButtons = HStack(spacing: 8) {

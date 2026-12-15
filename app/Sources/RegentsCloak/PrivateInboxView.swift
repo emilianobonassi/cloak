@@ -83,7 +83,7 @@ struct PrivateInboxView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
                     Text("Private Inbox").font(.title.weight(.semibold))
-                    if inboxPendingCount > 0 { StatusPill("\(inboxPendingCount) to triage", .attention) }
+                    if inboxPendingCount > 0 { CalmStatusLabel("\(inboxPendingCount) to triage", .attention, truncatable: false, sep: true) }
                 }
                 Text("Capture notes, clipboard text, screenshots, PDFs, or voice memos on this Mac, then promote useful facts to your Profile, Memory, or Library.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -166,15 +166,15 @@ struct PrivateInboxView: View {
                 Image(systemName: item.source.symbol).foregroundStyle(.tint).frame(width: 18).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.title).font(.callout.weight(.semibold)).lineLimit(2)
-                    HStack(spacing: 6) {
-                        StatusPill(item.source.label, .off)
-                        if let badge = item.detailBadge { Text(badge).font(.caption2).foregroundStyle(.secondary) }
-                        if let name = item.sourceName { Text(name).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
-                        Text(item.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.tertiary)
+                    HStack(spacing: 5) {
+                        Text(item.source.label).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                        if let badge = item.detailBadge { Text("· \(badge)").font(.caption2).foregroundStyle(.secondary) }
+                        if let name = item.sourceName { Text("· \(name)").font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+                        Text("· \(item.createdAt.formatted(date: .abbreviated, time: .shortened))").font(.caption2).foregroundStyle(.tertiary)
                     }
                 }
                 Spacer()
-                StatusPill(item.status.label, item.status == .triaged ? .ready : (item.status == .inbox ? .attention : .off))
+                CalmStatusLabel(item.status.label, item.status == .triaged ? .ready : (item.status == .inbox ? .attention : .off), truncatable: false)
             }
             Text(item.body).font(.callout).lineLimit(isExpanded ? nil : 4).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             if item.body.count > 240 {
@@ -185,7 +185,7 @@ struct PrivateInboxView: View {
             if !item.promotedTo.isEmpty {
                 HStack(spacing: 6) {
                     Text("Promoted:").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    ForEach(item.promotedTo, id: \.self) { StatusPill($0, .ready) }
+                    ForEach(Array(item.promotedTo.enumerated()), id: \.element) { idx, dest in CalmStatusLabel(dest, .ready, truncatable: false, sep: idx > 0) }
                 }
             }
             Divider()

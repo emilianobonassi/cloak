@@ -139,7 +139,7 @@ struct WaitingQuestionCard: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text("Waiting for \(download.model.label)").font(.callout.weight(.medium))
                     Spacer(minLength: 0)
-                    StatusPill(status.text, status.tone).fixedSize()
+                    CalmStatusLabel(status.text, status.tone, truncatable: false)
                 }
                 ModelProgress(download: download)
                 ModelSources(download: download)
@@ -177,7 +177,7 @@ struct Waiting: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 4) {
                             Text("Rewriter").fontWeight(.medium).accessibilityHidden(true)
-                            StatusPill(download.stateWord.text, download.stateWord.tone).accessibilityHidden(true)
+                            CalmStatusLabel(download.stateWord.text, download.stateWord.tone, sep: true).accessibilityHidden(true)
                             LocalRewriterHelpButton(download: download)
                         }
                         Text(size.map { "\(download.model.label) · \($0)" } ?? download.model.label)
@@ -186,7 +186,7 @@ struct Waiting: View {
                 } else if failed {
                     Text(words).accessibilityHidden(true)
                 } else {
-                    StatusPill(state(phase).text, state(phase).tone).accessibilityHidden(true)
+                    CalmStatusLabel(state(phase).text, state(phase).tone).accessibilityHidden(true)
                     if autoStarts, phase == .paused || phase == .ready {
                         Text("Starts when you send").font(.callout).foregroundStyle(.secondary).accessibilityHidden(true)
                     }

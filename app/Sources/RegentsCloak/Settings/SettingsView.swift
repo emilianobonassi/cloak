@@ -356,9 +356,17 @@ struct CloudAndCreditsView: View {
 
 struct CloudProviderTopBar: View {
     let allowedTabs: [SettingsView.CloudProviderTab]; @Binding var selection: SettingsView.CloudProviderTab
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
     private var visibleGroups: [(group: SettingsView.CloudProviderGroup, providers: [SettingsView.CloudProviderTab])] {
         SettingsView.CloudProviderGroup.allCases.compactMap { g in let items = g.providers.filter { allowedTabs.contains($0) }; return items.isEmpty ? nil : (g, items) }
+    }
+
+    @ViewBuilder private func activeChipBackground(_ active: Bool) -> some View {
+        if active {
+            RoundedRectangle(cornerRadius: 6, style: .continuous).fill(colorScheme == .dark ? Color.white.opacity(0.14) : Color(nsColor: .controlBackgroundColor))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10), lineWidth: 0.5))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 2, y: 0.5)
+        }
     }
 
     var body: some View {
@@ -379,39 +387,34 @@ struct CloudProviderTopBar: View {
                 Text(onOverview ? "Providers" : selection.title).lineLimit(1).truncationMode(.tail)
                 Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
             }
-            .font(.callout.weight(onOverview ? .medium : .semibold)).padding(.horizontal, 12).padding(.vertical, 5)
-            .background(onOverview ? Color.primary.opacity(0.08) : Color.accentColor, in: Capsule()).foregroundStyle(onOverview ? Color.primary : Color.white)
-        }.menuStyle(.button).buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: !onOverview)).menuIndicator(.hidden)
+            .font(.callout.weight(onOverview ? .medium : .semibold)).foregroundStyle(onOverview ? .secondary : .primary)
+            .padding(.horizontal, 10).padding(.vertical, 4.5).background { activeChipBackground(!onOverview) }
+        }.menuStyle(.button).buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.97, hoverOpacity: 0.075, suppressHover: !onOverview)).menuIndicator(.hidden)
             .accessibilityLabel(onOverview ? "Providers" : "Provider: \(selection.title)").accessibilityIdentifier("cloak.cloud.providerMenu")
 
-        let compactOverviewButton = Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
-            Image(systemName: "square.grid.2x2").font(.callout.weight(onOverview ? .semibold : .medium))
-                .padding(.horizontal, 9).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
-        }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize().accessibilityLabel("Overview").accessibilityIdentifier("cloak.cloud.overviewTab")
+        let tray = { (compact: Bool) in
+            HStack(spacing: 2) {
+                Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
+                    Group {
+                        if compact { Image(systemName: "square.grid.2x2") }
+                        else { Label("Overview", systemImage: "square.grid.2x2") }
+                    }
+                    .font(.callout.weight(onOverview ? .semibold : .medium)).foregroundStyle(onOverview ? .primary : .secondary)
+                    .padding(.horizontal, compact ? 9 : 10).padding(.vertical, 4.5).background { activeChipBackground(onOverview) }
+                }.buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.97, hoverOpacity: 0.075, suppressHover: onOverview)).fixedSize()
+                    .accessibilityLabel("Overview").accessibilityAddTraits(onOverview ? .isSelected : []).accessibilityIdentifier("cloak.cloud.overviewTab")
+                providerMenu.fixedSize(horizontal: !compact, vertical: false)
+            }.padding(3).background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+        }
 
         VStack(spacing: 0) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = .wallets } } label: {
-                        Label("Overview", systemImage: "square.grid.2x2").font(.callout.weight(onOverview ? .semibold : .medium))
-                            .padding(.horizontal, 12).padding(.vertical, 5).background(onOverview ? Color.accentColor : Color.primary.opacity(0.08), in: Capsule()).foregroundStyle(onOverview ? Color.white : Color.primary)
-                    }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: onOverview)).fixedSize(horizontal: true, vertical: false).accessibilityIdentifier("cloak.cloud.overviewTab")
-                    providerMenu.fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 12); RegentsAgentsButton(); NetworkTrafficSigil()
-                }
-                HStack(spacing: 6) {
-                    compactOverviewButton
-                    providerMenu.fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 6); RegentsAgentsButton(); NetworkTrafficSigil()
-                }
+                HStack(spacing: 12) { tray(false); Spacer(minLength: 12); RegentsAgentsButton(); NetworkTrafficSigil() }
+                HStack(spacing: 6) { tray(true); Spacer(minLength: 6); RegentsAgentsButton(); NetworkTrafficSigil() }
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        compactOverviewButton
-                        providerMenu.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    }
-                    HStack(spacing: 6) {
-                        Spacer(minLength: 0); RegentsAgentsButton(); NetworkTrafficSigil()
-                    }
+                    tray(true).frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: 6) { Spacer(minLength: 0); RegentsAgentsButton(); NetworkTrafficSigil() }
                 }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)
             Divider()

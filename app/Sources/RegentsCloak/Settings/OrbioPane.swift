@@ -53,7 +53,7 @@ struct OrbioPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 8) {
                             Text("Orbio Suite").font(.headline)
-                            StatusPill(connectionBadgeTitle(conn?.state), connectionBadgeTone(conn?.state)).fixedSize()
+                            CalmStatusLabel(connectionBadgeTitle(conn?.state), connectionBadgeTone(conn?.state)).fixedSize()
                         }
                         Text("Optional OAuth 2.1 provider: Attested Private Text, Standard Cloud Gateway, Hosted Tools, and Managed Infra.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -178,7 +178,7 @@ struct OrbioPane: View {
         let filteredPrivate = orbio.privateModels.filter { $0.provider == selectedProvider }
         let workerReady = orbio.status?.incognitoWorkerReady == true
         Section("Verified Private Text (Attested E2EE)") {
-            HStack { Text("Zero-network worker").font(.callout); Spacer(); StatusPill(workerReady ? "Ready (sandbox-exec)" : "Runtime missing", workerReady ? .ready : .attention) }
+            HStack { Text("Zero-network worker").font(.callout); Spacer(); CalmStatusLabel(workerReady ? "Ready (sandbox-exec)" : "Runtime missing", workerReady ? .ready : .attention) }
             if !workerReady, let detail = orbio.status?.incognitoWorkerDetail.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
                 Text(verbatim: detail).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }

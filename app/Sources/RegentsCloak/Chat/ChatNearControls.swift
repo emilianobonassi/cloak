@@ -70,15 +70,15 @@ private struct NearStatus: View {
 
     var body: some View {
         if nearMode.route == nil {
-            StatusPill("Tor paused", .off).tip("Hardware check over Tor runs once Cloak starts.")
+            CalmStatusLabel("Tor paused", .off).tip("Hardware check over Tor runs once Cloak starts.")
         } else if let started = nearMode.checking {
             Busy(title: settings.nearTor ? "Checking NEAR's hardware through Tor" : "Checking NEAR's hardware", started: started)
         } else if let stop = nearMode.checkStop {
             let verificationFailed = stop.kind == .refused || stop.kind == .pin || stop.kind == .reply
             let viaTor = settings.nearTor
             HStack(spacing: 4) {
-                StatusPill(stop.title(viaTor: viaTor), verificationFailed ? .blocked : .attention,
-                           symbol: verificationFailed ? "exclamationmark.shield.fill" : "shield.slash")
+                CalmStatusLabel(stop.title(viaTor: viaTor), verificationFailed ? .blocked : .attention,
+                                symbol: verificationFailed ? "exclamationmark.shield.fill" : "shield.slash")
                     .tip("\(stop.title(viaTor: viaTor)): \(stop.words(viaTor: viaTor))")
                 SymbolButton("Check Again", symbol: "arrow.clockwise") { Task { await nearMode.check() } }
             }
@@ -89,7 +89,7 @@ private struct NearStatus: View {
                 let fresh = everyMessage ? age < 300 : age < Double(settings.proofFreshness.rawValue)
                 let words = Self.checked(proof, age: age) + (everyMessage || !fresh ? ". Next message checks again." : ".")
                 HStack(spacing: 4) {
-                    StatusPill("Hardware checked", fresh ? .ready : .off, symbol: "checkmark.shield")
+                    CalmStatusLabel("Hardware checked", fresh ? .ready : .off, symbol: "checkmark.shield")
                     Text(Self.age(age)).foregroundStyle(.secondary)
                 }
                 .tip(words)

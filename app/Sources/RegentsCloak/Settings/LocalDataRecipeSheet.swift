@@ -101,16 +101,16 @@ struct LocalDataRecipeSheet: View {
                     Section("Dataset Report\(shaTag)") {
                         if report.rowCount == 0 {
                             HStack(spacing: 8) {
-                                StatusPill("0 rows", .attention).fixedSize()
+                                CalmStatusLabel("0 rows", .attention, truncatable: false)
                                 Text("No trainable rows matched the selected sources.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             }
                         } else {
-                            TMFlowLayout(spacing: 8) {
-                                StatusPill("\(report.rowCount.formatted()) \(report.rowCount == 1 ? "row" : "rows")", .ready)
-                                StatusPill("\(report.secretsRedactedCount.formatted()) \(report.secretsRedactedCount == 1 ? "secret" : "secrets") scrubbed", .ready)
-                                StatusPill("\(report.piiEntitiesMaskedCount.formatted()) PII masked", .ready)
+                            TMFlowLayout(spacing: 6) {
+                                CalmStatusLabel("\(report.rowCount.formatted()) \(report.rowCount == 1 ? "row" : "rows")", .ready, truncatable: false)
+                                CalmStatusLabel("\(report.secretsRedactedCount.formatted()) \(report.secretsRedactedCount == 1 ? "secret" : "secrets") scrubbed", .ready, truncatable: false, sep: true)
+                                CalmStatusLabel("\(report.piiEntitiesMaskedCount.formatted()) PII masked", .ready, truncatable: false, sep: true)
                                 if report.duplicateRowsDropped > 0 {
-                                    StatusPill("\(report.duplicateRowsDropped.formatted()) \(report.duplicateRowsDropped == 1 ? "dupe" : "dupes") dropped", .off)
+                                    CalmStatusLabel("\(report.duplicateRowsDropped.formatted()) \(report.duplicateRowsDropped == 1 ? "dupe" : "dupes") dropped", .off, truncatable: false, sep: true)
                                 }
                             }
                             Text("Tokens: \(report.totalTokens.formatted()) total · p50 \(report.p50Tokens.formatted()) · p95 \(report.p95Tokens.formatted())")

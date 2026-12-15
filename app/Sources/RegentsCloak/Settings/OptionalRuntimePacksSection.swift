@@ -126,17 +126,17 @@ struct OptionalRuntimePacksSection: View {
     @ViewBuilder
     private func groupBadge(slice: RuntimePackPresentation.GroupSlice) -> some View {
         if slice.activeCount > 0 {
-            StatusPill("Updating", .working)
+            CalmStatusLabel("Updating", .working, truncatable: false)
         } else if slice.failedCount > 0 {
-            StatusPill("\(slice.failedCount) failed", .attention)
+            CalmStatusLabel("\(slice.failedCount) failed", .attention, truncatable: false)
         } else if slice.waitingForTorCount > 0 {
-            StatusPill("Waiting for Tor", .off)
+            CalmStatusLabel("Waiting for Tor", .off, truncatable: false)
         } else if slice.staleCount > 0 {
-            StatusPill("\(slice.staleCount) \(slice.staleCount == 1 ? "update" : "updates")", slice.group == .privateMoney ? .off : .attention)
+            CalmStatusLabel("\(slice.staleCount) \(slice.staleCount == 1 ? "update" : "updates")", slice.group == .privateMoney ? .off : .attention, truncatable: false)
         } else if slice.installedCount > 0 {
-            StatusPill("\(slice.installedCount) installed", .ready)
+            CalmStatusLabel("\(slice.installedCount) installed", .ready, truncatable: false)
         } else {
-            StatusPill("Optional", .off)
+            CalmStatusLabel("Optional", .off, truncatable: false)
         }
     }
 
@@ -233,11 +233,12 @@ struct OptionalRuntimePacksSection: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(pack.title).font(.callout.weight(.medium))
+                        Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
                         RuntimePackStatusPill(state: st, isOptionalTorPack: pack.id.isFundsPack, viaTor: viaTor, verifiedLabel: true)
                         if case .installed(let bytes) = st {
-                            Text(CloakByteFormat.string(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("· \(CloakByteFormat.string(bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         } else if case .stalePin(let bytes) = st {
-                            Text(CloakByteFormat.string(bytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            Text("· \(CloakByteFormat.string(bytes))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }
                     Text(pack.summary).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

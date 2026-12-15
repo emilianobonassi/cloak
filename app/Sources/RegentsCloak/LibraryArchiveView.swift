@@ -50,7 +50,7 @@ struct LibraryArchiveView: View {
             if working { ProgressView("Processing encrypted archive…") }
             if !message.isEmpty {
                 Section {
-                    HStack(spacing: 8) { StatusPill(messageTone == .blocked ? "Error" : "Archive", messageTone); Text(message).textSelection(.enabled) }
+                    HStack(spacing: 8) { CalmStatusLabel(messageTone == .blocked ? "Error" : "Archive", messageTone, truncatable: false); Text(message).textSelection(.enabled) }
                     if let restoredFolder { Button("Show restored folder") { NSWorkspace.shared.open(restoredFolder) } }
                 }
             }

@@ -489,7 +489,7 @@ private struct MenuActionRow: View {
                 }
                 Spacer(minLength: 4)
                 if let dotColor { Circle().fill(dotColor).frame(width: 6, height: 6).accessibilityHidden(true) }
-                if let pill { StatusPill(pill.0, pill.1) }
+                if let pill { CalmStatusLabel(pill.0, pill.1, truncatable: false) }
                 if let trailingText { Text(trailingText).font(.caption.monospacedDigit()).foregroundStyle(trailingTint) }
                 if subtitle != nil || pill != nil {
                     Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary).offset(x: hovering && !reduceMotion ? 2 : 0).animation(reduceMotion ? nil : .hover, value: hovering).accessibilityHidden(true)

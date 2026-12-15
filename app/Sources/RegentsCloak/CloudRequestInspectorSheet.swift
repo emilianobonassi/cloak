@@ -160,7 +160,7 @@ struct SentCloudReceiptSheet: View {
 
                     if let phala = receipt.phala {
                         InspectorCard("Hardware", symbol: "memorychip") {
-                            StatusPill("Verified", .ready).fixedSize()
+                            CalmStatusLabel("Verified", .ready).fixedSize()
                             KeyValueRow("Checked", value: CloakDateFormat.timestamp(phala.proof.passedAt), labelWidth: 86)
                             KeyValueRow("Code", value: phala.proof.commit, monospaced: true, labelWidth: 86)
                             KeyValueRow("Fingerprint", value: phala.proof.tlsKeyPrint, monospaced: true, labelWidth: 86)
@@ -176,7 +176,7 @@ struct SentCloudReceiptSheet: View {
                     if let evidenceNote = receipt.providerEvidenceNote, !evidenceNote.isEmpty {
                         let missing = evidenceNote.localizedCaseInsensitiveContains("none was returned")
                         InspectorCard("Provider Proof", symbol: "doc.badge.ellipsis") {
-                            StatusPill(missing ? "Not returned" : "Received · Not verified", .attention).fixedSize()
+                            CalmStatusLabel(missing ? "Not returned" : "Received · Not verified", .attention).fixedSize()
                             Text(verbatim: evidenceNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -207,9 +207,9 @@ struct SentCloudReceiptSheet: View {
                     if let sig = receipt.nearSignature {
                         InspectorCard("Signature", symbol: sig.isVerified ? "checkmark.seal.fill" : "exclamationmark.circle") {
                             switch (sig.isVerified, sig.kind) {
-                            case (true, .providerTee?): StatusPill("Model signed", .ready).fixedSize()
-                            case (true, .gateway?): StatusPill("Gateway signed", .ready).fixedSize()
-                            default: StatusPill("Not verified", .off).fixedSize()
+                            case (true, .providerTee?): CalmStatusLabel("Model signed", .ready).fixedSize()
+                            case (true, .gateway?): CalmStatusLabel("Gateway signed", .ready).fixedSize()
+                            default: CalmStatusLabel("Not verified", .off).fixedSize()
                             }
                             Text(sig.tooltipDetail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             if let algo = sig.signingAlgo, !algo.isEmpty { KeyValueRow("Algorithm", value: algo.uppercased(), labelWidth: 86) }

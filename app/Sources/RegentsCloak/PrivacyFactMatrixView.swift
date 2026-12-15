@@ -135,19 +135,17 @@ struct ProviderPrivacyModesView: View {
             Text("Modes & Enforced Properties").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             ForEach(modes) { mode in
                 VStack(alignment: .leading, spacing: 4) {
-                    TMFlowLayout(spacing: 5) {
+                    TMFlowLayout(spacing: 6) {
                         Text(verbatim: mode.label).font(.caption.weight(.medium)).foregroundStyle(mode.runnable ? .primary : .secondary)
-                        if !mode.runnable && mode.enforcedTags.isEmpty && mode.upstreamTags.isEmpty { Text("Off").font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule()) }
-                        ForEach(mode.enforcedTags) { tag in let c = tag.color(for: colorScheme)
-                            HStack(spacing: 4) { Circle().fill(c).frame(width: 6, height: 6); Text(tag.title).font(.caption2.weight(.semibold)) }
-                                .padding(.horizontal, 6).padding(.vertical, 2).background(c.opacity(0.16), in: Capsule()).tip(tag.summary)
+                        if !mode.runnable && mode.enforcedTags.isEmpty && mode.upstreamTags.isEmpty { CalmStatusLabel("Off", .off, truncatable: false, sep: true) }
+                        ForEach(mode.enforcedTags) { tag in
+                            HStack(spacing: 4) { Text("·").foregroundStyle(.tertiary).accessibilityHidden(true); Circle().fill(tag.color(for: colorScheme)).frame(width: 6, height: 6); Text(tag.title).font(.caption.weight(.medium)).foregroundStyle(.secondary) }.tip(tag.summary)
                         }
-                        ForEach(mode.upstreamTags) { tag in let c = tag.color(for: colorScheme)
-                            Text("\(tag.title) · Upstream").font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 2)
-                                .overlay(Capsule().strokeBorder(c.opacity(0.55), style: StrokeStyle(lineWidth: 0.9, dash: [3, 2])))
+                        ForEach(mode.upstreamTags) { tag in
+                            HStack(spacing: 4) { Text("·").foregroundStyle(.tertiary).accessibilityHidden(true); Circle().stroke(tag.color(for: colorScheme), lineWidth: 1.2).frame(width: 6, height: 6); Text("\(tag.title) (Upstream)").font(.caption).foregroundStyle(.secondary) }
                                 .tip("Supported upstream by the provider, but not yet verified or enforced by Cloak (never satisfies filters).")
                         }
-                        if let badge = mode.nonPrivacyBadge { Text(verbatim: badge).font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 6).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule()) }
+                        if let badge = mode.nonPrivacyBadge { CalmStatusLabel(badge, .off, truncatable: false, sep: true) }
                     }
                     if let caveat = mode.caveat { Text(verbatim: caveat).font(.caption2).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true) }
                 }

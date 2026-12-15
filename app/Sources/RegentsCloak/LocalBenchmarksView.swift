@@ -168,10 +168,10 @@ struct LocalBenchmarksView: View {
     private var hardwareSection: some View {
         Section("This Mac") {
             LabeledContent("Hardware") {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Text(verbatim: macHardware.summaryBadge)
                         .fontWeight(.medium)
-                    StatusPill("0 bytes out during benchmark", .ready, symbol: "lock.shield.fill")
+                    CalmStatusLabel("0 bytes out during benchmark", .ready, symbol: "lock.shield.fill", truncatable: false, sep: true)
                 }
             }
             LabeledContent("System") {
@@ -188,7 +188,7 @@ struct LocalBenchmarksView: View {
             }
             LabeledContent("Thermal state") {
                 HStack(spacing: 8) {
-                    StatusPill(thermalPill.0, thermalPill.1)
+                    CalmStatusLabel(thermalPill.0, thermalPill.1, truncatable: false)
                     Spacer(minLength: 0)
                     Button("Public Leaderboard…") {
                         confirmExternalURL = CloakBenchConstants.benchmarksHubURL
@@ -314,13 +314,13 @@ struct LocalBenchmarksView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         if let ttft = progress.liveTTFTMs {
-                            StatusPill("TTFT \(ttft) ms", .working)
+                            CalmStatusLabel("TTFT \(ttft) ms", .working, truncatable: false)
                         }
                         if let tokS = progress.liveTokPerSec {
-                            StatusPill(String(format: "%.1f tok/s", tokS), .ready)
+                            CalmStatusLabel(String(format: "%.1f tok/s", tokS), .ready, truncatable: false, sep: progress.liveTTFTMs != nil)
                         }
                         if let passed = progress.casesPassed {
-                            StatusPill("\(passed)/12 passed", .working)
+                            CalmStatusLabel("\(passed)/12 passed", .working, truncatable: false, sep: progress.liveTTFTMs != nil || progress.liveTokPerSec != nil)
                         }
                     }
                 }
@@ -394,7 +394,7 @@ struct LocalBenchmarksView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        StatusPill("Cloak Signed", .ready, symbol: "checkmark.seal.fill")
+                        CalmStatusLabel("Cloak Signed", .ready, symbol: "checkmark.seal.fill", truncatable: false)
                     }
 
                     if !taskRuns.isEmpty {
@@ -437,7 +437,7 @@ struct LocalBenchmarksView: View {
                     Text(verbatim: item.payload.model.displayName)
                         .font(.callout.weight(.medium))
                     if let adapter = item.payload.model.adapterName {
-                        StatusPill(adapter, .working)
+                        CalmStatusLabel(adapter, .working, sep: true)
                     }
                 }
                 Text(verbatim: "\(item.payload.runtime.setupLabel) · \(item.payload.suite.usedFor) · \(String(format: "%.1f GB RAM", item.payload.metrics.peakRamGB))")
@@ -473,12 +473,8 @@ struct LocalBenchmarksView: View {
                                 HStack(spacing: 6) {
                                     Text(verbatim: item.payload.model.displayName)
                                         .font(.headline)
-                                    StatusPill(item.payload.suite.id, .off)
-                                    if item.submission != nil {
-                                        StatusPill("Published", .ready, symbol: "globe")
-                                    } else {
-                                        StatusPill("Local Only", .ready, symbol: "checkmark.seal")
-                                    }
+                                    CalmStatusLabel(item.payload.suite.id, .off, sep: true)
+                                    CalmStatusLabel(item.submission != nil ? "Published" : "Local Only", .ready, symbol: item.submission != nil ? "globe" : "checkmark.seal", sep: true)
                                 }
                                 Text(verbatim: "\(item.payload.runtime.setupLabel) · \(item.payload.recordedAt) · SHA \(item.envelope.payloadSHA256.prefix(12))…")
                                     .font(.caption.monospaced())
@@ -821,7 +817,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                StatusPill("POST /api/v1/cloak/benchmarks", .working, symbol: "arrow.up.doc")
+                CalmStatusLabel("POST /api/v1/cloak/benchmarks", .working, symbol: "arrow.up.doc", truncatable: false)
             }
             .padding(16)
 
@@ -995,7 +991,7 @@ struct BenchmarkSubmissionPreviewSheet: View {
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.green)
                 Spacer()
-                StatusPill(sub.evidenceTier == "cloak_signed" ? "Cloak Signed" : sub.evidenceTier, .ready)
+                CalmStatusLabel(sub.evidenceTier == "cloak_signed" ? "Cloak Signed" : sub.evidenceTier, .ready, truncatable: false)
             }
             Text(verbatim: sub.permalink)
                 .font(.caption.monospaced())

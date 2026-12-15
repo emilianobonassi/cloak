@@ -127,7 +127,7 @@ struct WalletRecoverySheet: View {
                             let titleView = Text(entry.kind.title).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
                             let trailingView = HStack(spacing: 6) {
                                 CopyButton("Copy \(entry.kind.title) address", side: 20, text: entry.address)
-                                StatusPill(st.label, st.tone).fixedSize()
+                                CalmStatusLabel(st.label, st.tone, truncatable: false)
                             }
                             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 6, trailingWrap: .trailing) { titleView } trailing: { trailingView }
                             Text(entry.address).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)

@@ -51,7 +51,7 @@ struct LocalMemoryEditor: View {
                 if cachedHermesAvailability ?? store.hasHermesMemories { Button("Import Hermes", action: importHermes).controlSize(.small) }
                 Button("Open Folder", action: openMemoryFolder).controlSize(.small)
                 Spacer()
-                if let status = draft.status { StatusPill(status.text, status.tone) }
+                if let status = draft.status { CalmStatusLabel(status.text, status.tone, truncatable: false) }
             }
         }
     }

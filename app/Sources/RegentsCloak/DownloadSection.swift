@@ -86,15 +86,15 @@ struct RuntimePackStatusPill: View {
     var verifiedLabel = false
     var body: some View {
         switch state {
-        case .bundled: StatusPill(verifiedLabel ? "Verified" : "Bundled", .ready)
-        case .installed: StatusPill(verifiedLabel ? "Verified" : "Installed", .ready)
-        case .stalePin: StatusPill(isOptionalTorPack ? "Optional update" : "Update available", isOptionalTorPack ? .off : .attention)
-        case .notInstalled: StatusPill("Not installed", .off)
-        case .startingTor: StatusPill("Starting Tor", .working)
-        case .downloading: StatusPill(viaTor ? "Downloading over Tor" : "Downloading", .working)
-        case .extracting: StatusPill(verifiedLabel ? "Verifying SHA-256" : "Checking", .working)
-        case .waitingForTor: StatusPill(isOptionalTorPack ? "Waiting for Tor · Optional" : "Waiting for Tor", .off)
-        case .failed: StatusPill("Failed", .attention)
+        case .bundled: CalmStatusLabel(verifiedLabel ? "Verified" : "Bundled", .ready, truncatable: false)
+        case .installed: CalmStatusLabel(verifiedLabel ? "Verified" : "Installed", .ready, truncatable: false)
+        case .stalePin: CalmStatusLabel(isOptionalTorPack ? "Optional update" : "Update available", isOptionalTorPack ? .off : .attention, truncatable: false)
+        case .notInstalled: CalmStatusLabel("Not installed", .off, truncatable: false)
+        case .startingTor: CalmStatusLabel("Starting Tor", .working, truncatable: false)
+        case .downloading: CalmStatusLabel(viaTor ? "Downloading over Tor" : "Downloading", .working, truncatable: false)
+        case .extracting: CalmStatusLabel(verifiedLabel ? "Verifying SHA-256" : "Checking", .working, truncatable: false)
+        case .waitingForTor: CalmStatusLabel(isOptionalTorPack ? "Waiting for Tor · Optional" : "Waiting for Tor", .off, truncatable: false)
+        case .failed: CalmStatusLabel("Failed", .attention, truncatable: false)
         }
     }
 }
@@ -178,7 +178,7 @@ struct DownloadSection: View {
                     ProgressView(value: Double(download.done), total: Double(max(download.total, 1)))
                         .accessibilityLabel("Download").accessibilityValue(Self.progress(download))
                     HStack {
-                        StatusPill(Self.status(download.state), Self.tone(download.state))
+                        CalmStatusLabel(Self.status(download.state), Self.tone(download.state))
                         Spacer()
                         Text(Self.progress(download)).monospacedDigit().contentTransition(.numericText())
                             .animation(reduceMotion ? nil : Motion.settle, value: Self.progress(download)).accessibilityHidden(true)

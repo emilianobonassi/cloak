@@ -50,7 +50,6 @@ struct LocalWorkspaceView: View {
 
     @State private var profileSummary = PortableAIProfile(); @State private var snapshotCount = 0; @State private var inboxPendingCount = 0
     @State private var appleFMStatus: AppleFoundationStatus = .unavailable("Checking availability…"); @State private var appleFMCheckedAt: Date?
-    @Namespace private var subPageNS; @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var activePage: Page { selection.page ?? .models }; private var activePillar: Pillar { activePage.pillar }
     private func openModelsFromCurrentPage() {
         let origin = activePage
@@ -65,18 +64,11 @@ struct LocalWorkspaceView: View {
             })
             let tabs = activePillar.subPages
             if tabs.count > 1 {
-                HStack(spacing: 6) {
-                    ForEach(tabs) { tab in
-                        let selected = activePage == tab
-                        Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection.page = tab } } label: {
-                            Text(tab.rawValue).font(.caption.weight(selected ? .semibold : .medium)).padding(.horizontal, 10).padding(.vertical, 4)
-                                .background {
-                                    if selected { Capsule().fill(Color.accentColor.opacity(0.16)).overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 0.75)).matchedGeometryEffect(id: "localSubPageActive", in: subPageNS) }
-                                    else { Capsule().fill(Color.primary.opacity(0.045)) }
-                                }.foregroundStyle(selected ? Color.accentColor : .secondary)
-                        }.buttonStyle(.tactile(Capsule(), pressScale: 0.97, hoverOpacity: 0.08, suppressHover: selected)).accessibilityAddTraits(selected ? .isSelected : [])
+                HStack(spacing: 8) {
+                    AdaptiveSegmentedPicker(title: activePillar.rawValue, selection: Binding(get: { activePage }, set: { selection.page = $0 }), fixedSegmented: true) {
+                        ForEach(tabs) { Text($0.rawValue).tag($0) }
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }.padding(.horizontal, 16).padding(.vertical, 7)
                 Divider()
             }
@@ -144,15 +136,15 @@ struct LocalWorkspaceView: View {
                     LabeledContent("Selected model", value: download.model.label)
                     LabeledContent("Model files") {
                         switch download.state {
-                        case .installed: StatusPill("Downloaded", .ready); case .downloading: StatusPill("Downloading", .working)
-                        case .waitingForNetwork: StatusPill("Waiting", .attention); case .retrying: StatusPill("Retrying", .working); case .stopped: StatusPill("Download needed", .attention)
+                        case .installed: CalmStatusLabel("Downloaded", .ready); case .downloading: CalmStatusLabel("Downloading", .working)
+                        case .waitingForNetwork: CalmStatusLabel("Waiting", .attention); case .retrying: CalmStatusLabel("Retrying", .working); case .stopped: CalmStatusLabel("Download needed", .attention)
                         }
                     }
                 } else { LabeledContent("Selected model", value: "None") }
                 Button("Manage models…") { selection.page = .models }
             }
             Section("Apple Intelligence") {
-                LabeledContent("On-device Foundation Models") { StatusPill(appleFMStatus.pillLabel, appleFMTone) }
+                LabeledContent("On-device Foundation Models") { CalmStatusLabel(appleFMStatus.pillLabel, appleFMTone) }
                 Toggle("Use Apple Foundation Models for Local Files, Profile & Recipes", isOn: Binding(get: { chat.settings.localUseAppleFoundationModels }, set: { chat.settings.localUseAppleFoundationModels = $0 }))
                 Text(appleFMStatus.explanation).font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
@@ -162,12 +154,12 @@ struct LocalWorkspaceView: View {
                 }
             }
             Section("Personal intelligence") {
-                LabeledContent("Portable AI Profile") { HStack(spacing: 6) { Text("\(profileSummary.approvedCount) approved").monospacedDigit(); if profileSummary.pendingCount > 0 { StatusPill("\(profileSummary.pendingCount) to review", .attention) } } }
+                LabeledContent("Portable AI Profile") { HStack(spacing: 6) { Text("\(profileSummary.approvedCount) approved").monospacedDigit(); if profileSummary.pendingCount > 0 { CalmStatusLabel("\(profileSummary.pendingCount) to review", .attention, sep: true) } } }
                 LabeledContent("Saved projects", value: chat.settings.projectProfiles.count.formatted())
                 if let project = chat.settings.activeProjectProfile { LabeledContent("Active project", value: project.name) }
                 LabeledContent("Version snapshots", value: snapshotCount.formatted())
-                LabeledContent("Private Inbox") { StatusPill(inboxPendingCount == 0 ? "Clear" : "\(inboxPendingCount) to triage", inboxPendingCount == 0 ? .ready : .attention) }
-                LabeledContent("Agent permissions") { let c = chat.settings.doorPaused ? 0 : door.liveActiveGrants.count; StatusPill(c == 0 ? "None active" : "\(c) active", c == 0 ? .off : .ready) }
+                LabeledContent("Private Inbox") { CalmStatusLabel(inboxPendingCount == 0 ? "Clear" : "\(inboxPendingCount) to triage", inboxPendingCount == 0 ? .ready : .attention) }
+                LabeledContent("Agent permissions") { let c = chat.settings.doorPaused ? 0 : door.liveActiveGrants.count; CalmStatusLabel(c == 0 ? "None active" : "\(c) active", c == 0 ? .off : .ready) }
                 HStack(spacing: 8) { Button("Private Inbox") { selection.page = .inbox }; Button("AI Profile") { selection.page = .aiProfile }; Button("Permissions") { AppDelegate.current?.showPermissions() }; Button("Activity") { AppDelegate.current?.showActivityDashboard() } }
             }
             Section("Documents & recipes") {

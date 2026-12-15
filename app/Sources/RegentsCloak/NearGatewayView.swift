@@ -10,7 +10,6 @@ enum NearGatewayTab: String, CaseIterable, Identifiable {
 
 struct NearGatewayTabBar: View {
     @Binding var selection: NearGatewayTab; let chat: Chat; let showNearSettings: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var answeredNearChats: [Conversation] { chat.conversations.filter { $0.isNear && !chat.unsaved.contains($0.id) && !NearTraceExporter.eligibleTurns(in: $0).isEmpty } }
     private var tracesBadgeCount: Int { let c = chat.nearMode.traces.exportedCount; return c > 0 ? c : answeredNearChats.count }
     private var verificationColor: Color? {
@@ -24,39 +23,20 @@ struct NearGatewayTabBar: View {
         return nil
     }
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(NearGatewayTab.allCases) { tab in
-                NearGatewayTabItem(tab: tab, selected: selection == tab, dotColor: tab == .chat ? verificationColor : nil,
-                    badgeCount: tab == .traces ? tracesBadgeCount : 0, badgeHighlighted: tab == .traces && chat.nearMode.traces.exportedCount > 0) {
-                    withAnimation(reduceMotion ? nil : Motion.quick) { selection = tab }
+        HStack(spacing: 8) {
+            AdaptiveSegmentedPicker(title: "NEAR Gateway", selection: $selection, fixedSegmented: true) {
+                ForEach(NearGatewayTab.allCases) { tab in
+                    Text(tab == .traces && tracesBadgeCount > 0 ? "\(tab.title) (\(tracesBadgeCount.formatted()))" : tab.title).tag(tab)
                 }
+            }
+            if let dotColor = verificationColor {
+                Circle().fill(dotColor).frame(width: 7, height: 7).accessibilityHidden(true)
             }
             Spacer(minLength: 8)
             if chat.nearMode.hasKey == false {
                 Button(action: showNearSettings) { Label("Add NEAR Key", systemImage: "key").font(.caption.weight(.medium)) }.buttonStyle(.cloakPush).controlSize(.small)
             }
-        }.padding(.horizontal, 16).padding(.top, 4).background(Color(nsColor: .windowBackgroundColor)).onAppear { chat.nearMode.traces.refreshAsync() }
-    }
-}
-
-private struct NearGatewayTabItem: View {
-    let tab: NearGatewayTab; let selected: Bool; let dotColor: Color?; let badgeCount: Int; let badgeHighlighted: Bool; let action: () -> Void
-    @State private var hovering = false
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(tab.title).font(.callout.weight(selected ? .semibold : .regular)).foregroundStyle(selected ? .primary : .secondary)
-                    if let dotColor { Circle().fill(dotColor).frame(width: 7, height: 7).accessibilityHidden(true) }
-                    if badgeCount > 0 {
-                        Text(badgeCount.formatted()).font(.caption2.weight(.semibold)).monospacedDigit().foregroundStyle(badgeHighlighted ? Color.accentColor : .secondary)
-                            .padding(.horizontal, 6).padding(.vertical, 1).background(badgeHighlighted ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.08), in: Capsule())
-                    }
-                }.padding(.horizontal, 12).padding(.top, 6)
-                Rectangle().fill(selected ? Color.accentColor : .clear).frame(height: 2).clipShape(Capsule())
-            }
-            .background(hovering && !selected ? Color.primary.opacity(0.04) : .clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous)).contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovering = $0 }.accessibilityAddTraits(selected ? .isSelected : [])
+        }.padding(.horizontal, 16).padding(.vertical, 7).background(Color(nsColor: .windowBackgroundColor)).onAppear { chat.nearMode.traces.refreshAsync() }
     }
 }
 
@@ -274,7 +254,7 @@ private struct TraceChatRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(displayTitle).font(.callout.weight(.medium)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail).help(displayTitle)
-                    if exported != nil { StatusPill(hasNewTurns ? "Updated" : "Exported", hasNewTurns ? .attention : .ready).fixedSize().layoutPriority(1) }
+                    if exported != nil { CalmStatusLabel(hasNewTurns ? "Updated" : "Exported", hasNewTurns ? .attention : .ready, truncatable: false, sep: true).layoutPriority(1) }
                 }
                 Text(metadataText).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
@@ -347,19 +327,19 @@ struct NearGatewayInsightsView: View {
                 }.font(.callout).monospacedDigit()
                 if checking {
                     HStack(spacing: 6) {
-                        StatusPill("Checking", .working)
+                        CalmStatusLabel("Checking", .working, truncatable: false)
                         if let p = mode.proof {
-                            Text("Last verified \(p.passedAt.formatted(.relative(presentation: .named)))").font(.caption).foregroundStyle(.secondary)
+                            Text("· Last verified \(p.passedAt.formatted(.relative(presentation: .named)))").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 } else if let p = mode.proof {
                     let conn = p.tlsSummary.map { " Connection: \($0) (\(p.isHybridPostQuantumTLS ? "hybrid post-quantum" : "classical ECC"))\(p.tlsCipherSuite.map { " · \($0)" } ?? "")." } ?? ""
                     HStack(spacing: 6) {
-                        StatusPill("Verified", .ready)
-                        Text("\(p.modelServers == 1 ? "1 server" : "\(p.modelServers) servers"), \(p.gpus == 1 ? "1 GPU" : "\(p.gpus) GPUs") · checked \(p.passedAt.formatted(.relative(presentation: .named)))\(p.isHybridPostQuantumTLS ? " · post-quantum" : "")").font(.caption).foregroundStyle(.secondary)
+                        CalmStatusLabel("Verified", .ready, truncatable: false)
+                        Text("· \(p.modelServers == 1 ? "1 server" : "\(p.modelServers) servers"), \(p.gpus == 1 ? "1 GPU" : "\(p.gpus) GPUs") · checked \(p.passedAt.formatted(.relative(presentation: .named)))\(p.isHybridPostQuantumTLS ? " · post-quantum" : "")").font(.caption).foregroundStyle(.secondary)
                         InfoButton("Hardware", note: "Intel TDX and NVIDIA GPU enclaves (TEEs) verified.\(conn)")
                     }
-                } else if let stop = mode.checkStop { HStack(spacing: 6) { StatusPill("Stopped", .attention); Text(stop.title).font(.caption).foregroundStyle(.secondary) } }
+                } else if let stop = mode.checkStop { HStack(spacing: 6) { CalmStatusLabel("Stopped", .attention, truncatable: false); Text("· \(stop.title)").font(.caption).foregroundStyle(.secondary) } }
                 else {
                     let freshness = switch chat.settings.proofFreshness {
                     case .everyMessage: "Checked before every message."
@@ -369,7 +349,7 @@ struct NearGatewayInsightsView: View {
                     if mode.route == nil && chat.settings.nearTor {
                         InlineStartTorBanner(message: "Start Tor to check hardware over Tor, or turn off Tor for NEAR in Settings.", settings: chat.settings)
                     } else {
-                        HStack(spacing: 6) { StatusPill("Not checked", .off); Text(mode.route == nil ? "Start Tor to check over Tor, or turn off Tor for NEAR in Settings." : freshness).font(.caption).foregroundStyle(.secondary) }
+                        HStack(spacing: 6) { CalmStatusLabel("Not checked", .off, truncatable: false); Text("· \(mode.route == nil ? "Start Tor to check over Tor, or turn off Tor for NEAR in Settings." : freshness)").font(.caption).foregroundStyle(.secondary) }
                     }
                 }
             }

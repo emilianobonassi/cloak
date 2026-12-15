@@ -168,7 +168,7 @@ struct LocalModelStudioSection: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 5) {
                                     Text(verbatim: hit.repoId).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).tip(hit.repoId)
-                                    if hit.gated { StatusPill("Gated", .attention).fixedSize() }
+                                    if hit.gated { CalmStatusLabel("Gated", .attention, truncatable: false, sep: true) }
                                 }
                                 Text("\(hit.downloads.formatted()) \(hit.downloads == 1 ? "download" : "downloads") · \(hit.likes.formatted()) \(hit.likes == 1 ? "like" : "likes")").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
                             }
@@ -288,8 +288,8 @@ struct LocalModelStudioSection: View {
                     if let url = URL(string: insp.browserUrl) { Link("Open HF", destination: url).font(.caption).fixedSize() }
                 }
                 TMFlowLayout(spacing: 6) {
-                    verdictPill(insp.compatibility).fixedSize()
-                    if !insp.commitSha.isEmpty { Text(verbatim: "commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
+                    verdictLabel(insp.compatibility)
+                    if !insp.commitSha.isEmpty { Text(verbatim: "· commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
                 }
             }
             if let notice = insp.gatedNotice {
@@ -305,7 +305,7 @@ struct LocalModelStudioSection: View {
                 if let best = bestRank {
                     VStack(alignment: .leading, spacing: 4) {
                         TMFlowLayout(spacing: 6) {
-                            StatusPill(best.badge, .ready).fixedSize()
+                            CalmStatusLabel(best.badge, .ready, truncatable: false)
                             if best.candidateId != currentID {
                                 Button("Pick \(best.quantLabel)") { selectedCandidateID = best.candidateId; inspectHFRepo(preferredFile: best.candidateId) }
                                     .controlSize(.mini).buttonStyle(.bordered).fixedSize()
@@ -366,11 +366,11 @@ struct LocalModelStudioSection: View {
                     .controlSize(.mini).buttonStyle(.borderless).fixedSize().help("Remove pinned configuration")
             }
             TMFlowLayout(spacing: 6) {
-                verdictPill(art.compatibility).fixedSize()
+                verdictLabel(art.compatibility)
                 if let encBadge = art.tensorEncoding?.displayBadge {
-                    StatusPill(encBadge, .off).fixedSize()
+                    CalmStatusLabel(encBadge, .off, truncatable: false, sep: true)
                 }
-                if isActive { StatusPill("Active for Connected Apps", .ready).fixedSize() }
+                if isActive { CalmStatusLabel("Active for Connected Apps", .ready, truncatable: false, sep: true) }
                 if !isActive {
                     Button("Set Active") { setActivePin(art.artifactId) }.controlSize(.mini).fixedSize()
                         .accessibilityLabel("Set Active, \(pinLabel)")
@@ -403,9 +403,9 @@ struct LocalModelStudioSection: View {
         return raw
     }
 
-    private func verdictPill(_ verdict: CompatibilityVerdictDTO) -> StatusPill {
+    private func verdictLabel(_ verdict: CompatibilityVerdictDTO) -> CalmStatusLabel {
         let tone: Tone = switch verdict.status { case "supported": .ready; case "experimental", "metadataIncomplete": .attention; default: .off }
-        return StatusPill(verdict.label, tone)
+        return CalmStatusLabel(verdict.label, tone, truncatable: false)
     }
     @discardableResult
     private func runStudioTask<T: Sendable>(
@@ -511,12 +511,12 @@ struct LocalModelStudioSection: View {
                     if let url = URL(string: insp.browserUrl) { Link("Open HF", destination: url).font(.caption).fixedSize() }
                 }
                 TMFlowLayout(spacing: 6) {
-                    verdictPill(insp.compatibility).fixedSize()
-                    StatusPill("MLX Snapshot", .off).fixedSize()
+                    verdictLabel(insp.compatibility)
+                    CalmStatusLabel("MLX Snapshot", .off, truncatable: false, sep: true)
                     if let encBadge = insp.artifact?.tensorEncoding?.displayBadge {
-                        StatusPill(encBadge, .off).fixedSize()
+                        CalmStatusLabel(encBadge, .off, truncatable: false, sep: true)
                     }
-                    if !insp.commitSha.isEmpty { Text(verbatim: "commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
+                    if !insp.commitSha.isEmpty { Text(verbatim: "· commit \(insp.commitSha.prefix(10))").font(.caption2.monospaced()).foregroundStyle(.secondary).fixedSize() }
                 }
             }
             if let notice = insp.gatedNotice { Text(verbatim: notice).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
@@ -544,7 +544,7 @@ struct LocalModelStudioSection: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .top, spacing: 6) {
                 Text(verbatim: r.summary).font(.caption.weight(.semibold)).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                StatusPill(r.readyOffline ? "Ready Offline" : "Action Needed", r.readyOffline ? .ready : .attention).fixedSize()
+                CalmStatusLabel(r.readyOffline ? "Ready Offline" : "Action Needed", r.readyOffline ? .ready : .attention, truncatable: false)
             }
             ForEach(r.items) { item in
                 Label { Text(verbatim: "\(item.label): \(item.detail)") } icon: { Image(systemName: item.ready ? "checkmark.circle.fill" : "exclamationmark.circle") }

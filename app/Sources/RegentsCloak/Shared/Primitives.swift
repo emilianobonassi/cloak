@@ -262,7 +262,7 @@ struct ProofBadgeRow<Trailing: View>: View {
     var body: some View {
         LabeledContent(label) {
             HStack(spacing: 6) {
-                if let badge { StatusPill(badge.text, badge.tone).fixedSize() }
+                if let badge { CalmStatusLabel(badge.text, badge.tone).fixedSize() }
                 if let detail { Text(detail).font(monospacedDetail ? .system(.caption, design: .monospaced) : .caption).foregroundStyle(monospacedDetail ? .primary : .secondary).lineLimit(monospacedDetail ? 1 : 2).truncationMode(.middle).textSelection(.enabled).help(detail) }
                 if let copyValue { CopyButton(copyTitle, side: 22, text: copyValue) }; trailing()
             }
@@ -419,7 +419,7 @@ struct CopyableMonoRow: View {
     var body: some View {
         LabeledContent(label) {
             HStack(spacing: 4) {
-                if let pill { StatusPill(pill.0, pill.1).fixedSize() }
+                if let pill { CalmStatusLabel(pill.0, pill.1).fixedSize() }
                 Text(display ?? value).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle).frame(maxWidth: maxWidth, alignment: .trailing).help(tooltip ?? value)
                 CopyButton(copyTitle, side: buttonSide, text: value).overhanging()
             }
@@ -495,7 +495,7 @@ struct LocalOnlyDisabledPane: View {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: profile.symbol).font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 6) {
-                        TMFlowLayout(spacing: 8) { Text(title).font(.headline); if showOffPill { StatusPill("Off", .off).fixedSize() } }
+                        TMFlowLayout(spacing: 8) { Text(title).font(.headline); if showOffPill { CalmStatusLabel("Off", .off).fixedSize() } }
                         Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let showGeneral {
                             let btn = Button("Open Connections…", action: showGeneral).buttonStyle(.cloakProminent).controlSize(.small)

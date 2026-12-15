@@ -253,8 +253,8 @@ struct PrivateCloudPane: View {
             Row("Check", note: phala.proof.map { "Code \($0.commit)" } ?? "Checks Phala's gateway hardware and public code now.") {
                 HStack(spacing: 6) {
                     if phala.checking { ProgressView().controlSize(.small).accessibilityLabel("Checking") }
-                    else if phala.proof != nil { StatusPill("Verified", .ready) }
-                    else if phala.checkStop != nil { StatusPill("Failed", .attention) }
+                    else if phala.proof != nil { CalmStatusLabel("Verified", .ready, truncatable: false) }
+                    else if phala.checkStop != nil { CalmStatusLabel("Failed", .attention, truncatable: false) }
                     Button("Check") { Task { await phala.check() } }.controlSize(.small).fixedSize().disabled(phala.checking || phala.route == nil)
                 }
             }
@@ -646,7 +646,7 @@ private struct CloudAPIKeyRow: View {
             } else if readFailed {
                 HStack(spacing: 6) {
                     if ops.inlineLabel { Text(verbatim: "\(ops.label) API Key").lineLimit(1); Spacer(minLength: 8) }
-                    StatusPill("Couldn't check", .attention).fixedSize()
+                    CalmStatusLabel("Couldn't check", .attention, truncatable: false)
                     SymbolButton("Try Again", symbol: "arrow.clockwise") { Task { await loadStatus() } }.overhanging()
                 }
             } else if hasKey && !replacing && draft.isEmpty {
@@ -654,10 +654,12 @@ private struct CloudAPIKeyRow: View {
                     if ops.inlineLabel {
                         Text(verbatim: "\(ops.label) API Key").lineLimit(1)
                     }
-                    StatusPill(
+                    CalmStatusLabel(
                         ops.chutesE2EE ? "E2EE unavailable" : "Saved",
-                        ops.chutesE2EE ? .attention : .ready
-                    ).fixedSize()
+                        ops.chutesE2EE ? .attention : .ready,
+                        truncatable: false,
+                        sep: ops.inlineLabel
+                    )
                 }
                 let actionRow = HStack(spacing: 8) {
                     if ops.route != nil {

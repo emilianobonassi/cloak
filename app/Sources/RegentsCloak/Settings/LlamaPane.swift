@@ -407,7 +407,7 @@ struct LlamaPane: View {
                             if let matching, matching.fits {
                                 if matching.state == .installed {
                                     if case .mismatch = matching.verification {
-                                        StatusPill("Repair below", .blocked)
+                                        CalmStatusLabel("Repair below", .blocked)
                                     } else {
                                         if isSelected {
                                             Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityLabel("Installed and selected")
@@ -422,7 +422,7 @@ struct LlamaPane: View {
                                             .tip(requirement ?? "Open Local Chat with \(rec.name).")
                                     }
                                 } else if matching.isUnderWay {
-                                    StatusPill(matching.stateWord.text, matching.stateWord.tone)
+                                    CalmStatusLabel(matching.stateWord.text, matching.stateWord.tone)
                                 } else {
                                     Button(matching.hasTransfer ? matching.resumeTitle : "Install") {
                                         guardDownload(label: matching.model.label, anchor: .recommended) {
@@ -450,7 +450,7 @@ struct LlamaPane: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text(quant.title).fontWeight(isTopPick ? .semibold : .regular)
-                            if fits && isTopPick { StatusPill("Best fit", .ready) } else if !fits { StatusPill("Needs \(quant.minRAMGiB) GB", .off) }
+                            if fits && isTopPick { CalmStatusLabel("Best fit", .ready) } else if !fits { CalmStatusLabel("Needs \(quant.minRAMGiB) GB", .off) }
                         }
                         Text("\(quant.engine) · \(String(format: "%.1f", quant.sizeGB)) GB · \(quant.highlight)").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
@@ -475,11 +475,11 @@ struct LlamaPane: View {
                         Text(verbatim: ext.displayName).fontWeight(.medium).lineLimit(2).truncationMode(.middle).tip(ext.modelID)
                         Text(verbatim: ext.serverName).font(.caption).foregroundStyle(.secondary)
                     }
-                    Spacer(); StatusPill("Not running", .attention).fixedSize()
+                    Spacer(); CalmStatusLabel("Not running", .attention).fixedSize()
                 }.tip(ext.baseURL.absoluteString)
             }
             if scanningServers && discovered.isEmpty {
-                HStack(spacing: 8) { StatusPill("Scanning", .working); Text("Looking for server apps on this Mac…").font(.callout).foregroundStyle(.secondary) }.frame(minHeight: 26, alignment: .leading)
+                HStack(spacing: 8) { CalmStatusLabel("Scanning", .working); Text("Looking for server apps on this Mac…").font(.callout).foregroundStyle(.secondary) }.frame(minHeight: 26, alignment: .leading)
             } else if discovered.isEmpty {
                 HStack(spacing: 4) {
                     Text("No server apps running on this Mac.").font(.callout).foregroundStyle(.secondary)
@@ -502,7 +502,7 @@ struct LlamaPane: View {
                                 TMFlowLayout(spacing: 5) {
                                     Text(verbatim: serverTitle).font(.caption).foregroundStyle(.secondary).fixedSize()
                                     if let health = model.healthStatus?.lowercased(), health.contains("warm") || health.contains("load") {
-                                        StatusPill(health.contains("load") ? "Loading…" : "Warming…", .attention).fixedSize()
+                                        CalmStatusLabel(health.contains("load") ? "Loading…" : "Warming…", .attention).fixedSize()
                                     }
                                     // Always render security/trust/caveat badges first and never hide behind overflow.
                                     ForEach(model.caveatBadges, id: \.self) { caveat in
@@ -590,7 +590,7 @@ struct LlamaPane: View {
                             HStack(spacing: 6) {
                                 Text(rec.name).font(.callout.weight(.medium))
                                 Self.statusPill(rec.status)
-                                if !fits { StatusPill("Needs \(rec.minMacRAMGiB) GB", .off) }
+                                if !fits { CalmStatusLabel("Needs \(rec.minMacRAMGiB) GB", .off) }
                                 else if let bwNote = rec.bandwidthNote(chipTier: chipTier) { Text(bwNote).font(.caption2).foregroundStyle(.secondary) }
                             }
                             Text("\(rec.role.title) · \(rec.resourceSummary) · \(rec.engine)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
@@ -939,9 +939,9 @@ struct LlamaPane: View {
             }
         }
     }
-    private static func statusPill(_ status: TestedModelRecord.QualificationStatus) -> StatusPill {
+    private static func statusPill(_ status: TestedModelRecord.QualificationStatus) -> CalmStatusLabel {
         let tone: Tone = switch status { case .verifiedDefault, .verifiedAlternative: .ready; case .evaluationCandidate: .off; case .experimentalEngine: .attention }
-        return StatusPill(status.badge, tone)
+        return CalmStatusLabel(status.badge, tone)
     }
     private func addCustomLoopbackEndpoint() {
         let raw = customEndpointDraft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1537,7 +1537,7 @@ struct ModelSharingSection: View {
                 if !match.fits { Text("This Mac does not meet the model requirements.") }
                 else if match.state != .installed { Text("Install in Local Models to reuse matching files.") }
                 else if settings.externalLocalSelection == nil && settings.answerModel == match.model.name {
-                    StatusPill("Selected for chat", .ready)
+                    CalmStatusLabel("Selected for chat", .ready)
                 } else if verifyingChat == item.id {
                     TMFlowLayout(spacing: 6) {
                         ProgressView("Verifying SHA-256…").controlSize(.small)
@@ -1611,11 +1611,11 @@ struct ModelSharingSection: View {
     @ViewBuilder
     private func orgTrustBadges(isOfficial: Bool?, typosquatOf: String?) -> some View {
         if isOfficial == true {
-            StatusPill("Official Org", .ready).fixedSize()
+            CalmStatusLabel("Official Org", .ready).fixedSize()
                 .help("Published under an official upstream organization allowlisted in OpenFace v0.4.0.")
         }
         if let target = typosquatOf?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
-            StatusPill("Caution: Looks like \(target)", .attention).fixedSize()
+            CalmStatusLabel("Caution: Looks like \(target)", .attention).fixedSize()
                 .help("Organization name closely resembles official org \(target). Verify the publisher before downloading or running.")
         }
     }
@@ -1719,13 +1719,13 @@ struct ModelSharingSection: View {
                 orgTrustBadges(isOfficial: item.isOfficialOrg, typosquatOf: item.typosquatOf)
                 if cleanHealth.isEmpty { Text("Availability unknown").font(.caption2).foregroundStyle(.secondary).fixedSize() }
                 else {
-                    StatusPill(cleanHealth.capitalized, cleanHealth.lowercased() == "endangered" ? .attention : .ready)
+                    CalmStatusLabel(cleanHealth.capitalized, cleanHealth.lowercased() == "endangered" ? .attention : .ready)
                         .fixedSize()
                         .help(endangeredHint ?? "Swarm availability reported by mirror.")
                 }
-                if !item.pickleWarningFiles.isEmpty { StatusPill("Caution: Pickle (\(item.pickleWarningFiles.count.formatted()))", .attention).fixedSize() }
+                if !item.pickleWarningFiles.isEmpty { CalmStatusLabel("Caution: Pickle (\(item.pickleWarningFiles.count.formatted()))", .attention).fixedSize() }
                 if hasPy {
-                    StatusPill("Caution: Python code (\(max(1, pyFiles.count).formatted()))", .attention).fixedSize()
+                    CalmStatusLabel("Caution: Python code (\(max(1, pyFiles.count).formatted()))", .attention).fixedSize()
                         .help(pyFiles.isEmpty ? "Repository includes Python files (trust_remote_code risk)." : pyFiles.prefix(6).joined(separator: "\n"))
                 }
                 Text(verbatim: "License: \(cleanLicense.isEmpty ? "Unspecified (download-only)" : cleanLicense)")
@@ -1760,9 +1760,9 @@ struct ModelSharingSection: View {
         if let st = activeStatus {
             VStack(alignment: .leading, spacing: 6) {
                 TMFlowLayout(spacing: 6) {
-                    StatusPill(st.posture.sandboxEnforced && st.workerBinaryAvailable == true ? "P2P helper available" : "P2P helper unavailable", st.posture.sandboxEnforced && st.workerBinaryAvailable == true ? .ready : .off).fixedSize()
-                    StatusPill("\(st.capabilities.engineName) \(st.capabilities.engineVersion)", .off).fixedSize()
-                    if st.capabilities.hybridV1V2Interop == true { StatusPill("BEP-52 Hybrid v1+v2", .off).fixedSize() }
+                    CalmStatusLabel(st.posture.sandboxEnforced && st.workerBinaryAvailable == true ? "P2P helper available" : "P2P helper unavailable", st.posture.sandboxEnforced && st.workerBinaryAvailable == true ? .ready : .off).fixedSize()
+                    CalmStatusLabel("\(st.capabilities.engineName) \(st.capabilities.engineVersion)", .off).fixedSize()
+                    if st.capabilities.hybridV1V2Interop == true { CalmStatusLabel("BEP-52 Hybrid v1+v2", .off).fixedSize() }
                     if let live = st.liveTransfers, live.contains(where: { Self.stoppablePhases.contains($0.phase) }) {
                         Button(stoppingAll ? "Stopping…" : "Stop All") { stopTransfer(id: nil) }
                             .controlSize(.mini).fixedSize().tint(.red).disabled(stoppingAll)
@@ -1794,9 +1794,9 @@ struct ModelSharingSection: View {
                 Label("Swarm Spotlight & Seeding Campaigns", systemImage: "flame.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tint)
-                StatusPill("OpenFace + Pirate Face", .ready).fixedSize()
+                CalmStatusLabel("OpenFace + Pirate Face", .ready).fixedSize()
                 if posture.effectiveControlPlaneTor {
-                    StatusPill(torSocketAvailable ? "Tor Control Plane" : "Tor Stopped", torSocketAvailable ? .ready : .attention).fixedSize()
+                    CalmStatusLabel(torSocketAvailable ? "Tor Control Plane" : "Tor Stopped", torSocketAvailable ? .ready : .attention).fixedSize()
                 }
             }
             Text("Rescue endangered open-weight models (<3 seeders) or rally live Pirate Face Spotlight swarms toward 100 → 1,000+ seeders. Cloak verifies every SHA-256 inside OS confinement with uploads disabled during download.")
@@ -1867,7 +1867,7 @@ struct ModelSharingSection: View {
                                             .foregroundStyle(.secondary)
                                             .fixedSize()
                                     }
-                                    StatusPill(
+                                    CalmStatusLabel(
                                         sp.openfaceWitnessVerified ? "OpenFace Witnessed" : "Pirate Face · SHA-256",
                                         sp.openfaceWitnessVerified ? .ready : .off
                                     ).fixedSize()
@@ -1967,15 +1967,15 @@ struct ModelSharingSection: View {
                 .textSelection(.enabled)
             TMFlowLayout(spacing: 6) {
                 orgTrustBadges(isOfficial: lookup.isOfficialOrg, typosquatOf: lookup.typosquatOf)
-                StatusPill(
+                CalmStatusLabel(
                     lookup.openfaceWitnessVerified ? "OpenFace Witnessed" : "Pirate Face · SHA-256 Verified",
                     lookup.openfaceWitnessVerified ? .ready : .off
                 ).fixedSize()
                 if !lookup.pickleWarningFiles.isEmpty {
-                    StatusPill("Caution: Pickle (\(lookup.pickleWarningFiles.count.formatted()))", .attention).fixedSize()
+                    CalmStatusLabel("Caution: Pickle (\(lookup.pickleWarningFiles.count.formatted()))", .attention).fixedSize()
                 }
                 if lookup.hasPythonCode {
-                    StatusPill("Caution: Python code (\(max(1, lookup.pythonWarningFiles.count).formatted()))", .attention).fixedSize()
+                    CalmStatusLabel("Caution: Python code (\(max(1, lookup.pythonWarningFiles.count).formatted()))", .attention).fixedSize()
                 }
                 Text(verbatim: "License: \(cleanLic.isEmpty ? "Unspecified (download-only)" : cleanLic)")
                     .font(.caption2)
@@ -2222,7 +2222,7 @@ struct ModelSharingSection: View {
                         }
                         TMFlowLayout(spacing: 6) {
                             Text(friendlyKind(t.kind)).font(.caption2).foregroundStyle(.secondary).fixedSize()
-                            StatusPill(badgeText, badgeTone).fixedSize()
+                            CalmStatusLabel(badgeText, badgeTone).fixedSize()
                             if isStopping {
                                 Button("Stopping…") {}.controlSize(.mini).fixedSize().disabled(true)
                             } else if canStop {
@@ -2386,7 +2386,7 @@ struct ModelSharingSection: View {
                                     .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                                 TMFlowLayout(spacing: 6) {
                                     orgTrustBadges(isOfficial: m.isOfficialOrg, typosquatOf: m.typosquatOf)
-                                    StatusPill(
+                                    CalmStatusLabel(
                                         m.fullMatch ? "Complete (\(m.matchedFiles.count)/\(m.totalFiles))" : "Partial (\(m.matchedFiles.count)/\(m.totalFiles))",
                                         m.fullMatch ? .ready : .off
                                     ).fixedSize()
@@ -2395,7 +2395,7 @@ struct ModelSharingSection: View {
                                         .foregroundStyle(m.seedingEligible ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
                                         .fixedSize()
                                     if m.alreadyInstalled {
-                                        StatusPill("In Cloak Bundles", .ready).fixedSize()
+                                        CalmStatusLabel("In Cloak Bundles", .ready).fixedSize()
                                     } else if m.fullMatch && m.seedingEligible {
                                         Button(ingesting ? "Staging…" : "Stage Local Copy") {
                                             ingestCrossSeedMatch(m)

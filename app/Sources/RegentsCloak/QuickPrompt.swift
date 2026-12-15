@@ -490,11 +490,11 @@ private struct QuickBarView: View {
             if state.route == .local && !state.capabilities.hasLocalModel {
                 HStack(spacing: 8) {
                     if state.capabilities.isDownloadingLocalModel {
-                        ProgressView().controlSize(.mini); Text(state.capabilities.recommendedLocalModelTitle).font(.caption).foregroundStyle(.secondary); StatusPill("Downloading", .working); Spacer(minLength: 4)
+                        ProgressView().controlSize(.mini); Text(state.capabilities.recommendedLocalModelTitle).font(.caption).foregroundStyle(.secondary); CalmStatusLabel("Downloading", .working, sep: true); Spacer(minLength: 4)
                         Button("View Progress", action: onOpenLocalModels).buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(Color.accentColor)
                     } else {
                         Image(systemName: "arrow.down.circle.fill").font(.caption).foregroundStyle(Color.accentColor).accessibilityHidden(true)
-                        Text("Local model").font(.caption).foregroundStyle(.secondary); StatusPill("Not downloaded", .off); Spacer(minLength: 4)
+                        Text("Local model").font(.caption).foregroundStyle(.secondary); CalmStatusLabel("Not downloaded", .off, sep: true); Spacer(minLength: 4)
                         if let cloudProvider = state.capabilities.privateCloudProvider {
                             Button("Use \(cloudProvider)") { onSelectRoute(.privateCloud) }.buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.horizontal, 8).padding(.vertical, 3).background(Color.primary.opacity(0.07), in: Capsule())
                         }

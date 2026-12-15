@@ -176,8 +176,8 @@ struct ExternalPillLink<Leading: View>: View {
     var body: some View {
         Link(destination: url) {
             HStack(spacing: 4) { leading(); Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1); Image(systemName: "arrow.up.right").font(.caption2).foregroundStyle(.tertiary).accessibilityHidden(true) }
-                .fixedSize().padding(.horizontal, 8).padding(.vertical, 4).background(.quaternary.opacity(0.6), in: Capsule()).contentShape(.capsule)
-        }.buttonStyle(.plain).hover(Capsule()).tip(tip)
+                .fixedSize().padding(.horizontal, 6).padding(.vertical, 3).contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }.buttonStyle(.plain).hover(RoundedRectangle(cornerRadius: 6, style: .continuous)).tip(tip)
     }
 }
 

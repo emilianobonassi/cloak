@@ -100,7 +100,7 @@ struct KnowledgeHistorySheet: View {
             }
         } footer: {
             if !statusText.isEmpty {
-                StatusPill(statusTone == .ready ? "Saved" : "Notice", statusTone).fixedSize().layoutPriority(1)
+                CalmStatusLabel(statusTone == .ready ? "Saved" : "Notice", statusTone, truncatable: false).layoutPriority(1)
                 Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(statusText)
             }
             Spacer()
@@ -174,7 +174,7 @@ struct KnowledgeHistorySheet: View {
                                     let summary = p.summaryParts.joined(separator: " · ")
                                     HStack(spacing: 6) {
                                         Text(projectName).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.tail).help(projectName)
-                                        if p.id == snap.activeProjectID { StatusPill("Active", .ready).fixedSize().layoutPriority(1) }
+                                        if p.id == snap.activeProjectID { CalmStatusLabel("Active", .ready, truncatable: false, sep: true).layoutPriority(1) }
                                         Spacer(minLength: 6)
                                         if !summary.isEmpty {
                                             Text(summary).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail).help(summary)

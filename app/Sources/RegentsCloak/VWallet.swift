@@ -421,7 +421,7 @@ private struct Failed: View {
     let payer: Payer; let fault: String
     var body: some View {
         HStack(spacing: 8) {
-            StatusPill("Stopped", .blocked).fixedSize().tip(fault).accessibilityValue(fault); Spacer()
+            CalmStatusLabel("Stopped", .blocked, truncatable: false).tip(fault).accessibilityValue(fault); Spacer()
             if payer.activity != nil { ProgressView().controlSize(.mini) }
             Button(payer.activity != nil ? "Retrying…" : "Try Again") { Task { await payer.retry() } }.fixedSize().disabled(payer.activity != nil)
         }
@@ -490,8 +490,7 @@ private struct ModelSection: View {
                         Text(t.holdLabel).font(.caption.monospacedDigit()).foregroundStyle(sel ? Color.accentColor : .secondary).fixedSize()
                         VStack(alignment: .leading, spacing: 2) {
                             if let badge = t.badge {
-                                Text("\(t.tierLabel) · \(badge)").font(.caption2.weight(.semibold)).padding(.horizontal, 5).padding(.vertical, 1)
-                                    .background(Capsule().fill(sel ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))).foregroundStyle(sel ? Color.accentColor : .primary)
+                                Text("\(t.tierLabel) · \(badge)").font(.caption2.weight(.semibold)).foregroundStyle(sel ? Color.accentColor : .primary)
                             } else { Text(t.tierLabel).font(.caption2.weight(.medium)).foregroundStyle(.secondary) }
                             Text(t.examples).font(.caption).foregroundStyle(sel ? .primary : .secondary).fixedSize(horizontal: false, vertical: true)
                         }.frame(maxWidth: .infinity, alignment: .leading)
@@ -634,10 +633,10 @@ extension Payer.Block {
 }
 
 extension ExpiryNotificationPermission {
-    @MainActor var pill: StatusPill {
+    @MainActor var pill: CalmStatusLabel {
         switch self {
-        case .authorized: StatusPill("On", .ready); case .notDetermined: StatusPill("Off", .attention)
-        case .denied: StatusPill("Blocked", .blocked); case .unavailable: StatusPill("Unavailable", .off)
+        case .authorized: CalmStatusLabel("On", .ready, truncatable: false); case .notDetermined: CalmStatusLabel("Off", .attention, truncatable: false)
+        case .denied: CalmStatusLabel("Blocked", .blocked, truncatable: false); case .unavailable: CalmStatusLabel("Unavailable", .off, truncatable: false)
         }
     }
 }

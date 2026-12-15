@@ -56,7 +56,7 @@ struct RecipesWorkspaceView: View {
                     if working {
                         HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
-                            if let stage = comparisonStage { StatusPill(stage.label, .working) }
+                            if let stage = comparisonStage { CalmStatusLabel(stage.label, .working, truncatable: false) }
                             Button("Cancel") { invalidate() }.keyboardShortcut(.cancelAction)
                         }
                     }
@@ -151,14 +151,14 @@ struct RecipesWorkspaceView: View {
                 let matchedDocs = sources.filter { !$0.hits.isEmpty }.count
                 HStack(spacing: 8) {
                     Text("\(sources.count) indexed \(sources.count == 1 ? "document" : "documents")").font(.headline)
-                    StatusPill("\(matchedDocs) matched", matchedDocs > 0 ? .ready : .off)
+                    CalmStatusLabel("\(matchedDocs) matched", matchedDocs > 0 ? .ready : .off, truncatable: false, sep: true)
                 }
                 if sources.isEmpty { Text("No supported documents were indexed in this folder.").foregroundStyle(.secondary) }
                 ForEach(sources) { source in
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             Text(source.name).font(.callout.weight(.semibold)).textSelection(.enabled)
-                            if !source.hits.isEmpty { StatusPill("\(source.hits.count) \(source.hits.count == 1 ? "clause" : "clauses")", .ready) }
+                            if !source.hits.isEmpty { CalmStatusLabel("\(source.hits.count) \(source.hits.count == 1 ? "clause" : "clauses")", .ready, truncatable: false, sep: true) }
                         }
                         if source.hits.isEmpty {
                             Text(source.hadText ? "No matching clause found in the indexed text." : "No readable passages. Review the original.")
@@ -234,7 +234,7 @@ struct RecipesWorkspaceView: View {
                         set: { if $0 { selectedJobs.insert(job) } else { selectedJobs.remove(job) }; checks[job] = nil }
                     )).disabled(working)
                     if let outcome = checks[job] {
-                        HStack(spacing: 8) { StatusPill(outcome.label, outcome.tone); Text(outcome.detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }.padding(.leading, 22)
+                        HStack(spacing: 8) { CalmStatusLabel(outcome.label, outcome.tone, truncatable: false); Text(outcome.detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }.padding(.leading, 22)
                     }
                 }
             }

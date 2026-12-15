@@ -59,7 +59,7 @@ struct SurplusFundsSections: View {
                         if let privacy { CloudModelPrivacyPill(badge: privacy, compact: true) }
                     }
                 }
-                if let count = surplus.models?.count, count > 0 { StatusPill("\(count.formatted()) live", .ready).fixedSize() }
+                if let count = surplus.models?.count, count > 0 { CalmStatusLabel("\(count.formatted()) live", .ready).fixedSize() }
                 if running {
                     if surplus.reading > 0 { ProgressView().controlSize(.mini) }
                     Button { Task { await surplus.refreshModels(force: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
@@ -80,7 +80,7 @@ struct SurplusFundsSections: View {
                     Text("Sends `/zdr` + `X-SI-Require: data.zdr` and stops if Surplus reports ZDR unavailable.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if let c = surplus.providerCatalog {
-                    let pill = StatusPill(c.zdrRoutingAvailable ? "ZDR Live" : "ZDR Off Upstream", c.zdrRoutingAvailable ? .ready : .attention).fixedSize()
+                    let pill = CalmStatusLabel(c.zdrRoutingAvailable ? "ZDR Live" : "ZDR Off Upstream", c.zdrRoutingAvailable ? .ready : .attention).fixedSize()
                     AdaptiveSplitRow(alignment: .top, spacing: 6, verticalSpacing: 4, minSpacer: nil, leadingMinWidth: 140) { textBlock } trailing: { pill }
                 } else { textBlock }
             }
@@ -109,8 +109,8 @@ struct SurplusFundsSections: View {
             if let r = surplus.probeResult {
                 VStack(alignment: .leading, spacing: 4) {
                     TMFlowLayout(spacing: 6) {
-                        StatusPill(r.modelMatched ? "Model ID Matched" : "Model ID Mismatch", r.modelMatched ? .ready : .attention)
-                        if let fam = r.receipt.providerFamily { StatusPill(fam, .ready) }
+                        CalmStatusLabel(r.modelMatched ? "Model ID Matched" : "Model ID Mismatch", r.modelMatched ? .ready : .attention)
+                        if let fam = r.receipt.providerFamily { CalmStatusLabel(fam, .ready) }
                         if let ms = r.receipt.routingDecisionMs { Text(verbatim: "\(ms.formatted()) ms").font(.caption).foregroundStyle(.secondary).monospacedDigit() }
                         CopyActionButton("Copy Report", text: r.receipt.mismatchReportText()).controlSize(.mini).fixedSize()
                     }
@@ -126,11 +126,11 @@ struct SurplusFundsSections: View {
 
     @ViewBuilder private var walletSectionRows: some View {
         switch surplus.presence {
-        case .looking: LabeledContent("Base USDC Wallet") { StatusPill("Checking", .working).fixedSize() }
+        case .looking: LabeledContent("Base USDC Wallet") { CalmStatusLabel("Checking", .working).fixedSize() }
         case .unreadable:
             LabeledContent("Base USDC Wallet") {
                 HStack(spacing: 8) {
-                    StatusPill("Keychain unavailable", .attention).fixedSize()
+                    CalmStatusLabel("Keychain unavailable", .attention).fixedSize()
                     Button("Try Again") { Task { await surplus.findWallet() } }.controlSize(.small).fixedSize()
                 }
             }
@@ -144,14 +144,14 @@ struct SurplusFundsSections: View {
             .sheet(isPresented: $showExistingWallet) {
                 ExistingWalletSheet(targetName: "Surplus", excludeSlot: "Surplus", onImportHex: { try await surplus.importWallet(privateKeyHex: $0) }, onImportData: { try await surplus.importWallet(keyData: $0) })
             }
-        case .creating: LabeledContent("Base USDC Wallet") { StatusPill("Creating…", .working).fixedSize() }
+        case .creating: LabeledContent("Base USDC Wallet") { CalmStatusLabel("Creating…", .working).fixedSize() }
         case .held(let address):
             WalletAddressRow(address: address, qrWarning: "Send USDC on Base only — other assets can't be recovered.")
             HStack(spacing: 8) { ExportPrivateKeyButton(title: "Surplus Wallet", address: address, loadKey: { try SurplusWalletKeychain.key() }); Spacer(minLength: 0) }
             LabeledContent("Base USDC Balance") {
                 HStack(spacing: 8) {
                     if let f = surplus.funds { Text(f.usdcText).monospacedDigit() }
-                    else if surplus.fundsFailed { StatusPill("Read failed", .attention).fixedSize() }
+                    else if surplus.fundsFailed { CalmStatusLabel("Read failed", .attention).fixedSize() }
                     else { Text("—").foregroundStyle(.secondary) }
                     if running {
                         if let balanceUpdatedAt, surplus.reading == 0 {
@@ -174,8 +174,8 @@ struct SurplusFundsSections: View {
     @ViewBuilder private var permit2BillingRows: some View {
         let units = surplus.permit2Allowance?.units ?? 0, hasAllowance = units > 0
         let statusBadge = Group {
-            if hasAllowance { StatusPill(surplus.exactUsageActive ? "upto · \(UnifiedBalanceSummary.formatUSD(units))" : "Approved · \(UnifiedBalanceSummary.formatUSD(units))", surplus.exactUsageActive ? .ready : .attention).fixedSize() }
-            else { StatusPill("Gasless exact", .ready).fixedSize() }
+            if hasAllowance { CalmStatusLabel(surplus.exactUsageActive ? "upto · \(UnifiedBalanceSummary.formatUSD(units))" : "Approved · \(UnifiedBalanceSummary.formatUSD(units))", surplus.exactUsageActive ? .ready : .attention).fixedSize() }
+            else { CalmStatusLabel("Gasless exact", .ready).fixedSize() }
         }
         VStack(alignment: .leading, spacing: 6) {
             AdaptiveSplitRow(spacing: 6, verticalSpacing: 4, minSpacer: 6) {
@@ -211,7 +211,7 @@ struct SurplusFundsSections: View {
         if surplus.hasKey == true && !editingKey {
             LabeledContent("Surplus API Key") {
                 HStack(spacing: 8) {
-                    if let usd = surplus.keyAccount?.usd { Text(usd.formatted(.currency(code: "USD"))).monospacedDigit() } else { StatusPill("Saved", .ready).fixedSize() }
+                    if let usd = surplus.keyAccount?.usd { Text(usd.formatted(.currency(code: "USD"))).monospacedDigit() } else { CalmStatusLabel("Saved", .ready).fixedSize() }
                     Button("Replace") { keyInput = ""; keyError = nil; editingKey = true }.controlSize(.small).fixedSize()
                     Button("Remove", role: .destructive) { confirmingRemoveKey = true }.controlSize(.small).fixedSize()
                 }

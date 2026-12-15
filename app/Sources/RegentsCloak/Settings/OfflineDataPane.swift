@@ -51,8 +51,8 @@ private struct OfflineDatasetSection: View {
                         HStack(spacing: 6) {
                             Text(dataset.name).font(.body.weight(.medium))
                             if downloaded > 0 {
-                                StatusPill("Saved", .ready)
-                                Text("\(dataset.tier(for: downloaded).label) · \(OfflineDataset.formatBytes(dataset.totalBytes(upTo: downloaded)))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                CalmStatusLabel("Saved", .ready, truncatable: false, sep: true)
+                                Text("· \(dataset.tier(for: downloaded).label) · \(OfflineDataset.formatBytes(dataset.totalBytes(upTo: downloaded)))").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                             }
                         }
                         Text(dataset.subtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -111,7 +111,7 @@ private struct OfflineDatasetSection: View {
                         } label: { Label(downloaded > 0 ? "Download More (+\(sizeText))" : "Download (\(sizeText))", systemImage: "arrow.down.circle.fill") }
                             .buttonStyle(.cloakProminent).controlSize(.small)
                     } else if downloaded > 0 {
-                        StatusPill(dataset.hasScaleSlider && selected < downloaded ? "Included" : "Downloaded", .ready)
+                        CalmStatusLabel(dataset.hasScaleSlider && selected < downloaded ? "Included" : "Downloaded", .ready, truncatable: false)
                     }
                     if hasAnyDownloaded {
                         Button("Open Folder") { manager.revealFolder(for: dataset.id) }.controlSize(.small)
