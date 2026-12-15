@@ -561,7 +561,14 @@ struct NotebookLibraryView: View {
                 case .runtime(.sealedVm): (.sealed, .sealedVm)
                 case .runtime(.localPython): (.localTrusted, .localPython)
                 }
-                Task { await store.updateTrustAndRuntime(docID: doc.documentId, trust: trust, runtime: runtime, network: doc.networkPolicy) }
+                Task {
+                    await store.updateTrustAndRuntime(
+                        docID: doc.documentId,
+                        trust: trust,
+                        runtime: runtime,
+                        network: doc.networkPolicy
+                    )
+                }
             }
         )
         return VStack(spacing: 0) {
@@ -616,7 +623,8 @@ struct NotebookLibraryView: View {
                             .disabled(store.isBusy)
                         if let rep = store.wasmReport {
                             let shownBad = rep.incompatiblePackages.prefix(6).joined(separator: ", ")
-                            let extraBad = rep.incompatiblePackages.count > 6 ? " +\((rep.incompatiblePackages.count - 6).formatted()) more" : ""
+                            let extraCount = rep.incompatiblePackages.count - 6
+                            let extraBad = extraCount > 0 ? " +\(extraCount.formatted()) more" : ""
                             let fullBad = rep.incompatiblePackages.joined(separator: ", ")
                             LabeledContent("WebAssembly") {
                                 Text(verbatim: rep.compatible ? "Compatible" : "Needs Local Python (\(shownBad)\(extraBad))")
@@ -655,7 +663,10 @@ struct NotebookLibraryView: View {
                         } else {
                             ForEach(doc.fileGrants.prefix(25)) { g in
                                 VStack(alignment: .leading) {
-                                    Text(verbatim: ScienceUI.singleLine(g.label, g.grantId)).font(.caption.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                                    Text(verbatim: ScienceUI.singleLine(g.label, g.grantId))
+                                        .font(.caption.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                     Text(verbatim: "\(g.readOnly ? "Read-only" : "Read-write") · \(g.path)").font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(g.path)
                                 }
                             }
@@ -710,7 +721,11 @@ struct NotebookLibraryView: View {
                             }
                         }
                         if needsReapproval {
-                            ScienceUI.wrappedNote("Packages, file grants, or runtime changed since Drive was approved. Re-approve Drive so agents can run cells.", color: .orange)
+                            ScienceUI.wrappedNote(
+                                "Packages, file grants, or runtime changed since Drive was approved. "
+                                    + "Re-approve Drive so agents can run cells.",
+                                color: .orange
+                            )
                             Button("Re-approve Drive") {
                                 Task { await store.applyAgentPreset(docID: doc.documentId, preset: "drive") }
                             }
@@ -718,7 +733,11 @@ struct NotebookLibraryView: View {
                             .disabled(store.isBusy)
                         }
                         if doc.trustState == "sourceOnly" && doc.permission.runCells {
-                            ScienceUI.wrappedNote("Notebook is Source Only. Click Run or choose a Run Mode in Inspector → Runtime before agents can run cells.", color: .orange)
+                            ScienceUI.wrappedNote(
+                                "Notebook is Source Only. Click Run or choose a Run Mode in Inspector → Runtime "
+                                    + "before agents can run cells.",
+                                color: .orange
+                            )
                             AppleBlueLink(title: "Open Runtime Tab") { store.inspectorTab = .runtime }
                                 .font(.caption)
                         }

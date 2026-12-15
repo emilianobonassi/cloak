@@ -132,10 +132,26 @@ enum ScienceUI {
     }
 
     static let scienceTemplates: [(id: String, title: String, subtitle: String)] = [
-        ("bioemu2-mlx", "BioEmu2-MLX · Conformational Studio", "Boltzmann free-energy basins, RMSD trajectory, Cα contact map & local PDB parser"),
-        ("biodao-portfolio", "Bio Protocol BioDAOs · Research Portfolio", "Filterable VitaDAO, AthenaDAO, CerebrumDAO, CryoDAO, HairDAO & OpenLabs table + BibTeX"),
-        ("bio-ai-evidence", "Bio × AI · Evidence & Meta-Analysis", "PRISMA study filter, pure-Python forest plot, pooled SMD & I² heterogeneity"),
-        ("local-bio-models", "Local Apple Silicon Bio Models", "Compare BioEmu2-MLX, ESMC-300M, ESM-2 650M, BioMistral 7B & MedGemma 4B fit"),
+        (
+            "bioemu2-mlx",
+            "BioEmu2-MLX · Conformational Studio",
+            "Boltzmann free-energy basins, RMSD trajectory, Cα contact map & local PDB parser"
+        ),
+        (
+            "biodao-portfolio",
+            "Bio Protocol BioDAOs · Research Portfolio",
+            "Filterable VitaDAO, AthenaDAO, CerebrumDAO, CryoDAO, HairDAO & OpenLabs table + BibTeX"
+        ),
+        (
+            "bio-ai-evidence",
+            "Bio × AI · Evidence & Meta-Analysis",
+            "PRISMA study filter, pure-Python forest plot, pooled SMD & I² heterogeneity"
+        ),
+        (
+            "local-bio-models",
+            "Local Apple Silicon Bio Models",
+            "Compare BioEmu2-MLX, ESMC-300M, ESM-2 650M, BioMistral 7B & MedGemma 4B fit"
+        ),
     ]
 
     nonisolated static func marimoCandidatePaths(supportPath: String, homeDir: String) -> [String] {

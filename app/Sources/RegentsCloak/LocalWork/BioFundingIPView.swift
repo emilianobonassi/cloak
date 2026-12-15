@@ -35,7 +35,10 @@ struct BioFundingIPView: View {
                         BrandLogoView(asset: .bio, size: 18)
                         Text("Bio Launchpad").font(.headline).accessibilityAddTraits(.isHeader)
                     }
-                    ScienceUI.wrappedNote("Track upcoming Bio Protocol projects offline with no account or wallet. Onchain participation opens once contracts are verified.")
+                    ScienceUI.wrappedNote(
+                        "Track upcoming Bio Protocol projects offline with no account or wallet. "
+                            + "Onchain participation opens once contracts are verified."
+                    )
                 }
             } trailing: {
                 HStack(spacing: 10) {
@@ -43,7 +46,9 @@ struct BioFundingIPView: View {
                         AppDelegate.current?.showCloudAndFunds(returnTo: ScienceUI.bioReturnLink)
                     }
                     .font(.caption)
-                    Text(verbatim: "\(ScienceUI.plural(watchedCount, "watched", "watched")) · \(ScienceUI.plural(launches.count, "listing", "listings"))")
+                    let watchedLabel = ScienceUI.plural(watchedCount, "watched", "watched")
+                    let listingsLabel = ScienceUI.plural(launches.count, "listing", "listings")
+                    Text(verbatim: "\(watchedLabel) · \(listingsLabel)")
                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
             }

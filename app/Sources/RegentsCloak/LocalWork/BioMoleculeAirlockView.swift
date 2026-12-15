@@ -206,14 +206,25 @@ struct BioMoleculeAirlockView: View {
             let envelopeBlocked = store.stageVisibility == "privateEncryptedLocally" && activeSnap?.envelopeVerified != true
             let canPrepare = passed && isLocalWritableLab && !envelopeBlocked && !store.isBusy
             if !passed {
-                ScienceUI.wrappedNote("Remove flagged items above or update Private Terms, then re-check to unlock Prepare for Lab.", color: .orange)
+                ScienceUI.wrappedNote(
+                    "Remove flagged items above or update Private Terms, then re-check to unlock Prepare for Lab.",
+                    color: .orange
+                )
             } else if !isLocalWritableLab {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                    ScienceUI.wrappedNote("Selected Base Lab is read-only until officially verified. Switch to a local room to commit files.", color: .orange)
+                    ScienceUI.wrappedNote(
+                        "Selected Base Lab is read-only until officially verified. "
+                            + "Switch to a local room to commit files.",
+                        color: .orange
+                    )
                 } trailing: { localRoomSwitchLink }
             } else if envelopeBlocked {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-                    ScienceUI.wrappedNote("Encrypted Molecule cloud sync awaits upstream cipher verification. Choose Local Confidential to save locally now.", color: .orange)
+                    ScienceUI.wrappedNote(
+                        "Encrypted Molecule cloud sync awaits upstream cipher verification. "
+                            + "Choose Local Confidential to save locally now.",
+                        color: .orange
+                    )
                 } trailing: {
                     AppleBlueLink(title: "Use Local Confidential") {
                         store.stageVisibility = "localConfidential"
@@ -332,7 +343,11 @@ struct BioMoleculeAirlockView: View {
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "eye").font(.caption).foregroundStyle(.orange)
-                                ScienceUI.wrappedNote("Read-only observed Base contract until verified against an official Molecule registry. Switch to a local room to add files or members.", color: .orange)
+                                ScienceUI.wrappedNote(
+                                    "Read-only observed Base contract until verified against an official Molecule registry. "
+                                        + "Switch to a local room to add files or members.",
+                                    color: .orange
+                                )
                             }
                         } trailing: { localRoomSwitchLink }
                     }
@@ -352,7 +367,11 @@ struct BioMoleculeAirlockView: View {
                         }
                         .buttonStyle(.cloakPush).controlSize(.small)
                         .disabled(!isLocalWritableLab)
-                        .help(isLocalWritableLab ? "Propose a Contributor, Viewer, or Agent Contributor role for this local room." : "Observed Base labs are read-only until verified against an official Molecule registry.")
+                        .help(
+                            isLocalWritableLab
+                                ? "Propose a Contributor, Viewer, or Agent Contributor role for this local room."
+                                : "Observed Base labs are read-only until verified against an official Molecule registry."
+                        )
                     }
                     if showRoleComposer && isLocalWritableLab {
                         let memberField = TextField("Handle or wallet address", text: $roleMemberID)

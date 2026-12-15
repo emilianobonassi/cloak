@@ -476,7 +476,10 @@ struct BioWorkspaceView: View {
                     ForEach(Array(idents.prefix(identsLimit).enumerated()), id: \.element.id) { idx, ident in
                         if idx > 0 { Divider().padding(.leading, 14) }
                         let identLabel = ScienceUI.singleLine(ident.label, ident.kind)
-                        let baseHint = ScienceUI.singleLine(ident.configuredHint ?? "", ident.configured ? "Saved locally" : "Optional — not needed for offline work")
+                        let defaultHint = ident.configured
+                            ? "Saved locally"
+                            : "Optional — not needed for offline work"
+                        let baseHint = ScienceUI.singleLine(ident.configuredHint ?? "", defaultHint)
                         let purpose = identityPurposeText(ident.kind, configured: ident.configured)
                         let subtitle = ScienceUI.joinedNonEmpty([baseHint, purpose])
                         AppleSettingsRow(
