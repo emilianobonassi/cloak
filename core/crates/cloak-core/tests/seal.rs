@@ -1622,8 +1622,8 @@ async fn execute_confined_cancellation_governor_headroom_and_dryrun_payment_clea
     let work = dir.path().join("work");
     let dummy_key = format!("0x{}", "78".repeat(32));
 
-    // 1. Live active_governor_bytes blocks proving on 16 GiB host when 11.5 GiB is already reserved.
-    let tight = check_prover_memory_with_reserved(16 * (1 << 30), 11_500_000_000, None);
+    // 1. Live active_governor_bytes blocks proving on 16 GiB host (12 GiB usable) when 12.2 GB is reserved.
+    let tight = check_prover_memory_with_reserved(16 * (1 << 30), 12_200_000_000, None);
     assert!(!tight.sufficient);
     assert!(tight.recommend_unload_local_models);
 
