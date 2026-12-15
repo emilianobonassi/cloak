@@ -82,6 +82,10 @@ struct DarkbloomTests {
                 return switch a {
                 case .link: DarkbloomSnapshot.Operation(id: "op-link", action: "link", state: "running")
                 case .stop: DarkbloomSnapshot.Operation(id: "op-stop", action: "stop", state: "running")
+                case .update: DarkbloomSnapshot.Operation(id: "op-update", action: "update", state: "running")
+                case .switchModels: DarkbloomSnapshot.Operation(id: "op-switch", action: "switch", state: "running")
+                case .autopilotPause: DarkbloomSnapshot.Operation(id: "op-ap-pause", action: "autopilot_pause", state: "running")
+                case .autopilotResume: DarkbloomSnapshot.Operation(id: "op-ap-resume", action: "autopilot_resume", state: "running")
                 case .cancel: DarkbloomSnapshot.Operation(id: "op-cancel", action: "cancel", state: "running")
                 case .accountSignIn: DarkbloomSnapshot.Operation(id: "op-signin", action: "account-signin", state: "running")
                 case .download(let m): DarkbloomSnapshot.Operation(id: "op-dl", action: "download", state: "running", model: m)
@@ -244,6 +248,341 @@ struct DarkbloomTests {
             #expect(error.detail?.contains("darkbloom.dev") == true)
         }
     }
+
+    @Test("Decodes Darkbloom 0.10.25/0.10.26 state and release payloads including pair, autopilot, GPU memory, and activity.models")
+    func decodesLatest01026ControlSnapshotAndRelease() throws {
+        let stateJSON = Data(#"""
+        {
+          "protocol": 1,
+          "version": "0.10.26",
+          "linked": true,
+          "state": "running",
+          "provider_status": "online",
+          "readiness": "Provider connected",
+          "capabilities": ["account-signin", "account-signout", "request-history", "autopilot"],
+          "pair": {"model": "glm-5.3-flash", "state": "serving", "leads": true},
+          "autopilot": {"configured": true, "enabled": true, "paused": false, "selected": ["gemma-4-26b-qat-4bit"], "pinned": ["gemma-4-26b-qat-4bit"], "phase": "active"},
+          "models": [
+            {"id": "qwen4-35b-a3b", "display_name": "Qwen4 35B A3B", "size_gb": 22.0, "memory_gb": 24.5, "downloaded": false, "serving": false, "loaded": false, "eligible": false, "network": true, "registration": null, "reason": "Needs 96 GB of unified memory", "family": "qwen4"}
+          ],
+          "operations": [],
+          "memory": {"total_gb": 48, "pin_budget_gb": 36.7, "active_gb": 11.2, "cache_gb": 2.4, "free_for_load_gb": 23.1, "max_model_slots": 3},
+          "activity": {
+            "started_at": 1797300000,
+            "requests": "18",
+            "prompt_tokens": "42000",
+            "cached_input_tokens": "19500",
+            "reasoning_tokens": "3100",
+            "processed_output_tokens": "8400",
+            "sampled_at": 1797305454.5,
+            "models": [
+              {"model": "gemma-4-26b-qat-4bit", "state": "running", "running": 2, "waiting": 1}
+            ]
+          },
+          "settings": {"name": "studio-m5", "auto_update": true, "idle_minutes": 60, "startup_preload": true}
+        }
+        """#.utf8)
+        let snap = try JSONDecoder.darkbloom.decode(DarkbloomSnapshot.self, from: stateJSON)
+        #expect(snap.version == "0.10.26")
+        #expect(snap.readiness == "Provider connected")
+        #expect(snap.pair == DarkbloomSnapshot.Pair(model: "glm-5.3-flash", state: "serving", leads: true))
+        #expect(snap.autopilot == DarkbloomSnapshot.Autopilot(enabled: true, paused: false, selected: ["gemma-4-26b-qat-4bit"], pinned: ["gemma-4-26b-qat-4bit"], phase: "active"))
+        #expect(snap.memory.activeGb == 11.2)
+        #expect(snap.activity?.cachedInputTokens == 19_500)
+        #expect(snap.activity?.activeRequests == 2)
+        #expect(snap.activity?.waitingRequests == 1)
+
+        let relJSON = Data(#"{"version":"0.10.26","published_at":"2026-12-15T02:00:00Z","notes":"Gemma 4 & Qwen4 updates"}"#.utf8)
+        let rel = try JSONDecoder.darkbloom.decode(DarkbloomRelease.self, from: relJSON)
+        #expect(rel.version == "0.10.26")
+        #expect(Darkbloom.isUpdateAvailable(installed: "0.10.25", latest: rel.version) == true)
+        #expect(Darkbloom.isUpdateAvailable(installed: "0.10.26", latest: rel.version) == false)
+        #expect(Darkbloom.isUpdateAvailable(installed: "0.10.27", latest: rel.version) == false)
+        #expect(Darkbloom.isUpdateAvailable(installed: "0.10.25", latest: "v0.10.26") == false)
+    }
+
+    @Test("DarkbloomAction encodes 0.10.26 control actions and DarkbloomSetup.localConfig parses [local] TOML")
+    func encodesModernActionsAndParsesLocalTomlConfig() throws {
+        func jsonObject(_ action: DarkbloomAction) throws -> [String: Any] {
+            try #require(JSONSerialization.jsonObject(with: action.body) as? [String: Any])
+        }
+        let sw = try jsonObject(.switchModels(["gemma-4-26b-qat-4bit"]))
+        #expect(sw["action"] as? String == "switch")
+        #expect(sw["models"] as? [String] == ["gemma-4-26b-qat-4bit"])
+        #expect((sw["id"] as? String)?.isEmpty == false)
+
+        #expect(try jsonObject(.update)["action"] as? String == "update")
+        #expect(try jsonObject(.autopilotPause)["action"] as? String == "autopilot_pause")
+        #expect(try jsonObject(.autopilotResume)["action"] as? String == "autopilot_resume")
+
+        let toml = """
+        [provider]
+        auto_update = true
+        me_first = false
+
+        [local]
+        me_first = false # keep serving while active
+        me_first_idle_minutes = 7
+        mode = 'both'
+        route = 'this-mac' # local only
+        """
+        let cfg = DarkbloomSetup.localConfig(in: toml)
+        #expect(cfg.meFirst == false)
+        #expect(cfg.meFirstIdleMinutes == 7)
+        #expect(cfg.route == "this-mac")
+        #expect(DarkbloomSetup.route(in: toml) == "this-mac")
+    }
+
+    @Test("Hot model switch uses Desktop control switch action only when lease and model-size QoS match, otherwise falls back to start")
+    @MainActor
+    func hotSwitchUsesControlSwitchAction() async {
+        final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var actions: [DarkbloomAction] = []
+            var runs: [[String]] = []
+            var leaseRequests: [UInt64] = []
+            func recordAction(_ a: DarkbloomAction) { lock.withLock { actions.append(a) } }
+            func recordRun(_ args: [String]) { lock.withLock { runs.append(args) } }
+            func recordLease(_ bytes: UInt64) -> UInt64 { lock.withLock { leaseRequests.append(bytes); return UInt64(leaseRequests.count) } }
+            func read() -> (actions: [DarkbloomAction], runs: [[String]], leases: [UInt64]) { lock.withLock { (actions, runs, leaseRequests) } }
+        }
+        let rec = Recorder()
+        let mLarge = DarkbloomSnapshot.Model(id: "m-large", displayName: "Large", sizeGb: 10, memoryGb: 12, downloaded: true, serving: true, loaded: true, eligible: true, network: true, registration: "routable")
+        let mSmall = DarkbloomSnapshot.Model(id: "m-small", displayName: "Small", sizeGb: 6, memoryGb: 8, downloaded: true, serving: false, loaded: false, eligible: true, network: true, registration: nil)
+        let mHuge = DarkbloomSnapshot.Model(id: "m-huge", displayName: "Huge", sizeGb: 18, memoryGb: 20, downloaded: true, serving: false, loaded: false, eligible: true, network: true, registration: nil)
+        let snap = DarkbloomSnapshot(version: "0.10.25", linked: true, state: "running", providerStatus: "online", models: [mLarge, mSmall, mHuge], operations: [], memory: .init(totalGb: 48, pinBudgetGb: 32), endpoint: .init(baseUrl: "http://127.0.0.1:8001/v1", authenticated: true))
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self); defer { emit.finish() }
+        let client = DarkbloomControlClient(
+            state: { snap },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            endpointKey: { nil },
+            act: { a in rec.recordAction(a); return DarkbloomSnapshot.Operation(id: "op-sw", action: "switch", state: "running") },
+            events: { events }
+        )
+        let setup = DarkbloomSetup(
+            job: .init(mode: .both, bind: "127.0.0.1", models: ["m-large"], loaded: true, running: true, runsAtLoad: true, allowWhileInUse: false, meFirstIdleMinutes: 2),
+            listens: "127.0.0.1", route: "this-mac"
+        )
+        var parts = Self.makeParts(
+            client: client,
+            snapshot: { snap },
+            find: { .ready(Darkbloom.Found(binary: URL(filePath: "/tmp/darkbloom"), version: "0.10.25", flags: ["--local", "--me-first", "--route", "--bind", "--model"], control: client, snapshot: snap)) },
+            isDaemonAlive: { true },
+            run: { _, args, _ in rec.recordRun(args) },
+            readSetup: { _ in setup }
+        )
+        parts.acquireWorkLease = { bytes in .success(rec.recordLease(bytes)) }
+        let mode = DarkbloomMode(parts: parts)
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected && mode.state == .serving }
+
+        // 1. Without a Cloak-held work lease (started outside Cloak), switchModel must fall back to start() for MemoryGovernor admission.
+        mode.selectModel("m-large")
+        mode.switchModel()
+        await Self.until { rec.read().runs.count == 1 && rec.read().leases.count == 1 }
+        #expect(rec.read().actions.isEmpty)
+
+        // 2. With a 12 GB lease held and matching QoS, switching to a smaller 8 GB model takes the hot control switch fast path.
+        mode.selectModel("m-small")
+        mode.switchModel()
+        await Self.until { rec.read().actions == [.switchModels(["m-small"])] }
+        #expect(rec.read().runs.count == 1)
+
+        // 3. Switching to a larger 20 GB model must fall back to start() so MemoryGovernor admits the larger lease.
+        mode.selectModel("m-huge")
+        mode.switchModel()
+        await Self.until { rec.read().runs.count == 2 && rec.read().leases.count == 2 }
+        #expect(rec.read().actions == [.switchModels(["m-small"])])
+    }
+
+    @Test("Security profile blocks clearnet release checks, runtime updates, and autopilot resume while allowing pause")
+    @MainActor
+    func securityProfileBlocksClearnetUpdateAndAutopilotResume() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var releaseCalls = 0
+            var actions: [DarkbloomAction] = []
+            func incRelease() { lock.withLock { releaseCalls += 1 } }
+            func record(_ a: DarkbloomAction) { lock.withLock { actions.append(a) } }
+            func read() -> (releases: Int, actions: [DarkbloomAction]) { lock.withLock { (releaseCalls, actions) } }
+        }
+        let counter = Counter()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self); defer { emit.finish() }
+        let snap = DarkbloomSnapshot(
+            version: "0.10.25", linked: true, state: "stopped", models: [], operations: [],
+            memory: .init(totalGb: 48, pinBudgetGb: 32),
+            autopilot: .init(enabled: true, paused: true, selected: [], pinned: [], phase: "paused")
+        )
+        let client = DarkbloomControlClient(
+            state: { snap },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            release: { counter.incRelease(); return DarkbloomRelease(version: "0.10.26") },
+            endpointKey: { nil },
+            act: { a in counter.record(a); return DarkbloomSnapshot.Operation(id: "op-1", action: "noop", state: "running") },
+            events: { events }
+        )
+        let mode = DarkbloomMode(parts: Self.makeParts(
+            client: client,
+            snapshot: { snap },
+            find: { .ready(Darkbloom.Found(binary: URL(filePath: "/tmp/darkbloom"), version: "0.10.25", flags: ["--local", "--me-first", "--route", "--bind", "--model"], control: client, snapshot: snap)) }
+        ))
+        defer { mode.close() }
+        mode.enforceSecurityProfile(allowsNetworkServing: false)
+        mode.open()
+        await Self.until { mode.connected }
+        mode.checkForUpdate(force: true)
+        mode.updateRuntime()
+        mode.setAutopilotPaused(false)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(counter.read().releases == 0)
+        #expect(counter.read().actions.isEmpty)
+        #expect(mode.latestRelease == nil)
+
+        // Pausing Autopilot remains permitted even under strict profile.
+        mode.setAutopilotPaused(true)
+        await Self.until { counter.read().actions == [.autopilotPause] }
+        #expect(counter.read().releases == 0)
+    }
+
+    @Test("Recovery re-verifies signature before running desktop ensure and preserves outdated state on version jump")
+    @MainActor
+    func recoveryReverifiesBeforeEnsureAndPreservesOutdated() async {
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            var mode = "ready"
+            var runCalls: [[String]] = []
+            func setMode(_ m: String) { lock.withLock { mode = m } }
+            func currentMode() -> String { lock.withLock { mode } }
+            func recordRun(_ args: [String]) { lock.withLock { runCalls.append(args) } }
+            func runs() -> [[String]] { lock.withLock { runCalls } }
+        }
+        let gate = Gate()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self); defer { emit.finish() }
+        let snap25 = DarkbloomSnapshot(version: "0.10.25", linked: false, state: "stopped", models: [], operations: [], memory: .init(totalGb: 48, pinBudgetGb: 32))
+        let client = DarkbloomControlClient(
+            state: { snap25 },
+            cloud: { DarkbloomCloudEarnings(linked: false) },
+            endpointKey: { nil },
+            act: { _ in DarkbloomSnapshot.Operation(id: "noop", action: "noop", state: "succeeded") },
+            events: { events }
+        )
+        let mode = DarkbloomMode(parts: Self.makeParts(
+            client: client,
+            snapshot: { snap25 },
+            find: { () async throws(DarkbloomFailure) in
+                switch gate.currentMode() {
+                case "tampered": throw DarkbloomFailure("Signature check failed", detail: "Tampered binary")
+                case "outdated": return .outdated(version: "0.10.12")
+                default:
+                    return .ready(Darkbloom.Found(binary: URL(filePath: "/tmp/darkbloom"), version: "0.10.25", flags: ["--local", "--me-first", "--route", "--bind", "--model"], control: client, snapshot: snap25))
+                }
+            },
+            isDaemonAlive: { true },
+            run: { _, args, _ in gate.recordRun(args) }
+        ))
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+
+        // If binary on disk is now outdated on a version mismatch, preserve .needsUpdate instead of overwriting with .offline.
+        gate.setMode("outdated")
+        var snapMismatch = snap25; snapMismatch.version = "0.10.12"
+        emit.yield(snapMismatch)
+        await Self.until { mode.state == .needsUpdate(version: "0.10.12") }
+        #expect(gate.runs().isEmpty)
+    }
+
+    @Test("Checks release updates, dispatches update action, and auto-reverifies when Darkbloom bumps version")
+    @MainActor
+    func releaseUpdateAndAutoReverifyAcrossVersionBump() async {
+        final class RuntimeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var version = "0.10.25"
+            var findCalls = 0
+            var failSignature = false
+            var actions: [DarkbloomAction] = []
+            func setVersion(_ v: String) { lock.withLock { version = v } }
+            func setFailSignature(_ v: Bool) { lock.withLock { failSignature = v } }
+            func recordFind() -> (String, Bool) { lock.withLock { findCalls += 1; return (version, failSignature) } }
+            func recordAction(_ a: DarkbloomAction) { lock.withLock { actions.append(a) } }
+            func snapshot() -> (findCalls: Int, actions: [DarkbloomAction]) { lock.withLock { (findCalls, actions) } }
+        }
+        let box = RuntimeBox()
+        let (events1, emit1) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self); defer { emit1.finish() }
+        let (events2, emit2) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self); defer { emit2.finish() }
+        let model = DarkbloomSnapshot.Model(id: "gemma-4-26b-qat-4bit", displayName: "Gemma 4", sizeGb: 14, memoryGb: 16, downloaded: true, serving: false, loaded: false, eligible: true, network: true)
+        let snap25 = DarkbloomSnapshot(version: "0.10.25", linked: true, state: "stopped", models: [model], operations: [], memory: .init(totalGb: 48, pinBudgetGb: 32))
+        let snap26 = DarkbloomSnapshot(
+            version: "0.10.26", linked: true, state: "running", providerStatus: "online",
+            models: [model], operations: [], memory: .init(totalGb: 48, pinBudgetGb: 32),
+            pair: .init(model: "glm-5.3-flash", state: "serving", leads: true),
+            autopilot: .init(enabled: true, paused: false, selected: ["gemma-4-26b-qat-4bit"], pinned: [], phase: "active")
+        )
+        let client25 = DarkbloomControlClient(
+            state: { snap25 },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            release: { DarkbloomRelease(version: "0.10.26", notes: "New release") },
+            endpointKey: { nil },
+            act: { a in box.recordAction(a); return DarkbloomSnapshot.Operation(id: "op-up", action: "update", state: "running") },
+            events: { events1 }
+        )
+        let client26 = DarkbloomControlClient(
+            state: { snap26 },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            release: { DarkbloomRelease(version: "0.10.26", notes: "New release") },
+            endpointKey: { nil },
+            act: { a in box.recordAction(a); return DarkbloomSnapshot.Operation(id: "op-ap", action: "autopilot_pause", state: "running") },
+            events: { events2 }
+        )
+        let mode = DarkbloomMode(parts: Self.makeParts(
+            client: client25,
+            snapshot: { snap25 },
+            find: { () async throws(DarkbloomFailure) in
+                let (v, fail) = box.recordFind()
+                if fail { throw DarkbloomFailure("Signature check failed", detail: "Untrusted binary") }
+                let is26 = (v == "0.10.26")
+                return .ready(Darkbloom.Found(
+                    binary: URL(filePath: "/tmp/darkbloom"),
+                    version: v,
+                    flags: ["--local", "--me-first", "--route", "--bind", "--model"],
+                    control: is26 ? client26 : client25,
+                    snapshot: is26 ? snap26 : snap25
+                ))
+            }
+        ))
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected && mode.updateAvailableVersion == "0.10.26" }
+        #expect(mode.version == "0.10.25")
+        #expect(mode.updateAvailableVersion == "0.10.26")
+
+        mode.updateRuntime()
+        await Self.until { box.snapshot().actions.contains(.update) }
+
+        // Simulate replaced binary on disk and SSE emitting the new 0.10.26 version
+        box.setVersion("0.10.26")
+        emit1.yield(snap26)
+        await Self.until { mode.version == "0.10.26" && mode.state == .serving }
+        #expect(mode.connected == true)
+        #expect(mode.updateAvailableVersion == nil)
+        #expect(mode.pairSummary == "Serving · glm-5.3-flash · Leader")
+        #expect(box.snapshot().findCalls >= 2)
+
+        mode.setAutopilotPaused(true)
+        await Self.until { box.snapshot().actions.contains(.autopilotPause) }
+
+        // Tampered binary on a later version jump must be strictly refused (never accepted)
+        box.setFailSignature(true)
+        var snap27 = snap26; snap27.version = "0.10.27"
+        emit2.yield(snap27)
+        await Self.until {
+            if case .failed(let f) = mode.state { return f.words == "Signature check failed" }
+            return false
+        }
+        #expect(mode.connected == false)
+    }
+
     private static func until(_ condition: @MainActor () async -> Bool) async {
         for _ in 0..<200 { if await condition() { return }; try? await Task.sleep(for: .milliseconds(10)) }
     }

@@ -205,7 +205,7 @@ extension BreakUIStore {
             DarkbloomSnapshot.Operation(id: "op-dl-1", action: "download", state: "running", message: "Downloading shard 16/16", cancellable: true, model: models[1].id, progress: 1.42),
         ] : []
         let snap = DarkbloomSnapshot(
-            version: "0.10.19",
+            version: "0.10.25",
             linked: mode != .empty,
             state: mode == .empty ? "stopped" : "running",
             providerStatus: mode == .empty ? "offline" : "online",
@@ -258,7 +258,7 @@ extension BreakUIStore {
         )
         let found = Darkbloom.Found(
             binary: URL(filePath: "/Users/sean/.darkbloom/bin/darkbloom"),
-            version: "0.10.19",
+            version: "0.10.25",
             flags: ["--me-first", "--compute-percent"]
         )
         m.applyBreakUIFixture(

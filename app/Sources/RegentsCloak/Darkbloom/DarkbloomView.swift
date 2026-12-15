@@ -108,7 +108,7 @@ struct DarkbloomView: View {
 
     private func requestModelSwitch() {
         pendingMode = nil
-        if mode.changes.isEmpty { mode.start() } else { confirmingStart = true }
+        if mode.changes.isEmpty { mode.switchModel() } else { confirmingStart = true }
     }
 
     private func selectServingMode(_ target: DarkbloomMode.ServingMode) {
@@ -170,7 +170,7 @@ private struct DarkbloomSetupSection: View {
             } else if case .needsUpdate(let version) = mode.state {
                 let v = version.trimmingCharacters(in: .whitespacesAndNewlines)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; download 0.10.16 or later manually, then click Check Again.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("\(v.isEmpty ? "An older Darkbloom version" : "Darkbloom \(v)") is installed; run `darkbloom update` in Terminal or download the latest release manually, then click Check Again.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     DownloadSourceLink(url: Self.downloadURL).environment(\.layoutDirection, .leftToRight)
                 }
             }

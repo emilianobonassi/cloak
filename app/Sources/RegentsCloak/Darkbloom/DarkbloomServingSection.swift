@@ -62,6 +62,14 @@ struct DarkbloomServingSection: View {
                 }
             }
 
+            if mode.isUpdating {
+                BannerBox(symbol: "arrow.down.circle.fill", tint: .accentColor, detail: "Updating Darkbloom to the latest verified release. Cloak reconnects automatically when it finishes.")
+            } else if networkServingAllowed, let latest = mode.updateAvailableVersion {
+                BannerBox(symbol: "arrow.up.circle.fill", tint: .accentColor, detail: "Darkbloom \(latest) is available\(mode.version.map { " (installed: \($0))" } ?? "").") {
+                    Button("Update") { mode.updateRuntime() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                }
+            }
+
             if mode.localBurstYielded {
                 BannerBox(symbol: "bolt.shield.fill", tint: .teal, detail: mode.lastHandoffNote ?? "Paused for a model on this Mac. Resumes when idle.")
             } else if let handoffNote = mode.lastHandoffNote {
@@ -114,6 +122,23 @@ struct DarkbloomServingSection: View {
                     } else { StatusPill("Not linked", .off, truncatable: false) }
                 }
                 if mode.alsoServe, snapshot.linked { LabeledContent("Network") { networkStatus(snapshot) } }
+                if let pairSummary = mode.pairSummary {
+                    LabeledContent("Cluster") {
+                        Text(verbatim: pairSummary).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                if let autopilot = snapshot.autopilot, autopilot.enabled {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Autopilot") } trailing: {
+                        HStack(spacing: 6) {
+                            let label = autopilot.paused ? "Paused" : (autopilot.phase?.replacingOccurrences(of: "_", with: " ").capitalized ?? "Active")
+                            StatusPill(label, autopilot.paused ? .off : .ready, truncatable: false)
+                            if !autopilot.paused || networkServingAllowed {
+                                Button(autopilot.paused ? "Resume" : "Pause") { mode.setAutopilotPaused(!autopilot.paused) }
+                                    .controlSize(.small).fixedSize()
+                            }
+                        }
+                    }
+                }
             }
 
             if let earnings = mode.cloudEarnings, earnings.linked {
@@ -198,12 +223,17 @@ struct DarkbloomServingSection: View {
     }
 
     @ViewBuilder private func networkStatus(_ snapshot: DarkbloomSnapshot) -> some View {
+        let note = snapshot.readiness?.trimmingCharacters(in: .whitespacesAndNewlines)
         if snapshot.state != "running" || mode.setup.job?.mode == .onlyMe { StatusPill("Off", .off) }
-        else if snapshot.providerStatus == "untrusted" { StatusPill("Not verified", .attention).tip("Darkbloom hasn't verified this Mac yet.") }
+        else if snapshot.providerStatus == "untrusted" {
+            StatusPill("Not verified", .attention).tip(note.flatMap { $0.isEmpty ? nil : $0 } ?? "Darkbloom hasn't verified this Mac yet.")
+        }
         else if snapshot.providerStatus == "offline" { StatusPill("Connecting", .working) }
         else if let s = snapshot.providerStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s != "online", s != "trusted" {
-            StatusPill(s.replacingOccurrences(of: "_", with: " ").capitalized, .attention).tip("Darkbloom reports \"\(s)\". Run Checks under Troubleshooting if serving stays held.")
+            StatusPill(s.replacingOccurrences(of: "_", with: " ").capitalized, .attention)
+                .tip(note.flatMap { $0.isEmpty ? nil : $0 } ?? "Darkbloom reports \"\(s)\". Run Checks under Troubleshooting if serving stays held.")
         } else if snapshot.models.contains(where: { $0.registration == "routable" }) { StatusPill("Serving", .ready) }
+        else if let ap = snapshot.autopilot, ap.enabled { StatusPill(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready) }
         else { StatusPill("Joining", .working) }
     }
 }

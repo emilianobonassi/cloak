@@ -20,6 +20,8 @@ public enum Darkbloom {
     private static let cacheLock = NSLock()
     private nonisolated(unsafe) static var cachedBinary: VerifiedBinary?
 
+    public static func invalidateBinaryCache() { cacheLock.withLock { cachedBinary = nil } }
+
     private static func fileIdentity(_ binary: URL) -> (inode: UInt64, mtimeSec: Int)? {
         var st = stat(); return stat(binary.path, &st) == 0 ? (st.st_ino, st.st_mtimespec.tv_sec) : nil
     }
@@ -71,6 +73,11 @@ public enum Darkbloom {
         let p = text.split(separator: ".", omittingEmptySubsequences: false)
         let n = p.compactMap { $0.allSatisfy { $0.isASCII && $0.isNumber } ? Int($0) : nil }
         return p.count == 3 && n.count == 3 ? n : nil
+    }
+
+    public static func isUpdateAvailable(installed: String?, latest: String?) -> Bool {
+        guard let installed, let latest, let cur = release(installed), let next = release(latest) else { return false }
+        return cur.lexicographicallyPrecedes(next)
     }
 
     private static func startFlags(_ binary: URL) async -> Set<String> {
@@ -172,23 +179,25 @@ public enum Darkbloom {
     }
 
     @concurrent public static func readSetup(listening: Bool) async -> DarkbloomSetup {
-        let home = URL.homeDirectory; var setup = DarkbloomSetup(), hasConfig = false
-        if let data = try? Data(contentsOf: home.appending(path: "Library/LaunchAgents/io.darkbloom.provider.plist")),
-           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], let args = plist["ProgramArguments"] as? [String] {
+        let home = URL.homeDirectory; var setup = DarkbloomSetup()
+        let plist = (try? Data(contentsOf: home.appending(path: "Library/LaunchAgents/io.darkbloom.provider.plist")))
+            .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+        let args = plist?["ProgramArguments"] as? [String]
+        let localCfg = args?.contains("--config") == true ? nil
+            : (try? String(contentsOf: home.appending(path: ".config/darkbloom/provider.toml"), encoding: .utf8)).map(DarkbloomSetup.localConfig(in:))
+        if let args {
             let mode: DarkbloomSetup.Mode = args.contains("--local") ? .onlyMe : (args.contains("--local-endpoint") || args.contains("--me-first")) ? .both : .network
-            let bind = args.firstIndex(of: "--bind").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
+            let flagValue: (String) -> String? = { flag in args.firstIndex(of: flag).flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } }
             let models = args.indices.compactMap { args[$0] == "--model" && args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
-            let allowInUse: Bool? = mode == .onlyMe ? nil : (args.contains("--no-me-first") || (mode == .network && !args.contains("--me-first")))
-            let idleMins = args.firstIndex(of: "--me-first-idle").flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil } ?? (allowInUse == false ? 2 : nil)
-            let capPct = args.firstIndex(of: Self.computeCapFlag).flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil }
+            let allowInUse: Bool? = mode == .onlyMe ? nil : args.contains("--no-me-first") ? true : args.contains("--me-first") ? false : (localCfg?.meFirst.map(!) ?? (mode == .network))
+            let idleMins = flagValue("--me-first-idle").flatMap(Int.init) ?? localCfg?.meFirstIdleMinutes ?? (allowInUse == false ? 2 : nil)
             let (loaded, running) = await launchd()
-            setup.job = .init(mode: mode, bind: bind, models: models, loaded: loaded, running: running, runsAtLoad: plist["RunAtLoad"] as? Bool == true, allowWhileInUse: allowInUse, meFirstIdleMinutes: idleMins, computePercent: capPct)
-            hasConfig = args.contains("--config")
+            setup.job = .init(mode: mode, bind: flagValue("--bind"), models: models, loaded: loaded, running: running, runsAtLoad: plist?["RunAtLoad"] as? Bool == true, allowWhileInUse: allowInUse, meFirstIdleMinutes: idleMins, computePercent: flagValue(Self.computeCapFlag).flatMap(Int.init))
         }
         if listening, let data = try? Data(contentsOf: home.appending(path: ".darkbloom/local.json")) {
             struct Record: Decodable { let host: String }; setup.listens = (try? JSONDecoder().decode(Record.self, from: data))?.host
         }
-        if !hasConfig, let toml = try? String(contentsOf: home.appending(path: ".config/darkbloom/provider.toml"), encoding: .utf8) { setup.route = DarkbloomSetup.route(in: toml) }
+        setup.route = localCfg?.route
         return setup
     }
 
@@ -218,14 +227,28 @@ private final class DarkbloomNoRedirect: NSObject, URLSessionTaskDelegate, Senda
 public struct DarkbloomControlClient: Sendable {
     public var state: @Sendable () async throws(DarkbloomError) -> DarkbloomSnapshot
     public var cloud: @Sendable () async throws(DarkbloomError) -> DarkbloomCloudEarnings
+    public var release: @Sendable () async throws(DarkbloomError) -> DarkbloomRelease
     public var endpointKey: @Sendable () async throws(DarkbloomError) -> String?
     public var act: @Sendable (DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation
     public var events: @Sendable () -> AsyncThrowingStream<DarkbloomSnapshot, any Error>
+
+    public init(
+        state: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomSnapshot,
+        cloud: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomCloudEarnings,
+        release: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomRelease = { () async throws(DarkbloomError) in DarkbloomRelease() },
+        endpointKey: @escaping @Sendable () async throws(DarkbloomError) -> String?,
+        act: @escaping @Sendable (DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation,
+        events: @escaping @Sendable () -> AsyncThrowingStream<DarkbloomSnapshot, any Error>
+    ) {
+        self.state = state; self.cloud = cloud; self.release = release
+        self.endpointKey = endpointKey; self.act = act; self.events = events
+    }
 
     public static func live(_ control: DarkbloomControl) -> DarkbloomControlClient {
         DarkbloomControlClient(
             state: { () async throws(DarkbloomError) in try await control.state() },
             cloud: { () async throws(DarkbloomError) in try await control.cloud() },
+            release: { () async throws(DarkbloomError) in try await control.release() },
             endpointKey: { () async throws(DarkbloomError) in try await control.endpointKey() },
             act: { action throws(DarkbloomError) in try await control.act(action) },
             events: { control.events() })
@@ -250,6 +273,7 @@ public struct DarkbloomControl: Sendable {
 
     public func state() async throws(DarkbloomError) -> DarkbloomSnapshot { try await send(request("state")) }
     public func cloud() async throws(DarkbloomError) -> DarkbloomCloudEarnings { try await send(request("cloud")) }
+    public func release() async throws(DarkbloomError) -> DarkbloomRelease { try await send(request("release")) }
     public func endpointKey() async throws(DarkbloomError) -> String? { struct Key: Decodable { let key: String? }; let k: Key = try await send(request("endpoint-key")); return k.key }
 
     public func act(_ action: DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation {
