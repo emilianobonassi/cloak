@@ -224,5 +224,6 @@ export const cloakIpc = {
   agentHomeAction: actionRpc("agent_home_action"),
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),
+  pearlAction: actionRpc("pearl_action"),
   secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),
 };

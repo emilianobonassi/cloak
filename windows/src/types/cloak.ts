@@ -82,6 +82,9 @@ export interface AppStateSnapshot {
   chutesE2eeEnabled?: boolean;
   offlineSessionEnforced?: boolean;
   orbioTor?: boolean;
+  pearlResidency?: "global" | "enterpriseEu" | "enterpriseCustom" | string;
+  pearlStorePrompts?: "unknownUserDeclared" | "declaredOff" | "declaredOn" | string;
+  pearlTor?: boolean;
   configLoadError?: string | null; quarantinedConfigPath?: string | null; secretBacking?: SecretBackingDto | null; credentialsLocked?: boolean; credentialsLockedReason?: string | null;
 }
 export interface DetectedCodingTool { id: string; name: string; path: string; wired: boolean; wsl: boolean; linkedAppId?: string | null; contextMcpWired?: boolean; supportsContextMcp?: boolean; }
@@ -297,7 +300,7 @@ export interface SurplusTurnReceipt { requestedModel: string | null; actualModel
 export interface SurplusProviderCatalog { providers: Array<{ id: string; name: string; trusted: boolean; zdr: boolean; privacyLevel: string | null }>; }
 export interface SurplusPermit2Status { address: string; usdcBalanceMicroUsd: number; allowanceMicroUsd: number; approved: boolean; }
 export interface SurplusRouteProbeResult { ok: boolean; model: string; latencyMs: number; receipt: SurplusTurnReceipt | null; summary: string; }
-export type AppSettingsPatch = Partial<Pick<AppStateSnapshot, "doorPaused" | "localVoiceAutoSpeak" | "localUseDownloadedVoice" | "responseEffort" | "freeMemory" | "unfilteredLocal" | "doorModel" | "veniceAllTiers" | "venicePays" | "proofFreshness" | "welcomed" | "completedCodingAgentQuickstart" | "quickBarShortcut" | "checkUpdatesAutomatically" | "autoWithdrawBeforeExpiry" | "localUseMemory" | "localSyncHermesMemory" | "localShareMachineInfo" | "localUseAiProfile" | "surplusPrivacyLevel" | "surplusRequireZdr" | "surplusTrustedOnly" | "surplusRouteObjective" | "surplusMinDiscountPct" | "surplusProviderPin" | "surplusMaxTurnMicroUSD" | "surplusPreferPermit2Upto" | "primeTor" | "primeTeamId" | "primeShowGatewayModels" | "openrouterRequireZdr" | "openrouterAllowedHosts" | "openrouterAttribution" | "engyRequireZdr" | "engyAllowedRegions" | "engyRequestToploc" | "chutesE2eeEnabled" | "offlineSessionEnforced" | "orbioTor">> & { smartPrivatePreset?: SmartPrivatePreset; acceptWalletTerms?: boolean; acceptAnonFundsTerms?: boolean; clearVeniceUncertainTopUp?: boolean; clearSurplusUncertainPayment?: boolean };
+export type AppSettingsPatch = Partial<Pick<AppStateSnapshot, "doorPaused" | "localVoiceAutoSpeak" | "localUseDownloadedVoice" | "responseEffort" | "freeMemory" | "unfilteredLocal" | "doorModel" | "veniceAllTiers" | "venicePays" | "proofFreshness" | "welcomed" | "completedCodingAgentQuickstart" | "quickBarShortcut" | "checkUpdatesAutomatically" | "autoWithdrawBeforeExpiry" | "localUseMemory" | "localSyncHermesMemory" | "localShareMachineInfo" | "localUseAiProfile" | "surplusPrivacyLevel" | "surplusRequireZdr" | "surplusTrustedOnly" | "surplusRouteObjective" | "surplusMinDiscountPct" | "surplusProviderPin" | "surplusMaxTurnMicroUSD" | "surplusPreferPermit2Upto" | "primeTor" | "primeTeamId" | "primeShowGatewayModels" | "openrouterRequireZdr" | "openrouterAllowedHosts" | "openrouterAttribution" | "engyRequireZdr" | "engyAllowedRegions" | "engyRequestToploc" | "chutesE2eeEnabled" | "offlineSessionEnforced" | "orbioTor" | "pearlTor">> & { smartPrivatePreset?: SmartPrivatePreset; acceptWalletTerms?: boolean; acceptAnonFundsTerms?: boolean; clearVeniceUncertainTopUp?: boolean; clearSurplusUncertainPayment?: boolean };
 export interface CloudCostEstimate { route: DoorRoute; model: string; approxInputTokens: number; typicalReplyMinTokens: number; typicalReplyMaxTokens: number; fundingSourceLabel: string; availableCapacityNote: string | null; isCapacityWarning: boolean; displayRange: string; }
 export interface CloudActivityExportDto { filename: string; mimeType: string; content: string; }
 export interface PrivateInboxItem extends Timestamped { title: string; content: string; source: "note" | "clipboard" | "file" | "pdf" | "image_ocr" | "audio_transcript"; sourceLabel: string | null; status: PrivateInboxStatus; promotedTo: string[]; }
@@ -433,7 +436,7 @@ export const DOOR_ROUTE_META: Record<DoorRoute, { label: string; shortLabel: str
   prime_inference: { label: "Prime Inference", shortLabel: "Prime" }, openrouter: { label: "OpenRouter", shortLabel: "OpenRouter" },
   engy: { label: "Engy (SN53)", shortLabel: "Engy" }, deepinfra: { label: "DeepInfra", shortLabel: "DeepInfra" },
   akashml: { label: "AkashML", shortLabel: "AkashML" }, malibu: { label: "Malibu", shortLabel: "Malibu" }, chutes: { label: "Chutes (SN64)", shortLabel: "Chutes" },
-  phala: { label: "Phala", shortLabel: "Phala" }, pearl: { label: "Pearl", shortLabel: "Pearl" },
+  phala: { label: "Phala", shortLabel: "Phala" }, pearl: { label: "Pearl Inference", shortLabel: "Pearl" },
   orbio_incognito: { label: "Orbio Incognito", shortLabel: "Orbio (Incognito)" },
   orbio_gateway: { label: "Orbio Gateway", shortLabel: "Orbio" },
   opengradient_private: { label: "OpenGradient Private", shortLabel: "OG Private" },

@@ -211,7 +211,7 @@ struct PearlWorkspaceView: View {
                 ForEach(PearlStorePromptsPosture.allCases) { Text($0.pickerTitle).tag($0) }
             }.onChange(of: store.profile.storePrompts) { _, _ in Task { await store.saveProfile(settings: settings) } }
 
-            Toggle("Route Pearl requests through Tor (fail-closed if Tor stopped)", isOn: $store.profile.viaTor)
+            Toggle("Route Pearl requests through Tor (blocks requests if Tor is stopped)", isOn: $store.profile.viaTor)
                 .onChange(of: store.profile.viaTor) { _, _ in Task { await store.saveProfile(settings: settings) } }
         } header: {
             Text("Connection, Residency & Data Posture")
@@ -571,7 +571,7 @@ struct PearlWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 6) { toolField; argsField; checkBtn }
             }
             if activeApprovals.isEmpty {
-                Text("No tool calls queued. Read-only calls auto-allow; mutating and high-risk calls require Touch ID / owner approval; secret-bearing arguments are blocked fail-closed.")
+                Text("No tool calls queued. Read-only calls auto-allow; mutating and high-risk calls require Touch ID / owner approval; secret-bearing arguments are blocked automatically.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 LazyVStack(alignment: .leading, spacing: 8) {

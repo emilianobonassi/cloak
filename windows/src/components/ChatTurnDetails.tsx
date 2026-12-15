@@ -29,6 +29,7 @@ const PRE_SEND_RATES: Record<string, [number, number, string]> = {
 const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   near: "Encrypted to sealed, verified hardware. Uses your NEAR key.",
   phala: "Verified hardware. Phala promises not to keep your messages. Uses your Phala key.",
+  pearl: "Prepaid USD cloud inference (Global or Enterprise EU residency; Store prompts verified in Pearl dashboard).",
   venice: "No-logging provider. Uses your Venice key or Base USDC wallet.",
   surplus: "Discounted no-logging routing across 500+ models via Base USDC or Surplus API key.",
   tempo: "Paid from your Boundless wallet.",

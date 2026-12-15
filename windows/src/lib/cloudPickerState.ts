@@ -24,6 +24,7 @@ export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
   { route: "orbio_gateway", title: "Orbio Gateway", subtitle: () => "Cloud models · Orbio account", tab: "orbio", group: "private" },
   { route: "opengradient_private", title: "OpenGradient Private", subtitle: () => "Private relay · Account or key", tab: "opengradient", group: "private" },
   { route: "opengradient_verified", title: "OpenGradient Verified", subtitle: () => "Pay per message · Base $OPG", tab: "opengradient", group: "private" },
+  { route: "pearl", title: "Pearl", subtitle: () => "Prepaid USD · Dynamic /models · Global/EU", tab: "pearl", group: "other" },
   { route: "prime_inference", title: "Prime", subtitle: () => "Prime Inference · API key", tab: "prime_inference", group: "other" },
   { route: "openrouter", title: "OpenRouter", subtitle: () => "Selected providers · API key", tab: "openrouter", group: "other" },
   { route: "engy", title: "Engy", subtitle: () => "No-logging & region options · API key", tab: "engy", group: "other" },
