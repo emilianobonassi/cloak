@@ -134,9 +134,9 @@ struct TrustProofsTests {
     }
     @Test func formalCatalogReflectsRealRepoSpecsAndZ3Coverage() {
         #expect(FormalVerificationCatalog.isAvailable)
-        #expect(FormalVerificationCatalog.tlaModelCount == 47)
-        #expect(FormalVerificationCatalog.stateMachines.count == 47)
-        #expect(FormalVerificationCatalog.tlaConfigCount == 219)
+        #expect(FormalVerificationCatalog.tlaModelCount == 50)
+        #expect(FormalVerificationCatalog.stateMachines.count == 50)
+        #expect(FormalVerificationCatalog.tlaConfigCount == 233)
         #expect(FormalVerificationCatalog.z3EvaluatedCount == 6)
         #expect(FormalVerificationCatalog.z3UnsupportedCount == 0)
         #expect(FormalVerificationCatalog.lean4TheoremCount == 13)
