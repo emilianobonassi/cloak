@@ -998,7 +998,6 @@ pub fn pearl_settle_turn(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut state = load_pearl_state_raw(data_dir);
     state.sync_daily_spend_for_day(now);
-    let today = pearl_utc_day(now);
     let key = canonical_pearl_dir(data_dir);
     let (removed, remaining_turns, remaining_in_flight) = {
         let mut map = pearl_inflight_map()
