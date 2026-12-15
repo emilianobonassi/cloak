@@ -54,8 +54,10 @@ fn sample_catalog(
             quantization: None,
             input_usd_per_mtok: Some(1.0),
             output_usd_per_mtok: Some(2.0),
+            cached_input_usd_per_mtok: None,
             capabilities: vec![],
             supported_parameters: vec![],
+            created: None,
         }],
     }
 }
