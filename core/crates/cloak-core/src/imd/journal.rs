@@ -29,7 +29,7 @@ const IMD_BEARER_AAD: &[u8] = b"cloak-imd-bearer-v1";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ImdJournalError {
-    #[error("IMD payment journal is corrupted and kept intact fail-closed: {0}")]
+    #[error("IMD payment journal is corrupted and kept intact without overwriting: {0}")]
     CorruptedJournal(String),
     #[error("duplicate IMD operation or requestKey '{0}'; reconcile instead of double-buying")]
     DuplicateOperation(String),
