@@ -90,28 +90,45 @@ if [ -z "$dev" ] && [ "$pack_mode" = "slim" ] && [ "${CLOAK_ALLOW_PARTIAL_PACKS:
 	[ -f "workers/orbio-incognito/src/worker.mjs" ] && [ -d "workers/orbio-incognito/node_modules" ] || { echo "ERROR: slim release requires workers/orbio-incognito/node_modules." >&2; exit 1; }
 fi
 
+# Default build parallelism to half the host's logical cores (clamped 2..8),
+# overrideable with CLOAK_BUILD_JOBS=N (e.g. 2 for low-priority background runs).
+build_jobs="${CLOAK_BUILD_JOBS:-}"
+if [ -z "$build_jobs" ]; then
+	ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+	build_jobs=$((ncpu / 2))
+	[ "$build_jobs" -lt 2 ] && build_jobs=2
+	[ "$build_jobs" -gt 8 ] && build_jobs=8
+fi
+case "$build_jobs" in
+''|*[!0-9]*) echo "error: CLOAK_BUILD_JOBS must be a positive integer (got '$build_jobs')" >&2; exit 2 ;;
+esac
+[ "$build_jobs" -ge 1 ] || { echo "error: CLOAK_BUILD_JOBS must be >= 1" >&2; exit 2; }
+if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+	export RUSTC_WRAPPER=sccache
+fi
+
 # The cd matters: rustup reads rust-toolchain.toml from the working folder.
-(cd guest/near && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 --bin cloak-near)
-(cd guest/sender && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 --bin cloak-sender)
+(cd guest/near && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" --bin cloak-near)
+(cd guest/sender && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" --bin cloak-sender)
 wallet_flags=""
 ffi_extra_flags=""
 if [ -n "$dev" ]; then
 	# From inside wallet/, so its pinned Rust version is the one used.
-	(cd wallet && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 \
+	(cd wallet && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" \
 		--bin cloak-wallet --bin cloak-wallet-testchain)
 	wallet_flags="-Xswiftc -DCLOAK_SHIELDED_WALLET_DEV -Xswiftc -DCLOAK_DEV_PRIVATE_FUNDS"
 	ffi_extra_flags="--dev-private-funds"
 else
-	(cd wallet && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 \
+	(cd wallet && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" \
 		--bin cloak-wallet)
 fi
 # Build the shared Rust core staticlib and confined model-share helper before SwiftPM links RegentsCloak / cloak.
 # shellcheck disable=SC2086
-lockf /tmp/cloak-build.lock nice -n 10 ./scripts/build_cloak_ffi.sh release $ffi_extra_flags
-(cd core && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j 2 --bin cloak-share-worker)
+lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_BUILD_JOBS="$build_jobs" ./scripts/build_cloak_ffi.sh release $ffi_extra_flags
+(cd core && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" --bin cloak-share-worker)
 # Unquoted: two words or none.
 # shellcheck disable=SC2086
-lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_FFI_PROFILE=release swift build --package-path app -c release -j 2 -Xlinker -dead_strip $darkbloom $wallet_flags
+lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_FFI_PROFILE=release swift build --package-path app -c release -j "$build_jobs" -Xlinker -dead_strip $darkbloom $wallet_flags
 bin=$(CLOAK_FFI_PROFILE=release swift build --package-path app -c release --show-bin-path)
 
 if [ -n "$dev" ]; then

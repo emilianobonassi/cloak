@@ -36,15 +36,25 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - if: ${{ !inputs.installer_run_id && !inputs.guest_run_id }}
+      - name: Restore cached x86-64 guest image
+        id: guest_cache
+        if: ${{ !inputs.installer_run_id && !inputs.guest_run_id }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            guest/build/amd64/Image
+            guest/build/amd64/initrd.gz
+            guest/build/amd64/guest-manifest.txt
+          key: cloak-guest-amd64-${{ hashFiles('guest/**', 'scripts/fetch_sources.py', 'reference/sources.json') }}
+      - if: ${{ !inputs.installer_run_id && !inputs.guest_run_id && steps.guest_cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: guest/adapter/go.mod
           cache: false
-      - if: ${{ !inputs.installer_run_id && !inputs.guest_run_id }}
+      - if: ${{ !inputs.installer_run_id && !inputs.guest_run_id && steps.guest_cache.outputs.cache-hit != 'true' }}
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: Fetch pinned sources and build the x86-64 guest
-        if: ${{ !inputs.installer_run_id && !inputs.guest_run_id }}
+        if: ${{ !inputs.installer_run_id && !inputs.guest_run_id && steps.guest_cache.outputs.cache-hit != 'true' }}
         run: |
           uv run scripts/fetch_sources.py
           guest/build.sh amd64

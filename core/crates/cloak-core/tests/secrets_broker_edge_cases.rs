@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use cloak_core::secrets_broker::{ApproverFn, SecretsBroker, SecretsBrokerPolicy, default_op_read};
+#[cfg(unix)]
+use cloak_core::secrets_broker::ApproverFn;
+use cloak_core::secrets_broker::{SecretsBroker, SecretsBrokerPolicy, default_op_read};
 use serde_json::json;
 
 #[test]

@@ -77,12 +77,13 @@ rm -rf "$out" "$work"
 mkdir -p "$out" "$work/volume" "$work/appcast"
 
 # Sends a file to Apple's notary service and waits for its answer. Stops
-# unless that is Accepted, printing Apple's log of why. The answer is read
-# from notarytool's report, whatever its exit status.
+# unless that is Accepted, printing Apple's log of why. Accepts an optional
+# unique label ($2) so multiple notarizations can run safely in parallel.
 notarize() {
-	xcrun notarytool submit "$1" --keychain-profile cloak-notary --wait --output-format plist > "$work/notary.plist" || true
-	id=$(plutil -extract id raw "$work/notary.plist")
-	status=$(plutil -extract status raw "$work/notary.plist")
+	plist="$work/notary-${2:-single}.plist"
+	xcrun notarytool submit "$1" --keychain-profile cloak-notary --wait --output-format plist > "$plist" || true
+	id=$(plutil -extract id raw "$plist")
+	status=$(plutil -extract status raw "$plist")
 	if [ "$status" != Accepted ]; then
 		xcrun notarytool log "$id" --keychain-profile cloak-notary >&2
 		echo "Apple's notary service answered $status for $1." >&2
@@ -90,35 +91,45 @@ notarize() {
 	fi
 }
 
+# Submit Cloak.app and all staged on-demand runtime pack binaries to Apple's
+# notary service in parallel (each signed binary gets fresh notarization for its
+# exact CDHash, without 5x serial wait latency).
+notary_pids=""
 ditto -c -k --keepParent "$app" "$work/Cloak.zip"
-notarize "$work/Cloak.zip"
-xcrun stapler staple "$app"
-xcrun stapler validate "$app"
+notarize "$work/Cloak.zip" app &
+notary_pids="$notary_pids $!"
 
-# Notarize the on-demand vMLX executable binary (when slim build produced runtime packs)
-# so Apple's notarization service registers its CDHash before users fetch it on demand.
 if [ -f "app/build/runtime-packs-staging/vmlx/worker/cloak-worker-vmlx" ]; then
 	ditto -c -k "app/build/runtime-packs-staging/vmlx/worker/cloak-worker-vmlx" "$work/cloak-worker-vmlx.zip"
-	notarize "$work/cloak-worker-vmlx.zip"
+	notarize "$work/cloak-worker-vmlx.zip" vmlx &
+	notary_pids="$notary_pids $!"
 fi
 if [ -f "app/build/runtime-packs-staging/anon_funds_ppv2/node" ]; then
 	mkdir -p "$work/ppv2-notary"
 	cp "app/build/runtime-packs-staging/anon_funds_ppv2/node" "$work/ppv2-notary/node"
 	find "app/build/runtime-packs-staging/anon_funds_ppv2/worker/node_modules" -type f -name '*.node' -exec cp {} "$work/ppv2-notary/" \;
 	ditto -c -k "$work/ppv2-notary" "$work/anon-funds-ppv2-notary.zip"
-	notarize "$work/anon-funds-ppv2-notary.zip"
+	notarize "$work/anon-funds-ppv2-notary.zip" ppv2 &
+	notary_pids="$notary_pids $!"
 fi
 if [ -f "app/build/runtime-packs-staging/orbio_incognito/node" ]; then
 	mkdir -p "$work/orbio-notary"
 	cp "app/build/runtime-packs-staging/orbio_incognito/node" "$work/orbio-notary/node"
 	find "app/build/runtime-packs-staging/orbio_incognito/worker/node_modules" -type f -name '*.node' -exec cp {} "$work/orbio-notary/" \;
 	ditto -c -k "$work/orbio-notary" "$work/orbio-incognito-notary.zip"
-	notarize "$work/orbio-incognito-notary.zip"
+	notarize "$work/orbio-incognito-notary.zip" orbio &
+	notary_pids="$notary_pids $!"
 fi
 if [ -f "app/build/runtime-packs-staging/anon_funds_zcash/cloak-zcash-wallet" ]; then
 	ditto -c -k "app/build/runtime-packs-staging/anon_funds_zcash/cloak-zcash-wallet" "$work/cloak-zcash-wallet.zip"
-	notarize "$work/cloak-zcash-wallet.zip"
+	notarize "$work/cloak-zcash-wallet.zip" zcash &
+	notary_pids="$notary_pids $!"
 fi
+for npid in $notary_pids; do
+	wait "$npid"
+done
+xcrun stapler staple "$app"
+xcrun stapler validate "$app"
 for pack in app/build/runtime-packs/Cloak-Runtime-*.tar.gz; do [ -f "$pack" ] && cp "$pack" "$out/"; done
 python3 -c 'import json,os,sys; m=json.load(open(sys.argv[1])); d=sys.argv[2]; req={"linux_vm","vmlx","anon_funds_ppv2","orbio_incognito"}; p={x["id"]:os.path.basename(x["archive_url"]) for x in m.get("runtime_packs",[])}; miss=sorted(req-set(p)); assert not miss, f"Missing runtime packs: {miss}"; [sys.exit(f"Missing pack archive: {p[k]}") for k in sorted(req) if not os.path.isfile(os.path.join(d,p[k]))]; print("RUNTIME_PACKS_OK:", ",".join(sorted(req)))' "$app/Contents/Resources/manifest.json" "$out"
 
@@ -168,19 +179,21 @@ case $code in
 	;;
 esac
 ln -f "$dmg" "$work/appcast/$(basename "$dmg")"
-# Stage up to 3 most recent previous DMGs for delta generation.
+# Stage up to CLOAK_MAX_DELTAS (default 3) most recent previous DMGs for delta generation.
+delta_compression="${CLOAK_DELTA_COMPRESSION:-lzfse}"
+max_deltas="${CLOAK_MAX_DELTAS:-3}"
 delta_sources=0
 for prev in $(ls -t "$history"/Regents-Cloak-*-*.dmg 2>/dev/null || true); do
 	prev_base=$(basename "$prev")
 	[ "$prev_base" = "Regents-Cloak-$tag.dmg" ] && continue
 	ln -f "$prev" "$work/appcast/$prev_base"
 	delta_sources=$((delta_sources + 1))
-	[ "$delta_sources" -ge 3 ] && break
+	[ "$delta_sources" -ge "$max_deltas" ] && break
 done
 # Release notes are read from a file named as the image; .txt is plain text.
 cp app/release-notes.md "$work/appcast/Regents-Cloak-$tag.txt"
 "$generate_appcast" "$@" --account cloak --embed-release-notes --maximum-versions 0 \
-	--maximum-deltas 3 --delta-compression lzma --versions "$build" \
+	--maximum-deltas "$max_deltas" --delta-compression "$delta_compression" --versions "$build" \
 	--full-release-notes-url "https://github.com/regents-ai/cloak/releases" \
 	--link "https://regents.sh/cloak" \
 	--download-url-prefix "$downloads/$tag/" "$work/appcast"

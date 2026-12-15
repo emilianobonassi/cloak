@@ -113,14 +113,13 @@ dmg_url="https://github.com/$source_repo/releases/download/$tag/$dmg_name"
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cloak-homebrew-tap.XXXXXX")
 cleanup() {
+	rm -rf "$tmp/tap"
 	rm -f \
 		"$tmp/release.json" \
 		"$tmp/SHA256SUMS.txt" \
 		"$tmp/cask_meta.json" \
 		"$tmp/old.rb" \
 		"$tmp/new.rb" \
-		"$tmp/payload.json" \
-		"$tmp/put_resp.json" \
 		"$tmp/verify_meta.json" \
 		"$tmp/verify.rb"
 	rmdir "$tmp" 2>/dev/null || true
@@ -215,7 +214,7 @@ done
 # Fetch current Casks/regents-cloak.rb from regents-ai/homebrew-tap.
 gh api "repos/$tap_repo/contents/$cask_path" > "$tmp/cask_meta.json"
 
-blob_sha=$(python3 - "$tmp/cask_meta.json" "$tmp/old.rb" "$tmp/new.rb" "$cask_version" "$dmg_sha256" <<'PY'
+python3 - "$tmp/cask_meta.json" "$tmp/old.rb" "$tmp/new.rb" "$cask_version" "$dmg_sha256" <<'PY'
 import base64, json, re, sys
 
 meta = json.load(open(sys.argv[1], "r", encoding="utf-8"))
@@ -243,9 +242,7 @@ if s_count != 1:
     sys.exit(f"Expected exactly 1 sha256 line in Casks/regents-cloak.rb, found {s_count}.")
 
 open(new_path, "w", encoding="utf-8").write(new_text)
-print(meta["sha"])
 PY
-)
 
 ruby -c "$tmp/new.rb" >/dev/null
 
@@ -260,28 +257,16 @@ if [ "$dry_run" -eq 1 ]; then
 	exit 0
 fi
 
-python3 - "$tmp/new.rb" "$blob_sha" "$release" "$build" "$tmp/payload.json" <<'PY'
-import base64, json, sys
-
-new_bytes = open(sys.argv[1], "rb").read()
-blob_sha, release, build, out_path = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-payload = {
-    "message": f"Update Regents Cloak cask to {release} ({build})",
-    "content": base64.b64encode(new_bytes).decode("ascii"),
-    "sha": blob_sha,
-    "branch": "main",
-}
-open(out_path, "w", encoding="utf-8").write(json.dumps(payload))
-PY
-
-gh api --method PUT "repos/$tap_repo/contents/$cask_path" --input "$tmp/payload.json" > "$tmp/put_resp.json"
-
-commit_sha=$(python3 - "$tmp/put_resp.json" <<'PY'
-import json, sys
-resp = json.load(open(sys.argv[1], "r", encoding="utf-8"))
-print(resp["commit"]["sha"][:7])
-PY
-)
+# Push an ED25519/GPG-signed git commit so repositories enforcing verified
+# signatures accept the update (GitHub Contents REST API PUT creates unsigned commits).
+tap_dir="$tmp/tap"
+gh repo clone "$tap_repo" "$tap_dir" -- --depth 5 --branch main >/dev/null
+cp "$tmp/new.rb" "$tap_dir/$cask_path"
+git -C "$tap_dir" add "$cask_path"
+git -C "$tap_dir" commit -S -m "Update Regents Cloak cask to $release ($build)" >/dev/null
+git -C "$tap_dir" verify-commit HEAD >/dev/null
+commit_sha=$(git -C "$tap_dir" rev-parse --short=7 HEAD)
+git -C "$tap_dir" push origin HEAD:refs/heads/main >/dev/null
 
 # Read back the live cask from GitHub to confirm the committed bytes match exactly.
 gh api "repos/$tap_repo/contents/$cask_path" > "$tmp/verify_meta.json"

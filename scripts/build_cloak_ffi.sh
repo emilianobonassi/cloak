@@ -13,6 +13,9 @@ for arg in "$@"; do
 done
 
 CARGO_ARGS=(build -p cloak-ffi --manifest-path "$ROOT/core/Cargo.toml")
+if [[ -n "${CLOAK_BUILD_JOBS:-}" ]]; then
+  CARGO_ARGS+=(-j "$CLOAK_BUILD_JOBS")
+fi
 if [[ "$DEV_PRIVATE_FUNDS" == "1" ]]; then
   CARGO_ARGS+=(--features dev-private-funds)
 fi
