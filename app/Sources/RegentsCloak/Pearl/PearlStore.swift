@@ -130,7 +130,7 @@ final class PearlStore {
         await refreshSpendSummary()
     }
 
-    nonisolated static func syncViaTor(_ viaTor: Bool) {
+    static func syncViaTor(_ viaTor: Bool) {
         let dir = Launch.layout.support.path
         Task.detached(priority: .utility) {
             struct Params: Encodable, Sendable { let dataDir: String; let viaTor: Bool }
