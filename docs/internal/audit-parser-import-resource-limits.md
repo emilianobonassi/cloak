@@ -5,9 +5,9 @@
 - **Audit Branch:** `audit/parser-import-resource-limits`
 - **Scope:** All macOS Swift (`CloakChat`, `RegentsCloak`), Rust shared core (`cloak-core`, `cloak-model-share`, `cloak-win-sandbox`), and Windows/Linux Tauri (`windows/src-tauri`) parsers, importers, metadata inspectors, archive extractors, and confined worker launchers.
 
-> [!IMPORTANT]
-> **Verification Honesty Notice (Zero Heavy Builds Executed):**
-> All findings and fixes below are **source-verified and statically checked** (`swiftc -frontend -parse -swift-version 6`, `python3 scripts/check_budgets.py`, `python3 scripts/bench_memory.py --smoke`, `python3 scripts/check_release_readiness.py --ci`, `git diff --check`, line-by-line Rust diff audit). **Zero heavy builds (`cargo`, `swift build`, `swift test`, `xcodebuild`) and zero runtime test executions have been run yet** per the zero-heavy-build policy. This branch awaits **Watchdog `SOURCE-ONLY PASS`** and a **Co-Chief heavy build slot** for full Rust & Swift compile/test verification.
+> [!NOTE]
+> **Verification Status (Phase 2 Compiled & Runtime Tested):**
+> All 23 P1 fixes and 14 regression tests have been **compiled and runtime-verified** across Rust (`cloak-core` 362/362, `cloak-model-share` `bencode` + `wave_b2_interop` + `worker_confinement` 7/7, `windows/src-tauri --lib` 101/101), FFI (`build_cloak_ffi.sh debug`), macOS Swift PROD + DEV builds, and macOS `swift test` (75/75 across 7 suites), with **zero compiler warnings** and `NO_BUILD_DIRS_OK`. Note: full `cloak-model-share --lib` passed 27/28 with 1 pre-existing unrelated failure on `origin/main @ 5e2dd7fc` (`coordinator::tests::unchanged_policy_keeps_the_epoch` in untouched `coordinator.rs`).
 
 ---
 
@@ -88,20 +88,25 @@
 
 ### macOS Swift Regression Tests Added (`app/Tests/CloakTests/ParserImportResourceLimitTests.swift`, `0 prod LOC`)
 1. `pdfSafetyGuardValidAndHostileCases` — valid multi-stream Flate PDF accepted; non-PDF, deep `[` and `(` nesting, >512B padded chained `/FlateDecode`, >4,096 streams, and real >8 MiB RFC 1950 Flate decompression bomb all rejected.
-2. `localAttachmentImageRichDocAndRtfdBounds` — valid-CRC 400 MP (`20,000 × 20,000`) PNG rejected with `"100 MP"` before bitmap decode; HTML disguised as `.rtf` rejected under explicit `.documentType = .rtf`; symlinked `.rtfd` rejected.
+2. `localAttachmentImageRichDocAndRtfdBounds` — valid 58-byte 121 MP (`11,000 × 11,000`) BMP header rejected with `"100 MP"` before bitmap decode; HTML disguised as `.rtf` rejected under explicit `.documentType = .rtf`; symlinked `.rtfd` rejected.
 3. `localMemoryStoreBoundsOversizedFiles` — >64 KiB `USER.md` ignored on load and oversized Hermes file never truncated on sync.
 4. `localFolderRAGIndexRejectsPDFBombAndCancels` — hostile PDF bomb produces 0 chunks cleanly while sibling `.md` indexes; `check:` cancellation callback propagates immediately.
 5. `conversationExportImporterBoundsCounts` — >10,000 conversations rejected fail-closed; single conversation capped at 5,000 messages.
 
 ---
 
-## 5. Static Verification Gate Results (Zero Heavy Builds)
+## 5. Verification Gate Results (Phase 1 Static + Phase 2 Compiled & Runtime)
 
 | Gate | Command | Result |
 |---|---|---|
-| Swift 6 Syntax & Parse | `swiftc -frontend -parse -swift-version 6` (all 5 modified Swift files + `ParserImportResourceLimitTests.swift`) | **PASS (`SWIFTC_PARSE_OK`)** |
+| Rust `cloak-core` Unit + Integration | `cargo test --manifest-path core/Cargo.toml -p cloak-core` | **PASS (`362 passed, 0 failed, 1 ignored`; 0 warnings)** |
+| Rust `cloak-model-share` Scope | `cargo test --manifest-path core/Cargo.toml -p cloak-model-share --lib -- bencode` + `--test wave_b2_interop --test worker_confinement` | **PASS (`7/7 passed`; full `--lib` 27/28 with 1 pre-existing untouched `coordinator::tests::unchanged_policy_keeps_the_epoch` failure on `5e2dd7fc`)** |
+| Rust `windows/src-tauri` Lib | `cargo test --manifest-path windows/src-tauri/Cargo.toml --lib` | **PASS (`101 passed, 0 failed, 1 ignored`; 0 warnings)** |
+| Rust → Swift FFI Static Library | `./scripts/build_cloak_ffi.sh debug` | **PASS** |
+| macOS Swift Build (PROD) | `swift build --package-path app --target RegentsCloak` | **PASS (`Build complete!`, 0 warnings)** |
+| macOS Swift Build (DEV) | `swift build --package-path app --target RegentsCloak -Xswiftc -DCLOAK_DEV_PRIVATE_FUNDS` | **PASS (`Build complete!`, 0 warnings)** |
+| macOS Swift Testing Suites | `swift test --package-path app --filter "ParserImportResourceLimitTests\|StateMachineTests\|LocalCapabilitiesPhase1Tests\|LocalLibraryTests\|HardeningV090Tests\|WatchdogPolishTests\|MacOSAuditRegressionTests"` | **PASS (`75/75 passed across 7 suites`, 0 warnings)** |
 | LOC & Formal Budget Gate | `python3 scripts/check_budgets.py` | **PASS (`BUDGET_GATE_OK`: `305,068 / <= 315,000` prod LOC, `+9,932` headroom)** |
 | Memory Static Invariants | `python3 scripts/bench_memory.py --smoke` | **PASS (13/13 `[OK]`)** |
 | Release Readiness CI | `python3 scripts/check_release_readiness.py --ci` | **PASS (`RELEASE_READINESS_OK`)** |
-| Diff & Zero-Build Hygiene | `git diff --check` + no `core/target`, `app/.build`, `windows/src-tauri/target` | **PASS (`GIT_DIFF_CLEAN`, `NO_BUILD_DIRS_OK`)** |
-| Heavy Compile / Runtime Tests | `cargo test`, `swift test` | **NOT YET EXECUTED** — intentionally deferred pending Watchdog `SOURCE-ONLY PASS` and Co-Chief build slot |
+| Diff & Clean-Dir Hygiene | `git diff --check` + no `core/target`, `wallet/target`, `app/.build`, `windows/src-tauri/target`, `windows/dist` | **PASS (`GIT_DIFF_CLEAN`, `NO_BUILD_DIRS_OK`)** |
