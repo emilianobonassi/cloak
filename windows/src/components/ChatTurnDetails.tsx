@@ -41,7 +41,6 @@ const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   akashml: "Direct AkashML server (temporary processing with up to 30-day error-log exception).",
   malibu: "Malibu Client — Apple Silicon inference pool with your API key (1M free tokens/day; hosts see plaintext, no compute proofs).",
   chutes: "Chutes — standard HTTPS is not end-to-end encrypted; encrypted mode is currently blocked.",
-  pearl: "Pearl Inference Platform — prepaid USD API key (full desktop workspace integration pending).",
   orbio_incognito: "Encrypted single-prompt private text verified offline via your Orbio account (key custody not independently verified).",
   orbio_gateway: "Standard Orbio cloud models (streaming, tools, and vision — not privately verified).",
   opengradient_private: "OpenGradient Account/Key — verified proxy with local signature checks (no wallet); upstream providers receive plaintext.",
