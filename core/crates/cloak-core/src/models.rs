@@ -16,6 +16,25 @@ pub const PARALLEL_DOWNLOAD_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024; pub const P
 impl ModelRole {
     pub const fn title(self) -> &'static str { match self { Self::Everyday => "Everyday", Self::FastSmall => "Fast & small", Self::CodingTools => "Coding & tools",
             Self::MoreModels => "More models", } } }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CatalogCategory {
+    FastDecisions,
+    #[default]
+    EverydayAgentic,
+    SmarterSlower,
+    Scientific,
+}
+impl CatalogCategory {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::FastDecisions => "Fast Decisions",
+            Self::EverydayAgentic => "Everyday, Agentic",
+            Self::SmarterSlower => "Smarter, Slower",
+            Self::Scientific => "Scientific",
+        }
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub enum GpuBackend { Cuda, Vulkan, Rocm, Metal, CpuAvx2, CpuArm64 }
 impl GpuBackend {
     pub const fn label(self) -> &'static str { match self { Self::Cuda => "CUDA", Self::Vulkan => "Vulkan", Self::Rocm => "ROCm", Self::Metal => "Metal", Self::CpuAvx2 => "CPU",
@@ -35,14 +54,27 @@ impl ModelFileSpec {
     pub fn is_draft_gguf(&self) -> bool { let lower = self.path.to_ascii_lowercase(); lower.ends_with(".gguf") && lower.contains("draft") } }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct DrafterSpec { pub id: String, pub path: String, pub repo: String,
     pub revision: String, pub size: u64, pub sha256: String, #[serde(default)] pub spec_type: Option<String>, }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct CatalogModelSpec { pub id: String, pub manifest_name: String,
-    pub display_name: String, pub role: ModelRole, pub role_title: String, pub summary: String, pub repo: String, pub revision: String, pub license: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogModelSpec {
+    pub id: String,
+    pub manifest_name: String,
+    pub display_name: String,
+    pub role: ModelRole,
+    pub role_title: String,
+    #[serde(default)]
+    pub catalog_category: CatalogCategory,
+    pub summary: String,
+    pub repo: String,
+    pub revision: String,
+    pub license: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub declared_license: Option<String>, pub engine: String,
     pub is_gguf: bool, pub has_mmproj: bool, pub total_bytes: u64, pub memory_gib: f64, pub context_tokens: u32, pub files: Vec<ModelFileSpec>,
     pub unfiltered_lora: Option<AdapterSpec>, #[serde(default, skip_serializing_if = "Option::is_none")] pub min_engine_build: Option<u32>, #[serde(default)]
     pub drafters: Vec<DrafterSpec>, }
 impl CatalogModelSpec {
     pub fn requires_engram_ssd_streaming(&self) -> bool { self.manifest_name.starts_with("deepseek-v41-flash-") }
+    pub fn is_external_decision_runtime(&self) -> bool { !self.is_gguf && self.engine.eq_ignore_ascii_case("vllm/sglang") }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub struct VerifiedFileRecord { pub path: String, pub size_bytes: u64, pub sha256: String }
@@ -75,30 +107,137 @@ pub struct AdapterStatus { pub spec: AdapterSpec, pub installed: bool, pub downl
 }
 #[derive(Debug, Deserialize)] struct RawManifestFile { path: String, #[serde(default)] remote_path: Option<String>, #[serde(default)] size: u64, #[serde(default)] sha256: String,
     #[serde(default)] from: Option<String>, } struct CuratedMapping { id: &'static str, manifest_name: &'static str, display_name: &'static str, role: ModelRole,
-    summary: &'static str, default_memory_gib: f64, default_context: u32, }
-const fn curated(id: &'static str, manifest_name: &'static str, display_name: &'static str, role: ModelRole, summary: &'static str, default_memory_gib: f64, default_context: u32,
-) -> CuratedMapping { CuratedMapping { id, manifest_name, display_name, role, summary, default_memory_gib, default_context } } const CURATED_WINDOWS_CATALOG: &[CuratedMapping] = &[
-    curated("inkling-2-mini-2.6", "inkling-mini-ora-2.6bpw", "Inkling 2 Mini (Compact + Vision · Ora 2.6bpw)", ModelRole::Everyday,
-        "9.1 GB mixed-sensitivity GGUF + BF16 vision projector for everyday chat & local docs (16 GB+ RAM).", 9.5, 19_456),
-    curated("inkling-2-mini-2.4", "inkling-mini-ora-2.4bpw", "Inkling 2 Mini (Ultra-Compact + Vision · Ora 2.4bpw)", ModelRole::Everyday,
-        "8.4 GB ultra-compact vision GGUF + BF16 projector keeping maximum RAM headroom on 16 GB PCs.", 8.9, 19_456),
-    curated("qwen4-35b-a3b-ud-q3", "qwen4-35b-a3b-ud-q3", "Qwen4 35B-A3B (Vision · MoE)", ModelRole::Everyday,
-        "35B sparse MoE / 3B active + SSD-streamed Engram table + vision projector (32 GB+ RAM / 24 GB+ VRAM).", 21.5, 32_768),
-    curated("smollm2-360m-instruct", "smollm2-360m-instruct", "SmolLM2 360M Instruct", ModelRole::FastSmall,
-        "A small model for short offline chats. Choose Qwen3 4B for Library questions.", 1.0, 4_096), curated("qwen3-4b", "qwen3-4b", "Qwen3 4B", ModelRole::FastSmall,
-        "Ask questions about your Library or chat offline after downloading the model.", 4.0, 4_096),
-    curated("qwen35-4b", "qwen35-4b-vmlx", "Qwen 3.5 4B (Fast + Vision)", ModelRole::FastSmall,
-        "Compact 3.1 GB multimodal model for quick replies, summaries, and tight-memory systems (8 GB+ RAM).", 4.2, 32_768),
-    curated("qwen38-27b", "qwen38-27b-vmlx", "Qwen 3.8 27B (Coding + Vision)", ModelRole::CodingTools,
-        "Flagship 27B coding, tool-calling, and vision checkpoint for high-memory workstations (32 GB+ RAM).", 26.0, 32_768),
-    curated("deepseek-v41-flash-1214-iq1m", "deepseek-v41-flash-1214-iq1m", "DeepSeek V4.1 Flash 1214 (64 GB+ · 1-bit)", ModelRole::CodingTools,
-        "Opt-in Unsloth Dynamic 3.0 1-bit UD-IQ1_M (250.4 GB across 5 shards, 110.6 GB SSD-streamed Engram table; 64 GB+ RAM).", 48.0, 32_768),
-    curated("inkling-mini-cyber-iq4", "inkling-mini-cyber-iq4", "Inkling 2 Mini Cyber (Security + Vision · IQ4_NL)", ModelRole::MoreModels,
-        "Opt-in cybersecurity & CVE triage GGUF specialist + F16 mmproj vision projector (24 GB+ VRAM / 32 GB RAM).", 19.0, 19_456),
-    curated("inkling-mini-cyber-q6k", "inkling-mini-cyber-q6k", "Inkling 2 Mini Cyber (High Precision · Q6_K)", ModelRole::MoreModels,
-        "Higher-precision Q6_K cybersecurity GGUF specialist + F16 mmproj vision projector (32 GB+ VRAM / 36 GB+ RAM).", 26.0, 19_456),
-    curated("deepseek-v41-flash-1214-iq1s", "deepseek-v41-flash-1214-iq1s", "DeepSeek V4.1 Flash 1214 Compact (64 GB+ · 1-bit)", ModelRole::MoreModels,
-        "Opt-in compact Unsloth Dynamic 3.0 1-bit UD-IQ1_S (233.0 GB across 5 shards, 110.6 GB SSD-streamed Engram table; 64 GB+ RAM).", 46.0, 32_768),];
+    catalog_category: CatalogCategory, summary: &'static str, default_memory_gib: f64, default_context: u32, }
+const fn curated(
+    id: &'static str,
+    manifest_name: &'static str,
+    display_name: &'static str,
+    group: (ModelRole, CatalogCategory),
+    summary: &'static str,
+    default_memory_gib: f64,
+    default_context: u32,
+) -> CuratedMapping {
+    CuratedMapping {
+        id,
+        manifest_name,
+        display_name,
+        role: group.0,
+        catalog_category: group.1,
+        summary,
+        default_memory_gib,
+        default_context,
+    }
+}
+const CURATED_WINDOWS_CATALOG: &[CuratedMapping] = &[
+    curated(
+        "inkling-2-mini-2.6",
+        "inkling-mini-ora-2.6bpw",
+        "Inkling 2 Mini (Compact + Vision · Ora 2.6bpw)",
+        (ModelRole::Everyday, CatalogCategory::EverydayAgentic),
+        "9.1 GB mixed-sensitivity GGUF + BF16 vision projector for everyday chat & local docs (16 GB+ RAM).",
+        9.5,
+        19_456,
+    ),
+    curated(
+        "inkling-2-mini-2.4",
+        "inkling-mini-ora-2.4bpw",
+        "Inkling 2 Mini (Ultra-Compact + Vision · Ora 2.4bpw)",
+        (ModelRole::Everyday, CatalogCategory::EverydayAgentic),
+        "8.4 GB ultra-compact vision GGUF + BF16 projector keeping maximum RAM headroom on 16 GB PCs.",
+        8.9,
+        19_456,
+    ),
+    curated(
+        "qwen4-35b-a3b-ud-q3",
+        "qwen4-35b-a3b-ud-q3",
+        "Qwen4 35B-A3B (Vision · MoE)",
+        (ModelRole::Everyday, CatalogCategory::EverydayAgentic),
+        "35B sparse MoE / 3B active + SSD-streamed Engram table + vision projector (32 GB+ RAM / 24 GB+ VRAM).",
+        21.5,
+        32_768,
+    ),
+    curated(
+        "nvidia-nemotron-3.5-decision-8b-nvfp4",
+        "nvidia-nemotron-3.5-decision-8b-nvfp4",
+        "NVIDIA Nemotron-3.5-Decision-8B (NVFP4)",
+        (ModelRole::FastSmall, CatalogCategory::FastDecisions),
+        "Single-pass 8B decision model (NVFP4 safetensors) serving /v1/systemone on NVIDIA Blackwell GPUs via vLLM or SGLang.",
+        9.0,
+        32_768,
+    ),
+    curated(
+        "smollm2-360m-instruct",
+        "smollm2-360m-instruct",
+        "SmolLM2 360M Instruct",
+        (ModelRole::FastSmall, CatalogCategory::FastDecisions),
+        "A small model for short offline chats. Choose Qwen3 4B for Library questions.",
+        1.0,
+        4_096,
+    ),
+    curated(
+        "qwen3-4b",
+        "qwen3-4b",
+        "Qwen3 4B",
+        (ModelRole::FastSmall, CatalogCategory::FastDecisions),
+        "Ask questions about your Library or chat offline after downloading the model.",
+        4.0,
+        4_096,
+    ),
+    curated(
+        "qwen35-4b",
+        "qwen35-4b-vmlx",
+        "Qwen 3.5 4B (Fast + Vision)",
+        (ModelRole::FastSmall, CatalogCategory::FastDecisions),
+        "Compact 3.1 GB multimodal model for quick replies, summaries, and tight-memory systems (8 GB+ RAM).",
+        4.2,
+        32_768,
+    ),
+    curated(
+        "qwen38-27b",
+        "qwen38-27b-vmlx",
+        "Qwen 3.8 27B (Coding + Vision)",
+        (ModelRole::CodingTools, CatalogCategory::EverydayAgentic),
+        "Flagship 27B coding, tool-calling, and vision checkpoint for high-memory workstations (32 GB+ RAM).",
+        26.0,
+        32_768,
+    ),
+    curated(
+        "deepseek-v41-flash-1214-iq1m",
+        "deepseek-v41-flash-1214-iq1m",
+        "DeepSeek V4.1 Flash 1214 (64 GB+ · 1-bit)",
+        (ModelRole::CodingTools, CatalogCategory::SmarterSlower),
+        "Opt-in Unsloth Dynamic 3.0 1-bit UD-IQ1_M (250.4 GB across 5 shards, 110.6 GB SSD-streamed Engram table; 64 GB+ RAM).",
+        48.0,
+        32_768,
+    ),
+    curated(
+        "inkling-mini-cyber-iq4",
+        "inkling-mini-cyber-iq4",
+        "Inkling 2 Mini Cyber (Security + Vision · IQ4_NL)",
+        (ModelRole::MoreModels, CatalogCategory::EverydayAgentic),
+        "Opt-in cybersecurity & CVE triage GGUF specialist + F16 mmproj vision projector (24 GB+ VRAM / 32 GB RAM).",
+        19.0,
+        19_456,
+    ),
+    curated(
+        "inkling-mini-cyber-q6k",
+        "inkling-mini-cyber-q6k",
+        "Inkling 2 Mini Cyber (High Precision · Q6_K)",
+        (ModelRole::MoreModels, CatalogCategory::EverydayAgentic),
+        "Higher-precision Q6_K cybersecurity GGUF specialist + F16 mmproj vision projector (32 GB+ VRAM / 36 GB+ RAM).",
+        26.0,
+        19_456,
+    ),
+    curated(
+        "deepseek-v41-flash-1214-iq1s",
+        "deepseek-v41-flash-1214-iq1s",
+        "DeepSeek V4.1 Flash 1214 Compact (64 GB+ · 1-bit)",
+        (ModelRole::MoreModels, CatalogCategory::SmarterSlower),
+        "Opt-in compact Unsloth Dynamic 3.0 1-bit UD-IQ1_S (233.0 GB across 5 shards, 110.6 GB SSD-streamed Engram table; 64 GB+ RAM).",
+        46.0,
+        32_768,
+    ),
+];
 pub fn load_curated_catalog(override_path: Option<&Path>) -> Result<Vec<CatalogModelSpec>, ModelError> { let raw_str = match override_path {
         Some(path) if path.is_file() => fs::read_to_string(path)?, _ => EMBEDDED_MODELS_JSON.to_string(), }; parse_curated_catalog_json(&raw_str) }
 pub fn parse_curated_catalog_json(json_str: &str) -> Result<Vec<CatalogModelSpec>, ModelError> { let mut manifest: RawManifest =
@@ -111,9 +250,21 @@ pub fn parse_curated_catalog_json(json_str: &str) -> Result<Vec<CatalogModelSpec
             let total_bytes = if entry.total_bytes > 0 { entry.total_bytes } else { files.iter().map(|f| f.size).sum() }; let answers = entry.answers.as_ref();
             let unfiltered_lora = entry.unfiltered_lora.as_deref().map(|name| resolve_adapter(name, &by_name)).transpose()?;
             let declared_license = raw_declared_license(entry.license.as_deref());
-            Ok(CatalogModelSpec { id: curated.id.into(),
-                manifest_name: entry.name.clone(), display_name: answers.and_then(|a| a.label.clone()).unwrap_or_else(|| curated.display_name.into()), role: curated.role,
-                role_title: curated.role.title().into(), summary: if curated.summary.is_empty() { entry.role.clone() } else { curated.summary.into() }, repo: entry.repo.clone(),
+            Ok(CatalogModelSpec {
+                id: curated.id.into(),
+                manifest_name: entry.name.clone(),
+                display_name: answers
+                    .and_then(|a| a.label.clone())
+                    .unwrap_or_else(|| curated.display_name.into()),
+                role: curated.role,
+                role_title: curated.role.title().into(),
+                catalog_category: curated.catalog_category,
+                summary: if curated.summary.is_empty() {
+                    entry.role.clone()
+                } else {
+                    curated.summary.into()
+                },
+                repo: entry.repo.clone(),
                 revision: entry.revision.clone(), license: declared_license.clone().unwrap_or_else(|| "unspecified".into()), declared_license,
                 engine: entry.engine.clone().unwrap_or_else(|| if is_gguf { "llama.cpp" } else { "mlx" }.into()), is_gguf, has_mmproj, total_bytes,
                 memory_gib: answers.and_then(|a| a.memory_gib).unwrap_or(curated.default_memory_gib),
@@ -156,6 +307,7 @@ pub fn scan_all_installed_models(models_dir: &Path, override_manifest: Option<&P
                 let a = e.answers.as_ref(); let declared_license = raw_declared_license(e.license.as_deref());
                 let spec = CatalogModelSpec { id: e.name.clone(), manifest_name: e.name.clone(),
                     display_name: a.and_then(|x| x.label.clone()).unwrap_or_else(|| e.name.clone()), role: ModelRole::Everyday, role_title: "Everyday".into(),
+                    catalog_category: CatalogCategory::EverydayAgentic,
                     summary: e.role.clone(), repo: e.repo.clone(), revision: e.revision.clone(), license: declared_license.clone().unwrap_or_else(|| "unspecified".into()), declared_license,
                     engine: e.engine.clone().unwrap_or_else(|| if is_gguf { "llama.cpp" } else { "mlx" }.into()), is_gguf, has_mmproj, total_bytes,
                     memory_gib: a.and_then(|x| x.memory_gib).unwrap_or(10.0), context_tokens: a.and_then(|x| x.context_tokens).unwrap_or(19_456),
@@ -497,7 +649,13 @@ fn model_family_key(id: &str) -> String { let low = id.to_ascii_lowercase(); ["i
         .iter().find(|p| low.starts_with(**p)).map(|p| (*p).into()).unwrap_or_else(|| low.split('-').take(2).collect::<Vec<_>>().join("-")) }
 pub fn recommended_for_hardware(catalog: &[CatalogModelSpec], ram_bytes: u64, engine_build: u32) -> Vec<CatalogModelSpec> {
     let budget_gib = (ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 0.75;
-    let compat: Vec<&CatalogModelSpec> = catalog.iter().filter(|m| m.min_engine_build.is_none_or(|min| engine_build >= min)).collect();
+    let compat: Vec<&CatalogModelSpec> = catalog
+        .iter()
+        .filter(|m| {
+            !m.is_external_decision_runtime()
+                && m.min_engine_build.is_none_or(|min| engine_build >= min)
+        })
+        .collect();
     let mut best: HashMap<String, &CatalogModelSpec> = HashMap::new(); for m in compat.iter().copied().filter(|m| m.memory_gib <= budget_gib) { best.entry(model_family_key(&m.id))
             .and_modify(|c| if m.memory_gib > c.memory_gib || (m.memory_gib == c.memory_gib && m.total_bytes > c.total_bytes) { *c = m; }).or_insert(m); }
     if best.is_empty() && let Some(sm) = compat.iter().copied().min_by(|a, b| a.memory_gib.partial_cmp(&b.memory_gib).unwrap_or(std::cmp::Ordering::Equal)) {
@@ -614,13 +772,21 @@ mod tests { use super::*; use tokio::io::{AsyncReadExt, AsyncWriteExt}; use toki
     }
     #[test]
     fn embedded_manifest_exposes_curated_models_with_pinned_digests() { let catalog = load_curated_catalog(None).expect("embedded manifest must parse");
-        assert_eq!(catalog.len(), 11); let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["inkling-2-mini-2.6", "inkling-2-mini-2.4", "qwen4-35b-a3b-ud-q3", "smollm2-360m-instruct", "qwen3-4b", "qwen35-4b", "qwen38-27b", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"]);
-        let inkling26 = &catalog[0]; assert!(inkling26.role == ModelRole::Everyday && inkling26.is_gguf && inkling26.has_mmproj && inkling26.revision.len() == 40);
+        assert_eq!(catalog.len(), 12); let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["inkling-2-mini-2.6", "inkling-2-mini-2.4", "qwen4-35b-a3b-ud-q3", "nvidia-nemotron-3.5-decision-8b-nvfp4", "smollm2-360m-instruct", "qwen3-4b", "qwen35-4b", "qwen38-27b", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"]);
+        let inkling26 = &catalog[0]; assert!(inkling26.role == ModelRole::Everyday && inkling26.catalog_category == CatalogCategory::EverydayAgentic && inkling26.is_gguf && inkling26.has_mmproj && inkling26.revision.len() == 40);
         let template = inkling26.files.iter().find(|f| f.path == "chat_template.jinja").expect("chat_template.jinja");
         assert_eq!((template.source_repo.as_str(), template.sha256.len()), ("thinkingmachines/Inkling-2-Mini", 64));
-        let cyber_iq4 = find_curated_model("inkling-mini-cyber-iq4", None).unwrap(); assert!(cyber_iq4.role == ModelRole::MoreModels && cyber_iq4.is_gguf && cyber_iq4.has_mmproj && !cyber_iq4.requires_engram_ssd_streaming());
-        assert_eq!(find_curated_model("inkling-mini-ora-2.6bpw", None).unwrap().id, "inkling-2-mini-2.6"); }
+        let cyber_iq4 = find_curated_model("inkling-mini-cyber-iq4", None).unwrap(); assert!(cyber_iq4.role == ModelRole::MoreModels && cyber_iq4.catalog_category == CatalogCategory::EverydayAgentic && cyber_iq4.is_gguf && cyber_iq4.has_mmproj && !cyber_iq4.requires_engram_ssd_streaming());
+        assert_eq!(find_curated_model("inkling-mini-ora-2.6bpw", None).unwrap().id, "inkling-2-mini-2.6");
+        let nemotron = find_curated_model("nvidia-nemotron-3.5-decision-8b-nvfp4", None).unwrap();
+        assert_eq!((nemotron.role, nemotron.catalog_category, nemotron.engine.as_str(), nemotron.license.as_str(), nemotron.revision.as_str()),
+            (ModelRole::FastSmall, CatalogCategory::FastDecisions, "vllm/sglang", "openmdw-1.1", "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535"));
+        assert!(!nemotron.is_gguf && nemotron.is_external_decision_runtime() && nemotron.files.len() == 10 && nemotron.total_bytes == 7_107_401_161);
+        assert_eq!(nemotron.files.iter().map(|f| f.size).sum::<u64>(), 7_107_401_161);
+        assert_eq!(nemotron.files[0].sha256, "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443");
+        assert_eq!(nemotron.files[1].sha256, "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7");
+        assert!(recommended_for_hardware(&catalog, 32 << 30, u32::MAX).iter().all(|m| m.id != "nvidia-nemotron-3.5-decision-8b-nvfp4")); }
     #[test]
     fn deepseek_v41_flash_five_shard_engram_manifest_and_weights_resolution() {
         for (id, role, quant_dir, total_bytes, shard1_sha) in [
@@ -659,7 +825,7 @@ mod tests { use super::*; use tokio::io::{AsyncReadExt, AsyncWriteExt}; use toki
     async fn download_verifies_sha256_atomically_and_fails_closed_on_mismatch() { let payload = b"cloak-gguf-test-weights-payload-v0.6.4".to_vec();
         let expected_sha = hex::encode(Sha256::digest(&payload)); let base_url = spawn_mock_file_server(payload.clone()).await; let spec = CatalogModelSpec {
             id: "test-model-gguf".into(), manifest_name: "test-model-gguf".into(), display_name: "Test Model".into(),
-            role: ModelRole::Everyday, role_title: "Everyday".into(), summary: "test".into(), repo: "regent/test".into(), revision: "deadbeef".into(), license: "apache-2.0".into(), declared_license: Some("apache-2.0".into()),
+            role: ModelRole::Everyday, role_title: "Everyday".into(), catalog_category: CatalogCategory::EverydayAgentic, summary: "test".into(), repo: "regent/test".into(), revision: "deadbeef".into(), license: "apache-2.0".into(), declared_license: Some("apache-2.0".into()),
             engine: "llama.cpp".into(), is_gguf: true, has_mmproj: false, total_bytes: payload.len() as u64,
             memory_gib: 1.0, context_tokens: 4096, unfiltered_lora: None, min_engine_build: None, drafters: Vec::new(), files: vec![ModelFileSpec {
                 path: "weights.gguf".into(), remote_path: "weights.gguf".into(), source_repo: "regent/test".into(), source_revision: "deadbeef".into(),
@@ -730,7 +896,7 @@ mod tests { use super::*; use tokio::io::{AsyncReadExt, AsyncWriteExt}; use toki
         let rebuilt = load_or_init_checkpoint(&bad_part, &bad_ckpt, &file).unwrap();
         assert!(is_valid_checkpoint_bounds(&rebuilt) && rebuilt.segments[0].start == 0);
         // Paused preallocated parallel .part reads .part.json segment sum (incl. 0 with has_partials), sequential falls back to file len.
-        let pspec = CatalogModelSpec { id: "paused-par".into(), manifest_name: "paused-par".into(), display_name: "Paused".into(), role: ModelRole::Everyday, role_title: "Everyday".into(), summary: "".into(), repo: "r/t".into(), revision: "1".into(), license: "mit".into(), declared_license: Some("mit".into()), engine: "llama.cpp".into(), is_gguf: true, has_mmproj: false, total_bytes: file.size, memory_gib: 1.0, context_tokens: 4096, unfiltered_lora: None, min_engine_build: None, drafters: Vec::new(), files: vec![file.clone()] };
+        let pspec = CatalogModelSpec { id: "paused-par".into(), manifest_name: "paused-par".into(), display_name: "Paused".into(), role: ModelRole::Everyday, role_title: "Everyday".into(), catalog_category: CatalogCategory::EverydayAgentic, summary: "".into(), repo: "r/t".into(), revision: "1".into(), license: "mit".into(), declared_license: Some("mit".into()), engine: "llama.cpp".into(), is_gguf: true, has_mmproj: false, total_bytes: file.size, memory_gib: 1.0, context_tokens: 4096, unfiltered_lora: None, min_engine_build: None, drafters: Vec::new(), files: vec![file.clone()] };
         let pdir = dir.path().join("paused-par"); fs::create_dir_all(&pdir).unwrap();
         let ppart = pdir.join("weights.gguf.part"); let pckpt = checkpoint_file_path(&ppart);
         File::create(&ppart).unwrap().set_len(file.size).unwrap();
@@ -744,7 +910,7 @@ mod tests { use super::*; use tokio::io::{AsyncReadExt, AsyncWriteExt}; use toki
         let shared_mmproj = ModelFileSpec { path: "mmproj-f16.gguf".into(), remote_path: "mmproj-f16.gguf".into(), source_repo: "regent/test".into(), source_revision: "abc".into(),
             size: 4, sha256: "a".repeat(64), }; let make_spec = |id: &str| CatalogModelSpec {
             id: id.into(), manifest_name: id.into(), display_name: id.into(), role: ModelRole::Everyday,
-            role_title: "Everyday".into(), summary: "".into(), repo: "r/t".into(), revision: "1".into(),
+            role_title: "Everyday".into(), catalog_category: CatalogCategory::EverydayAgentic, summary: "".into(), repo: "r/t".into(), revision: "1".into(),
             license: "mit".into(), declared_license: Some("mit".into()), engine: "llama.cpp".into(), is_gguf: true, has_mmproj: true, total_bytes: 8, memory_gib: 1.0, context_tokens: 4096, unfiltered_lora: None,
             min_engine_build: None, drafters: Vec::new(), files: vec![file.clone(), shared_mmproj.clone()], }; let cat = vec![make_spec("quant-a"), make_spec("quant-b")];
         for id in ["quant-a", "quant-b"] { fs::create_dir_all(dir.path().join(id)).unwrap(); fs::write(dir.path().join(id).join("weights.gguf"), b"w").unwrap();

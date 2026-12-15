@@ -48,15 +48,29 @@ public struct DiscoveredLocalModel: Identifiable, Equatable, Hashable, Sendable,
         case splash = "Splash", tensorFold = "TensorFold", mlxServe = "mlx-serve"
         case omlx = "oMLX", mlxExl3 = "mlx-exl3"
         case lmStudio = "LM Studio", ollama = "Ollama", darkbloomLocal = "Darkbloom Local"
-        case compatible = "Local server", llamaServer = "llama-server", jan = "Jan"
+        case compatible = "Local server", llamaServer = "llama-server", jan = "Jan", vllm = "vLLM", sglang = "SGLang"
         case basalt = "Basalt", basaltCUDA = "Basalt CUDA", basaltMac = "Basalt Mac"
 
         public var defaultPort: UInt16? {
             switch self {
-            case .splash: 8000; case .tensorFold: 8080; case .mlxServe: 11234
-            case .lmStudio: 1234; case .ollama: 11434; case .darkbloomLocal, .compatible, .omlx, .mlxExl3: nil
-            case .jan: 1337
-            case .llamaServer, .basalt, .basaltCUDA, .basaltMac: 8080
+            case .splash, .vllm:
+                8000
+            case .sglang:
+                30000
+            case .tensorFold:
+                8080
+            case .mlxServe:
+                11234
+            case .lmStudio:
+                1234
+            case .ollama:
+                11434
+            case .darkbloomLocal, .compatible, .omlx, .mlxExl3:
+                nil
+            case .jan:
+                1337
+            case .llamaServer, .basalt, .basaltCUDA, .basaltMac:
+                8080
             }
         }
         static func fromFFI(_ raw: String) -> ServerKind {
@@ -146,7 +160,7 @@ public enum LocalModelRanking {
     private static let recencyTiers: [(Int, [String])] = [
         (99, ["inkling-2-small", "inkling 2 small", "inkling-small-2"]), (98, ["inkling-2", "inkling 2", "inkling-mini"]),
         (96, ["qwen3.8", "qwen 3.8", "qwen4"]), (95, ["qwen3.6", "qwen 3.6"]), (94, ["deepseek-v4", "deepseek v4"]),
-        (92, ["bonsai-2", "bonsai 2"]), (90, ["gemma-4", "gemma 4"]), (86, ["qwen3.5", "qwen 3.5"]),
+        (92, ["bonsai-2", "bonsai 2"]), (90, ["gemma-4", "gemma 4"]), (88, ["nemotron-3.5", "nemotron 3.5"]), (86, ["qwen3.5", "qwen 3.5"]),
         (84, ["nemotron-3", "nemotron 3"]), (76, ["qwen3", "qwen 3", "llama-4"]), (64, ["deepseek-r1", "deepseek-v3", "llama-3.3"]),
     ]
     private static let qualityTiers: [(Int, [String])] = [
@@ -199,8 +213,11 @@ public enum LocalServerDiscovery {
     static func inferCapabilities(for modelID: String) -> [String] {
         let low = modelID.lowercased(); var caps: [String] = []
         if low.contains("embed") || low.contains("bge-") || low.contains("nomic-embed") { caps.append("embeddings") }
-        if low.contains("decision") || low.contains("systemone") || low.contains("jev") { caps.append("decision") }
-        if !low.contains("embed") && !low.contains("rerank") { caps.append("chat") }
+        let isDecision = low.contains("decision") || low.contains("systemone") || low.contains("jev")
+            || low.contains("nemotron-3.5-decision") || low.contains("nemotronfordecision")
+        if isDecision { caps.append("decision") }
+        let isDecisionOnly = low.contains("nemotron-3.5-decision") || low.contains("nemotronfordecision")
+        if !low.contains("embed") && !low.contains("rerank") && !isDecisionOnly { caps.append("chat") }
         return caps
     }
 
@@ -371,10 +388,15 @@ public enum LocalServerDiscovery {
         return LocalModelRanking.sorted(items.compactMap { item in
             guard let id = item["id"] as? String, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let declaredCaps = (item["capabilities"] as? [String])?.map { $0.lowercased() }
+            let archDecision = (item["architectures"] as? [String])?.contains {
+                let low = $0.lowercased()
+                return low.contains("nemotronfordecision") || low.contains("decision")
+            } ?? false
             let ctx = ["serving_context_limit", "context_length", "max_model_len", "max_context_length", "n_ctx"]
                 .compactMap { (item[$0] as? Int).flatMap { $0 > 0 ? UInt32($0) : nil } }.first
-            let hasDeclared = (declaredCaps != nil) || (ctx != nil)
-            let caps = declaredCaps.map { $0.isEmpty ? ["chat"] : $0 } ?? inferCapabilities(for: id)
+            let hasDeclared = (declaredCaps != nil) || (ctx != nil) || archDecision
+            var caps = declaredCaps.map { $0.isEmpty ? inferCapabilities(for: id) : $0 } ?? inferCapabilities(for: id)
+            if archDecision && !caps.contains("decision") { caps.append("decision") }
             if !includeAuxiliary && !caps.contains("chat") { return nil }
             let ts = (item["created"] as? Double) ?? (item["created"] as? Int).map(Double.init)
             return DiscoveredLocalModel(

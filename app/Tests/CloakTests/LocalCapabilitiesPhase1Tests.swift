@@ -149,5 +149,22 @@ struct LocalCapabilitiesPhase1Tests {
         let m5Guidance256 = LocalModelCatalog.hardwareGuidance(memoryGiB: 256, chipTier: .ultra, chipGeneration: 5)
         #expect(m5Guidance256.contains("Inkling 2 Small") && m5Guidance256.contains("Qwen 3.8 Flash Next 4M"))
         #expect(LocalModelCatalog.records(for: .specialist, memoryGiB: 64, chipTier: .max).contains(where: { $0.id == "kolibri-1.1" }))
+        let nemotron = try #require(LocalModelCatalog.externalDecisionRecord)
+        #expect(nemotron.id == "nvidia-nemotron-3.5-decision-8b-nvfp4" && nemotron.builtInModelName == nil)
+        #expect(nemotron.catalogCategory == .fastDecisions && nemotron.isExternalDecisionRuntime && nemotron.capabilities.decision && !nemotron.capabilities.images)
+        #expect(nemotron.repo == "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4" && nemotron.revision == "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535" && nemotron.license == "openmdw-1.1")
+        #expect(LocalModelCatalog.category(forBuiltInModelName: "qwen35-4b-vmlx") == .fastDecisions)
+        #expect(LocalModelCatalog.category(forBuiltInModelName: "inkling-mini-jangh2") == .everydayAgentic)
+        #expect(LocalModelCatalog.category(forBuiltInModelName: "qwen4-35b-a3b-ud-q3") == .everydayAgentic)
+        #expect(LocalModelCatalog.category(forBuiltInModelName: "deepseek-v41-flash-1214-iq1m") == .smarterSlower)
+        #expect(LocalModelCatalog.category(forBuiltInModelName: "qwen38-flash-next-jang2l") == .smarterSlower)
+        #expect(LocalModelCatalog.records(for: .scientific).contains(where: { $0.id == "bioemu2-mlx" }))
+        let nemotronDisc = LocalServerDiscovery.parseModels(
+            data: Data(#"{"data":[{"id":"nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4","max_model_len":131072,"architectures":["NemotronForDecision"]}]}"#.utf8),
+            kind: .vllm,
+            baseURL: URL(string: "http://127.0.0.1:8000")!,
+            includeAuxiliary: true
+        )
+        #expect(nemotronDisc.count == 1 && nemotronDisc[0].supportsDecisions && !nemotronDisc[0].capabilities.contains("chat"))
     }
 }

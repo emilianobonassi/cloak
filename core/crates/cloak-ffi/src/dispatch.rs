@@ -600,6 +600,49 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             let cat = load_curated_catalog(p.override_path.as_deref()).map_err(|e| FfiError::failed("model_error", e))?;
             val(delete_model_preserving_shared_sidecars(&p.models_dir, &p.model_id, &cat).map_err(|e| FfiError::failed("model_error", e))?)
         }
+        "models.inspect_curated_status" => {
+            let p = ffi_params!(
+                params;
+                models_dir: PathBuf,
+                model_id: String,
+                #[serde(default)]
+                verify_sha256: bool,
+                override_path: Option<PathBuf>
+            );
+            let spec = find_curated_model(&p.model_id, p.override_path.as_deref())
+                .map_err(|e| FfiError::failed("model_error", e))?;
+            let inspected = cloak_core::inspect_model_on_disk(&p.models_dir, spec.clone());
+            let (verified, mismatch) = if inspected.installed && p.verify_sha256 {
+                match cloak_core::models::verify_installed_model(&p.models_dir, &spec) {
+                    Ok(()) => (true, false),
+                    Err(_) => (false, true),
+                }
+            } else {
+                (false, false)
+            };
+            let active = download_tasks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .find_map(|entry| {
+                    if entry.cancel.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let snap = entry.snapshot.lock().ok()?;
+                    (snap.model_id == spec.id && snap.status == "running").then(|| snap.clone())
+                });
+            Ok(json!({
+                "modelId": spec.id,
+                "installed": inspected.installed,
+                "verified": verified,
+                "mismatch": mismatch,
+                "installedBytes": inspected.installed_bytes,
+                "partialBytes": inspected.partial_bytes,
+                "totalBytes": spec.total_bytes,
+                "hasPartials": inspected.has_partials,
+                "activeTask": active,
+            }))
+        }
         "models.sync_policy" => {
             let p = ffi_params!(params; security_profile: SecurityProfile, #[serde(default)] offline_session_enforced: bool);
             let epoch = {
@@ -611,9 +654,20 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 st.policy_epoch
             };
             let mut revoked_tasks = 0usize;
-            if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::AnonCloud) {
-                for entry in download_tasks().lock().unwrap_or_else(|e| e.into_inner()).values() {
-                    if !entry.cancel.swap(true, Ordering::SeqCst) { revoked_tasks += 1; }
+            if p.offline_session_enforced
+                || matches!(
+                    p.security_profile,
+                    SecurityProfile::LocalOnly | SecurityProfile::AnonCloud
+                )
+            {
+                for entry in download_tasks()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                {
+                    if !entry.cancel.swap(true, Ordering::SeqCst) {
+                        revoked_tasks += 1;
+                    }
                 }
             }
             if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly) {
@@ -1114,7 +1168,18 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
             Ok(json!({ "taskId": task_id, "modelId": p.model_id, "totalBytes": total_bytes }))
         }
         "models.download_progress" => { let tid = ffi_params!(params; task_id: String).task_id; let e = download_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(&tid).cloned().ok_or_else(|| FfiError::new("not_found", format!("download task '{tid}' not found")))?; val(e.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()) }
-        "models.download_cancel" => { let tid = ffi_params!(params; task_id: String).task_id; Ok(json!({ "cancelled": download_tasks().lock().unwrap_or_else(|e| e.into_inner()).get(&tid).is_some_and(|e| { e.cancel.store(true, Ordering::Relaxed); true }) })) }
+        "models.download_cancel" => {
+            let tid = ffi_params!(params; task_id: String).task_id;
+            let cancelled = download_tasks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&tid)
+                .is_some_and(|entry| {
+                    entry.cancel.store(true, Ordering::SeqCst);
+                    true
+                });
+            Ok(json!({ "cancelled": cancelled }))
+        }
         "models.inspect_local_gguf" => { let p = ffi_params!(params; path: PathBuf, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>); val(inspect_local_gguf_file(&p.path, default_host_ram_bytes(p.host_ram_bytes), p.host_free_disk_bytes).map_err(|e| FfiError::failed("studio_error", e))?) }
         "models.inspect_hf_repo" | "models.inspect_hf_mlx_repo" => {
             let p = ffi_params!(params; repo_ref: String, preferred_file: Option<String>, security_profile: Option<SecurityProfile>, #[serde(default)] offline_session_enforced: bool, base_url: Option<String>, bearer_token: Option<String>, is_apple_silicon: Option<bool>, host_ram_bytes: Option<u64>, host_free_disk_bytes: Option<u64>);
