@@ -3333,6 +3333,141 @@ async fn open_yukon_url(url: String, window: WebviewWindow, runtime: State<'_, A
 async fn taskmarket_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
     run_taskmarket_action_with_app(&runtime, Some(&app), &action, params).await
 }
+fn resolve_arkhai_evm_wallet(rt: &CloakRuntime, include_key: bool) -> Option<(String, String, Option<zeroize::Zeroizing<String>>)> {
+    let tm_seal = rt.data_dir.join("taskmarket").join("wallet.seal");
+    if tm_seal.is_file() {
+        if include_key {
+            if let Ok(Some(mut tm)) = cloak_core::TaskmarketController::export_wallet_entry_in(&rt.data_dir) {
+                let key = zeroize::Zeroizing::new(std::mem::take(&mut tm.private_key_hex));
+                return Some(("Taskmarket Wallet".into(), tm.address.clone(), Some(key)));
+            }
+        } else if let Ok(ctrl) = cloak_core::TaskmarketController::open(rt.data_dir.clone())
+            && let Some(addr) = ctrl.config.wallet.wallet_address
+            && cloak_core::vault::is_valid_evm_address(&addr)
+        {
+            return Some(("Taskmarket Wallet".into(), addr, None));
+        }
+    }
+    let g = lock_state(&rt.credentials).ok()?;
+    for (kind, label) in [
+        (WalletKind::Venice, "Venice Base Wallet"),
+        (WalletKind::Surplus, "Surplus Base Wallet"),
+        (WalletKind::OpenGradient, "OpenGradient Base Wallet"),
+    ] {
+        if let Some(addr) = g.wallet_address_for_kind(kind) {
+            let key = include_key.then(|| g.wallet_private_key_for_kind(kind).map(|k| zeroize::Zeroizing::new(k.to_string()))).flatten();
+            if !include_key || key.is_some() {
+                return Some((label.into(), addr.to_string(), key));
+            }
+        }
+    }
+    None
+}
+#[tauri::command]
+async fn arkhai_action(
+    action: String,
+    params: Value,
+    window: WebviewWindow,
+    app: AppHandle,
+    runtime: State<'_, Arc<CloakRuntime>>,
+) -> Result<Value, AppError> {
+    if window.label() != "main" {
+        return Err(AppError::InvalidInput("Open Arkhai SCM in the main window.".into()));
+    }
+    run_arkhai_action_with_app(&runtime, Some(&app), &action, params).await
+}
+pub(crate) async fn run_arkhai_action_with_app(
+    rt: &CloakRuntime,
+    app: Option<&AppHandle>,
+    action: &str,
+    mut params: Value,
+) -> Result<Value, AppError> {
+    let op = action.strip_prefix("arkhai.").unwrap_or(action);
+    if !params.is_object() {
+        params = json!({});
+    }
+    let cfg = rt.door_state.config();
+    let has_tor = rt.tor_manager.socks_addr().is_some();
+    if op == "wallet_status" {
+        let Some((label, addr, _)) = resolve_arkhai_evm_wallet(rt, false) else {
+            return Ok(json!({
+                "hasWallet": false,
+                "message": "Create a Taskmarket, Venice, Surplus, or OpenGradient EVM wallet in Private Funds first."
+            }));
+        };
+        if let Some(obj) = params.as_object_mut() {
+            obj.entry("walletAddress").or_insert_with(|| json!(addr));
+        }
+        let mut out = cloak_core::dispatch_arkhai_action_async(
+            &rt.data_dir, op, params, cfg.security_profile(), cfg.offline_session_enforced, has_tor, Utc::now(),
+        )
+        .await
+        .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("hasWallet".into(), json!(true));
+            obj.insert("walletLabel".into(), json!(label));
+        }
+        return Ok(out);
+    }
+    if op == "approve_step_b" {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("liveBroadcast".into(), json!(false));
+        }
+        if let Some(app_handle) = app {
+            let deal_id = params.get("dealId").and_then(Value::as_str).unwrap_or("Arkhai deal");
+            let prompt = format!("Confirm it's you to lock local simulated Alkahest escrow for {deal_id} (zero on-chain spend).");
+            crate::funds::require_owner(
+                app_handle,
+                &prompt,
+                "Owner verification was canceled, so the simulated escrow was not locked.",
+            )
+            .await?;
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("ownerAuthVerified".into(), json!(true));
+            }
+        }
+    } else if matches!(op, "live_lock_escrow" | "live_reclaim_escrow") {
+        let app_handle = app.ok_or_else(|| AppError::InvalidInput("approval_required: Interactive OS owner authentication is required for live on-chain transactions.".into()))?;
+        crate::funds::ensure_wallet_terms(&cfg)?;
+        cloak_core::arkhai::evm::require_direct_https_posture(cfg.security_profile(), cfg.offline_session_enforced)
+            .map_err(|e| AppError::SecurityProfileBlocked(e.to_string()))?;
+        let (_, expected_addr, _) = resolve_arkhai_evm_wallet(rt, false)
+            .ok_or_else(|| AppError::NotFound("Create a Taskmarket, Venice, Surplus, or OpenGradient EVM wallet in Private Funds first.".into()))?;
+        let deal_id = params.get("dealId").and_then(Value::as_str).unwrap_or("deal");
+        let prompt = if op == "live_lock_escrow" {
+            format!("Confirm it's you to lock live Arkhai Alkahest USDC escrow for {deal_id}.")
+        } else {
+            format!("Confirm it's you to reclaim expired Arkhai Alkahest USDC escrow for {deal_id}.")
+        };
+        crate::funds::require_owner(app_handle, &prompt, "Owner verification was canceled, so no on-chain transaction was sent.").await?;
+        let fresh_cfg = rt.door_state.config();
+        crate::funds::ensure_wallet_terms(&fresh_cfg)?;
+        cloak_core::arkhai::evm::require_direct_https_posture(fresh_cfg.security_profile(), fresh_cfg.offline_session_enforced)
+            .map_err(|e| AppError::SecurityProfileBlocked(e.to_string()))?;
+        let (_, addr, key) = resolve_arkhai_evm_wallet(rt, true)
+            .ok_or_else(|| AppError::NotFound("EVM wallet is no longer available after owner verification.".into()))?;
+        if !addr.eq_ignore_ascii_case(&expected_addr) {
+            return Err(AppError::InvalidInput("Active EVM wallet changed during verification. Review again.".into()));
+        }
+        let key_hex = key.ok_or_else(|| AppError::Vault("Wallet private key unavailable.".into()))?;
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("ownerAuthVerified".into(), json!(true));
+        }
+        let fresh_tor = rt.tor_manager.socks_addr().is_some();
+        return cloak_core::arkhai::dispatch_arkhai_live_wallet_action(
+            &rt.data_dir, op, params, &addr, key_hex, fresh_cfg.security_profile(), fresh_cfg.offline_session_enforced, fresh_tor, Utc::now(),
+        )
+        .await
+        .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())));
+    }
+    let fresh_cfg = rt.door_state.config();
+    let fresh_tor = rt.tor_manager.socks_addr().is_some();
+    cloak_core::dispatch_arkhai_action_async(
+        &rt.data_dir, op, params, fresh_cfg.security_profile(), fresh_cfg.offline_session_enforced, fresh_tor, Utc::now(),
+    )
+    .await
+    .map_err(|e| AppError::InvalidInput(format!("{}: {e}", e.code())))
+}
 #[tauri::command]
 async fn agent_home_action(action: String, params: Value, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
     if matches!(action.as_str(), "proposal_approve_handoff" | "handoff_recover" | "siwa_grant_approve") {
@@ -4991,7 +5126,7 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });
@@ -6048,5 +6183,56 @@ mod tests {
         assert_eq!(req["state"], json!("stopRequested"));
         let conf = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "job_confirm_stop", json!({ "jobId": live_job_id })).unwrap();
         assert_eq!(conf["state"], json!("stopped"));
+    }
+
+    #[tokio::test]
+    async fn arkhai_action_enforces_owner_auth_network_config_and_direct_https_guards() {
+        let (_g, rt) = test_rt("arkhai-action");
+        let empty = run_arkhai_action_with_app(&rt, None, "snapshot", json!({})).await.unwrap();
+        assert_eq!(empty["deals"].as_array().map(|a| a.len()), Some(0));
+        assert_eq!(empty["config"]["network"], json!("ethereumMainnet"));
+        assert_eq!(empty["config"]["liveMode"], json!(false));
+
+        // Update network config cleanly + return snapshot in one call (Phase 3B single-call pattern).
+        let updated = run_arkhai_action_with_app(
+            &rt, None, "update_config",
+            json!({ "network": "baseSepolia", "liveMode": true, "includeSnapshot": true }),
+        ).await.unwrap();
+        assert_eq!(updated["result"]["network"], json!("baseSepolia"));
+        assert_eq!(updated["snapshot"]["config"]["liveMode"], json!(true));
+
+        // Live deal on Base Sepolia stages with pinned ERC20EscrowObligation; live_lock_escrow requires interactive OS auth.
+        let live_deal = run_arkhai_action_with_app(
+            &rt, None, "create_deal",
+            json!({
+                "reference": "rack-sepolia-01", "gpu": "H200", "gpuCount": 1, "hours": 2,
+                "hourlyVmCents": 350, "feesCents": 50, "chainId": 84532, "liveBroadcast": true
+            }),
+        ).await.unwrap();
+        let live_id = live_deal["dealId"].as_str().unwrap().to_string();
+        assert_eq!(live_deal["network"], json!("baseSepolia"));
+        assert_eq!(live_deal["escrowContract"], json!(cloak_core::arkhai::evm::BASE_SEPOLIA_ERC20_ESCROW));
+        assert!(run_arkhai_action_with_app(
+            &rt, None, "live_lock_escrow",
+            json!({ "dealId": live_id, "expectedDigestB": live_deal["approvalDigestB"] }),
+        ).await.is_err());
+
+        // Simulation lifecycle round-trip + Polkit denial vs unavailability check.
+        let sim = run_arkhai_action_with_app(
+            &rt, None, "create_deal",
+            json!({
+                "reference": "rack-win-01", "gpu": "H200", "gpuCount": 2, "hours": 4,
+                "hourlyVmCents": 650, "feesCents": 100, "liveBroadcast": false
+            }),
+        ).await.unwrap();
+        let sim_id = sim["dealId"].as_str().unwrap().to_string();
+        run_arkhai_action_with_app(&rt, None, "approve_step_a", json!({ "dealId": sim_id, "expectedDigestA": sim["approvalDigestA"] })).await.unwrap();
+        assert!(run_arkhai_action_with_app(&rt, None, "approve_step_b", json!({ "dealId": sim_id, "expectedDigestB": sim["approvalDigestB"], "ownerAuthVerified": false })).await.is_err());
+        let locked = run_arkhai_action_with_app(&rt, None, "approve_step_b", json!({ "dealId": sim_id, "expectedDigestB": sim["approvalDigestB"], "ownerAuthVerified": true, "liveBroadcast": true })).await.unwrap();
+        assert_eq!(locked["stage"], json!("escrowLocked"));
+
+        // Wallet status without any wallet reports hasWallet=false cleanly.
+        let ws = run_arkhai_action_with_app(&rt, None, "wallet_status", json!({})).await.unwrap();
+        assert_eq!(ws["hasWallet"], json!(false));
     }
 }

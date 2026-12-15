@@ -2454,7 +2454,8 @@ fn dispatch_arkhai(op: &str, params: Value) -> FfiResult {
     let sp: SecurityProfile = params.get("securityProfile").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or(SecurityProfile::LocalOnly);
     let (profile, offline) = effective_science_policy(sp, b("offlineSessionEnforced"));
     let has_tor = params.get("hasTorSocket").and_then(Value::as_bool).unwrap_or_else(|| opt("torSocksUnixPath").is_some_and(|s| !s.trim().is_empty()) || u("torSocksPort").is_some());
-    cloak_core::dispatch_arkhai_action(&dir, op, params, profile, offline, has_tor, Utc::now())
+    ffi_runtime()
+        .block_on(cloak_core::dispatch_arkhai_action_async(&dir, op, params, profile, offline, has_tor, Utc::now()))
         .map_err(|e| FfiError::new(e.code(), e.to_string()))
 }
 

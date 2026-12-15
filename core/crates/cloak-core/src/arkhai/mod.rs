@@ -1,10 +1,18 @@
 //! Arkhai Simple Compute Market (SCM) & Alkahest Escrow Engine.
 
+pub mod evm;
 pub mod mcp;
+pub mod registry;
+pub use evm::{
+    ArkhaiNetwork, ArkhaiWalletStatus, BASE_MAINNET_CHAIN_ID, BASE_SEPOLIA_CHAIN_ID,
+    BroadcastEscrowOutcome, BroadcastReclaimOutcome, ETH_MAINNET_CHAIN_ID, OnchainReceiptStatus,
+};
 pub use mcp::{ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context};
+pub use registry::{LiveOrderbookListing, LiveOrderbookSnapshot, LiveRegistryDescriptor};
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
 use regex::Regex;
@@ -24,7 +32,7 @@ use crate::vault::is_valid_evm_address;
 
 pub const MAX_RAW_QUOTE_INPUT_BYTES: usize = 16_384;
 pub const ARKHAI_SIMULATION_HONESTY_NOTICE: &str =
-    "Local simulation · Alkahest contract not yet pinned — zero on-chain funds moved.";
+    "Simulation mode — no funds leave your wallet. Switch to Live On-Chain for Ethereum Mainnet or Base Sepolia.";
 
 const JOURNAL_FILE: &str = "arkhai_deals.json";
 const GAS_BUFFER_CENTS: u64 = 50;
@@ -88,13 +96,7 @@ pub struct ArkhaiContractPin {
 }
 
 pub fn compiled_arkhai_contracts() -> Vec<ArkhaiContractPin> {
-    vec![ArkhaiContractPin {
-        name: "Base USDC".into(),
-        chain_id: 8453,
-        address: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913".into(),
-        evidence_state: ArkhaiEvidenceState::LiveVerified,
-        write_supported: false,
-    }]
+    evm::pinned_network_contracts()
 }
 
 pub fn verify_arkhai_contract(chain_id: u64, address: &str, require_write: bool) -> Result<ArkhaiContractPin, ArkhaiError> {
@@ -128,20 +130,22 @@ pub fn evaluate_arkhai_network_posture(
     offline_session_enforced: bool,
     has_tor_socket: bool,
 ) -> ArkhaiNetworkPosture {
-    let policy = evaluate_egress_policy(security_profile, offline_session_enforced, false, has_tor_socket, EgressTransport::HttpsTorCapable);
+    let policy = evaluate_egress_policy(security_profile, offline_session_enforced, false, has_tor_socket, EgressTransport::DirectPrivateCloudOnly);
     let summary = if offline_session_enforced {
         "Offline Session · Local simulation"
     } else {
         match security_profile {
-            SecurityProfile::LocalOnly => "Local-only · Zero outbound",
-            SecurityProfile::AnonCloud if has_tor_socket => "Anon Cloud · Tor-routed",
-            SecurityProfile::AnonCloud => "Anon Cloud · Waiting for Tor",
-            SecurityProfile::PrivateCloud if has_tor_socket => "Private Cloud · Tor-assisted",
-            SecurityProfile::PrivateCloud => "Private Cloud · Policy-gated",
+            SecurityProfile::LocalOnly => "Local only · Offline",
+            SecurityProfile::AnonCloud => "Anon only · Direct HTTPS blocked (Tor planned next)",
+            SecurityProfile::PrivateCloud => "Private Cloud · Direct HTTPS",
         }
     };
-    let via_tor = !offline_session_enforced && (security_profile == SecurityProfile::AnonCloud || has_tor_socket || policy.use_tor);
-    ArkhaiNetworkPosture { security_profile, offline_session_enforced, allowed: policy.allowed, via_tor, summary: summary.into(), block_reason: policy.reason }
+    let block_reason = if !offline_session_enforced && security_profile == SecurityProfile::AnonCloud {
+        Some("Anon Cloud requires Tor; Arkhai live RPC and orderbook currently use direct HTTPS (Tor planned next).".into())
+    } else {
+        policy.reason
+    };
+    ArkhaiNetworkPosture { security_profile, offline_session_enforced, allowed: policy.allowed, via_tor: false, summary: summary.into(), block_reason }
 }
 
 pub fn u128_to_be32(value: u128) -> [u8; 32] {
@@ -430,7 +434,17 @@ pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommend
     let local_ok = fits_ram && !req.needs_dedicated_vm;
     let gpu = match req.required_vram_gb { 142.. => ArkhaiGpu::B200, 81..=141 => ArkhaiGpu::H200, 49..=80 => ArkhaiGpu::H100, _ => ArkhaiGpu::A100 };
     let gpus = req.required_vram_gb.div_ceil(gpu.expected_min_vram_gb()).clamp(1, 8);
-    let ark_est = gpu.reference_hourly_cents_per_gpu().saturating_mul(u64::from(gpus)).saturating_mul(hrs);
+    let live_quote = if posture.allowed {
+        registry::best_live_per_gpu_hourly_cents(gpu, Utc::now())
+    } else {
+        None
+    };
+    let per_gpu_hourly = live_quote.as_ref().map_or_else(|| gpu.reference_hourly_cents_per_gpu(), |(c, _)| *c);
+    let ark_est = per_gpu_hourly.saturating_mul(u64::from(gpus)).saturating_mul(hrs);
+    let ark_price_tag = live_quote.as_ref().map_or_else(
+        || format!("Est. {} for {hrs} h + HW check.", format_usd_cents(ark_est)),
+        |(_, host)| format!("Live {} for {hrs} h ({host}).", format_usd_cents(ark_est)),
+    );
     let (cld_est, swm_est) = (120u64.saturating_mul(hrs), 85u64.saturating_mul(hrs));
     let within_budget = |est: u64| req.max_budget_cents == 0 || est <= req.max_budget_cents;
     let budget_blk = |est: u64| {
@@ -469,7 +483,7 @@ pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommend
     };
     let mut rails: Vec<RailScoreCard> = [
         (ComputeRailKind::LocalAppleSilicon, format!("This {host_label} ({ram} GB)"), local_ok, 0, "On-device · $0", format!("{} GB vs ~{usable} GB safe budget.", req.required_vram_gb), local_blk.clone()),
-        (ComputeRailKind::ArkhaiScm, format!("Arkhai SCM ({gpus} × {})", gpu.as_str()), ark_ok, ark_est, if posture.via_tor { "Dedicated VM · Tor" } else { "Dedicated VM" }, format!("Est. {} for {hrs} h + HW check.", format_usd_cents(ark_est)), ark_blk),
+        (ComputeRailKind::ArkhaiScm, format!("Arkhai SCM ({gpus} × {})", gpu.as_str()), ark_ok, ark_est, if posture.via_tor { "Dedicated VM · Tor" } else { "Dedicated VM" }, ark_price_tag, ark_blk),
         (ComputeRailKind::PrivateCloudInference, "Private Cloud Inference".into(), cld_ok, cld_est, if posture.via_tor { "ZDR/TEE · Tor" } else { "ZDR/TEE API" }, format!("Token-metered (est. {}).", format_usd_cents(cld_est)), cld_blk),
         (ComputeRailKind::AntseedSwarm, "Antseed P2P Swarm".into(), swm_ok, swm_est, "Peer inference · Private Cloud", format!("Peer burst (est. {}).", format_usd_cents(swm_est)), swm_blk),
     ]
@@ -600,6 +614,26 @@ pub struct AlkahestDeal {
     pub hardware_report: Option<HardwareTruthReport>,
     pub receipt: Option<DealReceipt>,
     pub proposal_source: Option<String>,
+    #[serde(default)]
+    pub network: ArkhaiNetwork,
+    #[serde(default)]
+    pub live_broadcast: bool,
+    #[serde(default)]
+    pub escrow_contract: Option<String>,
+    #[serde(default)]
+    pub token_address: Option<String>,
+    #[serde(default)]
+    pub arbiter_address: Option<String>,
+    #[serde(default)]
+    pub escrow_uid: Option<String>,
+    #[serde(default)]
+    pub approve_tx_hash: Option<String>,
+    #[serde(default)]
+    pub escrow_tx_hash: Option<String>,
+    #[serde(default)]
+    pub reclaim_tx_hash: Option<String>,
+    #[serde(default)]
+    pub broadcast_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -667,12 +701,27 @@ pub struct BountyMarginReport {
     pub rationale: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArkhaiUserConfig {
+    #[serde(default)]
+    pub network: ArkhaiNetwork,
+    #[serde(default)]
+    pub live_mode: bool,
+    #[serde(default)]
+    pub registry_url: Option<String>,
+    #[serde(default)]
+    pub custom_rpc_url: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArkhaiSnapshot {
     pub evidence_state: ArkhaiEvidenceState,
     pub honesty_notice: String,
     pub posture: ArkhaiNetworkPosture,
+    pub config: ArkhaiUserConfig,
+    pub contracts: Vec<ArkhaiContractPin>,
     pub active_deal_count: usize,
     pub reclaimable_deal_count: usize,
     pub pending_proposal_count: usize,
@@ -683,6 +732,8 @@ pub struct ArkhaiSnapshot {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JournalState {
+    #[serde(default)]
+    config: ArkhaiUserConfig,
     deals: Vec<AlkahestDeal>,
     proposals: Vec<AgentDealProposal>,
 }
@@ -709,9 +760,19 @@ fn build_terms(req: &CreateDealRequest, now: DateTime<Utc>) -> Result<DealTerms,
         "gpuCount": req.gpu_count, "hours": req.hours, "maxTotalCents": total_cents,
         "arbiterKind": req.arbiter_kind.as_str(), "reclaimDeadlineUtc": dl_str, "authorizesFunds": false,
     })).map_err(ser)?;
+    let net = req.chain_id.and_then(ArkhaiNetwork::from_chain_id).unwrap_or(ArkhaiNetwork::EthereumMainnet);
+    let escrow_addr = if req.live_broadcast {
+        req.contract_address.as_deref().or_else(|| net.escrow_contract()).unwrap_or("")
+    } else {
+        ""
+    };
     let approval_digest_b = sha256_prefixed_jcs(&json!({
         "kind": "arkhai.alkahest.stepB.escrowCap.v1", "stepADigest": approval_digest_a, "capU256Hex": cap_u256_hex,
-        "maxExposureAfterReclaimCents": 0, "reclaimDeadlineUtc": dl_str, "evidenceState": "unpinnedLocalSimulation",
+        "maxExposureAfterReclaimCents": 0, "reclaimDeadlineUtc": dl_str,
+        "chainId": if req.live_broadcast { Some(net.chain_id()) } else { None },
+        "escrowContract": if req.live_broadcast { Some(escrow_addr) } else { None },
+        "liveBroadcast": req.live_broadcast,
+        "evidenceState": if req.live_broadcast { "sourceObserved" } else { "unpinnedLocalSimulation" },
     })).map_err(ser)?;
     Ok(DealTerms {
         reference: r.into(), gpu: req.gpu, gpu_count: req.gpu_count, hours: req.hours,
@@ -889,13 +950,40 @@ impl ArkhaiJournal {
         s.deals.iter_mut().find(|d| d.deal_id == id).ok_or_else(|| ArkhaiError::coded("not_found", id))
     }
 
-    fn stage(s: &mut JournalState, terms: DealTerms, arbiter: ArbiterKind, src: Option<String>) -> AlkahestDeal {
+    fn stage(
+        s: &mut JournalState,
+        terms: DealTerms,
+        arbiter: ArbiterKind,
+        src: Option<String>,
+        network: ArkhaiNetwork,
+        live_broadcast: bool,
+    ) -> AlkahestDeal {
         let deal = AlkahestDeal {
             deal_id: format!("ark-{}", &Uuid::new_v4().simple().to_string()[..12]),
-            terms, max_exposure_after_reclaim_cents: 0, arbiter_kind: arbiter,
-            stage: AlkahestStage::Demand, evidence_state: ArkhaiEvidenceState::UnpinnedLocalSimulation,
-            step_a_approved_at_utc: None, step_b_approved_at_utc: None,
-            hardware_report: None, receipt: None, proposal_source: src,
+            terms,
+            max_exposure_after_reclaim_cents: 0,
+            arbiter_kind: arbiter,
+            stage: AlkahestStage::Demand,
+            evidence_state: if live_broadcast {
+                ArkhaiEvidenceState::SourceObserved
+            } else {
+                ArkhaiEvidenceState::UnpinnedLocalSimulation
+            },
+            step_a_approved_at_utc: None,
+            step_b_approved_at_utc: None,
+            hardware_report: None,
+            receipt: None,
+            proposal_source: src,
+            network,
+            live_broadcast,
+            escrow_contract: live_broadcast.then(|| network.escrow_contract().map(str::to_string)).flatten(),
+            token_address: live_broadcast.then(|| network.usdc_address().to_string()),
+            arbiter_address: live_broadcast.then(|| network.arbiter_address(arbiter).map(str::to_string)).flatten(),
+            escrow_uid: None,
+            approve_tx_hash: None,
+            escrow_tx_hash: None,
+            reclaim_tx_hash: None,
+            broadcast_status: Some(if live_broadcast { "stagedLive" } else { "simulated" }.into()),
         };
         s.deals.insert(0, deal.clone());
         s.deals.truncate(128);
@@ -905,7 +993,11 @@ impl ArkhaiJournal {
     fn reconcile_st(s: &mut JournalState, now: DateTime<Utc>) -> usize {
         let mut n = 0;
         for d in &mut s.deals {
-            if matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck)
+            let live_confirmed = !d.live_broadcast
+                || d.broadcast_status.as_deref() == Some("confirmed")
+                || d.escrow_uid.is_some();
+            if live_confirmed
+                && matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck)
                 && parse_utc(&d.terms.reclaim_deadline_utc).is_some_and(|dl| now >= dl)
             {
                 d.stage = AlkahestStage::Reclaimable;
@@ -922,10 +1014,33 @@ impl ArkhaiJournal {
     pub fn snapshot(&self, posture: ArkhaiNetworkPosture, now: DateTime<Utc>) -> Result<ArkhaiSnapshot, ArkhaiError> {
         let (s, _) = self.journal.read_or_reconcile(|st| Self::reconcile_st(st, now) > 0).map_err(Self::map_io)?;
         let active = |d: &&AlkahestDeal| matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Fulfilled);
+        let live_ready = s.config.live_mode && s.config.network.live_escrow_supported();
+        let honesty_notice = if live_ready {
+            format!(
+                "Live on {} over direct HTTPS. Every escrow and reclaim requires owner approval.",
+                s.config.network.label()
+            )
+        } else if s.config.live_mode {
+            format!(
+                "Alkahest escrow is not live on {} yet. Choose Ethereum Mainnet or Base Sepolia to lock USDC.",
+                s.config.network.label()
+            )
+        } else {
+            ARKHAI_SIMULATION_HONESTY_NOTICE.into()
+        };
+        let has_confirmed_live = s.deals.iter().any(|d| d.evidence_state == ArkhaiEvidenceState::LiveVerified);
         Ok(ArkhaiSnapshot {
-            evidence_state: ArkhaiEvidenceState::UnpinnedLocalSimulation,
-            honesty_notice: ARKHAI_SIMULATION_HONESTY_NOTICE.into(),
+            evidence_state: if has_confirmed_live {
+                ArkhaiEvidenceState::LiveVerified
+            } else if live_ready {
+                ArkhaiEvidenceState::SourceObserved
+            } else {
+                ArkhaiEvidenceState::UnpinnedLocalSimulation
+            },
+            honesty_notice,
             posture,
+            config: s.config,
+            contracts: compiled_arkhai_contracts(),
             active_deal_count: s.deals.iter().filter(active).count(),
             reclaimable_deal_count: s.deals.iter().filter(|d| d.stage == AlkahestStage::Reclaimable).count(),
             pending_proposal_count: s.proposals.iter().filter(|p| p.status == ArkhaiProposalStatus::PendingOwnerApproval).count(),
@@ -934,12 +1049,65 @@ impl ArkhaiJournal {
         })
     }
 
-    pub fn create_deal(&self, req: CreateDealRequest, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
+    pub fn update_config(
+        &self,
+        network: Option<ArkhaiNetwork>,
+        live_mode: Option<bool>,
+        registry_url: Option<Option<String>>,
+        custom_rpc_url: Option<Option<String>>,
+    ) -> Result<ArkhaiUserConfig, ArkhaiError> {
+        if let Some(Some(ref url)) = registry_url && !url.trim().is_empty() {
+            evm::validate_https_endpoint(url, false)?;
+        }
+        if let Some(Some(ref rpc)) = custom_rpc_url && !rpc.trim().is_empty() {
+            evm::validate_https_endpoint(rpc, false)?;
+        }
+        let mut registry_changed = false;
+        let out = self.mutate(|s| {
+            if let Some(n) = network { s.config.network = n; }
+            if let Some(m) = live_mode { s.config.live_mode = m; }
+            if let Some(r) = registry_url {
+                let next_reg = r.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+                if s.config.registry_url != next_reg {
+                    registry_changed = true;
+                    s.config.registry_url = next_reg;
+                }
+            }
+            if let Some(c) = custom_rpc_url {
+                s.config.custom_rpc_url = c.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+            }
+            Ok(s.config.clone())
+        })?;
+        if registry_changed {
+            registry::clear_live_orderbook_cache();
+        }
+        Ok(out)
+    }
+
+    pub fn config(&self) -> Result<ArkhaiUserConfig, ArkhaiError> {
+        Ok(self.journal.load_read_only().map_err(Self::map_io)?.config)
+    }
+
+    pub fn create_deal(&self, mut req: CreateDealRequest, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
+        let saved_net = self.config().map(|c| c.network).unwrap_or_default();
+        let net = match req.chain_id {
+            Some(cid) => ArkhaiNetwork::from_chain_id(cid)
+                .ok_or_else(|| ArkhaiError::coded("unpinned_contract", format!("unsupported chainId {cid}")))?,
+            None => saved_net,
+        };
         if req.live_broadcast {
-            verify_arkhai_contract(req.chain_id.unwrap_or(8453), req.contract_address.as_deref().unwrap_or(""), true)?;
+            let cid = req.chain_id.unwrap_or_else(|| net.chain_id());
+            let contract = req
+                .contract_address
+                .as_deref()
+                .or_else(|| net.escrow_contract())
+                .unwrap_or("");
+            verify_arkhai_contract(cid, contract, true)?;
+            req.chain_id = Some(cid);
+            req.contract_address = Some(contract.to_string());
         }
         let terms = build_terms(&req, now)?;
-        self.mutate(|s| Ok(Self::stage(s, terms, req.arbiter_kind, req.proposal_source)))
+        self.mutate(|s| Ok(Self::stage(s, terms, req.arbiter_kind, req.proposal_source, net, req.live_broadcast)))
     }
 
     pub fn approve_step_a(&self, deal_id: &str, digest_a: &str, now: DateTime<Utc>) -> Result<AlkahestDeal, ArkhaiError> {
@@ -959,6 +1127,7 @@ impl ArkhaiJournal {
         ensure(!live_broadcast, "unpinned_contract", "Live Alkahest broadcast blocked until pinned.")?;
         self.mutate(|s| {
             let d = Self::deal_mut(s, deal_id)?;
+            ensure(!d.live_broadcast, "invalid_transition", "Live on-chain deals must lock via live_lock_escrow.")?;
             ensure(d.stage == AlkahestStage::Demand, "invalid_transition", "Step B requires Demand")?;
             ensure(d.step_a_approved_at_utc.is_some(), "approval_required", "Approve Step A first.")?;
             ensure(d.terms.approval_digest_b == digest_b.trim(), "digest_mismatch", "Step B digest mismatch")?;
@@ -974,6 +1143,13 @@ impl ArkhaiJournal {
             Self::reconcile_st(s, now);
             let d = Self::deal_mut(s, deal_id)?;
             ensure(matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Disputed), "invalid_transition", "Probe requires EscrowLocked/ArbiterCheck/Disputed")?;
+            if d.live_broadcast {
+                ensure(
+                    d.broadcast_status.as_deref() == Some("confirmed") || d.escrow_uid.is_some(),
+                    "invalid_transition",
+                    "Wait for the live escrow transaction to confirm before verifying hardware (select Check Status).",
+                )?;
+            }
             let rep = evaluate_hardware_probe(d.terms.gpu, d.terms.gpu_count, probe, now);
             d.stage = if rep.passed { AlkahestStage::Fulfilled } else { AlkahestStage::Disputed };
             d.receipt = Some(build_deal_receipt(d, &rep)?);
@@ -986,6 +1162,11 @@ impl ArkhaiJournal {
         self.mutate(|s| {
             Self::reconcile_st(s, now);
             let d = Self::deal_mut(s, deal_id)?;
+            ensure(
+                !d.live_broadcast,
+                "invalid_transition",
+                "Live on-chain deals cannot use local simulation settle/reclaim; use live_reclaim_escrow.",
+            )?;
             match action.trim().to_ascii_lowercase().as_str() {
                 "settle" => {
                     ensure(d.stage == AlkahestStage::Fulfilled && d.hardware_report.as_ref().is_some_and(|r| r.passed), "invalid_transition", "Settle requires Fulfilled + passing Hardware Truth")?;
@@ -1029,7 +1210,8 @@ impl ArkhaiJournal {
             }
             p.status = if approve { ArkhaiProposalStatus::Approved } else { ArkhaiProposalStatus::Rejected };
             let cloned = p.clone();
-            let deal = approve.then(|| Self::stage(s, cloned.terms.clone(), ArbiterKind::HardwareTruthProbe, Some(cloned.caller_label.clone())));
+            let net = s.config.network;
+            let deal = approve.then(|| Self::stage(s, cloned.terms.clone(), ArbiterKind::HardwareTruthProbe, Some(cloned.caller_label.clone()), net, false));
             Ok((cloned, deal))
         })
     }
@@ -1037,6 +1219,140 @@ impl ArkhaiJournal {
     pub fn get_deal(&self, deal_id: &str) -> Result<AlkahestDeal, ArkhaiError> {
         let s = self.journal.load_read_only().map_err(Self::map_io)?;
         s.deals.into_iter().find(|d| d.deal_id == deal_id).ok_or_else(|| ArkhaiError::coded("not_found", deal_id))
+    }
+
+    pub fn validate_live_lock_ready(
+        &self,
+        deal_id: &str,
+        digest_b: &str,
+        owner_auth_verified: bool,
+        now: DateTime<Utc>,
+    ) -> Result<(AlkahestDeal, u64, u64), ArkhaiError> {
+        ensure(owner_auth_verified, "approval_required", "Touch ID / owner auth required for live escrow.")?;
+        let d = self.get_deal(deal_id)?;
+        ensure(d.stage == AlkahestStage::Demand, "invalid_transition", "Live escrow lock requires Demand stage")?;
+        ensure(d.live_broadcast, "invalid_transition", "Deal was staged for local simulation; stage a live deal to broadcast on-chain.")?;
+        ensure(
+            !matches!(d.broadcast_status.as_deref(), Some("approvePending" | "pendingReceipt" | "lockSubmitting")),
+            "in_flight",
+            "A live approval or escrow transaction is already pending for this deal. Select Check Status first.",
+        )?;
+        ensure(d.step_a_approved_at_utc.is_some(), "approval_required", "Approve Step A first.")?;
+        ensure(d.terms.approval_digest_b == digest_b.trim(), "digest_mismatch", "Step B digest mismatch")?;
+        let dl = parse_utc(&d.terms.reclaim_deadline_utc)
+            .ok_or_else(|| ArkhaiError::coded("invalid_input", "invalid reclaimDeadlineUtc"))?;
+        ensure(now < dl, "invalid_transition", "Deadline passed.")?;
+        let amount_micro = d.terms.total_cents.checked_mul(10_000)
+            .ok_or_else(|| ArkhaiError::coded("arithmetic_overflow", "USDC amount overflow"))?;
+        let exp_unix = u64::try_from(dl.timestamp())
+            .map_err(|_| ArkhaiError::coded("invalid_input", "invalid expiration timestamp"))?;
+        Ok((d, amount_micro, exp_unix))
+    }
+
+    pub fn record_live_escrow_outcome(
+        &self,
+        deal_id: &str,
+        outcome: &evm::BroadcastEscrowOutcome,
+        now: DateTime<Utc>,
+    ) -> Result<AlkahestDeal, ArkhaiError> {
+        self.mutate(|s| {
+            let d = Self::deal_mut(s, deal_id)?;
+            d.step_b_approved_at_utc = Some(now.to_rfc3339());
+            d.escrow_contract = Some(outcome.escrow_contract.clone());
+            d.token_address = Some(outcome.token_address.clone());
+            d.arbiter_address = Some(outcome.arbiter_address.clone());
+            if let Some(ref h) = outcome.approve_tx_hash { d.approve_tx_hash = Some(h.clone()); }
+            if let Some(ref h) = outcome.escrow_tx_hash {
+                d.escrow_tx_hash = Some(h.clone());
+            } else {
+                d.escrow_tx_hash = None;
+                d.escrow_uid = None;
+                d.hardware_report = None;
+                d.receipt = None;
+            }
+            if let Some(ref u) = outcome.escrow_uid { d.escrow_uid = Some(u.clone()); }
+            d.broadcast_status = Some(outcome.status.clone());
+            if outcome.confirmed {
+                d.evidence_state = ArkhaiEvidenceState::LiveVerified;
+            }
+            if outcome.escrow_tx_hash.is_some() && outcome.status != "reverted" {
+                d.stage = AlkahestStage::EscrowLocked;
+            } else {
+                d.stage = AlkahestStage::Demand;
+                d.hardware_report = None;
+                d.receipt = None;
+            }
+            Ok(d.clone())
+        })
+    }
+
+    pub fn record_live_reclaim_outcome(
+        &self,
+        deal_id: &str,
+        outcome: &evm::BroadcastReclaimOutcome,
+    ) -> Result<AlkahestDeal, ArkhaiError> {
+        self.mutate(|s| {
+            let d = Self::deal_mut(s, deal_id)?;
+            d.reclaim_tx_hash = Some(outcome.reclaim_tx_hash.clone());
+            d.broadcast_status = Some(outcome.status.clone());
+            if outcome.confirmed {
+                d.stage = AlkahestStage::Reclaimed;
+                d.evidence_state = ArkhaiEvidenceState::LiveVerified;
+            }
+            Ok(d.clone())
+        })
+    }
+
+    pub fn apply_onchain_reconcile(
+        &self,
+        deal_id: &str,
+        status: &evm::OnchainReceiptStatus,
+    ) -> Result<AlkahestDeal, ArkhaiError> {
+        self.mutate(|s| {
+            let d = Self::deal_mut(s, deal_id)?;
+            let tx = status.tx_hash.as_str();
+            if d.reclaim_tx_hash.as_deref() == Some(tx) {
+                d.broadcast_status = Some(match status.status.as_str() {
+                    "confirmed" => {
+                        d.stage = AlkahestStage::Reclaimed;
+                        d.evidence_state = ArkhaiEvidenceState::LiveVerified;
+                        "reclaimed".into()
+                    }
+                    "reverted" => "reclaimReverted".into(),
+                    _ => "reclaimPending".into(),
+                });
+            } else if d.escrow_tx_hash.as_deref() == Some(tx) {
+                if let Some(ref uid) = status.escrow_uid {
+                    d.escrow_uid = Some(uid.clone());
+                }
+                d.broadcast_status = Some(match status.status.as_str() {
+                    "confirmed" => {
+                        d.evidence_state = ArkhaiEvidenceState::LiveVerified;
+                        if d.stage == AlkahestStage::Demand {
+                            d.stage = AlkahestStage::EscrowLocked;
+                        }
+                        "confirmed".into()
+                    }
+                    "reverted" => {
+                        d.stage = AlkahestStage::Demand;
+                        d.escrow_uid = None;
+                        d.hardware_report = None;
+                        d.receipt = None;
+                        "reverted".into()
+                    }
+                    _ => "pendingReceipt".into(),
+                });
+            } else if d.approve_tx_hash.as_deref() == Some(tx) && d.escrow_tx_hash.is_none() {
+                d.broadcast_status = Some(match status.status.as_str() {
+                    "confirmed" => "approveConfirmed".into(),
+                    "reverted" => "approveReverted".into(),
+                    _ => "approvePending".into(),
+                });
+            } else {
+                d.broadcast_status = Some(status.status.clone());
+            }
+            Ok(d.clone())
+        })
     }
 
     pub fn clear_journal(&self) -> Result<(), ArkhaiError> {
@@ -1062,8 +1378,16 @@ pub fn dispatch_arkhai_action(
     let u = |k: &str| params.get(k).and_then(Value::as_u64);
     let posture = evaluate_arkhai_network_posture(security_profile, offline_session_enforced, has_tor_socket);
     let j = || ArkhaiJournal::open(data_dir);
-    match action.strip_prefix("arkhai.").unwrap_or(action) {
-        "snapshot" => to_val(j()?.snapshot(posture, now)?),
+    let include_snapshot = b("includeSnapshot");
+    let res = match action.strip_prefix("arkhai.").unwrap_or(action) {
+        "snapshot" => return to_val(j()?.snapshot(posture, now)?),
+        "update_config" => {
+            let net = opt("network").map(|s| ArkhaiNetwork::parse(s).ok_or_else(|| ArkhaiError::coded("invalid_input", format!("unknown network '{s}'")))).transpose()?;
+            let live_mode = params.get("liveMode").and_then(Value::as_bool);
+            let reg = params.get("registryUrl").map(|v| v.as_str().map(str::to_string));
+            let rpc = params.get("customRpcUrl").map(|v| v.as_str().map(str::to_string));
+            to_val(j()?.update_config(net, live_mode, reg, rpc)?)
+        }
         "extract_quotes" => {
             let gpu = opt("defaultGpu").and_then(ArkhaiGpu::parse_case_insensitive).unwrap_or(ArkhaiGpu::H200);
             let terms: Vec<String> = params.get("privateTerms").and_then(Value::as_array)
@@ -1096,6 +1420,7 @@ pub fn dispatch_arkhai_action(
         "reconcile" => Ok(json!({ "transitioned": j()?.reconcile(now)? })),
         "clear_journal" => {
             j()?.clear_journal()?;
+            registry::clear_live_orderbook_cache();
             Ok(json!({ "cleared": true }))
         }
         "ephemeral_node_spec" => to_val(build_ephemeral_node_spec(&j()?.get_deal(req("dealId")?)?, opt("modelId").unwrap_or("Qwen/Qwen3-32B-FP8"), opt("engine").unwrap_or("vllm"), &posture)),
@@ -1112,5 +1437,195 @@ pub fn dispatch_arkhai_action(
         )?),
         "mcp_tools" => Ok(json!({ "tools": arkhai_mcp_tool_definitions() })),
         _ => Err(ArkhaiError::coded("unknown_op", format!("unsupported arkhai op: {action}"))),
+    }?;
+    if include_snapshot {
+        let snap = j()?.snapshot(posture, now)?;
+        return Ok(json!({ "result": res, "snapshot": snap }));
     }
+    Ok(res)
+}
+
+/// Async cross-platform Arkhai dispatcher supporting live direct-HTTPS RPC & SCM Registry ops
+/// (Phases 4A + 4B) alongside all sync journal/quote/router ops.
+pub async fn dispatch_arkhai_action_async(
+    data_dir: &Path,
+    action: &str,
+    params: Value,
+    security_profile: SecurityProfile,
+    offline_session_enforced: bool,
+    has_tor_socket: bool,
+    now: DateTime<Utc>,
+) -> Result<Value, ArkhaiError> {
+    fn to_val<T: Serialize>(v: T) -> Result<Value, ArkhaiError> {
+        serde_json::to_value(v).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))
+    }
+    let opt = |k: &str| params.get(k).and_then(Value::as_str);
+    let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ArkhaiError::coded("invalid_input", format!("{k} is required")));
+    let b = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let include_snapshot = b("includeSnapshot");
+    let posture = evaluate_arkhai_network_posture(security_profile, offline_session_enforced, has_tor_socket);
+    let j = ArkhaiJournal::open(data_dir)?;
+    let cfg = j.config().unwrap_or_default();
+    let op = action.strip_prefix("arkhai.").unwrap_or(action);
+
+    let res = match op {
+        "wallet_status" => {
+            let net = opt("network").and_then(ArkhaiNetwork::parse).unwrap_or(cfg.network);
+            let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());
+            to_val(evm::fetch_wallet_status(net, rpc, req("walletAddress")?, security_profile, offline_session_enforced, false).await?)?
+        }
+        "live_lock_escrow" => {
+            let wallet_addr = req("walletAddress")?.to_string();
+            let key = zeroize::Zeroizing::new(req("privateKeyHex")?.to_string());
+            return dispatch_arkhai_live_wallet_action(
+                data_dir, op, params, &wallet_addr, key, security_profile, offline_session_enforced, has_tor_socket, now,
+            ).await;
+        }
+        "live_reclaim_escrow" => {
+            let wallet_addr = req("walletAddress")?.to_string();
+            let key = zeroize::Zeroizing::new(req("privateKeyHex")?.to_string());
+            return dispatch_arkhai_live_wallet_action(
+                data_dir, op, params, &wallet_addr, key, security_profile, offline_session_enforced, has_tor_socket, now,
+            ).await;
+        }
+        "reconcile_onchain" => {
+            let deal_id = req("dealId")?.to_string();
+            let deal = j.get_deal(&deal_id)?;
+            let tx_hash = opt("txHash")
+                .or(deal.reclaim_tx_hash.as_deref())
+                .or(deal.escrow_tx_hash.as_deref())
+                .or(deal.approve_tx_hash.as_deref())
+                .ok_or_else(|| ArkhaiError::coded("invalid_input", "No on-chain txHash recorded for this deal."))?;
+            let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());
+            let status = evm::reconcile_onchain_tx(deal.network, rpc, tx_hash, security_profile, offline_session_enforced, false).await?;
+            let updated = j.apply_onchain_reconcile(&deal_id, &status)?;
+            json!({ "deal": updated, "receipt": status })
+        }
+        "fetch_live_listings" => {
+            let reg_url = opt("registryUrl")
+                .or(cfg.registry_url.as_deref())
+                .ok_or_else(|| ArkhaiError::coded("invalid_input", "Enter an SCM Registry HTTPS URL first."))?;
+            let hours = params.get("defaultHours").and_then(Value::as_u64).unwrap_or(4).clamp(1, 9_999) as u32;
+            to_val(registry::fetch_live_listings(
+                reg_url, opt("readApiKey"), hours, b("forceRefresh"),
+                security_profile, offline_session_enforced, now, false,
+            ).await?)?
+        }
+        _ => return dispatch_arkhai_action(data_dir, action, params, security_profile, offline_session_enforced, has_tor_socket, now),
+    };
+    if include_snapshot {
+        let snap = j.snapshot(posture, now)?;
+        return Ok(json!({ "result": res, "snapshot": snap }));
+    }
+    Ok(res)
+}
+
+fn in_flight_live_deals() -> &'static Mutex<HashSet<String>> {
+    static LOCK: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub struct ArkhaiLiveDealGuard {
+    key: String,
+}
+
+impl ArkhaiLiveDealGuard {
+    pub fn acquire(data_dir: &Path, deal_id: &str) -> Result<Self, ArkhaiError> {
+        let key = format!("{}::{deal_id}", data_dir.display());
+        let mut guard = in_flight_live_deals()
+            .lock()
+            .map_err(|_| ArkhaiError::coded("in_flight", "Live transaction lock poisoned"))?;
+        if !guard.insert(key.clone()) {
+            return Err(ArkhaiError::coded(
+                "in_flight",
+                "A live on-chain transaction is already in progress for this deal.",
+            ));
+        }
+        Ok(Self { key })
+    }
+}
+
+impl Drop for ArkhaiLiveDealGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = in_flight_live_deals().lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+/// Typed live-wallet dispatcher taking `Zeroizing<String>` directly so callers (e.g. Tauri) never
+/// copy private key material into `serde_json::Value`.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_arkhai_live_wallet_action(
+    data_dir: &Path,
+    action: &str,
+    params: Value,
+    wallet_address: &str,
+    private_key_hex: zeroize::Zeroizing<String>,
+    security_profile: SecurityProfile,
+    offline_session_enforced: bool,
+    has_tor_socket: bool,
+    now: DateTime<Utc>,
+) -> Result<Value, ArkhaiError> {
+    let opt = |k: &str| params.get(k).and_then(Value::as_str);
+    let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ArkhaiError::coded("invalid_input", format!("{k} is required")));
+    let b = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let include_snapshot = b("includeSnapshot");
+    let posture = evaluate_arkhai_network_posture(security_profile, offline_session_enforced, has_tor_socket);
+    let j = ArkhaiJournal::open(data_dir)?;
+    let cfg = j.config().unwrap_or_default();
+    let op = action.strip_prefix("arkhai.").unwrap_or(action);
+
+    let res = match op {
+        "live_lock_escrow" => {
+            let deal_id = req("dealId")?.to_string();
+            let _in_flight = ArkhaiLiveDealGuard::acquire(data_dir, &deal_id)?;
+            let (deal, amount_micro, exp_unix) =
+                j.validate_live_lock_ready(&deal_id, req("expectedDigestB")?, b("ownerAuthVerified"), now)?;
+            let demand = evm::build_demand_commitment_bytes(
+                &deal.deal_id, &deal.terms.approval_digest_a, &deal.terms.approval_digest_b, deal.arbiter_kind, wallet_address,
+            )?;
+            let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());
+            let outcome = evm::broadcast_create_escrow(
+                deal.network, rpc, private_key_hex, wallet_address, deal.arbiter_kind, &demand,
+                amount_micro, exp_unix, security_profile, offline_session_enforced, false,
+            ).await?;
+            let updated = j.record_live_escrow_outcome(&deal_id, &outcome, now)?;
+            json!({ "deal": updated, "broadcast": outcome })
+        }
+        "live_reclaim_escrow" => {
+            ensure(b("ownerAuthVerified"), "approval_required", "Owner verification is required to reclaim on-chain escrow.")?;
+            let deal_id = req("dealId")?.to_string();
+            let _in_flight = ArkhaiLiveDealGuard::acquire(data_dir, &deal_id)?;
+            let _ = j.reconcile(now)?;
+            let deal = j.get_deal(&deal_id)?;
+            ensure(deal.live_broadcast, "invalid_transition", "Only live on-chain deals can broadcast reclaim.")?;
+            ensure(
+                !matches!(deal.broadcast_status.as_deref(), Some("reclaimPending" | "reclaimSubmitting")),
+                "in_flight",
+                "A live reclaim transaction is already pending for this deal. Select Check Status first.",
+            )?;
+            ensure(matches!(deal.stage, AlkahestStage::Reclaimable | AlkahestStage::Disputed), "invalid_transition", "Reclaim requires Reclaimable or Disputed stage.")?;
+            let dl = parse_utc(&deal.terms.reclaim_deadline_utc)
+                .ok_or_else(|| ArkhaiError::coded("invalid_input", "invalid reclaimDeadlineUtc"))?;
+            ensure(
+                now >= dl,
+                "invalid_transition",
+                format!("On-chain reclaim unlocks after {} UTC (reclaiming early reverts on-chain).", deal.terms.reclaim_deadline_utc),
+            )?;
+            let uid = deal.escrow_uid.as_deref().ok_or_else(|| ArkhaiError::coded("invalid_transition", "Missing on-chain escrowUid. Select Check Status first."))?;
+            let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());
+            let outcome = evm::broadcast_reclaim_escrow(
+                deal.network, rpc, private_key_hex, wallet_address, uid, security_profile, offline_session_enforced, false,
+            ).await?;
+            let updated = j.record_live_reclaim_outcome(&deal_id, &outcome)?;
+            json!({ "deal": updated, "broadcast": outcome })
+        }
+        _ => return Err(ArkhaiError::coded("unknown_op", format!("unsupported live wallet op: {action}"))),
+    };
+    if include_snapshot {
+        let snap = j.snapshot(posture, now)?;
+        return Ok(json!({ "result": res, "snapshot": snap }));
+    }
+    Ok(res)
 }

@@ -1,4 +1,4 @@
-//! Five policy-gated `cloak_arkhai_*` MCP tools for local and remote coding agents.
+//! Six policy-gated `cloak_arkhai_*` MCP tools for local and remote coding agents.
 
 use std::path::Path;
 
@@ -46,6 +46,7 @@ pub fn arkhai_mcp_tool_definitions() -> Vec<Value> {
         tool_def("cloak_arkhai_propose_deal", "Queue an Alkahest escrow proposal with JCS digests for Touch ID review (zero spend).", &[("reference", "string"), ("gpu", "string"), ("gpuCount", "integer"), ("hours", "integer"), ("hourlyVmCents", "integer"), ("feesCents", "integer"), ("rationale", "string")], &["reference", "gpu", "gpuCount", "hours", "hourlyVmCents"]),
         tool_def("cloak_arkhai_verify_hardware", "Verify an nvidia-smi or JSON hardware probe against a staged deal (read-only).", &[("dealId", "string"), ("rawText", "string"), ("gpuModel", "string"), ("gpuCount", "integer"), ("vramGbPerGpu", "integer"), ("eccEnabled", "boolean")], &["dealId"]),
         tool_def("cloak_arkhai_deal_status", "Read active Arkhai deals, proposals, and posture (zero wallet balance access).", &[], &[]),
+        tool_def("cloak_arkhai_fetch_live_listings", "Fetch and scrub open GPU listings from the owner-configured SCM registry over direct HTTPS (Private Cloud only; updates live router pricing).", &[("defaultHours", "integer"), ("forceRefresh", "boolean")], &[]),
     ]
 }
 
@@ -121,6 +122,26 @@ pub fn dispatch_arkhai_mcp_tool_with_context(
             Ok(json!({ "dealId": deal.deal_id, "readOnlyPreview": true, "hardwareReport": report, "receipt": receipt }))
         }
         "cloak_arkhai_deal_status" => to_json(ArkhaiJournal::open(data_dir).map_err(map_err)?.snapshot(posture, now).map_err(map_err)?),
+        "cloak_arkhai_fetch_live_listings" => {
+            let cfg = ArkhaiJournal::open(data_dir).map_err(map_err)?.config().unwrap_or_default();
+            let configured = cfg
+                .registry_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| (403u16, "registry_not_configured", "Configure an approved SCM Registry URL in Cloak Arkhai first; coding agents cannot query arbitrary URLs.".into()))?;
+            if let Some(requested) = args.get("registryUrl").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                && !requested.eq_ignore_ascii_case(configured)
+            {
+                return Err((403u16, "registry_not_configured", "Coding agents can only query the owner-configured SCM Registry URL.".into()));
+            }
+            let hours = args.get("defaultHours").and_then(Value::as_u64).unwrap_or(4).clamp(1, 9_999) as u32;
+            let force = args.get("forceRefresh").and_then(Value::as_bool).unwrap_or(false);
+            let snap = crate::arkhai::registry::fetch_live_listings_blocking(
+                configured, None, hours, force, profile, offline, now, false,
+            ).map_err(map_err)?;
+            to_json(snap)
+        }
         other => Err((400, "unknown_tool", format!("Unknown Arkhai MCP tool '{other}'"))),
     }
 }

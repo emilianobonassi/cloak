@@ -65,7 +65,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .taskmarket: "Claim, execute, and post verifiable USDC agent tasks via Daydreams."
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
         case .imd: "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs."
-        case .arkhai: "Alkahest GPU compute escrow, quote triage, hardware truth receipts, and 5 MCP tools."
+        case .arkhai: "Rent dedicated GPUs with Touch ID Alkahest escrow, hardware checks, and agent tools."
         case .bio: "Literature-only Bio Protocol, honest non-ZK Molecule Labs, and local BioEmu2-MLX."
         case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
         case .pearl: "Prepaid USD inference workspace with Global/EU residency, JSON Schema builder, and Touch ID tool approvals."

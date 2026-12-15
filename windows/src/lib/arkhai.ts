@@ -1,9 +1,32 @@
 export const tabs = ["Market", "My deals", "Sell", "Agents & activity"] as const;
 export const gpus = ["H200", "H100", "B200", "A100"] as const;
 export const quoteFormat = "Reference | GPU | Count | Hours | Currency | VM/hour | Total fees | Expiry UTC";
+export const arkhaiNetworks = [
+  { id: "ethereumMainnet", chainId: 1, label: "Ethereum Mainnet", liveEscrowSupported: true },
+  { id: "baseSepolia", chainId: 84532, label: "Base Sepolia (Testnet)", liveEscrowSupported: true },
+  { id: "baseMainnet", chainId: 8453, label: "Base Mainnet (Read-Only)", liveEscrowSupported: false },
+] as const;
+export type ArkhaiNetworkId = typeof arkhaiNetworks[number]["id"];
 
-export interface Draft { tab: typeof tabs[number]; gpu: typeof gpus[number]; count: string; hours: string; ceiling: string; quotes: string; review: number | null; floor: string; sellHours: string; }
-export const initialDraft: Draft = { tab: "Market", gpu: "H200", count: "1", hours: "", ceiling: "", quotes: "", review: null, floor: "", sellHours: "" };
+export function networkMeta(id?: string | null) {
+  return arkhaiNetworks.find((n) => n.id === id) ?? arkhaiNetworks[0];
+}
+
+export interface Draft {
+  tab: typeof tabs[number];
+  gpu: typeof gpus[number];
+  count: string;
+  hours: string;
+  ceiling: string;
+  quotes: string;
+  review: number | null;
+  floor: string;
+  sellHours: string;
+}
+
+export const initialDraft: Draft = {
+  tab: "Market", gpu: "H200", count: "1", hours: "", ceiling: "", quotes: "", review: null, floor: "", sellHours: "",
+};
 
 export function readDraft(key: string): Draft {
   const raw = localStorage.getItem(key);
@@ -17,9 +40,91 @@ export function readDraft(key: string): Draft {
 }
 
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", currencyDisplay: "code" });
+const grouping = new Intl.NumberFormat("en-US");
 export const usd = (cents: number) => money.format(cents / 100);
+export const grouped = (n: number) => grouping.format(n);
+export const plural = (n: number, singular: string, pluralWord = `${singular}s`) => `${grouped(n)} ${n === 1 ? singular : pluralWord}`;
+export function cleanDisplay(raw?: string | null): string | null {
+  const t = raw?.trim();
+  return t ? t : null;
+}
+export function shortHash(hex: string): string {
+  const t = hex.trim();
+  return t.length > 20 ? `${t.slice(0, 10)}…${t.slice(-8)}` : t;
+}
+export function formatBroadcastStatus(status?: string | null): string {
+  switch (status) {
+    case "stagedLive": return "Ready to lock";
+    case "approvePending": return "Approval pending";
+    case "approveConfirmed": return "Approval confirmed";
+    case "approveReverted": return "Approval reverted";
+    case "pendingReceipt": return "Confirming…";
+    case "confirmed": return "Confirmed";
+    case "reverted": return "Reverted";
+    case "reclaimPending": return "Reclaim pending";
+    case "reclaimed": return "Reclaimed";
+    case "reclaimReverted": return "Reclaim reverted";
+    case "simulated": return "Simulated";
+    default: return status ?? "";
+  }
+}
+export function formatDealStage(stage: string): string {
+  switch (stage) {
+    case "demand": return "Demand";
+    case "escrowLocked": return "Escrow locked";
+    case "arbiterCheck": return "Verifying";
+    case "fulfilled": return "Fulfilled";
+    case "settled": return "Settled";
+    case "reclaimable": return "Reclaimable";
+    case "reclaimed": return "Reclaimed";
+    case "disputed": return "Disputed";
+    default: return stage;
+  }
+}
 
-// Even the largest full-VM rate × term plus all fees fits in exact integer cents.
+export type ArkhaiEpochDomain = "snapshot" | "wallet" | "orderbook" | "route";
+
+export function createArkhaiEpochGate() {
+  const epochs: Record<ArkhaiEpochDomain, number> = { snapshot: 0, wallet: 0, orderbook: 0, route: 0 };
+  return {
+    begin(domain: ArkhaiEpochDomain): number {
+      epochs[domain] += 1;
+      return epochs[domain];
+    },
+    isCurrent(domain: ArkhaiEpochDomain, token: number): boolean {
+      return epochs[domain] === token;
+    },
+    invalidateNetworkBound(): void {
+      epochs.wallet += 1;
+      epochs.orderbook += 1;
+      epochs.route += 1;
+    },
+    invalidateAll(): void {
+      epochs.snapshot += 1;
+      epochs.wallet += 1;
+      epochs.orderbook += 1;
+      epochs.route += 1;
+    },
+  };
+}
+
+export function nextDealDeadlineMs(
+  deals: ReadonlyArray<{ stage: string; liveBroadcast?: boolean; broadcastStatus?: string | null; escrowUid?: string | null; reclaimDeadlineUtc?: string | null }>,
+  nowMs: number,
+): number | null {
+  let nearest: number | null = null;
+  for (const d of deals) {
+    if (d.stage !== "escrowLocked" && d.stage !== "arbiterCheck") continue;
+    if (d.liveBroadcast && d.broadcastStatus !== "confirmed" && !d.escrowUid) continue;
+    if (!d.reclaimDeadlineUtc) continue;
+    const ms = Date.parse(d.reclaimDeadlineUtc);
+    if (!Number.isFinite(ms)) continue;
+    if (ms <= nowMs) return nowMs;
+    if (nearest === null || ms < nearest) nearest = ms;
+  }
+  return nearest;
+}
+
 export function cents(text: string): number | null {
   if (!/^[0-9]{1,8}(\.[0-9]{1,2})?$/.test(text)) return null;
   const [dollars, fraction = ""] = text.split(".");
@@ -36,7 +141,190 @@ export function requestIssue(draft: Draft) {
   return null;
 }
 
-export interface Quote { id: number; reference: string; reason: string | null; total?: number; detail?: string; expiry?: number; }
+export interface Quote {
+  id: number;
+  reference: string;
+  reason: string | null;
+  total?: number;
+  detail?: string;
+  expiry?: number;
+  rateCents?: number;
+  feeCents?: number;
+  termHours?: number;
+  gpuCount?: number;
+  gpuModel?: typeof gpus[number];
+}
+
+export interface HardwareTruthReportDto {
+  passed: boolean;
+  deliveredGpu: string;
+  deliveredCount: number;
+  deliveredVramGb: number;
+  failureReasons: string[];
+}
+
+export interface DealReceiptDto {
+  receiptSha256: string;
+  shareableMarkdown: string;
+}
+
+export interface ArkhaiUserConfigDto {
+  network: ArkhaiNetworkId;
+  liveMode: boolean;
+  registryUrl?: string | null;
+  customRpcUrl?: string | null;
+}
+
+export interface ArkhaiWalletStatusDto {
+  hasWallet: boolean;
+  message?: string;
+  walletLabel?: string;
+  walletAddress?: string;
+  network?: ArkhaiNetworkId;
+  chainId?: number;
+  ethBalanceDisplay?: string;
+  usdcBalanceDisplay?: string;
+  usdcAllowanceDisplay?: string;
+  hasMinimumGas?: boolean;
+  liveEscrowSupported?: boolean;
+}
+
+export interface LiveOrderbookListingDto {
+  listingId: string;
+  reference: string;
+  storefrontUrl?: string | null;
+  gpu: string;
+  gpuCount: number;
+  hourlyVmCents: number;
+  feesCents: number;
+  maxHours: number;
+  settlementChains: number[];
+  alkahestSupported: boolean;
+  canonicalQuoteLine: string;
+  warnings: string[];
+}
+
+export interface LiveOrderbookSnapshotDto {
+  registryUrl: string;
+  fetchedAtUtc: string;
+  fromCache: boolean;
+  descriptor?: { registryUrl: string; name?: string | null; domains: string[]; admission?: string | null; verifiedDescriptor: boolean } | null;
+  listings: LiveOrderbookListingDto[];
+  droppedInjectionCount: number;
+  scrubbedSecretCount: number;
+}
+
+export interface AlkahestDealDto {
+  dealId: string;
+  reference: string;
+  gpu: string;
+  gpuCount: number;
+  hours: number;
+  totalCents: number;
+  capU256Hex: string;
+  reclaimDeadlineUtc: string;
+  approvalDigestA: string;
+  approvalDigestB: string;
+  stage: string;
+  stepAApprovedAtUtc?: string | null;
+  hardwareReport?: HardwareTruthReportDto | null;
+  receipt?: DealReceiptDto | null;
+  network?: ArkhaiNetworkId;
+  liveBroadcast?: boolean;
+  escrowContract?: string | null;
+  tokenAddress?: string | null;
+  escrowUid?: string | null;
+  approveTxHash?: string | null;
+  escrowTxHash?: string | null;
+  reclaimTxHash?: string | null;
+  broadcastStatus?: string | null;
+}
+
+export interface AgentDealProposalDto {
+  proposalId: string;
+  callerLabel: string;
+  reference: string;
+  gpu: string;
+  gpuCount: number;
+  hours: number;
+  totalCents: number;
+  rationale: string;
+  status: string;
+}
+
+export interface ArkhaiSnapshotDto {
+  honestyNotice?: string;
+  posture: { summary: string };
+  config?: ArkhaiUserConfigDto;
+  deals: AlkahestDealDto[];
+  proposals: AgentDealProposalDto[];
+}
+
+export interface QuoteExtractionResultDto {
+  canonicalQuotesText: string;
+  disclosureBlocked: boolean;
+  disclosureFindings: string[];
+  injectionFlagged: boolean;
+  injectionReasons: string[];
+}
+
+export interface ComputeRouteRecommendationDto {
+  headline: string;
+  rationale: string;
+  rails: Array<{
+    rail: string;
+    title: string;
+    eligible?: boolean;
+    recommended?: boolean;
+    estimatedTotalCents: number;
+    privacyPosture: string;
+    summary: string;
+    blockReason?: string | null;
+  }>;
+}
+
+export interface EphemeralNodeSpecDto {
+  engine: string;
+  transport: string;
+  leaseExpiresUtc: string;
+  blockReason?: string | null;
+  launchCommand: string;
+}
+
+export interface ShieldedFundingPlanDto {
+  exactU256Hex: string;
+  privacyRail: string;
+  ephemeralBuyerNote: string;
+}
+
+export interface BountyMarginReportDto {
+  withinSafeMargin: boolean;
+  rationale: string;
+}
+
+export function sanitizeShellComment(raw: string, maxChars = 96): string {
+  return raw
+    .replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, Math.max(0, maxChars));
+}
+
+export function guardedHardwareProbeCommand(reference: string | null | undefined, dealId: string): string {
+  const parts = [sanitizeShellComment(dealId, 64), reference ? sanitizeShellComment(reference, 96) : ""].filter(Boolean);
+  const header = parts.length > 0
+    ? `# Arkhai SCM hardware probe · ${parts.join(" · ")}`
+    : "# Arkhai SCM hardware probe (copy-only; paste output into Cloak Hardware Truth Verifier)";
+  return `${header}\nnvidia-smi --query-gpu=name,memory.total,ecc.mode.current --format=csv,noheader`;
+}
+
+export function sampleHardwareProbe(gpu: string, count: number, maxLines = 16): { text: string; truncated: boolean } {
+  const vram = gpu === "B200" ? 192 : gpu === "H200" ? 141 : 80;
+  const requested = Math.max(1, Math.floor(count));
+  const cap = Math.max(1, maxLines);
+  const line = `NVIDIA ${gpu}, ${vram} GiB, ECC On, NVLink 900 GB/s, 989 TFLOPS`;
+  return { text: Array.from({ length: Math.min(requested, cap) }, () => line).join("\n"), truncated: requested > cap };
+}
 
 export function compare(draft: Draft, now: number): Quote[] {
   const rows = draft.quotes.split(/[\r\n\v\f\u0085\u2028\u2029]/).filter((line) => line.trim())
@@ -68,13 +356,16 @@ export function compare(draft: Draft, now: number): Quote[] {
       return exclude("GPU, count or duration differs from your request.");
     const total = rate * Number(hours) + fees;
     const detail = usd(rate) + "/h × " + hours + " h + " + usd(fees) + " fees · expires " + utc;
-    return { id, reference, total, detail, expiry, reason: total > limit ? "Over budget." : null };
+    const gpuModel = gpu.toUpperCase() as typeof gpus[number];
+    return {
+      id, reference, total, detail, expiry, reason: total > limit ? "Over budget." : null,
+      rateCents: rate, feeCents: fees, termHours: Number(hours), gpuCount: Number(count), gpuModel,
+    };
   });
   const rank = (q: Quote) => q.reason ? Infinity : q.total!;
   return results.sort((a, b) => rank(a) - rank(b) || a.id - b.id);
 }
 
-// Never insert seller names, raw quote text, project metadata or account details into a prompt.
 export function brief(draft: Draft, quotes: Quote[]) {
   if (requestIssue(draft)) return "";
   return [
