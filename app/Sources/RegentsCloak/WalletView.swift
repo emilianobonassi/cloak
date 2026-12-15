@@ -171,17 +171,31 @@ struct WalletView: View {
     }
 
     @ViewBuilder private func tabBody(running: Bool, tokenReady: Bool) -> some View {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        let effWallet = BreakUIStore.shared.cloudBoundlessWallet(supervisor: wallet.supervisor, settings: settings) ?? wallet
+        let effVenice = BreakUIStore.shared.cloudVeniceMode(supervisor: wallet.supervisor, settings: settings) ?? veniceMode
+        let effSurplus = BreakUIStore.shared.cloudSurplusMode(supervisor: wallet.supervisor, settings: settings) ?? surplusMode
+        let effArc = BreakUIStore.shared.cloudArcMode(supervisor: wallet.supervisor, settings: settings) ?? arcMode
+        let effPayer = BreakUIStore.shared.cloudZkAPIPayer(queue: payer.queue) ?? payer
+        let effNear = BreakUIStore.shared.cloudNearMode(near: nearMode.near, supervisor: wallet.supervisor, settings: settings) ?? nearMode
+        let effUnified = BreakUIStore.shared.cloudUnifiedSummary
+        let effReceipts = BreakUIStore.shared.cloudSpendReceipts ?? spendReceipts
+        let effRunning = BreakUIStore.shared.isActive ? true : running
+        #else
+        let effWallet = wallet; let effVenice = veniceMode; let effSurplus = surplusMode; let effArc = arcMode; let effPayer = payer; let effNear = nearMode
+        let effUnified: UnifiedBalanceSummary? = nil; let effReceipts = spendReceipts; let effRunning = running
+        #endif
         switch tab {
         case .overview:
-            let unified = UnifiedBalanceBuilder.snapshot(settings: settings, wallet: wallet, veniceMode: veniceMode, surplusMode: surplusMode, arcMode: arcMode, payer: payer, nearMode: nearMode)
+            let unified = effUnified ?? UnifiedBalanceBuilder.snapshot(settings: settings, wallet: effWallet, veniceMode: effVenice, surplusMode: effSurplus, arcMode: effArc, payer: effPayer, nearMode: effNear)
             UnifiedBalanceCard(
                 summary: unified,
                 primaryActionTitle: settings.effectiveSecurityProfile == .privateCloud ? "Bridge Funds…" : nil,
                 primaryAction: settings.effectiveSecurityProfile == .privateCloud ? { activeSheet = .crossRailBridge } : nil)
-            if settings.effectiveSecurityProfile.allowsTokenInference && settings.venicePays == .key && veniceMode.hasKey == true {
-                VeniceAccountCreditSection(venice: veniceMode, running: tokenReady, compact: true) { tab = .venice }
+            if settings.effectiveSecurityProfile.allowsTokenInference && settings.venicePays == .key && effVenice.hasKey == true {
+                VeniceAccountCreditSection(venice: effVenice, running: tokenReady, compact: true) { tab = .venice }
             }
-            let activity30d = CloudSpendAnalytics.summarize(conversations: conversations, spendReceipts: spendReceipts, timeframe: .thirtyDays)
+            let activity30d = CloudSpendAnalytics.summarize(conversations: conversations, spendReceipts: effReceipts, timeframe: .thirtyDays)
             if activity30d.totalRequests > 0 {
                 Section("30-day usage") {
                     ResponsiveActionRow(vSpacing: 8) {
@@ -215,17 +229,17 @@ struct WalletView: View {
                 }
             } header: { Text("Providers") } footer: { Text("Each is self-custodial or uses your own key. Back up all wallets with Encrypted Backup.") }
         case .boundless:
-            Section { TokenTorToggleRow(settings: settings) }; WalletSections(wallet: wallet, running: tokenReady)
+            Section { TokenTorToggleRow(settings: settings) }; WalletSections(wallet: effWallet, running: tokenReady)
         case .near:
-            NearPayment(mode: nearMode, tokens: tokens) { dismiss(); showNearSettings() }
+            NearPayment(mode: effNear, tokens: tokens) { dismiss(); showNearSettings() }
         case .surplus:
-            Section { TokenTorToggleRow(settings: settings) }; SurplusFundsSections(surplus: surplusMode, settings: settings, running: tokenReady)
+            Section { TokenTorToggleRow(settings: settings) }; SurplusFundsSections(surplus: effSurplus, settings: settings, running: tokenReady)
         case .venice:
-            Section { TokenTorToggleRow(settings: settings) }; VeniceFundsSections(venice: veniceMode, settings: settings, running: tokenReady)
+            Section { TokenTorToggleRow(settings: settings) }; VeniceFundsSections(venice: effVenice, settings: settings, running: tokenReady)
         case .zkapi:
-            VWallet(payer: payer, settings: settings, running: running)
+            VWallet(payer: effPayer, settings: settings, running: effRunning)
         case .arcBridge:
-            ArcFundsSections(arc: arcMode, veniceAddress: veniceMode.presence.address, settings: settings)
+            ArcFundsSections(arc: effArc, veniceAddress: effVenice.presence.address, settings: settings)
         case .activity:
             CloudActivityView(conversations: conversations, initialSpendReceipts: spendReceipts, loadAllSpendReceipts: loadAllSpendReceipts)
         }
@@ -267,6 +281,17 @@ struct WalletView: View {
             }
             Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).fixedSize()
         }
+        let compactMoreMenu = Menu {
+            #if CLOAK_DEV_PRIVATE_FUNDS
+            Button { activeSheet = .allowances } label: { Label("Allowances…", systemImage: "hand.raised.shield") }
+            #endif
+            Button { activeSheet = .recovery } label: { Label("Encrypted Backup…", systemImage: "lock.shield") }
+            Button { activeSheet = .terms } label: { Label("Terms & Privacy", systemImage: "doc.text") }
+        } label: {
+            Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("More wallet actions")
+
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
                 statusView.fixedSize(horizontal: true, vertical: false)
@@ -278,23 +303,19 @@ struct WalletView: View {
                 termsBtn
                 primaryActions
             }
-            VStack(alignment: .leading, spacing: 8) {
-                TMFlowLayout(spacing: 10) {
-                    statusView
-                    #if CLOAK_DEV_PRIVATE_FUNDS
-                    allowBtn
-                    #endif
-                    backupBtn
-                    termsBtn
-                }
-                HStack(spacing: 10) {
-                    Spacer(minLength: 0)
-                    primaryActions
-                }
+            HStack(spacing: 8) {
+                compactMoreMenu
+                statusView.fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 6)
+                primaryActions
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                if busy || lastRefreshedAt != nil { statusView }
+                HStack(spacing: 8) { compactMoreMenu; Spacer(minLength: 6); primaryActions }
             }
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 16)
+        .padding(.vertical, 14)
     }
 
     private func refreshActiveTab(running: Bool, tokenReady: Bool, ensureLoaded: Bool) async {
@@ -426,7 +447,7 @@ struct ExistingWalletSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Text("Use Existing Wallet for \(targetName)").font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "Use Existing Wallet for \(targetName)").font(.headline).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy).fixedSize()
             }
@@ -612,7 +633,7 @@ struct StartRow: View {
             }.padding(.vertical, 2)
         } else {
             let needsRewriter = (phase == .paused || phase == .ready) && download.state != .installed
-            HStack(spacing: 8) {
+            let leadingInfo = Group {
                 if needsRewriter {
                     let model = download.model.label
                     let size = download.total > 0 ? DownloadSection.text(download.total) : nil
@@ -629,25 +650,31 @@ struct StartRow: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 } else {
-                    Text(words(phase, fix: fix)).foregroundStyle(.secondary)
+                    Text(words(phase, fix: fix)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 8)
+            }
+            let trailingAction = Group {
                 if needsRewriter {
-                    Button(download.isUnderWay ? "Downloading…" : "Download Model…", action: showDetails).buttonStyle(.cloakProminent)
+                    Button(download.isUnderWay ? "Downloading…" : "Download Model…", action: showDetails).buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                 } else {
                     switch phase {
                     case .needsAttention:
                         switch fix {
-                        case .start?: Button(Fix.start.title) { supervisor.send(.start) }
-                        case .download(let u)?: Button(Fix.download(underWay: u).title, action: showDetails)
-                        case .repair?: Button(Fix.repair.title) { download.repair() }
-                        case .showModel?: Button(Fix.showModel.title, action: Fix.showModel)
+                        case .start?: Button(Fix.start.title) { supervisor.send(.start) }.fixedSize()
+                        case .download(let u)?: Button(Fix.download(underWay: u).title, action: showDetails).fixedSize()
+                        case .repair?: Button(Fix.repair.title) { download.repair() }.fixedSize()
+                        case .showModel?: Button(Fix.showModel.title, action: Fix.showModel).fixedSize()
                         case nil: EmptyView()
                         }
-                    case .paused, .ready: Button("Start Tor") { supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).disabled(AppSettings.standard.effectiveSecurityProfile == .localOnly)
+                    case .paused, .ready: Button("Start Tor") { supervisor.send(.start) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(AppSettings.standard.effectiveSecurityProfile == .localOnly)
                     case .preparing, .stopping, .running: ProgressView().controlSize(.small)
                     }
                 }
+            }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, leadingMinWidth: 150, trailingWrap: .trailing) {
+                leadingInfo
+            } trailing: {
+                trailingAction
             }
         }
     }
@@ -828,7 +855,7 @@ struct VeniceFundsSections: View {
                     }.font(.caption)
                 }.padding(.vertical, 2)
                 HStack(spacing: 8) {
-                    SecureField("Venice Inference API key", text: $apiKeyInput, prompt: Text("Paste Venice Inference key")).labelsHidden().textFieldStyle(.roundedBorder).accessibilityLabel("Venice Inference API key")
+                    SecureField("Venice Inference API key", text: $apiKeyInput, prompt: Text("Paste Venice Inference key")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).accessibilityLabel("Venice Inference API key")
                     Button("Save") {
                         let trimmed = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines); guard !trimmed.isEmpty else { return }
                         keyBusy = true; keyError = nil
@@ -839,7 +866,7 @@ struct VeniceFundsSections: View {
                     }.buttonStyle(.cloakProminent).fixedSize().disabled(keyBusy || apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            if let keyError { Text(keyError).font(.caption).foregroundStyle(.red) }
+            if let keyError { Text(verbatim: keyError).font(.caption).foregroundStyle(.red) }
         } header: { Text(venice.hasKey == true ? "API Key" : "Connect Venice Account (DIEM / Credits)") } footer: {
             if venice.hasKey == true { Text("Stored in this Mac's Keychain only (never synced to iCloud). Use an Inference-only key, not an Admin key.").foregroundStyle(.secondary) }
         }
@@ -858,7 +885,7 @@ struct VeniceFundsSections: View {
                     return "\(prefix)\(m.name) [\(m.tier.name)] · \(Money.price(m.input)) | \(Money.price(m.output))"
                 }
                 SettingsMenuRow("Model", value: offered.first { $0.id == selectedID.wrappedValue }.map(label) ?? selectedID.wrappedValue, selection: selectedID) {
-                    ForEach(offered) { m in Text(label(m)).tag(m.id) }
+                    ForEach(offered) { m in Text(verbatim: label(m)).tag(m.id) }
                 }.tip("Prices per million tokens (in | out). Only Private and TEE models are listed by default.")
                 if let active = offered.first(where: { $0.id == selectedID.wrappedValue }) {
                     let freshness = CloudModelFreshnessStore.shared.badge(provider: "venice", modelID: active.id, inlineCreatedAt: active.createdAt)
@@ -967,17 +994,18 @@ struct NearPayment: View {
                     else { SymbolButton("Open Settings", symbol: "gearshape", action: openSettings).overhanging() }
                 }
             }
-            LabeledContent { Text(mode.selectedModel.name).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(mode.selectedModel.name) } label: {
+            LabeledContent { Text(verbatim: mode.selectedModel.name).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(mode.selectedModel.name) } label: {
                 HStack(spacing: 2) {
                     Text("Model")
                     InfoButton("About Model", note: "Hardware attestation verifies the enclave server and its Ed25519 key, not the model weights. Switch NEAR AI models in NEAR AI settings or the Chat Run on menu.")
                 }
             }
             if let tokens {
-                LabeledContent("Tokens") { Text(String(localized: "\(tokens.input) in, \(tokens.output) out")).monospacedDigit() }
+                LabeledContent("Tokens") { Text("\(tokens.input.formatted()) in, \(tokens.output.formatted()) out").monospacedDigit() }
                 if let inR = mode.selectedModel.inputPricePerMillion, let outR = mode.selectedModel.outputPricePerMillion,
                    let micro = CloudUsageReceipt.forNearCompletion(promptTokens: tokens.input, answerTokens: tokens.output, inputPerMillionUSD: Decimal(inR), outputPerMillionUSD: Decimal(outR)).computeValueMicroUSD {
-                    LabeledContent("Estimated Usage") { Text("~\(ArcUSDC(microUnits: micro).formattedUSD) (account)").monospacedDigit().foregroundStyle(.secondary) }
+                    let estUSD = (Decimal(micro) / 1_000_000).formatted(.currency(code: "USD").precision(.fractionLength(2...4)))
+                    LabeledContent("Estimated Usage") { Text("~\(estUSD) (account)").monospacedDigit().foregroundStyle(.secondary) }
                 }
             }
         } footer: {
@@ -1009,16 +1037,16 @@ private struct Account: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Label("Original Tempo key retired (T14 configurable account)", systemImage: "exclamationmark.triangle.fill")
                             .symbolRenderingMode(.multicolor).font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
-                        Text("This address was upgraded on Tempo T14 (\(cfg.commitment.prefix(12))…). Direct single-key sends, bridges, and new channels are disabled; existing pre-upgrade channel deposits can still settle or close.")
+                        Text(verbatim: "This address was upgraded on Tempo T14 (\(cfg.commitment.prefix(12))…). Direct single-key sends, bridges, and new channels are disabled; existing pre-upgrade channel deposits can still settle or close.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let owners = cfg.owners, !owners.isEmpty {
                             let hdr = [cfg.version.map { "v\($0)" }, cfg.threshold.map { "threshold \($0)" }].compactMap { $0 }.joined(separator: " · ")
                             let shown = Array(owners.prefix(ownersLimit))
-                            Text("Active on-chain approvers\(hdr.isEmpty ? "" : " (\(hdr))"):").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                            LazyVStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: "Active on-chain approvers\(hdr.isEmpty ? "" : " (\(hdr))"):").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 3) {
                                 ForEach(shown) { o in
                                     let line = "\(o.owner) (weight \(o.weight.formatted()))"
-                                    Text(line).font(.caption2.monospaced()).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(line)
+                                    Text(verbatim: line).font(.caption2.monospaced()).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(line)
                                 }
                             }
                             PagedListFooter(total: owners.count, visible: $ownersLimit, style: .push)
@@ -1031,12 +1059,16 @@ private struct Account: View {
                     Label("The provider no longer names USDC.e on Tempo. Don't add funds.", systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor).fixedSize(horizontal: false, vertical: true)
                 }
                 LabeledContent("Balance") {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(look.balance.text).monospacedDigit()
-                        if let checkedAt = wallet.checkedAt {
-                            TimelineView(.everyMinute) { ctx in Text(VeniceAccountCreditSection.freshnessText(checkedAt: checkedAt, now: ctx.date)).font(.caption).foregroundStyle(.secondary) }
+                    let amountText = Text(look.balance.text).monospacedDigit().lineLimit(1)
+                    if let checkedAt = wallet.checkedAt {
+                        TimelineView(.everyMinute) { ctx in
+                            let fresh = Text(VeniceAccountCreditSection.freshnessText(checkedAt: checkedAt, now: ctx.date)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) { amountText.fixedSize(); fresh.fixedSize() }
+                                VStack(alignment: .trailing, spacing: 2) { amountText; fresh }
+                            }
                         }
-                    }
+                    } else { amountText }
                 }
                 if wallet.lacksFunds { Text("Add at least \(look.least.text) plus a small buffer (e.g. 1.05 USDC.e) — Tempo uses USDC.e for gas fees.").foregroundStyle(.secondary).font(.caption).fixedSize(horizontal: false, vertical: true) }
             } else { LabeledContent("Balance") { Unread(running: running, what: "wallet balance") } }
@@ -1076,7 +1108,7 @@ struct ExportPrivateKeyButton: View {
     var body: some View {
         HStack(spacing: 8) {
             Button { authenticateAndReveal() } label: { Label("Export Private Key…", systemImage: "key") }.controlSize(.small).disabled(authenticating)
-            if let errorMessage { Text(errorMessage).font(.caption).foregroundStyle(.orange) }
+            if let errorMessage { Text(verbatim: errorMessage).font(.caption).foregroundStyle(.orange) }
         }
         .popover(isPresented: Binding(get: { revealedHex != nil }, set: { if !$0 { revealedHex = nil } }), arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 10) {
@@ -1233,11 +1265,11 @@ private struct Models: View {
         }
         Section {
             SettingsMenuRow("Model", value: selectedLabel ?? wallet.model, selection: $wallet.model) {
-                if selectedLabel == nil { Text(wallet.model).tag(wallet.model) }
+                if selectedLabel == nil { Text(verbatim: wallet.model).tag(wallet.model) }
                 ForEach(models) { m in
                     let isNew = CloudModelFreshnessStore.shared.badge(provider: "boundless", modelID: m.id, inlineCreatedAt: m.createdAt) != nil
                     let i = Money.price(m.pricing.input), o = Money.price(m.pricing.output)
-                    Text("\(isNew ? "[New] " : "")\(m.id): \(i) | \(o)").accessibilityLabel("\(isNew ? "New, " : "")\(m.id), \(i) in, \(o) out").tag(m.id)
+                    Text(verbatim: "\(isNew ? "[New] " : "")\(m.id): \(i) | \(o)").accessibilityLabel("\(isNew ? "New, " : "")\(m.id), \(i) in, \(o) out").tag(m.id)
                 }
             }.tip("Prices per million tokens: in | out.").accessibilityHint("Prices per million tokens, in and out.")
             let freshness = CloudModelFreshnessStore.shared.badge(provider: "boundless", modelID: wallet.model, inlineCreatedAt: selectedModel?.createdAt)
@@ -1271,18 +1303,25 @@ struct StopRow: View {
     let stop: RemoteStop; var viaTor: Bool = true; var showWallet: (() -> Void)?; var retry: (() -> Void)?; let dismiss: () -> Void
     @State private var retrying = false
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) { Text(stop.title(viaTor: viaTor)).fontWeight(.medium); Text(stop.words(viaTor: viaTor)).foregroundStyle(.secondary) }
-            Spacer()
-            if stop.code == .noFunds || stop.code == .modelUnavailable, let showWallet { Button("Funds…", action: showWallet) }
-            if let retry {
-                Button(retrying ? "Retrying…" : "Try Again") {
-                    retrying = true; retry()
-                    Task { try? await Task.sleep(for: .milliseconds(900)); retrying = false }
-                }.disabled(retrying)
+        AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, minSpacer: 8, leadingMinWidth: 160, trailingWrap: .trailing) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: stop.title(viaTor: viaTor)).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+                    Text(verbatim: stop.words(viaTor: viaTor)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Button("Dismiss", systemImage: "xmark", action: dismiss).labelStyle(.iconOnly).buttonStyle(.borderless).hover(Circle(), outset: 4).tip("Dismiss")
+        } trailing: {
+            HStack(spacing: 6) {
+                if stop.code == .noFunds || stop.code == .modelUnavailable, let showWallet { Button("Funds…", action: showWallet).controlSize(.small).fixedSize() }
+                if let retry {
+                    Button(retrying ? "Retrying…" : "Try Again") {
+                        retrying = true; retry()
+                        Task { try? await Task.sleep(for: .milliseconds(900)); retrying = false }
+                    }.controlSize(.small).fixedSize().disabled(retrying)
+                }
+                Button("Dismiss", systemImage: "xmark", action: dismiss).labelStyle(.iconOnly).buttonStyle(.borderless).fixedSize().hover(Circle(), outset: 4).tip("Dismiss")
+            }
         }
     }
 }

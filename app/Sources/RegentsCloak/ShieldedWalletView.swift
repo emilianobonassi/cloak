@@ -428,7 +428,9 @@ private struct PrivateFundsOverviewView: View {
                     }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 52)
         }
         .onChange(of: PrivateFundsLifecycle.shared.sessionGeneration) { _, _ in
             searchQuery = ""
@@ -445,59 +447,85 @@ private struct PrivateRailCatalogCard: View {
     @State private var isHovered = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 10) {
-                PrivateRailIcon(rail: item.rail, size: 22, paired: true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.rail.rawValue)
-                        .font(.headline)
-                        .fixedSize(horizontal: false, vertical: true)
-                    ShieldedWalletPill(
-                        words: item.badge,
-                        color: item.badgeColor,
-                        flexible: true
-                    )
-                }
-                Spacer(minLength: 4)
-                PinToggleButton(pinned: isPinned, title: item.rail.rawValue, action: onTogglePin)
-            }
-            Text(item.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            HStack(spacing: 8) {
-                Button("Open") {
-                    onOpen()
-                }
-                .buttonStyle(.cloakProminent)
-                .controlSize(.small)
-                if let url = item.websiteURL {
-                    Button("Website") {
-                        onExternalURL(url)
+        ZStack(alignment: .bottomTrailing) {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 10) {
+                        PrivateRailIcon(rail: item.rail, size: 22, paired: true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: item.rail.rawValue)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            ShieldedWalletPill(
+                                words: item.badge,
+                                color: item.badgeColor,
+                                flexible: true
+                            )
+                        }
+                        Spacer(minLength: 28)
                     }
-                    .buttonStyle(.cloakPush)
-                    .controlSize(.small)
+                    Text(verbatim: item.subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(item.subtitle)
+                    Spacer(minLength: 0)
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            Text("Open").font(.caption.weight(.semibold))
+                            Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        Spacer(minLength: 0)
+                        if item.websiteURL != nil { Color.clear.frame(width: 72, height: 22) }
+                    }
                 }
-                Spacer(minLength: 0)
+                .padding(14)
+                .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(isHovered ? Color.primary.opacity(0.06) : Color.primary.opacity(0.03))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(
+                            isHovered ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
+                            lineWidth: 1
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .textSelection(.disabled)
+            }
+            .buttonStyle(.plain)
+            .overlay(alignment: .topTrailing) {
+                PinToggleButton(pinned: isPinned, title: item.rail.rawValue, action: onTogglePin)
+                    .padding(10)
+            }
+
+            if let url = item.websiteURL {
+                Button {
+                    onExternalURL(url)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("Website")
+                        Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.cloakPush)
+                .controlSize(.small)
+                .fixedSize()
+                .padding(.trailing, 14)
+                .padding(.bottom, 14)
             }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(isHovered ? Color.primary.opacity(0.06) : Color.primary.opacity(0.03))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(
-                    isHovered ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
-                    lineWidth: 1
-                )
-        )
         .onHover { hovering in
             isHovered = hovering
         }
+        .onDisappear { isHovered = false }
     }
 }
 #endif
@@ -1100,7 +1128,7 @@ private struct ShieldedVaultHeroCard: View {
                                 InfoButton("Pending", note: "New funds wait for an innocence check before they can be spent.")
                             }
                         }
-                        let rest = Array(snap.privateTokens.dropFirst()); if !rest.isEmpty { VStack(alignment: .leading, spacing: 4) { ForEach(rest, id: \.token) { PrivateRow(token: $0).font(.callout.weight(.medium)) } }.padding(.top, 2) }
+                        let rest = Array(snap.privateTokens.dropFirst()); if !rest.isEmpty { VStack(alignment: .leading, spacing: 4) { ForEach(Array(rest.enumerated()), id: \.offset) { _, tok in PrivateRow(token: tok).font(.callout.weight(.medium)) } }.padding(.top, 2) }
                     }
                 } else { Text("Sync to reveal private balances.").font(.title3.weight(.medium)).foregroundStyle(.secondary).padding(.vertical, 4) }
                 if opened.canSend {
@@ -1127,18 +1155,21 @@ private struct SyncRow: View {
     let wallet: ShieldedWallet
     private var hasPausedCheckpoint: Bool { guard wallet.syncedCheckpointBlock > 0 else { return false }; guard let snap = wallet.snapshot, !snap.privateTokens.isEmpty else { return true }; return wallet.syncedCheckpointBlock > snap.block }
     var body: some View {
-        HStack(spacing: 8) {
-            TimelineView(.everyMinute) { _ in Text(status).monospacedDigit().foregroundStyle(.secondary) }; Spacer()
-            if wallet.syncs > 0 { ProgressView().controlSize(.small); Button("Cancel") { wallet.endSession(); wallet.reopen() } }
-            if wallet.snapshot == nil && wallet.syncs == 0 { Button(hasPausedCheckpoint ? "Resume" : "Sync") { wallet.sync() }.buttonStyle(.cloakProminent).disabled(!wallet.online) }
-            else { Button(hasPausedCheckpoint ? "Resume" : "Sync") { wallet.sync() }.disabled(!wallet.online || wallet.syncs > 0) }
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
+            TimelineView(.everyMinute) { _ in Text(status).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+        } trailing: {
+            HStack(spacing: 6) {
+                if wallet.syncs > 0 { ProgressView().controlSize(.small); Button("Cancel") { wallet.endSession(); wallet.reopen() }.fixedSize() }
+                if wallet.snapshot == nil && wallet.syncs == 0 { Button(hasPausedCheckpoint ? "Resume" : "Sync") { wallet.sync() }.buttonStyle(.cloakProminent).fixedSize().disabled(!wallet.online) }
+                else { Button(hasPausedCheckpoint ? "Resume" : "Sync") { wallet.sync() }.fixedSize().disabled(!wallet.online || wallet.syncs > 0) }
+            }
         }
     }
     private var status: String {
         if wallet.syncs > 0 { return wallet.syncProgress.map { "Block \($0.block.formatted()) of \($0.target.formatted())" } ?? "Syncing…" }
-        if hasPausedCheckpoint { let b = "Paused at block \(wallet.syncedCheckpointBlock.formatted())"; return wallet.savedAt.map { "\(b) · \($0.formatted(.relative(presentation: .named)))" } ?? b }
+        if hasPausedCheckpoint { let b = "Paused at block \(wallet.syncedCheckpointBlock.formatted())"; return wallet.savedAt.map { "\(b) · \(CloakDateFormat.relative($0))" } ?? b }
         guard let snap = wallet.snapshot else { return "Not synced yet" }
-        let block = "Block \(snap.block.formatted())"; return wallet.savedAt.map { "\(block) · \($0.formatted(.relative(presentation: .named)))" } ?? block
+        let block = "Block \(snap.block.formatted())"; return wallet.savedAt.map { "\(block) · \(CloakDateFormat.relative($0))" } ?? block
     }
 }
 private struct ForgetButton: View {
@@ -1225,12 +1256,13 @@ struct ShieldedWalletProblemText: View {
         if isLong {
             VStack(alignment: .leading, spacing: 6) {
                 Label { Text(verbatim: summaryLine) } icon: { Image(systemName: "exclamationmark.circle.fill") }.font(.callout).foregroundStyle(.red).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                DisclosureGroup("Technical details", isExpanded: $showDetails) {
+                DisclosureHeader("Technical details", isExpanded: $showDetails, secondaryTitle: true)
+                if showDetails {
                     VStack(alignment: .leading, spacing: 6) {
                         ScrollView { Text(verbatim: message).font(.caption.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 110)
                         HStack { Spacer(); ShieldedCopyButton(text: message, sensitive: false, label: "Copy details") }
                     }.padding(8).background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }.font(.caption).foregroundStyle(.secondary)
+                }
             }
         } else { Label { Text(verbatim: message) } icon: { Image(systemName: "exclamationmark.circle.fill") }.font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
     }

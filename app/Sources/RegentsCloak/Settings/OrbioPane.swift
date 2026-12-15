@@ -99,11 +99,11 @@ struct OrbioPane: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Scopes").font(.caption).foregroundStyle(.secondary)
                         if allScopes.isEmpty { Text("No scopes granted.").font(.caption2).foregroundStyle(.secondary) } else {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 84, maximum: 220), spacing: 6, alignment: .leading)], alignment: .leading, spacing: 6) {
-                                ForEach(shownScopes, id: \.self) { scope in
-                                    Text(scope).font(.caption2.monospaced()).lineLimit(1).truncationMode(.tail).help(scope).padding(.horizontal, 6).padding(.vertical, 2).background(Color.primary.opacity(0.07), in: Capsule())
+                            TMFlowLayout(spacing: 6) {
+                                ForEach(Array(shownScopes.enumerated()), id: \.offset) { _, scope in
+                                    Text(verbatim: scope).font(.caption2.monospaced()).lineLimit(1).truncationMode(.middle).help(scope).padding(.horizontal, 7).padding(.vertical, 2.5).background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 }
-                                if allScopes.count > 6 { Button(scopesExpanded ? "Show less" : "+\((allScopes.count - 6).formatted()) more") { scopesExpanded.toggle() }.controlSize(.mini) }
+                                if allScopes.count > 6 { Button(scopesExpanded ? "Show less" : "+\((allScopes.count - 6).formatted()) more") { scopesExpanded.toggle() }.controlSize(.mini).fixedSize() }
                             }
                         }
                         TMFlowLayout(spacing: 6) {
@@ -143,17 +143,16 @@ struct OrbioPane: View {
             switch shownSection { case .incognito: incognitoSections; case .gateway: gatewaySections; case .tools: toolsSections; case .infra: infraSections }
 
             if let receipts = orbio.status?.recentReceipts, !receipts.isEmpty {
+                let visibleReceipts = Array(receipts.prefix(receiptsShown))
                 Section("Recent Verification Receipts (\(receipts.count.formatted()))") {
-                    LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(receipts.prefix(receiptsShown)) { r in
-                            HStack(alignment: .center, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(verbatim: "\(r.servingProvider) · \(r.model)").font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help("\(r.servingProvider) · \(r.model)")
-                                    let n = r.attestationChecks.count
-                                    Text(verbatim: r.outcome == "evidenceVerified" ? "Evidence verified · \(n.formatted()) \(n == 1 ? "check" : "checks")" : (r.chargeNotice ?? "Unverified / Charge status pending")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                Button("Inspect…") { inspectingReceipt = r }.controlSize(.small).fixedSize()
-                            }
+                    ForEach(visibleReceipts) { r in
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: "\(r.servingProvider) · \(r.model)").font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle).help("\(r.servingProvider) · \(r.model)")
+                                let n = r.attestationChecks.count
+                                Text(verbatim: r.outcome == "evidenceVerified" ? "Evidence verified · \(n.formatted()) \(n == 1 ? "check" : "checks")" : (r.chargeNotice ?? "Unverified / Charge status pending")).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            Button("Inspect…") { inspectingReceipt = r }.controlSize(.small).fixedSize()
                         }
                     }
                     PagedListFooter(total: receipts.count, visible: $receiptsShown, step: pageStep, suffix: "left")
@@ -186,7 +185,7 @@ struct OrbioPane: View {
             Picker("Serving provider", selection: $selectedProvider) { ForEach(servingProviders, id: \.id) { Text($0.title).tag($0.id) } }
                 .onChange(of: selectedProvider) { _, next in if let match = servingProviders.first(where: { $0.id == next }) { selectedModel = match.defaultModel } }
             if let prov = servingProviders.first(where: { $0.id == selectedProvider }) { Text(prov.note).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-            let modelField = TextField("Model ID", text: $selectedModel, prompt: Text("Model ID")).labelsHidden().textFieldStyle(.roundedBorder)
+            let modelField = TextField("Model ID", text: $selectedModel, prompt: Text("Model ID")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
             let modelActions = HStack(spacing: 6) {
                 Button("Fetch Models") { orbio.refreshPrivateModels() }.controlSize(.small).fixedSize().disabled(isBusy || networkBlocked)
                 Button("Verify Provider") { orbio.runDoctor(provider: selectedProvider, model: selectedModel) }.controlSize(.small).fixedSize().disabled(isBusy || networkBlocked || !orbio.isConnected || !workerReady)
@@ -194,16 +193,24 @@ struct OrbioPane: View {
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) { Text("Model ID").fixedSize(); modelField.frame(minWidth: 140); modelActions }
-                VStack(alignment: .leading, spacing: 6) { modelField; HStack { Spacer(minLength: 0); modelActions } }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Model ID").font(.caption).foregroundStyle(.secondary)
+                    modelField
+                    HStack { Spacer(minLength: 0); modelActions }
+                }
             }
             if !orbio.privateModels.isEmpty {
-                if filteredPrivate.isEmpty { Text("No live models returned for \(selectedProvider). Enter a model ID above or switch providers.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if filteredPrivate.isEmpty { Text(verbatim: "No live models returned for \(selectedProvider). Enter a model ID above or switch providers.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                 else { cappedPicker("Live models", items: filteredPrivate, limit: 100, selection: $selectedModel, tag: \.id) }
             }
             if let doc = orbio.doctorSummary { Text(verbatim: doc).font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true) }
             TextEditor(text: $promptText).font(.body).frame(minHeight: 84, maxHeight: 180).overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12)))
-            let sendControls = HStack(spacing: 6) {
-                TextField("Max tokens", text: $maxTokensText, prompt: Text("Max tokens")).labelsHidden().frame(width: 76).textFieldStyle(.roundedBorder).monospacedDigit()
+            let maxTokensGroup = HStack(spacing: 5) {
+                Text("Max tokens").font(.caption).foregroundStyle(.secondary).fixedSize()
+                TextField("Max tokens", text: $maxTokensText, prompt: Text("1024")).labelsHidden().frame(width: 72).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).monospacedDigit().accessibilityLabel("Max tokens")
+            }.fixedSize()
+            let sendControls = TMFlowLayout(spacing: 6) {
+                maxTokensGroup
                 if orbio.activeOperationId != nil { Button("Cancel") { orbio.cancelActiveOperation() }.controlSize(.small).fixedSize() }
                 Button("Send Private Text") { orbio.runPrivateText(provider: selectedProvider, model: selectedModel, prompt: promptText, maxTokens: parsedMaxTokens) }
                     .buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(!orbio.isConnected || !workerReady || networkBlocked || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || maxTokensInvalid || isBusy)
@@ -218,10 +225,13 @@ struct OrbioPane: View {
             if maxTokensInvalid { Text("Max tokens must be a positive whole number (up to 262,144).").font(.caption2).foregroundStyle(.red) }
             if let res = orbio.lastPrivateResult {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
-                        Text("Evidence verified for this response · Serving provider: \(res.provider)").font(.caption.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8); Button("View verification details") { inspectingReceipt = res.receipt }.controlSize(.mini)
+                    AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 4, minSpacer: 8, trailingWrap: .trailing) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
+                            Text(verbatim: "Evidence verified for this response · Serving provider: \(res.provider)").font(.caption.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                        }
+                    } trailing: {
+                        Button("View verification details") { inspectingReceipt = res.receipt }.controlSize(.mini).fixedSize()
                     }
                     ScrollView { Text(verbatim: res.text).textSelection(.enabled).font(.callout).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 220)
                 }.padding(8).background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
@@ -237,18 +247,17 @@ struct OrbioPane: View {
             HStack {
                 let total = orbio.gatewayModels.count
                 Text("Live catalog: \(total.formatted()) \(total == 1 ? "model" : "models") loaded").font(.callout).monospacedDigit()
-                Spacer(); Button("Refresh Catalog") { gatewayShown = pageStep; orbio.refreshGatewayModels() }.controlSize(.small).disabled(isBusy || networkBlocked)
+                Spacer(); Button("Refresh Catalog") { gatewayShown = pageStep; orbio.refreshGatewayModels() }.controlSize(.small).fixedSize().disabled(isBusy || networkBlocked)
             }
             if !orbio.gatewayModels.isEmpty {
-                TextField("Filter models…", text: $gatewayQuery, prompt: Text("Filter models…")).labelsHidden().textFieldStyle(.roundedBorder).onChange(of: gatewayQuery) { _, _ in gatewayShown = pageStep }
+                TextField("Filter models…", text: $gatewayQuery, prompt: Text("Filter models…")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).onChange(of: gatewayQuery) { _, _ in gatewayShown = pageStep }
                 Text("Showing \(min(gatewayShown, filtered.count).formatted()) of \(filtered.count.formatted())").font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(filtered.prefix(gatewayShown)) { m in
-                        HStack(spacing: 8) {
-                            Text(verbatim: m.id).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(m.id); Spacer(minLength: 8)
-                            if m.supportsTools { Text("tools").font(.caption2).foregroundStyle(.secondary) }
-                            if m.supportsVision { Text("vision").font(.caption2).foregroundStyle(.secondary) }
-                        }
+                let visibleModels = Array(filtered.prefix(gatewayShown))
+                ForEach(visibleModels) { m in
+                    HStack(spacing: 8) {
+                        Text(verbatim: m.id).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(m.id); Spacer(minLength: 8)
+                        if m.supportsTools { Text("tools").font(.caption2).foregroundStyle(.secondary) }
+                        if m.supportsVision { Text("vision").font(.caption2).foregroundStyle(.secondary) }
                     }
                 }
                 PagedListFooter(total: filtered.count, visible: $gatewayShown, step: pageStep, suffix: "left")
@@ -260,7 +269,7 @@ struct OrbioPane: View {
         let selectedTool = orbio.tools.first(where: { $0.name == selectedToolName })
         Section("Orbio Hosted Tools & MCP (Outside Enclave)") {
             Text("External tools receive plaintext inputs outside the confidential enclave. Publishing tools (`social.post`, `social.post.delete`) require the `social` scope plus explicit confirmation.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack { TextField("Tool name", text: $selectedToolName).textFieldStyle(.roundedBorder); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small).disabled(isBusy || networkBlocked) }
+            HStack(spacing: 8) { TextField("Tool name", text: $selectedToolName, prompt: Text("Tool name")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading); Button("Load Tools") { orbio.refreshTools() }.controlSize(.small).fixedSize().disabled(isBusy || networkBlocked) }
             if !orbio.tools.isEmpty {
                 cappedPicker("Available tools", items: orbio.tools, limit: 200, selection: $selectedToolName, tag: \.name, overflowNoun: "tools")
                 if let desc = selectedTool?.description, !desc.isEmpty { Text(verbatim: desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -278,7 +287,7 @@ struct OrbioPane: View {
         let selectedInfra = orbio.infraTools.first(where: { $0.name == selectedInfraName })
         Section("Orbio Managed Agent Infrastructure (`infra` scope)") {
             Text("Manage E2B sandboxes, Vercel deploys, Fly.io servers, Supabase DBs, and AgentMail inboxes. Funded mutations persist an idempotency key in Cloak's operation journal before dispatch and are never auto-replayed on lost responses.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack { TextField("Infra tool", text: $selectedInfraName).textFieldStyle(.roundedBorder); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).disabled(!orbio.isConnected || isBusy || networkBlocked) }
+            HStack(spacing: 8) { TextField("Infra tool", text: $selectedInfraName, prompt: Text("Infra tool")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading); Button("Load Infra Tools") { orbio.refreshInfraTools() }.controlSize(.small).fixedSize().disabled(!orbio.isConnected || isBusy || networkBlocked) }
             if !orbio.infraTools.isEmpty {
                 cappedPicker("Infra operations", items: orbio.infraTools, limit: 200, selection: $selectedInfraName, tag: \.name, label: { "\($0.name)\($0.mutatesRemoteState ? " [funded]" : " [read-only]")" }, overflowNoun: "operations")
                 if let desc = selectedInfra?.description, !desc.isEmpty { Text(verbatim: desc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
@@ -301,8 +310,8 @@ struct OrbioPane: View {
             return list
         }()
         Picker("\(title) (\(items.count.formatted()))", selection: selection) {
-            if !capped.contains(where: { $0[keyPath: tag] == cur }), !cur.isEmpty { Text("\(cur) (custom)").tag(cur) }
-            ForEach(capped) { item in Text(label?(item) ?? item[keyPath: tag]).tag(item[keyPath: tag]) }
+            if !capped.contains(where: { $0[keyPath: tag] == cur }), !cur.isEmpty { Text(verbatim: "\(cur) (custom)").tag(cur) }
+            ForEach(capped) { item in Text(verbatim: label?(item) ?? item[keyPath: tag]).tag(item[keyPath: tag]) }
         }
         if let noun = overflowNoun, items.count > limit { Text("Showing first \(limit) of \(items.count.formatted()) \(noun) — enter exact name above.").font(.caption2).foregroundStyle(.secondary) }
     }

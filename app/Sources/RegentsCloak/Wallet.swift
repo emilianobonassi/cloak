@@ -61,6 +61,12 @@ final class Wallet: EVMWalletMode {
     func find() async { await findWallet() }
     func create() async { await createWallet() }
 
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    func applyBreakUIFixture(presence: WalletPresence, look: Look?, checkedAt: Date?, stop: RemoteStop?, readStop: RemoteStop?) {
+        self.presence = presence; self.look = look; self.checkedAt = checkedAt; self.stop = stop; self.readStop = readStop
+    }
+    #endif
+
     func ensureLoaded() async {
         if deposits == nil,
            let key = try? await ConversationStore.key(

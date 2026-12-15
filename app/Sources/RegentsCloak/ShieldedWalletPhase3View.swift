@@ -135,7 +135,7 @@ struct ShieldedPrivateSwapView: View {
             Section {
                 Picker("Destination", selection: $destinationChainId) { ForEach(availableDestinationChains) { Text($0.displayName).tag($0) } }.disabled(isSubmitting)
                 Picker("Sell", selection: $sellTokenSymbol) { Text("USDC").tag("USDC"); Text("ETH").tag("ETH") }.disabled(isSubmitting)
-                LabeledContent("Amount") { TextField("", text: $sellAmount, prompt: Text("100")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).frame(width: 140).disabled(isSubmitting) }
+                LabeledContent("Amount") { TextField("", text: $sellAmount, prompt: Text("100")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(width: 140).disabled(isSubmitting) }
                 Picker("Receive", selection: $buyTokenSymbol) { Text("ETH").tag("ETH"); Text("USDC").tag("USDC") }.disabled(isSubmitting)
                 Picker("Venue rail", selection: $preferredRail) { ForEach(availableRails) { Text($0.title).tag($0) } }.disabled(isSubmitting)
                 Picker("Max slippage", selection: $maxSlippageBps) { ForEach(Self.slippagePresets, id: \.bps) { Text($0.label).tag($0.bps) } }.pickerStyle(.segmented).disabled(isSubmitting)
@@ -332,19 +332,18 @@ struct ShieldedFundPrivateAIView: View {
             } header: { Text("Destination") } footer: { Text("Uses a fresh one-time address so funding is not linked to your public wallet.") }
 
             Section {
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 8) {
                     ForEach(selectedTarget.presetSourceAmounts, id: \.self) { p in
                         Button("\(p) \(sourceSymbol)") { amountText = p; invalidateQuote() }
-                            .controlSize(.small)
+                            .controlSize(.small).fixedSize()
                             .buttonStyle(amountText.trimmingCharacters(in: .whitespacesAndNewlines) == p ? .cloakProminent : .cloakPush)
                     }
-                    Spacer()
                 }.disabled(isSubmitting)
-                LabeledContent("Amount") { TextField("", text: $amountText, prompt: Text(selectedTarget.presetSourceAmounts.first ?? "25")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).frame(width: 140).disabled(isSubmitting).onChange(of: amountText) { invalidateQuote() } }
+                LabeledContent("Amount") { TextField("", text: $amountText, prompt: Text(selectedTarget.presetSourceAmounts.first ?? "25")).labelsHidden().monospacedDigit().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(width: 140).disabled(isSubmitting).onChange(of: amountText) { invalidateQuote() } }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Provider deposit address (optional · 2-hop auto-activate)").font(.caption).foregroundStyle(.secondary)
                     TextField("Provider deposit address", text: $destinationDepositAddress, prompt: Text("0x… EIP-55 (leave empty for ephemeral-only)"))
-                        .labelsHidden().font(.system(.callout, design: .monospaced)).textFieldStyle(.roundedBorder).disabled(isSubmitting).onChange(of: destinationDepositAddress) { invalidateQuote() }
+                        .labelsHidden().font(.system(.callout, design: .monospaced)).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).disabled(isSubmitting).onChange(of: destinationDepositAddress) { invalidateQuote() }
                 }
                 HStack {
                     Spacer(); if isLoadingQuote { ProgressView().controlSize(.small) }

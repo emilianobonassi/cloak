@@ -1115,7 +1115,7 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                 Picker("Destination", selection: $target) { ForEach(targetsForNetwork) { Text($0.title).tag($0) } }.pickerStyle(.menu).disabled(busy)
                 Text(target.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 TMFlowLayout(spacing: 6) { ForEach(target.presets, id: \.self) { p in Button("\(p) \(target.asset)") { amount = p; clearQuote() }.controlSize(.small).buttonStyle(amount == p ? .cloakProminent : .cloakPush).disabled(busy) } }
-                LabeledContent("Amount (\(target.asset))") { TextField("", text: $amount, prompt: Text(target.presets[0])).labelsHidden().accessibilityLabel("Funding amount in \(target.asset)").textFieldStyle(.roundedBorder).monospacedDigit().frame(minWidth: 110, maxWidth: 180).disabled(busy).onChange(of: amount) { clearQuote() } }
+                LabeledContent("Amount (\(target.asset))") { TextField("", text: $amount, prompt: Text(target.presets[0])).labelsHidden().accessibilityLabel("Funding amount in \(target.asset)").textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).monospacedDigit().frame(minWidth: 110, maxWidth: 180).disabled(busy).onChange(of: amount) { clearQuote() } }
                 if let eph = ephemeral { LabeledContent("Fresh one-time EOA (#\(eph.addressIndex.formatted()))") { ShieldedWalletAddress(address: eph.address, sensitive: false) } }
                 if let p2 = phase2Plan { Label("Phase 2 x402 verified (\(ShieldedWalletAddress.short(p2.planSha256))) · Zero ETH on ephemeral EOA", systemImage: "checkmark.shield").font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true).tip(p2.honestScopeNote) }
                 if let plan = prepared {
@@ -1136,7 +1136,7 @@ struct ShieldedPPv2CloudWorkFunderView: View {
             }
             Section("Offline Split & Delay Planner (Manual Step Plan · Zero-Network)") {
                 HStack(spacing: 8) {
-                    TextField("", text: $plannerAmt, prompt: Text(target.isBase ? "e.g. 362.45 USDC" : "e.g. 0.378 ETH")).labelsHidden().accessibilityLabel("Total amount to split into clean buckets").textFieldStyle(.roundedBorder).monospacedDigit().onChange(of: plannerAmt) { plannerError = nil; schedule = nil }
+                    TextField("", text: $plannerAmt, prompt: Text(target.isBase ? "e.g. 362.45 USDC" : "e.g. 0.378 ETH")).labelsHidden().accessibilityLabel("Total amount to split into clean buckets").textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).monospacedDigit().onChange(of: plannerAmt) { plannerError = nil; schedule = nil }
                     Button("Plan Clean Legs") { runOfflinePlanner() }.controlSize(.small).buttonStyle(.cloakPush).fixedSize()
                 }
                 if let plannerError { Text(verbatim: plannerError).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }

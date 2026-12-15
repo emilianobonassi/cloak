@@ -378,4 +378,20 @@ public final class Payer {
         do { return try JSONDecoder.pay.decode(type, from: data) } catch { throw PayStop(.failed, "an answer did not read as \(type): \(error)") }
     }
     private func json(_ object: [String: Any]) -> Data { (try? JSONSerialization.data(withJSONObject: object)) ?? Data() }
+
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    public static func decodePayFixture<T: Decodable>(_ type: T.Type, _ dict: [String: Any]) -> T? {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict) else { return nil }
+        return try? JSONDecoder.pay.decode(type, from: data)
+    }
+    public func applyBreakUIFixture(
+        state: State, funding: FundingStatus?, withdrawal: WithdrawalStatus?, returning: ReturnStatus?, view: DepositView?,
+        models: [PayModel]?, prices: [String: PayPrice]?, readStop: PayStop?, stop: Stop?, stopTarget: StopTarget?,
+        savedExpiry: Date?, checkedAt: Date?, withdrawalPreview: WithdrawalFeeEstimate? = nil
+    ) {
+        self.state = state; self.funding = funding; self.withdrawal = withdrawal; self.returning = returning; self.view = view
+        self.models = models; self.prices = prices; self.readStop = readStop; self.stop = stop; self.stopTarget = stopTarget
+        self.savedExpiry = savedExpiry; self.checkedAt = checkedAt; self.withdrawalPreview = withdrawalPreview
+    }
+    #endif
 }

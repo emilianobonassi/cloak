@@ -75,11 +75,13 @@ struct UnifiedBalanceCard: View {
                     Text("+ \(ethText)").font(.callout.weight(.medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8)
                 }
             }
-            let trailing = HStack(spacing: 8) {
-                if let lastRefreshedAt, !primaryActionBusy {
+            let updatedView = Group {
+                if let lastRefreshedAt, !primaryActionBusy, CloakDateFormat.isPlausible(lastRefreshedAt) {
                     Text("Updated \(lastRefreshedAt.formatted(date: .omitted, time: .standard))")
-                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 }
+            }
+            let actionButton = Group {
                 if let primaryActionTitle, let primaryAction {
                     let btn = Button(action: primaryAction) {
                         HStack(spacing: 5) {
@@ -90,6 +92,7 @@ struct UnifiedBalanceCard: View {
                     if let arrivalTarget { btn.arrivalPulse(arrivalTarget, cornerRadius: 7) } else { btn }
                 }
             }
+            let trailing = HStack(spacing: 8) { updatedView; actionButton }
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     headline.fixedSize(horizontal: true, vertical: false)
@@ -98,9 +101,14 @@ struct UnifiedBalanceCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(totalHeadline).font(.system(size: totalSize, weight: .semibold, design: .rounded).monospacedDigit()).foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.75)
                     HStack(spacing: 8) {
-                        if !isETHOnly, let ethText = summary.zkAPIETHText { Text("+ \(ethText)").font(.callout.weight(.medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1) }
-                        Spacer(minLength: 4); trailing
+                        if !isETHOnly, let ethText = summary.zkAPIETHText { Text("+ \(ethText)").font(.callout.weight(.medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).fixedSize(horizontal: true, vertical: false) }
+                        Spacer(minLength: 4); trailing.fixedSize(horizontal: true, vertical: false)
                     }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(totalHeadline).font(.system(size: totalSize, weight: .semibold, design: .rounded).monospacedDigit()).foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.75)
+                    if !isETHOnly, let ethText = summary.zkAPIETHText { Text("+ \(ethText)").font(.callout.weight(.medium).monospacedDigit()).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.8) }
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 6, trailingWrap: .trailing) { updatedView } trailing: { actionButton }
                 }
             }
             .padding(.vertical, 4)

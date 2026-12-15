@@ -41,6 +41,9 @@ final class SecretsBrokerService {
     private var profileWatcherTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshGeneration: UInt64 = 0
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var breakUIFrozen = false
+    #endif
 
     private var remoteAllowed: Bool { AppSettings.standard.effectiveSecurityProfile.allowsCloudIntegrations }
 
@@ -85,6 +88,9 @@ final class SecretsBrokerService {
     }
 
     func refresh() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if breakUIFrozen { return }
+        #endif
         refreshGeneration &+= 1
         let gen = refreshGeneration
         let broker = self.broker
@@ -386,6 +392,27 @@ final class SecretsBrokerService {
     // MARK: - Single-Source Client Scripts (loaded from `cloak-core` via FFI)
 
     nonisolated static var agentInstructionsSnippet: String { (try? SecretsBroker.clientScripts())?.agentInstructions ?? "" }
+
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    static func breakUIInstance(
+        isRunning: Bool, policy: SecretsBrokerPolicy, knownHosts: [SecretsBrokerKnownHost],
+        activeApprovals: [SecretsBrokerApprovalSnapshot], recentAudit: [SecretsBrokerAuditEntry],
+        opCLIPath: String?, onePasswordAgentAvailable: Bool, localCLIInstalled: Bool,
+        remoteHost: String, tunnelState: TunnelState, statusMessage: String?, errorMessage: String?
+    ) -> SecretsBrokerService {
+        let s = SecretsBrokerService(breakUIFrozen: true, remoteHost: remoteHost)
+        s.isRunning = isRunning; s.policy = policy; s.knownHosts = knownHosts; s.activeApprovals = activeApprovals
+        s.recentAudit = recentAudit; s.opCLIPath = opCLIPath; s.onePasswordAgentAvailable = onePasswordAgentAvailable
+        s.localCLIInstalled = localCLIInstalled; s.tunnelState = tunnelState; s.statusMessage = statusMessage; s.errorMessage = errorMessage
+        return s
+    }
+
+    private init(breakUIFrozen: Bool, remoteHost: String) {
+        self.breakUIFrozen = breakUIFrozen
+        self.remoteHost = remoteHost
+        self.broker = SecretsBroker(approver: { _, _ in (false, "break-ui") }, onStateChange: {})
+    }
+    #endif
 }
 
 private final class BoundedStderrBuffer: @unchecked Sendable {

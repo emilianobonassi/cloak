@@ -43,25 +43,31 @@ struct PrivateCloudPane: View {
                     Form {
                         if settings.effectiveSecurityProfile == .anonCloud {
                             Section {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "theatermasks").foregroundStyle(.secondary).accessibilityHidden(true)
-                                    Text("Only Anon Inference and Wallets are on under \(settings.effectiveSecurityProfile.title).").font(.caption).foregroundStyle(.secondary)
-                                    Spacer(); Button("Change…", action: showGeneral).controlSize(.small)
+                                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "theatermasks").foregroundStyle(.secondary).accessibilityHidden(true)
+                                        Text("Only Anon Inference and Wallets are on under \(settings.effectiveSecurityProfile.title).").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                    }
+                                } trailing: {
+                                    Button("Change…", action: showGeneral).controlSize(.small).fixedSize()
                                 }
                             }
                         }
                         switch activeProvider {
                         case .wallets: EmptyView()
-                        case .boundless: tokenRail(.boundless, ready: tokenReady) { WalletSections(wallet: wallet, running: tokenReady) }
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+                        case .boundless: tokenRail(.boundless, ready: tokenReady) { WalletSections(wallet: BreakUIStore.shared.cloudBoundlessWallet(supervisor: supervisor, settings: settings) ?? wallet, running: tokenReady) }
                         case .surplus: tokenRail(.surplus, ready: tokenReady, requiresWalletTerms: false) { SurplusFundsSections(surplus: BreakUIStore.shared.cloudSurplusMode(supervisor: supervisor, settings: settings) ?? surplusMode, settings: settings, running: tokenReady) }
                         case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: BreakUIStore.shared.cloudVeniceMode(supervisor: supervisor, settings: settings) ?? veniceMode, settings: settings, running: tokenReady) }
+                        case .near: nearSections(BreakUIStore.shared.cloudNearMode(near: nearMode.near, supervisor: supervisor, settings: settings) ?? nearMode)
+                        case .phala: if let phala = BreakUIStore.shared.cloudPhalaMode(near: nearMode.near, supervisor: supervisor, settings: settings) ?? AppDelegate.current?.phalaMode { phalaSections(phala) }
                         #else
+                        case .boundless: tokenRail(.boundless, ready: tokenReady) { WalletSections(wallet: wallet, running: tokenReady) }
                         case .surplus: tokenRail(.surplus, ready: tokenReady, requiresWalletTerms: false) { SurplusFundsSections(surplus: surplusMode, settings: settings, running: tokenReady) }
                         case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: veniceMode, settings: settings, running: tokenReady) }
-                        #endif
-                        case .near: nearSections
+                        case .near: nearSections(nearMode)
                         case .phala: if let phala = AppDelegate.current?.phalaMode { phalaSections(phala) }
+                        #endif
                         case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
                             if let spec = Self.compatMeta[activeProvider] { compatSections(providerID: spec.id, keychain: spec.kc, route: spec.route, running: running, note: spec.note) }
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -74,9 +80,16 @@ struct PrivateCloudPane: View {
                         case .zkapi:
                             PrivateCloudBrandHeader(spec: .zkapi, showFunds: showFunds)
                             if !settings.walletTermsAccepted { Section { walletTermsPrompt } }
-                            else { if !running { Section { StartRow(supervisor: supervisor, download: download, showDetails: showStatus) } }; VWallet(payer: payer, settings: settings, running: running) }
+                            else {
+                                if !running { Section { StartRow(supervisor: supervisor, download: download, showDetails: showStatus) } }
+                                #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+                                VWallet(payer: BreakUIStore.shared.cloudZkAPIPayer(queue: payer.queue) ?? payer, settings: settings, running: BreakUIStore.shared.isActive ? true : running)
+                                #else
+                                VWallet(payer: payer, settings: settings, running: running)
+                                #endif
+                            }
                         }
-                        if [.boundless, .surplus, .venice, .near, .phala, .pearl, .orbio, .openGradient, .zkapi].contains(activeProvider) {
+                        if [.boundless, .surplus, .venice, .near, .orbio, .openGradient, .zkapi].contains(activeProvider) {
                             let modes = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running).modes(for: activeProvider)
                             if !modes.isEmpty { Section { ProviderPrivacyModesView(modes: modes) } }
                         }
@@ -96,7 +109,7 @@ struct PrivateCloudPane: View {
         }
         .onChange(of: settings.effectiveSecurityProfile) { _, _ in if !allowedProviders.contains(selectedProvider), let first = allowedProviders.first { selectedProvider = first } }
         .task(id: "\(activeProvider.rawValue)-\(settings.walletTermsAccepted)-\(settings.offlineSessionEnforced)-\(running)-\(tokenReady)") { refreshActiveProvider() }
-        .alert("Remove \(traces.exportedCount) exported \(traces.exportedCount == 1 ? "trace" : "traces")", isPresented: $confirmingDisableTraces) {
+        .alert("Remove \(traces.exportedCount.formatted()) exported \(traces.exportedCount == 1 ? "trace" : "traces")", isPresented: $confirmingDisableTraces) {
             Button("Remove Traces", role: .destructive) { traces.setEnabled(false, deleteFiles: true) }; Button("Cancel", role: .cancel) {}
         } message: { Text("The copies in Cloak's Traces folder are deleted. Traces already sent stay with Trace Commons until you withdraw them there.") }
         .cloakExternalBrowserSheet($pendingExternalURL)
@@ -108,18 +121,21 @@ struct PrivateCloudPane: View {
         else {
             if !ready { Section { StartRow(supervisor: supervisor, download: download, showDetails: showStatus) } }
             content()
-            Section { DisclosureGroup("Connection · \(settings.tokenTor ? "Tor" : "Direct")", isExpanded: $showProviderAdvanced) { TokenTorToggleRow(settings: settings) } }
+            Section {
+                SettingsDisclosureButton(title: "Connection · \(settings.tokenTor ? "Tor" : "Direct")", isExpanded: $showProviderAdvanced)
+                if showProviderAdvanced { TokenTorToggleRow(settings: settings) }
+            }
         }
     }
 
-    @ViewBuilder private var nearSections: some View {
-        let traces = nearMode.traces
+    @ViewBuilder private func nearSections(_ activeNear: NearMode) -> some View {
+        let traces = activeNear.traces
         PrivateCloudBrandHeader(spec: .near, showFunds: showFunds)
         if settings.nearTor && supervisor.torSocket == nil {
             Section { InlineStartTorBanner(message: "NEAR AI is configured to route through Tor. Start Tor or turn off Tor for NEAR below.", supervisor: supervisor, settings: settings) }
         }
-        Section { Row("Key", note: "Your API key from cloud.near.ai, kept in macOS Keychain. NEAR ties requests to your account.") { CloudAPIKeyRow(ops: .forMode(nearMode, id: "near", label: "NEAR AI")) } }
-            footer: { if nearMode.hasKey != true { Text("Get a free or paid key at [cloud.near.ai](https://cloud.near.ai).") } }
+        Section { Row("Key", note: "Your API key from cloud.near.ai, kept in macOS Keychain. NEAR ties requests to your account.") { CloudAPIKeyRow(ops: .forMode(activeNear, id: "near", label: "NEAR AI")) } }
+            footer: { if activeNear.hasKey != true { Text("Get a free or paid key at [cloud.near.ai](https://cloud.near.ai).") } }
         Section {
             Row("Share traces", note: "Saves the NEAR AI chats you choose to Cloak's Traces folder, to hand on at gateway.near.ai.") {
                 Switch("Share traces", isOn: Binding(get: { settings.nearShareTraces }, set: { on in
@@ -129,7 +145,7 @@ struct PrivateCloudPane: View {
             if settings.nearShareTraces {
                 LabeledContent("Traces folder") {
                     HStack(spacing: 4) {
-                        Text(traces.exportedCount == 0 ? "Empty" : "\(traces.exportedCount) exported").foregroundStyle(.secondary)
+                        Text(traces.exportedCount == 0 ? "Empty" : "\(traces.exportedCount.formatted()) exported").foregroundStyle(.secondary).monospacedDigit()
                         SymbolButton(copiedTracesPath ? "Copied Path" : "Copy Path", symbol: copiedTracesPath ? "checkmark" : "doc.on.doc") {
                             traces.copyFolderPath(); copiedTracesPath = true; Task { try? await Task.sleep(for: .seconds(1.5)); copiedTracesPath = false }
                         }.overhanging()
@@ -144,37 +160,37 @@ struct PrivateCloudPane: View {
                     let isNew = CloudModelFreshnessStore.shared.badge(provider: "near", modelID: m.id, inlineCreatedAt: m.createdAt) != nil
                     return isNew ? "[New] \(m.name)" : m.name
                 }
-                SettingsMenuRow("Model", value: nearLabel(nearMode.selectedModel), selection: $settings.nearModel, note: "Private models on NEAR's verified secure hardware. Third-party incognito models are left out.") {
-                    ForEach(nearMode.standardModels) { Text(nearLabel($0)).tag($0.id) }
-                    if !nearMode.redTeamModels.isEmpty { Divider(); ForEach(nearMode.redTeamModels) { Text(nearLabel($0)).tag($0.id) } }
+                SettingsMenuRow("Model", value: nearLabel(activeNear.selectedModel), selection: $settings.nearModel, note: "Private models on NEAR's verified secure hardware. Third-party incognito models are left out.") {
+                    ForEach(activeNear.standardModels) { Text(nearLabel($0)).tag($0.id) }
+                    if !activeNear.redTeamModels.isEmpty { Divider(); ForEach(activeNear.redTeamModels) { Text(nearLabel($0)).tag($0.id) } }
                 }
-                if nearMode.loadingModels { ProgressView().controlSize(.small) }
+                if activeNear.loadingModels { ProgressView().controlSize(.small) }
                 else {
-                    Button { Task { await nearMode.refreshModels(force: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                        .buttonStyle(.borderless).controlSize(.small).accessibilityLabel("Refresh NEAR models").disabled(nearMode.route == nil)
-                        .tip(nearMode.route == nil ? "Start Tor to refresh models over Tor, or turn off Tor for NEAR below." : "Fetch the latest NEAR AI model catalog.")
+                    Button { Task { await activeNear.refreshModels(force: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
+                        .buttonStyle(.borderless).controlSize(.small).fixedSize().accessibilityLabel("Refresh NEAR models").disabled(activeNear.route == nil)
+                        .tip(activeNear.route == nil ? "Start Tor to refresh models over Tor, or turn off Tor for NEAR below." : "Fetch the latest NEAR AI model catalog.")
                 }
             }
             HStack(spacing: 6) {
-                if let freshness = CloudModelFreshnessStore.shared.badge(provider: "near", modelID: nearMode.selectedModel.id, inlineCreatedAt: nearMode.selectedModel.createdAt) {
+                if let freshness = CloudModelFreshnessStore.shared.badge(provider: "near", modelID: activeNear.selectedModel.id, inlineCreatedAt: activeNear.selectedModel.createdAt) {
                     CloudModelNewBadge(badge: freshness)
                 }
                 if let privacy = CloudModelServingPlanner.privacyBadge(for: CloudModelServingPlanner.Context(
-                    providerID: "near", providerTitle: "NEAR AI", modelID: nearMode.selectedModel.id, modelName: nearMode.selectedModel.name, torEnabled: settings.nearTor
+                    providerID: "near", providerTitle: "NEAR AI", modelID: activeNear.selectedModel.id, modelName: activeNear.selectedModel.name, torEnabled: settings.nearTor
                 )) {
                     CloudModelPrivacyPill(badge: privacy)
                 }
                 Spacer(minLength: 0)
             }
-            if !nearMode.selectedModel.compactSummary.isEmpty {
-                LabeledContent("Details") { Text(nearMode.selectedModel.compactSummary).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
+            if !activeNear.selectedModel.compactSummary.isEmpty {
+                LabeledContent("Details") { Text(activeNear.selectedModel.compactSummary).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
             }
-            if let err = nearMode.modelsError {
+            if let err = activeNear.modelsError {
                 HStack(spacing: 8) {
                     Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
-                    Button(nearMode.loadingModels ? "Retrying…" : "Try Again") { Task { await nearMode.refreshModels(force: true) } }
-                        .controlSize(.small).fixedSize().disabled(nearMode.loadingModels || nearMode.route == nil)
-                        .tip(nearMode.route == nil ? "Start Tor to connect over Tor, or turn off Tor for NEAR below." : "Retry fetching the live NEAR AI model catalog.")
+                    Button(activeNear.loadingModels ? "Retrying…" : "Try Again") { Task { await activeNear.refreshModels(force: true) } }
+                        .controlSize(.small).fixedSize().disabled(activeNear.loadingModels || activeNear.route == nil)
+                        .tip(activeNear.route == nil ? "Start Tor to connect over Tor, or turn off Tor for NEAR below." : "Retry fetching the live NEAR AI model catalog.")
                 }
             }
             SettingsDisclosureButton(title: "Connection · \(settings.nearTor ? "Tor" : "Direct")", isExpanded: $showProviderAdvanced)
@@ -211,8 +227,9 @@ struct PrivateCloudPane: View {
                 }
                 if phala.loadingModels { ProgressView().controlSize(.small) }
                 else {
-                    Button { Task { await phala.refreshModels(force: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                        .buttonStyle(.borderless).controlSize(.small).accessibilityLabel("Refresh Phala models").disabled(phala.route == nil)
+                    Button { Task { await phala.refreshModels(force: true) } } label: { Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
+                        .buttonStyle(.borderless).controlSize(.small).fixedSize().accessibilityLabel("Refresh Phala models").disabled(phala.route == nil)
+                        .tip(phala.route == nil ? "Start Tor to refresh models over Tor, or turn off Tor below." : "Fetch the latest Phala model catalog.")
                 }
             }
             HStack(spacing: 6) {
@@ -252,10 +269,13 @@ struct PrivateCloudPane: View {
     }
 
     private var walletTermsPrompt: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
-            Text("Accept the Beta Wallet Terms to pay from a wallet.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
-            Button("Review Terms…", action: showFunds).buttonStyle(.cloakProminent).controlSize(.small)
+        AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "doc.text").foregroundStyle(.secondary).accessibilityHidden(true)
+                Text("Accept the Beta Wallet Terms to pay from a wallet.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        } trailing: {
+            Button("Review Terms…", action: showFunds).buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
         }.padding(.vertical, 2)
     }
 
@@ -297,11 +317,15 @@ struct PrivateCloudPane: View {
         Section {
             HStack(spacing: 10) {
                 CloudProviderLogo(provider: activeProvider, size: 20).frame(width: 32, height: 32).background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) { Text(verbatim: activeProvider.title).font(.headline); if let host = activeProvider.websiteURL?.host() { Text(verbatim: host).font(.caption).foregroundStyle(.secondary) } }
-                Spacer()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: activeProvider.title).font(.headline).lineLimit(1).truncationMode(.tail)
+                    if let host = activeProvider.websiteURL?.host() {
+                        Text(verbatim: host).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(host)
+                    }
+                }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if let url = activeProvider.websiteURL {
-                    Button { pendingExternalURL = url } label: { HStack(spacing: 4) { Text(verbatim: url.host() ?? "Website").font(.caption); Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)) } }
-                        .buttonStyle(.bordered).controlSize(.small).accessibilityLabel("Open \(activeProvider.title) website")
+                    Button { pendingExternalURL = url } label: { HStack(spacing: 4) { Text("Website").font(.caption); Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)) } }
+                        .buttonStyle(.bordered).controlSize(.small).fixedSize().tip(url.absoluteString).accessibilityLabel("Open \(activeProvider.title) website")
                 }
             }
         }
@@ -337,14 +361,14 @@ struct PrivateCloudPane: View {
                             settings.primeTeamID = t
                             routingWarning = nil
                         }
-                    }), prompt: Text("Optional X-Prime-Team-ID")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220)
+                    }), prompt: Text("Optional X-Prime-Team-ID")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(maxWidth: 220)
                 }
                 if let routingWarning { Text(verbatim: routingWarning).font(.caption).foregroundStyle(.orange) }
             }
         case "openrouter":
             Section {
                 Toggle("Request ZDR endpoints (allow_fallbacks: false)", isOn: $settings.openrouterRequireZDR)
-                LabeledContent("Allowed hosts") { TextField("", text: csv({ settings.openrouterAllowedHosts }, { settings.openrouterAllowedHosts = $0 }), prompt: Text("e.g. DeepInfra, Together")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 240) }
+                LabeledContent("Allowed hosts") { TextField("", text: csv({ settings.openrouterAllowedHosts }, { settings.openrouterAllowedHosts = $0 }), prompt: Text("e.g. DeepInfra, Together")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(maxWidth: 240) }
                 Toggle("Send Cloak attribution headers", isOn: $settings.openrouterAttribution)
             } header: { Text("Routing & ZDR") } footer: { Text("Always disables plugins by default. Verify Safety Retention is off at [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy) for strict ZDR.") }
         case "engy":
@@ -362,7 +386,7 @@ struct PrivateCloudPane: View {
                         } else {
                             routingWarning = "Invalid region code(s) not saved: \(bad.joined(separator: ", ")). Use codes like eu, us, or eu-west."
                         }
-                    }), prompt: Text("e.g. eu, us")).labelsHidden().textFieldStyle(.roundedBorder).frame(maxWidth: 220)
+                    }), prompt: Text("e.g. eu, us")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).frame(maxWidth: 220)
                 }
                 if let routingWarning { Text(verbatim: routingWarning).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
             } header: { Text("Routing & Zero Retention") } footer: { Text("If no Engy worker matches your retention or region settings, Cloak stops instead of relaxing them. TOPLOC proofs are recorded as unverified.") }
@@ -410,12 +434,12 @@ struct PrivateCloudPane: View {
                 LabeledContent("Residency") { Text(verbatim: residency.title).foregroundStyle(.secondary) }
                 LabeledContent("Data Posture") { Text(verbatim: posture.pickerTitle).foregroundStyle(.secondary) }
                 LabeledContent("Tor Routing") { Text(settings.pearlTor ? "Fail-closed via Tor" : "Direct HTTPS").foregroundStyle(.secondary) }
-                HStack(spacing: 8) {
+                TMFlowLayout(spacing: 8) {
                     Button("Configure in Pearl Workspace…") {
                         AppDelegate.current?.mainSelection.localWorkTab = .pearl
                         AppDelegate.current?.mainSelection.navigate(to: .localWork)
-                    }.buttonStyle(.cloakProminent).controlSize(.small)
-                    Button("Top Up Credits…") { pendingExternalURL = PearlConstants.dashboardURL }.controlSize(.small)
+                    }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    Button("Top Up Credits…") { pendingExternalURL = PearlConstants.dashboardURL }.controlSize(.small).fixedSize()
                 }
             } header: { Text("Residency & Workspace") }
             footer: { Text(verbatim: "\(posture.honestyLabel). Prepaid USD billing via platform.pearlresearch.ai (no crypto wallet).") }
@@ -678,6 +702,7 @@ private struct CloudAPIKeyRow: View {
                 )
                 .labelsHidden()
                 .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.leading)
                 .accessibilityLabel("\(ops.label) API key")
                 .focused($keyFocused)
                 .onSubmit(saveKey)
