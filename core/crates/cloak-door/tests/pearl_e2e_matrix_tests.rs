@@ -190,6 +190,9 @@ async fn m6_e2e_door_error_matrix_secret_block_unsupported_paths_and_profile_gat
         SpendLedger::open(Some(dir.path().join("spend.json")), 200),
         upstream.clone(),
     );
+    state.set_context_backend(Arc::new(MatrixMcpBackend {
+        data_dir: dir.path().to_path_buf(),
+    }));
     state.set_reworder(Arc::new(|t| Box::pin(async move { Ok(t) })));
     let pass = state.create_app("Pearl M6 Matrix").one_time_api_key;
     let server = DoorServer::bind(state.clone(), 0).await.unwrap();
@@ -426,6 +429,7 @@ async fn m6_e2e_all_six_pearl_mcp_tools_local_vs_remote_lease() {
             }],
         }),
         recent_receipts: vec![],
+        daily_spend: Default::default(),
         quarantined_corrupt_path: None,
     };
     save_pearl_state(dir.path(), &state).unwrap();

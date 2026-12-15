@@ -137,7 +137,10 @@ export function PearlView({
   const [residencyDraft, setResidencyDraft] = useState<PearlResidency>("global");
   const [customUrlDraft, setCustomUrlDraft] = useState("");
   const refreshGenRef = useRef(0);
+  const snapshotSeqRef = useRef(0);
   const editingCustomRef = useRef(false);
+  const editingLimitsRef = useRef(false);
+  const utcDayRef = useRef(new Date().toISOString().slice(0, 10));
   const [searchQuery, setSearchQuery] = useState("");
   const [capFilter, setCapFilter] = useState<PearlCapability | null>(null);
   const [modelLimit, setModelLimit] = useState(50);
@@ -157,24 +160,51 @@ export function PearlView({
   const [agentsOpen, setAgentsOpen] = useState(true);
   const [confirmClearReceipts, setConfirmClearReceipts] = useState(false);
 
-  const applySnapshot = useCallback((next: PearlSnapshotDto, syncResidencyDraft = true) => {
+  const applySnapshot = useCallback((next: PearlSnapshotDto, syncResidencyDraft = true, syncLimitsDraft = false) => {
     setSnap(next);
     if (syncResidencyDraft || !editingCustomRef.current) {
       setResidencyDraft(next.state.profile.residency);
       setCustomUrlDraft(next.state.profile.customBaseUrl ?? "");
       editingCustomRef.current = false;
     }
-    setDailyCapDraft((next.state.profile.dailySpendCapMicroUsd / 1_000_000).toFixed(2));
-    setPerReqCapDraft((next.state.profile.perRequestCapMicroUsd / 1_000_000).toFixed(2));
-    setConcurrencyDraft(Math.max(1, Math.min(16, next.state.profile.maxConcurrency || 4)));
+    if (syncLimitsDraft || !editingLimitsRef.current) {
+      setDailyCapDraft((next.state.profile.dailySpendCapMicroUsd / 1_000_000).toFixed(2));
+      setPerReqCapDraft((next.state.profile.perRequestCapMicroUsd / 1_000_000).toFixed(2));
+      setConcurrencyDraft(Math.max(1, Math.min(16, next.state.profile.maxConcurrency || 4)));
+      editingLimitsRef.current = false;
+    }
   }, []);
 
   const loadAct = useAsyncAction(async () => {
+    const seq = ++snapshotSeqRef.current;
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>("load_state");
-    applySnapshot(res, false);
+    if (seq !== snapshotSeqRef.current) return;
+    applySnapshot(res, false, false);
   });
 
   useEffect(() => { void loadAct.run(); }, [state.securityProfile, state.offlineSessionEnforced, state.pearlTor, phase3Status?.torState]);
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    void cloakIpc.onPearlStateUpdated(() => { if (alive) void loadAct.run(); }).then((fn) => {
+      if (alive) unlisten = fn; else fn();
+    }).catch(() => {});
+    const onFocus = () => { void loadAct.run(); };
+    window.addEventListener("focus", onFocus);
+    const dayTimer = window.setInterval(() => {
+      const today = new Date().toISOString().slice(0, 10);
+      if (today !== utcDayRef.current) {
+        utcDayRef.current = today;
+        void loadAct.run();
+      }
+    }, 30_000);
+    return () => {
+      alive = false;
+      unlisten?.();
+      window.removeEventListener("focus", onFocus);
+      window.clearInterval(dayTimer);
+    };
+  }, []);
 
   const profile = snap?.state.profile;
   const torRunning = Boolean(phase3Status?.torState === "running" || snap?.torRunning);
@@ -185,10 +215,11 @@ export function PearlView({
   const saveKeyAct = useAsyncAction(async (nextKey: string | null) => {
     setError(null); setNotice(null);
     refreshGenRef.current += 1;
+    const seq = ++snapshotSeqRef.current;
     await cloakIpc.setProviderApiKey("pearl", nextKey);
     setKeyDraft("");
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>("load_state");
-    applySnapshot(res, false);
+    if (seq === snapshotSeqRef.current) applySnapshot(res, false, false);
     const msg = nextKey ? "Saved Pearl API key in encrypted credential vault." : "Removed Pearl API key.";
     setNotice(msg); onAnnounce(msg);
   });
@@ -196,12 +227,14 @@ export function PearlView({
   const saveProfileAct = useAsyncAction(async (patch: Partial<PearlProfileDto>) => {
     if (!profile) return;
     setError(null); setNotice(null);
-    if (patch.residency !== undefined || patch.customBaseUrl !== undefined) {
+    const residencyPatch = patch.residency !== undefined || patch.customBaseUrl !== undefined;
+    const limitsPatch = patch.dailySpendCapMicroUsd !== undefined || patch.perRequestCapMicroUsd !== undefined || patch.maxConcurrency !== undefined;
+    if (residencyPatch) {
       refreshGenRef.current += 1;
     }
-    const merged: PearlProfileDto = { ...profile, ...patch };
-    const res = await cloakIpc.pearlAction<PearlSnapshotDto>("save_profile", { profile: merged });
-    applySnapshot(res, true);
+    const seq = ++snapshotSeqRef.current;
+    const res = await cloakIpc.pearlAction<PearlSnapshotDto>("save_profile", { patch });
+    if (seq === snapshotSeqRef.current) applySnapshot(res, residencyPatch, limitsPatch);
     setNotice(`Saved Pearl policy (${RESIDENCY_META[res.state.profile.residency].label}).`);
   });
 
@@ -235,11 +268,12 @@ export function PearlView({
   const refreshModelsAct = useAsyncAction(async () => {
     setError(null); setNotice(null);
     const myGen = ++refreshGenRef.current;
+    const seq = ++snapshotSeqRef.current;
     const res = await cloakIpc.pearlAction<PearlSnapshotDto>("refresh_models");
     if (myGen !== refreshGenRef.current || res.stale) {
       return;
     }
-    applySnapshot(res, false);
+    if (seq === snapshotSeqRef.current) applySnapshot(res, false, false);
     const count = res.state.cachedCatalog?.models.length ?? 0;
     const ms = res.latencyMs ? ` in ${res.latencyMs} ms` : "";
     const msg = `Loaded ${count} live Pearl ${count === 1 ? "model" : "models"}${ms}.`;
@@ -292,9 +326,10 @@ export function PearlView({
 
   const clearReceiptsAct = useAsyncAction(async () => {
     setError(null);
+    const seq = ++snapshotSeqRef.current;
     const res = await cloakIpc.pearlAction<PearlSnapshotDto & { removedCount?: number }>("clear_receipts");
     setConfirmClearReceipts(false);
-    applySnapshot(res, false);
+    if (seq === snapshotSeqRef.current) applySnapshot(res, false, false);
     setNotice(`Cleared ${res.removedCount ?? 0} receipts (today's spend total preserved).`);
   });
 
@@ -643,15 +678,15 @@ export function PearlView({
         <div className="flex flex-wrap items-end gap-2.5">
           <label className="space-y-1 text-[12px]">
             <span className="block text-sec">Daily Cap ($)</span>
-            <input aria-label="Daily spend cap in USD" value={dailyCapDraft} onChange={(e) => setDailyCapDraft(e.target.value)} className="cloak-input w-[96px] font-mono-cloak text-[12px]" />
+            <input aria-label="Daily spend cap in USD" value={dailyCapDraft} onChange={(e) => { editingLimitsRef.current = true; setDailyCapDraft(e.target.value); }} className="cloak-input w-[96px] font-mono-cloak text-[12px]" />
           </label>
           <label className="space-y-1 text-[12px]">
             <span className="block text-sec">Per-Req ($)</span>
-            <input aria-label="Per-request spend cap in USD" value={perReqCapDraft} onChange={(e) => setPerReqCapDraft(e.target.value)} className="cloak-input w-[96px] font-mono-cloak text-[12px]" />
+            <input aria-label="Per-request spend cap in USD" value={perReqCapDraft} onChange={(e) => { editingLimitsRef.current = true; setPerReqCapDraft(e.target.value); }} className="cloak-input w-[96px] font-mono-cloak text-[12px]" />
           </label>
           <label className="space-y-1 text-[12px]">
             <span className="block text-sec">Concurrency (1–16)</span>
-            <input type="number" min={1} max={16} aria-label="Max concurrent Pearl requests" value={concurrencyDraft} onChange={(e) => setConcurrencyDraft(Math.max(1, Math.min(16, Number(e.target.value) || 1)))} className="cloak-input w-[84px] font-mono-cloak text-[12px]" />
+            <input type="number" min={1} max={16} aria-label="Max concurrent Pearl requests" value={concurrencyDraft} onChange={(e) => { editingLimitsRef.current = true; setConcurrencyDraft(Math.max(1, Math.min(16, Number(e.target.value) || 1))); }} className="cloak-input w-[84px] font-mono-cloak text-[12px]" />
           </label>
           <button type="button" disabled={saveProfileAct.busy} onClick={saveLimits} className="cloak-btn-secondary">Save Limits</button>
           <div className="ms-auto flex flex-wrap gap-2">

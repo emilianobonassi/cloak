@@ -82,4 +82,14 @@ test("Pearl Windows/Linux IPC & UI enforce main-window, Linux Unix-socket Tor, T
   // B11: UI ignores obsolete refresh_models generations and stale server responses.
   assert.match(pearlView, /refreshGenRef\.current/);
   assert.match(pearlView, /res\.stale/);
+  // SM-5/SM-8/SM-9/SM-10: Stop metadata retention, partial patches, catalog purge on key removal, no Tor OR-latch, live spend refresh.
+  assert.match(libRs, /pearl_progress/);
+  assert.match(libRs, /clear_pearl_cached_catalog/);
+  assert.match(libRs, /cloak:\/\/pearl-state-updated/);
+  assert.match(pearlRs, /p\.get\("patch"\)/);
+  assert.doesNotMatch(pearlRs, /cfg\.pearl_tor\s*\|\|\s*state\.profile\.via_tor/);
+  assert.match(pearlView, /snapshotSeqRef\.current/);
+  assert.match(pearlView, /editingLimitsRef\.current/);
+  assert.match(pearlView, /onPearlStateUpdated/);
+  assert.match(pearlView, /save_profile",\s*\{\s*patch\s*\}/);
 });

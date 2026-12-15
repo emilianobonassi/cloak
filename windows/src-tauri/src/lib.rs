@@ -2510,6 +2510,17 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                         Ok(tr) => {
                             let settings = CloudRouteSettings::from_config(cfg);
                             if let Some(ref mut guard) = pearl_guard { guard.mark_sent(); }
+                            let pearl_progress = std::sync::Mutex::new((
+                                String::new(),
+                                Option::<String>::None,
+                                Option::<String>::None,
+                                Option::<cloak_core::NormalizedTokenUsage>::None,
+                            ));
+                            let emit_pearl_update = || {
+                                if let Some(app) = rt.app_handle.get() {
+                                    let _ = app.emit("cloak://pearl-state-updated", ());
+                                }
+                            };
                             match unless_stopped(ctx.stopped, async {
                                 ctx.announce();
                                 let mut rx = cloak_door::compat_stream(route, &settings, &key, ctx.body.to_vec(), ctx.restores.then(|| ctx.redaction_map.clone()), tr).await?;
@@ -2517,19 +2528,27 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                                 while let Some(ev) = rx.recv().await {
                                     match ev {
                                         cloak_door::StreamEvent::Started { upstream_request_id, served_host: h, .. } => {
-                                            if !h.is_empty() { served_host = Some(h); }
-                                            if upstream_request_id.is_some() { request_id = upstream_request_id; }
+                                            if !h.is_empty() { served_host = Some(h.clone()); }
+                                            if upstream_request_id.is_some() { request_id = upstream_request_id.clone(); }
+                                            if let Ok(mut g) = pearl_progress.lock() {
+                                                if !h.is_empty() { g.1 = Some(h); }
+                                                if upstream_request_id.is_some() { g.2 = upstream_request_id; }
+                                            }
                                         }
-                                        cloak_door::StreamEvent::TextDelta { text: d } => { text.push_str(&d); let _ = on_reply.send(d); }
+                                        cloak_door::StreamEvent::TextDelta { text: d } => {
+                                            text.push_str(&d);
+                                            if let Ok(mut g) = pearl_progress.lock() { g.0.push_str(&d); }
+                                            let _ = on_reply.send(d);
+                                        }
                                         cloak_door::StreamEvent::UsageUpdate { usage, .. } => {
                                             tokens = usage.prompt_tokens.zip(usage.completion_tokens).map(|(input, output)| Tokens { input, output });
+                                            if let Ok(mut g) = pearl_progress.lock() { g.3 = Some(usage.clone()); }
                                             norm_usage = Some(usage);
                                         }
-                                        cloak_door::StreamEvent::Completed { usage, .. } => {
-                                            if let Some(u) = usage {
-                                                tokens = u.prompt_tokens.zip(u.completion_tokens).map(|(input, output)| Tokens { input, output });
-                                                norm_usage = Some(u);
-                                            }
+                                        cloak_door::StreamEvent::Completed { usage: Some(u), .. } => {
+                                            tokens = u.prompt_tokens.zip(u.completion_tokens).map(|(input, output)| Tokens { input, output });
+                                            if let Ok(mut g) = pearl_progress.lock() { g.3 = Some(u.clone()); }
+                                            norm_usage = Some(u);
                                         }
                                         cloak_door::StreamEvent::Failed { code, message } => {
                                             if route == DoorRoute::Pearl && !text.is_empty() {
@@ -2544,29 +2563,41 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                             }).await {
                                 None => {
                                     if route == DoorRoute::Pearl {
-                                        crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, None, None, None, "client_stopped", false, true, "Client stream stopped via Pearl");
+                                        let (partial_txt, s_host, req_id, u) = pearl_progress.lock().map(|g| g.clone()).unwrap_or_default();
+                                        crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, s_host.as_deref(), req_id.as_deref(), u.as_ref(), "client_stopped", !partial_txt.is_empty(), true, "Client stream stopped via Pearl");
+                                        emit_pearl_update();
                                     }
                                     ctx.stopped(route.display_name(), g)
                                 }
                                 Some(Ok((ans, tokens, served_host, request_id, norm_usage))) => {
                                     if route == DoorRoute::Pearl {
                                         crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, served_host.as_deref(), request_id.as_deref(), norm_usage.as_ref(), "completed", false, false, &format!("Completed via Pearl {}", cfg.pearl_residency.label()));
+                                        emit_pearl_update();
                                     }
                                     CloudReply { tokens, ..CloudReply::completed(route.display_name(), model, Some(ans).filter(|t| !t.trim().is_empty()), None, None, g) }
                                 }
                                 Some(Err(err)) => {
                                     note_failure(pid, &err);
-                                    let pre_charge = matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured")
-                                        || (route == DoorRoute::Pearl && crate::pearl::is_pearl_pre_charge_code(err.code));
+                                    let (partial_txt, s_host, req_id, u) = pearl_progress.lock().map(|g| g.clone()).unwrap_or_default();
+                                    let had_partial = !partial_txt.is_empty();
+                                    let pre_charge = !had_partial
+                                        && (matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured")
+                                            || (route == DoorRoute::Pearl && crate::pearl::is_pearl_pre_charge_code(err.code)));
                                     if route == DoorRoute::Pearl {
                                         if pre_charge {
                                             crate::pearl::release_pearl_chat_turn_pre_charge(&mut pearl_guard);
                                         } else {
-                                            crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, None, None, None, "failed", false, false, &format!("Ambiguous Pearl failure: {}", err.message));
+                                            crate::pearl::settle_pearl_chat_turn(&mut pearl_guard, &rt.data_dir, model, s_host.as_deref(), req_id.as_deref(), u.as_ref(), if had_partial { "partial_stream" } else { "failed" }, had_partial, false, &format!("Ambiguous Pearl failure: {}", err.message));
                                         }
+                                        emit_pearl_update();
                                     }
                                     let f = if pre_charge { ChatTurnFailure::NotSent } else { ChatTurnFailure::MayHaveSent };
-                                    CloudReply::failed(f, format!("{} stopped before it answered. {}", route.display_name(), err.message), g, format!("{} didn't answer", route.display_name()))
+                                    let summary_msg = if had_partial {
+                                        format!("{} stream ended early after emitting partial output. {}", route.display_name(), err.message)
+                                    } else {
+                                        format!("{} stopped before it answered. {}", route.display_name(), err.message)
+                                    };
+                                    CloudReply::failed(f, summary_msg, g, if had_partial { format!("{} stream ended early", route.display_name()) } else { format!("{} didn't answer", route.display_name()) })
                                 }
                             }
                         }
@@ -3206,6 +3237,9 @@ rt_cmds! { async
     set_provider_api_key(provider_id: String, api_key: Option<String>) -> ProviderCredentialsStatusDto, |rt| {
         let pid = cloak_core::ProviderId::parse(&provider_id);
         lock_state(&rt.credentials)?.set_provider_api_key(pid.as_str(), api_key).map_err(|e| AppError::Vault(e.to_string()))?;
+        if pid == cloak_core::ProviderId::Pearl {
+            let _ = cloak_core::clear_pearl_cached_catalog(&rt.data_dir);
+        }
         rt.door_state.invalidate_models_cache(pid.door_route());
         rt.provider_credentials_status()
     };

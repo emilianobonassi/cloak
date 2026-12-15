@@ -692,7 +692,6 @@ static PEARL_RESERVATION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 struct InFlightReservation {
-    utc_day: String,
     reserved_micro_usd: u64,
 }
 
@@ -711,7 +710,6 @@ fn canonical_pearl_dir(data_dir: &Path) -> PathBuf {
 fn active_inflight_totals(
     map: &HashMap<PathBuf, HashMap<u64, InFlightReservation>>,
     key: &Path,
-    today: &str,
 ) -> (usize, u64) {
     let Some(entries) = map.get(key) else {
         return (0, 0);
@@ -719,7 +717,6 @@ fn active_inflight_totals(
     let count = entries.len();
     let reserved = entries
         .values()
-        .filter(|e| e.utc_day == today)
         .map(|e| e.reserved_micro_usd)
         .fold(0u64, u64::saturating_add);
     (count, reserved)
@@ -889,6 +886,15 @@ pub fn record_pearl_receipt_durable(
     })
 }
 
+/// Clears persisted `cached_catalog` (for example on API key removal or rotation) while
+/// preserving durable `daily_spend`, profile policy, and redacted audit receipts.
+pub fn clear_pearl_cached_catalog(data_dir: &Path) -> Result<PearlPersistedState, PearlError> {
+    mutate_pearl_state(data_dir, |state| {
+        state.cached_catalog = None;
+        Ok(state.clone())
+    })
+}
+
 /// Clears displayed `recent_receipts` while preserving durable `daily_spend` so clearing
 /// UI receipts NEVER resets today's spend budget.
 pub fn clear_pearl_receipts_preserving_spend(
@@ -917,7 +923,7 @@ pub fn pearl_active_spend_summary(data_dir: &Path, now: DateTime<Utc>) -> PearlS
         let map = pearl_inflight_map()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        active_inflight_totals(&map, &key, &today)
+        active_inflight_totals(&map, &key)
     };
     PearlSpendSummary {
         utc_day: today,
@@ -948,7 +954,7 @@ pub fn pearl_reserve_turn(
     let mut map = pearl_inflight_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (active_turns, active_reserved) = active_inflight_totals(&map, &key, &today);
+    let (active_turns, active_reserved) = active_inflight_totals(&map, &key);
     if active_turns >= usize::from(max_conc) {
         return Err(PearlError::ConcurrencyLimit { max: max_conc });
     }
@@ -962,7 +968,6 @@ pub fn pearl_reserve_turn(
     map.entry(key).or_default().insert(
         reservation_id,
         InFlightReservation {
-            utc_day: today.clone(),
             reserved_micro_usd: estimated_micro_usd,
         },
     );
@@ -1003,7 +1008,7 @@ pub fn pearl_settle_turn(
         if map.get(&key).is_some_and(HashMap::is_empty) {
             map.remove(&key);
         }
-        let (turns, reserved) = active_inflight_totals(&map, &key, &today);
+        let (turns, reserved) = active_inflight_totals(&map, &key);
         (removed, turns, reserved)
     };
     let Some(entry) = removed else {
@@ -1052,7 +1057,7 @@ pub fn pearl_settle_turn(
         state.recent_receipts.truncate(PEARL_MAX_RECEIPTS);
     }
 
-    if charged > 0 && entry.utc_day == today {
+    if charged > 0 {
         state.daily_spend.settled_micro_usd =
             state.daily_spend.settled_micro_usd.saturating_add(charged);
         state.daily_spend.settled_turns = state.daily_spend.settled_turns.saturating_add(1);

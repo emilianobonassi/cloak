@@ -2544,6 +2544,15 @@ fn dispatch_pearl(op: &str, params: Value) -> FfiResult {
                 "dailySpend": st.daily_spend,
             }))
         }
+        "pearl.clear_catalog" => val(cloak_core::clear_pearl_cached_catalog(&dir).map_err(pearl_err)?),
+        "pearl.set_via_tor" => {
+            let p = ffi_params!(params; via_tor: bool);
+            let st = cloak_core::mutate_pearl_state(&dir, |st| {
+                st.profile.via_tor = p.via_tor;
+                Ok(st.clone())
+            }).map_err(pearl_err)?;
+            val(st)
+        }
         "pearl.clear_receipts" => {
             let (removed, st) = cloak_core::clear_pearl_receipts_preserving_spend(&dir, Utc::now()).map_err(pearl_err)?;
             Ok(json!({

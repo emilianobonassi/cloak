@@ -194,5 +194,60 @@ struct PearlB9ConcurrencyTests {
         } catch let err as CloakFFIError {
             #expect(err.code == "pearl_stale_catalog")
         }
+
+        // SM-8a & SM-9: clear_catalog purges disk catalog without wiping durable spend, and set_via_tor preserves profile & spend.
+        let okCatalog: PearlCatalogSnapshotDTO = try CloakFFI.invoke(
+            "pearl.parse_models",
+            params: ParseParams(
+                dataDir: dir.path,
+                bodyBase64: bodyB64,
+                endpointOrigin: "inference.pearlresearch.ai",
+                keyFingerprint: "cccc2222dddd",
+                residency: .global,
+                currentKeyFingerprint: "cccc2222dddd"
+            )
+        )
+        #expect(okCatalog.models.count == 1)
+
+        let afterClearCatalog: PearlPersistedStateDTO = try CloakFFI.invoke(
+            "pearl.clear_catalog",
+            params: CloakFFIDataDirParams(dataDir: dir.path)
+        )
+        #expect(afterClearCatalog.cachedCatalog == nil)
+        #expect(afterClearCatalog.dailySpend?.settledMicroUsd == 600_000)
+
+        struct TorParams: Encodable { let dataDir: String; let viaTor: Bool }
+        let afterTorOn: PearlPersistedStateDTO = try CloakFFI.invoke(
+            "pearl.set_via_tor",
+            params: TorParams(dataDir: dir.path, viaTor: true)
+        )
+        #expect(afterTorOn.profile.viaTor)
+        #expect(afterTorOn.dailySpend?.settledMicroUsd == 600_000)
+        let afterTorOff: PearlPersistedStateDTO = try CloakFFI.invoke(
+            "pearl.set_via_tor",
+            params: TorParams(dataDir: dir.path, viaTor: false)
+        )
+        #expect(!afterTorOff.profile.viaTor)
+        #expect(afterTorOff.dailySpend?.settledMicroUsd == 600_000)
+    }
+
+    @Test("SM-3/SM-6/SM-2 macOS contracts: PearlReservationHandle, Chat spend guard, Offline abort, and plain-English Tor copy")
+    func macOSStateMachineContracts() throws {
+        let appRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let pearlStore = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlStore.swift"), encoding: .utf8)
+        let pearlView = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Pearl/PearlWorkspaceView.swift"), encoding: .utf8)
+        let chatSending = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Chat/Model/Chat+Sending.swift"), encoding: .utf8)
+        let privateCloud = try String(contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/Settings/PrivateCloudPane.swift"), encoding: .utf8)
+
+        #expect(pearlStore.contains("final class PearlReservationHandle"))
+        #expect(pearlStore.contains("func handlePolicyChange(settings: AppSettings)"))
+        #expect(pearlStore.contains("pearl.clear_catalog"))
+        #expect(pearlView.contains("await store.handlePolicyChange(settings: settings)"))
+        #expect(pearlView.contains("supervisor.torSocket == nil"))
+        #expect(chatSending.contains("PearlReservationHandle.reserve"))
+        #expect(!privateCloud.contains("Fail-closed via Tor"))
     }
 }

@@ -7,10 +7,10 @@ use cloak_core::{
     PEARL_MAX_RECEIPTS, PearlCatalogSnapshot, PearlConnectionProfile, PearlError,
     PearlMcpDispatchContext, PearlModelRecord, PearlPersistedState, PearlReceiptInput,
     PearlReservationGuard, PearlResidency, PearlUsageReceipt, SecurityProfile,
-    clear_pearl_receipts_preserving_spend, commit_pearl_catalog_if_matching,
-    dispatch_pearl_mcp_tool, load_pearl_state, mutate_pearl_state, pearl_active_spend_summary,
-    pearl_reserve_turn, pearl_settle_turn, pearl_utc_day, record_pearl_receipt_durable,
-    save_pearl_state,
+    clear_pearl_cached_catalog, clear_pearl_receipts_preserving_spend,
+    commit_pearl_catalog_if_matching, dispatch_pearl_mcp_tool, load_pearl_state,
+    mutate_pearl_state, pearl_active_spend_summary, pearl_reserve_turn, pearl_settle_turn,
+    pearl_utc_day, record_pearl_receipt_durable, save_pearl_state,
 };
 use serde_json::json;
 
@@ -360,4 +360,64 @@ fn b11_delayed_catalog_commit_preserves_newer_mutations_and_rejects_obsolete_gen
     .unwrap();
     assert!(!stale_url.committed && stale_url.stale);
     assert!(load_pearl_state(dir.path()).cached_catalog.is_none());
+}
+
+#[test]
+fn sm1_midnight_utc_rollover_preserves_inflight_reservation_and_credits_settlement_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let before_midnight = Utc.with_ymd_and_hms(2026, 12, 14, 23, 59, 58).unwrap();
+    let after_midnight = Utc.with_ymd_and_hms(2026, 12, 15, 0, 0, 5).unwrap();
+
+    let mut st = PearlPersistedState::default();
+    st.profile.daily_spend_cap_micro_usd = 500_000;
+    st.profile.per_request_cap_micro_usd = 400_000;
+    save_pearl_state(dir.path(), &st).unwrap();
+
+    let res = pearl_reserve_turn(dir.path(), 300_000, before_midnight).unwrap();
+    // Across UTC midnight, in-flight reserved spend MUST stay consistent with active_turns!
+    let summary_crossing = pearl_active_spend_summary(dir.path(), after_midnight);
+    assert_eq!(summary_crossing.active_turns, 1);
+    assert_eq!(summary_crossing.in_flight_reserved_micro_usd, 300_000);
+    assert_eq!(summary_crossing.effective_today_micro_usd, 300_000);
+
+    // Settling after UTC midnight MUST credit Day 2's durable ledger (never silently drop to $0)!
+    let mut receipt = sample_receipt(&st.profile, Some(220_000), "completed");
+    receipt.timestamp = after_midnight;
+    let settled = pearl_settle_turn(
+        dir.path(),
+        res.reservation_id,
+        Some(receipt),
+        true,
+        after_midnight,
+    )
+    .unwrap();
+    assert!(!settled.already_settled);
+    assert_eq!(settled.charged_micro_usd, 220_000);
+    assert_eq!(settled.settled_today_micro_usd, 220_000);
+    assert_eq!(settled.in_flight_reserved_micro_usd, 0);
+    assert_eq!(settled.active_turns, 0);
+    assert_eq!(settled.daily_spend.utc_day, pearl_utc_day(after_midnight));
+}
+
+#[test]
+fn sm8a_clear_pearl_cached_catalog_purges_models_without_resetting_spend() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut st = PearlPersistedState::default();
+    st.cached_catalog = Some(sample_catalog(
+        PearlResidency::Global,
+        "inference.pearlresearch.ai",
+        "fp1234567890",
+        "pearl/secret-account-model",
+    ));
+    save_pearl_state(dir.path(), &st).unwrap();
+    let r = sample_receipt(&st.profile, Some(400_000), "completed");
+    record_pearl_receipt_durable(dir.path(), r, 0, now).unwrap();
+
+    let cleared = clear_pearl_cached_catalog(dir.path()).unwrap();
+    assert!(cleared.cached_catalog.is_none());
+    assert_eq!(cleared.settled_today_micro_usd(now), 400_000);
+    let reloaded = load_pearl_state(dir.path());
+    assert!(reloaded.cached_catalog.is_none());
+    assert_eq!(reloaded.settled_today_micro_usd(now), 400_000);
 }

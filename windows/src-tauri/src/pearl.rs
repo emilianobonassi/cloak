@@ -187,7 +187,7 @@ pub(crate) fn sync_pearl_tor_setting(
 fn pearl_snapshot_json(rt: &CloakRuntime) -> Result<Value, AppError> {
     let cfg = rt.door_state.config();
     let mut state = load_pearl_state(&rt.data_dir);
-    state.profile.via_tor = cfg.pearl_tor || state.profile.via_tor;
+    state.profile.via_tor = cfg.pearl_tor;
     let has_api_key = lock_state(&rt.credentials)?
         .provider_api_key("pearl")
         .is_some();
@@ -229,33 +229,69 @@ pub async fn pearl_action(
     match action.as_str() {
         "load_state" => pearl_snapshot_json(&rt),
         "save_profile" => {
-            let mut profile: PearlConnectionProfile =
-                serde_json::from_value(p.get("profile").cloned().unwrap_or_else(|| json!({})))
-                    .map_err(|e| AppError::InvalidInput(format!("Invalid Pearl profile: {e}")))?;
-            if profile.residency == PearlResidency::EnterpriseCustom {
-                let raw = profile.custom_base_url.as_deref().unwrap_or("");
-                let normalized = validate_custom_base_url(raw)
-                    .map_err(|e| AppError::InvalidInput(e.to_string()))?;
-                profile.custom_base_url = Some(normalized);
-            }
-            profile.max_concurrency = profile.effective_concurrency();
-            let saved_profile = profile.clone();
-            mutate_pearl_state(&rt.data_dir, |state| {
-                if state.profile.residency != saved_profile.residency
-                    || state.profile.custom_base_url != saved_profile.custom_base_url
-                {
-                    state.cached_catalog = None;
+            let saved_profile: PearlConnectionProfile = if let Some(patch_obj) =
+                p.get("patch").and_then(Value::as_object)
+            {
+                let patch_clone = patch_obj.clone();
+                mutate_pearl_state(&rt.data_dir, |state| {
+                    let prev_residency = state.profile.residency;
+                    let prev_custom_url = state.profile.custom_base_url.clone();
+                    let mut merged = serde_json::to_value(&state.profile)
+                        .map_err(|e| cloak_core::PearlError::Storage(e.to_string()))?;
+                    if let Some(target) = merged.as_object_mut() {
+                        for (k, v) in patch_clone {
+                            target.insert(k, v);
+                        }
+                    }
+                    let mut next: PearlConnectionProfile =
+                        serde_json::from_value(merged).map_err(|e| {
+                            cloak_core::PearlError::BadRequest(format!("Invalid Pearl patch: {e}"))
+                        })?;
+                    if next.residency == PearlResidency::EnterpriseCustom {
+                        let raw = next.custom_base_url.as_deref().unwrap_or("");
+                        let normalized = validate_custom_base_url(raw)?;
+                        next.custom_base_url = Some(normalized);
+                    }
+                    next.max_concurrency = next.effective_concurrency();
+                    if prev_residency != next.residency || prev_custom_url != next.custom_base_url {
+                        state.cached_catalog = None;
+                    }
+                    state.profile = next.clone();
+                    Ok(next)
+                })
+                .map_err(|e| AppError::InvalidInput(e.to_string()))?
+            } else {
+                let mut profile: PearlConnectionProfile =
+                    serde_json::from_value(p.get("profile").cloned().unwrap_or_else(|| json!({})))
+                        .map_err(|e| {
+                            AppError::InvalidInput(format!("Invalid Pearl profile: {e}"))
+                        })?;
+                if profile.residency == PearlResidency::EnterpriseCustom {
+                    let raw = profile.custom_base_url.as_deref().unwrap_or("");
+                    let normalized = validate_custom_base_url(raw)
+                        .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+                    profile.custom_base_url = Some(normalized);
                 }
-                state.profile = saved_profile;
-                Ok(())
-            })
-            .map_err(|e| AppError::Runtime(e.to_string()))?;
+                profile.max_concurrency = profile.effective_concurrency();
+                let next_profile = profile.clone();
+                mutate_pearl_state(&rt.data_dir, |state| {
+                    if state.profile.residency != next_profile.residency
+                        || state.profile.custom_base_url != next_profile.custom_base_url
+                    {
+                        state.cached_catalog = None;
+                    }
+                    state.profile = next_profile;
+                    Ok(())
+                })
+                .map_err(|e| AppError::Runtime(e.to_string()))?;
+                profile
+            };
 
             let _ = crate::update_cfg_and_emit(&app, &rt, |cfg| {
-                cfg.pearl_residency = profile.residency;
-                cfg.pearl_custom_base_url = profile.custom_base_url.clone();
-                cfg.pearl_tor = profile.via_tor;
-                if let Some(ref mid) = profile.selected_model_id
+                cfg.pearl_residency = saved_profile.residency;
+                cfg.pearl_custom_base_url = saved_profile.custom_base_url.clone();
+                cfg.pearl_tor = saved_profile.via_tor;
+                if let Some(ref mid) = saved_profile.selected_model_id
                     && !mid.trim().is_empty()
                 {
                     cfg.chat_models
@@ -290,7 +326,7 @@ pub async fn pearl_action(
                 })?;
             let req_key_fp = key_fingerprint_prefix(&api_key);
             let via_tor = crate::platform_io::resolve_via_tor(
-                state_snapshot.profile.via_tor || cfg.pearl_tor,
+                cfg.pearl_tor,
                 &p,
                 "Pearl Tor routing is enabled; refusing to downgrade to Direct HTTPS.",
             )?;

@@ -70,7 +70,7 @@ struct PearlWorkspaceView: View {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if BreakUIStore.shared.isActive { return }
             #endif
-            await store.loadInitial(settings: settings)
+            await store.handlePolicyChange(settings: settings)
         }
         .sheet(item: Binding<PearlExternalURL?>(
             get: { pendingExternalURL.map(PearlExternalURL.init) },
@@ -124,7 +124,7 @@ struct PearlWorkspaceView: View {
                         .buttonStyle(.cloakPush).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.pearl.topUpButton")
                     Button { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } } label: { Label("Refresh Models", systemImage: "arrow.clockwise") }
                         .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
-                        .disabled(!activeHasKey || !settings.effectiveSecurityProfile.allowsTokenInference)
+                        .disabled(!activeHasKey || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil))
                         .accessibilityIdentifier("cloak.pearl.refreshModels")
                 }
             }
@@ -155,7 +155,7 @@ struct PearlWorkspaceView: View {
                 } trailing: {
                     TMFlowLayout(spacing: 8) {
                         Button("Test /models") { Task { await store.testConnectionAndRefreshCatalog(settings: settings) } }
-                            .controlSize(.small).fixedSize().disabled(store.savingKey || !settings.effectiveSecurityProfile.allowsTokenInference)
+                            .controlSize(.small).fixedSize().disabled(store.savingKey || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil))
                         Button("Remove", role: .destructive) { Task { await store.removeAPIKey(settings: settings) } }
                             .controlSize(.small).fixedSize().disabled(store.savingKey)
                     }
@@ -183,10 +183,11 @@ struct PearlWorkspaceView: View {
                 }
             }
 
-            Picker("Residency Endpoint", selection: $store.residencyDraft) {
+            Picker("Residency Endpoint", selection: Binding(
+                get: { store.residencyDraft },
+                set: { next in Task { await store.handleResidencyDraftChange(next, settings: settings) } }
+            )) {
                 ForEach(PearlResidency.allCases) { Text($0.title).tag($0) }
-            }.onChange(of: store.residencyDraft) { _, next in
-                Task { await store.handleResidencyDraftChange(next, settings: settings) }
             }
 
             if store.residencyDraft == .enterpriseCustom {
@@ -207,12 +208,17 @@ struct PearlWorkspaceView: View {
                 }
             }
 
-            Picker("Store Prompts Declaration", selection: $store.profile.storePrompts) {
+            Picker("Store Prompts Declaration", selection: Binding(
+                get: { store.profile.storePrompts },
+                set: { next in Task { await store.setStorePrompts(next, settings: settings) } }
+            )) {
                 ForEach(PearlStorePromptsPosture.allCases) { Text($0.pickerTitle).tag($0) }
-            }.onChange(of: store.profile.storePrompts) { _, _ in Task { await store.saveProfile(settings: settings) } }
+            }
 
-            Toggle("Route Pearl requests through Tor (blocks requests if Tor is stopped)", isOn: $store.profile.viaTor)
-                .onChange(of: store.profile.viaTor) { _, _ in Task { await store.saveProfile(settings: settings) } }
+            Toggle("Route Pearl requests through Tor (blocks requests if Tor is stopped)", isOn: Binding(
+                get: { store.profile.viaTor },
+                set: { next in Task { await store.setViaTor(next, settings: settings) } }
+            ))
         } header: {
             Text("Connection, Residency & Data Posture")
         } footer: {
@@ -361,7 +367,7 @@ struct PearlWorkspaceView: View {
                         .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                         .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityLabel("Send prompt via Pearl").accessibilityIdentifier("cloak.pearl.sendButton")
-                        .disabled(activeStream.isInFlight || !settings.effectiveSecurityProfile.allowsTokenInference || store.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(activeStream.isInFlight || !settings.effectiveSecurityProfile.allowsTokenInference || (activeProfile.viaTor && supervisor.torSocket == nil) || store.promptDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if activeStream.isInFlight {
                         Button("Stop", role: .destructive) { store.stopActiveRequest() }
                             .controlSize(.small).fixedSize().keyboardShortcut(.escape, modifiers: [])
@@ -748,7 +754,7 @@ struct PearlWorkspaceView: View {
                     .frame(minWidth: 68 * scale, maxWidth: 104 * scale)
                     .accessibilityLabel("Per-request spend cap in USD").accessibilityIdentifier("cloak.pearl.perReqCapField")
             }
-            let conc = Binding(get: { Int(max(1, min(16, store.profile.maxConcurrency))) }, set: { store.profile.maxConcurrency = UInt8(max(1, min(16, $0))) })
+            let conc = Binding(get: { max(1, min(16, store.concurrencyDraft)) }, set: { store.concurrencyDraft = max(1, min(16, $0)) })
             Stepper(value: conc, in: 1...16) { Text("Concurrency: \(conc.wrappedValue)").font(.caption.monospacedDigit()) }
                 .controlSize(.small).accessibilityIdentifier("cloak.pearl.concurrencyStepper")
         }

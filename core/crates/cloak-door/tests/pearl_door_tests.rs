@@ -202,6 +202,11 @@ async fn sm03_sm04_pearl_zero_fallback_one_shot_refresh_and_legacy_completions()
     cfg.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
     cfg.default_route = DoorRoute::Pearl;
     let state = DoorState::new(cfg, SpendLedger::open(Some(dir.path().join("spend.json")), 200), upstream.clone());
+    state.set_context_backend(Arc::new(OfflinePearlMcpBackend {
+        dir: dir.path().to_path_buf(),
+        profile: SecurityProfile::PrivateCloud,
+        offline: false,
+    }));
     state.set_reworder(Arc::new(|t| Box::pin(async move { Ok(t) })));
     let pass = state.create_app("OpenCode Pearl Test").one_time_api_key;
     let server = DoorServer::bind(state, 0).await.unwrap();
@@ -422,4 +427,63 @@ fn watchdog_p1_cloud_route_settings_preserves_pearl_residency_custom_url_and_tor
     assert_eq!(legacy.pearl_residency, PearlResidency::Global);
     assert_eq!(legacy.pearl_custom_base_url, None);
     assert!(!legacy.pearl_tor);
+}
+
+#[tokio::test]
+async fn sm2_pearl_door_enforces_spend_cap_and_records_durable_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut initial = cloak_core::PearlPersistedState::default();
+    initial.profile.daily_spend_cap_micro_usd = 500_000;
+    initial.profile.per_request_cap_micro_usd = 500_000;
+    initial.profile.max_concurrency = 2;
+    cloak_core::save_pearl_state(dir.path(), &initial).unwrap();
+
+    let upstream = Arc::new(MockPearlUpstream {
+        model_calls: AtomicUsize::new(0),
+        second_catalog_enabled: AtomicUsize::new(1),
+    });
+    let mut cfg = CloakConfig::default();
+    cfg.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
+    cfg.default_route = DoorRoute::Pearl;
+    let state = DoorState::new(cfg, SpendLedger::open(Some(dir.path().join("spend.json")), 200), upstream);
+    state.set_context_backend(Arc::new(OfflinePearlMcpBackend {
+        dir: dir.path().to_path_buf(),
+        profile: SecurityProfile::PrivateCloud,
+        offline: false,
+    }));
+    state.set_reworder(Arc::new(|t| Box::pin(async move { Ok(t) })));
+    let pass = state.create_app("Aider Pearl SM2").one_time_api_key;
+    let server = DoorServer::bind(state, 0).await.unwrap();
+    let base = server.base_url();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Successful localhost Door turn settles durably into pearl_state.json + redacted receipts.
+    let ok_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {pass}"))
+        .json(&json!({"model": "pearl/v2", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let after_ok = cloak_core::load_pearl_state(dir.path());
+    assert_eq!(after_ok.recent_receipts.len(), 1);
+    assert!(after_ok.settled_today_micro_usd(chrono::Utc::now()) > 0);
+
+    // 2. Lowering daily cap below already-settled spend blocks next Door agent turn with HTTP 402 pearl_spend_cap_exceeded.
+    let mut tightened = after_ok;
+    tightened.profile.daily_spend_cap_micro_usd = 1;
+    cloak_core::save_pearl_state(dir.path(), &tightened).unwrap();
+    let blocked = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {pass}"))
+        .json(&json!({"model": "pearl/v2", "messages": [{"role": "user", "content": "second"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), reqwest::StatusCode::PAYMENT_REQUIRED);
+    let blocked_json: Value = blocked.json().await.unwrap();
+    assert_eq!(blocked_json["error"]["code"], "pearl_spend_cap_exceeded");
+
+    server.shutdown().await;
 }
