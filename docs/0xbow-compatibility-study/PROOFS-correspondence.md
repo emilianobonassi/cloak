@@ -2,13 +2,13 @@
 
 - **Toolchain:** `leanprover/lean4:v4.36.0` (zero external dependencies; zero `Mathlib` download required)
 - **Package Location:** [`formal/lean/`](../../formal/lean/)
-- **CI Workflow:** [`.github/workflows/formal-lean.yml`](../../.github/workflows/formal-lean.yml) (pinned `elan` + `leanprover/lean4:v4.36.0` build + fail-closed axiom audit)
+- **CI Workflow:** [`.github/workflows/formal-lean.yml`](../../.github/workflows/formal-lean.yml) (pinned `elan` + `leanprover/lean4:v4.36.0` build + strict axiom audit)
 - **Pinned PPv2 Target:** `0xbow-io/privacy-pools-v2-monorepo@61fac03acd1fc306164ddc234f7fac4147d04493`
 - **Reproduction Command (from repo root):**
   ```bash
   (cd formal/lean && lake build && lake env lean CloakPPv2/AxiomsCheck.lean)
   ```
-  *(Also checked fail-closed by `./formal/check.sh --require-prover --require-lean`.)*
+  *(Also enforced strictly by `./formal/check.sh --require-prover --require-lean`.)*
 
 ---
 

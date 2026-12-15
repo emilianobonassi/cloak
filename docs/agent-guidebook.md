@@ -15,7 +15,7 @@
 | **Shared Logic & Policy Authority** | `core/crates/{cloak-core,cloak-door,cloak-cli,cloak-ffi}` linked via static C-ABI (`libcloak_ffi.a`) | Direct Rust linking into `windows/src-tauri/` | Direct Rust linking into `windows/src-tauri/` |
 | **FFI Contract** | **JSON C-ABI with synchronized stateful handles** (`Mutex` + `Condvar` in `core/crates/cloak-ffi/src/handles.rs`), explicit call deadlines, cancellation hooks, and off-main-thread UI dispatch rules | Direct Rust calls | Direct Rust calls |
 | **Local AI Workers** | `cloak-worker-vmlx` (Apple MLX, Pack 1), `cloak-rewriter-llama` (`llama.cpp` + `libmtmd`), `cloak-worker-nano` (`nanoattention`) over `RewriterKit` framed binary IPC | `llama-server` / `llama.cpp` under Windows Job Objects | `llama-server` / `llama.cpp` under `bubblewrap` + Landlock LSM |
-| **Sealed Execution VM** | Apple `Virtualization.framework` NIC-less `arm64` Linux microVM (`2048 MiB` boot / `512 MiB` idle balloon; `vsock:9050` → Tor) | Hyper-V `amd64` Sealed VM (`2048 MiB` boot / `512 MiB` idle / `256 MiB` min) | Firecracker/KVM sealed microVM (`/dev/kvm`) + `bubblewrap`/Landlock (fail-closed when sandbox unavailable) |
+| **Sealed Execution VM** | Apple `Virtualization.framework` NIC-less `arm64` Linux microVM (`2048 MiB` boot / `512 MiB` idle balloon; `vsock:9050` → Tor) | Hyper-V `amd64` Sealed VM (`2048 MiB` boot / `512 MiB` idle / `256 MiB` min) | Firecracker/KVM sealed microVM (`/dev/kvm`) + `bubblewrap`/Landlock (blocks execution when sandbox is unavailable) |
 | **Owner Auth & Secret Store** | Touch ID / macOS Keychain (`LocalAuthentication`) | Windows Hello / Windows DPAPI | Polkit/PAM + Freedesktop Secret Service (`oo7`) + `SO_PEERCRED` |
 | **Companion Bridge (`handoff/`)** | Local Go `cloak-handoff` + macOS `CloakCompanionProtocol` | `windows/src-tauri/src/phone_companion.rs` | `windows/src-tauri/src/phone_companion.rs` |
 
@@ -37,7 +37,7 @@ Every coding agent working on Cloak MUST enforce these exact technical distincti
 6. **Interface Boundary vs. OS Account Boundary:** Blocking `/v1/context/posture` or hard-blocked scopes protects Cloak's interfaces; it does **not** confine an arbitrary unrestricted OS process running under the user's own OS account. Never write *"agents can never..."* without specifying the enforced boundary.
 7. **Memory Benchmarking & Resource Accounting:**
    - `scripts/bench_memory.py --static-checks` (alias `--smoke`) runs **static source/config checks only** — it does **not** measure runtime memory.
-   - Live measurements (`--live-pid`, `--live-tree-pid`) fail closed on missing/unreadable processes (never substituting `0.0 MiB`).
+   - Live measurements (`--live-pid`, `--live-tree-pid`) return an error on missing/unreadable processes (never substituting `0.0 MiB`).
    - `MemoryGovernor` (`core/crates/cloak-core/src/memory_governor.rs`) is the single admission authority across heavy models, growing contexts/KV caches, auxiliaries, provers, notebooks, VMs, and Work hosts under the 5-tier priority policy (`Reserved` > `ForegroundUser` > `InteractiveAgent` > `ExplicitCompute` > `BackgroundWork`), with checkpoint-aware preemption and default max 1 active background GPU-serving lease.
 8. **Bounded Observation Receipts (`CloudReceiptBundle`):** Explicitly separate `requestedModel`, `providerReportedModel`, `verifiedExecutionEvidence` (+ scope), `usage` (+ provenance), `scrubbingResult` (+ limitations), and `recordingCoverage`. Never call a receipt a *"zero-secret-leak proof"* or claim `trace_capture=off` proves upstream non-retention.
 9. **Local Context, Cloning & Loopback Honesty:**
@@ -62,7 +62,7 @@ Every coding agent working on Cloak MUST enforce these exact technical distincti
 
 ## 3. Five-Package Consolidation Order
 
-1. **WP1 — Evidence, Measurement & Capability Manifest:** Fail-closed `bench_memory.py`, generated `reference/capability-manifest.v1.json`, release-specific docs (`Updates.swift` Offline Session gate, `README.md`, `docs/release.md`, `docs/tech-stack.md`).
+1. **WP1 — Evidence, Measurement & Capability Manifest:** Strict `bench_memory.py`, generated `reference/capability-manifest.v1.json`, release-specific docs (`Updates.swift` Offline Session gate, `README.md`, `docs/release.md`, `docs/tech-stack.md`).
 2. **WP2 — Single Authority & Contracts:** Rust-only authoritative JCS hashes + shared `reference/fixtures/jcs-policy-vectors.v1.json`, `ApprovalBindingV3` across Rust/Swift/Go/Tauri/iOS/Android, `reference/mcp-authz-matrix.v1.json`, `scripts/codegen_contracts.py`, behavior-preserving `windows/src-tauri/src/lib.rs` split, unified `cloak capabilities --json`.
 3. **WP3 — Universal Resource Authority:** Unified `MemoryGovernor` admission across all heavy/resize/auxiliary/Work/VM/prover paths + 5-tier priority + checkpoint-aware preemption + model inventory eviction ownership.
 4. **WP4 — Core Workflow & Observation Receipts:** Unified Proposals Inbox, adjacent consequential disclosures, `⌘K` Command Palette, Workspace Presets (navigation only), reversible auto-wirers, bounded `CloudReceiptBundle` v2, sanitized media export pipeline.

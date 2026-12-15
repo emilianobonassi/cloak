@@ -12,7 +12,7 @@ Regents Cloak includes an isolated, **shielded-only Zcash (ZEC)** wallet alongsi
    - In Regents Cloak, open **Settings → Private Funds Wallet** (and accept the local Cloak Private Funds Beta Terms if prompted).
    - Switch the rail selector at the top from **Privacy Pools v2** or **RAILGUN** to **Zcash (ZEC)**.
 2. **Install the verified Zcash runtime (once)**
-   - **macOS:** Click **Install over Tor** (or click **Create 24-word Wallet** / **Restore 24-word Seed…** to install inline with live progress and a clickable GitHub source URL) to download Runtime Pack 4 (`anon_funds_zcash`). Cloak blocks wallet creation and restoration fail-closed until both the archive and binary SHA-256 verify as `.ready` (rejecting missing or `.stalePin` binaries on disk).
+   - **macOS:** Click **Install over Tor** (or click **Create 24-word Wallet** / **Restore 24-word Seed…** to install inline with live progress and a clickable GitHub source URL) to download Runtime Pack 4 (`anon_funds_zcash`). Cloak blocks wallet creation and restoration until both the archive and binary SHA-256 verify as `.ready` (rejecting missing or `.stalePin` binaries on disk).
    - **Windows & Linux:** Uses the SHA-256-pinned `cloak-zcash-wallet` sidecar verified at launch by `verify_zcash_sidecar_pin`.
 3. **Create or restore a 24-word Zcash wallet**
    - **Create:** Generates a fresh 256-bit **24-word BIP-39 / ZIP-32** seed (`use_qsk = true`), records your **birthday height**, and verifies 3 words before saving to your device’s secure vault.
@@ -33,8 +33,8 @@ Regents Cloak includes an isolated, **shielded-only Zcash (ZEC)** wallet alongsi
 
 Zcash custody is completely separated from Cloak’s EVM wallets (Venice, Boundless, Surplus, Arc, zkAPI, RAILGUN, Privacy Pools v2):
 
-- **Dedicated 24-word ZIP-32 seed:** Requires an independent 24-word BIP-39 phrase (`zip32-nu7-ironwood`, quantum-safe key flag `use_qsk = true`). Passing a 12-word EVM phrase fails closed (`requires24WordSeed`).
-- **BIP-39 passphrases fail closed in Beta v1:** Entering a non-empty BIP-39 passphrase is explicitly rejected (`unsupportedPassphrase`) rather than silently deriving a different wallet with an empty passphrase.
+- **Dedicated 24-word ZIP-32 seed:** Requires an independent 24-word BIP-39 phrase (`zip32-nu7-ironwood`, quantum-safe key flag `use_qsk = true`). Passing a 12-word EVM phrase is rejected (`requires24WordSeed`).
+- **BIP-39 passphrases are blocked in Beta v1:** Entering a non-empty BIP-39 passphrase is explicitly rejected (`unsupportedPassphrase`) rather than silently deriving a different wallet with an empty passphrase.
 - **Separate 32-byte SQLCipher DB key:** At wallet creation/restore, Cloak generates a random 32-byte key stored separately from the seed. Every local `.sqlite` wallet file is encrypted with SQLCipher — live QA asserts zero plaintext `SQLite format 3` headers, addresses, or seed bytes on disk.
 - **Separate recovery exports:**
   - `.cloakvault` v1 covers EVM keys (`venice`, `tempo`, `arc`) only — **never** Zcash.
@@ -42,7 +42,7 @@ Zcash custody is completely separated from Cloak’s EVM wallets (Venice, Boundl
 
 #### Platform Secret-Backing Matrix
 
-| Platform | Sealed Seed & DB Key Storage | Owner Approval | Fail-Closed Rule |
+| Platform | Sealed Seed & DB Key Storage | Owner Approval | Blocking Rule |
 | --- | --- | --- | --- |
 | **macOS** | Device-only Keychain (`sh.regents.cloak.zcash-wallet.<network>`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, never synced to iCloud) | `LAContext` Touch ID / Mac password | Never falls back to plaintext files; clipboard secrets clear automatically after 30s (`TransientType` + `ConcealedType`, `changeCount`-guarded) |
 | **Windows 11** | Windows DPAPI (`CryptProtectData`, per-user device-bound) | Windows Hello / OS user prompt | Process confined with `ProcessJobObject` + `CREATE_NO_WINDOW`; clipboard clears after 30s |
@@ -65,7 +65,7 @@ Every platform runs `cloak-zcash-wallet` as an isolated child process speaking l
 | --- | --- | --- | --- |
 | **Local only** | Hard-blocked (`offline`) — saved SQLCipher balances stay readable locally | N/A | Impossible |
 | **Anon only** | Allowed | **Locked ON** (dedicated Unix-socket Tor, remote DNS, `IsolateSOCKSAuth`) | Disabled and ignored |
-| **All modes** *(default)* | Allowed | **Default ON** (fail-closed if Tor cannot start; never silently downgrades) | Explicit opt-in toggle (`Direct · no Tor` amber pill) for troubleshooting |
+| **All modes** *(default)* | Allowed | **Default ON** (blocks traffic if Tor cannot start; never silently downgrades) | Explicit opt-in toggle (`Direct · no Tor` amber pill) for troubleshooting |
 
 ---
 

@@ -87,6 +87,21 @@ class GeminiWatchdogTests(unittest.TestCase):
         self.assertNotIn(secret, scrubbed)
         self.assertIn("[REDACTED]", scrubbed)
 
+    def test_deterministic_prechecks_catches_cloak_guard_violations(self) -> None:
+        diff = (
+            "--- a/app/Sources/RegentsCloak/Foo.swift\n"
+            "+++ b/app/Sources/RegentsCloak/Foo.swift\n"
+            "@@ -10,0 +11,3 @@\n"
+            '+let a = 1; let b = 2; let c = 3\n'
+            '+if let url = URL(string: "https://example.com") { NSWorkspace.shared.open(url) }\n'
+            '+let label = "Automatic fail-closed check"\n'
+        )
+        findings = gw.deterministic_prechecks(diff, {"within_budget": True, "violations": []})
+        categories = {f["category"] for f in findings}
+        self.assertIn("LOC Hygiene", categories)
+        self.assertIn("Security & UI Tripwire", categories)
+        self.assertIn("Public Copy Hygiene", categories)
+
 
 if __name__ == "__main__":
     unittest.main()

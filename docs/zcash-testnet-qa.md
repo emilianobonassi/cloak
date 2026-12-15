@@ -40,7 +40,7 @@ install -m 0755 "$CLOAK_ZCASH_WALLET_BIN" app/build/staging/anon_funds_zcash/clo
 
 ### macOS Dev QA Launch (`Cloak Dev <Letter>.app` / `DEBUG`)
 
-In production release builds, `ZcashWallet` only accepts the manifest-pinned Runtime Pack 4 binary (`anon_funds_zcash`). In `DEBUG` or `-DCLOAK_SHIELDED_WALLET_DEV` dev builds (built via `./app/build.sh dev <Letter>`), you can run against a locally staged binary while keeping strict fail-closed SHA-256 verification:
+In production release builds, `ZcashWallet` only accepts the manifest-pinned Runtime Pack 4 binary (`anon_funds_zcash`). In `DEBUG` or `-DCLOAK_SHIELDED_WALLET_DEV` dev builds (built via `./app/build.sh dev <Letter>`), you can run against a locally staged binary while keeping strict SHA-256 verification that blocks mismatched binaries:
 
 ```sh
 CLOAK_ZCASH_WALLET_BIN="$CLOAK_ZCASH_WALLET_REPO/target/release/cloak-zcash-wallet" \
@@ -48,11 +48,11 @@ CLOAK_ZCASH_WALLET_SHA256="0a83c4651006007f9f94971114389406776bcaebdb5442e2243ac
 open "/Applications/Cloak Dev A.app"
 ```
 
-If `CLOAK_ZCASH_WALLET_SHA256` is omitted or differs from the on-disk binary hash, `SandboxedZcashTransport.verifyBinaryPin` fails closed before spawning `/usr/bin/sandbox-exec`.
+If `CLOAK_ZCASH_WALLET_SHA256` is omitted or differs from the on-disk binary hash, `SandboxedZcashTransport.verifyBinaryPin` blocks execution before spawning `/usr/bin/sandbox-exec`.
 
 ## Tauri Rust Local QA (`windows/src-tauri`)
 
-- When `windows/src-tauri/target/cloud-binaries/cloak-zcash-wallet` is staged, `windows/src-tauri/build.rs` computes its real SHA-256 into `OUT_DIR/pins.rs` under `pins::ZCASH_WALLET` (`0a83c4651006007f9f94971114389406776bcaebdb5442e2243ac608343fbd07`). When absent, `pins.rs` omits `ZCASH_WALLET` cleanly and launch fails closed unless a debug/compile-time `CLOAK_ZCASH_WALLET_SHA256` pin is provided.
+- When `windows/src-tauri/target/cloud-binaries/cloak-zcash-wallet` is staged, `windows/src-tauri/build.rs` computes its real SHA-256 into `OUT_DIR/pins.rs` under `pins::ZCASH_WALLET` (`0a83c4651006007f9f94971114389406776bcaebdb5442e2243ac608343fbd07`). When absent, `pins.rs` omits `ZCASH_WALLET` cleanly and launch is blocked unless a debug/compile-time `CLOAK_ZCASH_WALLET_SHA256` pin is provided.
 - `verify_zcash_sidecar_pin` rejects missing pins, hash mismatches (constant-time comparison), directories, and symlinks (`symlink_metadata`).
 
 ## Live Real-Binary Testnet QA Commands
@@ -70,7 +70,7 @@ swift test --filter ZcashWalletTests
 Verifies:
 - `SandboxedZcashTransport.verifyBinaryPin` accepts `0a83c465...` and rejects tampered pins (`0000...`) and symlinks.
 - Real `cloak-zcash-wallet` spawns under `/usr/bin/sandbox-exec` with `(deny network*)` + loopback tunnel port.
-- Live JSON-RPC sequence: `WalletCapabilities` (`sqlcipherEnforced == true`, `supportsSaplingSpends == false`, `networks == ["testnet"]`), `CreateWallet` (24-word BIP-39 mnemonic, shielded-only `utest1...` UA, `useQsk == true`), `GetBalances` (0/0), `NewReceiveAddress` (`utest1...`, `shieldedOnly == true`), `ValidatePaymentRequest` (valid UA; transparent address + memo fails closed), `ExportRecovery` (`regents-cloak-zcash-recovery` v1, non-empty `envelopeBase64`), `LockWallet`, `Disconnect`, fresh-process `OpenWallet` (rejects wrong DB key; succeeds with real DB key), and `Disconnect`.
+- Live JSON-RPC sequence: `WalletCapabilities` (`sqlcipherEnforced == true`, `supportsSaplingSpends == false`, `networks == ["testnet"]`), `CreateWallet` (24-word BIP-39 mnemonic, shielded-only `utest1...` UA, `useQsk == true`), `GetBalances` (0/0), `NewReceiveAddress` (`utest1...`, `shieldedOnly == true`), `ValidatePaymentRequest` (valid UA; transparent address + memo is rejected), `ExportRecovery` (`regents-cloak-zcash-recovery` v1, non-empty `envelopeBase64`), `LockWallet`, `Disconnect`, fresh-process `OpenWallet` (rejects wrong DB key; succeeds with real DB key), and `Disconnect`.
 - Raw-byte scan of the resulting SQLCipher `.sqlite` file confirms **0** `SQLite format 3` plaintext headers and **0** plaintext addresses on disk.
 
 ### 2. Tauri Rust `ChildZcashTransport` + `ZcashEngineClient` Live QA

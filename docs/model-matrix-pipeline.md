@@ -24,7 +24,7 @@ Instead of letting a twice-daily search agent directly overwrite client files or
    ```bash
    python3 scripts/sync_model_matrices.py --apply-proposal scout-proposal.json
    ```
-   The gate **fails closed** on:
+   The gate **blocks with an error** on:
    - Any subset violation (`recommended ⊄ allowed`).
    - Platform/backend mismatch (e.g., an MLX model accidentally recommended on Windows/Linux).
    - RAM, VRAM, or Apple Silicon chip-tier overflow.

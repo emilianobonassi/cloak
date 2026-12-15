@@ -2047,7 +2047,7 @@ OpenShell Z3 policy containment):
 - **`SpendLedger.tla`** (`app/Sources/CloakChat/SpendGuard.swift`,
   `app/Sources/CloakDoor/Door.swift`). Models daily spend reservations,
   pre-dispatch vs post-dispatch failures, crash recovery (`.reserved -> .ambiguous`),
-  corrupt-ledger fail-closed quarantine & explicit reset, idempotency replay, and
+  corrupt-ledger automatic quarantine & explicit reset, idempotency replay, and
   monotonic clock high-water mark protection.
   - **Counterexample fixed (`Door.swift:2162`):** `isDefinitePreChargeFailure`
     previously included `"stopped"`, so stopping/pausing Cloak *after*
@@ -2098,7 +2098,7 @@ OpenShell Z3 policy containment):
     Return repeat during ZK proving (or a replayed/tampered quote) to broadcast a
     second on-chain transaction from one reviewed quote. Quotes are now
     single-use and exact-bound in `session.rs`, single-flight in
-    `ShieldedWalletActionSheet.swift`, and fail-closed offline in `ShieldedWallet.swift`.
+    `ShieldedWalletActionSheet.swift`, and strict offline blocking in `ShieldedWallet.swift`.
   - **Liveness:** `ActiveActionEventuallyCompletes`.
 - **`KeychainKeySafety.tla`** (`KeychainStore.swift`, `ConversationStore.swift`,
   `ShieldedWalletVault.swift`). Models `addUnique` non-overwrite across Data

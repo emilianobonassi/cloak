@@ -388,7 +388,7 @@ How B works:
   lasting, owner-only folder, which the host never removes. tor's state
   passes from one boot to the next; the guest's does not, as each boot's
   guest makes new keys and Tor identities.
-- **Fails closed**: with tor gone (exited, or stopped at the bootstrap
+- **Blocks without fallback**: with tor gone (exited, or stopped at the bootstrap
   limit) or unable to build a circuit, the daemon's own route check stops
   the task ("no direct fallback was used"), nothing reaches tor's freed
   socket, and nothing else in the guest has a way out.

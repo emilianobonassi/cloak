@@ -46,7 +46,7 @@ In `core/crates/cloak-core/src/task_grant.rs`, `ShieldedAuthorityScope` models b
 
 ## 4. Network-Privacy Coverage Across All 11 Request Classes
 
-Cloak's Tor isolation policy (`wallet/engine/src/http.rs`, tested by `wallet/engine/tests/network_privacy_inventory.rs` and `wallet/engine/tests/lean_pcs_e2e.rs`) applies uniformly—with TLS session resumption disabled (`tls_resumption_disabled = true`) and fail-closed outage behavior (no silent clearnet fallback)—across all 11 outbound request classes:
+Cloak's Tor isolation policy (`wallet/engine/src/http.rs`, tested by `wallet/engine/tests/network_privacy_inventory.rs` and `wallet/engine/tests/lean_pcs_e2e.rs`) applies uniformly—with TLS session resumption disabled (`tls_resumption_disabled = true`) and strict outage blocking (no silent clearnet fallback)—across all 11 outbound request classes:
 
 `rpc`, `quote`, `artifacts`, `poi`, `broadcast`, `aggregate`, `receipt_poll`, `recovery_scan`, `token_metadata`, `chainlink_oracle`, and `diagnostics`.
 

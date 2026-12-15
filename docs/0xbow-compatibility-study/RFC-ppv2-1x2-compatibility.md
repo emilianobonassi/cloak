@@ -89,7 +89,7 @@ Any upgrade strategy must preserve policy and spent-state invariants across **ev
 | `transact(_proof, _transactParams, _noteData)` | **Required:** `associationSetRoot == aspRegistry.latestASPRoot()` | `isKnownRoot(stateRoot)`, `keystore.isKnownRoot(keyRegistryRoot)`, exact `latestASPRoot()` | Checks `!spentNullifiers[nf]`, atomically writes `spentNullifiers[nf] = block.timestamp` |
 | `ragequit(_proof)` | **Intentionally bypassed** (public exit to `ownerAddress`) | `commitmentExists`, `keystore.isKnownRoot(keystoreRoot)` | Checks `!spentNullifiers[nf]`, atomically writes `spentNullifiers[nf] = block.timestamp` |
 
-**Operational Root-Freshness Constraint:** Because `transact` checks `associationSetRoot == aspRegistry.latestASPRoot()` (exact latest root, whereas `stateRoot` and `keystoreRoot` accept historical roots via `isKnownRoot`), aggregation latency under EIP-8288 / `leanPCS` can cause a valid payment to require reproving if the ASP updates mid-flight. Cloak models and enforces mid-preparation ASP root drift as a fail-closed rejection (`neg-08`).
+**Operational Root-Freshness Constraint:** Because `transact` checks `associationSetRoot == aspRegistry.latestASPRoot()` (exact latest root, whereas `stateRoot` and `keystoreRoot` accept historical roots via `isKnownRoot`), aggregation latency under EIP-8288 / `leanPCS` can cause a valid payment to require reproving if the ASP updates mid-flight. Cloak models and enforces mid-preparation ASP root drift as an immediate rejection (`neg-08`).
 
 ---
 

@@ -21,7 +21,7 @@ Aztec custody and proving live in a separate Rust workspace (`cloak-aztec-helper
   - Communicates over line-delimited stdio JSON-RPC v1 (`schemaVersion: 1`) with 64 KiB `Darwin.poll`/`Darwin.read` + `Darwin.memset_s` buffer zeroization and `SIGTERM` + 250 ms `SIGKILL` teardown on lock/cancel/quit.
 - **Host-Brokered Networking (`AztecBrokerPolicy` & `AztecBrokerHTTP`):**
   - All external HTTP/RPC traffic is brokered by Cloak over an isolated per-wallet Tor circuit (`SingleFlightTorLauncher`) with session-level `CloakNoRedirectDelegate.shared`, `URLSession.cloakBoundedData(for:maxBytes: 12 MiB)`, and explicit `300...399` `redirect_blocked` refusal (loopback `.sandbox` sessions additionally set `connectionProxyDictionary = [:]`).
-  - Fails closed when `SecurityProfile == .localOnly` or `offlineSessionEnforced == true`.
+  - Blocks all network actions when `SecurityProfile == .localOnly` or `offlineSessionEnforced == true`.
   - Blocks canonical and non-canonical IPv4/IPv6/DNS SSRF targets (loopback HTTP `http://127.0.0.1` permitted strictly on `.sandbox` when online).
   - Enforces allowlisted broker roles (`aztec_sync`, `aztec_submit`, `aztec_fpc`, `aztec_l1_read`, `aztec_l1_submit`), HTTP methods (`GET`/`POST`), and active `opId` binding.
 

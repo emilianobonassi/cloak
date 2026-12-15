@@ -11,7 +11,7 @@
 1. **Layer 1 — Account Authorization & Transaction Encoding (`wallet/engine/src/pq_frames.rs`):**
    - `AccountSigner` trait with algorithm-tagged, variable-length signatures (`TaggedSignature`) and explicit `PROTOCOL_VERSION` checking.
    - Separate routing address (`Address`) vs. full 32-byte authorized PQ public key (`PqPublicKey32 = PK.seed || PK.root`).
-   - Versioned `FramesProfile` (`DaisugiDemo` vs. `Eip8141ProofFrame` vs. `StandardEip1559`) — never inferred from `chainId` alone; native Frames disabled fail-closed on Ethereum Mainnet (`1`), Base (`8453`), and ordinary Sepolia (`11155111`).
+   - Versioned `FramesProfile` (`DaisugiDemo` vs. `Eip8141ProofFrame` vs. `StandardEip1559`) — never inferred from `chainId` alone; native Frames stay hard-disabled on Ethereum Mainnet (`1`), Base (`8453`), and ordinary Sepolia (`11155111`).
    - `AccountCapabilityRegistry` + native `0o600` `CSW2` `PqTxJournal` (nonce reservation, approved `intent_sha256` immutability, per-frame receipt reconciliation).
 2. **Layer 2 — Asset Privacy (Strictly Untouched in Stages A–D):**
    - Privacy Pools v2 (`wallet/engine/src/privacy_pools*.rs`, requiring 65-byte ECDSA EIP-712 derivation) and RAILGUN (`kohaku-rs`) remain completely separate.
@@ -46,7 +46,7 @@
 | FORS | `FORS_TREES = 24`, `FORS_HEIGHT = 10` | `MD_BYTES = 30` |
 | `LOG_LIFETIME` | `30` (2^30 messages) | 127-bit SUF security in ROM |
 
-> **Readiness Warning:** Upstream `leanEthereum/leanVM` explicitly states it is **not production ready** (formal spec correspondence incomplete). Cloak pins commit + `PROTOCOL_VERSION = 5` + parameter profile and fails closed (`pq signer protocol_mismatch`) on any mismatch.
+> **Readiness Warning:** Upstream `leanEthereum/leanVM` explicitly states it is **not production ready** (formal spec correspondence incomplete). Cloak pins commit + `PROTOCOL_VERSION = 5` + parameter profile and rejects signing (`pq signer protocol_mismatch`) on any mismatch.
 
 ---
 
@@ -87,7 +87,7 @@ Never infer a `Frames` wire format from `chainId` alone. Every signing, encoding
 
 #### Profile C — Existing Mainnet/Testnet Lockout
 
-Native `Frames` (`DaisugiDemo` and `Eip8141ProofFrame`) are **disabled fail-closed** (`frames profile_not_activated`) on:
+Native `Frames` (`DaisugiDemo` and `Eip8141ProofFrame`) are **hard-disabled** (`frames profile_not_activated`) on:
 - Ethereum Mainnet (`chainId = 1`)
 - Base Mainnet (`chainId = 8453`)
 - Ethereum Sepolia (`chainId = 11155111`)
@@ -135,7 +135,7 @@ Before switching Cloak's `LeanSphincs` signer from Stage B interface/keystore ve
 - Proven by `wallet/engine/tests/pq_frames_adapter.rs`:
   - Single transfer + automatic first-use `CREATE2` deployment frame insertion (`eth_getCode == "0x"`) and post-deployment omission.
   - Atomic 2-call contract batch (`EIP8141_ATOMIC_BATCH_FLAG` + `AllSucceeded`) and partial frame-revert reporting (`PartialRevert`, never falsely reported as `ConfirmedAllSucceeded`).
-  - Fail-closed blocking on Mainnet (`1`), Base (`8453`), and Sepolia (`11155111`); altered intent rejection; missing owner-auth rejection; fee-ceiling rejection; duplicate active nonce rejection.
+  - Automatic blocking on Mainnet (`1`), Base (`8453`), and Sepolia (`11155111`); altered intent rejection; missing owner-auth rejection; fee-ceiling rejection; duplicate active nonce rejection.
   - Interrupted submission recovered cleanly across cold restart via encrypted `0o600` `CSW2` `PqTxJournal`.
   - Broken Tor tunnel test with **0 clearnet canary hits**.
 

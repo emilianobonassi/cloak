@@ -9,7 +9,7 @@
 
 1. **Strictly Optional (Zero Requirement):** Cloak Local AI, Local Library, Anon Inference (`zkAPI`), BYO cloud keys (NEAR, Venice, Surplus), and local wallets work 100% with **no Regents account**.
 2. **`All modes` Only (`SecurityProfile.privateCloud`):**
-   - Hard-blocked in UI and fail-closed in Rust/Swift core whenever `SecurityProfile` is `localOnly` or `anonCloud`.
+   - Hard-blocked in UI and enforced in Rust/Swift core whenever `SecurityProfile` is `localOnly` or `anonCloud`.
    - Switching to `localOnly` or `anonCloud` immediately suspends all Regents/Privy network requests and strips any account headers — zero background refresh or phone-home.
 3. **Zero Privy Secrets in Desktop Binaries:**
    - Desktop Cloak NEVER embeds `PRIVY_APP_SECRET` and NEVER runs an embedded Privy WebView SDK.
@@ -39,7 +39,7 @@
 
 ## 3. Backend REST API Contract (`https://regents.sh/api/v1/cloak/...`)
 
-All endpoints require HTTPS (`TLS 1.2+`), `Content-Type: application/json`, and zero HTTP redirects (Desktop Cloak fails closed on 3xx redirects). Backend verifies user sessions with `@privy-io/node` + Privy JWKS (`did:privy:...`).
+All endpoints require HTTPS (`TLS 1.2+`), `Content-Type: application/json`, and zero HTTP redirects (Desktop Cloak blocks 3xx redirects). Backend verifies user sessions with `@privy-io/node` + Privy JWKS (`did:privy:...`).
 
 ### 3.1 `POST /api/v1/cloak/device-link/start` (Unauthenticated Desktop → Backend)
 

@@ -16,7 +16,7 @@ This package contains reproducible engineering artifacts, scoped Lean 4.36 model
 | **D. Component Benchmark Harness** | [`benchmarks/ppv2_compat_benchmark.ipynb`](./benchmarks/ppv2_compat_benchmark.ipynb) · [`scripts/bench_ppv2_compat.py`](../../scripts/bench_ppv2_compat.py) · [`benchmarks/macos-apple-silicon-ppv2-compat.json`](./benchmarks/macos-apple-silicon-ppv2-compat.json) | Reproducible component baselines (SDK witness/note-encryption without Groth16, synthetic `leanPCS` WHIR `n=15` opening with `442 B` claim wire bytes, and upstream `leanSPHINCS` signing) plus a profiling-first Colab GPU gate. Does **not** yet benchmark full PPv2 proving under Track A vs. Track B. |
 | **E. Privacy-Boundary & Follow-On Policy** | [`PRIVACY-BOUNDARY.md`](./PRIVACY-BOUNDARY.md) · [`core/crates/cloak-core/src/task_grant.rs`](../../core/crates/cloak-core/src/task_grant.rs) | Observer visibility matrix, 11-class Tor isolation inventory, Cloak's stateless `ReceiptVisibilityPolicy` / `ShieldedAuthorityScope` policy definitions, and companion open PR `regents-ai/regents#23` (default-deny public-stream boundary for Regents' public feed). |
 | **F. Lost-Response Recovery Integration Test** | [`wallet/engine/tests/ppv2_recovery_demo_e2e.rs`](../../wallet/engine/tests/ppv2_recovery_demo_e2e.rs) · [`formal/conformance/ppv2-lost-response-recovery-valid.jsonl`](../../formal/conformance/ppv2-lost-response-recovery-valid.jsonl) | Local relay/chain-emulator integration test over one 1×2 ETH payment: deposit → ASP approve → build SDK `noteData` → persist `0o600` `CSW2` → submit & drop HTTP response → drop/recreate backend from disk → block duplicate spend → reconcile emulator `spentNullifiers` → restore that same payment's recipient `noteData` → assert runtime Everystate JSONL trace. |
-| **G. Orthogonal Verification Evidence** | [`wallet/lean-interop/`](../../wallet/lean-interop/) (`regents-ai/cloak-lean-interop`) | Unforgeable `VerificationEvidence` & `HidingAttestation` (private fields, `Serialize`-only; separate untrusted `*Report` DTOs) with orthogonal `VerifiedProperties` (no scalar rank), fail-closed PQ auth, and metadata-bound WHIR opening test (`LWHIR1` → `PcsOpeningVerified`, never `ApplicationRelationVerified` or `AggregateVerified`). |
+| **G. Orthogonal Verification Evidence** | [`wallet/lean-interop/`](../../wallet/lean-interop/) (`regents-ai/cloak-lean-interop`) | Unforgeable `VerificationEvidence` & `HidingAttestation` (private fields, `Serialize`-only; separate untrusted `*Report` DTOs) with orthogonal `VerifiedProperties` (no scalar rank), strict PQ auth that rejects invalid proofs, and metadata-bound WHIR opening test (`LWHIR1` → `PcsOpeningVerified`, never `ApplicationRelationVerified` or `AggregateVerified`). |
 
 ---
 
@@ -28,7 +28,7 @@ Every command below uses an independent subshell so commands can be run in any o
 # 1. Machine-check all 13 Lean 4.36 theorems + zero custom axioms (< 2s)
 (cd formal/lean && lake build && lake env lean CloakPPv2/AxiomsCheck.lean)
 
-# 2. Verify all 33 Everystate TLA+ models (158 configs), 6 Z3 policies, and fail-closed Lean 4 gate
+# 2. Verify all 33 Everystate TLA+ models (158 configs), 6 Z3 policies, and strict Lean 4 gate
 ./formal/check.sh --require-prover --require-lean
 
 # 3. Verify SDK-generated 1x2 native ETH reference fixtures deterministically

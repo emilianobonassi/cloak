@@ -12,6 +12,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+import check_cloak_guards as ccg  # noqa: E402
+
 MAX_DIFF_CHARS = 180_000
 COMMENT_MARKER = "<!-- cloak-gemini-watchdog -->"
 
@@ -75,8 +80,14 @@ _SECRET_PATTERNS = (
 )
 
 
-def deterministic_prechecks(diff_text: str, budget: dict) -> list[dict]:
-    """Catch objective budget breaches, deleted test gates, or leaked live PEM/AWS secrets."""
+def deterministic_prechecks(
+    diff_text: str,
+    budget: dict,
+    *,
+    run_repo_guards: bool = False,
+    repo_root: Path | None = None,
+) -> list[dict]:
+    """Catch objective budget breaches, deleted test gates, guard violations, or leaked live PEM/AWS secrets."""
     findings: list[dict] = []
     if not budget.get("within_budget", True):
         for violation in budget.get("violations", []):
@@ -88,7 +99,32 @@ def deterministic_prechecks(diff_text: str, budget: dict) -> list[dict]:
                 "issue": f"Budget gate failed: {violation}",
                 "fix": "Reduce production LOC cleanly without vertical compression or deleting tests.",
             })
-    if re.search(r"^-(?!--).*#\[cfg\(test\)\]", diff_text, flags=re.MULTILINE):
+
+    guard_violations = ccg.check_diff_text(
+        diff_text,
+        root=repo_root,
+        check_added_public_copy=True,
+    )
+    if run_repo_guards:
+        root_dir = repo_root or _SCRIPTS_DIR.parent
+        guard_violations.extend(ccg.run_all_checks(root=root_dir))
+
+    seen_guard_keys: set[tuple[str, str, int, str]] = set()
+    has_cfg_test_finding = False
+    for v in guard_violations:
+        key = (v.check, v.file, v.line, v.issue)
+        if key in seen_guard_keys:
+            continue
+        seen_guard_keys.add(key)
+        if "#[cfg(test)]" in v.issue:
+            has_cfg_test_finding = True
+        findings.append(v.to_watchdog_finding())
+
+    if (
+        not has_cfg_test_finding
+        and ccg.APPROVED_TEST_MOVE_MARKER not in diff_text
+        and re.search(r"^-(?!--).*#\[cfg\(test\)\]", diff_text, flags=re.MULTILINE)
+    ):
         findings.append({
             "severity": "P1",
             "category": "LOC Hygiene",
@@ -237,7 +273,12 @@ def main() -> int:
     diffstat = Path("/tmp/diffstat.txt").read_text(encoding="utf-8") if Path("/tmp/diffstat.txt").exists() else ""
     diff_text = Path("/tmp/pr.diff").read_text(encoding="utf-8", errors="replace") if Path("/tmp/pr.diff").exists() else ""
 
-    pre_findings = deterministic_prechecks(diff_text, budget)
+    pre_findings = deterministic_prechecks(
+        diff_text,
+        budget,
+        run_repo_guards=True,
+        repo_root=_SCRIPTS_DIR.parent,
+    )
     truncated = len(diff_text) > MAX_DIFF_CHARS
     diff_slice = diff_text[:MAX_DIFF_CHARS]
 

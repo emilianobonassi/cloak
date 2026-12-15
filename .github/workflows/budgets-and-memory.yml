@@ -42,3 +42,24 @@ jobs:
 
       - name: Verify release CHANGELOG, release-notes & docs/formal count parity
         run: python3 scripts/check_release_readiness.py --ci
+
+  cloak-guards:
+    name: Static Cloak Guards & Script Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce static Cloak guards and run all Python gate unit tests
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "${{ github.base_ref }}" ]; then
+            python3 scripts/check_cloak_guards.py --base "origin/${{ github.base_ref }}"
+          else
+            python3 scripts/check_cloak_guards.py
+          fi
+          for t in scripts/test_*.py scripts/ci/test_*.py; do
+            echo "=== $t ==="
+            PYTHONPATH=scripts python3 "$t"
+          done
