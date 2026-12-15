@@ -1,7 +1,14 @@
 import CloakAntseed
 import CloakChat
 import CloakControl
+import CloakSupervisor
 import SwiftUI
+
+extension AppSettings {
+    var antseedTorUnavailable: Bool {
+        tokenTor && (Launch.supervisor.torSocket ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
 
 /// The Antseed tab in Work: setup, wallet, Colony · Network · Use · Serve · ANTS, and every press's result.
 struct AntseedView: View {
@@ -89,7 +96,7 @@ struct AntseedView: View {
                     )
                 }, openChat: { stoppedModelID in
                     if let stoppedModelID, chatModelID == stoppedModelID { AppDelegate.current?.openNewChat(mode: .llama) }
-                })
+                }).id(settings.activeProjectProfileID)
             } else if allowed && tab == .market {
                 AntseedMarketSection(mode: mode, settings: settings, choose: { offer in
                     navigation.selection = offer
@@ -99,7 +106,7 @@ struct AntseedView: View {
             } else if allowed && tab == .use {
                 AntseedUseSection(mode: mode, settings: settings, selection: $navigation.selection, back: { navigation.tab = .market }, refreshMarket: {
                     refreshRequest = MarketKey(id: UUID(), force: true)
-                }) { confirming = $0 }
+                }) { confirming = $0 }.id(settings.activeProjectProfileID)
             } else if allowed && !ready {
                 AntseedSetupSection(mode: mode)
             } else if allowed && tab == .serve {
@@ -121,7 +128,10 @@ struct AntseedView: View {
         .onChange(of: mode.setup) { confirming = nil }
         .onChange(of: settings.securityProfile) { confirming = nil }
         .onChange(of: settings.offlineSessionEnforced) { confirming = nil }
-        .onChange(of: settings.activeProjectProfileID) { confirming = nil }
+        .onChange(of: settings.activeProjectProfileID) {
+            confirming = nil
+            refreshRequest = MarketKey(id: UUID(), force: false)
+        }
         .task(id: allowed && tab == .colony) {
             if allowed && tab == .colony { await mode.colony.checkInstallation() }
         }

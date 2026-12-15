@@ -19,23 +19,28 @@ struct AntseedUseSection: View {
     var body: some View {
         if let pending = selection {
             Section("Network offer") {
-            if mode.loadingMarket {
-                AntseedAdaptiveRow {
-                    ProgressView("Checking offer…").controlSize(.small)
-                } trailing: {
-                    Button("Stop waiting") { mode.cancelMarketRefresh() }.controlSize(.small).fixedSize()
-                }
-            } else if mode.marketNeedsTor {
-                InlineStartTorBanner(message: "Start Tor in Cloak to check this offer.", settings: settings)
-            } else if mode.marketFailure != nil {
-                Text("Couldn’t check this offer. Refresh Network to try again.").fixedSize(horizontal: false, vertical: true)
-            } else if mode.market == nil {
-                AntseedAdaptiveRow {
-                    Text("Offer not checked yet.").foregroundStyle(.secondary)
-                } trailing: {
-                    Button("Check now", action: refreshMarket).controlSize(.small).fixedSize()
-                }
-            } else if let offer = mode.market?.offerings.first(where: { $0.key == pending && $0.chat }) {
+                if mode.loadingMarket {
+                    AntseedAdaptiveRow {
+                        ProgressView("Checking offer…").controlSize(.small)
+                    } trailing: {
+                        Button("Stop waiting") { mode.cancelMarketRefresh() }.controlSize(.small).fixedSize()
+                    }
+                } else if mode.marketNeedsTor && settings.antseedTorUnavailable {
+                    InlineStartTorBanner(message: "Start Tor in Cloak to check this offer.", settings: settings)
+                } else if mode.marketFailure != nil || mode.market == nil {
+                    AntseedAdaptiveRow {
+                        Text(verbatim: mode.marketNeedsTor ? "Ready to check this offer again." : mode.marketFailure?.words ?? "Offer not checked yet.")
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } trailing: {
+                        Button("Check now", action: refreshMarket).controlSize(.small).fixedSize()
+                    }
+                } else if let market = mode.market, let offer = market.offerings.first(where: { $0.key == pending && $0.chat }) {
+                    AntseedAdaptiveRow {
+                        AntseedSnapshotTime(market: market, failed: false).font(.caption).foregroundStyle(.secondary)
+                    } trailing: {
+                        Button("Check now", action: refreshMarket).controlSize(.small).fixedSize()
+                    }
                     review(offer)
                 } else {
                     Text("This chat route is no longer listed. Choose another offer in Network.").fixedSize(horizontal: false, vertical: true)
@@ -54,13 +59,18 @@ struct AntseedUseSection: View {
             Text(verbatim: offer.marketTitle).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(offer.marketTitle)
             Text(verbatim: offer.sellerRoute).font(.callout).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).help(offer.sellerRoute)
         }
-        AntseedCopyable(text: offer.route)
+        let route = offer.peerRoute
+        AntseedCopyable(text: route ?? offer.service)
+        if route == nil {
+            Text("Model only. The seller and price can change.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
         if case .ready = mode.setup {
-            let match = mode.models.first { $0.id == offer.route } ?? mode.models.first { $0.id == offer.service }
+            let match = mode.models.first { $0.id == route } ?? mode.models.first { $0.id == offer.service }
             if running, mode.modelsUnavailable {
                 Text("Refresh the buyer’s models in Try to check this route.").fixedSize(horizontal: false, vertical: true)
             } else if running, let match {
-                if match.id != offer.route {
+                if let route, match.id != route {
                     Text("The buyer lists this model without a fixed provider. The seller and price can change.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -113,7 +123,7 @@ struct AntseedUseSection: View {
                     Text(verbatim: label(chosen)).font(.callout).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                     Text(verbatim: chosen.id).font(.caption.monospaced()).textSelection(.enabled)
                         .environment(\.layoutDirection, .leftToRight).fixedSize(horizontal: false, vertical: true)
-                    Text("Ask sends the prompt to Antseed and may spend credits.")
+                    Text("Ask sends the prompt to Antseed and may spend credits. Prices can change.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 TextField("Prompt", text: $prompt, prompt: Text("Say hello in five words"), axis: .vertical).lineLimit(2...6).disabled(asking)

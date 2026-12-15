@@ -313,9 +313,9 @@ public final class AntseedMode {
     }
 
     private func readSeller() async {
-        let child = procs[.seller]
+        let child = procs[.seller], owner = wallet
         let status = try? await read(["seller", "status", "--json"], as: AntseedSellerStatus.self)
-        guard !Task.isCancelled, seller != .stopping, child == procs[.seller], parts.allowsServing() else { return }
+        guard !Task.isCancelled, seller != .stopping, child == procs[.seller], wallet == owner, parts.allowsServing() else { return }
         sellerStatus = status
         if status?.health?.running == true { seller = child != nil ? .on : .outside }
         else if seller == .outside { seller = .off }
@@ -325,6 +325,7 @@ public final class AntseedMode {
     }
 
     public func cancelMarketRefresh() {
+        if loadingMarket { marketFailure = AntseedFailure("Offer check cancelled") }
         marketTask?.cancel(); marketTask = nil; marketRequest = nil; loadingMarket = false
     }
 
@@ -339,14 +340,20 @@ public final class AntseedMode {
         marketRequest = request; loadingMarket = true; marketNeedsTor = false
         let task = Task {
             defer {
-                if marketRequest == request { loadingMarket = false; marketRequest = nil; marketTask = nil }
+                if marketRequest == request {
+                    if Task.isCancelled { cancelMarketRefresh() }
+                    else { loadingMarket = false; marketRequest = nil; marketTask = nil }
+                }
             }
             do throws(AntseedFailure) {
                 let response = try await parts.fetchMarket()
                 guard !Task.isCancelled, marketRequest == request, parts.allowsCloud() else { return }
-                if let market, response.updatedAt < market.updatedAt {
+                let validTime = Antseed.saneEpochDate(ms: response.updatedAt) != nil
+                if !validTime {
+                    marketFailure = AntseedFailure("Antscan returned an invalid snapshot time")
+                } else if let market, response.updatedAt < market.updatedAt {
                     marketFailure = AntseedFailure("Antscan returned an older snapshot")
-                } else if response.status != "live" || response.updatedAt <= 0 {
+                } else if response.status != "live" {
                     if market == nil { market = response }
                     marketFailure = AntseedFailure("Antscan could not confirm current offers")
                 } else {

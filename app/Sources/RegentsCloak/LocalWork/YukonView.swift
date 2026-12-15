@@ -32,13 +32,6 @@ struct YukonView: View {
     private var online: Bool { policy.isOnline }
     private var agentName: String { Self.agentNames[settings.yukonRunnerConfig.agentCLI] ?? "Unknown agent" }
 
-    private var privateTermsList: [String] {
-        settings.doorPrivateTerms
-            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == "\r" || $0 == ";" })
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 2 }
-    }
-
     private var observedAttribution: YukonObservedAttribution {
         let matched = door.requests.filter { req in
             req.senderName?.caseInsensitiveCompare(agentName) == .orderedSame
@@ -80,6 +73,7 @@ struct YukonView: View {
             .onChange(of: clock.date) { _, now in store.clearExpiredRetry(at: now) }
         }
         .onChange(of: policy, initial: true) { _, new in store.connect(new) }
+        .onChange(of: YukonDraftPrivacy(settings)) { store.cancelDraft() }
         .onDisappear { store.disconnect() }
     }
 
@@ -153,6 +147,9 @@ struct YukonView: View {
                         YukonLine(text: "\(store.cacheNeedsSave ? "Fetched" : "Saved") \(validTimestamp(date)?.formatted() ?? "Time unknown")", secondary: true, digits: true)
                         if !online || now.timeIntervalSince(date) > 300 { StatusPill("May be stale", .attention).fixedSize() }
                     }
+                    if results {
+                        YukonLine(text: "Catalog · \(store.cache.catalogDate.flatMap(validTimestamp)?.formatted() ?? "Time unknown")", secondary: true, digits: true)
+                    }
                     if let until = store.retryAfter, until > now {
                         StatusPill("Retry after \(until.formatted(date: .omitted, time: .standard))", .attention).fixedSize()
                     }
@@ -209,7 +206,7 @@ struct YukonView: View {
         YukonLine(text: track.requirements)
         YukonLine(text: track.deadline.map { "Deadline · \($0.formatted())" } ?? "Deadline unknown", secondary: track.deadline == nil, digits: true)
         ForEach(Array(track.summaryLines.enumerated()), id: \.offset) { _, line in YukonLine(text: line, digits: true) }
-        if let history = store.trackState.history {
+        if store.evaluationIssue == nil, let history = store.trackState.history {
             frontierChart(for: track, history: history)
         }
         TMFlowLayout(spacing: 8) {
@@ -333,7 +330,7 @@ struct YukonView: View {
                 store: store,
                 track: track,
                 attribution: observedAttribution,
-                privateTerms: privateTermsList,
+                settings: settings,
                 chatAvailable: chatAvailable,
                 openDraft: openDraft
             )
@@ -349,6 +346,9 @@ struct YukonView: View {
     }
 
     @ViewBuilder private var submissions: some View {
+        Section {
+            YukonLine(text: "Review only. Publishing is unavailable. Each exact submission needs separate owner approval. If the outcome is unknown, check history and do not resubmit.")
+        }
         selection
         if let track = store.cache.selected {
             let state = store.trackState
@@ -375,7 +375,7 @@ struct YukonView: View {
             if let history = state.history {
                 let board = store.leaderboardStatus
                 Section("Frontier & track leaderboard") {
-                    frontierChart(for: track, history: history)
+                    if store.evaluationIssue == nil { frontierChart(for: track, history: history) }
                     if let reason = board.reason {
                         YukonLine(text: reason)
                     } else {
@@ -404,7 +404,7 @@ struct YukonView: View {
                                 Task { @MainActor in
                                     await copyOrDraftYukonExport(
                                         store: store, kind: .submissionNote, track: track, receipt: row,
-                                        attribution: observedAttribution, privateTerms: privateTermsList
+                                        attribution: observedAttribution, settings: settings
                                     )
                                 }
                             }

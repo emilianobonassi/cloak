@@ -130,6 +130,7 @@ public final class YukonStore {
     public var page = Page.challenges {
         didSet {
             guard page != oldValue else { return }
+            cancelDraft()
             confirmingClear = false
             if case .catalog = activeOp, oldValue == .challenges {
                 cancel(notice: "Challenge read stopped when switching sections.")
@@ -156,6 +157,7 @@ public final class YukonStore {
     private var pendingReceipts: [UUID: YukonPinnedReceipt] = [:]
     private var task: Task<Void, Never>?
     private var opToken: UInt64 = 0
+    @ObservationIgnored private var draftToken: UInt64 = 0
     private var restored = false
     private var transport = TransportPolicy(visible: false, securityProfile: "localOnly", offline: true, viaTor: true, torProxy: nil)
     private let directory: URL
@@ -200,10 +202,18 @@ public final class YukonStore {
         return row != saved
     }
 
+    public var evaluationIssue: String? {
+        guard let track = cache.selected, let history = trackState.history else { return nil }
+        guard selectedInCatalog, UUID(uuidString: String(track.evalKey.prefix { $0 != ":" })) != nil else {
+            return "Current evaluation unknown. Results are unranked. Refresh challenges first."
+        }
+        return history.leaderboard.evalKey == track.evalKey ? nil : "Track evaluation changed. Refresh results to update rankings."
+    }
+
     public var leaderboardStatus: (leaders: [YukonReceipt], reason: String?) {
-        guard let track = cache.selected, let history = trackState.history else { return ([], nil) }
+        guard let history = trackState.history else { return ([], nil) }
         let board = history.leaderboard
-        if board.evalKey != track.evalKey { return ([], "Track evaluation changed. Refresh results to update rankings.") }
+        if let evaluationIssue { return ([], evaluationIssue) }
         if let reason = board.unrankedReason { return ([], reason) }
         let byID = Dictionary(history.submissions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return (board.leaderIds.compactMap { byID[$0] }, nil)
@@ -258,6 +268,7 @@ public final class YukonStore {
     }
 
     public func connect(_ policy: TransportPolicy) {
+        if transport.visible != policy.visible { cancelDraft() }
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { transport = policy; return }
         #endif
@@ -329,6 +340,7 @@ public final class YukonStore {
         confirmingClear = false
         if !stoppedOp { notice = nil }
         if changingTrack {
+            cancelDraft()
             resultQuery = ""
             if track.labinius, let existing = cache.byTrack[track.id], !existing.candidates.allSatisfy({ $0.matches(arm: track.isArmPilot) }) {
                 cache.byTrack[track.id]?.candidates = []
@@ -445,6 +457,8 @@ public final class YukonStore {
         persistCache()
     }
 
+    public func cancelDraft() { draftToken &+= 1 }
+
     public func buildScrubbedExport(
         kind: YukonExportKind,
         track: YukonTrack,
@@ -453,6 +467,8 @@ public final class YukonStore {
         attribution: YukonObservedAttribution = .empty,
         privateTerms: [String] = []
     ) async -> (text: String, scrubbedCount: Int)? {
+        cancelDraft()
+        let token = draftToken
         var lines: [String] = [
             "## Yukon \(kind.rawValue) — \(track.title)",
             "- Benchmark: `\(track.name)` (`\(track.id.uuidString.lowercased())`)",
@@ -488,12 +504,14 @@ public final class YukonStore {
         let raw = lines.joined(separator: "\n")
         do {
             let reply = try await invokePreflight(raw, privateTerms)
+            if token != draftToken || Task.isCancelled { return nil }
             guard let clean = reply.scrubbedNotes else {
                 notice = "Privacy Shield couldn’t scrub this draft. Retry before copying or sending."
                 return nil
             }
             return (clean, reply.scrubbedCount)
         } catch {
+            if token != draftToken || Task.isCancelled { return nil }
             notice = "Privacy Shield couldn’t scrub this draft. Retry before copying or sending."
             return nil
         }
@@ -504,22 +522,23 @@ public final class YukonStore {
         return String(scalars.trimmingCharacters(in: .whitespaces).prefix(limit))
     }
 
+    public static let commandWarning = "Review only. Running this can start a background agent after local checks. Trace capture may be on. Isolation, spending limits and owner approval are unverified."
+
     public func buildGuardedAgentCommand(
         config: YukonRunnerConfig, track: YukonTrack, doorPort: UInt16 = 8742, apiKey: String = "<cloak-app-key>"
     ) -> String {
         let campaign = cache.campaign
         let title = Self.safeComment(track.title)
         let cap = ArcUSDC.parseUSD(campaign.budgetCapUSD)?.formattedUSD ?? "unset"
-        let fleet = Self.safeComment(config.fleetID, limit: 64)
         var tuned = config
         tuned.benchmark = Self.safeComment(track.name)
-        tuned.fleetID = fleet
+        tuned.fleetID = "" // Fleet sharing is unavailable. Keep the saved ID out of the prompt.
         let base = YukonRunner.launchCommand(config: tuned, doorPort: doorPort, apiKey: apiKey)
         let header = [
-            "# Copy-only guarded Cloak Incognito research command (never auto-run by Cloak)",
+            "# \(Self.commandWarning)",
             "# Track: \(title) (\(track.id.uuidString.lowercased()))",
-            "# Campaign envelope: cap=\(cap) · funding=\(campaign.fundingRail.rawValue) · stealth_cloud=\(campaign.stealthPrivateCloudOnly ? "on" : "off") · local_hybrid=\(campaign.localHybridTriage ? "on" : "off")",
-            "# Regents: keyfleet=\(campaign.syncKeyfleet ? (fleet.isEmpty ? "set-fleet-id" : fleet) : "off") · techtree=\(campaign.logTechtree ? "on" : "off") · patchbay=\(campaign.usePatchbayFixes ? "on" : "off") · human_approval=required · trace_capture=off",
+            "# Plan only: cap=\(cap) · funding=\(campaign.fundingRail.rawValue) · stealth_cloud=\(campaign.stealthPrivateCloudOnly ? "on" : "off") · local_hybrid=\(campaign.localHybridTriage ? "on" : "off")",
+            "# Preferences only (fleet sharing unavailable): keyfleet=\(campaign.syncKeyfleet ? "on" : "off") · techtree=\(campaign.logTechtree ? "on" : "off") · patchbay=\(campaign.usePatchbayFixes ? "on" : "off")",
         ].joined(separator: "\n")
         return "\(header)\n\(base)"
     }
@@ -687,6 +706,7 @@ public final class YukonStore {
                 return
             }
         }
+        cancelDraft()
         cache = YukonCacheFile()
         pendingReceipts = [:]
         cacheNeedsSave = false

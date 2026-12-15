@@ -337,4 +337,31 @@ struct AntseedModeTests {
         await mode.colony.stop()
         #expect(mode.colony.phase == .stopped)
     }
+
+    @Test func marketRefreshAllowsFiveMinuteClockSkewAndRejectsFarFutureTimestamp() async throws {
+        let nowMs = Int(Date.now.timeIntervalSince1970 * 1_000)
+        func decodeMarket(updatedAt: Int) throws -> AntseedMarket {
+            let json = #"{"status":"live","updatedAt":\#(updatedAt),"totals":{"activePeers":1,"activeOfferings":0,"uniqueServices":0,"sellerCount":1},"sellers":[],"offerings":[]}"#
+            return try JSONDecoder().decode(AntseedMarket.self, from: Data(json.utf8))
+        }
+        let skewedMarket = try decodeMarket(updatedAt: nowMs + 60_000)
+        let farFutureMarket = try decodeMarket(updatedAt: nowMs + 600_000)
+
+        let stub = Stub()
+        var parts = stub.parts
+        parts.fetchMarket = { skewedMarket }
+        let mode = AntseedMode(parts: parts)
+        await mode.tick()
+        await mode.refreshMarket()
+        #expect(mode.market?.updatedAt == skewedMarket.updatedAt)
+        #expect(mode.marketFailure == nil)
+
+        var badParts = stub.parts
+        badParts.fetchMarket = { farFutureMarket }
+        let badMode = AntseedMode(parts: badParts)
+        await badMode.tick()
+        await badMode.refreshMarket()
+        #expect(badMode.market == nil)
+        #expect(badMode.marketFailure?.words == "Antscan returned an invalid snapshot time")
+    }
 }

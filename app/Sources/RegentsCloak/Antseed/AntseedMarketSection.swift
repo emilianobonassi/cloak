@@ -3,7 +3,7 @@ import SwiftUI
 
 private typealias Offer = AntseedMarket.Offering
 
-/// Price the same job on every peer. Keep per-item offers out of token comparisons.
+/// Price the same job on every peer. Keep other billing units out of token comparisons.
 fileprivate struct Workload: Equatable {
     var input = 100_000
     var output = 10_000
@@ -24,11 +24,14 @@ fileprivate struct Workload: Equatable {
 }
 
 extension AntseedMarket.Offering {
+    var peerRoute: String? {
+        peerId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : route
+    }
     var sellerRoute: String {
         let tail = peerId.trimmingCharacters(in: .whitespacesAndNewlines)
         return tail.isEmpty ? marketSeller : "\(marketSeller) · \(tail.suffix(8))"
     }
-    var chat: Bool { protocols.contains("openai-chat-completions") }
+    var chat: Bool { !service.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && protocols.contains("openai-chat-completions") }
     var marketTitle: String {
         let name = serviceDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !name.isEmpty { return name }
@@ -101,7 +104,11 @@ struct AntseedMarketSection: View {
     var body: some View {
         Section {
             if mode.marketNeedsTor && !mode.loadingMarket {
-                InlineStartTorBanner(message: "Start Tor in Cloak to check Antscan offers.", settings: settings)
+                if settings.antseedTorUnavailable {
+                    InlineStartTorBanner(message: "Start Tor in Cloak to check Antscan offers.", settings: settings)
+                } else {
+                    Text("Refresh to check Antscan offers again.").foregroundStyle(.secondary)
+                }
             } else if let failure = mode.marketFailure, !mode.loadingMarket {
                 AntseedFailureRow(failure: failure, retry: refresh)
             }
@@ -149,7 +156,7 @@ struct AntseedMarketSection: View {
 
     private func summary(_ market: AntseedMarket) -> some View {
         let offers = market.offerings
-        let date = Antseed.saneEpochDate(ms: market.updatedAt)
+        let freshness = AntseedSnapshotTime(market: market, failed: mode.marketFailure != nil)
         let free = offers.filter(\.free).count
         let spare = offers.filter(\.spare).count
         return VStack(alignment: .leading, spacing: 10) {
@@ -169,8 +176,8 @@ struct AntseedMarketSection: View {
             }
             let spareText = Text(verbatim: "\(spare.formatted()) with spare capacity").monospacedDigit()
             ViewThatFits(in: .horizontal) {
-                HStack { spareText; Spacer(); freshness(date) }
-                VStack(alignment: .leading, spacing: 4) { spareText.fixedSize(horizontal: false, vertical: true); freshness(date) }
+                HStack { spareText; Spacer(); freshness }
+                VStack(alignment: .leading, spacing: 4) { spareText.fixedSize(horizontal: false, vertical: true); freshness }
             }.font(.caption).foregroundStyle(.secondary)
             if offers.count < market.totals.activeOfferings {
                 let total = market.totals.activeOfferings
@@ -187,22 +194,6 @@ struct AntseedMarketSection: View {
                 Capsule().fill(tint).frame(width: area.size.width * clamped)
             }
         }.frame(height: 5).accessibilityHidden(true)
-    }
-
-    private func freshness(_ date: Date?) -> some View {
-        TimelineView(.periodic(from: .now, by: 60)) { tick in
-            let stale = mode.marketFailure != nil || date == nil || (date.map { tick.date.timeIntervalSince($0) >= 600 } ?? true)
-            TMFlowLayout(spacing: 4) {
-                HStack(spacing: 4) {
-                    Image(systemName: "clock")
-                    if let date {
-                        Text(stale ? "Last known" : "Snapshot").fixedSize(horizontal: false, vertical: true)
-                        Text(date, format: .dateTime.month().day().hour().minute()).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                    } else { Text("Time unknown").fixedSize(horizontal: false, vertical: true) }
-                }
-                if stale { StatusPill("Stale", .attention) }
-            }
-        }
     }
 
     private func metric(_ label: String, _ value: Int, _ icon: String, _ tint: Color) -> some View {
@@ -242,7 +233,7 @@ struct AntseedMarketSection: View {
                     Text("Enter nonnegative token counts with at least one token.")
                         .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
-                Text("Estimates use the advertised rates before fees. Missing cache rates use the regular input rate. Per-item services are priced separately.")
+                Text("Estimates use the advertised rates before fees. Missing cache rates use the regular input rate. Services billed in other units are priced separately.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } label: {
@@ -459,7 +450,7 @@ struct AntseedMarketSection: View {
 
     @ViewBuilder private func price(_ offer: Offer) -> some View {
         if offer.free { StatusPill("Free", .ready) }
-        else if offer.hasPricedUnits { StatusPill("Per item", .off) }
+        else if offer.hasPricedUnits { StatusPill("Unit pricing", .off) }
         else if let cost = browser.load.cost(offer) { Text(verbatim: AntseedFormat.usd(cost)).monospacedDigit().fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.75).fixedSize() }
         else { Text("—").accessibilityLabel("No estimate") }
     }
@@ -598,11 +589,17 @@ struct AntseedMarketSection: View {
                     }
                 }
             }
-            Text(verbatim: offer.route).font(.caption.monospaced()).textSelection(.enabled)
+            let route = offer.peerRoute
+            if route == nil {
+                Text("Model only. The seller and price can change.").foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(verbatim: route ?? offer.service).font(.caption.monospaced()).textSelection(.enabled)
                 .environment(\.layoutDirection, .leftToRight)
                 .fixedSize(horizontal: false, vertical: true)
             TMFlowLayout(spacing: 8) {
-                Button("Copy route") { _ = Clipboard.copy(offer.route) }.fixedSize()
+                Button(route == nil ? "Copy model" : "Copy route") { _ = Clipboard.copy(route ?? offer.service) }
+                    .fixedSize().disabled(offer.service.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if offer.chat {
                     Button(mode.marketFailure == nil ? "Review in Use" : "Refresh offers") {
                         if mode.marketFailure == nil { choose(offer.key) } else { refresh() }
@@ -610,5 +607,27 @@ struct AntseedMarketSection: View {
                 }
             }.controlSize(.small)
         }.font(.callout).padding(.leading, 18).padding(.bottom, 4)
+    }
+}
+
+struct AntseedSnapshotTime: View {
+    let market: AntseedMarket
+    let failed: Bool
+
+    var body: some View {
+        let date = Antseed.saneEpochDate(ms: market.updatedAt)
+        TimelineView(.periodic(from: .now, by: 60)) { tick in
+            let stale = failed || (date.map { tick.date.timeIntervalSince($0) >= 600 } ?? true)
+            TMFlowLayout(spacing: 4) {
+                HStack(spacing: 4) {
+                    Image(systemName: "clock")
+                    if let date {
+                        Text(stale ? "Last known" : "Snapshot").fixedSize(horizontal: false, vertical: true)
+                        Text(date, format: .dateTime.month().day().hour().minute()).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                    } else { Text("Time unknown").fixedSize(horizontal: false, vertical: true) }
+                }
+                if stale { StatusPill("Stale", .attention) }
+            }
+        }
     }
 }

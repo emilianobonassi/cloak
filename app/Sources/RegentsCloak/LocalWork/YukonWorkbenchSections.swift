@@ -60,7 +60,7 @@ struct YukonExperimentLedgerSection: View {
     @Bindable var store: YukonStore
     let track: YukonTrack
     let attribution: YukonObservedAttribution
-    let privateTerms: [String]
+    let settings: AppSettings
     let chatAvailable: Bool
     let openDraft: (String) -> Void
     private enum LedgerFilter: String, CaseIterable {
@@ -99,7 +99,7 @@ struct YukonExperimentLedgerSection: View {
                 AdaptiveSegmentedPicker(title: "Show", selection: $filter) { ForEach(LedgerFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
             } trailing: {
                 Button("Copy Track Brief") {
-                    Task { @MainActor in await copyOrDraftYukonExport(store: store, kind: .trackBrief, track: track, attribution: attribution, privateTerms: privateTerms) }
+                    Task { @MainActor in await copyOrDraftYukonExport(store: store, kind: .trackBrief, track: track, attribution: attribution, settings: settings) }
                 }.controlSize(.small).fixedSize()
             }.onChange(of: filter) { _, _ in experimentLimit = 20 }
             Picker("Lens", selection: $lens) { ForEach(YukonLens.allCases) { Text($0.title).tag($0) } }
@@ -146,7 +146,7 @@ struct YukonExperimentLedgerSection: View {
                             Task { @MainActor in
                                 await copyOrDraftYukonExport(
                                     store: store, kind: .discussionDraft, track: track, experiment: exp,
-                                    attribution: attribution, privateTerms: privateTerms, openDraft: toChat ? openDraft : nil
+                                    attribution: attribution, settings: settings, openDraft: toChat ? openDraft : nil
                                 )
                             }
                         },
@@ -309,9 +309,9 @@ struct YukonCrossCloakStackSection: View {
                     actionTitle: "Private Funds", toggleTitle: nil, isOn: nil, onOpen: { AppDelegate.current?.showShieldedWallet() }
                 )
                 YukonStackCard(
-                    symbol: "point.3.connected.trianglepath.dotted", title: "Regents Research Hub", status: campaign.syncKeyfleet ? "Keyfleet on" : "Local only",
-                    tone: campaign.syncKeyfleet ? .working : .off,
-                    detail: "Coordinate Keyfleet dead-ends, Techtree experiment graphs, Patchbay known fixes, and SIWA grants.",
+                    symbol: "point.3.connected.trianglepath.dotted", title: "Regents Research Hub", status: "Local only",
+                    tone: .off,
+                    detail: "Sync Keyfleet saves a preference only. Fleet sharing is unavailable. Copied commands omit your fleet ID.",
                     actionTitle: "Open Regents", toggleTitle: "Sync Keyfleet",
                     isOn: planBinding(\.syncKeyfleet), onOpen: { AppDelegate.current?.showMain(sphere: .regents) }
                 )
@@ -325,12 +325,14 @@ struct YukonCrossCloakStackSection: View {
                 }.fixedSize()
             }
             if let track {
+                Text(verbatim: YukonStore.commandWarning).font(.callout)
                 TMFlowLayout(spacing: 8) {
-                    Button("Copy guarded agent command") {
+                    Button("Copy command for review") {
                         let cmd = store.buildGuardedAgentCommand(config: settings.yukonRunnerConfig, track: track, doorPort: settings.doorPort)
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(cmd, forType: .string)
-                        store.notice = "Copied guarded Cloak Incognito command. Review before running in your terminal; Cloak never invokes the Yukon CLI."
+                        store.notice = NSPasteboard.general.setString(cmd, forType: .string)
+                            ? "Command copied for review. Nothing was run."
+                            : "Couldn’t copy the command."
                     }
                     Button("Open Connected Apps") { AppDelegate.current?.showAgents() }
                 }
@@ -407,22 +409,39 @@ private func yukonKV(_ label: String, _ value: String) -> some View {
     }.padding(.vertical, 1)
 }
 
+struct YukonDraftPrivacy: Equatable {
+    let projectID: UUID?
+    let terms: [String]
+
+    @MainActor init(_ settings: AppSettings) {
+        projectID = settings.activeProjectProfileID
+        terms = ProjectProfileResolver.mergedPrivateTermsRaw(active: settings.activeProjectProfile, globalTermsRaw: settings.doorPrivateTerms)
+            .split { $0 == "," || $0 == "\n" || $0 == "\r" || $0 == ";" }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+    }
+}
+
 @MainActor
 func copyOrDraftYukonExport(
     store: YukonStore, kind: YukonExportKind, track: YukonTrack,
     experiment: YukonExperiment? = nil, receipt: YukonReceipt? = nil,
-    attribution: YukonObservedAttribution, privateTerms: [String],
+    attribution: YukonObservedAttribution, settings: AppSettings,
     openDraft: ((String) -> Void)? = nil
 ) async {
+    let privacy = YukonDraftPrivacy(settings)
     guard let out = await store.buildScrubbedExport(
         kind: kind, track: track, experiment: experiment, receipt: receipt,
-        attribution: attribution, privateTerms: privateTerms
-    ) else { return }
+        attribution: attribution, privateTerms: privacy.terms
+    ), privacy == YukonDraftPrivacy(settings) else { return }
     if let openDraft {
         openDraft(out.text)
     } else {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(out.text, forType: .string)
+        if !NSPasteboard.general.setString(out.text, forType: .string) {
+            store.notice = "Couldn’t copy the draft. Try again."
+            return
+        }
         let name = kind.rawValue.lowercased()
         store.notice = out.scrubbedCount > 0
             ? "Copied scrubbed \(name) (\(out.scrubbedCount) sensitive item\(out.scrubbedCount == 1 ? "" : "s") masked)."
