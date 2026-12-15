@@ -254,7 +254,6 @@ pub async fn pearl_action(
             let _ = crate::update_cfg_and_emit(&app, &rt, |cfg| {
                 cfg.pearl_residency = profile.residency;
                 cfg.pearl_custom_base_url = profile.custom_base_url.clone();
-                cfg.pearl_store_prompts = profile.store_prompts;
                 cfg.pearl_tor = profile.via_tor;
                 if let Some(ref mid) = profile.selected_model_id
                     && !mid.trim().is_empty()

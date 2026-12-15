@@ -816,7 +816,7 @@ impl CloakRuntime {
             openrouter_require_zdr: cfg.openrouter_require_zdr, openrouter_allowed_hosts: cfg.openrouter_allowed_hosts, openrouter_attribution: cfg.openrouter_attribution,
             engy_require_zdr: cfg.engy_require_zdr, engy_allowed_regions: cfg.engy_allowed_regions, engy_request_toploc: cfg.engy_request_toploc,
             chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, offline_session_enforced: cfg.offline_session_enforced, orbio_tor: cfg.orbio_tor,
-            pearl_residency: cfg.pearl_residency.as_str().into(), pearl_store_prompts: match cfg.pearl_store_prompts {
+            pearl_residency: cfg.pearl_residency.as_str().into(), pearl_store_prompts: match cloak_core::load_pearl_state(&self.data_dir).profile.store_prompts {
                 cloak_core::StorePromptsPosture::UnknownUserDeclared => "unknownUserDeclared".into(),
                 cloak_core::StorePromptsPosture::DeclaredOff => "declaredOff".into(),
                 cloak_core::StorePromptsPosture::DeclaredOn => "declaredOn".into(),
@@ -2487,7 +2487,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             if route == DoorRoute::Malibu { base.push("Apple Silicon pool · weight hashes only (no compute proof)"); }
             if route == DoorRoute::Pearl {
                 base.push(cfg.pearl_residency.label());
-                base.push(cfg.pearl_store_prompts.honesty_label());
+                base.push(cloak_core::load_pearl_state(&rt.data_dir).profile.store_prompts.honesty_label());
             }
             let g = ctx.chips(&base);
             match key {
