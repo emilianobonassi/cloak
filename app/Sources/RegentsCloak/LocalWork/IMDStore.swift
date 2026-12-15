@@ -46,18 +46,19 @@ final class IMDStore {
     private(set) var capabilities: IMDCapabilityMatrix?
     private(set) var watchlist: [IMDWatchEntry] = []
     private(set) var retryAfter: Date?
-    struct ListLimitKey: Hashable, Sendable { let route: IMDRoute; let section: String }
-    private(set) var listLimits: [ListLimitKey: Int] = [:]
     private(set) var draftCheck: IMDDraftCheckReply?
     private(set) var draftError: String?
     private(set) var watchError: String?
     private(set) var loading = false
     private(set) var walletStatus: IMDLocalWalletStatus?
+    private(set) var walletLoadError: String?
     private(set) var onChainStatus: IMDOnChainWalletStatus?
     private(set) var journalPolicy: IMDTokenSpendPolicy?
+    private(set) var journalLoadError: String?
     private(set) var orders: [IMDOrderStatusSummary] = []
     private(set) var proposals: [IMDRequestProposal] = []
     private(set) var hasUncertainOrders = false
+    private(set) var walletSeatOwnership: [String: IMDWalletSeatOwnership] = [:]
     private(set) var preflight: IMDRemotePreflightResult?
     private(set) var preparedQuote: IMDPreparedQuote?
     var activeProposalID: String?
@@ -67,8 +68,14 @@ final class IMDStore {
     private(set) var walletBusy = false
     private(set) var walletError: String?
     private(set) var walletNotice: String?
+    private(set) var watchNotice: String?
 
+    private let isBreakUIFixture: Bool
     private var connection: IMDConnection = .hidden
+
+    init(breakUIFixture: Bool = false) {
+        self.isBreakUIFixture = breakUIFixture
+    }
     private var policy: PolicyContext?
     private var activeTask: Task<Void, Never>?
     private var activeRequestID: String?
@@ -76,6 +83,8 @@ final class IMDStore {
     private var capabilitiesGen: UInt64 = 0
     private var watchlistGen: UInt64 = 0
     private var journalGen: UInt64 = 0
+    private var walletActionGen: UInt64 = 0
+    private var paidActionGen: UInt64 = 0
     private var watchlistTask: Task<Void, Never>?
     private var lastCompletedPath: [IMDRoute] = [.workers]
 
@@ -94,20 +103,107 @@ final class IMDStore {
 
     func canRead(at now: Date) -> Bool { available && (retryAfter ?? .distantPast) <= now }
     func canInspect(at now: Date) -> Bool { canRead(at: now) && protocolFailure == nil }
-    func limit(for route: IMDRoute, section: String = "") -> Int { listLimits[ListLimitKey(route: route, section: section)] ?? 25 }
-    func setLimit(_ value: Int, for route: IMDRoute, section: String = "") { listLimits[ListLimitKey(route: route, section: section)] = max(25, value) }
 
-    func clearDraftCheck() {
+    func clearDraftCheck(preserveActiveProposal: Bool = false) {
         draftCheckGen &+= 1
         draftCheck = nil
         draftError = nil
         preflight = nil
         preparedQuote = nil
         paidError = nil
+        if !preserveActiveProposal { activeProposalID = nil }
     }
 
     var pendingProposals: [IMDRequestProposal] { proposals.filter(\.isPending) }
     var uncertainOrders: [IMDOrderStatusSummary] { orders.filter(\.isUncertain) }
+    var watchedWallets: [IMDWatchEntry] { watchlist.filter { $0.kind == "wallet" } }
+    var watchedSeats: [IMDWatchEntry] { watchlist.filter { $0.kind == "seat" } }
+
+    var watchPortfolioState: IMDWatchPortfolioState {
+        let w = watchedWallets.count, s = watchedSeats.count
+        switch (w, s) {
+        case (0, 0): return .empty
+        case (_, 0): return .walletsOnly(w)
+        case (0, _): return .seatsOnly(s)
+        default: return .both(wallets: w, seats: s)
+        }
+    }
+
+    var hasConfiguredSpendPolicy: Bool {
+        guard let pol = journalPolicy else { return false }
+        return !pol.allowedRecipients.isEmpty && !pol.rules.isEmpty
+    }
+
+    var localWalletSeatOwnership: IMDWalletSeatOwnership {
+        guard let addr = walletStatus?.address?.lowercased() else { return .unchecked }
+        return walletSeatOwnership[addr] ?? .unchecked
+    }
+
+    var localAccountReadiness: IMDLocalAccountReadiness {
+        if let err = walletLoadError ?? journalLoadError { return .corrupted(err) }
+        guard walletStatus?.configured == true else { return .notCreated }
+        if hasUncertainOrders { return .lockedByUncertainOrders(uncertainOrders.count) }
+        if !hasConfiguredSpendPolicy { return .needsSpendPolicy }
+        guard let oc = onChainStatus else { return .createdUnchecked }
+        if oc.payerKind.lowercased().contains("unsupported") || oc.payerKind.lowercased().contains("contract") {
+            return .contractUnsupported
+        }
+        if oc.unlimitedAllowanceDetected { return .unlimitedPermit2 }
+        let missingIMD = imdCompareAtomic(oc.tokenBalanceAtomic, "0") != .orderedDescending
+        let missingGas = !oc.hasMinimumGas
+        if missingIMD || missingGas {
+            return .needsFunding(missingIMD: missingIMD, missingGas: missingGas)
+        }
+        if imdCompareAtomic(oc.permit2AllowanceAtomic, "0") != .orderedDescending {
+            return .needsPermit2
+        }
+        return .ready
+    }
+
+    func seatOwnership(forWallet address: String) -> IMDWalletSeatOwnership {
+        walletSeatOwnership[address.lowercased()] ?? .unchecked
+    }
+
+    func isWatched(_ target: IMDRoute) -> Bool {
+        switch target {
+        case .wallet(let addr):
+            watchlist.contains { $0.kind == "wallet" && $0.value.caseInsensitiveCompare(addr) == .orderedSame }
+        case .worker(let id):
+            watchlist.contains { $0.kind == "seat" && $0.value == String(id) }
+        default:
+            false
+        }
+    }
+
+    func toggleWatch(_ target: IMDRoute, label: String? = nil) {
+        switch target {
+        case .wallet(let addr):
+            if let existing = watchlist.first(where: {
+                $0.kind == "wallet" && $0.value.caseInsensitiveCompare(addr) == .orderedSame
+            }) {
+                removeWatchTarget(existing)
+            } else {
+                addWatchTarget(addr, label: label)
+            }
+        case .worker(let id):
+            if let existing = watchlist.first(where: { $0.kind == "seat" && $0.value == String(id) }) {
+                removeWatchTarget(existing)
+            } else {
+                addWatchTarget("#\(id)", label: label)
+            }
+        default:
+            break
+        }
+    }
+
+    private func recordSeatOwnershipIfWallet(route: IMDRoute, page: IMDPageView) {
+        guard case .wallet(let addr) = route else { return }
+        let seats = page.sections.flatMap(\.rows).compactMap { row -> UInt64? in
+            if case .worker(let id) = row.target { return id }
+            return nil
+        }
+        walletSeatOwnership[addr.lowercased()] = seats.isEmpty ? .noneOwned : .ownsSeats(seats)
+    }
 
     private func inspectReq(_ p: PolicyContext, route: IMDRoute? = nil, requestId: String? = nil) -> InspectReq {
         InspectReq(
@@ -148,15 +244,23 @@ final class IMDStore {
     }
 
     func connect(_ next: IMDConnection, policy nextPolicy: PolicyContext) {
+        if isBreakUIFixture {
+            connection = next
+            return
+        }
         let prevPolicy = policy
         let changed = connection != next || prevPolicy != nextPolicy
         let postureChanged = !next.canRead
             || prevPolicy?.securityProfile != nextPolicy.securityProfile
             || prevPolicy?.offline != nextPolicy.offline
             || prevPolicy?.viaTor != nextPolicy.viaTor
+            || prevPolicy?.torProxy != nextPolicy.torProxy
+            || prevPolicy?.dataDir != nextPolicy.dataDir
         connection = next
         policy = nextPolicy
         if postureChanged {
+            walletActionGen &+= 1
+            paidActionGen &+= 1
             preparedQuote = nil
             preflight = nil
         }
@@ -189,7 +293,6 @@ final class IMDStore {
             }
             section = next.section
         }
-        listLimits = listLimits.filter { $0.key.route != next }
         snapshots = snapshots.filter {
             $0.key == .workers || $0.key == .activity || path.contains($0.key)
         }
@@ -209,12 +312,15 @@ final class IMDStore {
 
     func cancel() {
         guard activeTask != nil else { return }
+        let cancelledRoute = route
         abortPending(markInterruptedRefresh: false)
-        failures[route] = "Refresh cancelled."
+        if route == cancelledRoute && snapshots[cancelledRoute] == nil {
+            failures[cancelledRoute] = "Refresh cancelled."
+        }
     }
 
     func refresh() {
-        guard let policy, !loading, canRead(at: .now) else { return }
+        guard !isBreakUIFixture, let policy, !loading, canRead(at: .now) else { return }
         retryAfter = nil
         let target = route
         let prevSummary = snapshots[target]?.summary
@@ -241,6 +347,7 @@ final class IMDStore {
                 capabilities = reply.capabilities
                 let previous = reply.previousSummary ?? (prevSummary == reply.summary ? nil : prevSummary)
                 snapshots[target] = makeSnapshot(reply, previous: previous, fromCache: reply.fromCache)
+                recordSeatOwnershipIfWallet(route: target, page: reply.page)
                 failures[target] = nil
                 if route == target { lastCompletedPath = path }
             } catch let err as CloakFFIError {
@@ -264,24 +371,40 @@ final class IMDStore {
     }
 
     func addWatchTarget(_ input: String, label: String? = nil) {
-        guard let policy else { return }
+        guard !isBreakUIFixture, let policy else { return }
+        let parsedCount = imdParseWatchBatch(input)?.count ?? 0
         struct Req: Encodable, Sendable {
             let dataDir, input: String
             let label: String?
         }
-        updateWatchlist("imd.watch_add", params: Req(dataDir: policy.dataDir, input: input, label: label))
+        updateWatchlist(
+            "imd.watch_add",
+            params: Req(dataDir: policy.dataDir, input: input, label: label),
+            successNotice: parsedCount > 1
+                ? "Saved \(imdCount(parsedCount, "watched target")) (zero private keys)."
+                : "Saved to public watchlist (zero private keys)."
+        )
     }
 
     func removeWatchTarget(_ entry: IMDWatchEntry) {
-        guard let policy else { return }
+        guard !isBreakUIFixture, let policy else { return }
         struct Req: Encodable, Sendable { let dataDir, kind, value: String }
-        updateWatchlist("imd.watch_remove", params: Req(dataDir: policy.dataDir, kind: entry.kind, value: entry.value))
+        updateWatchlist(
+            "imd.watch_remove",
+            params: Req(dataDir: policy.dataDir, kind: entry.kind, value: entry.value),
+            successNotice: "Removed from watchlist."
+        )
     }
 
-    private func updateWatchlist<P: Encodable & Sendable>(_ op: String, params: P) {
+    private func updateWatchlist<P: Encodable & Sendable>(
+        _ op: String,
+        params: P,
+        successNotice: String? = nil
+    ) {
         watchlistGen &+= 1
         let gen = watchlistGen
         watchError = nil
+        watchNotice = nil
         let prior = watchlistTask
         watchlistTask = Task {
             _ = await prior?.value
@@ -289,6 +412,7 @@ final class IMDStore {
                 let updated: [IMDWatchEntry] = try await CloakFFI.invokeDetached(op, params: params)
                 guard gen == watchlistGen else { return }
                 watchlist = updated
+                watchNotice = successNotice
             } catch let err as CloakFFIError {
                 guard gen == watchlistGen else { return }
                 watchError = err.message
@@ -367,7 +491,7 @@ final class IMDStore {
     }
 
     private func loadPersistedState() {
-        guard let policy else { return }
+        guard !isBreakUIFixture, let policy else { return }
         capabilitiesGen &+= 1
         journalGen &+= 1
         let capGen = capabilitiesGen
@@ -381,16 +505,39 @@ final class IMDStore {
                 if capGen == capabilitiesGen { capabilities = st.capabilities }
                 if watchGen == watchlistGen { watchlist = st.watchlist }
             }
-            if let ws: IMDLocalWalletStatus = try? await CloakFFI.invokeDetached(
+            await refreshLocalCustodyState(dirReq: dirReq, jGen: jGen)
+        }
+    }
+
+    private func refreshLocalCustodyState(
+        dirReq: some Encodable & Sendable,
+        jGen: UInt64
+    ) async {
+        do {
+            let ws: IMDLocalWalletStatus = try await CloakFFI.invokeDetached(
                 "imd.wallet_status", params: dirReq
-            ), jGen == journalGen {
+            )
+            if jGen == journalGen {
                 walletStatus = ws
+                walletLoadError = nil
             }
-            if let j: IMDJournalSnapshot = try? await CloakFFI.invokeDetached(
+        } catch let err as CloakFFIError {
+            if jGen == journalGen { walletLoadError = err.message }
+        } catch {
+            if jGen == journalGen { walletLoadError = error.localizedDescription }
+        }
+        do {
+            let j: IMDJournalSnapshot = try await CloakFFI.invokeDetached(
                 "imd.journal_state", params: dirReq
-            ), jGen == journalGen {
+            )
+            if jGen == journalGen {
+                journalLoadError = nil
                 applyJournal(j)
             }
+        } catch let err as CloakFFIError {
+            if jGen == journalGen { journalLoadError = err.message }
+        } catch {
+            if jGen == journalGen { journalLoadError = error.localizedDescription }
         }
     }
 
@@ -402,47 +549,56 @@ final class IMDStore {
     }
 
     func reloadPaidState() {
-        guard let policy else { return }
+        guard !isBreakUIFixture, let policy else { return }
         journalGen &+= 1
         let jGen = journalGen
         struct DirReq: Encodable, Sendable { let dataDir: String }
         let dirReq = DirReq(dataDir: policy.dataDir)
         Task {
-            if let ws: IMDLocalWalletStatus = try? await CloakFFI.invokeDetached(
-                "imd.wallet_status", params: dirReq
-            ), jGen == journalGen {
-                walletStatus = ws
-            }
-            if let j: IMDJournalSnapshot = try? await CloakFFI.invokeDetached(
-                "imd.journal_state", params: dirReq
-            ), jGen == journalGen {
-                applyJournal(j)
-            }
+            await refreshLocalCustodyState(dirReq: dirReq, jGen: jGen)
         }
     }
 
     func createDedicatedWallet() {
-        guard let policy, !walletBusy else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, !walletBusy else { return }
         walletBusy = true
         walletError = nil
         walletNotice = nil
         struct DirReq: Encodable, Sendable { let dataDir: String }
-        let dirReq = DirReq(dataDir: policy.dataDir)
+        let dirReq = DirReq(dataDir: initialPolicy.dataDir)
         Task {
             defer { walletBusy = false }
             do {
                 let ws: IMDLocalWalletStatus = try await CloakFFI.invokeDetached(
                     "imd.wallet_create", params: dirReq
                 )
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 journalGen &+= 1
+                walletActionGen &+= 1
+                paidActionGen &+= 1
                 walletStatus = ws
-                walletNotice = "Dedicated IMD Ethereum wallet ready. Back it up via Wallet Recovery (.cloakvault)."
+                walletLoadError = nil
+                onChainStatus = nil
+                walletNotice =
+                    "Dedicated IMD Ethereum wallet ready. Back it up via Wallet Recovery (.cloakvault)."
+                reloadPaidState()
             } catch let err as CloakFFIError {
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 walletError = err.message
             } catch {
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 walletError = error.localizedDescription
             }
         }
+    }
+
+    func saveDefaultVerifiedTreasuryPolicy() {
+        saveSpendPolicy(
+            allowedRecipient: imdCanonicalPayTo,
+            perRequestCapAtomic: "5000000000000000000",
+            cumulativeCapAtomic: "25000000000000000000",
+            mainnetOptInRequired: true
+        )
     }
 
     private func fetchOnChainStatus(
@@ -464,17 +620,34 @@ final class IMDStore {
     }
 
     func refreshOnChainWallet(rpcURL: String? = nil) {
-        guard let policy, !walletBusy, available else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, !walletBusy, canRead(at: .now) else {
+            return
+        }
         walletBusy = true
         walletError = nil
         walletNotice = nil
+        walletActionGen &+= 1
+        let gen = walletActionGen
         Task {
             defer { walletBusy = false }
             do {
-                onChainStatus = try await fetchOnChainStatus(policy: policy, rpcURL: rpcURL)
+                let status = try await fetchOnChainStatus(policy: initialPolicy, rpcURL: rpcURL)
+                guard gen == walletActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
+                onChainStatus = status
             } catch let err as CloakFFIError {
+                guard gen == walletActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 walletError = err.message
             } catch {
+                guard gen == walletActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 walletError = error.localizedDescription
             }
         }
@@ -486,7 +659,7 @@ final class IMDStore {
         cumulativeCapAtomic: String,
         mainnetOptInRequired: Bool = true
     ) {
-        guard let policy, !walletBusy else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, !walletBusy else { return }
         walletBusy = true
         walletError = nil
         walletNotice = nil
@@ -501,7 +674,7 @@ final class IMDStore {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let req = Req(
-            dataDir: policy.dataDir, allowedRecipients: recips,
+            dataDir: initialPolicy.dataDir, allowedRecipients: recips,
             perRequestCapAtomic: perRequestCapAtomic, cumulativeCapAtomic: cumulativeCapAtomic,
             mainnetOptInRequired: mainnetOptInRequired
         )
@@ -511,21 +684,28 @@ final class IMDStore {
                 let updated: IMDTokenSpendPolicy = try await CloakFFI.invokeDetached(
                     "imd.policy_set", params: req
                 )
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 journalPolicy = updated
                 walletNotice = "Saved IMD spend caps and recipient allowlist."
             } catch let err as CloakFFIError {
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 walletError = err.message
             } catch {
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 walletError = error.localizedDescription
             }
         }
     }
 
     func approvePermit2(amountAtomic: String, mainnetOptIn: Bool, rpcURL: String? = nil) {
-        guard let initialPolicy = policy, !walletBusy, available else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, !walletBusy, canRead(at: .now) else {
+            return
+        }
         walletBusy = true
         walletError = nil
         walletNotice = nil
+        walletActionGen &+= 1
+        let gen = walletActionGen
         let isRevoke = amountAtomic == "0"
         let reason = isRevoke
             ? "Authenticate to revoke IMD Permit2 allowance on Ethereum."
@@ -540,8 +720,13 @@ final class IMDStore {
             defer { walletBusy = false }
             do {
                 try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
-                guard let livePolicy = self.policy, self.available, livePolicy == initialPolicy else {
-                    walletError = "Connection settings changed during authentication. Review posture and retry."
+                guard gen == walletActionGen,
+                      let livePolicy = self.policy,
+                      self.canRead(at: .now),
+                      livePolicy == initialPolicy
+                else {
+                    walletError =
+                        "Connection settings changed during authentication. Review posture and retry."
                     return
                 }
                 let req = Req(
@@ -556,15 +741,31 @@ final class IMDStore {
                 walletNotice = receipt.isRevoke
                     ? "Permit2 revoke broadcast (\(receipt.txHash.prefix(12))…)."
                     : "Bounded Permit2 approve broadcast (\(receipt.txHash.prefix(12))…)."
-                if let postPolicy = self.policy, self.available,
-                   let refreshed = try? await fetchOnChainStatus(policy: postPolicy, rpcURL: rpcURL) {
+                if gen == walletActionGen,
+                   let postPolicy = self.policy,
+                   postPolicy == initialPolicy,
+                   self.canRead(at: .now),
+                   let refreshed = try? await fetchOnChainStatus(policy: postPolicy, rpcURL: rpcURL),
+                   gen == walletActionGen,
+                   self.policy == initialPolicy,
+                   self.canRead(at: .now)
+                {
                     onChainStatus = refreshed
                 }
             } catch OwnerAuth.Failure.cancelled {
+                guard gen == walletActionGen else { return }
                 walletError = "Touch ID cancelled — Permit2 transaction was not signed."
             } catch let err as CloakFFIError {
+                guard gen == walletActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 walletError = err.message
             } catch {
+                guard gen == walletActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 walletError = error.localizedDescription
             }
         }
@@ -577,12 +778,16 @@ final class IMDStore {
         requestedGoalSteps: UInt32?,
         settings: AppSettings
     ) {
-        guard let policy, let check = draftCheck, check.disclosureScan.passed, !paidBusy, available else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, let check = draftCheck,
+              check.disclosureScan.passed, !paidBusy, canRead(at: .now)
+        else { return }
         paidBusy = true
         paidError = nil
         paidNotice = nil
         preparedQuote = nil
         let gen = draftCheckGen
+        paidActionGen &+= 1
+        let pGen = paidActionGen
         let trimmedURL = publicSourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let project = settings.activeProjectProfile
         let mergedRaw = ProjectProfileResolver.mergedPrivateTermsRaw(
@@ -613,12 +818,17 @@ final class IMDStore {
                         projectName: projectName, projectNotes: projectNotes, folders: folders
                     )
                 }.value
-                guard gen == draftCheckGen else { return }
+                guard gen == draftCheckGen,
+                      pGen == paidActionGen,
+                      let livePolicy = self.policy,
+                      self.canRead(at: .now),
+                      livePolicy == initialPolicy
+                else { return }
                 let req = Req(
-                    dataDir: policy.dataDir, securityProfile: policy.securityProfile,
+                    dataDir: livePolicy.dataDir, securityProfile: livePolicy.securityProfile,
                     outputKind: outputKind, brief: brief, draftCheckToken: check.draftCheckToken,
-                    offlineSessionEnforced: policy.offline, viaTor: policy.viaTor,
-                    allowPurchasedChildJobs: false, torSocksProxy: policy.torProxy,
+                    offlineSessionEnforced: livePolicy.offline, viaTor: livePolicy.viaTor,
+                    allowPurchasedChildJobs: false, torSocksProxy: livePolicy.torProxy,
                     publicSourceUrl: trimmedURL.isEmpty ? nil : trimmedURL,
                     requestedGoalSteps: outputKind == "research_goal" ? requestedGoalSteps : nil,
                     privateTerms: privateTerms, privateCorpus: corpus
@@ -626,13 +836,25 @@ final class IMDStore {
                 let res: IMDRemotePreflightResult = try await CloakFFI.invokeDetached(
                     "imd.preflight", params: req
                 )
-                guard gen == draftCheckGen else { return }
+                guard gen == draftCheckGen,
+                      pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 preflight = res
             } catch let err as CloakFFIError {
-                guard gen == draftCheckGen else { return }
+                guard gen == draftCheckGen,
+                      pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 handlePaidError(err)
             } catch {
-                guard gen == draftCheckGen else { return }
+                guard gen == draftCheckGen,
+                      pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 paidError = error.localizedDescription
             }
         }
@@ -645,12 +867,16 @@ final class IMDStore {
         requestedGoalSteps: UInt32?,
         mainnetOptIn: Bool
     ) {
-        guard let policy, let pre = preflight, pre.blockers.isEmpty, !paidBusy, available else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, let pre = preflight,
+              pre.blockers.isEmpty, !paidBusy, canRead(at: .now)
+        else { return }
         paidBusy = true
         paidError = nil
         paidNotice = nil
         preparedQuote = nil
         let gen = draftCheckGen
+        paidActionGen &+= 1
+        let pGen = paidActionGen
         let trimmedURL = publicSourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
         struct Req: Encodable, Sendable {
             let dataDir, securityProfile, outputKind, brief, normalizedInputHash: String
@@ -659,24 +885,37 @@ final class IMDStore {
             let requestedGoalSteps: UInt32?
         }
         let req = Req(
-            dataDir: policy.dataDir, securityProfile: policy.securityProfile,
+            dataDir: initialPolicy.dataDir, securityProfile: initialPolicy.securityProfile,
             outputKind: outputKind, brief: brief, normalizedInputHash: pre.normalizedInputHash,
-            offlineSessionEnforced: policy.offline, viaTor: policy.viaTor,
+            offlineSessionEnforced: initialPolicy.offline, viaTor: initialPolicy.viaTor,
             allowPurchasedChildJobs: false, mainnetOptIn: mainnetOptIn,
-            torSocksProxy: policy.torProxy, publicSourceUrl: trimmedURL.isEmpty ? nil : trimmedURL,
+            torSocksProxy: initialPolicy.torProxy,
+            publicSourceUrl: trimmedURL.isEmpty ? nil : trimmedURL,
             requestedGoalSteps: outputKind == "research_goal" ? requestedGoalSteps : nil
         )
         Task {
             defer { paidBusy = false }
             do {
                 let q: IMDPreparedQuote = try await CloakFFI.invokeDetached("imd.quote", params: req)
-                guard gen == draftCheckGen else { return }
+                guard gen == draftCheckGen,
+                      pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 preparedQuote = q
             } catch let err as CloakFFIError {
-                guard gen == draftCheckGen else { return }
+                guard gen == draftCheckGen,
+                      pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 handlePaidError(err)
             } catch {
-                guard gen == draftCheckGen else { return }
+                guard gen == draftCheckGen,
+                      pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 paidError = error.localizedDescription
             }
         }
@@ -688,7 +927,9 @@ final class IMDStore {
     }
 
     func approveAndSubmitQuote(mainnetOptIn: Bool, rpcURL: String? = nil) {
-        guard let initialPolicy = policy, let quote = preparedQuote, !paidBusy, available else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, let quote = preparedQuote,
+              !paidBusy, canRead(at: .now)
+        else { return }
         if TimeInterval(quote.review.expiresAt) <= Date.now.timeIntervalSince1970 {
             preparedQuote = nil
             paidError = "This quote has expired. Request a fresh quote before paying."
@@ -698,6 +939,8 @@ final class IMDStore {
         paidError = nil
         paidNotice = nil
         let gen = draftCheckGen
+        paidActionGen &+= 1
+        let pGen = paidActionGen
         let amtLabel = imdFormatAtomicDisplay(quote.review.amountAtomic)
         let reason = "Authenticate to authorize \(amtLabel) on Ethereum for IMD order \(quote.orderId)."
         struct Req: Encodable, Sendable {
@@ -716,7 +959,11 @@ final class IMDStore {
                     paidError = "Request changed during authentication. Re-check and request a fresh quote."
                     return
                 }
-                guard let livePolicy = self.policy, self.available, livePolicy == initialPolicy else {
+                guard pGen == paidActionGen,
+                      let livePolicy = self.policy,
+                      self.canRead(at: .now),
+                      livePolicy == initialPolicy
+                else {
                     preparedQuote = nil
                     paidError = "Connection settings changed during authentication. Request a fresh quote."
                     return
@@ -752,55 +999,71 @@ final class IMDStore {
                     imdTarget: orderRef
                 )
             } catch OwnerAuth.Failure.cancelled {
+                guard pGen == paidActionGen else { return }
                 paidError = "Touch ID cancelled — nothing was signed or sent."
             } catch let err as CloakFFIError {
+                reloadPaidState()
+                guard pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 handlePaidError(err)
-                reloadPaidState()
             } catch {
-                paidError = error.localizedDescription
                 reloadPaidState()
+                guard pGen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
+                paidError = error.localizedDescription
             }
         }
     }
 
     func dismissProposal(_ proposalID: String, reason: String = "Dismissed by user") {
-        guard let policy, !paidBusy else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, !paidBusy else { return }
         paidBusy = true
         paidError = nil
         paidNotice = nil
         struct Req: Encodable, Sendable { let dataDir, proposalId, reason: String }
-        let req = Req(dataDir: policy.dataDir, proposalId: proposalID, reason: reason)
+        let req = Req(dataDir: initialPolicy.dataDir, proposalId: proposalID, reason: reason)
         Task {
             defer { paidBusy = false }
             do {
                 let _: IMDRequestProposal = try await CloakFFI.invokeDetached(
                     "imd.proposal_dismiss", params: req
                 )
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 if activeProposalID == proposalID { activeProposalID = nil }
                 reloadPaidState()
                 await UnifiedAgentProposalsStore.shared.refresh(settings: AppSettings.standard)
             } catch let err as CloakFFIError {
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 paidError = err.message
             } catch {
+                guard self.policy?.dataDir == initialPolicy.dataDir else { return }
                 paidError = error.localizedDescription
             }
         }
     }
 
     func reconcileOrder(_ operationID: String) {
-        guard let policy, !paidBusy, available else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, !paidBusy, canRead(at: .now) else {
+            return
+        }
         paidBusy = true
         paidError = nil
         paidNotice = nil
+        paidActionGen &+= 1
+        let gen = paidActionGen
         struct Req: Encodable, Sendable {
             let dataDir, securityProfile, operationId: String
             let offlineSessionEnforced, viaTor: Bool
             let torSocksProxy: String?
         }
         let req = Req(
-            dataDir: policy.dataDir, securityProfile: policy.securityProfile,
-            operationId: operationID, offlineSessionEnforced: policy.offline,
-            viaTor: policy.viaTor, torSocksProxy: policy.torProxy
+            dataDir: initialPolicy.dataDir, securityProfile: initialPolicy.securityProfile,
+            operationId: operationID, offlineSessionEnforced: initialPolicy.offline,
+            viaTor: initialPolicy.viaTor, torSocksProxy: initialPolicy.torProxy
         )
         Task {
             defer { paidBusy = false }
@@ -808,21 +1071,38 @@ final class IMDStore {
                 let updated: IMDOrderStatusSummary = try await CloakFFI.invokeDetached(
                     "imd.reconcile_order", params: req
                 )
-                paidNotice = "Reconciled \(updated.orderId ?? updated.operationId): \(updated.paymentTrack.state)."
+                guard gen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
+                let ref = updated.orderId ?? updated.operationId
+                paidNotice = "Reconciled \(ref): \(updated.paymentTrack.state)."
                 reloadPaidState()
             } catch let err as CloakFFIError {
+                guard gen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 handlePaidError(err)
             } catch {
+                guard gen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 paidError = error.localizedDescription
             }
         }
     }
 
     func recoverOrdersByPayer() {
-        guard let policy, !paidBusy, available else { return }
+        guard !isBreakUIFixture, let initialPolicy = policy, !paidBusy, canRead(at: .now) else {
+            return
+        }
         paidBusy = true
         paidError = nil
         paidNotice = nil
+        paidActionGen &+= 1
+        let gen = paidActionGen
         struct Req: Encodable, Sendable {
             let dataDir, securityProfile: String
             let offlineSessionEnforced, viaTor: Bool
@@ -830,21 +1110,33 @@ final class IMDStore {
         }
         struct Res: Decodable { let merged: Int }
         let req = Req(
-            dataDir: policy.dataDir, securityProfile: policy.securityProfile,
-            offlineSessionEnforced: policy.offline, viaTor: policy.viaTor,
-            torSocksProxy: policy.torProxy
+            dataDir: initialPolicy.dataDir, securityProfile: initialPolicy.securityProfile,
+            offlineSessionEnforced: initialPolicy.offline, viaTor: initialPolicy.viaTor,
+            torSocksProxy: initialPolicy.torProxy
         )
         Task {
             defer { paidBusy = false }
             do {
                 let res: Res = try await CloakFFI.invokeDetached("imd.recover_paid_by", params: req)
+                guard gen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 paidNotice = res.merged > 0
-                    ? "Recovered \(res.merged.formatted()) paid order(s) from IMD index."
+                    ? "Recovered \(imdCount(res.merged, "paid order")) from IMD index."
                     : "No new orders found on IMD paid-by index."
                 reloadPaidState()
             } catch let err as CloakFFIError {
+                guard gen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 handlePaidError(err)
             } catch {
+                guard gen == paidActionGen,
+                      self.policy == initialPolicy,
+                      self.canRead(at: .now)
+                else { return }
                 paidError = error.localizedDescription
             }
         }
@@ -859,14 +1151,54 @@ final class IMDStore {
     }
 
     private func loadCachedSnapshot(for target: IMDRoute) {
-        guard let policy else { return }
+        guard !isBreakUIFixture, let policy else { return }
         let req = inspectReq(policy, route: target, requestId: nil)
         Task {
             if let reply: IMDInspectReply = try? await CloakFFI.invokeDetached("imd.inspect", params: req),
                connection != .hidden, reply.fromCache, !available, snapshots[target] == nil,
                target == .workers || target == .activity || path.contains(target) {
                 snapshots[target] = makeSnapshot(reply, previous: reply.previousSummary, fromCache: true)
+                recordSeatOwnershipIfWallet(route: target, page: reply.page)
             }
         }
     }
+
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    func applyBreakUIFixture(
+        workersSnapshot: IMDSnapshot?,
+        activitySnapshot: IMDSnapshot?,
+        watchlist: [IMDWatchEntry],
+        walletSeatOwnership: [String: IMDWalletSeatOwnership],
+        walletStatus: IMDLocalWalletStatus?,
+        walletLoadError: String? = nil,
+        onChainStatus: IMDOnChainWalletStatus?,
+        journalPolicy: IMDTokenSpendPolicy?,
+        orders: [IMDOrderStatusSummary],
+        proposals: [IMDRequestProposal],
+        draftCheck: IMDDraftCheckReply? = nil,
+        preflight: IMDRemotePreflightResult? = nil,
+        preparedQuote: IMDPreparedQuote? = nil,
+        capabilities: IMDCapabilityMatrix? = nil,
+        retryAfter: Date? = nil
+    ) {
+        if let ws = workersSnapshot { snapshots[.workers] = ws }
+        if let act = activitySnapshot { snapshots[.activity] = act }
+        self.watchlist = watchlist
+        self.walletSeatOwnership = walletSeatOwnership
+        self.walletStatus = walletStatus
+        self.walletLoadError = walletLoadError
+        self.onChainStatus = onChainStatus
+        self.journalPolicy = journalPolicy
+        self.orders = orders
+        self.proposals = proposals
+        self.hasUncertainOrders = orders.contains(where: \.isUncertain)
+        self.draftCheck = draftCheck
+        self.preflight = preflight
+        self.preparedQuote = preparedQuote
+        self.capabilities = capabilities
+        self.retryAfter = retryAfter
+        self.versionProtocol = 1
+        self.versionCommit = "6c47636f1848"
+    }
+    #endif
 }

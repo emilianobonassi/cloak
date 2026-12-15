@@ -21,6 +21,7 @@ use crate::surplus::{decimal_uint256_from_bytes, parse_decimal_uint256_be};
 pub const IMD_MAINNET_CHAIN_ID: u64 = 1;
 pub const IMD_MAINNET_NETWORK: &str = "eip155:1";
 pub const IMD_MAINNET_TOKEN: &str = "0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7";
+pub const IMD_CANONICAL_PAY_TO: &str = "0x4e0fA57bDe726079356537e2f34D671e9F41adbc";
 pub const IMD_MAINNET_TOKEN_DECIMALS: u8 = 18;
 pub const IMD_MAINNET_TOKEN_SYMBOL: &str = "IMD";
 pub const IMD_PERMIT2_CONTRACT: &str = "0x000000000022D473030F116dDEE9F6B43aC78BA3";

@@ -271,8 +271,13 @@ struct LocalWorkWorkspaceView: View {
         case .imd:
             let route = IMDConnection.route(visible: isVisible, offline: settings.offlineSessionEnforced,
                 allowed: settings.effectiveSecurityProfile.allowsCloudIntegrations, requireTor: settings.tokenTor, socket: supervisor.torSocket)
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            let resolvedIMD = BreakUIStore.shared.imdStore ?? imd
+            #else
+            let resolvedIMD = imd
+            #endif
             IMDWorkspaceView(
-                store: imd,
+                store: resolvedIMD,
                 settings: settings,
                 supervisor: supervisor,
                 connection: route,

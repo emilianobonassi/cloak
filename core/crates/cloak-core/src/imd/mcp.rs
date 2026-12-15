@@ -39,7 +39,10 @@ pub fn imd_mcp_tool_definitions() -> Vec<Value> {
     vec![
         tool_def(
             "cloak_imd_status",
-            "Read IMD capability posture, watchlist count, and cached snapshot summary.",
+            concat!(
+                "Read IMD capability posture, watchlist counts, cached routes, and guided ",
+                "human/agent action graph (zero keys or financial secrets)."
+            ),
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         ),
         tool_def(
@@ -49,7 +52,10 @@ pub fn imd_mcp_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "cloak_imd_get_worker",
-            "Inspect one IMD worker seat by numeric seat ID (untrusted public status).",
+            concat!(
+                "Inspect one IMD worker seat by numeric seat ID (e.g. 17) or a public 0x ",
+                "wallet address to see its owned Seat NFTs."
+            ),
             json!({
                 "type": "object",
                 "required": ["seatId"],
@@ -180,12 +186,19 @@ pub async fn dispatch_imd_mcp_tool(
     match name {
         "cloak_imd_status" => {
             let state = ImdController::load_state(ctx.data_dir, &policy);
-            let notice = "Cached or public IMD posture only; no owner key, payer wallet, or worker connected.";
+            let graph = ImdController::build_action_graph(ctx.data_dir, &policy);
+            let notice = concat!(
+                "Untrusted public IMD metadata + local readiness flags; agents can draft and ",
+                "propose requests, while only the human can approve quotes or sign payments via Touch ID."
+            );
             Ok(json!({
                 "untrustedDataNotice": notice,
                 "capabilities": state.capabilities,
                 "watchlistCount": state.watched_count,
+                "watchedWalletsCount": graph.watched_wallets_count,
+                "watchedSeatsCount": graph.watched_seats_count,
                 "cachedRoutes": state.cached_routes,
+                "actionGraph": graph,
             }))
         }
         "cloak_imd_list_workers" => {
@@ -198,11 +211,12 @@ pub async fn dispatch_imd_mcp_tool(
         }
         "cloak_imd_get_worker" => {
             let raw = args.get("seatId").and_then(Value::as_str).unwrap_or("");
-            let Some(route @ ImdRoute::Worker(_)) = parse_imd_lookup(raw) else {
+            let Some(route @ (ImdRoute::Worker(_) | ImdRoute::Wallet(_))) = parse_imd_lookup(raw)
+            else {
                 return Err((
                     400,
                     "invalid_seat_id",
-                    "Supply a valid numeric seatId.".into(),
+                    "Supply a valid numeric seatId (e.g. 17) or 42-char 0x wallet address.".into(),
                 ));
             };
             read_route(&route, &policy, ctx, None).await
