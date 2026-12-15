@@ -262,6 +262,13 @@ final class ShieldedWallet {
         reopen()
     }
 
+    static var currentTransportDecision: ShieldedWalletTransportDecision {
+        if let existing = _shared { return existing.transportDecision }
+        return ShieldedWalletTransportPolicy.decide(
+            profile: AppSettings.standard.effectiveSecurityProfile,
+            allowDirectWithoutTor: UserDefaults.standard.bool(forKey: directOptInKey)
+        )
+    }
     var securityProfile: SecurityProfile { AppSettings.standard.effectiveSecurityProfile }
     var transportDecision: ShieldedWalletTransportDecision { ShieldedWalletTransportPolicy.decide(profile: securityProfile, allowDirectWithoutTor: allowDirectWithoutTor) }
     var online: Bool { transportDecision != .offline }
@@ -986,7 +993,7 @@ final class ShieldedWallet {
         try await torLauncher.ensureRunning(
             dataDirectory: torDataDirectory,
             onStart: { torPosture = .bootstrapping },
-            stillValid: { (showing || allowWhenHidden) && transportDecision == .torRequired },
+            stillValid: { (showing || (allowWhenHidden && Launch.supervisor.runtimePacks.state(for: .privacyPoolsV2).isBusy)) && transportDecision == .torRequired },
             onConnected: { torPosture = .connected },
             onError: { if let msg = Self.message(for: $0) { torPosture = .failed(msg) } })
     }

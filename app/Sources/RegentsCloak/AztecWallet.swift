@@ -179,6 +179,14 @@ final class AztecWallet {
         AppSettings.standard.offlineSessionEnforced
     }
 
+    static var currentTransportDecision: ShieldedWalletTransportDecision {
+        if let existing = _shared { return existing.transportDecision }
+        return AztecBrokerPolicy.decide(
+            profile: AppSettings.standard.effectiveSecurityProfile,
+            offlineSessionEnforced: AppSettings.standard.offlineSessionEnforced
+        )
+    }
+
     var transportDecision: ShieldedWalletTransportDecision {
         AztecBrokerPolicy.decide(profile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)
     }
@@ -295,6 +303,7 @@ final class AztecWallet {
             stillValid: { [weak self] in
                 guard let self else { return false }
                 return self.transportDecision == .torRequired && self.sessionGen == gen
+                    && (self.busy || self.engine != nil || Launch.supervisor.runtimePacks.state(for: .aztec).isBusy)
             },
             onConnected: { [weak self] in self?.torBootstrapping = false },
             onError: { [weak self] _ in self?.torBootstrapping = false }

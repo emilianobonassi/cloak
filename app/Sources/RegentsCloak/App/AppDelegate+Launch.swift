@@ -117,10 +117,10 @@ extension AppDelegate {
             let mainTorUp = !(supervisor?.torSocket ?? "").isEmpty
             if mainTorUp { return false }
             switch id {
-            case .privacyPoolsV2: return ShieldedWallet.shared.transportDecision == .torRequired
-            case .zcash: return ZcashWallet.shared.transportDecision == .torRequired
+            case .privacyPoolsV2: return ShieldedWallet.currentTransportDecision == .torRequired
+            case .zcash: return ZcashWallet.currentTransportDecision == .torRequired
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            case .aztec: return AztecWallet.shared.transportDecision == .torRequired
+            case .aztec: return AztecWallet.currentTransportDecision == .torRequired
             #endif
             default: return AppSettings.standard.effectiveSecurityProfile == .anonCloud
             }
@@ -134,14 +134,23 @@ extension AppDelegate {
                     return .torRequiredUnavailable("Anon only routes all downloads over Tor. Start Tor above to download over Tor.")
                 }
                 if supervisor.phase == .paused || supervisor.phase == .ready { supervisor.send(.start) }
-                for await _ in Observations({ (supervisor.torSocket, supervisor.phase) }) {
+                for await _ in Observations({ (supervisor.torSocket, supervisor.phase, AppSettings.standard.effectiveSecurityProfile) }) {
                     try Task.checkCancellation()
-                    if AppSettings.standard.effectiveSecurityProfile != .anonCloud { break }
+                    switch AppSettings.standard.effectiveSecurityProfile {
+                    case .localOnly: return .offline
+                    case .privateCloud: return .direct
+                    case .anonCloud: break
+                    }
                     if let sock = supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
                     if supervisor.phase == .paused || supervisor.phase == .ready || supervisor.phase.state == .needsAttention { break }
                 }
-                if let sock = supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
-                return .torRequiredUnavailable("Tor did not finish starting. Start Tor above to download over Tor.")
+                switch AppSettings.standard.effectiveSecurityProfile {
+                case .localOnly: return .offline
+                case .privateCloud: return .direct
+                case .anonCloud:
+                    if let sock = supervisor.torSocket, !sock.isEmpty { return .torUnixSocket(path: sock) }
+                    return .torRequiredUnavailable("Tor did not finish starting. Start Tor above to download over Tor.")
+                }
             case .privateCloud: return .direct
             }
         }

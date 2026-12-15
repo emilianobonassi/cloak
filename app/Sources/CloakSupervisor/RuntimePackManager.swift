@@ -251,6 +251,7 @@ public final class RuntimePackManager {
             activeViaTor.remove(id)
             active.task.cancel()
             states[id] = active.prior
+            onPackInstallFinished?(id)
         }
     }
     public func cancelAll() {
@@ -304,6 +305,8 @@ public final class RuntimePackManager {
                 if versions[id] == token {
                     activeViaTor.remove(id)
                     inflight[id] = nil
+                    onPackInstallFinished?(id)
+                } else if !state(for: id).isBusy {
                     onPackInstallFinished?(id)
                 }
             }

@@ -221,7 +221,7 @@ struct OptionalRuntimePacksSection: View {
     private func packRow(pack: Manifest.RuntimePack, packsBlocked: Bool) -> some View {
         let st = supervisor.runtimePacks.state(for: pack.id)
         let eligible = supervisor.runtimePacks.isPackEligibleOnThisMac(pack.id)
-        let viaTor = supervisor.runtimePacks.isDownloadingOverTor(pack.id) || (pack.id.isFundsPack && st.isBusy)
+        let viaTor = supervisor.runtimePacks.isDownloadingOverTor(pack.id)
         let onDisk = supervisor.runtimePacks.hasInstalledFilesOnDisk(pack.id)
         let vmRunning = pack.id == .linuxVM && supervisor.phase != .paused && supervisor.phase != .ready
         let sizeText = CloakByteFormat.string(pack.archiveSize)

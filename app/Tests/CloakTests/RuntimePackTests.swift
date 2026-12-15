@@ -327,4 +327,42 @@ struct RuntimePackTests {
         #expect(torOverview.torOptInStalePacks.isEmpty)
         #expect(torOverview.failedPacks.isEmpty)
     }
+
+    @Test("Cancelling an active Tor-bootstrapping pack invokes onPackInstallFinished cleanup and restores prior state")
+    @MainActor func cancelInvokesTemporaryTorCleanup() async throws {
+        let root = try Self.makeTempDir(); defer { try? FileManager.default.removeItem(at: root) }
+        let bundleDir = root.appending(path: "bundle"), supportDir = root.appending(path: "support")
+        try FileManager.default.createDirectory(at: bundleDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        let pin = Manifest.Pin(part: .privacyPoolsWorker, path: "anon_funds_ppv2/worker/src/worker.mjs", sha256: String(repeating: "a", count: 64))
+        let pack = Manifest.RuntimePack(
+            id: .privacyPoolsV2, title: "Privacy Pools v2 Runtime", summary: "Opt-in worker",
+            archiveURL: URL(string: "https://example.invalid/ppv2-cancel.tar.gz")!,
+            archiveSize: 512, archiveSHA256: String(repeating: "b", count: 64), parts: [.privacyPoolsWorker]
+        )
+        let layout = Layout(bundle: bundleDir, support: supportDir)
+        let manager = RuntimePackManager(manifest: Self.sampleManifest(pins: [pin], packs: [pack]), layout: layout)
+        let (enteredStream, enteredCont) = AsyncStream<Void>.makeStream()
+        var cleanupCalls = 0
+        manager.needsTorBeforeDownload = { $0 == .privacyPoolsV2 }
+        manager.fundsTransportResolver = { _, _ in
+            enteredCont.yield(); enteredCont.finish()
+            try await Task.sleep(for: .seconds(30))
+            return .direct
+        }
+        manager.onPackInstallFinished = { id in
+            if id == .privacyPoolsV2 { cleanupCalls += 1 }
+        }
+
+        let installTask = Task { try? await manager.ensureInstalled(.privacyPoolsV2, allowTorAutoStart: true) }
+        var it = enteredStream.makeAsyncIterator()
+        #expect(await it.next() != nil)
+        #expect(manager.state(for: .privacyPoolsV2) == .startingTor)
+
+        manager.cancel(.privacyPoolsV2)
+        #expect(manager.state(for: .privacyPoolsV2) == .notInstalled)
+        #expect(cleanupCalls >= 1)
+        _ = await installTask.value
+        #expect(cleanupCalls >= 1)
+    }
 }

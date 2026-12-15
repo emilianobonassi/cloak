@@ -47,6 +47,13 @@ final class ZcashWallet {
     }
     #endif
     private init() { refreshLocalPresence() }
+    static var currentTransportDecision: ShieldedWalletTransportDecision {
+        if let existing = _shared { return existing.transportDecision }
+        return ShieldedWalletTransportPolicy.decide(
+            profile: AppSettings.standard.effectiveSecurityProfile,
+            allowDirectWithoutTor: UserDefaults.standard.bool(forKey: directOptInKey)
+        )
+    }
     var securityProfile: SecurityProfile { AppSettings.standard.effectiveSecurityProfile }
     var isTorLocked: Bool { securityProfile == .anonCloud }
     var allowDirectWithoutTor: Bool {
@@ -135,7 +142,7 @@ final class ZcashWallet {
             guard allowTorAutoStart else {
                 return .torRequiredUnavailable("Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in.")
             }
-            return .torUnixSocket(path: try await ensureTor().socketPath)
+            return .torUnixSocket(path: try await ensureTor(forPackDownload: true).socketPath)
         }
     }
     func stopTemporaryPackTorIfIdle() {
@@ -169,13 +176,13 @@ final class ZcashWallet {
         #endif
         throw ZcashWalletError.packNotInstalled
     }
-    private func ensureTor() async throws -> ShieldedWalletTor {
+    private func ensureTor(forPackDownload: Bool = false) async throws -> ShieldedWalletTor {
         guard transportDecision == .torRequired else { throw ZcashWalletError.offline }
         let startGen = sessionGen
         return try await torLauncher.ensureRunning(
             dataDirectory: torDirectory,
             onStart: { torBootstrapping = true },
-            stillValid: { transportDecision == .torRequired && sessionGen == startGen },
+            stillValid: { transportDecision == .torRequired && sessionGen == startGen && (!forPackDownload || busy || engine != nil || Launch.supervisor.runtimePacks.state(for: .zcash).isBusy) },
             onConnected: { torBootstrapping = false },
             onError: { _ in torBootstrapping = false })
     }
