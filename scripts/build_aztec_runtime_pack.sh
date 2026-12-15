@@ -68,6 +68,7 @@ sha256_file() {
   shasum -a 256 "$1" | awk '{print $1}'
 }
 
+# Locate helper binary if not explicitly provided
 if [ -z "$HELPER_BIN" ]; then
   for cand in \
     "$ROOT/target/release/cloak-aztec-helper" \
@@ -102,6 +103,7 @@ if [ -z "$WORKER_SCRIPT" ] || [ ! -f "$WORKER_SCRIPT" ]; then
   exit 1
 fi
 
+# Validate Node binary (if provided or installing Aztec SDK)
 REAL_NODE=""
 if [ -n "$NODE_BIN" ] || [ -n "$SDK_VERSION" ]; then
   if [ -z "$NODE_BIN" ]; then
@@ -163,6 +165,8 @@ if [ -n "$BB_BIN" ]; then
 fi
 
 CRS_MANIFEST_SHA=""
+CRS_G2_SHA=""
+CRS_GRUMPKIN_SHA=""
 if [ -n "$CRS_DIR" ]; then
   for fname in bn254_g1_compressed.dat bn254_g2.dat grumpkin_g1_v2.flat.dat; do
     if [ ! -f "$CRS_DIR/$fname" ] || [ -L "$CRS_DIR/$fname" ]; then
@@ -183,6 +187,8 @@ if [ -n "$CRS_DIR" ]; then
     fi
   fi
   CRS_MANIFEST_SHA="$G1_SHA"
+  CRS_G2_SHA="$G2_SHA"
+  CRS_GRUMPKIN_SHA="$GR_SHA"
 fi
 
 if [ -n "$SDK_VERSION" ]; then
@@ -223,6 +229,10 @@ fi
 
 HELPER_SHA="$(sha256_file "$PACK_DIR/cloak-aztec-helper")"
 WORKER_SHA="$(sha256_file "$PACK_DIR/worker/prover-worker.mjs")"
+NODE_SHA=""
+[ -f "$PACK_DIR/node" ] && NODE_SHA="$(sha256_file "$PACK_DIR/node")"
+LOCKFILE_SHA=""
+[ -f "$PACK_DIR/worker/package-lock.json" ] && LOCKFILE_SHA="$(sha256_file "$PACK_DIR/worker/package-lock.json")"
 
 TMP_TAR="$STAGE/anon_funds_aztec.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$TMP_TAR" -C "$STAGE" anon_funds_aztec
@@ -233,10 +243,14 @@ ARCHIVE_PATH="$OUT_DIR/$ARCHIVE_NAME"
 mv "$TMP_TAR" "$ARCHIVE_PATH"
 
 MANIFEST_FRAGMENT="$OUT_DIR/anon_funds_aztec.manifest-fragment.json"
-python3 - "$MANIFEST_FRAGMENT" "$ARCHIVE_BASE_URL/$ARCHIVE_NAME" "$ARCHIVE_SIZE" "$ARCHIVE_SHA" "$HELPER_SHA" "$BB_SHA" "$CRS_MANIFEST_SHA" "$WORKER_SHA" <<'PY'
+python3 - "$MANIFEST_FRAGMENT" "$ARCHIVE_BASE_URL/$ARCHIVE_NAME" "$ARCHIVE_SIZE" "$ARCHIVE_SHA" "$HELPER_SHA" "$BB_SHA" "$CRS_MANIFEST_SHA" "$CRS_G2_SHA" "$CRS_GRUMPKIN_SHA" "$NODE_SHA" "$WORKER_SHA" "$LOCKFILE_SHA" <<'PY'
 import json, sys
 
-out_path, archive_url, archive_size, archive_sha, helper_sha, bb_sha, crs_sha, worker_sha = sys.argv[1:9]
+(
+    out_path, archive_url, archive_size, archive_sha,
+    helper_sha, bb_sha, crs_g1_sha, crs_g2_sha, crs_grumpkin_sha,
+    node_sha, worker_sha, lockfile_sha
+) = sys.argv[1:13]
 pins = [
     {"part": "aztec_helper", "path": "anon_funds_aztec/cloak-aztec-helper", "sha256": helper_sha},
 ]
@@ -244,13 +258,25 @@ parts = ["aztec_helper"]
 if bb_sha:
     pins.append({"part": "aztec_prover", "path": "anon_funds_aztec/bb", "sha256": bb_sha})
     parts.append("aztec_prover")
-if crs_sha:
-    pins.append({"part": "aztec_crs", "path": "anon_funds_aztec/crs/bn254_g1_compressed.dat", "sha256": crs_sha})
+if crs_g1_sha:
+    pins.append({"part": "aztec_crs", "path": "anon_funds_aztec/crs/bn254_g1_compressed.dat", "sha256": crs_g1_sha})
     parts.append("aztec_crs")
+
+auxiliary_pins = {
+    "prover_worker_mjs": {"path": "anon_funds_aztec/worker/prover-worker.mjs", "sha256": worker_sha},
+}
+if crs_g2_sha:
+    auxiliary_pins["crs_bn254_g2"] = {"path": "anon_funds_aztec/crs/bn254_g2.dat", "sha256": crs_g2_sha}
+if crs_grumpkin_sha:
+    auxiliary_pins["crs_grumpkin_g1"] = {"path": "anon_funds_aztec/crs/grumpkin_g1_v2.flat.dat", "sha256": crs_grumpkin_sha}
+if node_sha:
+    auxiliary_pins["aztec_node"] = {"path": "anon_funds_aztec/node", "sha256": node_sha}
+if lockfile_sha:
+    auxiliary_pins["npm_package_lock"] = {"path": "anon_funds_aztec/worker/package-lock.json", "sha256": lockfile_sha}
 
 fragment = {
     "pins": pins,
-    "worker_script_sha256": worker_sha,
+    "auxiliary_pins": auxiliary_pins,
     "runtime_packs": [
         {
             "id": "anon_funds_aztec",

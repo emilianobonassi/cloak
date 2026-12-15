@@ -19,22 +19,22 @@ private func aztecRandomKey32() throws(AztecWalletError) -> Data {
 }
 
 public enum AztecAccountType: String, CaseIterable, Identifiable, Codable, Sendable {
-    case ecdsaR1SecureEnclave = "ecdsa_r1_secure_enclave"
     case schnorr = "schnorr"
+    case ecdsaR1SecureEnclave = "ecdsa_r1_secure_enclave"
 
     public var id: Self { self }
 
     public var title: String {
         switch self {
-        case .ecdsaR1SecureEnclave: "Apple Secure Enclave (Touch ID Hardware AA)"
-        case .schnorr: "Schnorr (Portable Backup)"
+        case .schnorr: "Schnorr (Portable Backup — Recommended)"
+        case .ecdsaR1SecureEnclave: "Hardware P-256 Key (Preview · Non-Portable)"
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .ecdsaR1SecureEnclave: "Secure Enclave Hardware AA"
-        case .schnorr: "Schnorr"
+        case .schnorr: "Schnorr (Portable)"
+        case .ecdsaR1SecureEnclave: "Secure Enclave P-256 (Preview)"
         }
     }
 }
@@ -105,10 +105,13 @@ public struct AztecP256KeyMaterial: Equatable, Sendable {
 }
 
 public enum AztecSecureEnclaveSigner {
+    /// Generates a P-256 signing key. When `requireHardware == true` (default for production UI),
+    /// refuses silent software downgrade and throws `.hardwareEnclaveUnavailable` if Apple Secure
+    /// Enclave hardware signing is unavailable on this Mac.
     public static func generateKey(
-        preferHardware: Bool = true
+        requireHardware: Bool = true
     ) throws(AztecWalletError) -> (representation: Data, material: AztecP256KeyMaterial) {
-        if preferHardware && SecureEnclave.isAvailable {
+        if SecureEnclave.isAvailable {
             if let seKey = try? SecureEnclave.P256.Signing.PrivateKey() {
                 let raw = seKey.publicKey.rawRepresentation
                 if raw.count == 64 {
@@ -119,6 +122,9 @@ public enum AztecSecureEnclaveSigner {
                 }
             }
         }
+        if requireHardware {
+            throw .hardwareEnclaveUnavailable
+        }
         let swKey = P256.Signing.PrivateKey()
         let raw = swKey.publicKey.rawRepresentation
         guard raw.count == 64 else { throw .keychain }
@@ -126,6 +132,24 @@ public enum AztecSecureEnclaveSigner {
             swKey.rawRepresentation,
             AztecP256KeyMaterial(publicKeyHex: "0x\(aztecHex(raw))", hardwareBacked: false)
         )
+    }
+
+    /// Signs a 32-byte digest with the stored P-256 key representation, returning 64-byte raw `r||s`.
+    public static func sign(digest: Data, representation: Data) throws(AztecWalletError) -> Data {
+        guard digest.count == 32 else {
+            throw .worker(code: "invalid_params", message: "P-256 signing requires a 32-byte digest.")
+        }
+        if representation.count == 32,
+           let swKey = try? P256.Signing.PrivateKey(rawRepresentation: representation),
+           let sig = try? swKey.signature(for: digest) {
+            return sig.rawRepresentation
+        }
+        if SecureEnclave.isAvailable,
+           let seKey = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: representation),
+           let sig = try? seKey.signature(for: digest) {
+            return sig.rawRepresentation
+        }
+        throw .hardwareEnclaveUnavailable
     }
 
     public static func publicKeyHex(from representation: Data) -> AztecP256KeyMaterial? {
@@ -190,12 +214,13 @@ public enum AztecBrokerPolicy {
 }
 
 public enum AztecWalletError: Error, LocalizedError, Equatable, Sendable {
-    case mainnetDisabled, keychain, offline, packNotInstalled, stopped, unreadable
+    case mainnetDisabled, keychain, hardwareEnclaveUnavailable, offline, packNotInstalled, stopped, unreadable
     case pinVerificationFailed(String), worker(code: String, message: String)
     public var errorDescription: String? {
         switch self {
         case .mainnetDisabled: "Aztec Mainnet is compile-locked off until independent audit completes."
         case .keychain: "Cloak couldn’t access this Mac’s Keychain for Aztec custody."
+        case .hardwareEnclaveUnavailable: "Apple Secure Enclave hardware P-256 signing is unavailable on this Mac. Choose Schnorr (Portable Backup) instead."
         case .offline: "Local only or Strict Offline Session blocks Aztec network access."
         case .packNotInstalled: "Install the SHA-256-verified Aztec runtime pack (anon_funds_aztec) first."
         case .pinVerificationFailed(let d): "Refusing to launch cloak-aztec-helper: \(d)"
@@ -339,7 +364,10 @@ public struct AztecWalletVault: Sendable {
     }
     public func serviceName(for network: AztecNetwork) -> String { KeychainStore.service("\(Self.servicePrefix).\(network.rawValue)") }
     private var dbKeyAccount: String { "dbkey.\(Data(SHA256.hash(data: Data(profilePath.utf8))).base64EncodedString())" }
-    private var p256KeyAccount: String { "p256.\(Data(SHA256.hash(data: Data(profilePath.utf8))).base64EncodedString())" }
+    private func p256KeyAccount(walletId: String) -> String {
+        let digest = Data(SHA256.hash(data: Data("\(profilePath)|\(walletId)".utf8))).base64EncodedString()
+        return "p256.\(digest)"
+    }
     public func exists(network: AztecNetwork) throws(AztecWalletError) -> Bool {
         let r = backing.exists(service: serviceName(for: network), account: dbKeyAccount)
         guard r.status == errSecSuccess else { throw .keychain }
@@ -360,35 +388,68 @@ public struct AztecWalletVault: Sendable {
     }
     public func ensureP256Key(
         network: AztecNetwork,
-        preferHardware: Bool = true
+        walletId: String = "default",
+        requireHardware: Bool = true
     ) throws(AztecWalletError) -> AztecP256KeyMaterial {
         if network == .mainnet && !AztecNetwork.isMainnetEnabled { throw .mainnetDisabled }
-        let existing = backing.read(service: serviceName(for: network), account: p256KeyAccount)
+        let account = p256KeyAccount(walletId: walletId)
+        let existing = backing.read(service: serviceName(for: network), account: account)
         if existing.status == errSecSuccess, var found = existing.data {
             defer { Places.zeroize(&found) }
             if let material = AztecSecureEnclaveSigner.publicKeyHex(from: found) {
+                if requireHardware && !material.hardwareBacked {
+                    throw .hardwareEnclaveUnavailable
+                }
                 return material
             }
             throw .keychain
         }
         guard existing.status == errSecItemNotFound else { throw .keychain }
-        var (rep, material) = try AztecSecureEnclaveSigner.generateKey(preferHardware: preferHardware)
+        var (rep, material) = try AztecSecureEnclaveSigner.generateKey(requireHardware: requireHardware)
         defer { Places.zeroize(&rep) }
         guard backing.addUnique(
             service: serviceName(for: network),
-            account: p256KeyAccount,
+            account: account,
             label: "Cloak Aztec P-256 Account Key (\(network.rawValue))",
             data: rep
         ) == errSecSuccess else { throw .keychain }
         return material
     }
-    public func deleteP256Key(network: AztecNetwork) throws(AztecWalletError) {
-        let s = backing.delete(service: serviceName(for: network), account: p256KeyAccount)
+    public func inspectP256Key(
+        network: AztecNetwork,
+        walletId: String,
+        expectedPublicKeyHex: String?
+    ) -> (present: Bool, matches: Bool, hardwareBacked: Bool) {
+        let existing = backing.read(service: serviceName(for: network), account: p256KeyAccount(walletId: walletId))
+        guard existing.status == errSecSuccess, var found = existing.data else {
+            return (false, false, false)
+        }
+        defer { Places.zeroize(&found) }
+        guard let material = AztecSecureEnclaveSigner.publicKeyHex(from: found) else {
+            return (true, false, false)
+        }
+        let matches = expectedPublicKeyHex.map { $0.caseInsensitiveCompare(material.publicKeyHex) == .orderedSame } ?? true
+        return (true, matches, material.hardwareBacked)
+    }
+    public func signWithP256Key(
+        network: AztecNetwork,
+        walletId: String,
+        digest: Data
+    ) throws(AztecWalletError) -> Data {
+        let existing = backing.read(service: serviceName(for: network), account: p256KeyAccount(walletId: walletId))
+        guard existing.status == errSecSuccess, var found = existing.data else {
+            throw .hardwareEnclaveUnavailable
+        }
+        defer { Places.zeroize(&found) }
+        return try AztecSecureEnclaveSigner.sign(digest: digest, representation: found)
+    }
+    public func deleteP256Key(network: AztecNetwork, walletId: String = "default") throws(AztecWalletError) {
+        let s = backing.delete(service: serviceName(for: network), account: p256KeyAccount(walletId: walletId))
         guard s == errSecSuccess || s == errSecItemNotFound else { throw .keychain }
     }
-    public func delete(network: AztecNetwork) throws(AztecWalletError) {
+    public func delete(network: AztecNetwork, walletId: String? = nil) throws(AztecWalletError) {
         let s = backing.delete(service: serviceName(for: network), account: dbKeyAccount)
-        let p = backing.delete(service: serviceName(for: network), account: p256KeyAccount)
+        let p = walletId.map { backing.delete(service: serviceName(for: network), account: p256KeyAccount(walletId: $0)) } ?? errSecItemNotFound
         guard (s == errSecSuccess || s == errSecItemNotFound)
             && (p == errSecSuccess || p == errSecItemNotFound) else { throw .keychain }
     }
@@ -572,12 +633,16 @@ public actor AztecWalletEngine {
         create: Bool,
         dbPath: String,
         dbKeyHex: String,
+        walletId requestedWalletId: String? = nil,
         accountType: AztecAccountType = .schnorr,
         p256PublicKeyHex: String? = nil
     ) async throws -> AztecAccountSummary {
         guard !stopped else { throw AztecWalletError.stopped }
         let keyHex = approvalKeyHex
         guard keyHex.count == 64 else { throw AztecWalletError.stopped }
+        if let requestedWalletId, !requestedWalletId.isEmpty {
+            walletId = requestedWalletId
+        }
         struct CreateParams: Encodable {
             let dbPath, dbKeyHex, approvalKeyHex, accountType: String
             let p256PublicKeyHex: String?
@@ -632,17 +697,25 @@ public actor AztecWalletEngine {
         if let gen = res.sessionGeneration { sessionGeneration = gen }
         return res
     }
-    public func authorizeAndSign(reviewId: String, proposalDigest: String, ttlSeconds: Int64 = 120) async throws -> AztecSignedResult {
+    public func authorizeAndSign(
+        reviewId: String,
+        proposalDigest: String,
+        ttlSeconds: Int64 = 120,
+        requireLiveProof: Bool = true
+    ) async throws -> AztecSignedResult {
         guard !stopped else { throw AztecWalletError.stopped }
         var keyCopy = approvalHmacKey.withLock { $0 }
         defer { Places.zeroize(&keyCopy) }
         guard keyCopy.count == 32 else { throw AztecWalletError.stopped }
         struct AuthP: Encodable { let reviewId, approvalToken: String }
-        struct SignP: Encodable { let reviewId: String }
+        struct SignP: Encodable {
+            let reviewId: String
+            let requireLiveProof: Bool
+        }
         let token = AztecApprovalToken.compute(hmacKey: keyCopy, reviewId: reviewId, proposalDigest: proposalDigest, expiresAt: Int64(Date().timeIntervalSince1970) + ttlSeconds)
         let auth: AztecAck = try await call(.AuthorizePayment, params: AuthP(reviewId: reviewId, approvalToken: token))
         guard auth.authorized == true else { throw AztecWalletError.worker(code: "authorization_failed", message: "Authorization rejected by Aztec helper.") }
-        return try await call(.SignAndPersist, params: SignP(reviewId: reviewId))
+        return try await call(.SignAndPersist, params: SignP(reviewId: reviewId, requireLiveProof: requireLiveProof))
     }
 }
 #endif

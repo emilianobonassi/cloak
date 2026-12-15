@@ -804,32 +804,49 @@ struct AztecWalletTests {
         #expect(AztecAmountFormatter.parseDecimalToAtomic(String(repeating: "9", count: 40), decimals: 6) == nil)
     }
 
-    @Test("AztecWalletVault manages P-256 hardware AA keys and cleans up both DB and P-256 keys on delete")
+    @Test("AztecWalletVault scopes P-256 keys by walletId, signs digests, detects cross-Mac mismatch, and cleans up on delete")
     func vaultP256KeyLifecycleAndDeleteCleanup() throws {
         let backing = InMemoryAztecKeychain()
         let vault = AztecWalletVault(supportDirectory: URL(filePath: "/tmp/aztec-p256-test"), backing: backing)
+        let walletId = "azw_p256_wallet_1"
 
         let dbKey = try vault.ensureDBKeyHex(network: .testnet)
         #expect(dbKey.count == 64)
-        let firstP256 = try vault.ensureP256Key(network: .testnet, preferHardware: false)
+        let firstP256 = try vault.ensureP256Key(network: .testnet, walletId: walletId, requireHardware: false)
         #expect(firstP256.publicKeyHex.hasPrefix("0x"))
         #expect(firstP256.publicKeyHex.count == 130)
         #expect(firstP256.hardwareBacked == false)
 
-        // Calling ensureP256Key again returns the exact persisted public key
-        let secondP256 = try vault.ensureP256Key(network: .testnet, preferHardware: false)
+        // Calling ensureP256Key again for the same walletId returns the exact persisted public key
+        let secondP256 = try vault.ensureP256Key(network: .testnet, walletId: walletId, requireHardware: false)
         #expect(secondP256 == firstP256)
 
-        // Vault delete removes both DB key and P-256 key so rollback never leaves orphans
-        try vault.delete(network: .testnet)
+        // Real ECDSA P-256 signature round-trip produces 64-byte raw r||s verifiable against public key
+        let digest = Data(repeating: 0x42, count: 32)
+        let rawSig = try vault.signWithP256Key(network: .testnet, walletId: walletId, digest: digest)
+        #expect(rawSig.count == 64)
+
+        // Cross-Mac / mismatched key inspection detects matching vs missing/mismatched keys
+        let matchCheck = vault.inspectP256Key(network: .testnet, walletId: walletId, expectedPublicKeyHex: firstP256.publicKeyHex)
+        #expect(matchCheck.present == true)
+        #expect(matchCheck.matches == true)
+        let wrongCheck = vault.inspectP256Key(network: .testnet, walletId: walletId, expectedPublicKeyHex: "0x" + String(repeating: "ff", count: 64))
+        #expect(wrongCheck.present == true)
+        #expect(wrongCheck.matches == false)
+        let otherWalletCheck = vault.inspectP256Key(network: .testnet, walletId: "azw_other", expectedPublicKeyHex: firstP256.publicKeyHex)
+        #expect(otherWalletCheck.present == false)
+        #expect(otherWalletCheck.matches == false)
+
+        // Vault delete removes both DB key and walletId-scoped P-256 key
+        try vault.delete(network: .testnet, walletId: walletId)
         #expect(try vault.exists(network: .testnet) == false)
-        let rotatedP256 = try vault.ensureP256Key(network: .testnet, preferHardware: false)
+        let rotatedP256 = try vault.ensureP256Key(network: .testnet, walletId: walletId, requireHardware: false)
         #expect(rotatedP256.publicKeyHex != firstP256.publicKeyHex)
 
         // Mainnet P-256 key generation remains compile-locked off
         if !AztecNetwork.isMainnetEnabled {
             #expect(throws: AztecWalletError.mainnetDisabled) {
-                _ = try vault.ensureP256Key(network: .mainnet, preferHardware: false)
+                _ = try vault.ensureP256Key(network: .mainnet, walletId: walletId, requireHardware: false)
             }
         }
     }

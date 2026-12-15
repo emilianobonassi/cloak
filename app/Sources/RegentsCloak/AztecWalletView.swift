@@ -40,36 +40,6 @@ private enum AztecWalletSheet: Identifiable {
     }
 }
 
-private struct AdaptiveSplitRow<Leading: View, Trailing: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let leading: () -> Leading
-    @ViewBuilder let trailing: () -> Trailing
-
-    init(
-        spacing: CGFloat = 8,
-        @ViewBuilder leading: @escaping () -> Leading,
-        @ViewBuilder trailing: @escaping () -> Trailing
-    ) {
-        self.spacing = spacing
-        self.leading = leading
-        self.trailing = trailing
-    }
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: spacing) {
-                leading()
-                Spacer(minLength: spacing)
-                trailing()
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                leading()
-                trailing()
-            }
-        }
-    }
-}
-
 private struct AztecQRCodeView: View {
     let payload: String
     private static let context = CIContext()
@@ -106,7 +76,7 @@ struct AztecWalletView: View {
 
     @Bindable var wallet: AztecWallet = .shared
     @State private var selectedTab: AztecTab = .assets
-    @State private var selectedAccountType: AztecAccountType = .ecdsaR1SecureEnclave
+    @State private var selectedAccountType: AztecAccountType = .schnorr
     @State private var showTechnicalDetails = false
     @State private var showAdvancedFees = false
     @State private var historyLimit = 25
@@ -132,23 +102,15 @@ struct AztecWalletView: View {
     @State private var withdrawRecipientL1 = ""
     @State private var withdrawPermissionlessRelayer = true
     @State private var withdrawPinnedCallerL1 = ""
-    @State private var claimL1Finalized = false
-    @State private var claimL2TreeIncluded = false
-    @State private var claimL2Finalized = false
 
     @State private var backupPassphrase = ""
     @State private var backupConfirmPassphrase = ""
     @State private var restoreEnvelopeInput = ""
     @State private var restorePassphrase = ""
 
-    private static func isValidBytes32(_ raw: String) -> Bool {
+    private static func isHex(_ raw: String, digits: Int) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.hasPrefix("0x") && s.count == 66 && s.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }
-    }
-
-    private static func isValidL1Address(_ raw: String) -> Bool {
-        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.hasPrefix("0x") && s.count == 42 && s.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }
+        return s.hasPrefix("0x") && s.count == digits + 2 && s.dropFirst(2).allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     private static func isValidNonNegativeAtomic(_ raw: String) -> Bool {
@@ -166,7 +128,7 @@ struct AztecWalletView: View {
     private func resolvedTarget(tag: String, custom: String) -> (address: String, decimals: Int)? {
         if tag == Self.customTokenTag {
             let trimmed = custom.trimmingCharacters(in: .whitespacesAndNewlines)
-            return Self.isValidBytes32(trimmed) ? (trimmed, 0) : nil
+            return Self.isHex(trimmed, digits: 64) ? (trimmed, 0) : nil
         }
         guard let tok = resolvedToken(for: tag) else { return nil }
         return (tok.l2TokenAddress, tok.decimals)
@@ -217,10 +179,10 @@ struct AztecWalletView: View {
     }
 
     private var canSubmitBridge: Bool {
-        guard bridgeAtomicAmount != nil else { return false }
+        guard wallet.hasVerifiedBridgeTokens, bridgeAtomicAmount != nil else { return false }
         if bridgeMode == .deposit { return activeBridgeToken != nil }
-        guard Self.isValidL1Address(withdrawRecipientL1) else { return false }
-        if !withdrawPermissionlessRelayer { return Self.isValidL1Address(withdrawPinnedCallerL1) }
+        guard Self.isHex(withdrawRecipientL1, digits: 40) else { return false }
+        if !withdrawPermissionlessRelayer { return Self.isHex(withdrawPinnedCallerL1, digits: 40) }
         return true
     }
 
@@ -403,14 +365,14 @@ struct AztecWalletView: View {
 
             if !wallet.hasWallet {
                 Picker("Account Security", selection: $selectedAccountType) {
-                    Text("Apple Secure Enclave (Touch ID Hardware AA)").tag(AztecAccountType.ecdsaR1SecureEnclave)
-                    Text("Schnorr (Portable Backup)").tag(AztecAccountType.schnorr)
+                    Text(AztecAccountType.schnorr.title).tag(AztecAccountType.schnorr)
+                    Text(AztecAccountType.ecdsaR1SecureEnclave.title).tag(AztecAccountType.ecdsaR1SecureEnclave)
                 }
                 .disabled(wallet.busy || wallet.proving)
                 Text(
-                    selectedAccountType == .ecdsaR1SecureEnclave
-                        ? "Recommended: generates a secp256r1 hardware key bound to your Aztec account contract."
-                        : "Standard Aztec Schnorr account contract for portable encrypted backups."
+                    selectedAccountType == .schnorr
+                        ? "Recommended: standard Aztec Schnorr account contract with full portable encrypted backups."
+                        : "Preview: generates a hardware secp256r1 key bound to this Mac's Secure Enclave. Hardware keys cannot be exported in .cloakaztec backups."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -438,6 +400,15 @@ struct AztecWalletView: View {
 
     @ViewBuilder
     private func assetsTabSections(account acct: AztecAccountSummary, needsReconcile: Bool) -> some View {
+        if wallet.p256LocalKeyMissing {
+            Section {
+                InlineNoticeBanner(
+                    "This account's hardware P-256 key is missing from this Mac's Keychain. Account opened read-only; restore on the original Mac to sign.",
+                    title: "Hardware Key Missing on This Mac", tone: .attention, symbol: "key.slash"
+                )
+            }
+        }
+
         if needsReconcile {
             Section {
                 InlineNoticeBanner(
@@ -465,7 +436,7 @@ struct AztecWalletView: View {
                             activeSheet = .send
                         }
                         .buttonStyle(.cloakProminent)
-                        .disabled(!wallet.online || wallet.busy || wallet.proving)
+                        .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.p256LocalKeyMissing)
                     }
                     Button("Receive…") {
                         syncDefaultTokenTags()
@@ -483,7 +454,7 @@ struct AztecWalletView: View {
                         wallet.lastError = nil
                         activeSheet = .bridge
                     }
-                    .disabled(wallet.busy || wallet.proving || needsReconcile)
+                    .disabled(wallet.busy || wallet.proving || needsReconcile || wallet.p256LocalKeyMissing)
                     if !needsReconcile {
                         Button(wallet.busy ? "Syncing…" : "Sync") {
                             Task { await wallet.syncAndReconcile() }
@@ -508,6 +479,19 @@ struct AztecWalletView: View {
                     ($0.tokenAddress.lowercased(), $0.amountAtomic)
                 }
             )
+            let extraBalances = (wallet.balances?.spendablePrivate ?? []).filter { bal in
+                !wallet.availableTokens.contains { $0.l2TokenAddress.caseInsensitiveCompare(bal.tokenAddress) == .orderedSame }
+            }
+            if wallet.availableTokens.isEmpty && extraBalances.isEmpty {
+                Text(
+                    wallet.network == .testnet
+                        ? "No audited Aztec Testnet Alpha token contracts are pinned yet. Switch to Local Sandbox for local dev fixtures, or paste a verified contract in Receive / Send."
+                        : "No private balances yet."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(wallet.availableTokens) { token in
                 let rawAtomic = balanceMap[token.l2TokenAddress.lowercased()] ?? "0"
                 let formatted = AztecAmountFormatter.format(atomic: rawAtomic, decimals: token.decimals, symbol: token.symbol)
@@ -517,7 +501,7 @@ struct AztecWalletView: View {
                             .font(.callout.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        Text(verbatim: token.name)
+                        Text(verbatim: token.isLocalSandboxFixture == true ? "\(token.name) · Sandbox fixture" : token.name)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -531,9 +515,6 @@ struct AztecWalletView: View {
                         .truncationMode(.middle)
                         .privacySensitive()
                 }
-            }
-            let extraBalances = (wallet.balances?.spendablePrivate ?? []).filter { bal in
-                !wallet.availableTokens.contains { $0.l2TokenAddress.caseInsensitiveCompare(bal.tokenAddress) == .orderedSame }
             }
             ForEach(extraBalances) { bal in
                 LabeledContent(bal.symbol ?? "Custom Token") {
@@ -564,15 +545,12 @@ struct AztecWalletView: View {
                         }
                     } trailing: {
                         Button("Claim…") {
-                            claimL1Finalized = claim.status == "claiming"
-                            claimL2TreeIncluded = claim.status == "claiming"
-                            claimL2Finalized = false
                             wallet.lastError = nil
                             activeSheet = .claimBridge(claim)
                         }
                         .controlSize(.small)
                         .fixedSize()
-                        .disabled(wallet.busy || wallet.proving || needsReconcile)
+                        .disabled(wallet.busy || wallet.proving || needsReconcile || wallet.p256LocalKeyMissing)
                     }
                 }
             }
@@ -583,8 +561,8 @@ struct AztecWalletView: View {
                 ShieldedWalletAddress(address: acct.accountAddress, copyLabel: "Copy Aztec address")
             }
             LabeledContent("Signing Protection") {
-                Text(verbatim: wallet.activeAccountType.shortLabel)
-                    .foregroundStyle(.secondary)
+                Text(verbatim: wallet.signingProtectionLabel)
+                    .foregroundStyle(wallet.p256LocalKeyMissing ? .orange : .secondary)
             }
             HStack(spacing: 8) {
                 Button("Export Encrypted Backup…") {
@@ -595,10 +573,14 @@ struct AztecWalletView: View {
                 }
                 .disabled(wallet.busy || wallet.proving)
                 Spacer()
-                Button("Aztec Docs ↗") { activeSheet = .externalURL(Self.docsURL) }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Button {
+                    activeSheet = .externalURL(Self.docsURL)
+                } label: {
+                    Label("Aztec Docs", systemImage: "arrow.up.right")
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             DisclosureGroup(isExpanded: $showTechnicalDetails) {
                 LabeledContent("Synced Block") {
@@ -609,7 +591,7 @@ struct AztecWalletView: View {
                         .font(.caption.monospaced()).foregroundStyle(.secondary)
                 }
                 if let p256 = wallet.balances?.p256PublicKeyHex ?? acct.p256PublicKeyHex {
-                    LabeledContent("Secure Enclave P-256") {
+                    LabeledContent("Hardware P-256 Public Key") {
                         ShieldedWalletAddress(address: p256, sensitive: false, copyLabel: "Copy P-256 public key")
                     }
                 }
@@ -618,7 +600,7 @@ struct AztecWalletView: View {
                         .monospacedDigit().foregroundStyle(.secondary)
                 }
                 LabeledContent("Local Prover") {
-                    Text(verbatim: wallet.balances?.proverActive == true ? "Active (native bb)" : "Standby (native bb)")
+                    Text(verbatim: wallet.proverStatusLabel)
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("Cryptography note: Aztec UltraHonk currently uses BN254. Keep shielded Testnet Alpha balances modest; Mainnet remains locked until independent security audit completes.")
@@ -684,7 +666,7 @@ struct AztecWalletView: View {
                             }
                             .controlSize(.small)
                             .fixedSize()
-                            .disabled(wallet.busy || wallet.proving)
+                            .disabled(wallet.busy || wallet.proving || wallet.p256LocalKeyMissing)
                         } else {
                             Text(verbatim: grant.status.capitalized)
                                 .font(.caption)
@@ -757,125 +739,145 @@ struct AztecWalletView: View {
         }
     }
 
-    private var receiveSheet: some View {
-        let qrPayload = wallet.paymentRequest?.paymentRequestUri ?? wallet.account?.accountAddress ?? ""
+    private func aztecSheet<Content: View, Footer: View>(
+        title: String,
+        subtitle: String,
+        symbol: String,
+        width: CGFloat = 520,
+        maxHeight: CGFloat = 430,
+        locked: Bool? = nil,
+        onDismiss: (() -> Void)? = nil,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder footer: () -> Footer
+    ) -> some View {
+        let isLocked = locked ?? wallet.busy
         return ActionSheetChrome(
-            title: "Receive Private Funds",
-            subtitle: "Share your Aztec address or create a single-use private payment link.",
-            symbol: "qrcode", width: 520,
-            onDismissRequest: { if !wallet.busy { activeSheet = nil } }
+            title: title,
+            subtitle: subtitle,
+            symbol: symbol,
+            width: width,
+            onDismissRequest: {
+                if !isLocked {
+                    if let onDismiss { onDismiss() } else { activeSheet = nil }
+                }
+            }
         ) {
             Form {
                 if let err = wallet.lastError {
                     Section { ShieldedWalletProblemText(message: err) }
                 }
-                if !qrPayload.isEmpty {
-                    Section(wallet.paymentRequest == nil ? "Your Aztec Address" : "Single-Use Payment Link") {
-                        HStack {
-                            Spacer()
-                            AztecQRCodeView(payload: qrPayload)
-                            Spacer()
-                        }
-                        HStack(spacing: 8) {
-                            Text(verbatim: qrPayload)
-                                .font(.caption2.monospaced())
-                                .lineLimit(2)
-                                .truncationMode(.middle)
-                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                .privacySensitive()
-                            ShieldedCopyButton(text: qrPayload, sensitive: true, label: "Copy")
-                                .fixedSize()
-                        }
-                    }
-                }
-                Section("Create Private Payment Link") {
-                    tokenAmountFields(
-                        tag: $receiveTokenTag,
-                        custom: $receiveCustomToken,
-                        amount: $receiveAmountDecimal,
-                        decimals: resolvedReceiveTarget?.decimals ?? 6,
-                        onTokenChange: { _ in wallet.clearPaymentRequest() },
-                        onFieldChange: { wallet.clearPaymentRequest() }
-                    )
-                    TextField("Memo (Optional)", text: $receiveMemo, prompt: Text("Plain text, max 256 bytes"))
-                        .onChange(of: receiveMemo) { _, _ in wallet.clearPaymentRequest() }
-                    if receiveMemo.utf8.count > 256 {
-                        Text("Memo exceeds 256-byte limit.").font(.caption).foregroundStyle(.red)
+                content()
+            }
+            .formStyle(.grouped)
+            .frame(maxHeight: maxHeight)
+            .textSelection(.enabled)
+        } footer: {
+            footer()
+        }
+        .modalEditingGuard(isLocked)
+    }
+
+    private var receiveSheet: some View {
+        let qrPayload = wallet.paymentRequest?.paymentRequestUri ?? wallet.account?.accountAddress ?? ""
+        return aztecSheet(
+            title: "Receive Private Funds",
+            subtitle: "Share your Aztec address or create a single-use private payment link.",
+            symbol: "qrcode"
+        ) {
+            if !qrPayload.isEmpty {
+                Section(wallet.paymentRequest == nil ? "Your Aztec Address" : "Single-Use Payment Link") {
+                    HStack {
+                        Spacer()
+                        AztecQRCodeView(payload: qrPayload)
+                        Spacer()
                     }
                     HStack(spacing: 8) {
-                        Button(wallet.busy ? "Creating…" : "Create Payment Link") {
-                            guard let target = resolvedReceiveTarget, let atomic = receiveAtomicAmount else { return }
-                            Task { await wallet.generatePaymentRequest(tokenAddress: target.address, amountAtomic: atomic, memo: receiveMemo) }
-                        }
-                        .disabled(wallet.busy || !isValidReceiveInput)
-                        if wallet.paymentRequest != nil {
-                            Button("Show Address QR") { wallet.clearPaymentRequest() }
-                                .controlSize(.small)
-                        }
+                        Text(verbatim: qrPayload)
+                            .font(.caption2.monospaced())
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            .privacySensitive()
+                        ShieldedCopyButton(text: qrPayload, sensitive: true, label: "Copy")
+                            .fixedSize()
                     }
                 }
             }
-            .formStyle(.grouped)
-            .frame(maxHeight: 430)
-            .textSelection(.enabled)
+            Section("Create Private Payment Link") {
+                tokenAmountFields(
+                    tag: $receiveTokenTag,
+                    custom: $receiveCustomToken,
+                    amount: $receiveAmountDecimal,
+                    decimals: resolvedReceiveTarget?.decimals ?? 6,
+                    onTokenChange: { _ in wallet.clearPaymentRequest() },
+                    onFieldChange: { wallet.clearPaymentRequest() }
+                )
+                TextField("Memo (Optional)", text: $receiveMemo, prompt: Text("Plain text, max 256 bytes"))
+                    .onChange(of: receiveMemo) { _, _ in wallet.clearPaymentRequest() }
+                if receiveMemo.utf8.count > 256 {
+                    Text("Memo exceeds 256-byte limit.").font(.caption).foregroundStyle(.red)
+                }
+                HStack(spacing: 8) {
+                    Button(wallet.busy ? "Creating…" : "Create Payment Link") {
+                        guard let target = resolvedReceiveTarget, let atomic = receiveAtomicAmount else { return }
+                        Task { await wallet.generatePaymentRequest(tokenAddress: target.address, amountAtomic: atomic, memo: receiveMemo) }
+                    }
+                    .disabled(wallet.busy || !isValidReceiveInput)
+                    if wallet.paymentRequest != nil {
+                        Button("Show Address QR") { wallet.clearPaymentRequest() }
+                            .controlSize(.small)
+                    }
+                }
+            }
         } footer: {
             Spacer()
             Button("Done") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
         }
-        .modalEditingGuard(wallet.busy)
     }
 
     @ViewBuilder
     private var sendOrReviewSheet: some View {
         if let review = wallet.pendingReview {
-            ActionSheetChrome(
+            aztecSheet(
                 title: "Who can see this?",
                 subtitle: "Review privacy exposure before Touch ID approval.",
-                symbol: "eye.slash", width: 520,
-                onDismissRequest: {
-                    if !wallet.proving {
-                        wallet.clearPendingReview()
-                        activeSheet = nil
-                    }
+                symbol: "eye.slash",
+                maxHeight: 380,
+                locked: wallet.proving,
+                onDismiss: {
+                    wallet.clearPendingReview()
+                    activeSheet = nil
                 }
             ) {
-                Form {
-                    if let err = wallet.lastError {
-                        Section { ShieldedWalletProblemText(message: err) }
-                    }
-                    if wallet.proving {
-                        Section {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                Text(verbatim: wallet.provingStageLabel ?? "Generating Apple Silicon proof…")
-                                    .font(.callout)
-                            }
-                        }
-                    }
-                    if review.isSelfPayment == true {
-                        Section {
-                            InlineNoticeBanner(
-                                "This transfer sends private notes back to your own Aztec address.",
-                                title: "Self-Payment", tone: .attention, symbol: "arrow.triangle.2.circlepath"
-                            )
-                        }
-                    }
-                    Section("Privacy & Fee Summary") {
-                        LabeledContent("Fee Mode") { Text(verbatim: humanFeeRail(review.feeRail)) }
-                        LabeledContent("Recipient") {
-                            Text(verbatim: review.whoCanSeeThis.recipient).fixedSize(horizontal: false, vertical: true)
-                        }
-                        LabeledContent("Public Network") {
-                            Text(verbatim: review.whoCanSeeThis.publicNetwork).fixedSize(horizontal: false, vertical: true)
-                        }
-                        LabeledContent("Network Route") {
-                            Text(verbatim: review.whoCanSeeThis.outsideServices).fixedSize(horizontal: false, vertical: true)
+                if wallet.proving {
+                    Section {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text(verbatim: wallet.provingStageLabel ?? "Generating Apple Silicon proof…")
+                                .font(.callout)
                         }
                     }
                 }
-                .formStyle(.grouped)
-                .frame(maxHeight: 380)
-                .textSelection(.enabled)
+                if review.isSelfPayment == true {
+                    Section {
+                        InlineNoticeBanner(
+                            "This transfer sends private notes back to your own Aztec address.",
+                            title: "Self-Payment", tone: .attention, symbol: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                }
+                Section("Privacy & Fee Summary") {
+                    LabeledContent("Fee Mode") { Text(verbatim: humanFeeRail(review.feeRail)) }
+                    LabeledContent("Recipient") {
+                        Text(verbatim: review.whoCanSeeThis.recipient).fixedSize(horizontal: false, vertical: true)
+                    }
+                    LabeledContent("Public Network") {
+                        Text(verbatim: review.whoCanSeeThis.publicNetwork).fixedSize(horizontal: false, vertical: true)
+                    }
+                    LabeledContent("Network Route") {
+                        Text(verbatim: review.whoCanSeeThis.outsideServices).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             } footer: {
                 Button("Back") { wallet.clearPendingReview() }.disabled(wallet.proving)
                 Button("Cancel") {
@@ -894,112 +896,107 @@ struct AztecWalletView: View {
                 .buttonStyle(.cloakProminent)
                 .disabled(wallet.proving || !wallet.online)
             }
-            .modalEditingGuard(wallet.proving)
         } else {
-            ActionSheetChrome(
+            aztecSheet(
                 title: "Send Private Transfer",
                 subtitle: "Paste a private payment link or an Aztec address.",
-                symbol: "paperplane", width: 540,
-                onDismissRequest: { if !wallet.busy { activeSheet = nil } }
+                symbol: "paperplane",
+                width: 540
             ) {
-                Form {
-                    if let err = wallet.lastError {
-                        Section { ShieldedWalletProblemText(message: err) }
+                Section("Recipient or Payment Link") {
+                    TextField(
+                        "Payment Link or Address", text: $sendRawInput,
+                        prompt: Text("cloak-aztec-pay:v1:… or 0x…"), axis: .vertical
+                    )
+                    .lineLimit(2...3)
+                    .monospaced()
+                    .disabled(wallet.busy)
+                    .onChange(of: sendRawInput) { _, _ in
+                        wallet.clearInspectedRequest()
+                        allowPublicHandshake = false
                     }
-                    Section("Recipient or Payment Link") {
-                        TextField(
-                            "Payment Link or Address", text: $sendRawInput,
-                            prompt: Text("cloak-aztec-pay:v1:… or 0x…"), axis: .vertical
-                        )
-                        .lineLimit(2...3)
-                        .monospaced()
-                        .disabled(wallet.busy)
-                        .onChange(of: sendRawInput) { _, _ in
-                            wallet.clearInspectedRequest()
-                            allowPublicHandshake = false
-                        }
-                        Button(wallet.busy ? "Inspecting…" : "Continue") {
-                            Task { await wallet.inspectPaymentRequest(sendRawInput) }
-                        }
-                        .disabled(wallet.busy || sendRawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(wallet.busy ? "Inspecting…" : "Continue") {
+                        Task { await wallet.inspectPaymentRequest(sendRawInput) }
                     }
-                    if let inspected = wallet.inspectedRequest {
-                        Section("Transfer Details") {
-                            if let warning = inspected.warning, !warning.isEmpty {
-                                InlineNoticeBanner(
-                                    warning,
-                                    title: inspected.kind == "zkmoney_bearer_claim_link" ? "Bearer Claim Link" : "Privacy Check",
-                                    tone: .attention, symbol: "exclamationmark.triangle.fill"
-                                )
+                    .disabled(wallet.busy || sendRawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let inspected = wallet.inspectedRequest {
+                    Section("Transfer Details") {
+                        if let warning = inspected.warning, !warning.isEmpty {
+                            InlineNoticeBanner(
+                                warning,
+                                title: inspected.kind == "zkmoney_bearer_claim_link" ? "Bearer Claim Link" : "Privacy Check",
+                                tone: .attention, symbol: "exclamationmark.triangle.fill"
+                            )
+                        }
+                        if let recipient = inspected.recipient {
+                            LabeledContent("Recipient") {
+                                ShieldedWalletAddress(address: recipient, copyLabel: "Copy recipient")
                             }
-                            if let recipient = inspected.recipient {
-                                LabeledContent("Recipient") {
-                                    ShieldedWalletAddress(address: recipient, copyLabel: "Copy recipient")
+                        }
+                        if inspected.kind == "aztec_payment_request",
+                           let tok = inspected.tokenAddress, let amt = inspected.amountAtomic {
+                            LabeledContent("Amount") {
+                                Text(verbatim: wallet.formatAmount(atomic: amt, tokenAddress: tok)).monospacedDigit()
+                            }
+                            if let memo = inspected.memoSanitizedPlainText, !memo.isEmpty {
+                                LabeledContent("Memo") {
+                                    Text(verbatim: memo)
+                                        .lineLimit(4)
+                                        .truncationMode(.tail)
+                                        .multilineTextAlignment(.trailing)
+                                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
-                            if inspected.kind == "aztec_payment_request",
-                               let tok = inspected.tokenAddress, let amt = inspected.amountAtomic {
-                                LabeledContent("Amount") {
-                                    Text(verbatim: wallet.formatAmount(atomic: amt, tokenAddress: tok)).monospacedDigit()
-                                }
-                                if let memo = inspected.memoSanitizedPlainText, !memo.isEmpty {
-                                    LabeledContent("Memo") {
-                                        Text(verbatim: memo)
-                                            .lineLimit(4)
-                                            .truncationMode(.tail)
-                                            .multilineTextAlignment(.trailing)
-                                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
-                                            .fixedSize(horizontal: false, vertical: true)
+                        } else if inspected.kind == "aztec_bare_address" {
+                            tokenAmountFields(
+                                tag: $sendTokenTag,
+                                custom: $sendCustomToken,
+                                amount: $sendAmountDecimal,
+                                decimals: resolvedSendBareTarget?.decimals ?? 6,
+                                onTokenChange: { next in
+                                    if let tok = resolvedToken(for: next) {
+                                        sendMaxFeeAtomic = tok.defaultMaxFeeAtomic
                                     }
+                                },
+                                onFieldChange: {}
+                            )
+                        }
+                        if inspected.kind != "zkmoney_bearer_claim_link" {
+                            Picker("Fee Payment", selection: $sendFeeRail) {
+                                Text("Private fee (Recommended)").tag("private_fpc")
+                                Text("Sponsored (Testnet free gas)").tag("sponsored_fpc")
+                                if showAdvancedFees || sendFeeRail == "native_fee_juice" {
+                                    Text("Native Fee Juice (Public L2)").tag("native_fee_juice")
                                 }
-                            } else if inspected.kind == "aztec_bare_address" {
-                                tokenAmountFields(
-                                    tag: $sendTokenTag,
-                                    custom: $sendCustomToken,
-                                    amount: $sendAmountDecimal,
-                                    decimals: resolvedSendBareTarget?.decimals ?? 6,
-                                    onTokenChange: { next in
-                                        if let tok = resolvedToken(for: next) {
-                                            sendMaxFeeAtomic = tok.defaultMaxFeeAtomic
-                                        }
-                                    },
-                                    onFieldChange: {}
-                                )
                             }
-                            if inspected.kind != "zkmoney_bearer_claim_link" {
-                                Picker("Fee Payment", selection: $sendFeeRail) {
-                                    Text("Private fee (Recommended)").tag("private_fpc")
-                                    Text("Sponsored (Testnet free gas)").tag("sponsored_fpc")
-                                    if showAdvancedFees || sendFeeRail == "native_fee_juice" {
-                                        Text("Native Fee Juice (Public L2)").tag("native_fee_juice")
+                            .onChange(of: sendFeeRail) { _, next in
+                                if next != "native_fee_juice" { allowPublicFeeJuice = false }
+                            }
+                            if inspected.requiresPublicHandshake {
+                                Toggle("Allow public first-contact handshake for this recipient", isOn: $allowPublicHandshake)
+                            }
+                            if sendFeeRail == "native_fee_juice" {
+                                Toggle("Acknowledge Native Fee Juice reveals my Aztec address on L2", isOn: $allowPublicFeeJuice)
+                            }
+                            DisclosureGroup(isExpanded: $showAdvancedFees) {
+                                TextField("Max Fee (Atomic)", text: $sendMaxFeeAtomic, prompt: Text("100000"))
+                                    .monospacedDigit()
+                                if sendFeeRail != "native_fee_juice" {
+                                    Button("Switch to Native Fee Juice (Public L2)") {
+                                        sendFeeRail = "native_fee_juice"
                                     }
+                                    .font(.caption)
                                 }
-                                .onChange(of: sendFeeRail) { _, next in
-                                    if next != "native_fee_juice" { allowPublicFeeJuice = false }
-                                }
-                                if inspected.requiresPublicHandshake {
-                                    Toggle("Allow public first-contact handshake for this recipient", isOn: $allowPublicHandshake)
-                                }
-                                if sendFeeRail == "native_fee_juice" {
-                                    Toggle("Acknowledge Native Fee Juice reveals my Aztec address on L2", isOn: $allowPublicFeeJuice)
-                                }
-                                DisclosureGroup("Advanced fee options", isExpanded: $showAdvancedFees) {
-                                    TextField("Max Fee (Atomic)", text: $sendMaxFeeAtomic, prompt: Text("100000"))
-                                        .monospacedDigit()
-                                    if sendFeeRail != "native_fee_juice" {
-                                        Button("Switch to Native Fee Juice (Public L2)") {
-                                            sendFeeRail = "native_fee_juice"
-                                        }
-                                        .font(.caption)
-                                    }
-                                }
+                            } label: {
+                                Text("Advanced fee options")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                             }
                         }
                     }
                 }
-                .formStyle(.grouped)
-                .frame(maxHeight: 430)
-                .textSelection(.enabled)
             } footer: {
                 Button("Cancel") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
                 Spacer()
@@ -1022,31 +1019,32 @@ struct AztecWalletView: View {
                 .buttonStyle(.cloakProminent)
                 .disabled(wallet.busy || !wallet.online || !canPrepareSend)
             }
-            .modalEditingGuard(wallet.busy)
         }
     }
 
     private var bridgeSheet: some View {
-        ActionSheetChrome(
+        aztecSheet(
             title: "Ethereum ↔ Aztec Bridge",
             subtitle: "Move tokens into or out of confidential Aztec notes with deterministic recovery.",
-            symbol: "arrow.left.arrow.right.circle", width: 540,
-            onDismissRequest: { if !wallet.busy { activeSheet = nil } }
+            symbol: "arrow.left.arrow.right.circle",
+            width: 540
         ) {
-            Form {
-                if let err = wallet.lastError {
-                    Section { ShieldedWalletProblemText(message: err) }
+            Section {
+                Picker("Direction", selection: $bridgeMode) {
+                    ForEach(AztecBridgeMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
                 }
-                Section {
-                    Picker("Direction", selection: $bridgeMode) {
-                        ForEach(AztecBridgeMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .onChange(of: bridgeMode) { _, _ in wallet.clearBridgeDrafts() }
-                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .onChange(of: bridgeMode) { _, _ in wallet.clearBridgeDrafts() }
+            }
 
-                Section(bridgeMode == .deposit ? "Deposit Details (L1 → Private Aztec)" : "Withdrawal Details (Private Aztec → L1)") {
+            Section(bridgeMode == .deposit ? "Deposit Details (L1 → Private Aztec)" : "Withdrawal Details (Private Aztec → L1)") {
+                if !wallet.hasVerifiedBridgeTokens {
+                    InlineNoticeBanner(
+                        "No audited Ethereum Sepolia portal contracts are pinned for Aztec Testnet Alpha yet. Switch to Local Sandbox to test bridging locally.",
+                        title: "Bridge Portals Not Yet Pinned", tone: .attention, symbol: "exclamationmark.triangle.fill"
+                    )
+                } else {
                     Picker("Token", selection: $bridgeTokenTag) {
                         ForEach(wallet.availableTokens) { tok in
                             Text("\(tok.symbol) — \(tok.name)").tag(tok.l2TokenAddress)
@@ -1074,29 +1072,30 @@ struct AztecWalletView: View {
                         }
                     }
                 }
+            }
 
-                if bridgeMode == .deposit, let dep = wallet.preparedBridgeDeposit {
-                    Section("Prepared Deposit (Durable)") {
-                        LabeledContent("Deposit Nonce") { Text(verbatim: "#\(dep.depositNonce)").monospacedDigit() }
-                        LabeledContent("Exact Approve") {
-                            Text(verbatim: wallet.formatAmount(atomic: dep.exactErc20ApproveAmountAtomic, tokenAddress: dep.tokenAddress, isL1: true))
-                                .monospacedDigit()
-                        }
-                        LabeledContent("Pinned Portal") { ShieldedWalletAddress(address: dep.portalAddress, sensitive: false) }
-                        LabeledContent("Secret Hash") { ShieldedWalletAddress(address: dep.secretHashHex, sensitive: false) }
+            if bridgeMode == .deposit, let dep = wallet.preparedBridgeDeposit {
+                Section("Prepared Deposit (Durable)") {
+                    LabeledContent("Deposit Nonce") { Text(verbatim: "#\(dep.depositNonce)").monospacedDigit() }
+                    LabeledContent("Exact Approve") {
+                        Text(verbatim: wallet.formatAmount(atomic: dep.exactErc20ApproveAmountAtomic, tokenAddress: dep.tokenAddress, isL1: true))
+                            .monospacedDigit()
                     }
-                } else if bridgeMode == .withdraw, let wd = wallet.preparedWithdrawal {
-                    Section("Withdrawal Disclosure") {
-                        Text(verbatim: wd.disclosure)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    LabeledContent(wallet.network == .sandbox ? "Sandbox Portal" : "Pinned Portal") {
+                        ShieldedWalletAddress(address: dep.portalAddress, sensitive: false)
+                    }
+                    LabeledContent(dep.secretHashAlgorithm == "poseidon2" ? "Poseidon2 Secret Hash" : "Offline Simulation Hash (Not Poseidon2)") {
+                        ShieldedWalletAddress(address: dep.secretHashHex, sensitive: false)
                     }
                 }
+            } else if bridgeMode == .withdraw, let wd = wallet.preparedWithdrawal {
+                Section("Withdrawal Disclosure") {
+                    Text(verbatim: wd.disclosure)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .formStyle(.grouped)
-            .frame(maxHeight: 430)
-            .textSelection(.enabled)
         } footer: {
             Button("Close") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
             Spacer()
@@ -1117,100 +1116,103 @@ struct AztecWalletView: View {
             .buttonStyle(.cloakProminent)
             .disabled(wallet.busy || !canSubmitBridge)
         }
-        .modalEditingGuard(wallet.busy)
     }
 
     private func claimBridgeSheet(_ claim: AztecBalancesSnapshot.PendingBridgeClaim) -> some View {
-        let isFinalizing = claim.status == "claiming"
-        let canProceed = claimL1Finalized && claimL2TreeIncluded && (!isFinalizing || claimL2Finalized)
-        return ActionSheetChrome(
-            title: isFinalizing ? "Finalize Private Bridge Claim" : "Claim Private Bridge Notes",
-            subtitle: isFinalizing
-                ? "Confirm L2 finality to mark this bridge deposit claimed."
-                : "Re-derives your claim secret locally and verifies L1→L2 inclusion.",
-            symbol: "tray.and.arrow.down.fill", width: 500,
-            onDismissRequest: { if !wallet.busy { activeSheet = nil } }
+        let isClaiming = claim.status == "claiming"
+        let proverActive = wallet.balances?.proverActive == true
+        return aztecSheet(
+            title: isClaiming ? "Awaiting L2 Bridge Claim Finality" : "Claim Private Bridge Notes",
+            subtitle: isClaiming
+                ? "Finality is verified on-chain via Reconcile once the native prover broadcast confirms."
+                : "Re-derives your claim secret locally and submits a private L2 claim via the native Barretenberg prover.",
+            symbol: "tray.and.arrow.down.fill",
+            width: 500,
+            maxHeight: 350
         ) {
-            Form {
-                if let err = wallet.lastError {
-                    Section { ShieldedWalletProblemText(message: err) }
-                }
-                Section("Deposit Summary") {
-                    LabeledContent("Amount") {
-                        Text(verbatim: wallet.formatAmount(atomic: claim.amountAtomic, tokenAddress: claim.tokenAddress, isL1: true))
-                            .monospacedDigit()
-                    }
-                    LabeledContent("Deposit Nonce") { Text(verbatim: "#\(claim.depositNonce)").monospacedDigit() }
-                    LabeledContent("Status") { Text(verbatim: claim.status.capitalized).foregroundStyle(.secondary) }
-                    LabeledContent("Secret Hash") { ShieldedWalletAddress(address: claim.secretHashHex, sensitive: false) }
-                    Toggle("Ethereum L1 deposit transaction is finalized", isOn: $claimL1Finalized)
-                    Toggle("Aztec L1→L2 message tree inclusion confirmed", isOn: $claimL2TreeIncluded)
-                    if isFinalizing {
-                        Toggle("Aztec L2 private claim transaction is finalized", isOn: $claimL2Finalized)
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            .frame(maxHeight: 350)
-            .textSelection(.enabled)
-        } footer: {
-            Button("Cancel") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
-            Spacer()
-            Button(wallet.busy ? "Claiming…" : (isFinalizing ? "Mark Claim Finalized" : "Start Private Claim")) {
-                Task {
-                    await wallet.claimBridgeDeposit(
-                        claimId: claim.claimId,
-                        l1Finalized: claimL1Finalized,
-                        l2MessageTreeIncluded: claimL2TreeIncluded,
-                        finalizeL2: isFinalizing && claimL2Finalized
+            if !proverActive {
+                Section {
+                    InlineNoticeBanner(
+                        "Install and activate the verified Aztec PXE + native Barretenberg prover runtime before claiming private L1→L2 bridge notes.",
+                        title: "Prover Runtime Required", tone: .attention, symbol: "cpu"
                     )
-                    if wallet.lastError == nil { activeSheet = nil }
+                }
+            } else if isClaiming {
+                Section {
+                    InlineNoticeBanner(
+                        "This claim is in progress. Use Sync / Reconcile to mark it complete after the L2 claim transaction finalizes on-chain.",
+                        title: "Verified On-Chain Finality Required", tone: .attention, symbol: "clock.badge.checkmark"
+                    )
                 }
             }
-            .buttonStyle(.cloakProminent)
-            .disabled(wallet.busy || !canProceed)
+            Section("Deposit Summary") {
+                LabeledContent("Amount") {
+                    Text(verbatim: wallet.formatAmount(atomic: claim.amountAtomic, tokenAddress: claim.tokenAddress, isL1: true))
+                        .monospacedDigit()
+                }
+                LabeledContent("Deposit Nonce") { Text(verbatim: "#\(claim.depositNonce)").monospacedDigit() }
+                LabeledContent("Status") { Text(verbatim: claim.status.capitalized).foregroundStyle(.secondary) }
+                LabeledContent("Secret Hash") { ShieldedWalletAddress(address: claim.secretHashHex, sensitive: false) }
+            }
+        } footer: {
+            Button(isClaiming ? "Close" : "Cancel") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
+            Spacer()
+            if !isClaiming {
+                Button(wallet.busy ? "Claiming…" : "Claim Private Notes") {
+                    Task {
+                        await wallet.claimBridgeDeposit(
+                            claimId: claim.claimId,
+                            l1Finalized: true,
+                            l2MessageTreeIncluded: true,
+                            finalizeL2: false
+                        )
+                        if wallet.lastError == nil { activeSheet = nil }
+                    }
+                }
+                .buttonStyle(.cloakProminent)
+                .disabled(wallet.busy || !proverActive || wallet.p256LocalKeyMissing)
+            }
         }
-        .modalEditingGuard(wallet.busy)
     }
 
     private var exportBackupSheet: some View {
-        ActionSheetChrome(
+        aztecSheet(
             title: "Export Encrypted Backup (.cloakaztec)",
             subtitle: "Encrypted with PBKDF2-HMAC-SHA512 (600,000 rounds) and ChaCha20-Poly1305.",
-            symbol: "key.fill", width: 520,
-            onDismissRequest: { if !wallet.busy { activeSheet = nil } }
+            symbol: "key.fill",
+            maxHeight: 340
         ) {
-            Form {
-                if let err = wallet.lastError {
-                    Section { ShieldedWalletProblemText(message: err) }
+            if wallet.activeAccountType == .ecdsaR1SecureEnclave {
+                Section {
+                    InlineNoticeBanner(
+                        "Hardware P-256 keys stay bound to this Mac's Apple Secure Enclave and are NOT inside this backup. Restoring on another Mac opens read-only.",
+                        title: "Hardware Key Not Exportable", tone: .attention, symbol: "exclamationmark.shield"
+                    )
                 }
-                if let backup = wallet.exportedBackup {
-                    Section("Encrypted Recovery Envelope") {
-                        InlineNoticeBanner(
-                            "Store this envelope and passphrase offline. Restoring locks spending until an L1 bridge scan finishes.",
-                            title: "Keep Offline", tone: .attention, symbol: "lock.shield"
-                        )
-                        Text(verbatim: backup.envelopeBase64)
-                            .font(.caption2.monospaced()).lineLimit(4).truncationMode(.middle).privacySensitive()
-                        HStack {
-                            ShieldedCopyButton(text: backup.envelopeBase64, sensitive: true, label: "Copy Envelope")
-                            Spacer()
-                            Text(verbatim: "\(backup.format) v\(backup.version)").font(.caption2).foregroundStyle(.secondary)
-                        }
+            }
+            if let backup = wallet.exportedBackup {
+                Section("Encrypted Recovery Envelope") {
+                    InlineNoticeBanner(
+                        "Store this envelope and passphrase offline. Restoring locks spending until an L1 bridge scan finishes.",
+                        title: "Keep Offline", tone: .attention, symbol: "lock.shield"
+                    )
+                    Text(verbatim: backup.envelopeBase64)
+                        .font(.caption2.monospaced()).lineLimit(4).truncationMode(.middle).privacySensitive()
+                    HStack {
+                        ShieldedCopyButton(text: backup.envelopeBase64, sensitive: true, label: "Copy Envelope")
+                        Spacer()
+                        Text(verbatim: "\(backup.format) v\(backup.version)").font(.caption2).foregroundStyle(.secondary)
                     }
-                } else {
-                    Section("Backup Passphrase") {
-                        SecureField("Passphrase (12+ characters)", text: $backupPassphrase).disabled(wallet.busy)
-                        SecureField("Confirm Passphrase", text: $backupConfirmPassphrase).disabled(wallet.busy)
-                        if !backupConfirmPassphrase.isEmpty && backupPassphrase != backupConfirmPassphrase {
-                            Text("Passphrases do not match.").font(.caption).foregroundStyle(.red)
-                        }
+                }
+            } else {
+                Section("Backup Passphrase") {
+                    SecureField("Passphrase (12+ characters)", text: $backupPassphrase).disabled(wallet.busy)
+                    SecureField("Confirm Passphrase", text: $backupConfirmPassphrase).disabled(wallet.busy)
+                    if !backupConfirmPassphrase.isEmpty && backupPassphrase != backupConfirmPassphrase {
+                        Text("Passphrases do not match.").font(.caption).foregroundStyle(.red)
                     }
                 }
             }
-            .formStyle(.grouped)
-            .frame(maxHeight: 340)
-            .textSelection(.enabled)
         } footer: {
             Button(wallet.exportedBackup == nil ? "Cancel" : "Done") { activeSheet = nil }
                 .keyboardShortcut(.cancelAction).disabled(wallet.busy)
@@ -1226,32 +1228,23 @@ struct AztecWalletView: View {
                 .disabled(wallet.busy || !canExportBackup)
             }
         }
-        .modalEditingGuard(wallet.busy)
     }
 
     private var restoreBackupSheet: some View {
-        ActionSheetChrome(
+        aztecSheet(
             title: "Restore Aztec Backup (.cloakaztec)",
             subtitle: "Restored accounts stay in reconciling state until L1 bridge gap-limit scan completes.",
-            symbol: "arrow.counterclockwise.circle", width: 520,
-            onDismissRequest: { if !wallet.busy { activeSheet = nil } }
+            symbol: "arrow.counterclockwise.circle",
+            maxHeight: 340
         ) {
-            Form {
-                if let err = wallet.lastError {
-                    Section { ShieldedWalletProblemText(message: err) }
-                }
-                Section("Encrypted Backup (\(wallet.network.title))") {
-                    TextField(
-                        "Base64 Envelope", text: $restoreEnvelopeInput,
-                        prompt: Text("Paste base64 .cloakaztec envelope"), axis: .vertical
-                    )
-                    .lineLimit(3...5).monospaced().disabled(wallet.busy)
-                    SecureField("Backup Passphrase (12+ characters)", text: $restorePassphrase).disabled(wallet.busy)
-                }
+            Section("Encrypted Backup (\(wallet.network.title))") {
+                TextField(
+                    "Base64 Envelope", text: $restoreEnvelopeInput,
+                    prompt: Text("Paste base64 .cloakaztec envelope"), axis: .vertical
+                )
+                .lineLimit(3...5).monospaced().disabled(wallet.busy)
+                SecureField("Backup Passphrase (12+ characters)", text: $restorePassphrase).disabled(wallet.busy)
             }
-            .formStyle(.grouped)
-            .frame(maxHeight: 340)
-            .textSelection(.enabled)
         } footer: {
             Button("Cancel") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
             Spacer()
@@ -1267,7 +1260,6 @@ struct AztecWalletView: View {
             .buttonStyle(.cloakProminent)
             .disabled(wallet.busy || !canRestoreBackup)
         }
-        .modalEditingGuard(wallet.busy)
     }
 
     @ViewBuilder
@@ -1366,9 +1358,6 @@ struct AztecWalletView: View {
         withdrawRecipientL1 = ""
         withdrawPermissionlessRelayer = true
         withdrawPinnedCallerL1 = ""
-        claimL1Finalized = false
-        claimL2TreeIncluded = false
-        claimL2Finalized = false
         backupPassphrase = ""
         backupConfirmPassphrase = ""
         restoreEnvelopeInput = ""
