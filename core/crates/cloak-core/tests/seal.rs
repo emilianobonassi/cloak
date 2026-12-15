@@ -423,8 +423,11 @@ fn cli_builder_touch_id_seatbelt_memory_governor_and_backup_o_nofollow() {
     assert!(inv.argv.contains(&"--direct".to_string()));
     assert!(inv.argv.contains(&"--execute".to_string()));
     assert!(inv.disclosures.iter().any(|d| d.contains(BACKUP_WARNING)));
-    assert!(inv.seatbelt_profile.contains("(deny network*)"));
-    assert!(inv.seatbelt_profile.contains("(deny file-write*)"));
+    #[cfg(unix)]
+    {
+        assert!(inv.seatbelt_profile.contains("(deny network*)"));
+        assert!(inv.seatbelt_profile.contains("(deny file-write*)"));
+    }
 
     // Real macOS Seatbelt profile execution check
     #[cfg(target_os = "macos")]
@@ -539,14 +542,26 @@ fn cli_builder_touch_id_seatbelt_memory_governor_and_backup_o_nofollow() {
         assert_eq!(perms, 0o600);
     }
 
-    // Seatbelt rejects plain socks5:// (DNS leak risk) and allows socks5h:// only
+    // Seatbelt always rejects backslashes on every OS (SBPL injection protection)
     assert_eq!(
-        build_seatbelt_profile(work.to_str().unwrap(), "socks5://127.0.0.1:9050")
+        build_seatbelt_profile(r"C:\tmp\bad", "socks5h://127.0.0.1:9050")
             .unwrap_err()
             .code,
-        "seal_needs_tor"
+        "seal_unsafe_path"
     );
-    assert!(build_seatbelt_profile(work.to_str().unwrap(), "socks5h://127.0.0.1:9050").is_ok());
+    // Seatbelt rejects plain socks5:// (DNS leak risk) and allows socks5h:// only
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            build_seatbelt_profile(work.to_str().unwrap(), "socks5://127.0.0.1:9050")
+                .unwrap_err()
+                .code,
+            "seal_needs_tor"
+        );
+        assert!(
+            build_seatbelt_profile(work.to_str().unwrap(), "socks5h://127.0.0.1:9050").is_ok()
+        );
+    }
 
     // Post-canonicalization Seatbelt metacharacter guard: symlink target containing `"` or `)` rejected
     #[cfg(unix)]
@@ -584,12 +599,15 @@ fn cli_builder_touch_id_seatbelt_memory_governor_and_backup_o_nofollow() {
     )
     .unwrap();
     assert!(export_inv.tor_proxy_env.is_empty());
-    assert!(export_inv.seatbelt_profile.contains("(deny network*)"));
-    assert!(
-        !export_inv
-            .seatbelt_profile
-            .contains("allow network-outbound")
-    );
+    #[cfg(unix)]
+    {
+        assert!(export_inv.seatbelt_profile.contains("(deny network*)"));
+        assert!(
+            !export_inv
+                .seatbelt_profile
+                .contains("allow network-outbound")
+        );
+    }
 
     // MemoryGovernor headroom check recommends unloading active heavy LLM
     let gov = MemoryGovernor::default();
@@ -621,9 +639,18 @@ fn canonical_sepolia_config_and_two_step_minimum_guards() {
 
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_str().unwrap();
-    let sbpl = build_loopback_rpc_seatbelt_profile(base, 43210).expect("loopback seatbelt");
-    assert!(sbpl.contains(r#"(deny network*)"#));
-    assert!(sbpl.contains(r#"(remote tcp "localhost:43210")"#));
+    assert_eq!(
+        build_loopback_rpc_seatbelt_profile(r"C:\tmp\bad", 43210)
+            .unwrap_err()
+            .code,
+        "seal_unsafe_path"
+    );
+    #[cfg(unix)]
+    {
+        let sbpl = build_loopback_rpc_seatbelt_profile(base, 43210).expect("loopback seatbelt");
+        assert!(sbpl.contains(r#"(deny network*)"#));
+        assert!(sbpl.contains(r#"(remote tcp "localhost:43210")"#));
+    }
 
     let usdc_idle = "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:idle";
     let usdc_aave = "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:aave";
