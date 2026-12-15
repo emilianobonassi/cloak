@@ -112,6 +112,7 @@ pub struct SealExecuteResult {
 
 struct ActiveExecSlot {
     id: u64,
+    work_dir: PathBuf,
     network_run: bool,
     tx: watch::Sender<bool>,
 }
@@ -143,7 +144,10 @@ impl Drop for CancelSlotGuard {
     }
 }
 
-fn register_exec_cancel(network_run: bool) -> (CancelSlotGuard, watch::Receiver<bool>) {
+fn register_exec_cancel(
+    work_dir: &Path,
+    network_run: bool,
+) -> (CancelSlotGuard, watch::Receiver<bool>) {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = watch::channel(false);
@@ -152,26 +156,38 @@ fn register_exec_cancel(network_run: bool) -> (CancelSlotGuard, watch::Receiver<
         .unwrap_or_else(|e| e.into_inner())
         .push(ActiveExecSlot {
             id,
+            work_dir: work_dir.to_path_buf(),
             network_run,
             tx,
         });
     (CancelSlotGuard(id), rx)
 }
 
-/// Immediately cancels active confined SEAL executions and their loopback RPC bridges.
-/// When `network_only` is true, offline zero-network backup exports are preserved.
-pub fn cancel_active_executions(network_only: bool) -> usize {
+fn cancel_executions_matching(work_dir: Option<&Path>, network_only: bool) -> usize {
+    let target = work_dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()));
     let slots = active_exec_slots()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let mut count = 0usize;
     for slot in slots.iter() {
-        if (!network_only || slot.network_run) && !*slot.tx.borrow() {
+        let dir_ok = target.as_ref().is_none_or(|t| &slot.work_dir == t);
+        if dir_ok && (!network_only || slot.network_run) && !*slot.tx.borrow() {
             let _ = slot.tx.send(true);
             count += 1;
         }
     }
     count
+}
+
+/// Immediately cancels active confined SEAL executions and their loopback RPC bridges.
+/// When `network_only` is true, offline zero-network backup exports are preserved.
+pub fn cancel_active_executions(network_only: bool) -> usize {
+    cancel_executions_matching(None, network_only)
+}
+
+/// Immediately cancels active confined SEAL executions bound to a specific `work_dir`.
+pub fn cancel_work_dir_executions(work_dir: &Path, network_only: bool) -> usize {
+    cancel_executions_matching(Some(work_dir), network_only)
 }
 
 struct TempFileGuard {
@@ -910,7 +926,7 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     let recovery_words_in = req.recovery_words.take().map(Zeroizing::new);
     let work_dir = prepare_owner_only_dir(Path::new(&req.work_dir))?;
     let is_offline_export = matches!(req.action, SealAction::AccountExport { .. });
-    let (_cancel_guard, mut cancel_rx) = register_exec_cancel(!is_offline_export);
+    let (_cancel_guard, mut cancel_rx) = register_exec_cancel(&work_dir, !is_offline_export);
     let dir_lock = work_dir_mutex(&work_dir);
     let _db_guard = tokio::select! {
         _ = cancel_rx.changed() => {

@@ -17,7 +17,7 @@ use cloak_core::seal::{
     validate_seal_address, write_encrypted_backup_atomic,
 };
 use cloak_core::seal_exec::{
-    SealExecuteRequest, cancel_active_executions, execute_confined, prepare_owner_only_dir,
+    SealExecuteRequest, cancel_work_dir_executions, execute_confined, prepare_owner_only_dir,
     rpc_method_allowed, sweep_stale_ephemeral_files, verify_backup_file, verify_pinned_binary,
 };
 use cloak_core::security_profile::SecurityProfile;
@@ -1681,11 +1681,8 @@ async fn execute_confined_cancellation_governor_headroom_and_dryrun_payment_clea
     };
     let handle = tokio::spawn(execute_confined(req));
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let signalled = cancel_active_executions(true);
-    assert!(
-        signalled >= 1,
-        "expected active network run to be cancelled"
-    );
+    let signalled = cancel_work_dir_executions(&work, true);
+    assert_eq!(signalled, 1, "expected active network run to be cancelled");
     let cancel_err = handle.await.unwrap().unwrap_err();
     assert_eq!(cancel_err.code, "seal_cancelled");
     assert!(
