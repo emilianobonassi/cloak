@@ -17,7 +17,7 @@ use cloak_core::seal::{
 };
 use cloak_core::seal_exec::{
     SealExecuteRequest, execute_confined, prepare_owner_only_dir, rpc_method_allowed,
-    verify_backup_file, verify_pinned_binary,
+    sweep_stale_ephemeral_files, verify_backup_file, verify_pinned_binary,
 };
 use cloak_core::security_profile::SecurityProfile;
 use serde_json::json;
@@ -1542,4 +1542,55 @@ echo '{"schemaVersion":1,"ok":true,"data":{"reaped":true}}'
         "grandchild delayed exit: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn sweep_stale_ephemeral_files_cleans_orphans_and_preserves_durable_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let state = work.join("state");
+    fs::create_dir_all(&state).unwrap();
+
+    let stale_key = work.join(".cloak-seal-key-orphan");
+    let stale_bin = work.join(".cloak-seal-bin-orphan");
+    let stale_words = state.join("words-orphan.txt");
+    let stale_export = state.join("export-orphan.json");
+    let durable_wallet = state.join("seal-wallet.json");
+    let durable_cfg = work.join("testnet-config.json");
+    let durable_payment = state.join("payment-123.json");
+    let symlink_target = dir.path().join("outside-target.txt");
+    let symlink_orphan = work.join(".cloak-seal-link");
+
+    fs::write(&stale_key, "0xdeadbeef").unwrap();
+    fs::write(&stale_bin, b"elf").unwrap();
+    fs::write(&stale_words, "alpha beta").unwrap();
+    fs::write(&stale_export, "{}").unwrap();
+    fs::write(&durable_wallet, "{\"wallet\":true}").unwrap();
+    fs::write(&durable_cfg, "{}").unwrap();
+    fs::write(&durable_payment, "{}").unwrap();
+    fs::write(&symlink_target, "keep me").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&symlink_target, &symlink_orphan).unwrap();
+
+    // Fresh files must survive a 600s threshold.
+    assert_eq!(
+        sweep_stale_ephemeral_files(&work, std::time::Duration::from_secs(600)),
+        0
+    );
+    assert!(stale_key.exists());
+
+    // Zero-age sweep removes all 4 ephemeral orphans while preserving durable files and symlinks.
+    assert_eq!(
+        sweep_stale_ephemeral_files(&work, std::time::Duration::ZERO),
+        4
+    );
+    assert!(!stale_key.exists());
+    assert!(!stale_bin.exists());
+    assert!(!stale_words.exists());
+    assert!(!stale_export.exists());
+    assert!(durable_wallet.exists());
+    assert!(durable_cfg.exists());
+    assert!(durable_payment.exists());
+    assert!(symlink_target.exists());
+    assert_eq!(fs::read_to_string(&symlink_target).unwrap(), "keep me");
 }

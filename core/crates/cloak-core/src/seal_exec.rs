@@ -270,6 +270,75 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
     read_regular_file_nofollow_with_mode(path, max_bytes).map(|(buf, _)| buf)
 }
 
+#[cfg(target_os = "macos")]
+fn try_clonefile_nofollow(src: &Path, dst: &Path) -> bool {
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let (Ok(src_c), Ok(dst_c)) = (
+        std::ffi::CString::new(src.as_os_str().as_encoded_bytes()),
+        std::ffi::CString::new(dst.as_os_str().as_encoded_bytes()),
+    ) else {
+        return false;
+    };
+    unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_clonefile_nofollow(_src: &Path, _dst: &Path) -> bool {
+    false
+}
+
+/// Removes orphaned ephemeral `.cloak-seal-*` and staging files older than `max_age`.
+/// Never follows symlinks and never touches durable state (`seal-wallet.json`, `payment-*.json`).
+pub fn sweep_stale_ephemeral_files(work_dir: &Path, max_age: Duration) -> usize {
+    let now = std::time::SystemTime::now();
+    let targets: [(PathBuf, &[&str]); 2] = [
+        (work_dir.to_path_buf(), &[".cloak-seal-"]),
+        (work_dir.join("state"), &["export-", "words-"]),
+    ];
+    let mut swept = 0usize;
+    for (dir, prefixes) in targets {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !prefixes.iter().any(|p| name.starts_with(p)) {
+                continue;
+            }
+            let Ok(md) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !md.file_type().is_file() {
+                continue;
+            }
+            let is_stale = max_age.is_zero()
+                || md
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= max_age);
+            if !is_stale {
+                continue;
+            }
+            let sensitive =
+                name.contains("key") || name.contains("words") || name.contains("import");
+            drop(TempFileGuard {
+                path,
+                zeroize_bytes: if sensitive {
+                    md.len().max(1) as usize
+                } else {
+                    0
+                },
+            });
+            swept += 1;
+        }
+    }
+    swept
+}
+
 fn verify_or_stage_binary(
     path: &str,
     expected_sha256_hex: &str,
@@ -312,28 +381,59 @@ fn verify_or_stage_binary(
         )?;
     }
 
-    let mut staged = if let Some(dir) = stage_dir {
+    let mut cloned_guard: Option<TempFileGuard> = None;
+    let mut staged: Option<(File, TempFileGuard)> = None;
+    if let Some(dir) = stage_dir {
         let dest = dir.join(format!(".cloak-seal-bin-{}", uuid::Uuid::new_v4()));
-        let mut wopts = OpenOptions::new();
-        wopts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            wopts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
-        }
-        let f = wopts
-            .open(&dest)
-            .map_err(map_err("seal_io_error", "Cannot stage binary"))?;
-        Some((
-            f,
-            TempFileGuard {
-                path: dest,
+        if try_clonefile_nofollow(Path::new(&clean), &dest) {
+            let guard = TempFileGuard {
+                path: dest.clone(),
                 zeroize_bytes: 0,
-            },
-        ))
-    } else {
-        None
-    };
+            };
+            let cloned = open_nofollow(&dest.to_string_lossy(), false)
+                .map_err(|e| SealError::new("seal_io_error", e.message))?;
+            let cmd = cloned
+                .metadata()
+                .map_err(map_err("seal_io_error", "Cannot stat cloned binary"))?;
+            ensure(
+                cmd.file_type().is_file(),
+                "seal_unsafe_path",
+                "Cloned SEAL binary must be a regular file.",
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                ensure(
+                    cmd.uid() == unsafe { libc::geteuid() },
+                    "seal_unsafe_path",
+                    "Cloned SEAL binary must be user-owned.",
+                )?;
+                cloned
+                    .set_permissions(fs::Permissions::from_mode(0o500))
+                    .map_err(map_err("seal_io_error", "fchmod 0500 failed"))?;
+            }
+            src = cloned;
+            cloned_guard = Some(guard);
+        } else {
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                wopts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+            }
+            let f = wopts
+                .open(&dest)
+                .map_err(map_err("seal_io_error", "Cannot stage binary"))?;
+            staged = Some((
+                f,
+                TempFileGuard {
+                    path: dest,
+                    zeroize_bytes: 0,
+                },
+            ));
+        }
+    }
 
     let mut hasher = Sha256::new();
     let mut total = 0u64;
@@ -375,12 +475,10 @@ fn verify_or_stage_binary(
             f.set_permissions(fs::Permissions::from_mode(0o500))
                 .map_err(map_err("seal_io_error", "fchmod 0500 failed"))?;
         }
-        f.sync_all()
-            .map_err(map_err("seal_io_error", "Binary sync failed"))?;
         drop(f);
         Some(guard)
     } else {
-        None
+        cloned_guard
     };
     Ok((
         SealVerifiedBinary {
@@ -690,6 +788,7 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     let recovery_words_in = req.recovery_words.take().map(Zeroizing::new);
     let work_dir = prepare_owner_only_dir(Path::new(&req.work_dir))?;
     let state_dir = prepare_owner_only_dir(&work_dir.join("state"))?;
+    let _ = sweep_stale_ephemeral_files(&work_dir, Duration::from_secs(600));
     let config_path = work_dir.join("testnet-config.json");
     write_atomic_owner_file(&config_path, canonical_sepolia_config_json()?.as_bytes())?;
     let db_path = state_dir.join("seal-wallet.json");
