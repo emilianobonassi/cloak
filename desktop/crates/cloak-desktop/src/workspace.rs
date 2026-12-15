@@ -44,6 +44,7 @@ pub struct WorkspaceWindow {
     chat_input: Entity<InputState>,
     amount_input: Entity<InputState>,
     pub(crate) candidate_input: Entity<InputState>,
+    pub(crate) active_candidate_id: Option<uuid::Uuid>,
     subscriber: Arc<Mutex<EventSubscriber>>,
     first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
     frame_count: u64,
@@ -81,12 +82,13 @@ impl WorkspaceWindow {
         let pref_doc = service.preferences_snapshot();
         let pref_req = ResolveRequest::for_local_agent(pref_doc.active_agent_guide_id.clone());
         let pref_preview = service.preview_preferences_for(&pref_req).ok();
-        let initial_candidate_text = pref_doc
+        let initial_candidate = pref_doc
             .items
             .iter()
             .find(|i| i.status == PreferenceStatus::Pending)
-            .map(|i| i.text.clone())
-            .unwrap_or_default();
+            .map(|i| (i.id, i.text.clone()));
+        let active_candidate_id = initial_candidate.as_ref().map(|(id, _)| *id);
+        let initial_candidate_text = initial_candidate.map(|(_, t)| t).unwrap_or_default();
         let prefs = cx.new(|_| PreferencesStore::new(pref_doc, pref_preview));
 
         let chat_input =
@@ -167,6 +169,7 @@ impl WorkspaceWindow {
             chat_input,
             amount_input,
             candidate_input,
+            active_candidate_id,
             subscriber,
             first_frame_probe,
             frame_count: 0,
@@ -376,6 +379,10 @@ impl WorkspaceWindow {
             self.refresh_all_stores(cx);
         }
         self.active_sphere = target;
+        if target == CloakSphere::Local {
+            self.refresh_preferences_store(cx);
+            self.sync_candidate_input(window, cx);
+        }
         window.focus(&self.window_focus, cx);
         cx.notify();
     }
@@ -1679,7 +1686,10 @@ impl Focusable for WorkspaceWindow {
 }
 
 impl Render for WorkspaceWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.active_sphere == CloakSphere::Local {
+            self.sync_candidate_input(window, cx);
+        }
         self.frame_count = self.frame_count.saturating_add(1);
         if self.frame_count == 1
             && let Some((start, slot)) = self.first_frame_probe.take()

@@ -428,3 +428,127 @@ fn juniper_pottery_ai_profile_chat_disclosure_apply_gate_and_connected_apps_shar
     assert!(removed_text.contains("Keep outside markers."));
     assert!(!removed_text.contains("onefold:begin"));
 }
+
+#[gpui_kit::test]
+fn pending_candidate_editor_tracks_active_id_across_dismiss_save_and_reopen(
+    cx: &mut TestAppContext,
+) {
+    use cloak_core::ai_profile::AiProfileCategory;
+    use cloak_desktop_service::JUNIPER_DEFAULT_CANDIDATE_TEXT;
+    use cloak_preferences::{PreferenceScope, PreferenceStatus};
+
+    // Case 1: Two distinct pending candidates (A and B) -> edit A's draft, verify unrelated
+    // refreshes preserve it, dismiss A, save B untouched, reopen from disk -> ONLY B's own text approved!
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let cand_b_text = "Keep bullet lists to three short points.";
+    let cand_b = svc
+        .add_candidate_preference(
+            AiProfileCategory::HowIWork,
+            cand_b_text,
+            PreferenceScope::OnThisDeviceCloakAgent,
+            "Juniper Pottery",
+        )
+        .unwrap();
+
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    vcx.update(|window, cx| {
+        window.click("sphere-local", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).candidate_input_value(cx)),
+        JUNIPER_DEFAULT_CANDIDATE_TEXT
+    );
+
+    // Edit A's draft and trigger unrelated refreshes -> draft MUST be preserved!
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.candidate_input_entity().update(cx, |inp, cx| {
+                inp.set_value("Edited draft for A", window, cx)
+            });
+            v.poll_service_and_chat(cx);
+        });
+        window.click("pref-guide-toggle-writing", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).candidate_input_value(cx)),
+        "Edited draft for A"
+    );
+
+    // Dismiss A -> editor MUST immediately switch to B's exact text (NOT A's draft!).
+    vcx.update(|window, cx| {
+        window.click("pref-candidate-dismiss", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).candidate_input_value(cx)),
+        cand_b_text
+    );
+
+    // Save B untouched -> editor clears cleanly since no pending candidates remain.
+    vcx.update(|window, cx| {
+        window.click("pref-candidate-save", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(vcx.read(|cx| view.read(cx).candidate_input_value(cx)), "");
+
+    // Drop window & service, reopen fresh on the SAME SQLite dir -> verify ONLY B's own text is Approved!
+    drop(vcx);
+    drop(svc);
+    let reopened = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let items = reopened.preferences_snapshot().items;
+    let approved: Vec<_> = items
+        .iter()
+        .filter(|i| i.status == PreferenceStatus::Approved)
+        .collect();
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0].id, cand_b.id);
+    assert_eq!(approved[0].text, cand_b_text);
+    assert!(items.iter().any(
+        |i| i.text == JUNIPER_DEFAULT_CANDIDATE_TEXT && i.status == PreferenceStatus::Dismissed
+    ));
+
+    // Case 2: Saving C when D is also pending MUST load D's text into the editor (NOT leave it empty!).
+    let dir2 = TempDir::new().unwrap();
+    let svc2 = DesktopService::open_fixture_pilot(dir2.path()).unwrap();
+    let cand_d_text = "Use plain headings for release summaries.";
+    let _cand_d = svc2
+        .add_candidate_preference(
+            AiProfileCategory::MyInstructions,
+            cand_d_text,
+            PreferenceScope::OnThisDeviceCloakAgent,
+            "Juniper Pottery",
+        )
+        .unwrap();
+    let (mut vcx2, view2) = open_test_workspace(cx, svc2.clone());
+    vcx2.update(|window, cx| {
+        window.click("sphere-local", cx);
+        window.render_frame(cx);
+        window.click("pref-candidate-save", cx);
+        window.render_frame(cx);
+    });
+    assert_eq!(
+        vcx2.read(|cx| view2.read(cx).candidate_input_value(cx)),
+        cand_d_text
+    );
+    vcx2.update(|window, cx| {
+        window.click("pref-candidate-save", cx);
+        window.render_frame(cx);
+    });
+    let approved2: Vec<String> = svc2
+        .preferences_snapshot()
+        .items
+        .into_iter()
+        .filter(|i| i.status == PreferenceStatus::Approved)
+        .map(|i| i.text)
+        .collect();
+    assert_eq!(
+        approved2,
+        vec![
+            JUNIPER_DEFAULT_CANDIDATE_TEXT.to_owned(),
+            cand_d_text.to_owned()
+        ]
+    );
+}

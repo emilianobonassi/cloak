@@ -1989,6 +1989,27 @@ impl DesktopService {
         Ok(item)
     }
 
+    pub fn add_candidate_preference(
+        &self,
+        category: AiProfileCategory,
+        text: &str,
+        scope: PreferenceScope,
+        conversation_label: &str,
+    ) -> Result<PreferenceItem, ServiceError> {
+        let mut g = self.inner.lock().expect("service lock");
+        let item = PreferenceItem::new_candidate(
+            category,
+            text,
+            scope,
+            PreferenceSource::SuggestedFromChat {
+                conversation_label: conversation_label.to_owned(),
+            },
+        )?;
+        g.preferences.add_or_update_item(item.clone());
+        g.ledger.save_preferences(&g.preferences)?;
+        Ok(item)
+    }
+
     pub fn set_preference_enabled(&self, id: Uuid, enabled: bool) -> Result<(), ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
         g.preferences.set_item_enabled(id, enabled)?;

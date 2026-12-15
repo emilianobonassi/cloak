@@ -37,6 +37,35 @@ impl WorkspaceWindow {
         self.prefs.read(cx).clone()
     }
 
+    pub fn candidate_input_value(&self, cx: &App) -> String {
+        self.candidate_input.read(cx).value().to_string()
+    }
+
+    pub fn candidate_input_entity(&self) -> Entity<gpui_kit::component::input::InputState> {
+        self.candidate_input.clone()
+    }
+
+    /// Synchronizes `candidate_input` ONLY when the active pending candidate ID changes,
+    /// preserving in-progress edits across unrelated store refreshes.
+    pub(crate) fn sync_candidate_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next_pending = self
+            .prefs
+            .read(cx)
+            .doc
+            .items
+            .iter()
+            .find(|i| i.status == PreferenceStatus::Pending)
+            .map(|i| (i.id, i.text.clone()));
+        let next_id = next_pending.as_ref().map(|(id, _)| *id);
+        if next_id != self.active_candidate_id {
+            self.active_candidate_id = next_id;
+            let next_text = next_pending.map(|(_, text)| text).unwrap_or_default();
+            self.candidate_input.update(cx, |inp, cx| {
+                inp.set_value(next_text, window, cx);
+            });
+        }
+    }
+
     pub fn save_pending_candidate(
         &mut self,
         id: Uuid,
@@ -51,9 +80,6 @@ impl WorkspaceWindow {
                     self.prefs.read(cx).doc.chat_personalization_enabled,
                     true,
                 );
-                self.candidate_input.update(cx, |inp, cx| {
-                    inp.set_value("", window, cx);
-                });
                 self.prefs.update(cx, |p, cx| {
                     p.status_notice = Some(
                         "Saved on this device for Cloak Agent. No external app files were written."
@@ -62,6 +88,7 @@ impl WorkspaceWindow {
                     cx.notify();
                 });
                 self.refresh_preferences_store(cx);
+                self.sync_candidate_input(window, cx);
             }
             Err(err) => {
                 self.prefs.update(cx, |p, cx| {
@@ -73,13 +100,19 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub fn dismiss_pending_candidate(&mut self, id: Uuid, cx: &mut Context<Self>) {
+    pub fn dismiss_pending_candidate(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let _ = self.service.dismiss_candidate_preference(id);
         self.prefs.update(cx, |p, cx| {
             p.status_notice = Some("Candidate dismissed.".into());
             cx.notify();
         });
         self.refresh_preferences_store(cx);
+        self.sync_candidate_input(window, cx);
         cx.notify();
     }
 
@@ -268,9 +301,13 @@ impl WorkspaceWindow {
                                                 .small()
                                                 .ghost()
                                                 .label("Dismiss")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.dismiss_pending_candidate(cand_id, cx);
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.dismiss_pending_candidate(
+                                                            cand_id, window, cx,
+                                                        );
+                                                    },
+                                                )),
                                         ),
                                 ),
                         )
