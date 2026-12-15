@@ -327,7 +327,7 @@ pub fn export_hermes_cloud_migration_bundle(profile_name: Option<&str>, home: &P
             let (recleaned, extra) = redact_detected_secrets(&cleaned); cleaned = recleaned; sec_n += extra; }
         // Fail-closed post-scrub invariant: zero secret patterns may survive into any exported file.
         if !PrivacyShield::detect_secrets(&cleaned).is_empty() {
-            return Err(AgentError::Policy(format!("Fail-closed abort: secret pattern persisted in `{out_rel}` after scrubbing."))); } total_secrets += sec_n; total_pii += pii_n;
+            return Err(AgentError::Policy(format!("Export stopped: secret pattern persisted in `{out_rel}` after scrubbing."))); } total_secrets += sec_n; total_pii += pii_n;
         staged.push((out_rel, cleaned, sec_n, pii_n)); } storage::make_owner_only_dir(output_dir)?; let mut files = Vec::new(); let mut bundle_hasher = Sha256::new();
     for (rel, content, sec_n, pii_n) in staged { let dst = output_dir.join(&rel); if let Some(parent) = dst.parent() { storage::make_owner_only_dir(parent)?; }
         storage::write_owner_only_atomically(&dst, content.as_bytes())?; let digest = hex::encode(Sha256::digest(content.as_bytes())); bundle_hasher.update(rel.as_bytes());

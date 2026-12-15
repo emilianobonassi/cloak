@@ -220,8 +220,10 @@ struct NetworkTrafficInspectorPopover: View {
                 HStack(alignment: .top, spacing: 6) { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red); Text(msg).font(.caption).fixedSize(horizontal: false, vertical: true) }
                     .padding(8).frame(maxWidth: .infinity, alignment: .leading).background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
             } else {
+                let unavailable = !snapshot.watcherActive && !snapshot.verdict.isAnomaly
                 HStack(spacing: 6) {
-                    Image(systemName: snapshot.torState == .on ? "lock.shield.fill" : "checkmark.circle.fill").foregroundStyle(snapshot.verdict == .directActive ? .orange : .green)
+                    Image(systemName: unavailable ? "exclamationmark.triangle.fill" : (snapshot.torState == .on ? "lock.shield.fill" : "checkmark.circle.fill"))
+                        .foregroundStyle(unavailable ? .orange : (snapshot.verdict == .directActive ? .orange : .green))
                     Text(verdictText).font(.caption).foregroundStyle(.secondary)
                 }
             }

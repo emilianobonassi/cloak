@@ -668,7 +668,7 @@ impl ModelDistributionCoordinator {
             .map_err(CoordinatorError::PolicyRevoked)?;
         if source == ModelTransferSource::P2pDownload {
             if !sandbox_enforced {
-                return Err(CoordinatorError::SandboxUnavailable("OS worker confinement unavailable — P2P disabled fail-closed".into()));
+                return Err(CoordinatorError::SandboxUnavailable("OS worker confinement unavailable — P2P disabled".into()));
             }
             if plan.trust_badge == TrustBadge::UnknownExternalInspectOnly {
                 return Err(CoordinatorError::PolicyRevoked("Unknown external torrents are inspect-only in this release".into()));
@@ -1017,7 +1017,7 @@ impl ModelDistributionCoordinator {
         check_model_transfer_allowed(self.journal.security_profile, self.journal.offline_session_enforced, ModelTransferSource::P2pSeeding, "Model sharing")
             .map_err(CoordinatorError::PolicyRevoked)?;
         if !sandbox_enforced {
-            return Err(CoordinatorError::SandboxUnavailable("OS worker confinement unavailable — sharing disabled fail-closed".into()));
+            return Err(CoordinatorError::SandboxUnavailable("OS worker confinement unavailable — sharing disabled".into()));
         }
         if let Some((_, reason)) = self.journal.seed_reservations().find(|(id, _)| *id == install_id) {
             return Err(CoordinatorError::Conflict(reason.into()));

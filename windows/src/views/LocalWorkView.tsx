@@ -921,7 +921,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
 
           {error && <AlertBanner tone="err" title="Taskmarket notice" actions={legalErrorShown ? <Btn id="cloak-tm-open-legal-err" primary sm onClick={() => void openLegalReview()}>Review &amp; Accept Legal Terms…</Btn> : undefined}><p dir="auto">{error}</p></AlertBanner>}
           {legalUpdateNotice && <AlertBanner tone="warn" title="Updated Taskmarket Legal Terms" actions={<Btn primary sm onClick={() => void openLegalReview()}>Review Terms…</Btn>}><p dir="auto">{legalUpdateNotice}</p></AlertBanner>}
-          {spendCorrupt && <AlertBanner tone="err" title="Spend ledger halted fail-closed" actions={<Btn id="cloak-tm-reset-spend-ledger" primary sm disabled={busy} onClick={() => void act("reset_corrupt_spend_ledger", {}, "Spend ledger reset & fail-closed quarantine cleared")}>Acknowledge &amp; Reset Ledger</Btn>}><p dir="auto">{snap?.lastSpendPersistenceError || snap?.spendSnapshot?.corruption?.reason || snap?.spendSnapshot?.corruptLedgerReason || "Corrupt spend ledger quarantined."}</p></AlertBanner>}
+          {spendCorrupt && <AlertBanner tone="err" title="Spend ledger paused for safety" actions={<Btn id="cloak-tm-reset-spend-ledger" primary sm disabled={busy} onClick={() => void act("reset_corrupt_spend_ledger", {}, "Spend ledger reset & quarantine cleared")}>Acknowledge &amp; Reset Ledger</Btn>}><p dir="auto">{snap?.lastSpendPersistenceError || snap?.spendSnapshot?.corruption?.reason || snap?.spendSnapshot?.corruptLedgerReason || "Corrupt spend ledger quarantined."}</p></AlertBanner>}
 
           {interruptedOps.length > 0 && (
             <div data-testid="cloak-tm-recovery-banner" className="space-y-2 rounded-[10px] border border-warn/50 bg-warn/10 p-3 text-[12.5px]">
@@ -1218,7 +1218,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 )}
                 {(snap?.loraCandidates?.length ?? 0) > 0 && (
                   <div className="space-y-2 border-t border-hairline pt-3">
-                    <Row><span className="text-[12px] font-semibold" title="Specialist LoRA flywheel with fail-closed quality and speed checks">Custom Model Training</span><Btn sm onClick={() => setShowPromoteLora((v) => !v)}>{showPromoteLora ? "Hide Promotion" : "Evaluate Adapter…"}</Btn></Row>
+                    <Row><span className="text-[12px] font-semibold" title="Specialist LoRA flywheel with strict quality and speed checks">Custom Model Training</span><Btn sm onClick={() => setShowPromoteLora((v) => !v)}>{showPromoteLora ? "Hide Promotion" : "Evaluate Adapter…"}</Btn></Row>
                     {snap!.loraCandidates!.slice(0, 8).map((c) => (
                       <SubtlePanel key={c.category} className="space-y-1.5 text-[12px]">
                         <Row>
@@ -1317,7 +1317,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
                 <div data-testid="cloak-tm-os-auth-enforced" className="flex flex-wrap items-start justify-between gap-2 border-t border-hairline pt-3 text-[12px]">
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <p className="font-medium">{osAuthLabel} required on consequential actions</p>
-                    <p className="text-[11.5px] text-sec">Enforced fail-closed for claims, submissions, task posts, legal acceptance, withdrawals, wallet changes, and private deposits — bound to Policy Epoch{snap?.policyEpoch != null ? ` #${snap.policyEpoch}` : ""} and exact proposal digest. {osAuthSetupHint}</p>
+                    <p className="text-[11.5px] text-sec">Always required for claims, submissions, task posts, legal acceptance, withdrawals, wallet changes, and private deposits — bound to Policy Epoch{snap?.policyEpoch != null ? ` #${snap.policyEpoch}` : ""} and exact proposal digest. {osAuthSetupHint}</p>
                   </div>
                   <span className="shrink-0 text-[11.5px] font-medium text-ok">Enforced</span>
                 </div>
@@ -1596,7 +1596,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
             )}
             {reviewOpExecutable && (
               <SubtlePanel data-testid="cloak-tm-os-auth-gate" className="space-y-1.5">
-                <Row><span dir="auto" className="text-[12px] font-semibold">{osAuthLabel} Verification Required</span><span className="text-[11.5px] font-medium text-ok">Fail-closed</span></Row>
+                <Row><span dir="auto" className="text-[12px] font-semibold">{osAuthLabel} Verification Required</span><span className="text-[11.5px] font-medium text-ok">Always required</span></Row>
                 <p dir="auto" className="text-[11.5px] text-sec">Clicking <strong>{liveReviewOp.phase === "approved" ? "Verify & Send Now" : "Approve & Send"}</strong> prompts <strong>{osAuthLabel}</strong> bound to {reviewPolicyEpoch != null ? `Policy Epoch #${reviewPolicyEpoch}` : "your current security posture"} and this exact proposal digest. Cancelling or running without {osAuthLabel} stops the action — Cloak never falls back to Hold-to-Confirm.</p>
               </SubtlePanel>
             )}

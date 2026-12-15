@@ -373,7 +373,7 @@ struct PrivateCloudPane: View {
             } header: { Text("Routing & ZDR") } footer: { Text("Always disables plugins by default. Verify Safety Retention is off at [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy) for strict ZDR.") }
         case "engy":
             Section {
-                Toggle("Require Certified Zero Retention", isOn: $settings.engyRequireZDR).tip("Sends provider.zdr = true and fails closed on HTTP 503 if no eligible worker exists.")
+                Toggle("Require Certified Zero Retention", isOn: $settings.engyRequireZDR).tip("Sends provider.zdr = true and blocks with HTTP 503 if no eligible worker exists.")
                 Toggle("Request TOPLOC proof (unverified)", isOn: $settings.engyRequestTOPLOC).tip("Requests a TOPLOC proof receipt. Cloak records it as received (not locally verified).")
                 LabeledContent("Allowed regions") {
                     TextField("", text: Binding(get: { engyRegionsDraft }, set: { raw in
@@ -423,7 +423,7 @@ struct PrivateCloudPane: View {
         case "chutes":
             Section {
                 Toggle("Require encrypted enclave (E2EE)", isOn: $settings.chutesE2EEEnabled)
-                    .tip("Requires attested ML-KEM-768 E2EE. Fails closed with HTTP 501 until live session negotiation ships.")
+                    .tip("Requires attested ML-KEM-768 E2EE. Stops with HTTP 501 until live session negotiation ships.")
             } header: { Text("Transport") } footer: {
                 Text("End-to-end encrypted sessions aren't available yet. Turning this on pauses Chutes chat instead of falling back to Standard HTTPS.")
             }

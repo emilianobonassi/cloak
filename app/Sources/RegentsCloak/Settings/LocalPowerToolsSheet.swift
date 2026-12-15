@@ -284,8 +284,11 @@ struct LocalPowerToolsSheet: View {
                 }
                 VStack(alignment: .leading, spacing: 6) { titleField; cronField }
             }
-            TextField("Prompt", text: $newRoutinePrompt, prompt: Text("Check or summarize…"), axis: .vertical)
-                .lineLimit(2...5).textFieldStyle(.roundedBorder)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Prompt").font(.caption).foregroundStyle(.secondary)
+                TextField("Prompt", text: $newRoutinePrompt, prompt: Text("Check or summarize…"), axis: .vertical)
+                    .labelsHidden().lineLimit(2...5).textFieldStyle(.roundedBorder).multilineTextAlignment(.leading)
+            }
             let trimTitle = newRoutineTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimPrompt = newRoutinePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
             let canAdd = !busy && !loadingRoutines && routineLoadError == nil

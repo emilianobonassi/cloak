@@ -91,7 +91,7 @@ struct ArkhaiAlkahestDealsSection: View {
             if let spec = activeSpec {
                 let engineTag = ArkhaiDraft.cleanDisplay(spec.engine).map { " (\($0.uppercased()))" } ?? ""
                 let specDealSuffix = (ephemeralSpecOverride == nil ? ArkhaiDraft.cleanDisplay(store.ephemeralSpecDealId) : nil).map { " · \($0)" } ?? ""
-                let transportLine = [ArkhaiDraft.cleanDisplay(spec.transport), ArkhaiDraft.cleanDisplay(spec.leaseExpiresUtc).map { "Auto-teardown \($0)" }].compactMap { $0 }.joined(separator: " · ")
+                let transportLine = [ArkhaiDraft.cleanDisplay(spec.transport), CloakDateFormat.isoTimestamp(spec.leaseExpiresUtc).map { "Auto-teardown \($0)" }].compactMap { $0 }.joined(separator: " · ")
                 VStack(alignment: .leading, spacing: 6) {
                     AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
                         TMFlowLayout(spacing: 6) {
@@ -146,7 +146,7 @@ struct ArkhaiAlkahestDealsSection: View {
         let metaParts = [
             "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu)",
             "\(ArkhaiDraft.grouped(Int(deal.hours))) h",
-            ArkhaiDraft.cleanDisplay(deal.reclaimDeadlineUtc).map { "Reclaim after \($0)" },
+            CloakDateFormat.isoTimestamp(deal.reclaimDeadlineUtc).map { "Reclaim after \($0)" },
         ].compactMap { $0 }
         let canProbe = ["escrowLocked", "arbiterCheck", "disputed"].contains(deal.stage)
         return VStack(alignment: .leading, spacing: 8) {

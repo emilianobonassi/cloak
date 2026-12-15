@@ -87,7 +87,7 @@ public enum CloakMenuPanelPresentation {
         if needsAttention { return IncognitoHero(isOn: true, statusLabel: "Needs attention", tone: .attention, hostDisplay: host) }
         if torStarting { return IncognitoHero(isOn: true, statusLabel: "Starting Tor…", tone: .working, hostDisplay: host) }
         if case .open = doorState { return IncognitoHero(isOn: true, statusLabel: torRunning ? "On · Tor" : "On", tone: .ready, hostDisplay: host) }
-        return IncognitoHero(isOn: true, statusLabel: "Off", tone: .off, hostDisplay: host)
+        return IncognitoHero(isOn: true, statusLabel: "Standby", tone: .off, hostDisplay: host)
     }
 
     public static func localModelSlot(

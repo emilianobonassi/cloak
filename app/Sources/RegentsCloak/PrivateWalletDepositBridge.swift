@@ -471,11 +471,20 @@ struct SendToPrivateWalletSheet: View {
 }
 
 struct FundedWorkCloudWalletsSection: View {
-    @Bindable var store: CloakFundedWalletsStore = .shared; @State private var depositSource: CloakFundedSourceWallet.SourceKind?
+    @Bindable var store: CloakFundedWalletsStore = .shared; @Bindable var settings: AppSettings = .standard; @State private var depositSource: CloakFundedSourceWallet.SourceKind?
+    private var offlineOrLocalOnly: Bool { settings.offlineSessionEnforced || settings.effectiveSecurityProfile == .localOnly }
     var body: some View {
         Section {
             if store.fundedSources.isEmpty {
-                HStack(spacing: 8) { Text(store.isScanning ? "Checking Work & Cloud wallets over Tor…" : (store.allSources.isEmpty ? "No Work or Cloud Base wallets created yet." : "No non-zero Work or Cloud balances detected right now.")).font(.caption).foregroundStyle(.secondary); Spacer(); if store.isScanning { ProgressView().controlSize(.small) } else { Button("Refresh") { Task { await store.refresh() } }.controlSize(.small) } }
+                HStack(spacing: 8) {
+                    Text(offlineOrLocalOnly
+                        ? "Work & Cloud wallet checks are paused in \(settings.offlineSessionEnforced ? "Offline Session" : "Local only") mode."
+                        : (store.isScanning ? (settings.tokenTor ? "Checking Work & Cloud wallets over Tor…" : "Checking Work & Cloud wallets…") : (store.allSources.isEmpty ? "No Work or Cloud Base wallets created yet." : "No non-zero Work or Cloud balances detected right now.")))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    if !offlineOrLocalOnly && store.isScanning { ProgressView().controlSize(.small) }
+                    else if !offlineOrLocalOnly { Button("Refresh") { Task { await store.refresh() } }.controlSize(.small) }
+                }
             } else {
                 ForEach(store.fundedSources) { w in
                     AdaptiveSplitRow(spacing: 10, minSpacer: 6) {
@@ -494,9 +503,9 @@ struct FundedWorkCloudWalletsSection: View {
                     }.padding(.vertical, 2)
                 }
             }
-        } header: { HStack { Text("Deposit from Work & Cloud Wallets"); Spacer(); if !store.fundedSources.isEmpty && !store.isScanning { Button("Refresh") { Task { await store.refresh() } }.buttonStyle(.borderless).font(.caption) } } }
+        } header: { HStack { Text("Deposit from Work & Cloud Wallets"); Spacer(); if !offlineOrLocalOnly && !store.fundedSources.isEmpty && !store.isScanning { Button("Refresh") { Task { await store.refresh() } }.buttonStyle(.borderless).font(.caption) } } }
         footer: { Text("Funded Work (Taskmarket, POIDH, Darkbloom) and Cloud (Venice, Surplus, OpenGradient) wallets can be deposited into Privacy Pools v2 or RAILGUN over Tor (Step 1: public transfer to staging 0x → Step 2: shield into pool — required for privacy).") }
-        .task { if store.lastCheckedAt == nil { await store.refresh() } }
+        .task { guard !offlineOrLocalOnly else { return }; if store.lastCheckedAt == nil { await store.refresh() } }
         .sheet(item: Binding(get: { depositSource.map { IdentKind(kind: $0) } }, set: { depositSource = $0?.kind })) { SendToPrivateWalletSheet(initialSourceKind: $0.kind) }
     }
     private struct IdentKind: Identifiable { let kind: CloakFundedSourceWallet.SourceKind; var id: String { kind.rawValue } }

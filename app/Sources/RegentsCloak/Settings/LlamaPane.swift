@@ -282,10 +282,12 @@ struct LlamaPane: View {
             localServersSection(externalSelection: externalSelection)
 
             Section {
-                LabeledContent("Depth") {
-                    Picker("Depth", selection: $settings.localReasoningEffort) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 6, trailingWrap: .leading) {
+                    Text("Depth")
+                } trailing: {
+                    AdaptiveSegmentedPicker(title: "Depth", selection: $settings.localReasoningEffort, fixedSegmented: false) {
                         ForEach(LocalReasoningEffort.allCases) { Text($0.title).tag($0) }
-                    }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    }
                 }
             } header: { Text("Thinking") } footer: { Text(settings.localReasoningEffort.detail) }
 
@@ -346,13 +348,16 @@ struct LlamaPane: View {
             let effMatrix = matrixResolution; let effBadge = hardware.summaryBadge(freeDiskBytes: freeDiskBytes)
             #endif
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Image(systemName: "cpu").foregroundStyle(.tint).accessibilityHidden(true)
-                    Text("Recommended").font(.subheadline.weight(.semibold)).lineLimit(1).layoutPriority(1)
-                    Spacer(minLength: 6)
+                AdaptiveSplitRow(spacing: 6, verticalSpacing: 4, minSpacer: 6, trailingWrap: .leading) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "cpu").foregroundStyle(.tint).accessibilityHidden(true)
+                        Text("Recommended").font(.subheadline.weight(.semibold)).lineLimit(1).layoutPriority(1)
+                    }
+                } trailing: {
                     Text(effBadge).font(.caption2.weight(.medium)).foregroundStyle(.secondary).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.85).truncationMode(.tail)
                         .padding(.horizontal, 7).padding(.vertical, 2).background(Color.primary.opacity(0.06), in: Capsule())
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
                         .tip(effMatrix.map { "Matrix \($0.matrixRevision) · \($0.matchedTierLabel) · \($0.recommendedModels.count) recommended of \($0.allowedModels.count) allowed\($0.diskConstrainedIds.isEmpty ? "" : " · \($0.diskConstrainedIds.count) constrained by free disk")" } ?? hardware.summaryBadge)
                 }
                 Text(effMatrix?.guidance ?? LocalModelCatalog.hardwareGuidance(memoryGiB: hardware.memoryGiB, chipTier: chipTier, chipGeneration: hardware.generation))
@@ -364,65 +369,71 @@ struct LlamaPane: View {
                     let matching = rec.builtInModelName.flatMap { name in chatDownloads.first { $0.model.name == name } }
                     let isSelected = externalSelection == nil && matching?.model.name == chosenBuiltIn
                     let requirement = matching.flatMap { chatRequirement(for: $0, selected: isSelected) }
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: role.symbol).foregroundStyle(.tint).frame(width: roleSymbolWidth).padding(.top, 2).accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
-                            TMFlowLayout(spacing: 6) {
-                                Text(verbatim: role.title).font(.callout.weight(.semibold))
-                                Text(verbatim: "· \(rec.name)").font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                                if let highlight = rec.highlightBadge {
-                                    Text(verbatim: highlight).font(.caption2.weight(.semibold)).foregroundStyle(.tint)
-                                        .padding(.horizontal, 6).padding(.vertical, 1).background(.tint.opacity(0.14), in: Capsule()).fixedSize()
-                                } else { Self.statusPill(rec.status) }
+                    AdaptiveSplitRow(alignment: .top, spacing: 8, verticalSpacing: 6, minSpacer: 6, trailingWrap: .trailing) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: role.symbol).foregroundStyle(.tint).frame(width: roleSymbolWidth).padding(.top, 2).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                TMFlowLayout(spacing: 6) {
+                                    Text(verbatim: role.title).font(.callout.weight(.semibold))
+                                    Text(verbatim: "· \(rec.name)").font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                                    if let highlight = rec.highlightBadge {
+                                        Text(verbatim: highlight).font(.caption2.weight(.semibold)).foregroundStyle(.tint)
+                                            .padding(.horizontal, 6).padding(.vertical, 1).background(.tint.opacity(0.14), in: Capsule()).fixedSize()
+                                    } else { Self.statusPill(rec.status) }
+                                }
+                                Text(verbatim: rec.resourceSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                                if role == .science {
+                                    Text(verbatim: rec.usedFor).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                                if let requirement {
+                                    Text(requirement).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                } else if let matching, matching.fits, case .stopped = matching.state,
+                                   let reason = matching.blocked.map(DownloadSection.text) ?? DownloadSection.note(matching) {
+                                    Text(reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                }
+                                if !rec.capabilities.badges.isEmpty {
+                                    TMFlowLayout(spacing: 4) {
+                                        ForEach(rec.capabilities.badges, id: \.self) { pill in
+                                            Text(pill).font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 1).background(Color.primary.opacity(0.05), in: Capsule()).fixedSize()
+                                        }
+                                    }.padding(.top, 1)
+                                }
                             }
-                            Text(verbatim: rec.resourceSummary).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                            if role == .science {
-                                Text(verbatim: rec.usedFor).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            }
-                            if let requirement {
-                                Text(requirement).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            } else if let matching, matching.fits, case .stopped = matching.state,
-                               let reason = matching.blocked.map(DownloadSection.text) ?? DownloadSection.note(matching) {
-                                Text(reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                            }
-                            if !rec.capabilities.badges.isEmpty {
-                                TMFlowLayout(spacing: 4) {
-                                    ForEach(rec.capabilities.badges, id: \.self) { pill in
-                                        Text(pill).font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 1).background(Color.primary.opacity(0.05), in: Capsule()).fixedSize()
-                                    }
-                                }.padding(.top, 1)
-                            }
+                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                         }
-                        Spacer(minLength: 6)
-                        if let matching, matching.fits {
-                            if matching.state == .installed {
-                                if case .mismatch = matching.verification {
-                                    StatusPill("Repair below", .blocked)
-                                } else {
-                                    if isSelected {
-                                        Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityLabel("Installed and selected")
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    } trailing: {
+                        HStack(spacing: 6) {
+                            if let matching, matching.fits {
+                                if matching.state == .installed {
+                                    if case .mismatch = matching.verification {
+                                        StatusPill("Repair below", .blocked)
                                     } else {
-                                        Button("Use") { selectModel(matching.model.name) }.controlSize(.small).fixedSize()
+                                        if isSelected {
+                                            Image(systemName: "checkmark").foregroundStyle(.tint).accessibilityLabel("Installed and selected")
+                                        } else {
+                                            Button("Use") { selectModel(matching.model.name) }.controlSize(.small).fixedSize()
+                                        }
+                                        Button("Chat") {
+                                            if isSelected { requestedModel = nil }
+                                            else { selectModel(matching.model.name) }
+                                            AppDelegate.current?.openNewChat(mode: .llama)
+                                        }.controlSize(.small).fixedSize().disabled(requirement != nil)
+                                            .tip(requirement ?? "Open Local Chat with \(rec.name).")
                                     }
-                                    Button("Chat") {
-                                        if isSelected { requestedModel = nil }
-                                        else { selectModel(matching.model.name) }
-                                        AppDelegate.current?.openNewChat(mode: .llama)
-                                    }.controlSize(.small).fixedSize().disabled(requirement != nil)
-                                        .tip(requirement ?? "Open Local Chat with \(rec.name).")
-                                }
-                            } else if matching.isUnderWay {
-                                StatusPill(matching.stateWord.text, matching.stateWord.tone)
-                            } else {
-                                Button(matching.hasTransfer ? matching.resumeTitle : "Install") {
-                                    guardDownload(label: matching.model.label, anchor: .recommended) {
-                                        installRecommendation(matching)
+                                } else if matching.isUnderWay {
+                                    StatusPill(matching.stateWord.text, matching.stateWord.tone)
+                                } else {
+                                    Button(matching.hasTransfer ? matching.resumeTitle : "Install") {
+                                        guardDownload(label: matching.model.label, anchor: .recommended) {
+                                            installRecommendation(matching)
+                                        }
                                     }
+                                    .controlSize(.small).fixedSize().buttonStyle(.cloakProminent).disabled(matching.blocked != nil)
                                 }
-                                .controlSize(.small).fixedSize().buttonStyle(.cloakProminent).disabled(matching.blocked != nil)
+                            } else if let url = rec.repositoryURL {
+                                Link(destination: url) { Label("Open on Hugging Face", systemImage: "arrow.up.right.square").labelStyle(.iconOnly) }.help("View \(rec.repo) on Hugging Face")
                             }
-                        } else if let url = rec.repositoryURL {
-                            Link(destination: url) { Label("Open on Hugging Face", systemImage: "arrow.up.right.square").labelStyle(.iconOnly) }.help("View \(rec.repo) on Hugging Face")
                         }
                     }.padding(.vertical, 1)
                 }

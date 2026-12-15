@@ -1,4 +1,5 @@
 import CloakChat
+import CloakControl
 import CloakSupervisor
 import SwiftUI
 
@@ -6,10 +7,12 @@ import SwiftUI
 struct ChatProviderModelPicker: View {
     let chat: Chat
     let kind: Chat.Kind
+    var isPopout: Bool = false
     let showLlamaSettings: () -> Void
     @State private var showingModels = false
     @State private var serverModels: [DiscoveredLocalModel]?
     @State private var searchQuery = ""
+    @State private var pendingServingChoice: CloudPickerProvider.ModelEntry?
 
     private var activeProvider: String? { chat.activeProviderName(for: kind, conversation: chat.selected) }
     private var activePay: PayProvider { chat.activePayProvider(for: chat.selected) }
@@ -27,6 +30,8 @@ struct ChatProviderModelPicker: View {
     var body: some View {
         Button {
             serverModels = nil
+            pendingServingChoice = nil
+            searchQuery = ""
             showingModels.toggle()
         } label: {
             Label("Models", systemImage: "square.stack").labelStyle(.iconOnly).frame(width: 26, height: 26)
@@ -36,47 +41,65 @@ struct ChatProviderModelPicker: View {
         .accessibilityLabel("Choose \(providerName) model")
         .tip("Choose a model on \(providerName)")
         .popover(isPresented: $showingModels, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Models").font(.headline)
-                if kind != .llama, chat.selected?.turns.isEmpty == false {
-                    Text("Choosing a different model starts a new chat with \(providerName).")
-                        .font(.caption).foregroundStyle(.secondary)
+            Group {
+                if let cloud = cloudProvider, let choice = pendingServingChoice {
+                    CloudModelServingChooserView(
+                        modelName: choice.name,
+                        providerTitle: cloud.title,
+                        freshnessBadge: choice.freshnessBadge,
+                        options: choice.servingOptions,
+                        onBack: { pendingServingChoice = nil },
+                        onSelect: { applyServingOption($0, for: choice, on: cloud) }
+                    )
+                } else {
+                    modelListContent
                 }
-                if kind == .v || (kind == .token && activePay != .venice && activePay != .surplus) {
-                    Text("This also sets the default model for future \(providerName) messages.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if let cloud = cloudProvider,
-                   cloud == .surplus || (activePay.isCompat && (chat.compatModels[activePay]?.count ?? 0) > 6)
-                {
-                    TextField("Filter \(providerName) models…", text: $searchQuery)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                }
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let cloud = cloudProvider {
-                            cloudModels(for: cloud)
-                        } else if let server = chat.settings.externalLocalSelection {
-                            externalModels(server)
-                        } else {
-                            builtInModels
-                        }
-                    }
-                }
-                .frame(minHeight: 190, maxHeight: 440)
             }
-            .padding(12)
             .frame(width: 368)
             .task { await loadModels() }
+            .onChange(of: showingModels) { _, open in
+                if !open { pendingServingChoice = nil }
+            }
         }
     }
 
     @ViewBuilder
-    private func cloudModels(for provider: CloudPickerProvider) -> some View {
+    private var modelListContent: some View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let (total, filtered) = provider.filteredModelEntries(chat: chat, conversation: chat.selected, isActive: true, query: query, limit: 80)
+        let cloudResult = cloudProvider.map { $0.filteredModelEntries(chat: chat, conversation: chat.selected, isActive: true, query: query, limit: 80) }
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Models").font(.headline)
+            if kind != .llama, chat.selected?.turns.isEmpty == false {
+                Text("Choosing a different model starts a new chat with \(providerName).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if kind == .v || (kind == .token && activePay != .venice && activePay != .surplus) {
+                Text("This also sets the default model for future \(providerName) messages.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let cloud = cloudProvider, (cloudResult?.total ?? 0) > 6 || !searchQuery.isEmpty {
+                TextField("Filter \(cloud.title) models…", text: $searchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let cloud = cloudProvider, let result = cloudResult {
+                        cloudModels(for: cloud, total: result.total, filtered: result.items)
+                    } else if let server = chat.settings.externalLocalSelection {
+                        externalModels(server)
+                    } else {
+                        builtInModels
+                    }
+                }
+            }
+            .frame(minHeight: 190, maxHeight: 440)
+        }
+        .padding(12)
+    }
 
+    @ViewBuilder
+    private func cloudModels(for provider: CloudPickerProvider, total: Int, filtered: [CloudPickerProvider.ModelEntry]) -> some View {
         if total == 0 && provider.isLoadingModels(chat: chat) {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -93,13 +116,58 @@ struct ChatProviderModelPicker: View {
                         Text(section).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 8)
                     }
                 }
-                row(item.name, detail: item.detail, selected: item.selected) {
-                    provider.applyModelChoice(id: item.id, displayName: item.name, chat: chat)
-                }
+                CloudModelPickerRow(
+                    item: item,
+                    onSelect: { handleCloudModelSelection(item, on: provider) },
+                    onChooseServingMode: item.servingOptions.count >= 2 ? {
+                        pendingServingChoice = item
+                    } : nil
+                )
             }
         }
         if provider == .near, let error = chat.nearMode.modelsError {
             status(error)
+        }
+    }
+
+    private func handleCloudModelSelection(_ item: CloudPickerProvider.ModelEntry, on provider: CloudPickerProvider) {
+        if item.servingOptions.count >= 2,
+           !chat.settings.hasConfiguredCloudModel(provider: provider.rawValue, modelID: item.id) {
+            pendingServingChoice = item
+            return
+        }
+        commitCloudModelSelection(id: item.id, displayName: item.name, on: provider, selected: item.selected)
+    }
+
+    private func applyServingOption(_ option: CloudModelServingOption, for item: CloudPickerProvider.ModelEntry, on provider: CloudPickerProvider) {
+        pendingServingChoice = nil
+        provider.applyServingOption(
+            option,
+            modelID: item.id,
+            displayName: item.name,
+            chat: chat,
+            select: { targetProvider, id, name in
+                let sameRoute = targetProvider == provider
+                commitCloudModelSelection(id: id, displayName: name, on: targetProvider, selected: sameRoute && item.selected)
+            },
+            openConfigure: { targetProvider in
+                showingModels = false
+                AppDelegate.current?.showPrivateCloudSettings(targetProvider.logo, returnTo: CloakReturnLink(sphere: .chat, label: "Chat"))
+            }
+        )
+    }
+
+    private func commitCloudModelSelection(id: String, displayName: String, on provider: CloudPickerProvider, selected: Bool) {
+        showingModels = false
+        if !selected {
+            chat.agentOn = false
+            if provider.chatKind != kind || provider.payProvider != activePay {
+                chat.selectMode(provider.chatKind, inPopout: isPopout)
+                if let pay = provider.payProvider { chat.selectPayProvider(pay) }
+            } else {
+                chat.startChatForModelChange(in: provider.chatKind)
+            }
+            provider.applyModelChoice(id: id, displayName: displayName, chat: chat)
         }
     }
 

@@ -26,7 +26,7 @@ use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 pub const CLEAN_ROOM_HONEST_BOUNDARY: &str = "Clean-Room Abstraction hides domain names, symbols, and comments on self-contained subtasks. It cannot hide inherently unique mathematical or algorithmic structure that identifies an invention on its own. Review carefully before posting publicly.";
-pub const HOLDOUT_EXECUTION_BOUNDARY: &str = "Local in-process deterministic evaluator (zero shell execution, zero network egress; SandboxedCommand fails closed).";
+pub const HOLDOUT_EXECUTION_BOUNDARY: &str = "Local in-process deterministic evaluator (zero shell execution, zero network egress; SandboxedCommand is blocked without a sandbox).";
 const CLEAN_ROOM_AAD: &[u8] = b"cloak-taskmarket-clean-room-v1";
 const HOLDOUT_SUITE_AAD: &[u8] = b"cloak-taskmarket-holdout-suite-v1";
 
@@ -689,7 +689,7 @@ fn evaluate_single_holdout(spec: &HoldoutCheckSpec, bytes: &[u8]) -> (CheckStatu
     match spec {
         HoldoutCheckSpec::SandboxedCommand { .. } => (
             CheckStatus::Unsupported,
-            "SandboxedCommand holdout checks fail closed until a qualified OS/microVM execution sandbox is active (never falls back to host shell).".into(),
+            "SandboxedCommand holdout checks stay blocked until a qualified OS/microVM execution sandbox is active (never falls back to host shell).".into(),
         ),
         HoldoutCheckSpec::JsonPointerEquals { pointer, expected } => eval_json_ptr(bytes, pointer, |ptr, got| match got {
             Some(a) if a == expected => (CheckStatus::Passed, format!("JSON pointer '{ptr}' matched expected value.")),

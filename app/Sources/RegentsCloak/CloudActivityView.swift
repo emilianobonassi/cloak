@@ -39,7 +39,7 @@ struct CloudActivityView: View {
             if let exportStatus { InlineNoticeBanner(exportStatus, tone: exportFailed ? .attention : .ready, onDismiss: { self.exportStatus = nil }) }
             MetricHairlineStrip(items: [
                 MetricStripItem("DIEM Credits", value: current.diemCreditsMicroUSD > 0 ? "\(SpendReceipt.formatDIEM(microUnits: current.diemCreditsMicroUSD)) DIEM" : "0 DIEM", detail: "Venice daily credit"),
-                MetricStripItem("Account Credits", value: ArcUSDC(microUnits: current.accountCreditsUSDMicroUSD).formattedUSD, detail: "Venice USD & NEAR"),
+                MetricStripItem("Account Credits", value: ArcUSDC(microUnits: current.accountCreditsUSDMicroUSD).formattedUSD, detail: "Venice USD, NEAR & Pearl"),
                 MetricStripItem("Wallet Stablecoins", value: ArcUSDC(microUnits: current.walletStablecoinMicroUSD).formattedUSD, detail: "Tempo & Base USDC"),
                 MetricStripItem("zkAPI ETH", value: current.ethSpentGwei > 0 ? UnifiedBalanceSummary.formatETH(gwei: current.ethSpentGwei) : "0 ETH", detail: "Anon Inference"),
             ])

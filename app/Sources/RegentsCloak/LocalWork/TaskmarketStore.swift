@@ -922,7 +922,7 @@ private actor TaskmarketFFIExecutor { func run<T: Sendable>(_ work: @Sendable ()
         let dsSha = loraPrepReport?.category == cat ? loraPrepReport?.dataset.datasetSha256 : nil
         await invokeWithSnapshot("taskmarket.promote_specialist_adapter", params: P(dataDir: dataDir, category: cat, baseModelId: base, adapterId: adp, datasetSha256: dsSha, basePassPct: bp, adapterPassPct: ap, baseTps: bt, adapterTps: at), as: TMPromoteAdapterRes.self) { res, _ in
             lastPromotionSummary = res.decision.summary
-            notice = res.decision.promoteRecommended ? "Promoted specialist LoRA \(adp) for \(cat) (\(TaskmarketHelpers.formatPct(res.decision.qualityDeltaPct, signed: true, decimals: 1)))." : "Promotion blocked (fail-closed): \(res.decision.summary)"
+            notice = res.decision.promoteRecommended ? "Promoted specialist LoRA \(adp) for \(cat) (\(TaskmarketHelpers.formatPct(res.decision.qualityDeltaPct, signed: true, decimals: 1)))." : "Promotion blocked: \(res.decision.summary)"
         }
     }
     func rollbackSpecialistAdapter(category: String) async {

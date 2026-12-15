@@ -1021,7 +1021,7 @@ async fn handle_phase3_execute(w: &ShieldedWalletManager, rt: &CloakRuntime, app
             ensure_phase3_execution_chains_allowed(active_net, cq.source_chain_id, cq.destination_chain_id)?;
             if !cq.exact_quote_sha256.eq_ignore_ascii_case(hash_in.trim()) { return Err(AppError::InvalidInput("Submitted swap quote hash does not match the verified quote.".into())); }
             let v = verify_private_swap_quote(&cq, &creq, profile, tor, tor_active, &w.phase3_ledger.consumed_quote_hashes(), now, SwapVerificationPolicy::default());
-            check_phase3_ok(v.approved, "Fail-closed swap verifier refused execution", &v.reasons)?;
+            check_phase3_ok(v.approved, "Swap safety verifier refused execution", &v.reasons)?;
             let hash = v.verified_quote_sha256.ok_or_else(|| AppError::SecurityProfileBlocked("Verified swap digest missing.".into()))?;
             let body = to_val(PrivateSwapExecuteRequestDto { quote_id: cq.quote_id.clone(), exact_quote_sha256: hash.clone(), isolated_tor_circuit_id: cq.isolated_tor_circuit_id.clone() })?;
             (cq.quote_id, hash, None, &["privateSwapExecute", "private_swap_execute"], "The wallet returned an unreadable swap execution result.", "This cloak-wallet build does not expose private_swap_execute yet.", body)
@@ -1031,7 +1031,7 @@ async fn handle_phase3_execute(w: &ShieldedWalletManager, rt: &CloakRuntime, app
             if !cq.exact_quote_sha256.eq_ignore_ascii_case(hash_in.trim()) { return Err(AppError::InvalidInput("Submitted AI funding quote hash does not match the verified quote.".into())); }
             if !cq.fresh_ephemeral_address.eq_ignore_ascii_case(eph_in.as_deref().unwrap_or("").trim()) { return Err(AppError::InvalidInput("Submitted ephemeral deposit address does not match the verified quote.".into())); }
             let v = verify_private_ai_fund_quote(&cq, &creq, profile, tor, tor_active, &w.phase3_ledger.used_ephemeral_addresses(), &collect_known_public_eoas(rt, pub_addr.as_deref()), &w.phase3_ledger.consumed_quote_hashes(), now, AiFundVerificationPolicy::default());
-            check_phase3_ok(v.approved, "Fail-closed Private AI funding verifier refused execution", &v.reasons)?;
+            check_phase3_ok(v.approved, "Private AI funding verifier refused execution", &v.reasons)?;
             let hash = v.verified_quote_sha256.ok_or_else(|| AppError::SecurityProfileBlocked("Verified funding digest missing.".into()))?;
             let eph = v.normalized_ephemeral_address.ok_or_else(|| AppError::SecurityProfileBlocked("Verified ephemeral address missing.".into()))?;
             let body = to_val(PrivateAiFundExecuteRequestDto { quote_id: cq.quote_id.clone(), exact_quote_sha256: hash.clone(), fresh_ephemeral_address: cq.fresh_ephemeral_address.clone(), isolated_tor_circuit_id: cq.isolated_tor_circuit_id.clone() })?;

@@ -319,9 +319,9 @@ struct MenuPanelView: View {
         let allInfoCopy = "Cloak v\(supervisor.manifest.release)\nOpenAI: \(door.address)\nAnthropic: \(door.baseURL)\nContext MCP: \(door.contextMCPURL)"
         let appCount = door.apps.count
         return VStack(alignment: .leading, spacing: 4) {
-            endpointCopyRow(id: "openai", label: "OpenAI", value: door.address)
-            endpointCopyRow(id: "anthropic", label: "Anthropic", value: door.baseURL)
-            endpointCopyRow(id: "mcp", label: "Context MCP", value: door.contextMCPURL)
+            endpointCopyRow(id: "openai", label: "OpenAI", value: door.address, display: "localhost:\(door.port)/v1")
+            endpointCopyRow(id: "anthropic", label: "Anthropic", value: door.baseURL, display: "localhost:\(door.port)")
+            endpointCopyRow(id: "mcp", label: "Context MCP", value: door.contextMCPURL, display: "localhost:\(door.port)/v1/context/mcp")
             Divider().opacity(0.35).padding(.vertical, 2)
             HStack(spacing: 6) {
                 Text(settings.doorPaused ? "External app requests blocked" : "\(appCount) \(appCount == 1 ? "app" : "apps") connected").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
@@ -334,13 +334,13 @@ struct MenuPanelView: View {
         }.padding(8).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous)).overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
     }
 
-    private func endpointCopyRow(id: String, label: String, value: String) -> some View {
+    private func endpointCopyRow(id: String, label: String, value: String, display: String? = nil) -> some View {
         let copied = copiedTarget == id
         return Button { copyWithFlash(id, text: value) } label: {
             HStack(spacing: 6) {
                 Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.caption2.weight(.medium)).foregroundStyle(copied ? .green : .secondary).frame(width: 14)
                 Text(label).font(.caption2.weight(.semibold)).foregroundStyle(.secondary).frame(width: 68, alignment: .leading)
-                Text(value).font(.caption2.monospaced()).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
+                Text(display ?? value).font(.caption2.monospaced()).foregroundStyle(.primary).lineLimit(1).minimumScaleFactor(0.85).truncationMode(.tail)
                 Spacer(minLength: 0)
             }.padding(.horizontal, 6).padding(.vertical, 4).contentShape(.rect)
         }.buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.99, hoverOpacity: 0.08)).tip("Copy \(value)")

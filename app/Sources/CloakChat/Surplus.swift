@@ -25,9 +25,9 @@ public enum SurplusPrivacyLevel: String, Codable, Sendable, CaseIterable, Identi
     private var meta: (String, String, String, Int) {
         switch self {
         case .default: ("Default (Trusted sellers)", "Default", "Routes to Surplus's marketplace sellers (trusted providers by default). Cloak still strips secrets/PII locally and can hide your IP over Tor, but sellers' upstream accounts may log prompts under their provider policy.", 0)
-        case .protected: ("Protected (Hidden from sellers)", "Protected", "Asks Surplus for `seller_private`: trusted providers reviewed by Surplus as hiding request content from sellers. Fails closed if Surplus cannot enforce privacy levels.", 1)
-        case .zeroRetention: ("Zero retention (ZDR)", "Zero retention", "Asks Surplus for `zero_retention` / ZDR providers whose published terms state prompts are not kept. Fails closed if Surplus reports ZDR routing is unavailable.", 2)
-        case .confidential: ("Confidential", "Confidential", "Asks Surplus for `confidential` enclave-backed providers. Fails closed while Surplus reports no confidential supply.", 3)
+        case .protected: ("Protected (Hidden from sellers)", "Protected", "Asks Surplus for `seller_private`: trusted providers reviewed by Surplus as hiding request content from sellers. Blocks requests if Surplus cannot enforce privacy levels.", 1)
+        case .zeroRetention: ("Zero retention (ZDR)", "Zero retention", "Asks Surplus for `zero_retention` / ZDR providers whose published terms state prompts are not kept. Blocks requests if Surplus reports ZDR routing is unavailable.", 2)
+        case .confidential: ("Confidential", "Confidential", "Asks Surplus for `confidential` enclave-backed providers. Blocks requests while Surplus reports no confidential supply.", 3)
         }
     }
 }

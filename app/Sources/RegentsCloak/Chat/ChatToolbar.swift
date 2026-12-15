@@ -178,6 +178,51 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
     }
 
     @MainActor
+    func applyServingOption(
+        _ option: CloudModelServingOption,
+        modelID: String,
+        displayName: String,
+        chat: Chat,
+        select: @MainActor (CloudPickerProvider, String, String) -> Void,
+        openConfigure: @MainActor (CloudPickerProvider) -> Void
+    ) {
+        chat.settings.markCloudModelConfigured(provider: rawValue, modelID: modelID)
+        switch option.action {
+        case .keepModel(let torEnabled, let zdrEnabled):
+            if let tor = torEnabled {
+                switch self {
+                case .near: chat.settings.nearTor = tor
+                case .orbioIncognito, .orbioGateway: chat.settings.orbioTor = tor
+                case .primeInference: chat.settings.primeTor = tor
+                case .pearl:
+                    chat.settings.pearlTor = tor
+                    PearlStore.syncViaTor(tor)
+                default: chat.settings.tokenTor = tor
+                }
+            }
+            if let zdr = zdrEnabled {
+                switch self {
+                case .openRouter: chat.settings.openrouterRequireZDR = zdr
+                case .engy: chat.settings.engyRequireZDR = zdr
+                case .surplus: chat.settings.surplusRequireZDR = zdr
+                default: break
+                }
+            }
+            select(self, modelID, displayName)
+        case .switchProvider(let targetProviderID, let targetModelID, let targetModelName):
+            guard let targetProvider = CloudPickerProvider(rawValue: targetProviderID) else {
+                select(self, modelID, displayName)
+                return
+            }
+            chat.settings.markCloudModelConfigured(provider: targetProvider.rawValue, modelID: targetModelID)
+            select(targetProvider, targetModelID, targetModelName)
+            if option.requiresSetup {
+                openConfigure(targetProvider)
+            }
+        }
+    }
+
+    @MainActor
     func enrich(_ raw: ModelEntry, chat: Chat, privatePool: [CloudPrivateRouteMatch], now: Date = .now) -> ModelEntry {
         var entry = raw
         entry.freshnessBadge = CloudModelFreshnessStore.shared.badge(
@@ -749,41 +794,15 @@ struct TitlebarModePill: View {
     }
 
     private func applyServingOption(_ option: CloudModelServingOption, for choice: PendingServingChoice) {
-        chat.settings.markCloudModelConfigured(provider: choice.provider.rawValue, modelID: choice.entry.id)
         pendingServingChoice = nil
-        switch option.action {
-        case .keepModel(let torEnabled, let zdrEnabled):
-            if let tor = torEnabled {
-                switch choice.provider {
-                case .near: chat.settings.nearTor = tor
-                case .orbioIncognito, .orbioGateway: chat.settings.orbioTor = tor
-                case .primeInference: chat.settings.primeTor = tor
-                case .pearl:
-                    chat.settings.pearlTor = tor
-                    PearlStore.syncViaTor(tor)
-                default: chat.settings.tokenTor = tor
-                }
-            }
-            if let zdr = zdrEnabled {
-                switch choice.provider {
-                case .openRouter: chat.settings.openrouterRequireZDR = zdr
-                case .engy: chat.settings.engyRequireZDR = zdr
-                case .surplus: chat.settings.surplusRequireZDR = zdr
-                default: break
-                }
-            }
-            selectModel(choice.entry.id, displayName: choice.entry.name, on: choice.provider)
-        case .switchProvider(let targetProviderID, let targetModelID, let targetModelName):
-            guard let targetProvider = CloudPickerProvider(rawValue: targetProviderID) else {
-                selectModel(choice.entry.id, displayName: choice.entry.name, on: choice.provider)
-                return
-            }
-            chat.settings.markCloudModelConfigured(provider: targetProvider.rawValue, modelID: targetModelID)
-            selectModel(targetModelID, displayName: targetModelName, on: targetProvider)
-            if option.requiresSetup {
-                openConfigure(for: targetProvider)
-            }
-        }
+        choice.provider.applyServingOption(
+            option,
+            modelID: choice.entry.id,
+            displayName: choice.entry.name,
+            chat: chat,
+            select: { targetProvider, id, name in selectModel(id, displayName: name, on: targetProvider) },
+            openConfigure: { openConfigure(for: $0) }
+        )
     }
 
     private func selectModel(_ modelID: String, displayName: String, on p: CloudPickerProvider) {
@@ -1124,7 +1143,7 @@ struct RoutePickerRow: View {
     }
 }
 
-private struct CloudModelPickerRow: View {
+struct CloudModelPickerRow: View {
     let item: CloudPickerProvider.ModelEntry
     let onSelect: () -> Void
     let onChooseServingMode: (() -> Void)?

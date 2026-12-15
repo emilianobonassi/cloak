@@ -197,9 +197,9 @@ struct LocalWorkWorkspaceView: View {
         case .darkbloom:
             #if DARKBLOOM
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-            DarkbloomView(mode: BreakUIStore.shared.darkbloomMode ?? darkbloom(), settings: settings, embedded: true)
+            DarkbloomView(mode: BreakUIStore.shared.darkbloomMode ?? darkbloom(), settings: settings, embedded: true, isVisible: isVisible)
             #else
-            DarkbloomView(mode: darkbloom(), settings: settings, embedded: true)
+            DarkbloomView(mode: darkbloom(), settings: settings, embedded: true, isVisible: isVisible)
             #endif
             #else
             ContentUnavailableView("Darkbloom Unavailable", systemImage: "bolt.slash", description: Text("This build does not include the Darkbloom Earn runtime."))
@@ -822,7 +822,7 @@ struct TaskmarketView: View {
                 ForEach(TaskmarketSubTab.allCases) { Text(tabLabel($0)).monospacedDigit().tag($0) }
             }.accessibilityIdentifier("cloak.taskmarket.subTabs")
             if settings.effectiveSecurityProfile != .privateCloud {
-                bannerRow("Blocked under \(settings.effectiveSecurityProfile.title) even over Tor: Taskmarket requires All modes (PrivateCloud).", symbol: "hand.raised.fill", tint: .orange) {
+                bannerRow("Blocked under \(settings.effectiveSecurityProfile.title) even over Tor: Taskmarket requires All modes.", symbol: "hand.raised.fill", tint: .orange) {
                     Button("Open Connections…") { AppDelegate.current?.showSettings(on: .general) }.buttonStyle(.cloakPush).controlSize(.mini).fixedSize()
                 }
             } else if let reason = store.snap?.networkGate.reason {
@@ -842,7 +842,7 @@ struct TaskmarketView: View {
     private var corruptSpendSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                verbatimLabel("Spend ledger halted fail-closed: \(store.snap?.lastSpendPersistenceError ?? store.snap?.spendSnapshot?.corruption?.reason ?? "Corrupt ledger quarantined")", systemImage: "xmark.octagon.fill").font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                verbatimLabel("Spend ledger paused automatically: \(store.snap?.lastSpendPersistenceError ?? store.snap?.spendSnapshot?.corruption?.reason ?? "Corrupt ledger quarantined")", systemImage: "xmark.octagon.fill").font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
                 Button("Acknowledge & Reset Ledger") { Task { await store.resetCorruptSpendLedger() } }.buttonStyle(.cloakProminent).tint(.red).controlSize(.small).fixedSize().accessibilityIdentifier("cloak.taskmarket.resetSpendLedger")
             }
         }
@@ -1552,7 +1552,7 @@ struct TaskmarketView: View {
             if let candidates = store.snap?.loraCandidates, !candidates.isEmpty {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Specialist LoRA Flywheel (Category Readiness & Fail-Closed Promotion)").font(.caption.weight(.semibold))
+                    Text("Specialist LoRA Flywheel (Category Readiness & Strict Promotion)").font(.caption.weight(.semibold))
                     ForEach(candidates.prefix(limitValue("lora", default: 8))) { cand in
                         VStack(alignment: .leading, spacing: 4) {
                             TMFlowLayout(spacing: 6) {

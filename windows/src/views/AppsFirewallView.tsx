@@ -509,7 +509,7 @@ export function AppsFirewallView({
                     {(neuralAct.error || neural?.status.state === "failed") && <p role="alert" className="text-[12px] text-err">{neuralAct.error ?? (neural?.status.state === "failed" ? neural.status.message : "")}</p>}
                     {state.neuralPii && (
                       <SubtlePanel className="py-2.5">
-                        <CtrlRow id="neural-pii-failure-policy" label="When personal-details detector is unavailable" desc={fw.neuralPiiFailurePolicyIsBlock ? "Block cloud requests until the model is ready (fail-closed default)." : <span title="Falls back to regex checks and tags responses with X-Cloak-Privacy-Mode: degraded-regex-only.">Use basic secret check only and mark responses as degraded.</span>}>
+                        <CtrlRow id="neural-pii-failure-policy" label="When personal-details detector is unavailable" desc={fw.neuralPiiFailurePolicyIsBlock ? "Block cloud requests until the model is ready (default)." : <span title="Falls back to regex checks and tags responses with X-Cloak-Privacy-Mode: degraded-regex-only.">Use basic secret check only and mark responses as degraded.</span>}>
                           <select id="neural-pii-failure-policy" value={fw.neuralPiiFailurePolicyIsBlock ? "block" : "degrade"} onChange={(e) => void onUpdateRule({ neuralPiiFailurePolicyIsBlock: e.target.value === "block" })} className="cloak-input"><option value="block">Block cloud requests</option><option value="degrade">Basic secret check only</option></select>
                         </CtrlRow>
                       </SubtlePanel>

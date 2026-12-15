@@ -100,8 +100,7 @@ struct MalibuWorkspaceView: View {
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(trailingWrap: .trailing) {
                 HStack(spacing: 10) {
-                    Image(systemName: "water.waves")
-                        .font(.system(size: 18, weight: .semibold))
+                    BrandLogoView(asset: .malibu, size: 22)
                         .foregroundStyle(store.hostDaemonRunning ? Color.green : Color.accentColor)
                         .frame(width: 34, height: 34)
                         .background((store.hostDaemonRunning ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 9, style: .continuous))

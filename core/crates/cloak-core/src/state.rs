@@ -622,7 +622,7 @@ impl CloakConfig {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(reason) = &self.config_load_error {
             return Err(std::io::Error::other(format!(
-                "Refusing to overwrite unreadable config fail-closed until acknowledged ({reason})."
+                "Refusing to overwrite unreadable config until acknowledged ({reason})."
             )));
         }
         let bytes = serde_json::to_vec_pretty(self)

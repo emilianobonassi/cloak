@@ -163,7 +163,7 @@ pub enum PearlError {
     NotConfigured,
     #[error("Pearl residency policy rejected endpoint: {0}")]
     ResidencyBlocked(String),
-    #[error("Pearl redirected upstream request (refused fail-closed).")]
+    #[error("Pearl redirected upstream request (blocked automatically).")]
     RedirectRefused,
     #[error("Pearl rejected credentials (HTTP 401): {0}")]
     Unauthorized(String),

@@ -82,7 +82,7 @@ pub fn zama_mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "cloak_zama_read_balance_status",
-            "description": "Check whether an explicit, non-expired owner data-access grant authorizes balance disclosure for a Zama wrapper. Fails closed without an explicit grant; never reads wallet keys.",
+            "description": "Check whether an explicit, non-expired owner data-access grant authorizes balance disclosure for a Zama wrapper. Blocked without an explicit grant; never reads wallet keys.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

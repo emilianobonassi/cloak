@@ -98,7 +98,7 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> SyncedJsonStore<T> {
     pub(crate) fn corrupt_reason(&self) -> Option<&str> { self.corrupt_error.as_deref() }
     pub(crate) fn quarantined_path(&self) -> Option<&Path> { self.quarantined_path.as_deref() }
     pub(crate) fn corrupt_msg(&self, store_name: &str) -> Option<String> {
-        self.corrupt_error.as_ref().map(|e| format!("{store_name} is corrupted ({e}); failing closed."))
+        self.corrupt_error.as_ref().map(|e| format!("{store_name} is corrupted ({e}); stopped to protect your saved data."))
     }
     pub(crate) fn sync(&mut self) {
         let cur = file_stamp(&self.path);
@@ -270,9 +270,9 @@ pub(crate) fn quarantine_corrupt_file(original: &Path, raw: &[u8], default_stem:
 impl<T: Default + Serialize + DeserializeOwned> FailClosedJsonStore<T> {
     pub(crate) fn open(path: impl Into<PathBuf>, label: &str) -> Self { let path = path.into(); let (data, corruption_error, quarantined_backup) = match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<T>(&bytes) { Ok(data) => (data, None, None), Err(err) => (T::default(),
-                    Some(format!("{label} is unreadable and was kept intact fail-closed ({err}).")), quarantine_corrupt_file(&path, &bytes, "journal"),), },
+                    Some(format!("{label} is unreadable and was kept intact ({err}).")), quarantine_corrupt_file(&path, &bytes, "journal"),), },
             Err(err) if err.kind() == io::ErrorKind::NotFound => (T::default(), None, None),
-            Err(err) => (T::default(), Some(format!("{label} could not be read fail-closed ({err}).")), None), }; Self { path, data, corruption_error, quarantined_backup } }
+            Err(err) => (T::default(), Some(format!("{label} could not be read ({err}).")), None), }; Self { path, data, corruption_error, quarantined_backup } }
     pub(crate) fn is_corrupted(&self) -> bool { self.corruption_error.is_some() }
     pub(crate) fn corruption_error(&self) -> Option<&str> { self.corruption_error.as_deref() }
     pub(crate) fn quarantined_backup(&self) -> Option<&Path> { self.quarantined_backup.as_deref() }

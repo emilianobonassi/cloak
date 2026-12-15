@@ -544,7 +544,7 @@ impl SiwaIdentityManager {
         let bytes = fs::read(&path)?;
         serde_json::from_slice(&bytes).map_err(|err| {
             SiwaError::Storage(StorageError::Crypto(format!(
-                "SIWA state file is unreadable (fail-closed): {err}"
+                "SIWA state file is unreadable (stopped to protect your saved data): {err}"
             )))
         })
     }

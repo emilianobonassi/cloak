@@ -441,6 +441,7 @@ struct ArkhaiEscrowSheet: View {
     private var stepADone: Bool { deal.stepAApprovedAtUtc != nil }
     private var isLive: Bool { deal.isLive }
     private var amountText: String { ArkhaiDraft.usd(Int(clamping: deal.totalCents)) }
+    private var usdcAmountText: String { ArkhaiDraft.usdc(Int(clamping: deal.totalCents)) }
     private var arbiterLabel: String {
         switch deal.arbiterKind {
         case "hardwareTruthProbe": "Hardware verification"
@@ -486,8 +487,8 @@ struct ArkhaiEscrowSheet: View {
                     if isLive {
                         row("Network", ArkhaiStore.networkTitle(deal.network))
                     }
-                    row("Maximum cost", isLive ? "\(amountText) USDC" : "\(amountText) (simulated)")
-                    row("Reclaim deadline", ArkhaiDraft.cleanDisplay(deal.reclaimDeadlineUtc) ?? "Unspecified")
+                    row("Maximum cost", isLive ? usdcAmountText : "\(amountText) (simulated)")
+                    row("Reclaim deadline", CloakDateFormat.isoTimestamp(deal.reclaimDeadlineUtc) ?? "Unspecified")
                     InlineNoticeBanner(
                         isLive
                             ? "Live mode locks bounded USDC and supports 100% on-chain reclaim after the deadline (automated on-chain arbiter release is planned next). Worst-case exposure after reclaim: \(ArkhaiDraft.usd(Int(clamping: deal.maxExposureAfterReclaimCents)))."
@@ -516,14 +517,14 @@ struct ArkhaiEscrowSheet: View {
                     Button("Cancel") { if !isBusy { onClose() } }.keyboardShortcut(.cancelAction).disabled(isBusy).fixedSize()
                     Button(action: onAuthenticateStepB) {
                         ArkhaiBusyLabel(
-                            title: isLive ? "Lock \(amountText) USDC" : "Lock with Touch ID",
+                            title: isLive ? "Lock \(usdcAmountText)" : "Lock with Touch ID",
                             busyTitle: isLive ? "Locking USDC…" : "Locking…",
                             symbol: "touchid",
                             isBusy: isBusy
                         )
                     }
                     .buttonStyle(.cloakProminent).keyboardShortcut(.defaultAction).disabled(!stepADone || isBusy).fixedSize()
-                    .accessibilityLabel(isLive ? "Authenticate with Touch ID and lock \(amountText) USDC in Alkahest escrow" : "Authenticate with Touch ID and lock simulated escrow")
+                    .accessibilityLabel(isLive ? "Authenticate with Touch ID and lock \(usdcAmountText) in Alkahest escrow" : "Authenticate with Touch ID and lock simulated escrow")
                 }
             }
         }.modalEditingGuard(isBusy)

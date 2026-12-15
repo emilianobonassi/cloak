@@ -171,7 +171,7 @@ struct ShieldedWalletHardwareSheet: View {
                     hexInputField("USB device Ethereum address", prompt: "0x… (Ethereum address)", text: $deviceAddress, maxLength: 42, secure: false)
                     hexInputField("Signed challenge from USB device", prompt: "0x… (132-character signature)", text: $signatureHex, maxLength: 132, secure: true)
                 } header: { Text("One-Time USB Signature Challenge") } footer: {
-                    Text("Minimum versions enforced fail-closed: Ledger Eth App >= \(ShieldedHardwarePolicy.minLedgerEthereumApp.description), Nano X >= \(ShieldedHardwarePolicy.minLedgerNanoX.description), Trezor Safe 3/5 >= \(ShieldedHardwarePolicy.minTrezorSafe3.description).")
+                    Text("Minimum versions strictly enforced: Ledger Eth App >= \(ShieldedHardwarePolicy.minLedgerEthereumApp.description), Nano X >= \(ShieldedHardwarePolicy.minLedgerNanoX.description), Trezor Safe 3/5 >= \(ShieldedHardwarePolicy.minTrezorSafe3.description).")
                 }
 
                 if let errorMessage { Section { ShieldedWalletProblemText(message: errorMessage) } }

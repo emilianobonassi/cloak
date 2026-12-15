@@ -25,7 +25,7 @@ struct CloudLongTailHardeningTests {
             (422, "invalid_request", "Invalid chat payload.", true),
             (429, "rate_limited", "engy rate limit exceeded.", true),
             (501, "chutes_e2ee_not_configured", "Chutes Attested E2EE requires an attested session.", true),
-            (502, "redirect_refused", "DeepInfra returned an HTTP 302 redirect, which Cloak refuses fail-closed.", true),
+            (502, "redirect_refused", "DeepInfra returned an HTTP 302 redirect, which Cloak blocks automatically.", true),
             (503, "engy_no_eligible_worker", "Engy has no eligible worker matching your ZDR/region constraints.", true),
             (503, "provider_connect_failed", "Couldn't reach AkashML. Check your connection and try again.", true),
             (401, "keychain_error", "Could not read Prime Inference API key from macOS Keychain.", true),

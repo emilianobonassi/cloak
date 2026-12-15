@@ -33,7 +33,7 @@ struct VeniceAccountCreditSection: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Venice account")
             Text("Daily inference credit from staked DIEM (separate from on-chain wallets).").font(.caption).foregroundStyle(.secondary).textCase(nil)
-        }
+        }.frame(maxWidth: .infinity, alignment: .leading)
     }
     @ViewBuilder private var sectionFooter: some View {
         if !compact { Text("Staked DIEM refreshes daily credit on your Venice account. To restrict spending to DIEM only, set a $0 USD spending limit on your key at venice.ai/settings/api — Cloak cannot determine from balance checks alone which balance Venice will charge next.").foregroundStyle(.secondary) }
@@ -138,7 +138,7 @@ struct VeniceAccountCreditSection: View {
                     Link("Manage staking", destination: VeniceAccountLinks.staking)
                     Link("Manage API key", destination: VeniceAccountLinks.apiKeys)
                     Link("DIEM calculator", destination: VeniceAccountLinks.diemCalculator)
-                }.font(.caption)
+                }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func onChainHoldingsDisclosure(now: Date) -> some View {

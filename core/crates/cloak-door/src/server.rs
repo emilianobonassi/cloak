@@ -285,7 +285,7 @@ impl DoorState {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn try_lock_inner(&self) -> Result<std::sync::MutexGuard<'_, DoorInner>, DoorFailure> {
-        self.inner.lock().map_err(|_| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "door_state_poisoned", "Cloak Incognito internal state is corrupted; refusing request fail-closed."))
+        self.inner.lock().map_err(|_| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "door_state_poisoned", "Cloak Incognito internal state is corrupted; request blocked."))
     }
     /// Watches `connected-apps.json` on disk so keys registered by `cloak agents wire` work live (CRS-15).
     pub fn with_apps_path(self, path: PathBuf) -> Self {

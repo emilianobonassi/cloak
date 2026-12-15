@@ -68,7 +68,7 @@ public enum SpendRejection: Error, Equatable, Sendable {
         case .duplicateInFlight: "Blocked duplicate payment retry while an identical authorization is already in flight."
         case .ledgerCorrupted(let q, let r): "Blocked by Cloak Spend Guardrails: spending ledger could not be verified (\(r)).\(q.map { " Unreadable ledger preserved at \($0)." } ?? "") Recover and reset Spend Guardrails in Connected Apps before resuming paid sends."
         case .clockRollback: "Blocked by Cloak Spend Guardrails: system clock moved backward before the ledger's last recorded timestamp. Restore accurate system time before resuming paid sends."
-        case .persistenceFailed(let r): "Blocked by Cloak Spend Guardrails: spending ledger could not be persisted (\(r)). Signing and dispatch halted fail-closed."
+        case .persistenceFailed(let r): "Blocked by Cloak Spend Guardrails: spending ledger could not be persisted (\(r)). Signing and dispatch halted automatically."
         }
     }
 }

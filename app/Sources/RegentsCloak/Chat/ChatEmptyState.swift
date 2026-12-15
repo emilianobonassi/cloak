@@ -10,9 +10,9 @@ private struct EmptyChatHeader: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: 8) {
-            if let providerLogo { CloudProviderLogo(provider: providerLogo, size: 28) }
-            else { Image(systemName: mode.symbol).font(.title).foregroundStyle(mode.tint).accessibilityHidden(true) }
+        VStack(spacing: 5) {
+            if let providerLogo { CloudProviderLogo(provider: providerLogo, size: 24) }
+            else { Image(systemName: mode.symbol).font(.title2).foregroundStyle(mode.tint).accessibilityHidden(true) }
             Text(mode.name).font(.title3.weight(.semibold))
             HStack(spacing: 2) {
                 Text(servedByAnotherApp ? "\(model) · served by another app" : model)
@@ -25,7 +25,7 @@ private struct EmptyChatHeader: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity).padding(.top, 20).padding(.bottom, 10)
+        .frame(maxWidth: .infinity).padding(.top, 6).padding(.bottom, 2)
         .animation(reduceMotion ? nil : Motion.settle, value: landed)
         .onChange(of: tone) { old, new in landed = old == .working && new == .ready }
     }
@@ -41,7 +41,7 @@ struct EmptyChat: View {
         let needed = mode == .llama ? chat.neededLocalDownload : nil
         let better = mode == .llama ? chat.betterLocalDownload : nil
         let status = status(needed: needed, requirement: requirement)
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             EmptyChatHeader(
                 mode: mode, providerLogo: CloudProviderLogo.forChat(kind: mode, providerName: chat.activeProviderName(for: mode, conversation: conversation)),
                 model: model(needed: needed), servedByAnotherApp: mode == .llama && chat.settings.externalLocalSelection != nil,

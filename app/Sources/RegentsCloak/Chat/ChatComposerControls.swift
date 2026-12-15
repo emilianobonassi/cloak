@@ -42,20 +42,30 @@ struct LocalComposeControls: View {
                             Button { effort = opt } label: { HStack { Text(opt.title); if opt == effort { Image(systemName: "checkmark") } } }
                         }
                     }
-                } label: { pillLabel(symbol: effortSymbol, title: effort.title) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: effortSymbol).font(.caption.weight(.medium)).accessibilityHidden(true)
+                        Text(effort.title).font(.caption.weight(.medium)).lineLimit(1)
+                    }.foregroundStyle(.secondary).padding(.horizontal, 9).frame(minHeight: 26).contentShape(.capsule).fixedSize()
+                }
                     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).hover(Capsule()).fixedSize()
-                    .glassEffect(.regular.interactive(), in: .capsule).tip("Response effort: \(effort.detail)")
+                    .background(Color.primary.opacity(0.065), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.75))
+                    .tip("Response effort: \(effort.detail)")
             }
             Button(action: onAttachFiles) { pillLabel(symbol: "paperclip", title: "Attach") }
-                .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).fixedSize().glassEffect(.regular.interactive(), in: .capsule)
+                .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).fixedSize()
                 .tip("Attach local PDFs, documents, photos, audio/video files, Markdown, text, or code — or drag & drop them into the message box.")
             Button(action: onOpenLocalAccess) {
                 HStack(spacing: 5) {
                     if activeCount > 0 { Image(systemName: "circle.fill").font(.system(size: dotSize, weight: .bold)).foregroundStyle(.green).accessibilityHidden(true) }
                     Image(systemName: "person.crop.rectangle.stack").font(.caption.weight(.medium)).accessibilityHidden(true)
                     Text(activeCount > 0 ? "Local Access (\(activeCount.formatted()))" : "Local Access").font(.caption.weight(.medium)).lineLimit(1)
-                }.foregroundStyle(activeCount > 0 ? .primary : .secondary).padding(.horizontal, 9).frame(minHeight: 26).contentShape(.capsule).fixedSize()
-            }.buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).fixedSize().glassEffect(.regular.interactive(), in: .capsule)
+                }.foregroundStyle(activeCount > 0 ? .primary : .secondary).padding(.horizontal, 9).frame(minHeight: 26)
+                    .background(Color.primary.opacity(0.065), in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.75))
+                    .contentShape(.capsule).fixedSize()
+            }.buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).fixedSize()
                 .tip("Configure offline-only Mac info, Hermes memory, approved folders, and macOS Calendar, Reminders & Contacts.")
         }
     }
@@ -64,7 +74,10 @@ struct LocalComposeControls: View {
         HStack(spacing: 4) {
             Image(systemName: symbol).font(.caption.weight(.medium)).accessibilityHidden(true)
             Text(title).font(.caption.weight(.medium)).lineLimit(1)
-        }.foregroundStyle(.secondary).padding(.horizontal, 9).frame(minHeight: 26).contentShape(.capsule).fixedSize()
+        }.foregroundStyle(.secondary).padding(.horizontal, 9).frame(minHeight: 26)
+            .background(Color.primary.opacity(0.065), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.75))
+            .contentShape(.capsule).fixedSize()
     }
 }
 
@@ -82,9 +95,12 @@ struct AgentPill: View {
                 HStack(spacing: 5) {
                     Image(systemName: isOn ? "circle.fill" : "circle").font(.system(size: dotSize, weight: .bold))
                         .foregroundStyle(isOn ? Color.green : Color.secondary).contentTransition(.symbolEffect(.replace))
-                    Image(systemName: Chat.Kind.agentSymbol).foregroundStyle(HierarchicalShapeStyle.primary)
-                    Text(Chat.Kind.agentName).font(.caption.weight(.medium)).foregroundStyle(HierarchicalShapeStyle.primary)
-                }.padding(.horizontal, 10).frame(minHeight: 28).glassEffect(.regular.interactive(), in: .capsule).contentShape(.capsule)
+                    Image(systemName: Chat.Kind.agentSymbol).foregroundStyle(.primary)
+                    Text(Chat.Kind.agentName).font(.caption.weight(.medium)).foregroundStyle(.primary)
+                }.padding(.horizontal, 10).frame(minHeight: 28)
+                    .background(Color.primary.opacity(isOn ? 0.11 : 0.065), in: Capsule())
+                    .overlay(Capsule().strokeBorder(isOn ? Color.green.opacity(0.38) : Color.primary.opacity(0.11), lineWidth: 0.75))
+                    .contentShape(.capsule)
             }
             .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).textSelection(.disabled)
             .animation(reduceMotion ? nil : Motion.quick, value: isOn)

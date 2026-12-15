@@ -64,7 +64,7 @@ impl Default for SpendPolicy { fn default() -> Self { Self::enabled_defaults() }
     LedgerCorrupted { quarantined_path: Option<String>, reason: String },
     #[error("Blocked by Cloak Spend Guardrails: system clock moved backward before the ledger's last recorded timestamp. Restore accurate system time before resuming paid sends.")]
     ClockRollback { observed: DateTime<Utc>, high_water_mark: DateTime<Utc> },
-    #[error("Blocked by Cloak Spend Guardrails: spending ledger could not be persisted ({reason}). Signing and dispatch halted fail-closed.")] PersistenceFailed { reason: String },
+    #[error("Blocked by Cloak Spend Guardrails: spending ledger could not be persisted ({reason}). Signing and dispatch paused for safety.")] PersistenceFailed { reason: String },
 }
 impl SpendRejection {
     pub const fn door_error_code(&self) -> &'static str { match self { Self::LedgerCorrupted { .. } => "spend_ledger_corrupted",

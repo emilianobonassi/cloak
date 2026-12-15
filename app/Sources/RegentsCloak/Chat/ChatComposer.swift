@@ -51,8 +51,11 @@ struct Compose: View {
                 HStack(spacing: 6) {
                     Image(systemName: "circle.fill").font(.system(size: toastDotSize, weight: .bold)).foregroundStyle(enabled ? Color.green : Color.secondary).accessibilityHidden(true)
                     Image(systemName: Chat.Kind.agentSymbol).imageScale(.small).accessibilityHidden(true)
-                    Text(enabled ? "Local agent box enabled" : "Local agent box disabled").font(.callout.weight(.medium))
-                }.padding(.horizontal, 12).padding(.vertical, 6).glassEffect(.regular, in: .capsule).transition(.opacity.combined(with: .move(edge: .bottom)))
+                    Text(enabled ? "Local agent box enabled" : "Local agent box disabled").font(.callout.weight(.medium)).foregroundStyle(.primary)
+                }.padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75))
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
             if llama, (!chat.localAttachments.isEmpty || chat.attachingLocalFiles || chat.localAttachmentError != nil) { attachmentsSection }
             if conversation?.isContextIsolated == true {
@@ -193,7 +196,8 @@ struct Compose: View {
     private func bottomControls(mode: Chat.Kind, agent: Bool, near: Bool, llama: Bool, neverReword: Bool, conversation: Conversation?) -> some View {
         let showModeControls = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id && chat.autoStarting?.conversation != $0.id } ?? false
         let showTokenTor = mode == .token && !agent, showCoverToggle = mode == .v || (mode == .token && (agent || chat.settings.tokenTor))
-        let setupReq = ModeSetupRequirement.evaluate(chat: chat, mode: mode, agent: agent, conversation: conversation)
+        let emptySetupShown = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id } ?? false
+        let setupReq = emptySetupShown ? nil : ModeSetupRequirement.evaluate(chat: chat, mode: mode, agent: agent, conversation: conversation)
         let showRow = (showModeControls && mode.hasAgent) || showTokenTor || showCoverToggle || setupReq != nil || llama || near || neverReword
             || (agent && chat.supervisor.phase == .running && (conversation.map(chat.startsFresh) == true || chat.runBlock(in: mode) != nil))
         if showRow {

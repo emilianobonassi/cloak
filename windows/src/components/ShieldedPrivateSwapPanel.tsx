@@ -83,7 +83,7 @@ export function ShieldedPrivateSwapPanel({ chains, activeChainId, transportMode,
     chains, activeChainId, canSend,
     (src) => shieldedWalletIpc.privateSwapQuote({ sourceChainId: src, destinationChainId: f.destChainId, sellTokenSymbol: f.sellToken, sellTokenAddress: null, buyTokenSymbol: f.buyToken, buyTokenAddress: null, sellAmountDecimal: f.sellAmount.trim(), maxSlippageBps: f.maxSlippageBps, preferredRail: f.preferredRail === "auto" ? null : f.preferredRail, recipientAddress: f.recipient.trim() || null }),
     (q) => shieldedWalletIpc.privateSwapExecute({ quoteId: q.quoteId, exactQuoteSha256: q.exactQuoteSha256, isolatedTorCircuitId: q.isolatedTorCircuitId }),
-    (ok) => ok ? "Verified private swap quote ready for review" : "Swap quote blocked by local fail-closed verifier", (r) => `Private swap submitted (${r.status})`, onCompleted, onAnnounce,
+    (ok) => ok ? "Verified private swap quote ready for review" : "Swap quote blocked by local verifier", (r) => `Private swap submitted (${r.status})`, onCompleted, onAnnounce,
   );
   const patch = (p: Partial<typeof f>) => { setF((c) => ({ ...c, ...p })); flow.invalidate(); };
   const srcTokens = chains.find((c) => c.chainId === flow.sourceChainId)?.supportedTokens ?? ["USDC", "ETH", "WETH"];

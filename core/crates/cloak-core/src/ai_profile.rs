@@ -18,7 +18,7 @@ pub enum AiProfileError {
     #[error("Profile entry text cannot be empty.")] EmptyContent,
     #[error("Profile entry not found.")] NotFound,
     #[error("Import file exceeds the 250 MiB limit.")] ImportTooLarge,
-    #[error("AI Profile file could not be read fail-closed ({0}); refusing to overwrite until recovered.")] Corrupted(String),
+    #[error("AI Profile file could not be read ({0}); stopped to protect your saved data until recovered.")] Corrupted(String),
     #[error("Storage error: {0}")] Io(#[from] std::io::Error),
     #[error("Serialization error: {0}")] Serde(#[from] serde_json::Error),
 }

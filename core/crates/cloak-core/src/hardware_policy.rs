@@ -138,7 +138,7 @@ pub fn identify_usb_hardware_wallet(
                 HardwareVendor::Ledger,
                 "nano_s",
                 Some(
-                    "Ledger Nano S is end-of-life and blocked fail-closed for Shielded Wallet key derivation. Use Nano S Plus, Nano X (USB-only), Stax, or Flex.",
+                    "Ledger Nano S is end-of-life and blocked for Shielded Wallet key derivation. Use Nano S Plus, Nano X (USB-only), Stax, or Flex.",
                 ),
             )),
             0x0004 | 0x4000..=0x401F => Some((HardwareVendor::Ledger, "nano_x", None)),
@@ -201,14 +201,14 @@ pub fn evaluate_hardware_policy(
 ) -> Result<(), HardwarePolicyError> {
     if transport != HardwareTransport::UsbHid {
         return Err(HardwarePolicyError::TransportBlocked(format!(
-            "Refused {} transport: Shielded Wallet hardware custody is USB-only (`usb_hid`). Bluetooth/BLE, wireless, NFC, and network bridges are disabled fail-closed. Connect your device directly with a USB cable.",
+            "Refused {} transport: Shielded Wallet hardware custody is USB-only (`usb_hid`). Bluetooth/BLE, wireless, NFC, and network bridges are disabled. Connect your device directly with a USB cable.",
             transport.as_str()
         )));
     }
     let normalized = model.trim().to_ascii_lowercase().replace(['-', ' '], "_");
     if normalized == "nano_s" {
         return Err(HardwarePolicyError::ModelBlocked(
-            "Ledger Nano S is end-of-life and blocked fail-closed. Upgrade to Nano S Plus, Nano X (USB-only), Stax, or Flex.".into(),
+            "Ledger Nano S is end-of-life and not supported. Upgrade to Nano S Plus, Nano X (USB-only), Stax, or Flex.".into(),
         ));
     }
     let min_fw = MIN_FW_VERSIONS

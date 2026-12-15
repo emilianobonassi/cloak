@@ -646,7 +646,7 @@ fn sha256_prefix(data: &[u8]) -> String {
     hex::encode(&Sha256::digest(data)[..8])
 }
 
-const MCP_POISON_ERR: &str = "Cloak MCP Firewall internal state unavailable (mutex poisoned); failing closed.";
+const MCP_POISON_ERR: &str = "Cloak MCP Firewall internal state unavailable (mutex poisoned); request blocked.";
 
 fn plural_label(n: usize, singular: &str) -> String {
     if n == 1 { format!("1 {singular}") } else { format!("{n} {singular}s") }

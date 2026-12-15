@@ -206,7 +206,7 @@ final class NearMode: NearKeyedMode {
         struct StreamAcc { var unscrubber: StreamingUnscrubber?; var shown = "" }
         let acc = Mutex(StreamAcc(unscrubber: restoreMap.flatMap { $0.isEmpty ? nil : StreamingUnscrubber(map: $0) }))
         let nearClient = near
-        let streamTask = Task<(text: String, proof: NearProof, tokens: Tokens?, signature: NearResponseSignature?), any Error> {
+        let streamTask = Task<(text: String, proof: NearProof, tokens: Tokens?, signature: NearResponseSignature?), any Error> { [weak self] in
             try await nearClient.askStream(
                 model: target, route: route, proofAge: proofAge, key: { try NearKeychain.key() },
                 turn: turn, in: conversation, requireSignature: requireSig,

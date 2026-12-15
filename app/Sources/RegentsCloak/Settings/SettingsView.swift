@@ -66,7 +66,7 @@ struct SettingsView: View {
             case .anonNet: "The inference endpoint does not directly learn your source IP because Cloak routes through Tor or an oblivious relay."
             case .e2ee: "Your prompt is encrypted on your device to the model-serving enclave, not merely protected by website TLS."
             case .attested: "Cloak locally verifies hardware-backed evidence binding the protected execution environment to the key it trusts."
-            case .zdr: "This mode is configured not to retain prompt or response content after processing, failing closed if unavailable."
+            case .zdr: "This mode is configured not to retain prompt or response content after processing, blocking requests if unavailable."
             case .standard: "Normal account or API inference over HTTPS; no stronger privacy property above is enforced by Cloak for this mode."
             }
         }
@@ -428,8 +428,9 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 ViewThatFits(in: .horizontal) {
-                    tabStrip
-                    ScrollView(.horizontal, showsIndicators: false) { tabStrip }
+                    tabStrip(horizontalPadding: 10)
+                    tabStrip(horizontalPadding: 6)
+                    ScrollView(.horizontal, showsIndicators: false) { tabStrip(horizontalPadding: 8).padding(.trailing, 18) }
                         .mask(
                             HStack(spacing: 0) {
                                 Rectangle().fill(.black)
@@ -444,13 +445,13 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
         }
     }
 
-    private var tabStrip: some View {
+    private func tabStrip(horizontalPadding: CGFloat) -> some View {
         HStack(spacing: 2) {
             ForEach(tabs) { tab in
                 let active = selection == tab
                 Button { withAnimation(reduceMotion ? nil : Motion.quick) { selection = tab } } label: {
                     Text(title(tab)).font(.callout.weight(active ? .semibold : .medium)).foregroundStyle(active ? .primary : .secondary).lineLimit(1)
-                        .padding(.horizontal, 10).padding(.vertical, 4.5).background {
+                        .padding(.horizontal, horizontalPadding).padding(.vertical, 4.5).background {
                             if active {
                                 RoundedRectangle(cornerRadius: 6, style: .continuous).fill(colorScheme == .dark ? Color.white.opacity(0.14) : Color(nsColor: .controlBackgroundColor))
                                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.18 : 0.10), lineWidth: 0.5))

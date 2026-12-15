@@ -105,7 +105,7 @@ function buildAppState(cfg: PreviewConfig): T.AppStateSnapshot {
   return {
     securityProfile: cfg.dataset === "empty" ? "localOnly" : "privateCloud",
     firewallLevel: cfg.dataset === "worst" ? "custom" : "standard",
-    firewallCustomHighlights: cfg.dataset === "worst" ? ["Neural PII fail-closed enabled", `Custom terms: ${LONG_EMAIL}`, "Benachrichtigungseinstellungen — Paramètres de confidentialité et de sécurité", XSS_LITERAL] : [],
+    firewallCustomHighlights: cfg.dataset === "worst" ? ["Neural PII strict blocking enabled", `Custom terms: ${LONG_EMAIL}`, "Benachrichtigungseinstellungen — Paramètres de confidentialité et de sécurité", XSS_LITERAL] : [],
     doorPort: 8742, door: { state: "open", port: 8742 }, doorPaused: false,
     firewallSnapshot: { securityProfile: cfg.dataset === "empty" ? "localOnly" : "privateCloud", blockSecrets: true, tripwireHud: true, maskEntities: true, neuralPiiFailurePolicyIsBlock: true, rewriteMode: "review", tokenTor: true, nearTor: cfg.dataset === "worst", nearRequireSignature: true, cover: true, clipboardSecretGuard: cfg.dataset === "worst", boundlessAttribution: false },
     defaultRoute: cfg.dataset === "worst" ? "venice" : "local",

@@ -401,7 +401,7 @@ pub fn guard_untrusted_text(
             leak_scan.secret_count = scrubbed_secret_count;
         }
         let msg = format!(
-            "Privacy Shield detected {scrubbed_secret_count} credential/secret pattern(s) — blocked fail-closed."
+            "Privacy Shield detected {scrubbed_secret_count} credential/secret pattern(s) — blocked automatically."
         );
         if !leak_scan.findings.iter().any(|f| f == &msg) {
             leak_scan.findings.push(msg);

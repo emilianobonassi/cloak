@@ -449,7 +449,7 @@ impl CloakRuntime {
                 Ok(store) => store,
                 Err(e) => {
                     let reason = e.to_string();
-                    session_log::note("app", format!("could not unlock saved credentials at {}: {reason} — staying fail-closed so no wallets are lost", creds_path.display()));
+                    session_log::note("app", format!("could not unlock saved credentials at {}: {reason} — staying locked so no wallets are lost", creds_path.display()));
                     EncryptedCredentialStore::open_locked(&creds_path, SecretStore::new(&data_dir), reason)
                 }
             }
@@ -4419,7 +4419,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         TaskmarketHostCmd::UpdateConfig(mut p) => {
             if app.is_some() && p.require_biometric_on_financial_ops == Some(false) {
                 return Err(AppError::Vault(format!(
-                    "{} verification is required fail-closed for consequential Taskmarket actions and cannot be disabled.",
+                    "{} verification is always required for consequential Taskmarket actions and cannot be disabled.",
                     taskmarket_auth::owner_auth_os_label()
                 )));
             }
@@ -5346,7 +5346,7 @@ pub fn run() {
                     "tripwire" => if let Some(rt) = app.try_state::<Arc<CloakRuntime>>() {
                         let delivered_live = lock_state(&rt.active_tripwire_reply).ok().and_then(|mut s| s.take()).is_some_and(|(_, tx)| tx.send(TripwireDecision::Block).is_ok());
                         if let Ok((Some(prompt), _)) = take_matching_tripwire(&rt.active_tripwire, "") && !delivered_live {
-                            record_tripwire_activity(&rt, prompt, TripwireDecision::Block, "Window closed — blocked fail-closed. Secrets are never saved.");
+                            record_tripwire_activity(&rt, prompt, TripwireDecision::Block, "Window closed — blocked automatically. Secrets are never saved.");
                         }
                     },
                     _ => {}

@@ -202,7 +202,7 @@ private struct ChatDetailPane: View {
                     .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).fixedSize().tip(selection.chatDrawerOpen ? "Hide Conversation Sidebar (⌘⌥S)" : "Show Conversation Sidebar (⌘⌥S)").accessibilityLabel(selection.chatDrawerOpen ? "Hide Conversation Sidebar" : "Show Conversation Sidebar")
             }
             TitlebarModePill(chat: chat, kind: kind, conversation: activeConversation, isPopout: isPopout, showLlamaSettings: showLlamaSettings, showNearSettings: showNearSettings).layoutPriority(1)
-            if chat.isModeAllowed(kind) { ChatProviderModelPicker(chat: chat, kind: kind, showLlamaSettings: showLlamaSettings).fixedSize() }
+            if chat.isModeAllowed(kind) { ChatProviderModelPicker(chat: chat, kind: kind, isPopout: isPopout, showLlamaSettings: showLlamaSettings).fixedSize() }
             Spacer(minLength: 4); if !isPopout { RegentsAgentsButton() }; NetworkTrafficSigil(compact: isPopout)
             if kind != .llama && chat.settings.securityProfile.allowsAnyCloud {
                 if !isPopout, let usage = activeConversation?.cloudUsageSummary {

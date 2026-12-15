@@ -33,7 +33,8 @@ struct MenuPanelPresentationTests {
         #expect(torStarting.tone == .working)
 
         let closed = CloakMenuPanelPresentation.incognitoHero(doorPaused: false, doorState: .closed, port: 8742, torRunning: false)
-        #expect(closed.statusLabel == "Off")
+        #expect(closed.isOn)
+        #expect(closed.statusLabel == "Standby")
         #expect(closed.tone == .off)
     }
 

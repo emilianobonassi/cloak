@@ -223,10 +223,10 @@ struct SecretsBrokerPane: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("Allowed 1Password vaults").font(.callout)
-                    InfoButton("Allowed Vaults", note: "Empty fails closed (no vaults allowed). Use explicit vault names like Agents; \"*\" allows any vault (still Touch ID gated).")
+                    InfoButton("Allowed Vaults", note: "Empty blocks all vaults by default. Use explicit vault names like Agents; \"*\" allows any vault (still Touch ID gated).")
                 }
                 if service.policy.allowedVaults.isEmpty {
-                    Text("None (fail-closed). Add a vault name such as Agents.").font(.caption).foregroundStyle(.secondary)
+                    Text("None — all vaults blocked by default. Add a vault name such as Agents.").font(.caption).foregroundStyle(.secondary)
                 } else {
                     TMFlowLayout(spacing: 6) {
                         ForEach(Array(service.policy.allowedVaults.enumerated()), id: \.offset) { _, vault in
@@ -327,7 +327,7 @@ struct SecretsBrokerPane: View {
                 Button("Reload Policy") { service.refresh() }.controlSize(.small)
             }
         } header: { Text("Policy (`policy.json`)") } footer: {
-            Text("Hot-reloaded and strictly validated on every request. Invalid or missing policy fails closed.")
+            Text("Hot-reloaded and strictly validated on every request. Invalid or missing policy blocks all requests automatically.")
         }
     }
 

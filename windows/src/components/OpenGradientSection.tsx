@@ -163,7 +163,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
             actions={<SegmentedControl<"private" | "batch"> ariaLabel="Settlement mode" value={status?.settlementMode === "batchHashed" ? "batch" : "private"} onChange={(m) => void run(async () => { await cloakIpc.opengradientAction("set_settlement_mode", { settlementMode: m }); return `OpenGradient settlement set to ${m}`; })} options={[{ value: "private", label: "Private" }, { value: "batch", label: "Batch Hashed" }]} />} />
           <div className="space-y-2 border-t border-hairline pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-[12px] font-semibold">Optional Enclave PCR Pin (fail-closed)</p>
+              <p className="text-[12px] font-semibold">Optional Enclave PCR Pin (strict)</p>
               <RefreshButton busy={busy} disabled={!canReachCloud} label="Discover Enclaves" onClick={() => void run(async () => { const list = await cloakIpc.opengradientAction<OgTee[]>("list_active_tees"); setTees(list); return `Loaded ${formatCount(list.length, "active enclave", "active enclaves")}.`; })} />
             </div>
             <InlineSaveField buttonLabel="Save Pin" busy={busy} disabled={pcrError !== null} error={pcrError} onSubmit={() => void run(async () => { await cloakIpc.opengradientAction("set_pcr_pin", { pcrHash: drafts.pcr.trim() || null }); clearDirty("pcr"); return drafts.pcr.trim() ? "Saved enclave PCR pin." : "Cleared PCR pin."; })}>

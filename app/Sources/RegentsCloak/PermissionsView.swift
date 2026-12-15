@@ -65,7 +65,7 @@ struct PermissionsView: View {
                         Task { try? await Task.sleep(for: .seconds(1.5)); copiedMCPConfig = false }
                     } label: { Label(copiedMCPConfig ? "Copied MCP Config" : "Copy MCP Config", systemImage: copiedMCPConfig ? "checkmark" : "doc.on.doc") }.controlSize(.small)
                 }
-                Text("Turn off prompts to fail closed automatically unless an app already holds a grant below.").font(.caption2).foregroundStyle(.secondary)
+                Text("Turn off prompts to block ungranted requests automatically unless an app already holds a grant below.").font(.caption2).foregroundStyle(.secondary)
             }.padding(12).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10)).overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
         }
     }

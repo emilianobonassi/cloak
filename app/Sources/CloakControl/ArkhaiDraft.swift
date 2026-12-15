@@ -150,6 +150,10 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
         (Decimal(cents) / 100).formatted(.currency(code: "USD").locale(locale).presentation(.isoCode))
     }
 
+    public static func usdc(_ cents: Int, locale: Locale = .autoupdatingCurrent) -> String {
+        "\((Decimal(cents) / 100).formatted(.number.locale(locale).precision(.fractionLength(2)))) USDC"
+    }
+
     public static func grouped(_ value: Int, locale: Locale = .autoupdatingCurrent) -> String {
         value.formatted(.number.locale(locale))
     }

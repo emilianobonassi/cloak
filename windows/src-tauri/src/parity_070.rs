@@ -134,7 +134,7 @@ impl Parity070State {
             DoorRoute::Zkapi => ("zkAPI one-time key deposit", Some("Anonymous single-use key".into()), false),
             DoorRoute::PrimeInference => ("Prime Inference account (local spend cap)", Some(cloak_core::PRIME_LOCAL_SPEND_CAP_DISCLAIMER.into()), false),
             DoorRoute::OpenRouter => ("OpenRouter account (API key / PKCE)", Some(cloak_door::OpenRouterZdrStatus::evaluate(cfg.openrouter_require_zdr, None).badge().into()), false),
-            DoorRoute::Engy => ("Engy (SN53) account credits", Some(if cfg.engy_require_zdr { "ZDR required (fail-closed 503)" } else { "Standard Engy worker pool" }.into()), false),
+            DoorRoute::Engy => ("Engy (SN53) account credits", Some(if cfg.engy_require_zdr { "ZDR required (blocks if unavailable)" } else { "Standard Engy worker pool" }.into()), false),
             DoorRoute::DeepInfra => ("DeepInfra direct account", Some("Direct serving host (no gateway)".into()), false),
             DoorRoute::AkashMl => ("AkashML direct account", Some("Transient with up to 30-day error-log exception".into()), false),
             DoorRoute::Malibu => ("Malibu API key (1M free tokens/day)", Some("Apple Silicon pool; hosts see plaintext, no compute integrity proofs".into()), false),

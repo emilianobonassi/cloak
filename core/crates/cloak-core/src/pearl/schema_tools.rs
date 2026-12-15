@@ -88,12 +88,12 @@ fn validate_node(value: &Value, schema: &Value, path: &str, depth: usize, errors
         }
         if let Some(pat) = obj.get("pattern").and_then(Value::as_str) {
             if pat.len() > MAX_SCHEMA_PATTERN_LEN {
-                push_err(errors, path, format!("Schema pattern exceeds {MAX_SCHEMA_PATTERN_LEN} bytes (rejected fail-closed)."));
+                push_err(errors, path, format!("Schema pattern exceeds {MAX_SCHEMA_PATTERN_LEN} bytes (rejected)."));
             } else {
                 match RegexBuilder::new(pat).size_limit(MAX_REGEX_SIZE_BYTES).dfa_size_limit(MAX_REGEX_SIZE_BYTES).build() {
                     Ok(re) if !re.is_match(s) => push_err(errors, path, "String does not match schema pattern."),
                     Ok(_) => {}
-                    Err(_) => push_err(errors, path, "Schema regex pattern invalid or exceeded compile bounds (rejected fail-closed)."),
+                    Err(_) => push_err(errors, path, "Schema regex pattern invalid or exceeded compile bounds (rejected)."),
                 }
             }
         }

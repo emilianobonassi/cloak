@@ -258,7 +258,7 @@ struct ShieldedPrivateSwapView: View {
                 }
                 return
             }
-            guard preCheck.isApproved, let sha = preCheck.verifiedQuoteSha256 else { errorMessage = preCheck.reasons.first?.message ?? "Quote failed fail-closed verification."; return }
+            guard preCheck.isApproved, let sha = preCheck.verifiedQuoteSha256 else { errorMessage = preCheck.reasons.first?.message ?? "Quote did not pass local verification."; return }
             do {
                 let res = try await dataSource.executePrivateSwap(PrivateSwapExecuteRequest(quoteId: quote.quoteId, exactQuoteSha256: sha, isolatedTorCircuitId: quote.isolatedTorCircuitId))
                 activeQuote = nil; activeRequest = nil

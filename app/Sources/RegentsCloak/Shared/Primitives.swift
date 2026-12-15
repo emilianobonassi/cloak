@@ -29,6 +29,13 @@ enum CloakDateFormat {
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 
+    static func isoTimestamp(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        let parsed = (try? Date(trimmed, strategy: .iso8601))
+            ?? (try? Date(trimmed, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+        return parsed.map(timestamp) ?? trimmed
+    }
+
     static func relative(_ date: Date, now: Date = .now) -> String {
         guard isPlausible(date) else { return "Unknown" }
         let delta = now.timeIntervalSince(date)

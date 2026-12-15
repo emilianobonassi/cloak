@@ -374,7 +374,7 @@ struct NearEnclavesBrokerHardeningTests {
             "refs": ["op://Agents/demo/token"],
         ])
         #expect(corruptResp["ok"] as? Bool == false)
-        #expect((corruptResp["error"] as? String)?.contains("failing closed") == true)
+        #expect((corruptResp["error"] as? String)?.contains("requests blocked until fixed") == true)
         #expect(approveCalls.count == 0)
 
         // 2. Valid policy allowing only "Agents" rejects other vaults without prompting.

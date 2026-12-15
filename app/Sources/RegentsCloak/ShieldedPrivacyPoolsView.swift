@@ -514,7 +514,7 @@ struct ShieldedPrivacyPoolsTabView: View {
                 let prereqReason: String? = !wallet.online ? "Connect to the network (or Tor) first."
                     : (!pp.workerAvailable ? (canInstallPackInline ? "Downloads and verifies the Privacy Pools v2 runtime pack inline before quoting." : pp.workerHint)
                         : (!pp.artifactsReady ? "Click Pre-warm above to download SHA-256 verified ZK circuits first."
-                            : (!pp.verifierCodehashVerified ? "Verifier contract codehash check failed — operations blocked fail-closed."
+                            : (!pp.verifierCodehashVerified ? "Verifier contract codehash check failed — operations blocked automatically."
                                 : (pp.lastVerifiedAspRoot.isEmpty ? "Click Sync ASP above to load the latest association set first." : nil))))
                 TMFlowLayout(spacing: 8, lineSpacing: 6) {
                     Button { opSheet = OpLaunch(kind: .deposit, note: nil) } label: { Label("Deposit", systemImage: "arrow.down.circle.fill") }

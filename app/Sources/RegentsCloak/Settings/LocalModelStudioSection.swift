@@ -62,10 +62,11 @@ struct LocalModelStudioSection: View {
                 .tip("Blocks Hugging Face lookups and downloads while keeping installed models, cached metadata, and local import usable.")
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Picker("Format", selection: $studioFormat) { ForEach(StudioFormat.allCases) { Text($0.rawValue).tag($0) } }
-                        .pickerStyle(.segmented).labelsHidden().fixedSize()
-                    Spacer(minLength: 4)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4, trailingWrap: .trailing) {
+                    AdaptiveSegmentedPicker(title: "Format", selection: $studioFormat, fixedSegmented: false) {
+                        ForEach(StudioFormat.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                } trailing: {
                     Button("Readiness") { runOfflineReadinessCheck() }.controlSize(.small).fixedSize()
                         .tip("Verify offline readiness across installed model, engine, Library folders, and datasets.")
                 }

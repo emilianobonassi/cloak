@@ -914,7 +914,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             throw CloakDoor.Failure(
                 502,
                 route == .pearl ? "pearl_redirect_refused" : "redirect_refused",
-                "\(route.providerName) returned an HTTP \(code) redirect, which Cloak refuses fail-closed."
+                "\(route.providerName) returned an HTTP \(code) redirect, which Cloak blocks automatically."
             )
         }
         return try await Self.postprocessCompatResponse(
@@ -971,7 +971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 failure: CloakDoor.Failure(
                     502,
                     route == .pearl ? "pearl_redirect_refused" : "redirect_refused",
-                    "\(route.providerName) returned an HTTP \(code) redirect, which Cloak refuses fail-closed."
+                    "\(route.providerName) returned an HTTP \(code) redirect, which Cloak blocks automatically."
                 ),
                 retryAfterSecs: nil
             )

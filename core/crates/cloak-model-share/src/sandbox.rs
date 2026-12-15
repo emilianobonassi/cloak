@@ -108,7 +108,7 @@ pub fn probe_worker_sandbox_posture() -> WorkerSandboxPosture {
             detail: if has_seatbelt {
                 "macOS Seatbelt SBPL profile active for cloak-share-worker (staging/read-only seed confinement + parent-pipe EOF supervision)".into()
             } else {
-                "/usr/bin/sandbox-exec missing — P2P disabled fail-closed".into()
+                "/usr/bin/sandbox-exec missing — P2P disabled".into()
             },
         }
     }
@@ -134,7 +134,7 @@ pub fn probe_worker_sandbox_posture() -> WorkerSandboxPosture {
             sandbox_mode: "unsupported".into(),
             sandbox_enforced: false,
             parent_death_wired: false,
-            detail: "Unsupported OS confinement — P2P disabled fail-closed".into(),
+            detail: "Unsupported OS confinement — P2P disabled".into(),
         }
     }
 }

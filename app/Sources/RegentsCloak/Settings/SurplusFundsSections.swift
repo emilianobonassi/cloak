@@ -77,7 +77,7 @@ struct SurplusFundsSections: View {
             Toggle(isOn: $settings.surplusRequireZDR) {
                 let textBlock = VStack(alignment: .leading, spacing: 2) {
                     Text("Require Zero Data Retention (ZDR)")
-                    Text("Sends `/zdr` + `X-SI-Require: data.zdr` and fails closed if Surplus reports ZDR unavailable.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text("Sends `/zdr` + `X-SI-Require: data.zdr` and stops if Surplus reports ZDR unavailable.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if let c = surplus.providerCatalog {
                     let pill = StatusPill(c.zdrRoutingAvailable ? "ZDR Live" : "ZDR Off Upstream", c.zdrRoutingAvailable ? .ready : .attention).fixedSize()

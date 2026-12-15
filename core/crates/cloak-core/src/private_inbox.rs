@@ -16,7 +16,7 @@ pub enum PrivateInboxError {
     #[error("Refused sensitive file '{0}': Private Inbox never ingests .env or key material.")] RefusedSecretFile(String),
     #[error("Private Inbox item text cannot be empty.")] EmptyContent,
     #[error("Private Inbox item not found.")] NotFound,
-    #[error("Private Inbox file could not be read fail-closed ({0}); refusing to overwrite until recovered.")] Corrupted(String),
+    #[error("Private Inbox file could not be read ({0}); stopped to protect your saved data until recovered.")] Corrupted(String),
     #[error("Storage error: {0}")] Io(#[from] std::io::Error),
     #[error("Serialization error: {0}")] Serde(#[from] serde_json::Error),
 }

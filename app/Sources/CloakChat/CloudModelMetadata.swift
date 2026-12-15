@@ -609,13 +609,13 @@ public enum CloudModelServingPlanner {
             if ctx.zdrEnabled {
                 return .servedPrivately(
                     label: "Private · ZDR",
-                    tooltip: "Zero Data Retention (ZDR) is enabled for OpenRouter (allow_fallbacks: false). Requests fail closed rather than routing to non-ZDR hosts; also verify Safety Retention is off in OpenRouter privacy settings."
+                    tooltip: "Zero Data Retention (ZDR) is enabled for OpenRouter (allow_fallbacks: false). Requests stop rather than routing to non-ZDR hosts; also verify Safety Retention is off in OpenRouter privacy settings."
                 )
             }
             return .canServePrivately(
                 label: "Can serve privately",
                 tooltip: combineZDRAndMatches(
-                    zdrNote: "OpenRouter supports Zero Data Retention (ZDR) routing with fail-closed enforcement (also verify Safety Retention is off in OpenRouter privacy settings).",
+                    zdrNote: "OpenRouter supports Zero Data Retention (ZDR) routing and blocks fallback to non-ZDR hosts (also verify Safety Retention is off in OpenRouter privacy settings).",
                     matches: ctx.privateMatches
                 )
             )
@@ -623,13 +623,13 @@ public enum CloudModelServingPlanner {
             if ctx.zdrEnabled {
                 return .servedPrivately(
                     label: "Private · ZDR",
-                    tooltip: "Certified Zero Data Retention (ZDR) is enabled for Engy. Cloak fails closed if no ZDR worker is available."
+                    tooltip: "Certified Zero Data Retention (ZDR) is enabled for Engy. Cloak blocks requests if no ZDR worker is available."
                 )
             }
             return .canServePrivately(
                 label: "Can serve privately",
                 tooltip: combineZDRAndMatches(
-                    zdrNote: "Engy supports Certified Zero Retention (provider.zdr = true) with fail-closed enforcement.",
+                    zdrNote: "Engy supports Certified Zero Retention (provider.zdr = true) and blocks non-ZDR fallback.",
                     matches: ctx.privateMatches
                 )
             )
@@ -637,7 +637,7 @@ public enum CloudModelServingPlanner {
             if ctx.zdrEnabled && ctx.surplusZDRAvailable {
                 return .servedPrivately(
                     label: "Private · ZDR",
-                    tooltip: "Zero Data Retention (ZDR) is enabled for Surplus and available upstream (fails closed if unavailable)."
+                    tooltip: "Zero Data Retention (ZDR) is enabled for Surplus and available upstream (blocks requests if unavailable)."
                 )
             }
             if ctx.surplusZDRAvailable {
@@ -855,10 +855,10 @@ public enum CloudModelServingPlanner {
                 costTooltip: "Restricts routing to Zero Data Retention hosts (\(baseCost)). ZDR hosts can occasionally cost slightly more than non-ZDR hosts.",
                 latencySummary: "Slightly narrower pool",
                 latencyTooltip: "Routes only to ZDR-certified hosts, which can have slightly higher latency or fewer fallbacks than standard routing.",
-                securitySummary: "Zero retention · fail closed",
+                securitySummary: "Zero retention · strict",
                 securityTooltip: isOpenRouter
-                    ? "Enforces OpenRouter ZDR routing (allow_fallbacks: false) and fails closed if unavailable. Also verify Safety Retention is off in your OpenRouter privacy settings. Note: contractual ZDR, not hardware TEE."
-                    : "Enforces Engy Certified Zero Retention (provider.zdr = true) and fails closed if no ZDR worker is available. Note: contractual ZDR, not local hardware TEE verification.",
+                    ? "Enforces OpenRouter ZDR routing (allow_fallbacks: false) and blocks requests if unavailable. Also verify Safety Retention is off in your OpenRouter privacy settings. Note: contractual ZDR, not hardware TEE."
+                    : "Enforces Engy Certified Zero Retention (provider.zdr = true) and blocks requests if no ZDR worker is available. Note: contractual ZDR, not local hardware TEE verification.",
                 action: .keepModel(zdrEnabled: true)
             ))
             appendCrossProviderOptions(into: &options, from: ctx.privateMatches, currentCost: baseCost, maxCount: 1)
@@ -890,8 +890,8 @@ public enum CloudModelServingPlanner {
                     costSummary: ctx.priceSummary.map { "\($0) (ZDR)" } ?? "ZDR seller rate",
                     costTooltip: "Matches only Zero Data Retention sellers (\(baseCost)); discount depth can be smaller than open order-book sellers.",
                     latencySummary: "ZDR seller pool",
-                    latencyTooltip: "Routes strictly through ZDR-eligible sellers; fails closed if none are online.",
-                    securitySummary: "Zero retention · fail closed",
+                    latencyTooltip: "Routes strictly through ZDR-eligible sellers; stops if none are online.",
+                    securitySummary: "Zero retention · strict",
                     securityTooltip: "Sends `/zdr` + `X-SI-Require: data.zdr` and refuses to downgrade to non-ZDR sellers.",
                     action: .keepModel(zdrEnabled: true)
                 ))
@@ -979,7 +979,7 @@ public enum CloudModelServingPlanner {
             case .zeroRetentionOption:
                 latencySum = "ZDR host pool"
                 latencyTip = "Routes only through ZDR-certified hosts."
-                securityTip = "Contractual zero retention with fail-closed routing."
+                securityTip = "Contractual zero retention — blocks requests instead of falling back."
             }
             let badgeText = m.isConfigured
                 ? (idx == 0 && options.isEmpty ? "Recommended" : "Private")
