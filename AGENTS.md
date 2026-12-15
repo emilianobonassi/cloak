@@ -1,7 +1,8 @@
 # Regents Cloak: agent instructions
 
-Live published desktop release line as of `2026-12-14`:
+Live published desktop release line as of `2026-12-15`:
 - **macOS Stable:** `0.11.1` (superseding `0.10.10 (919)` Stable and `0.11.0 (1188)` Beta, with Homebrew tap updated automatically on Stable publish).
+- **macOS Beta (`origin/beta`):** `0.11.2` Cycle 5 Beta (integrates DeepSeek-V4.1-Flash-1214, Darkbloom 10x, Bio/Molecule/marimo, Arkhai SCM, Pearl B9–B11, NEAR E2EE v4, Yukon Phase 2–3, POIDH 10x, IMD PR4/5, official logos, and `50` TLA+ models / `233` configs; dev-gated Zama/Tacit/SEAL remain excluded from production bundles).
 - **Windows 11 & Linux (`0.11.1`):** Cut from the exact same `origin/main` `0.11.1` revision via `windows-hyperv-boot.yml` and `linux-release.yml` (superseding `windows-0.11.0-beta.1` and `linux-0.11.0-beta.1`; `0.11.1 > 0.11.0` enables automatic Tauri v2 in-app updates for both `0.10.x` and `0.11.0-beta.1` Windows testers).
 
 Verify each platform's release record, signed artifact, and download independently before announcing availability. Never describe unshipped `main` commits as released.

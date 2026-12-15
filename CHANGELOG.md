@@ -4,6 +4,27 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+## v0.11.2 (Mac Beta) — 2026-12-15
+
+Cycle 5 Mac Beta (`origin/beta`) integrates 12 verified feature & hardening lanes atop `0.11.1` Stable alongside `origin/main` security, local-model, and official integration logo upgrades. Mac Stable remains `0.11.1 (1277)` and Windows/Linux published prereleases remain `windows-0.11.1` / `linux-0.11.1`.
+
+### Local AI, Logos & Cross-Platform Security (`origin/main` + `P0-1`–`P0-5`)
+- **DeepSeek-V4.1-Flash-1214 opt-in 64 GB+ local model (macOS, Windows & Linux):** Added SHA-256-pinned Unsloth Dynamic 3.0 1-bit `UD-IQ1_M` (250.4 GB, 5 shards) and `UD-IQ1_S` (233.0 GB, 5 shards) entries in `reference/models.json`, 64 GB+ RAM gating in macOS and Windows/Linux catalogs, and native `llama.cpp b12858` lazy `mmap` + CPU-pinned `per_layer_token_embd.weight` Engram streaming flags (`evaluationCandidate`, awaiting 64 GB+ hardware benchmark verification).
+- **Official integration logo pack & headless safety (macOS, Windows & Linux):** Replaced hand-drawn inline marks with bundled official brand assets across Cloud, Work, and Private rails (preserving the circle-framed Ethereum mark for `zkAPI` and excluding dev-only rail assets from production builds), added headless stderr exit in `Launch.stop` so automated checks never pop desktop modals, and fixed `cli_e2e` curated model count parity.
+- **Core security hardening (`P0-1`–`P0-5`):** Tightened `OwnerAuth` and Secrets Broker re-authentication, Windows Hello cancellation and locked-credential recovery, strict offline session enforcement across `lib.rs` and `Regents`/`Agent Home` `PolicyEpoch` checks, IMD isolation (`SM-B1`–`SM-B3`), and verified Techtree uplift download checks.
+
+### Cycle 5 Beta Feature & Hardening Lanes
+- **Darkbloom 10x Native Console (macOS + Rust MCP):** Added 4-tab native console (`Serve`, `Models`, `Activity`, `Hardware`) with demand-driven 1 Hz hardware telemetry, 24h median `by_chip` payout ranking, Autopilot enrollment/pinning with `MemoryGovernor` leases, 7d/30d Insights charts, Multi-Mac Fleet view, custom fan curves, verified zero-shell installer (`SLDQ2GJ6TL` leaf pin), and 6 local-only `cloak_darkbloom_*` MCP tools gated on `WriteDrafts` and owner-only `connection.json`.
+- **Bio, Molecule Labs & marimo Notebooks (macOS + shared Rust):** Upgraded Bio/Molecule funding & IP workflows, notebook hub templates and publish proposals, `requireTor` propagation through `LocalContextAPI`, expanded `cloak_bio_*` / `cloak_mol_*` / `cloak_notebook_*` MCP coverage, and 15 state-machine hardening fixes.
+- **Arkhai SCM 3B / 4A / 4B (macOS, Windows & Linux):** Completed Alkahest escrow supervision, hardware truth receipts, live orderbook comparison, funding plan checks, and 12 state-machine fixes with cross-OS `/break-ui` polish.
+- **Pearl B9–B11 & Plain-English Tor Copy (macOS, Windows & Linux):** Hardened durable spend reservations and concurrent turn accounting across Rust Door and Tauri IPC (`pearl_tor_patch` + `was_offline`), added plain-English Tor status copy (`Via Tor (blocks if Tor is stopped)`), and resolved 10 state-machine findings.
+- **NEAR AI E2EE v4 Streaming (macOS, Windows & Linux):** Upgraded NEAR AI Cloud confidential inference to E2EE v4 streaming with verified enclave attestation checks, helper shutdown teardown on offline transitions, and 9 state-machine fixes.
+- **Yukon Phase 2–3 Supervised Review (macOS, Windows & Linux):** Added frozen candidate staging with `ApprovalBindingV3` exact-effect review, at-most-once dispatch and ambiguous-outcome reconciliation (`YukonPublishFSM.tla`), 6 local-only `cloak_yukon_*` MCP tools, and 11 state-machine fixes.
+- **POIDH 10x Waves A–C (macOS + shared Rust):** Added supervised POIDH v3 transaction preparation, biometric review sheets, weighted voting & pull-payment invariants (`PoidhTxIntentAndSupervision.tla`, `PoidhVoteAndAcceptance.tla`), expanded `cloak_poidh_*` MCP tools, and `P1-1`–`P1-4` hardening.
+- **IMD Paid Core & Flow PR4/5 (shared Rust core):** Implemented EIP-712 signing, durable paid-flow journaling, and wallet settlement primitives in `cloak-core::imd`.
+- **Cloud `/break-ui` Polish & Dev-Gated Private Rail Previews:** Reconciled 30 Cloud UI stress fixes alongside compile-time dev-gated previews (`-D CLOAK_DEV_PRIVATE_FUNDS` / `--features dev-private-funds`, excluded from production builds and verified by `PROD_EXCLUSION_OK`): **Tacit / STARFISH V2 / PQAI** (14 state-machine fixes), **Zama Confidential Tokens v1** (Sepolia preview), and **SEAL Phase 3** (Sepolia private rail, upstream pin `64827ac5`, local dev MCP tools, and 9 state-machine fixes).
+- **Formal Verification Expansion (`50` TLA+ models / `233` configs):** Expanded `formal/` and `reference/formal-catalog.json` to **50 Everystate TLA+ models (233 configs)**, **6 OpenShell Z3 containment checks**, **13 Lean 4 `CloakPPv2` theorems**, and **196 trace conformance checks**.
+
 ## v0.11.1 (Stable) — 2026-12-14
 
 ### Critical Security, Custody & Privacy Hardening (macOS, Windows & Linux)
