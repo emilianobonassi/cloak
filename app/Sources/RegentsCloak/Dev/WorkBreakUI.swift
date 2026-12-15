@@ -192,7 +192,7 @@ extension BreakUIStore {
                 memoryGb: isW && i == 0 ? 28.0 : 6.2,
                 quantization: "Q4_K_M",
                 description: isW ? "Long unbreakable https://darkbloom.example/models/a/very/long/path/without/spaces/2026/12/14/weights.safetensors" : "Fast Apple Silicon model.",
-                contextLength: 131_072,
+                contextLength: isW && i == 0 ? 2_000_000 : 131_072,
                 downloaded: i == 0 || i == 2,
                 serving: i == 0 && mode != .empty,
                 loaded: i == 0 && mode != .empty,
@@ -205,16 +205,16 @@ extension BreakUIStore {
             DarkbloomSnapshot.Operation(id: "op-dl-1", action: "download", state: "running", message: "Downloading shard 16/16", cancellable: true, model: models[1].id, progress: 1.42),
         ] : []
         let snap = DarkbloomSnapshot(
-            version: "0.10.25",
+            version: isW ? "0.10.26-rc12+Benachrichtigungseinstellungen" : "0.10.26",
             linked: mode != .empty,
             state: mode == .empty ? "stopped" : "running",
-            providerStatus: mode == .empty ? "offline" : "online",
+            providerStatus: mode == .empty ? "offline" : (mode == .worst ? "untrusted" : "online"),
             models: models,
             operations: ops,
             memory: DarkbloomSnapshot.Memory(totalGb: 48, pinBudgetGb: 36),
             endpoint: mode == .empty ? nil : DarkbloomSnapshot.Endpoint(baseUrl: "http://127.0.0.1:41234/v1", authenticated: true),
             account: mode == .empty ? nil : DarkbloomSnapshot.Account(
-                signedIn: true,
+                signedIn: mode != .worst,
                 email: isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "researcher@regents.sh",
                 displayName: isW ? "Aleksandra Wiśniewska-Kowalczyk · نور الهدى" : "Sean"
             ),
@@ -223,8 +223,8 @@ extension BreakUIStore {
                 name: isW ? "Mac-Studio-Benachrichtigungseinstellungen-01.local" : "MacBook Pro",
                 chip: isW ? "Apple M4 Max · Super Ultra Mega Long Chip Name" : "Apple M4 Max",
                 memoryGb: 128,
-                status: "online",
-                version: "0.10.25"
+                status: mode == .worst ? "untrusted" : "online",
+                version: "0.10.26"
             ),
             settings: mode == .empty ? nil : DarkbloomSnapshot.Settings(
                 revision: "rev-breakui-42",
@@ -238,7 +238,7 @@ extension BreakUIStore {
                 startedAt: Date.now.timeIntervalSince1970 - (isW ? 86_400 : 1_800),
                 requests: mode == .one ? 1 : (isW ? 1_284_000 : 42),
                 processedTokens: mode == .one ? 1 : (isW ? 987_654_321 : 128_400),
-                earningsMicroUsd: mode == .one ? 100 : (isW ? 12_345_678_900_000 : 4_250_000)
+                earningsMicroUsd: mode == .one ? 0 : (isW ? 12_345_678_900_000 : 4_250_000)
             ),
             metrics: mode == .empty ? nil : DarkbloomSnapshot.Metrics(
                 tokensPerSecond: isW ? 1_284.5 : 74.2,
@@ -246,12 +246,18 @@ extension BreakUIStore {
                 activeRequests: mode == .one ? 1 : (isW ? 999 : 2),
                 uptimeSeconds: mode == .one ? 1 : (isW ? 999_999 : 3_600)
             ),
-            autopilot: mode == .empty ? nil : DarkbloomSnapshot.Autopilot(
+            readiness: mode == .worst
+                ? "Awaiting attestation for Aleksandra Wiśniewska-Kowalczyk · نور الهدى · Đặng Thị Ngọc Hân\n"
+                    + "<script>alert(1)</script> — bartholomew.fitzgerald@northwind-industries-holdings.example.com "
+                    + "— https://darkbloom.example/verify/very/long/unbreakable/token/path/2026"
+                : nil,
+            pair: mode == .worst ? DarkbloomSnapshot.Pair(model: models.first?.id, state: "serving_cluster_peer", leads: true) : nil,
+            autopilot: mode == .empty || mode == .worst ? nil : DarkbloomSnapshot.Autopilot(
                 enabled: true,
                 paused: mode == .one,
                 selected: models.prefix(4).map(\.id),
                 pinned: models.prefix(mode == .one ? 1 : 2).map(\.id),
-                phase: isW ? "rebalancing_benachrichtigungseinstellungen_extreme_phase_name" : "serving"
+                phase: mode == .huge ? "rebalancing_benachrichtigungseinstellungen_extreme_phase_name" : "serving"
             )
         )
         let prices = DarkbloomPricing(prices: models.prefix(10).map {
@@ -275,11 +281,11 @@ extension BreakUIStore {
         }
         let earnings: DarkbloomCloudEarnings? = mode == .empty ? nil : DarkbloomCloudEarnings(
             linked: true,
-            balanceMicroUsd: mode == .one ? 100 : (isW ? 12_345_678_900_000 : 14_820_000),
-            lifetimeMicroUsd: mode == .one ? 100 : (isW ? 99_999_999_990_000 : 84_500_000),
-            weekMicroUsd: mode == .one ? 100 : (isW ? 1_234_567_890_000 : 9_120_000),
-            localDayMicroUsd: mode == .one ? 100 : (isW ? 987_654_321_000 : 2_100_000),
-            settledRecords: mode == .one ? 1 : (isW ? 1_284_000 : 38),
+            balanceMicroUsd: mode == .one ? 0 : (isW ? 12_345_678_900_000 : 14_820_000),
+            lifetimeMicroUsd: mode == .one ? 0 : (isW ? 99_999_999_990_000 : 84_500_000),
+            weekMicroUsd: mode == .one ? 0 : (isW ? 1_234_567_890_000 : 9_120_000),
+            localDayMicroUsd: mode == .one ? 0 : (isW ? 987_654_321_000 : 2_100_000),
+            settledRecords: mode == .one ? 0 : (isW ? 1_284_000 : 38),
             earningsComplete: !isW,
             error: isW ? "Partial cloud ledger sync (<script>alert(1)</script>)" : nil,
             machines: fleetMachines
@@ -297,7 +303,7 @@ extension BreakUIStore {
         )
         let found = Darkbloom.Found(
             binary: URL(filePath: "/Users/sean/.darkbloom/bin/darkbloom"),
-            version: "0.10.25",
+            version: isW ? "0.10.26-rc12+Benachrichtigungseinstellungen" : "0.10.26",
             flags: ["--me-first", "--compute-percent"]
         )
         let hwTopology: DarkbloomHardware.Topology? = mode == .empty ? nil : DarkbloomHardware.Topology(

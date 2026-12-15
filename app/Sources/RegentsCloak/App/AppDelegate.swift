@@ -256,10 +256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .unavailable(let reason): .failure(WorkLeaseFailure("Memory coordinator unavailable: \(reason)"))
                 }
             },
-            releaseWorkLease: { leaseId in
-                _ = Launch.supervisor.releaseWorkLease(.darkbloom, leaseId: leaseId)
-            }
-        ))
+            releaseWorkLease: { leaseId in _ = Launch.supervisor.releaseWorkLease(.darkbloom, leaseId: leaseId) }
+        ), initialNetworkServingAllowed: settings.effectiveSecurityProfile.allowsNetworkServing)
         Launch.supervisor.registerWorkLeasePreemptionHandler(for: .darkbloom) { [weak mode] leaseId in
             guard let mode else { return false }
             return await mode.stopAndConfirm(expectedLeaseId: leaseId)
@@ -276,6 +274,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         publishWidgetSnapshot()
     }
     #endif
+
+    nonisolated static func resolveExternalBearerToken(
+        for kind: DiscoveredLocalModel.ServerKind?,
+        baseURL: URL
+    ) async -> String? {
+        #if DARKBLOOM
+        guard kind == .darkbloomLocal else { return nil }
+        if let live = await { @MainActor in
+            await AppDelegate.current?.madeDarkbloomMode?.verifiedEndpointAndKey()
+        }() {
+            return LocalServerDiscovery.boundBearerToken(
+                for: baseURL,
+                verifiedEndpoint: live.endpoint,
+                key: live.key
+            )
+        }
+        guard let control = try? DarkbloomControl.discover(),
+              let state = try? await control.state(),
+              let verifiedEndpoint = DarkbloomMode.normalizeEndpointURL(state.endpoint?.baseUrl)
+        else {
+            return nil
+        }
+        let key = try? await control.endpointKey()
+        return LocalServerDiscovery.boundBearerToken(
+            for: baseURL,
+            verifiedEndpoint: verifiedEndpoint,
+            key: key
+        )
+        #else
+        return nil
+        #endif
+    }
 
     nonisolated static func liveServingHostCondition() -> ServingHostCondition {
         var onBattery = false
@@ -355,7 +385,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let localComplete: @Sendable (Data) async throws -> Data = { body in
             if let ext = AppSettings.externalLocalSelection(in: .standard) {
                 let kind = DiscoveredLocalModel.ServerKind(rawValue: ext.serverName)
-                return try await LocalServerDiscovery.complete(baseURL: ext.baseURL, modelID: ext.modelID, body: body, textOnly: false, serverKind: kind)
+                let token = await Self.resolveExternalBearerToken(for: kind, baseURL: ext.baseURL)
+                return try await LocalServerDiscovery.complete(
+                    baseURL: ext.baseURL,
+                    modelID: ext.modelID,
+                    body: body,
+                    bearerToken: token,
+                    textOnly: false,
+                    serverKind: kind
+                )
             }
             let requestedModel = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["model"] as? String
             let chatModels: [Manifest.Model] = manifest.answerModels.filter { $0.name != manifest.model }
@@ -378,8 +416,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             switch handoffDecision {
             case .routeViaDarkbloom(let endpoint, let darkbloomModelID):
-                let token = await { @MainActor in await AppDelegate.current?.madeDarkbloomMode?.key() }()
-                let response = try await LocalServerDiscovery.complete(baseURL: endpoint, modelID: darkbloomModelID, body: body, bearerToken: token, textOnly: false)
+                let token = await Self.resolveExternalBearerToken(
+                    for: .darkbloomLocal,
+                    baseURL: endpoint
+                )
+                let response = try await LocalServerDiscovery.complete(
+                    baseURL: endpoint,
+                    modelID: darkbloomModelID,
+                    body: body,
+                    bearerToken: token,
+                    textOnly: false
+                )
                 await MainActor.run { AppDelegate.current?.madeDarkbloomMode?.recordLocalHandoff("Routed local app via Darkbloom --me-first (\(darkbloomModelID))") }
                 return response
             case .yieldDarkbloomForBuiltIn(let reason):

@@ -228,6 +228,36 @@ public enum LocalServerDiscovery {
         return comps.url
     }
 
+    /// Returns `true` only when both URLs normalize to valid loopback endpoints with identical
+    /// scheme, numeric host, and port.
+    public static func loopbackOriginMatches(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let l = numericLoopbackURL(lhs),
+              let r = numericLoopbackURL(rhs),
+              let lc = URLComponents(url: l, resolvingAgainstBaseURL: false),
+              let rc = URLComponents(url: r, resolvingAgainstBaseURL: false),
+              let ls = lc.scheme?.lowercased(),
+              let rs = rc.scheme?.lowercased(),
+              let lh = lc.host?.lowercased(),
+              let rh = rc.host?.lowercased()
+        else { return false }
+        let lp = lc.port ?? (ls == "https" ? 443 : 80)
+        let rp = rc.port ?? (rs == "https" ? 443 : 80)
+        return ls == rs && lh == rh && lp == rp
+    }
+
+    /// Returns `key` only when `baseURL` matches `verifiedEndpoint`'s normalized loopback origin.
+    public static func boundBearerToken(
+        for baseURL: URL,
+        verifiedEndpoint: URL?,
+        key: String?
+    ) -> String? {
+        guard let verifiedEndpoint,
+              let key, !key.isEmpty,
+              loopbackOriginMatches(baseURL, verifiedEndpoint)
+        else { return nil }
+        return key
+    }
+
     public static func discover(
         darkbloomLocalFile: URL? = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".darkbloom/local.json"),
         customEndpoints: [String] = [],

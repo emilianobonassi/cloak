@@ -8,8 +8,11 @@ import SwiftUI
 struct DarkbloomServingSection: View {
     let mode: DarkbloomMode
     @Bindable var settings: AppSettings = .standard
+    var fundingNote: String? = nil
     let onSelectMode: (DarkbloomMode.ServingMode) -> Void
     var onOpenModels: (() -> Void)? = nil
+    var onOpenHardware: (() -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
     @State private var confirmExternalURL: URL?
     @State private var visibleMachines = 10
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
@@ -48,12 +51,20 @@ struct DarkbloomServingSection: View {
                     ServingModeControl(selection: mode.servingMode, canServeNetwork: mode.canAlsoServe && networkServingAllowed, disabled: mode.state == .stopping, onSelect: onSelectMode)
                 }
                 Text(servingModeSubtitle).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                if settings.offlineSessionEnforced {
-                    Label("Offline Session turns off Darkbloom Earn until turned off in Settings → General.", systemImage: "wifi.slash")
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                } else if !settings.securityProfile.allowsNetworkServing {
-                    Label("\(settings.securityProfile.title) turns off Darkbloom Earn. Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.", systemImage: settings.securityProfile.symbol)
-                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                if settings.offlineSessionEnforced || !settings.securityProfile.allowsNetworkServing {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                        Label(
+                            settings.offlineSessionEnforced
+                                ? "Offline Session turns off Darkbloom Earn until turned off in Settings → General."
+                                : "\(settings.securityProfile.title) turns off Darkbloom Earn. "
+                                    + "Choose \(SecurityProfile.privateCloud.title) in Settings → General to earn.",
+                            systemImage: settings.offlineSessionEnforced
+                                ? "wifi.slash"
+                                : settings.securityProfile.symbol
+                        ).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    } trailing: {
+                        if let onOpenSettings { Button("Open Settings", action: onOpenSettings).controlSize(.small).fixedSize() }
+                    }
                 }
             }.padding(.vertical, 2)
 
@@ -116,7 +127,11 @@ struct DarkbloomServingSection: View {
                 }
             }
 
-            if case .pause(let reason) = mode.qosDecision { BannerBox(symbol: "shield.lefthalf.filled", tint: .orange, detail: reason.summary) }
+            if case .pause(let reason) = mode.qosDecision {
+                BannerBox(symbol: "shield.lefthalf.filled", tint: .orange, detail: reason.summary) {
+                    if let onOpenHardware { Button("Auto-Pause", action: onOpenHardware).controlSize(.small).fixedSize() }
+                }
+            }
 
             if mode.needsModelNotice {
                 BannerBox(
@@ -138,10 +153,26 @@ struct DarkbloomServingSection: View {
 
             if let snapshot = mode.snapshot {
                 if let link = mode.linking {
-                    LabeledContent("Sign-in Code") { Text(verbatim: link.code).font(.title3.monospaced()).textSelection(.enabled).environment(\.layoutDirection, .leftToRight) }
-                    HStack { Spacer(); Button("Continue in Browser") { mode.continueInBrowser() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize() }
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Sign-in Code") } trailing: {
+                        Text(verbatim: link.code)
+                            .font(.title3.monospaced())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .textSelection(.enabled)
+                            .environment(\.layoutDirection, .leftToRight)
+                            .help(link.code)
+                    }
+                    TMFlowLayout(spacing: 8) {
+                        Button("Cancel") { mode.cancelSignIn() }
+                            .controlSize(.small)
+                            .fixedSize()
+                        Button("Continue in Browser") { mode.continueInBrowser() }
+                            .buttonStyle(.cloakProminent)
+                            .controlSize(.small)
+                            .fixedSize()
+                    }.frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Earning As") } trailing: {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) { Text("Earning As") } trailing: {
                     if let identity = snapshot.account?.identity {
                         VStack(alignment: .trailing, spacing: 1) {
                             Label { Text(verbatim: identity).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).environment(\.layoutDirection, .leftToRight).help(identity) } icon: { Image(systemName: "checkmark.circle.fill") }.foregroundStyle(.green)
@@ -157,7 +188,17 @@ struct DarkbloomServingSection: View {
                         }.frame(minWidth: 0)
                     } else if snapshot.operations.contains(where: { $0.state == "running" && ($0.action == "link" || $0.action == "account-signin") }) {
                         CalmStatusLabel("Signing in", .working, truncatable: false)
-                    } else { CalmStatusLabel("Not linked", .off, truncatable: false) }
+                    } else {
+                        TMFlowLayout(spacing: 6) {
+                            CalmStatusLabel("Not linked", .off, truncatable: false)
+                            if networkServingAllowed {
+                                Button("Link Account") { mode.linkAccount() }
+                                    .buttonStyle(.cloakProminent)
+                                    .controlSize(.small)
+                                    .fixedSize()
+                            }
+                        }
+                    }
                 }
                 if mode.alsoServe, snapshot.linked { LabeledContent("Network") { networkStatus(snapshot) } }
                 if let pairSummary = mode.pairSummary {
@@ -166,11 +207,12 @@ struct DarkbloomServingSection: View {
                     }
                 }
                 if let autopilot = snapshot.autopilot, autopilot.enabled {
-                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) { Text("Autopilot") } trailing: {
-                        HStack(spacing: 6) {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) { Text("Autopilot") } trailing: {
+                        TMFlowLayout(spacing: 6) {
                             let phaseClean = autopilot.phase?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                             let label = autopilot.paused ? "Paused" : (phaseClean.isEmpty ? "Active" : phaseClean.replacingOccurrences(of: "_", with: " ").capitalized)
-                            CalmStatusLabel(label, autopilot.paused ? .off : .ready, truncatable: label.count > 18)
+                            CalmStatusLabel(label, autopilot.paused ? .off : .ready, truncatable: label.count > 16)
+                                .help(label)
                             if !autopilot.paused || networkServingAllowed {
                                 Button(autopilot.paused ? "Resume" : "Pause") { mode.setAutopilotPaused(!autopilot.paused) }
                                     .controlSize(.small).fixedSize()
@@ -211,6 +253,8 @@ struct DarkbloomServingSection: View {
                     let captionBasis = (earnings.balanceMicroUsd ?? 0) > 0 ? (earnings.balanceMicroUsd ?? 0) : (earnings.lifetimeMicroUsd ?? 0)
                     if let caption = ServingQoS.earnToSpendCaption(microUSD: captionBasis) {
                         Text(caption).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if let fundingNote {
+                        Text(verbatim: fundingNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }.padding(.vertical, 2)
             } else if networkServingAllowed, let err = mode.cloudEarningsError, mode.snapshot?.linked == true {
@@ -232,6 +276,9 @@ struct DarkbloomServingSection: View {
                     #else
                     Text("Accrue to your linked console.darkbloom.dev account and are managed on the Darkbloom dashboard.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     #endif
+                    if let fundingNote, mode.cloudEarnings?.balanceMicroUsd == nil {
+                        Text(verbatim: fundingNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }.frame(minWidth: 0, alignment: .leading)
             } trailing: {
                 TMFlowLayout(spacing: 8) {
@@ -363,7 +410,9 @@ struct DarkbloomServingSection: View {
 
     @ViewBuilder private var status: some View {
         switch mode.state {
-        case .serving: CalmStatusLabel(mode.setup.job?.mode == .onlyMe || mode.setup.job?.mode == nil ? "Serving" : "Earning", .ready)
+        case .serving:
+            let earning = mode.alsoServe || mode.isAutopilotEarning || mode.setup.job?.mode == .both || mode.setup.job?.mode == .network
+            CalmStatusLabel(earning ? "Earning" : "Serving", .ready)
         case .loading: CalmStatusLabel("Loading", .working)
         case .stopping: CalmStatusLabel("Stopping", .working)
         case .stopped: CalmStatusLabel("Stopped", .off)
@@ -371,7 +420,7 @@ struct DarkbloomServingSection: View {
         case .downloading(let p):
             let pct = p.flatMap { $0.isFinite ? min(max($0, 0), 1).formatted(.percent.precision(.fractionLength(0))) : nil }
             CalmStatusLabel(pct.map { "Downloading \($0)" } ?? "Downloading", .working)
-        case .failed(let f): DarkbloomFailureBadge(failure: f)
+        case .failed(let f): DarkbloomFailureBadge(failure: f, onDismiss: { mode.dismissFailure() })
         case .unsupported, .looking, .notSetUp, .needsUpdate, .notConnected, .connecting: CalmStatusLabel("Connecting", .working)
         }
     }
@@ -384,7 +433,8 @@ struct DarkbloomServingSection: View {
         }
         else if snapshot.providerStatus == "offline" { CalmStatusLabel("Connecting", .working) }
         else if let s = snapshot.providerStatus?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s != "online", s != "trusted" {
-            CalmStatusLabel(s.replacingOccurrences(of: "_", with: " ").capitalized, .attention)
+            let formattedStatus = s.replacingOccurrences(of: "_", with: " ").capitalized
+            CalmStatusLabel(formattedStatus, .attention, truncatable: formattedStatus.count > 16)
                 .tip(note.flatMap { $0.isEmpty ? nil : $0 } ?? "Darkbloom reports \"\(s)\". Run Checks under Troubleshooting if serving stays held.")
         } else if snapshot.models.contains(where: { $0.registration == "routable" }) { CalmStatusLabel("Serving", .ready) }
         else if let ap = snapshot.autopilot, ap.enabled { CalmStatusLabel(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready) }

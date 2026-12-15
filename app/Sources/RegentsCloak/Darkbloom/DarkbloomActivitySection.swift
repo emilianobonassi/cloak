@@ -12,6 +12,8 @@ struct DarkbloomActivitySection: View {
     let mode: DarkbloomMode
     var idleMaxRAMGB: Int = 0
     var networkServingAllowed: Bool = true
+    var onOpenSettings: (() -> Void)? = nil
+    var onRunChecks: (() -> Void)? = nil
     @State private var outcomeFilter: OutcomeFilter = .all
     @State private var visibleRequests = 20
 
@@ -25,9 +27,30 @@ struct DarkbloomActivitySection: View {
     private var insightsSection: some View {
         Section {
             if !networkServingAllowed {
-                Text("Earnings history is paused while network serving is turned off.").font(.callout).foregroundStyle(.secondary)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                    Text("Earnings history is paused while network serving is turned off.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    if let onOpenSettings {
+                        Button("Open Settings", action: onOpenSettings)
+                            .controlSize(.small)
+                            .fixedSize()
+                    }
+                }
             } else if mode.snapshot?.linked != true {
-                Text("Link your Darkbloom account on the Serve tab to see settled 7-day and 30-day earnings.").font(.callout).foregroundStyle(.secondary)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                    Text("Link a free Darkbloom account (no deposit required) to see settled 7-day and 30-day earnings.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    Button("Link Account") { mode.linkAccount() }
+                        .buttonStyle(.cloakProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                }
             } else if let insights = mode.insights {
                 let totals = insights.totals
                 let totalEarned = totals?.totalMicroUsd ?? Self.saturatingSum(insights.days.map(\.totalMicroUsd))
@@ -40,25 +63,47 @@ struct DarkbloomActivitySection: View {
                     kpiCell("Prompt Tokens", Self.compactTokens(totalPrompt))
                     kpiCell("Output Tokens", Self.compactTokens(totalOut))
                 }.padding(.vertical, 2)
-                if !insights.days.isEmpty {
-                    dailyBars(insights.days)
-                }
+                if !insights.days.isEmpty { dailyBars(insights.days) }
                 if let caption = ServingQoS.earnToSpendCaption(microUSD: totalEarned) {
-                    Text(caption).font(.caption).foregroundStyle(.secondary)
+                    Text(caption).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if totalEarned == 0 && totalJobs == 0 {
+                    Text(
+                        "No funding or deposit required — settled USD payouts appear here "
+                            + "automatically as verified jobs complete."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             } else if let err = mode.insightsError {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                     Text(verbatim: err).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                } trailing: {
-                    Button("Retry") { mode.refreshInsights(force: true) }.controlSize(.small).fixedSize()
-                }
+                } trailing: { Button("Retry") { mode.refreshInsights(force: true) }.controlSize(.small).fixedSize() }
             } else if mode.refreshingInsights {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Loading earnings insights…").font(.callout).foregroundStyle(.secondary)
                 }
             } else {
-                Text("No settled earnings recorded in this window yet.").font(.callout).foregroundStyle(.secondary)
+                Text(
+                    "No settled earnings recorded in this window yet. "
+                        + "No deposit is needed — payouts accrue automatically as verified jobs complete."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if mode.snapshot?.providerStatus == "untrusted" {
+                let note = mode.snapshot?.readiness?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let fallback = "Darkbloom hasn't verified this Mac yet, "
+                    + "so paid jobs are held until verification passes."
+                BannerBox(
+                    symbol: "checkmark.shield",
+                    tint: .orange,
+                    detail: note.flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+                ) {
+                    if let onRunChecks { Button("Run Checks", action: onRunChecks).controlSize(.small).fixedSize() }
+                }
             }
         } header: {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
@@ -82,11 +127,11 @@ struct DarkbloomActivitySection: View {
         let useMoney = days.contains { $0.totalMicroUsd > 0 }
         let peak = max(1, days.map { useMoney ? $0.totalMicroUsd : Self.saturatingAdd($0.completionTokens, $0.promptTokens) }.max() ?? 1)
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) {
                 Text(useMoney ? "Daily settled USD" : "Daily token volume").font(.caption).foregroundStyle(.secondary)
-                Spacer()
+            } trailing: {
                 Text(useMoney ? "Peak \(DarkbloomCloudEarnings.formatMicroUSD(peak))" : "Peak \(Self.compactTokens(peak)) tokens")
-                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                    .font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.8)
             }
             HStack(alignment: .bottom, spacing: days.count > 14 ? 2 : 5) {
                 ForEach(Array(days.enumerated()), id: \.offset) { _, day in
@@ -97,7 +142,12 @@ struct DarkbloomActivitySection: View {
                             .fill(raw > 0 ? Color.accentColor.opacity(0.30 + 0.65 * ratio) : Color.primary.opacity(0.08))
                             .frame(maxWidth: .infinity, minHeight: 3, maxHeight: max(3, 56 * ratio))
                         if days.count <= 10 {
-                            Text(verbatim: String(day.id.suffix(5))).font(.system(size: 9)).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+                            Text(verbatim: String(day.id.suffix(5)))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.65)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: 72, alignment: .bottom)
@@ -132,7 +182,7 @@ struct DarkbloomActivitySection: View {
                 }
             } else if filtered.isEmpty {
                 Text(allRecords.isEmpty ? "No local Darkbloom requests logged on this Mac yet." : "No requests match \(outcomeFilter.rawValue).")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(filtered.prefix(visibleRequests)) { rec in
                     requestRow(rec)

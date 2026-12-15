@@ -50,9 +50,18 @@ struct DarkbloomHardwareStrip: View {
         AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) {
             VStack(alignment: .leading, spacing: 2) {
                 let chip = topology?.chip.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                Text(verbatim: chip.isEmpty ? "Apple Silicon" : chip).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.tail)
+                let chipTitle = chip.isEmpty ? "Apple Silicon" : chip
+                Text(verbatim: chipTitle).font(.subheadline.weight(.semibold)).lineLimit(1).truncationMode(.tail).help(chipTitle)
                 let specs = specSummary
-                if !specs.isEmpty { Text(verbatim: specs).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.tail) }
+                if !specs.isEmpty {
+                    Text(verbatim: specs)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(specs)
+                }
             }.frame(minWidth: 0, alignment: .leading)
         } trailing: {
             TMFlowLayout(spacing: 6) {
@@ -60,12 +69,12 @@ struct DarkbloomHardwareStrip: View {
                     let clean = thermal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     let tone: Tone = clean == "nominal" ? .ready : (clean == "fair" ? .off : .attention)
                     let label = "Thermal: \(clean.isEmpty ? "Unknown" : clean.capitalized)"
-                    StatusPill(label, tone, truncatable: label.count > 20)
+                    CalmStatusLabel(label, tone, truncatable: label.count > 20)
                 }
                 if let pressure = sample?.memory.pressure?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !pressure.isEmpty {
                     let tone: Tone = pressure == "normal" ? .ready : .attention
                     let label = "RAM: \(pressure.capitalized)"
-                    StatusPill(label, tone, truncatable: label.count > 18)
+                    CalmStatusLabel(label, tone, truncatable: label.count > 18)
                 }
             }
         }
@@ -84,7 +93,14 @@ struct DarkbloomHardwareStrip: View {
                 share.map { "Darkbloom \($0.formatted(.percent.precision(.fractionLength(0))))" },
                 vram.map { "\($0.formatted(.number.precision(.fractionLength(1)))) GB GPU" },
             ].compactMap(\.self).joined(separator: " · ")
-            Text(verbatim: sub.isEmpty ? "Idle" : sub).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.tail)
+            let subText = sub.isEmpty ? "Idle" : sub
+            Text(verbatim: subText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(subText)
         }
     }
 
@@ -99,7 +115,14 @@ struct DarkbloomHardwareStrip: View {
             meterBar(value: ratio, tint: .secondary)
             let freq = mhz.map { "\($0.formatted(.number.precision(.fractionLength(0)))) MHz" } ?? "Pending"
             let peak = maxMhz.map { " / \($0.formatted(.number.precision(.fractionLength(0)))) MHz" } ?? ""
-            Text(verbatim: freq + peak).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.tail)
+            let clockText = freq + peak
+            Text(verbatim: clockText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(clockText)
         }
     }
 
@@ -117,7 +140,14 @@ struct DarkbloomHardwareStrip: View {
                 used.map { "\($0.formatted(.number.precision(.fractionLength(1)))) GB used" },
                 wired.map { "\($0.formatted(.number.precision(.fractionLength(1)))) wired" },
             ].compactMap(\.self).joined(separator: " · ")
-            Text(verbatim: sub.isEmpty ? "Unified memory" : sub).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.tail)
+            let memSub = sub.isEmpty ? "Unified memory" : sub
+            Text(verbatim: memSub)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(memSub)
         }
     }
 
@@ -136,7 +166,13 @@ struct DarkbloomHardwareStrip: View {
                 return topology?.ane.present == true ? "ANE idle" : "No ANE"
             }()
             let summary = loads.isEmpty ? aneText : "\(loads.count) \(loads.count == 1 ? "core" : "cores") · \(aneText)"
-            Text(verbatim: summary).font(.caption2).foregroundStyle(.secondary).monospacedDigit().lineLimit(1).truncationMode(.tail)
+            Text(verbatim: summary)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(summary)
         }
     }
 

@@ -82,6 +82,36 @@ struct WorkBreakUIRegressionTests {
         #expect(maxedTotals.totalMicroUsd == .max)
     }
 
+    @Test("DarkbloomActionGraph sanitizes multiline extreme daemon text and keeps button labels bounded")
+    func darkbloomActionGraphSanitizesWorstCaseText() {
+        let hugeReadiness = String(repeating: "Awaiting attestation\nنور الهدى <script>alert(1)</script> Benachrichtigungseinstellungen ", count: 20)
+        let model = DarkbloomSnapshot.Model(
+            id: "bartholomew-fitzgerald/Qwen3.8-235B-A22B-UD-Q4_K_XL-FINAL-v12",
+            displayName: "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen <script>alert(1)</script>",
+            sizeGb: 18,
+            memoryGb: 20,
+            downloaded: false,
+            eligible: true,
+            network: true
+        )
+        let gUntrusted = DarkbloomActionGraph.evaluate(
+            state: .serving, connected: true, isOn: true, alsoServe: true, canAlsoServe: true,
+            installProgress: nil,
+            snapshot: DarkbloomSnapshot(linked: true, state: "running", providerStatus: "untrusted", models: [model], readiness: hugeReadiness),
+            cloudEarnings: nil, cloudEarningsError: nil, linking: nil, recommended: model,
+            eligibleCount: 1, activeDownloadModel: nil, activeChatModelID: nil, localEndpointAvailable: true,
+            pausedByQoS: false, qosDecision: .allow, localBurstYielded: false, lastHandoffNote: nil,
+            resourcePolicyNeedsApply: false, networkServingAllowed: true, offlineSessionEnforced: false,
+            securityProfileTitle: "All modes", idleMaxRAMGB: 0
+        )
+        // Needs model fires first; button label stays crisp "Download Model", not a 90-char model name
+        #expect(gUntrusted.nextStep?.primaryTitle == "Download Model")
+        #expect(gUntrusted.blockers.contains(where: { $0.id == "identity_unverified" }))
+        let unverifiedBlocker = gUntrusted.blockers.first(where: { $0.id == "identity_unverified" })
+        #expect((unverifiedBlocker?.detail.count ?? 0) <= 280)
+        #expect(unverifiedBlocker?.detail.contains("\n") == false)
+    }
+
     @Test("PearlFormatting formats 1M+ context windows and handles 0/1/many counts")
     func pearlContextAndCountFormatting() {
         #expect(PearlFormatting.formatContextWindow(1_500_000)?.hasSuffix("M ctx") == true)
