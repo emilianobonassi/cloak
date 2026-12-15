@@ -40,11 +40,17 @@ struct SealWorkspaceView: View {
         }
         .formStyle(.grouped)
         .textSelection(.enabled)
-        .onChange(of: session.depositAmountAtomic) { _, _ in session.pendingDepositQuote = nil }
-        .onChange(of: session.depositPositionSpec) { _, _ in session.pendingDepositQuote = nil }
-        .onChange(of: session.convertSharesAtomic) { _, _ in session.pendingConvertQuote = nil }
+        .onChange(of: session.depositAmountInput) { _, _ in
+            session.pendingDepositQuote = nil
+            session.depositIntent = nil
+        }
+        .onChange(of: session.depositPositionSpec) { _, _ in
+            session.pendingDepositQuote = nil
+            session.depositIntent = nil
+        }
+        .onChange(of: session.convertAmountInput) { _, _ in session.pendingConvertQuote = nil }
         .onChange(of: session.convertSourceSpec) { _, _ in session.pendingConvertQuote = nil }
-        .onChange(of: session.withdrawSharesAtomic) { _, _ in session.pendingWithdrawQuote = nil }
+        .onChange(of: session.withdrawAmountInput) { _, _ in session.pendingWithdrawQuote = nil }
         .onChange(of: session.withdrawPositionSpec) { _, _ in session.pendingWithdrawQuote = nil }
         .onChange(of: session.withdrawRecipient) { _, _ in session.pendingWithdrawQuote = nil }
         .task { await session.loadRegistry() }
@@ -86,6 +92,11 @@ struct SealWorkspaceView: View {
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if session.workerPhase == .cancelling {
+                    Label("Stopping SEAL worker…", systemImage: "stop.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 if let err = effError {
                     Label(err, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
@@ -112,6 +123,9 @@ struct SealWorkspaceView: View {
                     Text("No private Sepolia balance synced yet.").font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Import Payment…") { Task { await session.importPaymentFile() } }
+                    .controlSize(.small)
+                    .disabled(!canRunLive)
                 Button("Sync Balances") { Task { await session.refreshBalances() } }
                     .controlSize(.small)
                     .disabled(!canRunLive)
@@ -148,7 +162,10 @@ struct SealWorkspaceView: View {
                     }
                 }
                 .frame(minWidth: 0)
-                TextField("Atomic units (e.g. 1000000 = 1 USDC)", text: $session.depositAmountAtomic)
+                TextField(
+                    "Amount in \(session.selectedDepositPosition?.symbol ?? "tokens") (e.g. 1.5)",
+                    text: $session.depositAmountInput
+                )
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 110)
                 Button("Preview Deposit") {
@@ -157,8 +174,8 @@ struct SealWorkspaceView: View {
                 .buttonStyle(.bordered)
                 .disabled(session.registry == nil || session.isBusy)
             }
-            humanUnitCaption(atomic: session.depositAmountAtomic, position: session.selectedDepositPosition)
-            if let quote = session.pendingDepositQuote {
+            atomicUnitCaption(humanInput: session.depositAmountInput, position: session.selectedDepositPosition)
+            if let quote = session.pendingDepositQuote?.review {
                 HStack {
                     Text("Quoted shares: \(quote.shares ?? "—") · Min: \(quote.minShares ?? "—") (public Sepolia deposit)")
                         .font(.caption)
@@ -207,12 +224,16 @@ struct SealWorkspaceView: View {
                 }
                 .labelsHidden()
                 .frame(maxWidth: 150)
-                TextField("Atomic shares (base units)", text: $session.sendAmountAtomic).textFieldStyle(.roundedBorder)
+                TextField(
+                    "Amount in \(session.selectedSendPosition?.symbol ?? "tokens") (e.g. 1.5)",
+                    text: $session.sendAmountInput
+                )
+                    .textFieldStyle(.roundedBorder)
                 Button("Send Privately") { Task { await session.planPrivateSend(execute: true) } }
                     .buttonStyle(.borderedProminent)
                     .disabled(!canRunLive)
             }
-            humanUnitCaption(atomic: session.sendAmountAtomic, position: session.selectedSendPosition)
+            atomicUnitCaption(humanInput: session.sendAmountInput, position: session.selectedSendPosition)
             Text(session.sendKind.disclosure).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -263,13 +284,17 @@ struct SealWorkspaceView: View {
                             Text("\(pos.symbol): \(pos.isAaveEarn ? "Aave → Cash" : "Cash → Aave")").tag(pos.cliSpec)
                         }
                     }
-                    TextField("Atomic shares", text: $session.convertSharesAtomic).textFieldStyle(.roundedBorder)
+                    TextField(
+                        "Amount in \(session.selectedConvertPosition?.symbol ?? "tokens")",
+                        text: $session.convertAmountInput
+                    )
+                        .textFieldStyle(.roundedBorder)
                     Button("Quote Convert") { Task { await session.runConvert(execute: false) } }
                         .buttonStyle(.bordered)
                         .disabled(!canRunLive)
                 }
-                humanUnitCaption(atomic: session.convertSharesAtomic, position: session.selectedConvertPosition)
-                if let q = session.pendingConvertQuote {
+                atomicUnitCaption(humanInput: session.convertAmountInput, position: session.selectedConvertPosition)
+                if let q = session.pendingConvertQuote?.review {
                     HStack {
                         Text("Destination shares: \(q.destinationShares ?? "—") · Min: \(q.minShares ?? "—")").font(.caption).foregroundStyle(.blue)
                         Spacer()
@@ -285,15 +310,19 @@ struct SealWorkspaceView: View {
                             Text("\(pos.symbol) (\(pos.isAaveEarn ? "Aave" : "Cash"))").tag(pos.cliSpec)
                         }
                     }
-                    TextField("Atomic shares", text: $session.withdrawSharesAtomic).textFieldStyle(.roundedBorder)
+                    TextField(
+                        "Amount in \(session.selectedWithdrawPosition?.symbol ?? "tokens")",
+                        text: $session.withdrawAmountInput
+                    )
+                        .textFieldStyle(.roundedBorder)
                     Button("Quote Withdraw") { Task { await session.runWithdraw(execute: false) } }
                         .buttonStyle(.bordered)
                         .disabled(!canRunLive)
                 }
                 TextField("Public 0x recipient (blank = Cloak Sepolia wallet)", text: $session.withdrawRecipient)
                     .textFieldStyle(.roundedBorder)
-                humanUnitCaption(atomic: session.withdrawSharesAtomic, position: session.selectedWithdrawPosition)
-                if let q = session.pendingWithdrawQuote {
+                atomicUnitCaption(humanInput: session.withdrawAmountInput, position: session.selectedWithdrawPosition)
+                if let q = session.pendingWithdrawQuote?.review {
                     HStack {
                         Text("Public withdrawal: \(q.assets ?? "—") · Min: \(q.minAssets ?? "—")").font(.caption).foregroundStyle(.orange)
                         Spacer()
@@ -348,6 +377,9 @@ struct SealWorkspaceView: View {
                     Button("New SEAL Account") { Task { await session.createSealAccount() } }
                         .buttonStyle(.bordered)
                         .disabled(!canRunLive)
+                    Button("Consolidate Notes") { Task { await session.consolidateSelectedPosition() } }
+                        .buttonStyle(.bordered)
+                        .disabled(!canRunLive)
                     Button("Dry-Run Plan Check (No Send)") { Task { await session.planPrivateSend(execute: false) } }
                         .buttonStyle(.bordered)
                         .disabled(session.isBusy || !effPosture.isAllowed)
@@ -392,14 +424,19 @@ struct SealWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func humanUnitCaption(atomic: String, position: SealPositionDTO?) -> some View {
-        if let pos = position,
-           let formatted = SealAmountFormatter.humanPreview(atomic: atomic, decimals: pos.decimals, symbol: pos.symbol)
-        {
-            Text("Equals \(formatted) (\(pos.decimals) decimals)")
-                .font(.caption)
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
+    private func atomicUnitCaption(humanInput: String, position: SealPositionDTO?) -> some View {
+        let trimmed = humanInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty, let pos = position {
+            if let atomic = SealAmountFormatter.parseDecimalToAtomic(trimmed, decimals: pos.decimals) {
+                Text("Base units: \(atomic) atomic \(pos.symbol) (\(pos.decimals) decimals)")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Enter a positive \(pos.symbol) amount with up to \(pos.decimals) decimals.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
         }
     }
 
@@ -410,7 +447,9 @@ struct SealWorkspaceView: View {
         } else {
             ForEach(rows.prefix(12)) { row in
                 LabeledContent("\(title) · \(row.symbol)") {
-                    Text("\(row.assets) (\(row.shares) shares)").font(.caption.monospacedDigit())
+                    Text(SealAmountFormatter.formatBalance(atomic: row.assets, decimals: row.decimals, symbol: row.symbol))
+                        .font(.caption.monospacedDigit())
+                        .help("Assets: \(row.assets) atomic · Shares: \(row.shares)")
                 }
             }
         }

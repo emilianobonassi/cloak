@@ -198,6 +198,31 @@ public struct SealExecuteResultDTO: Decodable, Equatable, Sendable {
     public let paymentFilePath: String?
     public let proverMemory: SealProverMemoryDTO
     public let disclosures: [String]
+    public let broadcastAttempted: Bool?
+}
+
+public enum SealWorkerPhase: Equatable, Sendable {
+    case idle
+    case running(epoch: UInt64)
+    case cancelling
+}
+
+public struct SealBoundQuote: Equatable, Sendable {
+    public static let defaultTtlSeconds: TimeInterval = 120
+
+    public let review: SealReviewDetailDTO
+    public let key: String
+    public let quotedAt: Date
+
+    public init(review: SealReviewDetailDTO, key: String, quotedAt: Date = .now) {
+        self.review = review
+        self.key = key
+        self.quotedAt = quotedAt
+    }
+
+    public func isValid(for expectedKey: String, now: Date = .now, ttl: TimeInterval = defaultTtlSeconds) -> Bool {
+        key == expectedKey && now.timeIntervalSince(quotedAt) <= ttl
+    }
 }
 
 public enum SealPaymentKind: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -420,6 +445,33 @@ public enum SealAmountFormatter {
         let whole = padded[..<splitIdx]
         let frac = padded[splitIdx...].reversed().drop(while: { $0 == "0" }).reversed()
         return frac.isEmpty ? "\(whole) \(symbol)" : "\(whole).\(String(frac)) \(symbol)"
+    }
+
+    /// Exact arbitrary-precision string decimal-to-atomic parser (zero floating-point rounding).
+    public static func parseDecimalToAtomic(_ input: String, decimals: UInt8) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return nil }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return nil }
+        let wholePart = String(parts[0])
+        let fracPart = parts.count == 2 ? String(parts[1]) : ""
+        guard !(wholePart.isEmpty && fracPart.isEmpty),
+              wholePart.allSatisfy({ $0.isASCII && $0.isNumber }),
+              fracPart.allSatisfy({ $0.isASCII && $0.isNumber })
+        else {
+            return nil
+        }
+        let scale = Int(decimals)
+        guard fracPart.count <= scale else { return nil }
+        let paddedFrac = fracPart + String(repeating: "0", count: scale - fracPart.count)
+        let combined = (wholePart.isEmpty ? "0" : wholePart) + paddedFrac
+        let normalized = combined.drop(while: { $0 == "0" })
+        guard !normalized.isEmpty else { return nil }
+        return String(normalized)
+    }
+
+    public static func formatBalance(atomic: String, decimals: UInt8, symbol: String) -> String {
+        humanPreview(atomic: atomic, decimals: decimals, symbol: symbol) ?? "\(atomic) \(symbol)"
     }
 }
 #endif

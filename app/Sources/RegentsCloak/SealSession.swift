@@ -22,6 +22,7 @@ private struct SealExecParams<A: Encodable & Sendable>: Encodable, Sendable {
     let backupDestPath: String?
     let touchIdConfirmed: Bool
     let hostRamBytes: UInt64
+    let activeGovernorBytes: UInt64
     let timeoutSecs: UInt64
 }
 
@@ -40,7 +41,13 @@ final class SealSession {
     private enum DefaultsKey {
         static let binaryPath = "cloak.seal.verifiedBinaryPath"
         static let binarySha = "cloak.seal.verifiedBinarySha256"
+        static let backupKind = "cloak.seal.backupKind"
+        static let backupReason = "cloak.seal.backupReason"
+        static let backupShaPrefix = "cloak.seal.backupShaPrefix"
+        static let backupTimestamp = "cloak.seal.backupTimestamp"
     }
+
+    private static let proverLeaseBytes: UInt64 = 786_432_000
 
     var registry: SealRegistryDTO?
     var balanceSnapshot: SealBalanceSnapshotDTO?
@@ -56,21 +63,21 @@ final class SealSession {
     var sendAddressCheck: SealAddressSummaryDTO?
     var sendAddressError: String?
     var sendPositionSpec = "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:aave"
-    var sendAmountAtomic = ""
+    var sendAmountInput = ""
 
     var depositPositionSpec = "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:aave"
-    var depositAmountAtomic = ""
+    var depositAmountInput = ""
     var depositIntent: SealDepositBridgeIntent?
-    var pendingDepositQuote: SealReviewDetailDTO?
+    var pendingDepositQuote: SealBoundQuote?
 
     var convertSourceSpec = "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:idle"
-    var convertSharesAtomic = ""
-    var pendingConvertQuote: SealReviewDetailDTO?
+    var convertAmountInput = ""
+    var pendingConvertQuote: SealBoundQuote?
 
     var withdrawPositionSpec = "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:aave"
-    var withdrawSharesAtomic = ""
+    var withdrawAmountInput = ""
     var withdrawRecipient = ""
-    var pendingWithdrawQuote: SealReviewDetailDTO?
+    var pendingWithdrawQuote: SealBoundQuote?
 
     var rfqPreview = SealRfqQuoteSummary(
         sellPosition: "0x94a9D9AC8a22534E3FaCa9F4e7F2E2cf85d5E4C8:aave",
@@ -84,7 +91,8 @@ final class SealSession {
     var lastInvocation: SealCliInvocationDTO?
     var statusMessage: String?
     var errorMessage: String?
-    var isBusy = false
+    var workerPhase: SealWorkerPhase = .idle
+    var isBusy: Bool { workerPhase != .idle }
     @ObservationIgnored private var teardownEpoch: UInt64 = 0
 
     var workDirectory: URL {
@@ -123,33 +131,90 @@ final class SealSession {
     }
 
     private init() {
-        PrivateFundsLifecycle.shared.registerAdapter(.init(
-            id: "seal",
-            deactivate: { [weak self] _ in self?.teardownVolatileState() },
-            profileChanged: { [weak self] _ in
-                guard let self, !self.networkPosture.isAllowed else { return }
-                self.teardownVolatileState()
-            },
-            stopForQuit: { [weak self] in self?.teardownVolatileState() }
-        ))
+        backupState = Self.restoreBackupState()
+    }
+
+    private static func restoreBackupState() -> SealBackupState {
+        let d = UserDefaults.standard
+        switch d.string(forKey: DefaultsKey.backupKind) {
+        case "verified":
+            let prefix = d.string(forKey: DefaultsKey.backupShaPrefix) ?? ""
+            let ts = d.double(forKey: DefaultsKey.backupTimestamp)
+            if !prefix.isEmpty, ts > 0 {
+                return .verified(path: "", sha256Prefix: prefix, exportedAt: Date(timeIntervalSince1970: ts))
+            }
+        case "stale":
+            let reason = d.string(forKey: DefaultsKey.backupReason) ?? "activity since last backup"
+            return .staleAfterActivity(reason: reason)
+        default:
+            break
+        }
+        return .requiredBeforeDeposits
+    }
+
+    private func setBackupState(_ next: SealBackupState) {
+        backupState = next
+        let d = UserDefaults.standard
+        switch next {
+        case .requiredBeforeDeposits:
+            d.set("required", forKey: DefaultsKey.backupKind)
+            d.removeObject(forKey: DefaultsKey.backupReason)
+            d.removeObject(forKey: DefaultsKey.backupShaPrefix)
+            d.removeObject(forKey: DefaultsKey.backupTimestamp)
+        case .verified(_, let shaPrefix, let exportedAt):
+            d.set("verified", forKey: DefaultsKey.backupKind)
+            d.set(shaPrefix, forKey: DefaultsKey.backupShaPrefix)
+            d.set(exportedAt.timeIntervalSince1970, forKey: DefaultsKey.backupTimestamp)
+            d.removeObject(forKey: DefaultsKey.backupReason)
+        case .staleAfterActivity(let reason):
+            d.set("stale", forKey: DefaultsKey.backupKind)
+            d.set(reason, forKey: DefaultsKey.backupReason)
+        }
+    }
+
+    private func clearAccountVolatileState() {
+        ownPaymentAddress = nil
+        oneTimeRecoveryWords = nil
+        depositIntent = nil
+        pendingDepositQuote = nil
+        pendingConvertQuote = nil
+        pendingWithdrawQuote = nil
+        lastRfqPrecommitment = nil
+    }
+
+    private func currentGovernorReservedBytes() -> UInt64 {
+        struct Snap: Decodable { let totalEstimatedBytes: UInt64 }
+        return (try? Launch.supervisor.memoryGovernor?.call("snapshot") as Snap)?.totalEstimatedBytes ?? 0
+    }
+
+    func resolveAtomic(humanInput: String, position: SealPositionDTO?) -> String? {
+        guard let pos = position else { return nil }
+        return SealAmountFormatter.parseDecimalToAtomic(humanInput, decimals: pos.decimals)
     }
 
     func teardownVolatileState() {
         teardownEpoch &+= 1
-        isBusy = false
+        if workerPhase != .idle {
+            workerPhase = .cancelling
+            Task.detached(priority: .userInitiated) {
+                struct CancelParams: Encodable, Sendable { let networkOnly = false }
+                struct CancelRes: Decodable, Sendable { let cancelled: Int }
+                let _: CancelRes? = try? await CloakFFI.invokeDetached("seal.cancel", params: CancelParams())
+            }
+        }
         balanceSnapshot = nil
         oneTimeRecoveryWords = nil
         importWordsInput = ""
         sendRecipient = ""
         sendAddressCheck = nil
         sendAddressError = nil
-        sendAmountAtomic = ""
-        depositAmountAtomic = ""
+        sendAmountInput = ""
+        depositAmountInput = ""
         depositIntent = nil
         pendingDepositQuote = nil
-        convertSharesAtomic = ""
+        convertAmountInput = ""
         pendingConvertQuote = nil
-        withdrawSharesAtomic = ""
+        withdrawAmountInput = ""
         withdrawRecipient = ""
         pendingWithdrawQuote = nil
         lastRfqPrecommitment = nil
@@ -174,10 +239,13 @@ final class SealSession {
 
     func loadRegistry() async {
         let epoch = teardownEpoch
-        struct Params: Encodable, Sendable { let hostRamBytes: UInt64 }
+        struct Params: Encodable, Sendable { let hostRamBytes: UInt64; let activeGovernorBytes: UInt64 }
         if let loaded: SealRegistryDTO = try? await CloakFFI.invokeDetached(
             "seal.registry",
-            params: Params(hostRamBytes: ProcessInfo.processInfo.physicalMemory)
+            params: Params(
+                hostRamBytes: ProcessInfo.processInfo.physicalMemory,
+                activeGovernorBytes: currentGovernorReservedBytes()
+            )
         ), teardownEpoch == epoch {
             registry = loaded
         }
@@ -231,11 +299,19 @@ final class SealSession {
                 "seal.validate_address",
                 params: Params(address: trimmed)
             )
-            guard teardownEpoch == epoch else { return }
+            guard teardownEpoch == epoch,
+                  sendRecipient.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+            else {
+                return
+            }
             sendAddressCheck = checked
             sendAddressError = nil
         } catch {
-            guard teardownEpoch == epoch else { return }
+            guard teardownEpoch == epoch,
+                  sendRecipient.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+            else {
+                return
+            }
             sendAddressCheck = nil
             sendAddressError = error.localizedDescription
         }
@@ -286,14 +362,18 @@ final class SealSession {
             errorMessage = "Create a Cloak Sepolia signer wallet under Account, Signer & Worker Details first."
             return
         }
+        guard let amountAtomic = resolveAtomic(humanInput: depositAmountInput, position: pos) else {
+            errorMessage = "Enter a valid positive \(pos.symbol) amount (up to \(pos.decimals) decimals)."
+            return
+        }
         let pool = registry?.pool ?? "0x0B81B27C1F6Be9e38e3c26a1704733a8605525d3"
         guard let intent = SealDepositBridgeIntent.build(
             position: pos,
-            amountAtomic: depositAmountAtomic,
+            amountAtomic: amountAtomic,
             fundingAddress: funding,
             poolAddress: pool
         ) else {
-            errorMessage = "Enter a positive atomic base-unit amount to shield on Sepolia."
+            errorMessage = "Enter a positive \(pos.symbol) amount to shield on Sepolia."
             return
         }
         depositIntent = intent
@@ -319,12 +399,10 @@ final class SealSession {
         timeoutSecs: UInt64 = 120
     ) async throws -> SealExecuteResultDTO {
         let epoch = teardownEpoch
-        var torProxy: String?
         if !offlineAllowed {
-            guard case .ready(let sock) = networkPosture else {
+            guard case .ready = networkPosture else {
                 throw sealError(networkPosture.label)
             }
-            torProxy = sock
         }
         guard let binary = verifiedBinary else {
             throw sealError("Verify a pinned seal binary under Account, Signer & Worker Details first.")
@@ -333,40 +411,89 @@ final class SealSession {
             try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
             guard teardownEpoch == epoch else { throw CancellationError() }
         }
-        if unloadModels && Launch.supervisor.loadedLocalModel != nil {
-            Launch.supervisor.unloadLocalModels()
+        // Re-evaluate live network posture AFTER Touch ID so mid-prompt Tor/Offline switches block.
+        var torProxy: String?
+        if !offlineAllowed {
+            guard case .ready(let sock) = networkPosture else {
+                throw sealError(networkPosture.label)
+            }
+            torProxy = sock
+        }
+        var acquiredLeaseId: UInt64?
+        if unloadModels {
+            switch await Launch.supervisor.acquireWorkLease(
+                .prover,
+                estimatedBytes: Self.proverLeaseBytes,
+                priority: "explicitCompute",
+                preemptibility: "nonPreemptible"
+            ) {
+            case .acquired(let leaseId, _):
+                acquiredLeaseId = leaseId
+            case .denied(let reason):
+                throw sealError("Memory coordinator paused SEAL proof: \(reason)")
+            case .unavailable:
+                if Launch.supervisor.loadedLocalModel != nil {
+                    Launch.supervisor.unloadLocalModels()
+                }
+            }
+            guard teardownEpoch == epoch else {
+                if let leaseId = acquiredLeaseId, leaseId > 0 {
+                    _ = Launch.supervisor.releaseWorkLease(.prover, leaseId: leaseId)
+                }
+                throw CancellationError()
+            }
+        }
+        defer {
+            if let leaseId = acquiredLeaseId, leaseId > 0 {
+                _ = Launch.supervisor.releaseWorkLease(.prover, leaseId: leaseId)
+            }
+        }
+        let rawReserved = currentGovernorReservedBytes()
+        let activeGovBytes: UInt64 = if acquiredLeaseId != nil {
+            rawReserved > Self.proverLeaseBytes ? rawReserved - Self.proverLeaseBytes : 0
+        } else {
+            rawReserved
         }
         let signerHex = try loadSignerKeyHex()
         let settings = AppSettings.standard
-        let result: SealExecuteResultDTO = try await CloakFFI.invokeDetached(
-            "seal.execute",
-            params: SealExecParams(
-                action: action,
-                binaryPath: binary.executablePath,
-                expectedBinarySha256: binary.sha256Hex,
-                workDir: workDirectory.path,
-                securityProfile: settings.effectiveSecurityProfile.rawValue,
-                offlineSessionEnforced: settings.offlineSessionEnforced,
-                torSocksProxy: torProxy,
-                rpcUrl: registry?.defaultRpcUrl ?? "https://ethereum-sepolia-rpc.publicnode.com",
-                signerKeyHex: signerHex,
-                recoveryWords: recoveryWords,
-                backupDestPath: backupDestPath,
-                touchIdConfirmed: touchIdReason != nil || alreadyAuthenticated,
-                hostRamBytes: ProcessInfo.processInfo.physicalMemory,
-                timeoutSecs: timeoutSecs
+        do {
+            let result: SealExecuteResultDTO = try await CloakFFI.invokeDetached(
+                "seal.execute",
+                params: SealExecParams(
+                    action: action,
+                    binaryPath: binary.executablePath,
+                    expectedBinarySha256: binary.sha256Hex,
+                    workDir: workDirectory.path,
+                    securityProfile: settings.effectiveSecurityProfile.rawValue,
+                    offlineSessionEnforced: settings.offlineSessionEnforced,
+                    torSocksProxy: torProxy,
+                    rpcUrl: registry?.defaultRpcUrl ?? "https://ethereum-sepolia-rpc.publicnode.com",
+                    signerKeyHex: signerHex,
+                    recoveryWords: recoveryWords,
+                    backupDestPath: backupDestPath,
+                    touchIdConfirmed: touchIdReason != nil || alreadyAuthenticated,
+                    hostRamBytes: ProcessInfo.processInfo.physicalMemory,
+                    activeGovernorBytes: activeGovBytes,
+                    timeoutSecs: timeoutSecs
+                )
             )
-        )
-        guard teardownEpoch == epoch else { throw CancellationError() }
-        return result
+            if result.broadcastAttempted == true {
+                setBackupState(.staleAfterActivity(reason: "Sepolia tx broadcast"))
+            }
+            guard teardownEpoch == epoch else { throw CancellationError() }
+            return result
+        } catch let err as CloakFFIError where err.code == "seal_post_broadcast_error" {
+            setBackupState(.staleAfterActivity(reason: "Sepolia tx broadcast — sync & export backup"))
+            throw err
+        }
     }
 
     private func performBusy(_ work: () async throws -> Void) async {
-        guard !isBusy else { return }
+        guard workerPhase == .idle else { return }
         let epoch = teardownEpoch
-        isBusy = true
+        workerPhase = .running(epoch: epoch)
         defer {
-            if teardownEpoch == epoch { isBusy = false }
+            workerPhase = .idle
         }
         do {
             try await work()
@@ -387,9 +514,10 @@ final class SealSession {
                 action: Act(),
                 touchIdReason: "create a new SEAL Sepolia account"
             )
+            clearAccountVolatileState()
             ownPaymentAddress = res.data.paymentAddress
             oneTimeRecoveryWords = res.recoveryWords
-            backupState = .requiredBeforeDeposits
+            setBackupState(.requiredBeforeDeposits)
             statusMessage = "SEAL account created. Save your 24 recovery words now and export an encrypted backup."
         }
     }
@@ -403,8 +531,10 @@ final class SealSession {
                 touchIdReason: "restore SEAL Sepolia account from 24 recovery words",
                 recoveryWords: words
             )
+            clearAccountVolatileState()
             importWordsInput = ""
             balanceSnapshot = res.balances
+            setBackupState(.staleAfterActivity(reason: "restored from 24 words — export backup"))
             statusMessage = "Restored SEAL account from 24 words. Import your encrypted backup to restore memos and RFQ legs."
         }
     }
@@ -425,6 +555,25 @@ final class SealSession {
     }
 
     func runDeposit(execute: Bool) async {
+        guard let pos = selectedDepositPosition,
+              let amount = resolveAtomic(humanInput: depositAmountInput, position: pos)
+        else {
+            errorMessage = "Enter a valid positive amount for the selected deposit asset."
+            return
+        }
+        let quoteKey = "\(depositPositionSpec)|\(amount)"
+        var minShares: String?
+        if execute {
+            guard let bound = pendingDepositQuote,
+                  bound.isValid(for: quoteKey),
+                  let min = bound.review.minShares
+            else {
+                pendingDepositQuote = nil
+                errorMessage = "Quote expired or inputs changed. Run Preview Deposit again."
+                return
+            }
+            minShares = min
+        }
         struct Act: Encodable, Sendable {
             let kind = "deposit"
             let position: String
@@ -432,8 +581,6 @@ final class SealSession {
             let min_shares: String?
             let execute: Bool
         }
-        let amount = depositAmountAtomic.trimmingCharacters(in: .whitespacesAndNewlines)
-        let minShares = execute ? pendingDepositQuote?.minShares : nil
         await performBusy {
             let res = try await runConfined(
                 action: Act(
@@ -447,21 +594,36 @@ final class SealSession {
             )
             if execute {
                 pendingDepositQuote = nil
-                backupState = .staleAfterActivity(reason: "Sepolia deposit executed")
+                depositIntent = nil
+                setBackupState(.staleAfterActivity(reason: "Sepolia deposit executed"))
                 statusMessage = "Sepolia deposit confirmed (\(res.data.txHash ?? "mined"))."
-            } else {
-                pendingDepositQuote = res.data.review
-                statusMessage = "Deposit quote ready (min shares: \(res.data.review?.minShares ?? "—"))."
+            } else if let review = res.data.review {
+                pendingDepositQuote = SealBoundQuote(review: review, key: quoteKey)
+                statusMessage = "Deposit quote ready (min shares: \(review.minShares ?? "—"))."
             }
         }
     }
 
     func runConvert(execute: Bool) async {
         guard let pos = selectedConvertPosition,
-              let dest = pos.counterpartSpec(in: registry?.positions ?? [])
+              let dest = pos.counterpartSpec(in: registry?.positions ?? []),
+              let shares = resolveAtomic(humanInput: convertAmountInput, position: pos)
         else {
-            errorMessage = "Choose a USDC, USDT, DAI, or WBTC position to convert."
+            errorMessage = "Choose a USDC, USDT, DAI, or WBTC position and enter a positive amount."
             return
+        }
+        let quoteKey = "\(pos.cliSpec)|\(dest)|\(shares)"
+        var minShares: String?
+        if execute {
+            guard let bound = pendingConvertQuote,
+                  bound.isValid(for: quoteKey),
+                  let min = bound.review.minShares
+            else {
+                pendingConvertQuote = nil
+                errorMessage = "Quote expired or inputs changed. Run Quote Convert again."
+                return
+            }
+            minShares = min
         }
         struct Act: Encodable, Sendable {
             let kind = "convert"
@@ -471,8 +633,6 @@ final class SealSession {
             let min_shares: String?
             let execute: Bool
         }
-        let shares = convertSharesAtomic.trimmingCharacters(in: .whitespacesAndNewlines)
-        let minShares = execute ? pendingConvertQuote?.minShares : nil
         await performBusy {
             let res = try await runConfined(
                 action: Act(
@@ -487,16 +647,36 @@ final class SealSession {
             )
             if execute {
                 pendingConvertQuote = nil
-                backupState = .staleAfterActivity(reason: "Aave V3 conversion executed")
+                setBackupState(.staleAfterActivity(reason: "Aave V3 conversion executed"))
                 statusMessage = "Converted \(pos.symbol) position (\(res.data.txHash ?? "mined"))."
-            } else {
-                pendingConvertQuote = res.data.review
-                statusMessage = "Conversion quote ready (min shares: \(res.data.review?.minShares ?? "—"))."
+            } else if let review = res.data.review {
+                pendingConvertQuote = SealBoundQuote(review: review, key: quoteKey)
+                statusMessage = "Conversion quote ready (min shares: \(review.minShares ?? "—"))."
             }
         }
     }
 
     func runWithdraw(execute: Bool) async {
+        guard let pos = selectedWithdrawPosition,
+              let shares = resolveAtomic(humanInput: withdrawAmountInput, position: pos)
+        else {
+            errorMessage = "Enter a valid positive amount for the selected withdrawal asset."
+            return
+        }
+        let rec = withdrawRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quoteKey = "\(withdrawPositionSpec)|\(shares)|\(rec.lowercased())"
+        var minAssets: String?
+        if execute {
+            guard let bound = pendingWithdrawQuote,
+                  bound.isValid(for: quoteKey),
+                  let min = bound.review.minAssets
+            else {
+                pendingWithdrawQuote = nil
+                errorMessage = "Quote expired or inputs changed. Run Quote Withdraw again."
+                return
+            }
+            minAssets = min
+        }
         struct Act: Encodable, Sendable {
             let kind = "withdraw"
             let position: String
@@ -505,9 +685,6 @@ final class SealSession {
             let min_assets: String?
             let execute: Bool
         }
-        let shares = withdrawSharesAtomic.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rec = withdrawRecipient.trimmingCharacters(in: .whitespacesAndNewlines)
-        let minAssets = execute ? pendingWithdrawQuote?.minAssets : nil
         await performBusy {
             let res = try await runConfined(
                 action: Act(
@@ -522,16 +699,22 @@ final class SealSession {
             )
             if execute {
                 pendingWithdrawQuote = nil
-                backupState = .staleAfterActivity(reason: "public Sepolia withdrawal")
+                setBackupState(.staleAfterActivity(reason: "public Sepolia withdrawal"))
                 statusMessage = "Withdrawal confirmed (\(res.data.txHash ?? "mined"))."
-            } else {
-                pendingWithdrawQuote = res.data.review
-                statusMessage = "Withdrawal quote ready (min assets: \(res.data.review?.minAssets ?? "—"))."
+            } else if let review = res.data.review {
+                pendingWithdrawQuote = SealBoundQuote(review: review, key: quoteKey)
+                statusMessage = "Withdrawal quote ready (min assets: \(review.minAssets ?? "—"))."
             }
         }
     }
 
     func planPrivateSend(execute: Bool) async {
+        guard let pos = selectedSendPosition,
+              let shares = resolveAtomic(humanInput: sendAmountInput, position: pos)
+        else {
+            errorMessage = "Enter a valid positive amount for the selected payment asset."
+            return
+        }
         struct SendAct: Encodable, Sendable {
             let kind = "payment_send"
             let position: String
@@ -543,7 +726,7 @@ final class SealSession {
         }
         let act = SendAct(
             position: sendPositionSpec,
-            shares: sendAmountAtomic.trimmingCharacters(in: .whitespacesAndNewlines),
+            shares: shares,
             recipient_seal: sendRecipient.trimmingCharacters(in: .whitespacesAndNewlines),
             output_path: workDirectory.appending(path: "state/payment-dryrun.json").path,
             direct_final: sendKind.isDirectFinal,
@@ -596,8 +779,38 @@ final class SealSession {
                 touchIdReason: "send private SEAL payment on Sepolia",
                 unloadModels: true
             )
-            backupState = .staleAfterActivity(reason: "private payment sent")
+            setBackupState(.staleAfterActivity(reason: "private payment sent"))
             statusMessage = "Private payment sent (\(res.data.txHash ?? "mined")). Export an updated backup."
+        }
+    }
+
+    func importPaymentFile() async {
+        struct Act: Encodable, Sendable { let kind = "payment_import"; let input_path: String }
+        await performBusy {
+            let epoch = teardownEpoch
+            guard let src = await chooseFile(prompt: "Import Payment File", jsonOnly: true) else { return }
+            guard teardownEpoch == epoch else { throw CancellationError() }
+            let res = try await runConfined(
+                action: Act(input_path: src.path),
+                touchIdReason: "verify and import a private SEAL payment file"
+            )
+            balanceSnapshot = res.balances
+            setBackupState(.staleAfterActivity(reason: "payment file imported"))
+            statusMessage = "Verified memo and imported private payment file. Export an updated backup."
+        }
+    }
+
+    func consolidateSelectedPosition() async {
+        struct Act: Encodable, Sendable { let kind = "consolidate"; let position: String; let execute = true }
+        let target = depositPositionSpec
+        await performBusy {
+            let res = try await runConfined(
+                action: Act(position: target),
+                touchIdReason: "consolidate fragmented private SEAL notes",
+                unloadModels: true
+            )
+            setBackupState(.staleAfterActivity(reason: "notes consolidated"))
+            statusMessage = "Consolidated notes (\(res.data.txHash ?? "mined"))."
         }
     }
 
@@ -613,7 +826,7 @@ final class SealSession {
                 touchIdReason: reclaim ? "reclaim unclaimed 7-day SEAL payment" : "claim incoming SEAL payment",
                 unloadModels: true
             )
-            backupState = .staleAfterActivity(reason: reclaim ? "payment reclaimed" : "payment claimed")
+            setBackupState(.staleAfterActivity(reason: reclaim ? "payment reclaimed" : "payment claimed"))
             statusMessage = "\(reclaim ? "Reclaimed" : "Claimed") payment (\(res.data.txHash ?? "mined"))."
         }
     }
@@ -626,7 +839,7 @@ final class SealSession {
                 touchIdReason: "create SEAL RFQ receiving precommitment"
             )
             lastRfqPrecommitment = res.data.precommitmentHex
-            backupState = .staleAfterActivity(reason: "RFQ precommitment issued")
+            setBackupState(.staleAfterActivity(reason: "RFQ precommitment issued"))
             statusMessage = "Created RFQ precommitment. Export an encrypted backup after swaps."
         }
     }
@@ -657,7 +870,7 @@ final class SealSession {
                 touchIdReason: "prove private SEAL RFQ swap leg on Sepolia",
                 unloadModels: true
             )
-            backupState = .staleAfterActivity(reason: "RFQ leg proved")
+            setBackupState(.staleAfterActivity(reason: "RFQ leg proved"))
             statusMessage = "Proved private RFQ leg inside sandbox. Export an updated backup."
         }
     }
@@ -665,32 +878,30 @@ final class SealSession {
     func exportEncryptedBackup() async {
         struct Act: Encodable, Sendable { let kind = "account_export"; let output_path = "" }
         await performBusy {
+            let epoch = teardownEpoch
             guard verifiedBinary != nil else {
                 throw sealError("Verify a pinned seal binary under Account, Signer & Worker Details before exporting.")
             }
-            try await OwnerAuth.authenticateForSigning(
-                reason: "export encrypted SEAL account backup (0600)",
-                bypassGrace: true
-            )
             let panel = NSSavePanel()
             panel.nameFieldStringValue = "seal-sepolia-backup.json"
             panel.allowedContentTypes = [.json]
             guard await panel.presentAsync() == .OK, let dest = panel.url else { return }
+            guard teardownEpoch == epoch else { throw CancellationError() }
             let res = try await runConfined(
                 action: Act(),
                 offlineAllowed: true,
-                alreadyAuthenticated: true,
+                touchIdReason: "export encrypted SEAL account backup (0600)",
                 backupDestPath: dest.path,
                 timeoutSecs: 30
             )
             guard let receipt = res.backupReceipt else {
                 throw sealError("Export returned no backup receipt.")
             }
-            backupState = .verified(
+            setBackupState(.verified(
                 path: receipt.path,
                 sha256Prefix: String(receipt.sha256Hex.prefix(12)),
                 exportedAt: .now
-            )
+            ))
             statusMessage = "Encrypted backup saved offline (\(receipt.bytes) B, mode 0600)."
         }
     }
@@ -705,11 +916,11 @@ final class SealSession {
                 params: Params(backupPath: src.path)
             )
             guard teardownEpoch == epoch else { throw CancellationError() }
-            backupState = .verified(
+            setBackupState(.verified(
                 path: receipt.path,
                 sha256Prefix: String(receipt.sha256Hex.prefix(12)),
                 exportedAt: .now
-            )
+            ))
             statusMessage = "Verified encrypted seal-account backup (\(receipt.bytes) B, mode \(receipt.modeOctal))."
         }
     }
@@ -717,12 +928,16 @@ final class SealSession {
     func importEncryptedBackup() async {
         struct Act: Encodable, Sendable { let kind = "account_import_backup"; let input_path: String }
         await performBusy {
+            let epoch = teardownEpoch
             guard let src = await chooseFile(prompt: "Import Backup", jsonOnly: true) else { return }
+            guard teardownEpoch == epoch else { throw CancellationError() }
             let res = try await runConfined(
                 action: Act(input_path: src.path),
                 touchIdReason: "import encrypted SEAL account backup"
             )
+            clearAccountVolatileState()
             balanceSnapshot = res.balances
+            setBackupState(.requiredBeforeDeposits)
             statusMessage = "Imported encrypted SEAL backup and synced balances."
         }
     }

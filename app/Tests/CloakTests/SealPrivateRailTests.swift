@@ -47,7 +47,7 @@ struct SealPrivateRailTests {
     }
 
     #if !CLOAK_DEV_PRIVATE_FUNDS
-    @Test("Default production build rejects all 9 seal.* FFI operations with unknown_op")
+    @Test("Default production build rejects all 10 seal.* FFI operations with unknown_op")
     func defaultProdBuildExposesZeroSealOps() {
         struct AnyJSON: Decodable {}
         for op in [
@@ -60,6 +60,7 @@ struct SealPrivateRailTests {
             "seal.verify_binary",
             "seal.verify_backup",
             "seal.execute",
+            "seal.cancel",
         ] {
             do {
                 let _: AnyJSON = try CloakFFI.invoke(op)
@@ -184,6 +185,24 @@ struct SealPrivateRailTests {
         #expect(SealAmountFormatter.humanPreview(atomic: "250000", decimals: 6, symbol: "USDC") == "0.25 USDC")
         #expect(SealAmountFormatter.humanPreview(atomic: "1000000000000000000", decimals: 18, symbol: "ETH") == "1 ETH")
         #expect(SealAmountFormatter.humanPreview(atomic: "abc", decimals: 6, symbol: "USDC") == nil)
+
+        #expect(SealAmountFormatter.parseDecimalToAtomic("1.5", decimals: 6) == "1500000")
+        #expect(SealAmountFormatter.parseDecimalToAtomic(".000001", decimals: 6) == "1")
+        #expect(SealAmountFormatter.parseDecimalToAtomic("0.05", decimals: 18) == "50000000000000000")
+        #expect(SealAmountFormatter.parseDecimalToAtomic("123.456789012345678901", decimals: 18) == "123456789012345678901")
+        #expect(SealAmountFormatter.parseDecimalToAtomic("0", decimals: 6) == nil)
+        #expect(SealAmountFormatter.parseDecimalToAtomic("0.000000", decimals: 6) == nil)
+        #expect(SealAmountFormatter.parseDecimalToAtomic("-1.5", decimals: 6) == nil)
+        #expect(SealAmountFormatter.parseDecimalToAtomic("1.1234567", decimals: 6) == nil)
+        #expect(SealAmountFormatter.parseDecimalToAtomic("1e6", decimals: 6) == nil)
+        #expect(SealAmountFormatter.parseDecimalToAtomic("1.2.3", decimals: 6) == nil)
+        #expect(SealAmountFormatter.formatBalance(atomic: "1500000", decimals: 6, symbol: "USDC") == "1.5 USDC")
+
+        let review = try JSONDecoder().decode(SealReviewDetailDTO.self, from: Data(#"{"shares":"998000","minShares":"993010"}"#.utf8))
+        let bound = SealBoundQuote(review: review, key: "usdc:aave|1500000", quotedAt: Date(timeIntervalSince1970: 1_000))
+        #expect(bound.isValid(for: "usdc:aave|1500000", now: Date(timeIntervalSince1970: 1_060)))
+        #expect(!bound.isValid(for: "usdc:aave|2000000", now: Date(timeIntervalSince1970: 1_060)))
+        #expect(!bound.isValid(for: "usdc:aave|1500000", now: Date(timeIntervalSince1970: 1_200)))
     }
 
     @Test("FFI seal.verify_binary, seal.execute offline export, seal.verify_backup, TOCTOU & stdout cap")

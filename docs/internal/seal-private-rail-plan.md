@@ -186,3 +186,30 @@ Direct inspection of `Polylog-Labs/seal-mono-repo` (`seal-cli/Cargo.toml`, `seal
 
 ### Phase 2 Net Production LOC Plan (`<= 0` Net Delta on `origin/main @ 54e698d4`)
 Consolidating `SealTorLoopbackBridge` (`-99` LOC), `SealSandboxedRunner` (`-272` LOC), and duplicated `SealSession` FFI wrappers (`~-150` LOC) out of Swift into the single deep Rust `seal_exec.rs` module keeps Phase 2 at **`<= 0` net prod LOC** (strictly within `<= 306,000` with `rustfmt --edition 2024` and idiomatic multi-line Swift).
+
+---
+
+## 7. Phase 3 Architecture — Upstream `64827ac` Sync, State-Machine Hardening, Human-Unit UI & Dev-Gated Agent Home MCP
+
+### Upstream Tracking (`Polylog-Labs/seal-mono-repo @ 64827ac5d7a8d528ac2e086a8aa31c9701b52cda`)
+- `scripts/build_seal_dev_runtime.sh` pins upstream `64827ac5d7a8d528ac2e086a8aa31c9701b52cda` (Sepolia `testnet-config.json` pins unchanged; Ethereum mainnet remains unreleased / compile-locked off).
+- `scripts/check_seal_upstream.py` deterministically audits `PINNED_COMMIT` and Sepolia pool/RFQ/block pins against a local `Polylog-Labs/seal-mono-repo` checkout.
+- Added upstream `64827ac` CLI flows:
+  - `SealAction::PaymentImport` (`seal payment import <file>`, leveraging upstream's X-Wing encrypted memo verification against chain, pool, position, shares, blind/pending opening, and precommitment; staged via `O_NOFOLLOW` + JSON validation + zeroized ephemeral temp file).
+  - `SealAction::Consolidate` (`seal consolidate <position> [--execute]`, backed by upstream's Lean 4 `ConsolidateSettlement` proofs, Touch ID gated on `--execute`).
+
+### State-Machine Audit Fixes (#1–#9)
+1. **Mid-call revocation & wallet DB serialization:** Added `seal.cancel` FFI op, `models.sync_policy` live revocation hook (`cancel_active_executions(network_only: true)` when `LocalOnly` or `offline_session_enforced` activates), per-`work_dir` `tokio::sync::Mutex` serializing `seal-wallet.json`, cancellation selection in both `run_sandboxed_process` and `SealLoopbackRpcBridge`, and explicit `SealWorkerPhase` (`idle | running(epoch) | cancelling`) in Swift.
+2. **Touch ID & `NSSavePanel` TOCTOU:** `SealSession.runConfined` re-evaluates `networkPosture` and `teardownEpoch` *after* `OwnerAuth.authenticateForSigning`; `exportEncryptedBackup` opens `NSSavePanel` before Touch ID.
+3. **Live `MemoryGovernor` `.prover` lease:** `SealSession.runConfined` acquires/releases `WorkLeaseKind.prover` (`786_432_000` B, `explicitCompute`, `nonPreemptible`) and passes live `activeGovernorBytes` into `seal.registry` and `seal.execute`.
+4. **Persisted `backupState` & clean account resets:** Non-secret backup state metadata persists in `UserDefaults`; `createSealAccount` / `importFromRecoveryWords` / `importEncryptedBackup` clear prior account volatile fields and mark 24-word restores `.staleAfterActivity`.
+5. **Async address-validation race guard:** `validateRecipientAddress()` re-checks `sendRecipient == trimmed` after `await`.
+6. **Post-broadcast error backup tracking:** `SealLoopbackRpcBridge` tracks `broadcast_attempted` on `eth_sendRawTransaction` and surfaces `seal_post_broadcast_error` so interrupted broadcasts always mark `backupState` stale.
+7. **Bound quotes, `depositIntent` clearing & static `"seal"` lifecycle adapter:** `SealBoundQuote` verifies input-tuple parity and 120s TTL on `--execute`; editing deposit inputs clears `depositIntent`; `"seal"` registers statically in `PrivateFundsLifecycle.shared`.
+8. **APFS zero-copy staging & orphan sweep:** `try_clonefile_nofollow` uses `CLONE_NOFOLLOW | CLONE_NOFOLLOW_ANY` (`0x0009`), `TempFileGuard::drop` handles dir-swap cleanup, and `sweep_stale_ephemeral_files` scrubs crashed `.cloak-seal-*` / `export-*` / `words-*` files older than 10 minutes.
+9. **Dry-run payment cleanup:** Armed/disarmed `TempFileGuard` prevents dry-run or failed `PaymentSend` from leaking `state/payment-*.json`.
+
+### Human-Unit UI, Privacy Shield & Dev-Gated Agent Home MCP
+- **Human-Unit Decimal UI:** Exact arbitrary-precision `SealAmountFormatter.parseDecimalToAtomic` (zero floating-point rounding up to 18 decimals) lets users type normal amounts (`1.5` USDC, `0.05` ETH) while displaying exact base units and human-formatted balance rows.
+- **Privacy Shield:** `RedactionMap` (`SHIELDED_ADDR`) masks 1,758-char `SEAL_...` stealth addresses reversibly across Cloak chat, `cloak scrub`, and Cloak Incognito.
+- **Dev-Gated Agent Home MCP (`cloak-door`, `#[cfg(feature = "dev-private-funds")]` & local-only):** `cloak_seal_registry`, `cloak_seal_validate_address`, and `cloak_seal_draft_review` (Private Inbox drafts only, zero wallet/key access, blocked from Remote MCP Bridge, audited by `seal_mcp_gate.rs` and `scripts/verify_prod_exclusion.py`).

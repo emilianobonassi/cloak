@@ -87,6 +87,21 @@ enum PrivateFundsLifecycle {
             }
         ))
         #endif
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        coordinator.registerAdapter(.init(
+            id: "seal",
+            deactivate: { _ in
+                SealSession.ifInitialized?.teardownVolatileState()
+            },
+            profileChanged: { _ in
+                guard let session = SealSession.ifInitialized, !session.networkPosture.isAllowed else { return }
+                session.teardownVolatileState()
+            },
+            stopForQuit: {
+                SealSession.ifInitialized?.teardownVolatileState()
+            }
+        ))
+        #endif
         return coordinator
     }()
 }
