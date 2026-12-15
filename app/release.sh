@@ -125,9 +125,11 @@ if [ -f "app/build/runtime-packs-staging/anon_funds_zcash/cloak-zcash-wallet" ];
 	notarize "$work/cloak-zcash-wallet.zip" zcash &
 	notary_pids="$notary_pids $!"
 fi
+notary_failed=0
 for npid in $notary_pids; do
-	wait "$npid"
+	wait "$npid" || notary_failed=1
 done
+[ "$notary_failed" -eq 0 ] || exit 1
 xcrun stapler staple "$app"
 xcrun stapler validate "$app"
 for pack in app/build/runtime-packs/Cloak-Runtime-*.tar.gz; do [ -f "$pack" ] && cp "$pack" "$out/"; done
@@ -181,7 +183,14 @@ esac
 ln -f "$dmg" "$work/appcast/$(basename "$dmg")"
 # Stage up to CLOAK_MAX_DELTAS (default 3) most recent previous DMGs for delta generation.
 delta_compression="${CLOAK_DELTA_COMPRESSION:-lzfse}"
+case "$delta_compression" in
+lzfse|lzma|bzip2|xz) ;;
+*) echo "error: unsupported CLOAK_DELTA_COMPRESSION '$delta_compression'" >&2; exit 2 ;;
+esac
 max_deltas="${CLOAK_MAX_DELTAS:-3}"
+case "$max_deltas" in
+''|*[!0-9]*) echo "error: CLOAK_MAX_DELTAS must be a non-negative integer (got '$max_deltas')" >&2; exit 2 ;;
+esac
 delta_sources=0
 for prev in $(ls -t "$history"/Regents-Cloak-*-*.dmg 2>/dev/null || true); do
 	prev_base=$(basename "$prev")

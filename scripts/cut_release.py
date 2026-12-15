@@ -200,6 +200,25 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     return 0
 
 
+def sync_prebuilt_file(src: Path, dst: Path, *, dry_run: bool = False) -> bool:
+    """Copy `src` to `dst` if missing or if `src` is newer or changed in size."""
+    if not src.exists():
+        return False
+    needs_copy = not dst.exists()
+    if not needs_copy:
+        s_stat = src.stat()
+        d_stat = dst.stat()
+        needs_copy = s_stat.st_mtime > d_stat.st_mtime or s_stat.st_size != d_stat.st_size
+    if not needs_copy:
+        return False
+    if dry_run:
+        print(f"[dry-run]: copy2 {src} -> {dst}")
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    return True
+
+
 def cmd_warm_sync(args: argparse.Namespace) -> int:
     warm_dir = Path(args.warm_dir).expanduser().resolve()
     main_repo = Path(args.main_repo).expanduser().resolve()
@@ -215,14 +234,7 @@ def cmd_warm_sync(args: argparse.Namespace) -> int:
         _run(["git", "-C", str(warm_dir), "checkout", "--detach", ref], dry_run=args.dry_run)
 
     for rel in PREBUILT_REL_PATHS:
-        src = main_repo / rel
-        dst = warm_dir / rel
-        if src.exists() and not dst.exists():
-            if args.dry_run:
-                print(f"[dry-run]: ditto {src} {dst}")
-            else:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+        sync_prebuilt_file(main_repo / rel, warm_dir / rel, dry_run=args.dry_run)
 
     src_history = main_repo / "app/build/release-history"
     dst_history = warm_dir / "app/build/release-history"

@@ -97,6 +97,37 @@ class CutReleaseTests(unittest.TestCase):
         self.assertNotIn("gh api --method PUT", homebrew_sh)
         self.assertIn("actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830", win_yml)
         self.assertIn("cloak-guest-amd64-", win_yml)
+        self.assertIn("reference/cover.json", win_yml)
+        self.assertIn("reference/host/probe/**", win_yml)
+        self.assertIn("reference/wrapper/**", win_yml)
+        self.assertIn("notary_failed", release_sh)
+        self.assertIn('RUSTC_WRAPPER+x', build_sh)
+
+    def test_sync_prebuilt_file_refreshes_stale_mtime_or_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src/Image"
+            dst = root / "dst/Image"
+            src.parent.mkdir(parents=True)
+            src.write_bytes(b"v1-kernel")
+            os.utime(src, (1000, 1000))
+
+            self.assertTrue(cr.sync_prebuilt_file(src, dst))
+            self.assertEqual(dst.read_bytes(), b"v1-kernel")
+            # Unchanged file is skipped.
+            self.assertFalse(cr.sync_prebuilt_file(src, dst))
+
+            # Newer mtime with same size overwrites stale dst.
+            src.write_bytes(b"v2-kernel")
+            os.utime(src, (2000, 2000))
+            self.assertTrue(cr.sync_prebuilt_file(src, dst))
+            self.assertEqual(dst.read_bytes(), b"v2-kernel")
+
+            # Different size even with older mtime overwrites stale dst.
+            src.write_bytes(b"v3-kernel-longer")
+            os.utime(src, (1500, 1500))
+            self.assertTrue(cr.sync_prebuilt_file(src, dst))
+            self.assertEqual(dst.read_bytes(), b"v3-kernel-longer")
 
 
 if __name__ == "__main__":

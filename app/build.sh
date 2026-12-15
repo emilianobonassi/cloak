@@ -103,7 +103,7 @@ case "$build_jobs" in
 ''|*[!0-9]*) echo "error: CLOAK_BUILD_JOBS must be a positive integer (got '$build_jobs')" >&2; exit 2 ;;
 esac
 [ "$build_jobs" -ge 1 ] || { echo "error: CLOAK_BUILD_JOBS must be >= 1" >&2; exit 2; }
-if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+if [ -z "${RUSTC_WRAPPER+x}" ] && command -v sccache >/dev/null 2>&1; then
 	export RUSTC_WRAPPER=sccache
 fi
 

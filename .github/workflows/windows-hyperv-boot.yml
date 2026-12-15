@@ -45,7 +45,7 @@ jobs:
             guest/build/amd64/Image
             guest/build/amd64/initrd.gz
             guest/build/amd64/guest-manifest.txt
-          key: cloak-guest-amd64-${{ hashFiles('guest/**', 'scripts/fetch_sources.py', 'reference/sources.json') }}
+          key: cloak-guest-amd64-${{ hashFiles('guest/**', 'scripts/fetch_sources.py', 'reference/sources.json', 'reference/cover.json', 'reference/host/probe/**', 'reference/wrapper/**') }}
       - if: ${{ !inputs.installer_run_id && !inputs.guest_run_id && steps.guest_cache.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
