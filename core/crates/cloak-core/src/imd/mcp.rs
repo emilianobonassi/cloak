@@ -17,13 +17,14 @@ use crate::imd::{ImdController, ImdPolicyInput};
 use crate::security_profile::SecurityProfile;
 use crate::storage::SecretStore;
 
+// `cloak_imd_reconcile_order` is intentionally excluded (local-only): it returns private
+// payer/txHash/amount details and unseals local bearer secrets to update `imd/journal.json`.
 pub const REMOTE_MCP_IMD_READ_TOOLS: &[&str] = &[
     "cloak_imd_status",
     "cloak_imd_list_workers",
     "cloak_imd_get_worker",
     "cloak_imd_list_activity",
     "cloak_imd_get_work_detail",
-    "cloak_imd_reconcile_order",
 ];
 
 pub const REMOTE_MCP_IMD_PROPOSE_TOOLS: &[&str] =

@@ -2646,10 +2646,23 @@ fn dispatch_imd(op: &str, params: Value) -> FfiResult {
                 #[serde(flatten)] base: ImdPolicyParams,
                 name: String,
                 #[serde(default)] arguments: Value,
+                #[serde(default)] is_remote: bool,
                 #[serde(default)] private_terms: Vec<String>,
                 #[serde(default)] private_corpus: Vec<(String, String)>,
             );
             let (dir, policy) = p.base.resolve();
+            let eff_sp = if policy.offline_session_enforced {
+                Some(SecurityProfile::LocalOnly)
+            } else {
+                Some(policy.security_profile)
+            };
+            cloak_core::validate_remote_domain_mcp_call(
+                &p.name,
+                p.is_remote,
+                eff_sp,
+                policy.offline_session_enforced,
+            )
+            .map_err(|(_st, code, msg)| FfiError::new(code, msg))?;
             let ctx = ImdMcpContext {
                 data_dir: &dir,
                 security_profile: policy.security_profile,

@@ -828,5 +828,48 @@ struct IMDHardeningTests {
         )
         #expect(pol.allowedRecipients.count == 1)
         #expect(pol.mainnetOptInRequired)
+
+        // Watchdog P1 #4: FFI `imd.mcp_call` rejects remote `cloak_imd_reconcile_order` with
+        // `remote_mcp_tool_forbidden` and gates remote reads when offline/localOnly.
+        struct RemoteMcpReq: Encodable {
+            let dataDir, securityProfile: String
+            let offlineSessionEnforced, viaTor, isRemote: Bool
+            let name: String
+            let arguments: CloakFFIRawValue
+        }
+        do {
+            _ = try CloakFFI.invokeRawJSONData(
+                "imd.mcp_call",
+                params: RemoteMcpReq(
+                    dataDir: dir2.path,
+                    securityProfile: "privateCloud",
+                    offlineSessionEnforced: false,
+                    viaTor: false,
+                    isRemote: true,
+                    name: "cloak_imd_reconcile_order",
+                    arguments: CloakFFIRawValue(#"{"operationId":"op-1"}"#)
+                )
+            )
+            Issue.record("Expected remote cloak_imd_reconcile_order to be forbidden on Rust FFI boundary")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "remote_mcp_tool_forbidden")
+        }
+        do {
+            _ = try CloakFFI.invokeRawJSONData(
+                "imd.mcp_call",
+                params: RemoteMcpReq(
+                    dataDir: dir2.path,
+                    securityProfile: "localOnly",
+                    offlineSessionEnforced: true,
+                    viaTor: false,
+                    isRemote: true,
+                    name: "cloak_imd_status",
+                    arguments: CloakFFIRawValue("{}")
+                )
+            )
+            Issue.record("Expected remote cloak_imd_status under localOnly to hit network_gate_blocked")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "network_gate_blocked")
+        }
     }
 }

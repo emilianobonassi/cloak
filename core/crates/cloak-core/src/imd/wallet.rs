@@ -597,7 +597,15 @@ where
     check_live_policy(initial_policy, &live_policy)?;
     ImdOperationJournal::ensure_permit2_change_allowed(data_dir)?;
     let state = ImdOperationJournal::load_state(data_dir)?;
-    if params.chain_id == IMD_MAINNET_CHAIN_ID
+    let token = to_eip55_checksum(&parse_nonzero_address(&params.token_address)?);
+    let expected_payer = to_eip55_checksum(&parse_nonzero_address(&params.expected_payer)?);
+    let amount_word = parse_u256_be(&params.amount_atomic)?;
+    let amount_canon = canonicalize_u256_decimal(&params.amount_atomic)?;
+    let is_revoke = u256_is_zero(&amount_word);
+    // Revoking Permit2 allowance to 0 strictly reduces spend exposure, so only non-zero
+    // Ethereum Mainnet approvals require the explicit spend opt-in toggle.
+    if !is_revoke
+        && params.chain_id == IMD_MAINNET_CHAIN_ID
         && state.policy.mainnet_opt_in_required
         && !params.mainnet_opt_in
     {
@@ -606,12 +614,6 @@ where
     if !state.policy.allowed_chains.contains(&params.chain_id) {
         return Err(ImdJournalError::DisallowedChain(params.chain_id).into());
     }
-
-    let token = to_eip55_checksum(&parse_nonzero_address(&params.token_address)?);
-    let expected_payer = to_eip55_checksum(&parse_nonzero_address(&params.expected_payer)?);
-    let amount_word = parse_u256_be(&params.amount_atomic)?;
-    let amount_canon = canonicalize_u256_decimal(&params.amount_atomic)?;
-    let is_revoke = u256_is_zero(&amount_word);
     let calldata = encode_bounded_permit2_approve_calldata(&amount_canon)?;
 
     if !is_revoke {

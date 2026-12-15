@@ -56,6 +56,7 @@ struct IMDWorkspaceView: View {
             Date.now,
             activeSnapshot?.asOf.addingTimeInterval(60.25),
             store.retryAfter?.addingTimeInterval(0.25),
+            store.preparedQuote.map { Date(timeIntervalSince1970: TimeInterval($0.review.expiresAt)).addingTimeInterval(0.25) },
         ].compactMap { $0 }.sorted()
         TimelineView(.explicit(dates)) { context in
             screen(at: context.date)
@@ -102,7 +103,7 @@ struct IMDWorkspaceView: View {
                 }
                 switch store.section {
                 case .workers: workersTab(at: now)
-                case .request: requestTab
+                case .request: requestTab(at: now)
                 case .activity: activityTab(at: now)
                 case .settings: settingsTab
                 }
@@ -271,7 +272,7 @@ struct IMDWorkspaceView: View {
     }
 
     @ViewBuilder
-    private var requestTab: some View {
+    private func requestTab(at now: Date) -> some View {
         let handoffURL = store.draftCheck.flatMap { $0.disclosureScan.passed ? URL(string: $0.browserHandoffUrl) : nil }
         let overLimit = requestBrief.count > 8_000
         let urlBind = Binding(get: { requestSourceURL }, set: { requestSourceURL = String($0.prefix(1_024)) })
@@ -340,7 +341,8 @@ struct IMDWorkspaceView: View {
             publicSourceURL: requestSourceURL,
             goalSteps: $requestGoalSteps,
             mainnetOptIn: $mainnetOptIn,
-            rpcURL: secondaryRPCURL
+            rpcURL: secondaryRPCURL,
+            now: now
         )
     }
 

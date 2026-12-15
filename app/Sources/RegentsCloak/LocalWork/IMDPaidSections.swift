@@ -69,6 +69,7 @@ struct IMDPaidCheckoutSection: View {
     @Binding var goalSteps: UInt32
     @Binding var mainnetOptIn: Bool
     let rpcURL: String
+    let now: Date
     @Environment(\.layoutDirection) private var layoutDirection
 
     var body: some View {
@@ -178,11 +179,16 @@ struct IMDPaidCheckoutSection: View {
     @ViewBuilder
     private func quoteReviewCard(_ quote: IMDPreparedQuote) -> some View {
         let exp = Date(timeIntervalSince1970: TimeInterval(quote.review.expiresAt))
+        let expired = exp <= now
         VStack(alignment: .leading, spacing: 6) {
             AdaptiveSplitRow(minSpacer: nil) {
-                Text("Exact quote ready for Touch ID").font(.callout.weight(.semibold))
+                Text(expired ? "Quote expired" : "Exact quote ready for Touch ID")
+                    .font(.callout.weight(.semibold))
             } trailing: {
-                StatusPill(imdFormatAtomicDisplay(quote.review.amountAtomic), .working)
+                StatusPill(
+                    expired ? "Expired" : imdFormatAtomicDisplay(quote.review.amountAtomic),
+                    expired ? .blocked : .working
+                )
             }
             Text(verbatim: "Order \(quote.orderId) · \(quote.review.action) · Chain \(quote.review.chainId)")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -194,16 +200,20 @@ struct IMDPaidCheckoutSection: View {
                 CopyButton("Copy pay-to address", side: 20, text: quote.review.payTo)
             }
             let expLabel = exp.formatted(date: .abbreviated, time: .standard)
-            Text(verbatim: "Expires \(expLabel) · Hash \(quote.reviewedPayloadHash.prefix(14))…")
-                .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            Text(verbatim: "\(expired ? "Expired" : "Expires") \(expLabel) · Hash \(quote.reviewedPayloadHash.prefix(14))…")
+                .font(.caption2.monospacedDigit()).foregroundStyle(expired ? .red : .secondary)
                 .environment(\.layoutDirection, layoutDirection)
+            if expired {
+                Text("This quote has expired. Request a fresh quote before paying.")
+                    .font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button(store.paidBusy ? "Authorizing…" : "Approve & Pay with Touch ID") {
                     store.approveAndSubmitQuote(mainnetOptIn: mainnetOptIn, rpcURL: rpcURL)
                 }
                 .buttonStyle(.cloakProminent).fixedSize()
-                .disabled(store.paidBusy || !store.available || !mainnetOptIn)
+                .disabled(store.paidBusy || !store.available || !mainnetOptIn || expired)
                 .accessibilityIdentifier("cloak.imd.approveAndPay")
             }
         }
