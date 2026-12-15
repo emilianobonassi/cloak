@@ -37,10 +37,29 @@ _MIX_TEST_RE = re.compile(
 )
 _GO_PASS_RE = re.compile(r"^---\s+PASS:\s+\S+", re.MULTILINE)
 _GO_FAIL_RE = re.compile(r"^(?:---\s+FAIL:\s+\S+|FAIL\s+\S+)", re.MULTILINE)
-_GO_OK_PKG_RE = re.compile(r"^ok\s+\S+\s+(?!\[no tests to run\])", re.MULTILINE)
+_GO_OK_PKG_RE = re.compile(r"^ok\s+\S+\s+(?!.*\[no tests to run\])", re.MULTILINE)
+_GO_WARN_NO_TESTS_RE = re.compile(r"^testing:\s+warning:\s+no tests to run\b")
 _GO_NO_TESTS_RE = re.compile(
     r"(?:testing:\s+warning:\s+no tests to run|\[no test files\]|\[no tests to run\])"
 )
+
+
+def _count_go_passing_packages(text: str) -> int:
+    """Count non-empty passing Go packages (`ok <pkg> <dur>`), ignoring `[no tests to run]`."""
+    count = 0
+    pending_no_tests_warn = False
+    for line in text.splitlines():
+        if _GO_WARN_NO_TESTS_RE.match(line):
+            pending_no_tests_warn = True
+            continue
+        if line.startswith("ok ") or line.startswith("ok\t"):
+            is_real_ok = bool(_GO_OK_PKG_RE.match(line))
+            if is_real_ok and not pending_no_tests_warn:
+                count += 1
+            pending_no_tests_warn = False
+        elif line.startswith(("? ", "?\t", "FAIL ", "FAIL\t")):
+            pending_no_tests_warn = False
+    return count
 
 
 def analyze_test_output(text: str, min_tests: int = 1) -> tuple[bool, str, dict[str, object]]:
@@ -97,15 +116,15 @@ def analyze_test_output(text: str, min_tests: int = 1) -> tuple[bool, str, dict[
 
     go_passes = _GO_PASS_RE.findall(text)
     go_fails = _GO_FAIL_RE.findall(text)
-    go_ok_pkgs = _GO_OK_PKG_RE.findall(text)
+    go_ok_pkgs = _count_go_passing_packages(text)
     go_no_tests = bool(_GO_NO_TESTS_RE.search(text))
     if go_passes or go_fails or go_ok_pkgs or go_no_tests:
         runners.append("go")
         if go_passes or go_fails:
             executed += len(go_passes) + len(go_fails)
             failures += len(go_fails)
-        elif go_ok_pkgs and not go_no_tests:
-            executed += len(go_ok_pkgs)
+        elif go_ok_pkgs:
+            executed += go_ok_pkgs
 
     stats: dict[str, object] = {
         "runners": runners,

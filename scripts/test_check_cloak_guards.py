@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -336,6 +337,105 @@ class SecurityTripwireAndRatchetTests(unittest.TestCase):
             )
             self.assertEqual(ccg.check_rust_allow_ratchet(root), [])
 
+    def test_context_line_tripwires_and_run_git_diff_unified_context(self) -> None:
+        """Checks 4a/4c/4d inspect unchanged surrounding context via run_git_diff (--unified=5)."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo, check=True)
+
+            view_path = repo / "app/Sources/RegentsCloak/SomeFeatureView.swift"
+            view_path.parent.mkdir(parents=True, exist_ok=True)
+            view_path.write_text(
+                "func openDocs() {\n"
+                '    let url = URL(string: "https://example.com")!\n'
+                "    _ = url\n"
+                "}\n"
+                "\n"
+                "func confirmedOpen(item: Item) {\n"
+                "    ExternalBrowserConfirmSheet(\n"
+                '        url: URL(string: "https://example.com")!,\n'
+                "        onConfirm: {\n"
+                "            print(item)\n"
+                "        }\n"
+                "    )\n"
+                "}\n"
+                "\n"
+                "var sendButton: some View {\n"
+                '    Button("Send") {}\n'
+                "        .padding()\n"
+                "}\n"
+                "\n"
+                "var verifiedButton: some View {\n"
+                "    // contrast-verified >= 4.5:1\n"
+                '    Button("Verified") {}\n'
+                "        .padding()\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            wallet_path = repo / "app/Sources/RegentsCloak/ShieldedWallet.swift"
+            wallet_path.write_text(
+                "func makeLoopbackSession() {\n"
+                "    // cloak-guard: allow-ephemeral (loopback-only)\n"
+                "    let cfg = URLSessionConfiguration.default\n"
+                "    _ = cfg\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            # Modify 1 line beneath each unchanged context block:
+            # 1) raw NSWorkspace.shared.open(url) beneath unchanged https:// URL -> MUST FLAG (P0)
+            # 2) NSWorkspace.shared.open inside unchanged ExternalBrowserConfirmSheet -> MUST ALLOW
+            # 3) .glassEffect(.regular) beneath unchanged Button("Send") -> MUST FLAG (P1)
+            # 4) .glassEffect(.regular) beneath unchanged // contrast-verified -> MUST ALLOW
+            # 5) URLSessionConfiguration.ephemeral beneath unchanged // cloak-guard: allow-ephemeral -> MUST ALLOW
+            view_path.write_text(
+                "func openDocs() {\n"
+                '    let url = URL(string: "https://example.com")!\n'
+                "    NSWorkspace.shared.open(url)\n"
+                "}\n"
+                "\n"
+                "func confirmedOpen(item: Item) {\n"
+                "    ExternalBrowserConfirmSheet(\n"
+                '        url: URL(string: "https://example.com")!,\n'
+                "        onConfirm: {\n"
+                "            NSWorkspace.shared.open(item.url)\n"
+                "        }\n"
+                "    )\n"
+                "}\n"
+                "\n"
+                "var sendButton: some View {\n"
+                '    Button("Send") {}\n'
+                "        .glassEffect(.regular)\n"
+                "}\n"
+                "\n"
+                "var verifiedButton: some View {\n"
+                "    // contrast-verified >= 4.5:1\n"
+                '    Button("Verified") {}\n'
+                "        .glassEffect(.regular)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            wallet_path.write_text(
+                "func makeLoopbackSession() {\n"
+                "    // cloak-guard: allow-ephemeral (loopback-only)\n"
+                "    let cfg = URLSessionConfiguration.ephemeral\n"
+                "    _ = cfg\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            diff_text, commit_msgs = ccg.run_git_diff(base_sha, root=repo)
+            violations = ccg.check_diff_text(diff_text, root=repo, commit_messages=commit_msgs)
+            self.assertEqual(len(violations), 2, f"Expected 2 violations, got: {violations}")
+            lines_and_sev = {(v.line, v.severity) for v in violations}
+            self.assertEqual(lines_and_sev, {(3, "P0"), (17, "P1")})
+
 
 class AssertTestsRanTests(unittest.TestCase):
     def test_cargo_zero_tests_fails_and_nonzero_passes(self) -> None:
@@ -382,7 +482,26 @@ class AssertTestsRanTests(unittest.TestCase):
         self.assertTrue(atr.analyze_test_output("2 doctests, 14 tests, 0 failures\n")[0])
 
         self.assertFalse(atr.analyze_test_output("testing: warning: no tests to run\nPASS\nok  example/pkg 0.002s [no tests to run]\n")[0])
+        self.assertFalse(atr.analyze_test_output("testing: warning: no tests to run\nPASS\nok  example/pkg 0.002s\n")[0])
         self.assertTrue(atr.analyze_test_output("--- PASS: TestAlpha (0.00s)\nPASS\nok  example/pkg 0.004s\n")[0])
+
+        # Multi-package `go test ./...` with mixed empty/filtered and passing packages
+        mixed_go = (
+            "?   \texample/pkg0\t[no test files]\n"
+            "ok  \texample/pkg1\t0.002s [no tests to run]\n"
+            "ok  \texample/pkg2\t0.015s\n"
+        )
+        ok, _, stats = atr.analyze_test_output(mixed_go)
+        self.assertTrue(ok)
+        self.assertEqual(stats["executed"], 1)
+
+        all_empty_go = (
+            "?   \texample/pkg0\t[no test files]\n"
+            "ok  \texample/pkg1\t0.002s [no tests to run]\n"
+        )
+        ok, _, stats = atr.analyze_test_output(all_empty_go)
+        self.assertFalse(ok)
+        self.assertEqual(stats["executed"], 0)
 
         self.assertFalse(atr.analyze_test_output("compiling... done.\n")[0])
 

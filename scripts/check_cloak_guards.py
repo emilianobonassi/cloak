@@ -1278,6 +1278,7 @@ def check_diff_text(
     for hunk in hunks:
         rel = hunk.file
         hunk_all_lines = sorted(hunk.added + hunk.context, key=lambda pair: pair[0])
+        hunk_line_map = dict(hunk_all_lines)
 
         # Track #[cfg(test)] removals in production Rust files
         if rel.endswith(".rs") and not _is_rust_test_file(rel):
@@ -1377,7 +1378,7 @@ def check_diff_text(
                 # Check 4a: Raw NSWorkspace.shared.open with http:// or https://
                 if NSWORKSPACE_OPEN_RE.search(stripped) and not EXTERNAL_BROWSER_ALLOWLIST_RE.search(rel):
                     nearby_text = "\n".join(
-                        t for n_ln, t in hunk_all_lines if abs(n_ln - ln) <= 5
+                        t for n_ln, t in hunk_all_lines if 0 <= (ln - n_ln) <= 5
                     )
                     has_confirm = bool(
                         re.search(
@@ -1412,17 +1413,17 @@ def check_diff_text(
 
                 # Check 4c: .glassEffect( on composer/toolbar buttons without contrast-verified comment
                 if ".glassEffect(" in stripped:
-                    nearby_added = [
-                        t
-                        for n_ln, t in hunk_all_lines
-                        if abs(n_ln - ln) <= 3
-                    ]
-                    nearby_blob = "\n".join(nearby_added)
+                    surface_blob = "\n".join(
+                        t for n_ln, t in hunk_all_lines if 0 <= (ln - n_ln) <= 5
+                    )
+                    verified_blob = "\n".join(
+                        t for n_ln, t in hunk_all_lines if 0 <= (ln - n_ln) <= 3
+                    )
                     in_target_surface = bool(
                         COMPOSER_OR_TOOLBAR_PATH_RE.search(rel)
-                        or re.search(r"\bButton\b|toolbar|composer", nearby_blob, re.IGNORECASE)
+                        or re.search(r"\bButton\b|toolbar|composer", surface_blob, re.IGNORECASE)
                     )
-                    has_verified = "contrast-verified" in nearby_blob.lower()
+                    has_verified = "contrast-verified" in verified_blob.lower()
                     if in_target_surface and not has_verified:
                         violations.append(
                             GuardViolation(
@@ -1448,7 +1449,7 @@ def check_diff_text(
                         )
                     )
                 if SWIFT_EPHEMERAL_RE.search(stripped) and PRIVATE_FUNDS_OR_WORK_PATH_RE.search(rel):
-                    prev_raw = hunk.added[idx_in_hunk - 1][1] if idx_in_hunk > 0 else ""
+                    prev_raw = hunk_line_map.get(ln - 1, "")
                     if (
                         "cloak-guard: allow-ephemeral" not in raw_line.lower()
                         and "cloak-guard: allow-ephemeral" not in prev_raw.lower()
@@ -1524,7 +1525,7 @@ def run_git_diff(base: str, root: Path = ROOT) -> tuple[str, str]:
         [
             "git",
             "diff",
-            "--unified=0",
+            "--unified=5",
             diff_base,
             "--",
             ":!Cargo.lock",
