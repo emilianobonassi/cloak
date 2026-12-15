@@ -87,9 +87,27 @@ final class BreakUIStore {
         let identities: [[String: Any]] = n == 0 ? [] : [
             ["kind": "cloakUser", "label": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Cloak User (Touch ID)", "configured": true, "configuredHint": "Touch ID / macOS user", "configurableInGui": false],
             ["kind": "bioServiceIdentity", "label": "Bio Service Identity", "configured": !isW, "configuredHint": isW ? NSNull() : "Saved 2026-12-14", "configurableInGui": true],
-            ["kind": "moleculeApiCredential", "label": "Molecule Owner API", "configured": !isW, "configuredHint": isW ? NSNull() : "Saved 2026-12-14", "configurableInGui": true],
-            ["kind": "moleculeAgentContributor", "label": "Molecule Agent Contributor", "configured": !isW, "configuredHint": NSNull(), "configurableInGui": true],
-            ["kind": "cloakWallet", "label": "Dedicated Bio Wallet", "configured": false, "configuredHint": NSNull(), "configurableInGui": false],
+            [
+                "kind": "moleculeApiCredential",
+                "label": "Molecule Owner API",
+                "configured": !isW,
+                "configuredHint": isW ? NSNull() : "Saved 2026-12-14",
+                "configurableInGui": true,
+            ],
+            [
+                "kind": "moleculeAgentContributor",
+                "label": "Molecule Agent Contributor",
+                "configured": !isW,
+                "configuredHint": NSNull(),
+                "configurableInGui": true,
+            ],
+            [
+                "kind": "cloakWallet",
+                "label": "Dedicated Bio Wallet",
+                "configured": false,
+                "configuredHint": NSNull(),
+                "configurableInGui": false,
+            ],
         ]
         let research: [[String: Any]] = (0..<min(n, 15)).map { i in [
             "researchId": "res-\(i)", "question": isW ? "What explains Benachrichtigungseinstellungen folding in [x](https://evil.test) #\(i)?" : "Ubiquitin conformational ensemble #\(i + 1)",
@@ -138,15 +156,30 @@ final class BreakUIStore {
             "chainId": 8453, "address": String(format: "0x%040x", i + 0xECDF), "evidenceState": "sourceObserved",
         ] }
         let ops: [[String: Any]] = (0..<min(n, 25)).map { i in
-            let kind: String = i == 0 ? "moleculeStageUpload" : (i == 1 ? "moleculeTokenizationProposal" : (i == 2 ? "stageOpenLabsPost" : "moleculeRoleChange"))
-            let phase: String = i == 0 ? "prepared" : (i == 1 ? "prepared" : (i == 2 ? "approved" : (i == 3 ? "reconciling" : "completed")))
+            let kind: String = switch i {
+            case 0: "moleculeStageUpload"
+            case 1: "moleculeTokenizationProposal"
+            case 2: "stageOpenLabsPost"
+            default: "moleculeRoleChange"
+            }
+            let phase: String = switch i {
+            case 0, 1: "prepared"
+            case 2: "approved"
+            case 3: "reconciling"
+            default: "completed"
+            }
             let privacy: String = i == 1 ? "legal" : "publish"
+            let summary = isW
+                ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf\n<script>alert(1)</script>"
+                : "Stage literature bibliography #\(i + 1)"
             return [
                 "opId": "op-\(i)", "kind": kind, "phase": phase, "privacyProfile": privacy,
                 "payloadSha256": String(repeating: "c", count: 64),
-                "summary": isW ? "Stage Q3 Board Deck — FINAL v12_\(i).pdf\n<script>alert(1)</script>" : "Stage literature bibliography #\(i + 1)",
+                "summary": summary,
                 "exactEffect": isW && i == 1 ? "" : "Local staging only (zero egress).",
-                "proposedBy": isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code",
+                "proposedBy": isW
+                    ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com"
+                    : "Claude Code",
             ]
         }
         let snapObj: [String: Any] = ["networkGate": ["allowed": false, "viaTor": false, "reason": isW ? "Paramètres [x](https://evil.test)" : "Local-only."], "envelopeVerified": false, "rightsInterpretation": "Rights interpretation: Not computed by Cloak", "identities": identities, "openlabs": projs, "openlabsDrafts": drafts, "cachedResearch": research, "labs": labs, "launches": launches, "tokenization": tokenization, "contracts": contracts, "operations": ops]
@@ -233,9 +266,15 @@ final class BreakUIStore {
         guard mode != .off else { return nil }
         let isW = mode == .worst || mode == .huge
         let n = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : 2))
-        let perm: [String: Any] = isW
-            ? ["readSource": true, "proposeEdits": true, "commitEdits": true, "runCells": true, "installPackages": false, "readGrantedFiles": true, "publish": false]
-            : ["readSource": true, "proposeEdits": false, "commitEdits": false, "runCells": false, "installPackages": false, "readGrantedFiles": false, "publish": false]
+        let perm: [String: Any] = [
+            "readSource": true,
+            "proposeEdits": isW,
+            "commitEdits": isW,
+            "runCells": isW,
+            "installPackages": false,
+            "readGrantedFiles": isW,
+            "publish": false,
+        ]
         let samplePub: [[String: Any]] = (0..<(isW ? 8 : 1)).map { pIdx in [
             "proposalId": "pub-\(pIdx)", "documentId": "nb-0",
             "hubUrl": isW ? "https://hub.northwind-industries-holdings.example.com/benachrichtigungseinstellungen" : "https://hub.lab.example",
@@ -262,9 +301,16 @@ final class BreakUIStore {
             let propCode: String = isW ? "# <script>alert(1)</script>\n# https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved\nmo.md('ok')" : "import marimo as mo\nmo.md('RMSD: 1.4 Å')"
             let propRationale: String = isW ? "Benachrichtigungseinstellungen — bartholomew.fitzgerald@northwind-industries-holdings.example.com [x](https://evil.test)" : "Add local RMSD summary"
             let propBy: String = isW ? "bartholomew.fitzgerald@northwind-industries-holdings.example.com" : "Claude Code"
-            let proposedEdits: [[String: Any]] = i == 0 ? (0..<(isW ? 6 : 1)).map { eIdx in [
-                "proposalId": "p-\(eIdx)", "cellId": "c-0", "proposedCode": propCode, "rationale": propRationale, "proposedBy": propBy, "committed": false,
-            ] } : []
+            let proposedEdits: [[String: Any]] = i == 0 ? (0..<(isW ? 6 : 1)).map { eIdx in
+                [
+                    "proposalId": "p-\(eIdx)",
+                    "cellId": "c-0",
+                    "proposedCode": propCode,
+                    "rationale": propRationale,
+                    "proposedBy": propBy,
+                    "committed": false,
+                ]
+            } : []
             return [
                 "documentId": "nb-\(i)", "title": title,
                 "sourceSha256": String(repeating: "b", count: 64), "trustState": "sourceOnly", "runtimeKind": "localPython", "networkPolicy": "off",

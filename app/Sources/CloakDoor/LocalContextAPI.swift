@@ -683,7 +683,10 @@ enum LocalContextAPI {
                     ).sorted()
                     if !terms.isEmpty { payload["privateTerms"] = terms }
                     probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
-                } else if op != "imd.mcp_call", name == "cloak_bio_research" || name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
+                } else if op != "imd.mcp_call",
+                          name == "cloak_bio_research"
+                          || name == "cloak_bio_stage_openlabs_post"
+                          || name == "cloak_mol_stage_upload" {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     if name == "cloak_mol_stage_upload",
                        (args["inlineContent"] as? String) == nil,
@@ -694,8 +697,9 @@ enum LocalContextAPI {
                     } else if name == "cloak_bio_research" {
                         probe = (args["question"] as? String) ?? ""
                     } else {
-                        probe = "\((args["title"] as? String) ?? "") \((args["body"] as? String) ?? (args["inlineContent"] as? String) ?? "")"
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let title = (args["title"] as? String) ?? ""
+                        let body = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""
+                        probe = "\(title) \(body)".trimmingCharacters(in: .whitespacesAndNewlines)
                     }
                 } else if op != "imd.mcp_call", name == "cloak_notebook_publish_proposal" {
                     let docId = (args["documentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

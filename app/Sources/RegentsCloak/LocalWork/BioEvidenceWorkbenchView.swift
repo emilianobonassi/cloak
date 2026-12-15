@@ -107,7 +107,12 @@ struct BioEvidenceWorkbenchView: View {
         let previewBtn = Button("Preview") { Task { await store.previewLiteratureResearch() } }
             .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
             .disabled(!gateAllowed || store.researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy)
-            .help(gateAllowed ? "Preview the exact outgoing literature query on this Mac." : "Remote BIOS query preview is paused under \(store.globalNetworkSummary). Switch in Settings → General → Security.")
+            .help(
+                gateAllowed
+                    ? "Preview the exact outgoing literature query on this Mac."
+                    : "Remote BIOS query preview is paused under \(store.globalNetworkSummary). "
+                        + "Switch in Settings → General → Security."
+            )
         let saveToggle = Button(showNoteComposer ? "Cancel" : "Add Note") { showNoteComposer.toggle() }
             .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
         return VStack(alignment: .leading, spacing: 8) {
@@ -131,7 +136,8 @@ struct BioEvidenceWorkbenchView: View {
                         Image(systemName: "lock.shield").font(.caption).foregroundStyle(.orange)
                         ScienceUI.wrappedNote(
                             gateReason.isEmpty
-                                ? "Remote query preview is paused (\(store.globalNetworkSummary)). Add Note and local templates work offline with no account or wallet."
+                                ? "Remote query preview is paused (\(store.globalNetworkSummary)). "
+                                    + "Add Note and local templates work offline with no account or wallet."
                                 : "\(gateReason) Add Note and local templates still work offline.",
                             color: .orange
                         )
