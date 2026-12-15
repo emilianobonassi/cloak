@@ -136,6 +136,25 @@ fn seal_dispatch_strictly_matches_dev_private_funds_feature() {
                 .unwrap()
                 .contains("0123456789abcdef")
         );
+        // seal.cancel succeeds cleanly in dev builds even when idle
+        let cancelled = invoke("seal.cancel", json!({}));
+        assert_eq!(cancelled["ok"], true, "{cancelled}");
+        assert_eq!(cancelled["result"]["cancelled"], 0);
+
+        // Live activeGovernorBytes reduces reported prover headroom
+        let tight = invoke(
+            "seal.registry",
+            json!({
+                "hostRamBytes": 8_589_934_592u64,
+                "activeGovernorBytes": 4_000_000_000u64
+            }),
+        );
+        assert_eq!(tight["ok"], true, "{tight}");
+        assert_eq!(tight["result"]["proverMemory"]["sufficient"], false);
+        assert_eq!(
+            tight["result"]["proverMemory"]["activeGovernorBytes"],
+            4_000_000_000u64
+        );
     } else {
         assert!(!has_seal, "release catalog must never expose seal_pool");
         for op in [
@@ -145,6 +164,10 @@ fn seal_dispatch_strictly_matches_dev_private_funds_feature() {
             "seal.plan_command",
             "seal.parse_envelope",
             "seal.write_backup",
+            "seal.verify_binary",
+            "seal.verify_backup",
+            "seal.execute",
+            "seal.cancel",
         ] {
             let res = invoke(op, json!({}));
             assert_eq!(res["ok"], false, "{op}: {res}");

@@ -208,7 +208,12 @@ pub fn capabilities_json() -> Value {
         if let Some(n) = def.get("name").and_then(Value::as_str) { mcp_tools.push(n.to_string()); }
     }
     #[cfg(feature = "dev-private-funds")]
-    mcp_tools.push("cloak_tacit_review".to_string());
+    mcp_tools.extend([
+        "cloak_tacit_review".to_string(),
+        "cloak_seal_registry".to_string(),
+        "cloak_seal_validate_address".to_string(),
+        "cloak_seal_draft_review".to_string(),
+    ]);
     json!({
         "schema": "regents-cloak.context-api.v1",
         "timestamp": Utc::now().to_rfc3339(),
@@ -272,6 +277,37 @@ pub async fn handle_mcp_jsonrpc_scoped(
                     }
                 },
                 "required": ["path"]
+            }
+        }));
+        all_tools.push(json!({
+            "name": "cloak_seal_registry",
+            "description": "Read Cloak's pinned Sepolia SEAL deployment, private Aave V3 earn positions, prover headroom, and disclosures. No wallet access or network calls.",
+            "inputSchema": {"type": "object", "properties": {}}
+        }));
+        all_tools.push(json!({
+            "name": "cloak_seal_validate_address",
+            "description": "Validate a 1,758-character SEAL_... stealth payment address locally (suite, checksum, field and ML-KEM checks). No wallet access or network calls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"address": {"type": "string"}},
+                "required": ["address"]
+            }
+        }));
+        all_tools.push(json!({
+            "name": "cloak_seal_draft_review",
+            "description": "Save a Sepolia SEAL payment, Aave earn convert, swap, or backup review draft in Private Inbox. No wallet access; execution requires Touch ID in Cloak.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": ["deposit", "send_reclaimable", "send_final", "convert", "withdraw", "rfq", "backup"]
+                    },
+                    "position": {"type": "string"},
+                    "amountHuman": {"type": "string"},
+                    "recipientSeal": {"type": "string"}
+                },
+                "required": ["kind"]
             }
         }));
     }
@@ -362,6 +398,76 @@ pub async fn handle_mcp_jsonrpc_scoped(
                                     backend, app_id, app_name, &req, None,
                                 )
                                 .map(|r| serde_json::to_value(r).unwrap_or(json!({}))),
+                                Err(e) => Err(e),
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "dev-private-funds")]
+                "cloak_seal_registry" if allowed_tools.is_none() => {
+                    authorize_scope(
+                        backend,
+                        app_id,
+                        app_name,
+                        ContextPermissionScope::ReadProjects,
+                        "MCP tool cloak_seal_registry",
+                    )
+                    .await
+                    .map(|_| {
+                        serde_json::to_value(cloak_core::seal::registry_snapshot(16 * 1_073_741_824))
+                            .unwrap_or(json!({}))
+                    })
+                }
+                #[cfg(feature = "dev-private-funds")]
+                "cloak_seal_validate_address" if allowed_tools.is_none() => {
+                    let addr = args.get("address").and_then(Value::as_str).unwrap_or("");
+                    match authorize_scope(
+                        backend,
+                        app_id,
+                        app_name,
+                        ContextPermissionScope::ReadProjects,
+                        "MCP tool cloak_seal_validate_address",
+                    )
+                    .await
+                    {
+                        Ok(_) => match cloak_core::seal::validate_seal_address(addr) {
+                            Ok(summary) => Ok(serde_json::to_value(summary).unwrap_or(json!({}))),
+                            Err(e) => Err(DoorFailure::new(StatusCode::BAD_REQUEST, e.code, e.message)),
+                        },
+                        Err(e) => Err(e),
+                    }
+                }
+                #[cfg(feature = "dev-private-funds")]
+                "cloak_seal_draft_review" if allowed_tools.is_none() => {
+                    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let pos = args.get("position").and_then(Value::as_str);
+                    let amt = args.get("amountHuman").and_then(Value::as_str);
+                    let rec = args.get("recipientSeal").and_then(Value::as_str);
+                    match cloak_core::seal::review_draft(kind, pos, amt, rec) {
+                        Err(e) => Err(DoorFailure::new(StatusCode::BAD_REQUEST, e.code, e.message)),
+                        Ok((title, content)) => {
+                            let req = ContextDraftRequest {
+                                title,
+                                content,
+                                destination: Some("inbox".into()),
+                                folder_path: None,
+                            };
+                            match authorize_scope_grant(
+                                backend,
+                                app_id,
+                                app_name,
+                                ContextPermissionScope::WriteDrafts,
+                                "MCP tool cloak_seal_draft_review",
+                            )
+                            .await
+                            {
+                                Ok(g) if g.allowed_output_folder.is_some() => Err(DoorFailure::new(
+                                    StatusCode::FORBIDDEN,
+                                    "folder_not_approved",
+                                    "cloak_seal_draft_review may only write drafts to Private Inbox.",
+                                )),
+                                Ok(_) => validate_and_write_draft(backend, app_id, app_name, &req, None)
+                                    .map(|r| serde_json::to_value(r).unwrap_or(json!({}))),
                                 Err(e) => Err(e),
                             }
                         }

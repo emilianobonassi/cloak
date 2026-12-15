@@ -619,6 +619,10 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                     if !entry.cancel.swap(true, Ordering::SeqCst) { revoked_tasks += 1; }
                 }
             }
+            #[cfg(feature = "dev-private-funds")]
+            if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly) {
+                revoked_tasks += cloak_core::seal_exec::cancel_active_executions(true);
+            }
             Ok(json!({ "policyEpoch": epoch, "securityProfile": p.security_profile, "offlineSessionEnforced": p.offline_session_enforced, "revokedTasks": revoked_tasks }))
         }
         "models.share_status" => {
@@ -2335,7 +2339,8 @@ fn dispatch_seal(op: &str, params: Value) -> FfiResult {
     match op {
         "seal.registry" => {
             let host_ram = default_host_ram_bytes(params.get("hostRamBytes").and_then(Value::as_u64));
-            val(seal::registry_snapshot(host_ram))
+            let active_gov = params.get("activeGovernorBytes").and_then(Value::as_u64).unwrap_or(0);
+            val(seal::registry_snapshot_with_reserved(host_ram, active_gov))
         }
         "seal.validate_address" => {
             let p = ffi_params!(params; address: String);
@@ -2397,6 +2402,34 @@ fn dispatch_seal(op: &str, params: Value) -> FfiResult {
                 seal::write_encrypted_backup_atomic(&p.dest_path, &b64_decode(&p.payload_base64)?)
                     .map_err(map_err)?,
             )
+        }
+        "seal.verify_binary" => {
+            let p = ffi_params!(params; binary_path: String, expected_sha256: String);
+            val(
+                cloak_core::seal_exec::verify_pinned_binary(&p.binary_path, &p.expected_sha256)
+                    .map_err(map_err)?,
+            )
+        }
+        "seal.verify_backup" => {
+            let p = ffi_params!(params; backup_path: String);
+            val(cloak_core::seal_exec::verify_backup_file(&p.backup_path).map_err(map_err)?)
+        }
+        "seal.execute" => {
+            let mut req: cloak_core::seal_exec::SealExecuteRequest =
+                serde_json::from_value(params)
+                    .map_err(|e| FfiError::invalid(format!("invalid seal.execute params: {e}")))?;
+            let (profile, offline) =
+                effective_science_policy(req.security_profile, req.offline_session_enforced);
+            req.security_profile = profile;
+            req.offline_session_enforced = offline;
+            req.host_ram_bytes = Some(default_host_ram_bytes(req.host_ram_bytes));
+            val(ffi_runtime()
+                .block_on(cloak_core::seal_exec::execute_confined(req))
+                .map_err(map_err)?)
+        }
+        "seal.cancel" => {
+            let network_only = params.get("networkOnly").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({ "cancelled": cloak_core::seal_exec::cancel_active_executions(network_only) }))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported seal op: {op}"))),
     }

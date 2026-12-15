@@ -147,6 +147,19 @@ enum PrivateFundsLifecycle {
                 ZamaWallet.ifInitialized?.stopForQuit()
             }
         ))
+        coordinator.registerAdapter(.init(
+            id: "seal",
+            deactivate: { _ in
+                SealSession.ifInitialized?.teardownVolatileState()
+            },
+            profileChanged: { _ in
+                guard let session = SealSession.ifInitialized, !session.networkPosture.isAllowed else { return }
+                session.teardownVolatileState()
+            },
+            stopForQuit: {
+                SealSession.ifInitialized?.teardownVolatileState()
+            }
+        ))
         #endif
         return coordinator
     }()
