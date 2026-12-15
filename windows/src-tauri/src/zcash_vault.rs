@@ -117,6 +117,7 @@ impl ZcashWalletVault {
     pub fn network_dir(&self) -> PathBuf { self.data_dir.join(ZCASH_VAULT_FOLDER).join(self.network.as_str()) }
     pub fn seed_path(&self) -> PathBuf { self.network_dir().join(SEED_FILE_NAME) }
     pub fn dbkey_path(&self) -> PathBuf { self.network_dir().join(DBKEY_FILE_NAME) }
+    #[cfg(not(windows))]
     pub fn saved_backing(&self) -> Option<SecretBacking> {
         if !matches!(check_regular_non_symlink(&self.seed_path()), RegularFileCheck::Present) { return None; }
         serde_json::from_slice::<SealedZcashEnvelope>(&fs::read(self.seed_path()).ok()?).ok()
@@ -128,7 +129,7 @@ impl ZcashWalletVault {
         #[cfg(not(windows))] { if secret_service_available { ZcashSecretBackingDto::from_backing(SecretBacking::SecretService, false) } else { ZcashSecretBackingDto::from_backing(SecretBacking::PassphraseDerived, true) } }
     }
     pub fn probe_secret_backing_for(&self, secret_service_available: bool) -> ZcashSecretBackingDto {
-        #[cfg(windows)] { let _ = secret_service_available; ZcashSecretBackingDto::from_backing(SecretBacking::WindowsDpapi, false) }
+        #[cfg(windows)] { Self::probe_secret_backing(secret_service_available) }
         #[cfg(not(windows))] {
             if self.saved_backing() == Some(SecretBacking::PassphraseDerived) {
                 return ZcashSecretBackingDto::from_backing(SecretBacking::PassphraseDerived, true);

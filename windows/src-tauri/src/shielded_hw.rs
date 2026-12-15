@@ -462,7 +462,7 @@ fn enumerate_windows_hid_registry() -> Vec<RawHidDescriptor> {
         }
         index += 1;
         let dev_key = OsString::from_wide(&buf[..len as usize]).to_string_lossy().into_owned();
-        let Some((vid, pid, _)) = parse_windows_hid_instance_id(&dev_key, None) else {
+        let Some((vid, _pid, _)) = parse_windows_hid_instance_id(&dev_key, None) else {
             continue;
         };
         if !matches!(vid, LEDGER_USB_VID | TREZOR_LEGACY_USB_VID | TREZOR_USB_VID) {
