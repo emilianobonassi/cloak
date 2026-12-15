@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use std::fs;
 use std::sync::Arc;
 

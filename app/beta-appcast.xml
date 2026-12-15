@@ -3,6 +3,28 @@
     <channel>
         <title>Cloak</title>
         <item>
+            <title>0.11.2</title>
+            <pubDate>Tue, 15 Dec 2026 07:58:17 -0500</pubDate>
+            <link>https://regents.sh/cloak</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/regents-ai/cloak/releases</sparkle:fullReleaseNotesLink>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>1398</sparkle:version>
+            <sparkle:shortVersionString>0.11.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="plain-text"><![CDATA[Cloak 0.11.2 for Mac · Beta
+
+- Adds DeepSeek-V4.1-Flash-1214 (64 GB+), Darkbloom 10x Console, Bio/marimo, Arkhai SCM, Yukon, POIDH 10x, and NEAR v4.
+- Hardens OwnerAuth, Secrets Broker, Pearl spend accounting, IMD isolation, Agent Home PolicyEpoch, and 50 TLA+ models.
+- Ships official integration logos, verified Techtree downloads, and strict Local-only & offline enforcement across rails.
+]]></description>
+            <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.2-1398/Regents-Cloak-0.11.2-1398.dmg" length="94028254" type="application/octet-stream" sparkle:edSignature="nEVVX9+gGR55ZOeAKYOjxT4CT9Nj8zsG4/VImTBVrighlhycISumq5WhQ5XnuFa9YQ/tMDZoo+8+FFQP84JSCw=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.2-1398/Cloak1398-1277.delta" sparkle:deltaFrom="1277" length="19094029" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="V5WkNEqJLKBJUdjhN8lu5/Z8oJ9GENpVhidz2+UYW/TWJoMqsFoSQuUJIsJ/46kdQlO5YCsSkNt0QOS5v/ylCA=="/>
+                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.2-1398/Cloak1398-919.delta" sparkle:deltaFrom="919" length="49531997" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="H8y4u3huKLOO84+CthHxSnLV6eMB3SHJDMt1WW0LU3ujBI8PIslqW7gjHGrl3pQpbYeOpldd6CBwA/gJEb2lDA=="/>
+                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.2-1398/Cloak1398-774.delta" sparkle:deltaFrom="774" length="50410875" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="9OVDZSy9AxvIXGplIRKf64QQ4G47NQ17hbfS0x1CFwtg5e1RdGSsdzNi/67wtV97fdXOjIQg9JgipM7o5hqcCw=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>0.11.1</title>
             <pubDate>Mon, 14 Dec 2026 21:06:16 -0500</pubDate>
             <link>https://regents.sh/cloak</link>
@@ -11,12 +33,6 @@
             <sparkle:version>1277</sparkle:version>
             <sparkle:shortVersionString>0.11.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="plain-text"><![CDATA[Cloak 0.11.1 for Mac · Stable
-
-- Adds Agent Home, OpenFace Swarm, Bio/marimo, Yukon, Pearl, Malibu, USB clear-signing, and 7-day New/Private badges.
-- Hardens wallets, strict Local-only zero egress, memory/job durability, 23 parser bounds, and Surplus SSE streaming.
-- Fixes macOS Voice/Summarizer bugs, Arkhai routing, Pearl redirects, and syncs 4-language JCS & 47 TLA+ proof data.
-]]></description>
             <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.1-1277/Regents-Cloak-0.11.1-1277.dmg" length="89802205" type="application/octet-stream" sparkle:edSignature="a+NLV9kycch7exYNyCEtBjrUOT7ysj0JkUusnxCtXORrKGIxlskkSJj+wUSGioedQ7Q0avKSIgYiaZTVr1yUCg=="/>
             <sparkle:deltas>
                 <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.1-1277/Cloak1277-1188.delta" sparkle:deltaFrom="1188" length="14008730" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="VVmKZUg1velkJqD4QaaIxNYoFQpIdaOiPWIIkNHQXZBnEX640rAgv+Vo0ZC9eozH0DQmAhmqDNbLax9FKwOKDg=="/>

@@ -638,7 +638,13 @@ mod tests {
 
     const TEST_TOKEN: &str = "super-secret-bearer-token-999-0123456789abcdef";
 
-    fn write_conn_file(home: &Path, port: u16, token: &str, pid: u32, mode: u32) {
+    fn write_conn_file(
+        home: &Path,
+        port: u16,
+        token: &str,
+        pid: u32,
+        #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
+    ) {
         let dir = home.join(".darkbloom").join("desktop");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("connection.json");

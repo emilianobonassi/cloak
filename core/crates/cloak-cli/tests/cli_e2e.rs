@@ -151,7 +151,7 @@ fn binary_trust_status_and_verify_mac_0613_receipt_bundle_end_to_end() {
             &serde_json::json!(expected_catalog.lean4_theorem_count),
         )
     );
-    assert_eq!((expected_catalog.tla_model_count, expected_catalog.tla_config_count, expected_catalog.z3_evaluated_count, expected_catalog.lean4_theorem_count), (47, 219, 6, 13));
+    assert_eq!((expected_catalog.tla_model_count, expected_catalog.tla_config_count, expected_catalog.z3_evaluated_count, expected_catalog.lean4_theorem_count), (50, 233, 6, 13));
 
     let entry = cloak_core::TrustReceiptEntry {
         degraded_notice: None, destination: "Venice AI · llama-3.3-70b".into(), model_name: "llama-3.3-70b".into(),
