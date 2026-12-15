@@ -46,7 +46,6 @@ fn reply(items: Vec<Item>) -> Reply {
 }
 
 const PRODUCTS: &[(&str, &str, &str, &str, &str)] = &[
-    ("today", "Today", "Choose a task or return to a draft.", "", ""),
     ("techtree", "Techtree", "Compare experiments and check published results.", "experiments", "https://regents.sh/techtree/results"),
     ("keyfleet", "Keyfleet", "Explore public fleet activity and draft an update.", "fleets", "https://regents.sh/keyfleet/app"),
     ("patchbay", "Patchbay", "Find a fix or draft a question.", "fixes", "https://regents.sh/patchbay/app"),

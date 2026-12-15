@@ -13,9 +13,9 @@ test("Regents Tor fail-closed disables public lookups and agent pairing when tok
   assert.equal(torOff.canRunPublicLookup, false);
   assert.equal(torOff.canRunAgentOnlineOp, false);
 
-  // Local tabs (siwa, defend, today, mobile, cloak) never report torNeeded for local reads,
+  // Local tabs (siwa, defend, gallery, mobile, cloak) never report torNeeded for local reads,
   // while agent pairing/status checks still fail closed until Tor runs.
-  for (const localSlug of ["siwa", "defend", "today", "mobile", "cloak"]) {
+  for (const localSlug of ["siwa", "defend", "gallery", "mobile", "cloak"]) {
     const localState = evaluateRegentsAccess(
       { securityProfile: "privateCloud", offlineSessionEnforced: false, tokenTor: true, torRunning: false },
       localSlug,

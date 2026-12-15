@@ -1,6 +1,6 @@
 import type { SecurityProfile } from "../types/cloak";
 
-export const LOCAL_REGENTS_SLUGS = new Set(["siwa", "defend", "mobile", "cloak", "today"]);
+export const LOCAL_REGENTS_SLUGS = new Set(["siwa", "defend", "mobile", "cloak", "gallery"]);
 
 export function evaluateRegentsAccess(
   input: { securityProfile: SecurityProfile; offlineSessionEnforced?: boolean; tokenTor: boolean; torRunning: boolean },

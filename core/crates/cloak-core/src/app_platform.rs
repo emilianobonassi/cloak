@@ -650,7 +650,7 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         domain_id: "regents",
         display_name: "Regents",
         sphere: "regents",
-        tab_id: "today",
+        tab_id: "gallery",
         posture_support: "privateCloudOnly",
         prefixes: &["cloak_regents_"],
         read_tools: REGENTS_READ_TOOLS,

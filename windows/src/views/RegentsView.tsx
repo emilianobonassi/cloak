@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Crown, KeyRound, Layers, LineChart, Link2, MessageSquare, Network, ShieldCheck, Smartphone, Sparkles, Users } from "lucide-react";
+import { ArrowUpRight, ChevronLeft, ChevronRight, Crown, KeyRound, LayoutGrid, Layers, LineChart, Link2, MessageSquare, Network, ShieldCheck, Smartphone, Sparkles, Users } from "lucide-react";
 import { ExternalBrowserConfirmModal, Modal } from "../components/Controls";
 import { RegentsCrown } from "../components/BrandMark";
 import { IntegrationLogo } from "../components/ProviderLogos";
@@ -12,10 +12,12 @@ import { humanizeSlug } from "../lib/uiHelpers";
 import { StatusNote } from "../components/primitives";
 import { SECURITY_PROFILE_META, type AppStateSnapshot, type RegentsItem, type RegentsReply } from "../types/cloak";
 
-const icons: Record<string, typeof Users> = { today: CalendarDays, techtree: Network, keyfleet: Users, patchbay: MessageSquare,
+const icons: Record<string, typeof Users> = { gallery: LayoutGrid, techtree: Network, keyfleet: Users, patchbay: MessageSquare,
   autolaunch: LineChart, chainagent: Link2, siwa: KeyRound, protocol: Layers, mobile: Smartphone, defend: ShieldCheck };
+const iconColors: Record<string, string> = { techtree: "bg-emerald-500/15 text-emerald-500", keyfleet: "bg-indigo-500/15 text-indigo-500", patchbay: "bg-amber-500/15 text-amber-500",
+  autolaunch: "bg-rose-500/15 text-rose-500", chainagent: "bg-cyan-500/15 text-cyan-500", siwa: "bg-violet-500/15 text-violet-500", protocol: "bg-yellow-500/15 text-yellow-500",
+  mobile: "bg-blue-500/15 text-blue-500", cloak: "bg-teal-500/15 text-teal-500", defend: "bg-red-500/15 text-red-500" };
 const groups: Record<string, string> = { techtree: "Apps", siwa: "Account", mobile: "On your devices" };
-const shortcuts = [["patchbay", "Find a fix"], ["techtree", "Compare a result"], ["keyfleet", "Explore a fleet"]];
 const actions: Record<string, string> = {
   fixes: "Search fixes", threads: "Search threads", experiments: "Compare experiments", publications: "Browse publications",
   fleets: "Browse fleets", auctions: "Browse auctions", stocks: "Browse stocks", staking: "Check staking totals", chains: "Read from ChainAgent",
@@ -45,7 +47,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   torRunning: boolean; agentsOpen: boolean; onOpenAgents: (id?: string) => void;
   state: AppStateSnapshot; onAsk: (text: string) => void; onAnnounce: (msg: string) => void; onOpenModels: () => void; onOpenPhone: () => void;
 }) {
-  const [catalog, setCatalog] = useState<RegentsItem[]>([]), [slug, setSlug] = useState("today");
+  const [catalog, setCatalog] = useState<RegentsItem[]>([]), [slug, setSlug] = useState("gallery");
   const [pages, setPages] = useState<Record<string, Page>>({}), [drafts, setDrafts] = useState<Record<string, Draft>>({});
   const [editing, setEditing] = useState(false), [query, setQuery] = useState(""), [lane, setLane] = useState("");
   const [prompt, setPrompt] = useState<string | null>(null), [include, setInclude] = useState(false), [confirmUrl, setConfirmUrl] = useState<string | null>(null);
@@ -55,7 +57,8 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   const { copy } = useCopyText(onAnnounce);
   const { online, local, torNeeded } = evaluateRegentsAccess({ securityProfile: state.securityProfile, offlineSessionEnforced: state.offlineSessionEnforced, tokenTor: state.firewallSnapshot.tokenTor, torRunning }, slug);
   const profile = state.offlineSessionEnforced ? "Offline session" : SECURITY_PROFILE_META[state.securityProfile].title;
-  const current = catalog.find((p) => p.kind === slug), page = pages[slug], draft = drafts[slug];
+  const current = slug === "gallery" ? { kind: "gallery", title: "Regents", detail: "Explore Regents apps, local identities, and tools on this device.", url: "https://regents.sh", op: "", input: "" } : catalog.find((p) => p.kind === slug);
+  const page = pages[slug], draft = drafts[slug];
   const selected = page?.selected == null ? null : page.list.items[page.selected];
 
   const readAct = useGuardedAsync(async (isCurrent, targetSlug: string, targetLocal: boolean, op: string, input: string = "", file?: File, detailForOp?: string) => {
@@ -101,7 +104,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   };
 
   useEffect(() => {
-    if (!catalog.length) void read("catalog", "", undefined, "today");
+    if (!catalog.length) void read("catalog", "", undefined, "gallery");
     return () => { cancel(); setPages({}); setPrompt(null); setConfirmUrl(null); };
   }, [state.securityProfile, state.offlineSessionEnforced]);
 
@@ -125,6 +128,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
     }
   }, [agentsOpen, slug]);
 
+  if (!catalog.length && !error) return <p role="status">Opening Regents…</p>;
   if (!current) return error ? <p role="alert">{error} <button type="button" className="cloak-btn-secondary" onClick={() => read("catalog")}>Try again</button></p> : <p role="status">Opening Regents…</p>;
 
   const { title, op, url } = current;
@@ -167,12 +171,17 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
       <div className="flex items-center gap-3 border-b border-hairline p-3 @min-[940px]:hidden">
         <label className="flex shrink-0 items-center gap-2 text-sec" htmlFor="regents-product"><Crown aria-hidden="true" size={15} />Regents</label>
         <select id="regents-product" aria-label="Regents product" className="cloak-input min-w-0 flex-1" value={slug} onChange={(e) => show(e.target.value)}>
+          <option value="gallery">All Apps</option>
           {catalog.map((p) => <option key={p.kind} value={p.kind}>{p.title}</option>)}
         </select>
       </div>
       <aside className="hidden @min-[940px]:block border-e border-hairline bg-subtle rounded-s-xl p-3">
         <h2 className="flex items-center gap-2.5 px-3 pt-2 pb-5 text-sec font-normal"><Crown aria-hidden="true" size={15} />Regents</h2>
         <div role="tablist" aria-orientation="vertical" aria-label="Regents products" onKeyDown={moveTabFocus} className="space-y-1">
+          <button type="button" role="tab" aria-selected={slug === "gallery"} tabIndex={slug === "gallery" ? 0 : -1} data-testid="cloak.regents.product.gallery" onClick={() => show("gallery")}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 cursor-pointer ${slug === "gallery" ? "bg-info-bg text-info font-semibold" : "hover:bg-hover"}`}>
+            <LayoutGrid aria-hidden="true" size={15} className="shrink-0" /><span className="truncate">All Apps</span>
+          </button>
           {catalog.map(({ kind, title: name }) => {
             const Icon = icons[kind], active = slug === kind;
             return <Fragment key={kind}>
@@ -192,7 +201,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
             <h2 className="flex items-center gap-2 text-[22px] font-semibold tracking-tight">{slug === "techtree" && <IntegrationLogo id="techtree" className="h-6 w-6 shrink-0" />}<span>{title}</span></h2>
             <p className="text-sec">{current.detail}</p>
           </div>
-          {(slug === "today" || slug === "siwa") && <button type="button" data-testid={actionId("pair")} className="cloak-btn-primary inline-flex items-center gap-2" aria-haspopup="dialog" onClick={() => onOpenAgents(slug === "siwa" ? selected?.input : undefined)}>
+          {(slug === "gallery" || slug === "siwa") && <button type="button" data-testid={actionId("pair")} className="cloak-btn-primary inline-flex items-center gap-2" aria-haspopup="dialog" onClick={() => onOpenAgents(slug === "siwa" ? selected?.input : undefined)}>
             <KeyRound aria-hidden="true" size={14} />Pair agent
           </button>}
           {link(url, slug === "defend" ? "Open CLI guide" : slug === "siwa" ? "Manage agents" : `Open ${title}`)}
@@ -206,15 +215,25 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
           <label className="block">Title<input className="cloak-input mt-1 w-full" value={draft.title} maxLength={160} onChange={(e) => setDrafts({ ...drafts, [slug]: { ...draft, title: e.target.value } })} /></label>
           <label className="block">Body<textarea className="cloak-input mt-1 w-full" rows={7} value={draft.body} onChange={(e) => setDrafts({ ...drafts, [slug]: { ...draft, body: e.target.value } })} /></label>
           <div className={row}>
-            <button type="button" data-testid={actionId("save")} className="cloak-btn-primary" onClick={() => { setEditing(false); onAnnounce("Draft saved in Today for this session"); }}>Save draft</button>
+            <button type="button" data-testid={actionId("save")} className="cloak-btn-primary" onClick={() => { setEditing(false); onAnnounce("Draft saved for this session"); }}>Save draft</button>
             <button type="button" data-testid={actionId("copy")} className="cloak-btn-secondary" disabled={!draftText} onClick={() => copy(draftText, "draft")}>Copy reviewed text</button>
             <button type="button" data-testid={actionId("discard")} className="cloak-btn-secondary" onClick={() => { const next = { ...drafts }; delete next[slug]; setDrafts(next); setEditing(false); }}>Discard</button>
           </div>
-        </div> : slug === "today" ? <>
+        </div> : slug === "gallery" ? <>
           {Object.keys(drafts).length > 0 && <><h3 className="font-semibold">Drafts · This session only</h3>
             <div className="divide-y divide-hairline rounded-xl border border-hairline">{Object.entries(drafts).map(([key, d]) => shortcut(key, d.title || "Untitled draft", true))}</div></>}
-          <h3 className="font-semibold">What would you like to do?</h3>
-          <div className="divide-y divide-hairline rounded-xl border border-hairline">{shortcuts.map(([id, label]) => shortcut(id, label))}</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {catalog.map((p) => {
+              const Icon = icons[p.kind];
+              return <button type="button" key={p.kind} onClick={() => show(p.kind)} className="text-start rounded-xl border border-hairline bg-subtle/40 hover:bg-hover p-4 space-y-2 transition cursor-pointer">
+                <div className="flex items-center gap-2.5">
+                  <span className={`shrink-0 rounded-lg p-2 ${iconColors[p.kind] ?? "bg-info-bg text-info"}`}>{Icon ? <Icon aria-hidden="true" size={16} /> : <RegentsCrown className="w-4" />}</span>
+                  <strong className="font-semibold truncate">{p.title}</strong>
+                </div>
+                <p className="text-sec text-[12.5px] line-clamp-2">{p.detail}</p>
+              </button>;
+            })}
+          </div>
           <p className="text-sec">No account required. Choose what to share before going online.</p>
         </> : <>
           {!local && <p className="text-sec text-[12.5px]">{slug === "patchbay" ? "Only your search phrase goes to Regents Patchbay. Leave out personal details." :
@@ -263,7 +282,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
         {slug !== "siwa" && <footer className="flex items-center flex-wrap gap-3 border-t border-hairline pt-4">
           <button type="button" data-testid={actionId("ask")} disabled={!!busy} className="cloak-btn-secondary inline-flex items-center gap-2" onClick={() => {
             setInclude(!!reference);
-            setPrompt(reference ? `Explain this ${title} ${editing ? "draft" : "result"} and suggest the next step. Do not take action.` : `How do I get started with ${title === "Today" ? "Regents" : title} in Cloak?`);
+            setPrompt(reference ? `Explain this ${title} ${editing ? "draft" : "result"} and suggest the next step. Do not take action.` : `How do I get started with ${slug === "gallery" ? "Regents" : title} in Cloak?`);
           }}><Sparkles size={14} aria-hidden="true" />Ask agent</button>
           <span className="text-[12.5px] text-sec">Review the message before opening local chat.</span>
           <Modal open={prompt !== null} onClose={() => setPrompt(null)} title="Ask agent" subtitle="This opens a draft in local chat. You decide when to send it."
