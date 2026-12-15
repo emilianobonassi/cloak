@@ -1,4 +1,4 @@
-Cloak 0.11.2 for Mac · Beta
+Cloak 0.11.2 for Mac
 
 - Adds DeepSeek-V4.1-Flash-1214 (64 GB+), Darkbloom 10x Console, Bio/marimo, Arkhai SCM, Yukon, POIDH 10x, and NEAR v4.
 - Hardens OwnerAuth, Secrets Broker, Pearl spend accounting, IMD isolation, Agent Home PolicyEpoch, and 50 TLA+ models.

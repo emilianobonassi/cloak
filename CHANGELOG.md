@@ -4,16 +4,17 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
-## v0.11.2 (Mac Beta) — 2026-12-15
+## v0.11.2 (Stable + Beta) — 2026-12-15
 
-Cycle 5 Mac Beta (`origin/beta`) integrates 12 verified feature & hardening lanes atop `0.11.1` Stable alongside `origin/main` security, local-model, and official integration logo upgrades. Mac Stable remains `0.11.1 (1277)` and Windows/Linux published prereleases remain `windows-0.11.1` / `linux-0.11.1`.
+Synchronized Stable + Beta release (`origin/main` == `origin/beta`) integrating 12 verified Cycle 5 feature & hardening lanes atop `0.11.1` alongside `origin/main` security, local-model, official integration logo, Arkhai UX, and full-app `0.11.2` Screen QA upgrades. Published Windows and Linux prereleases remain `windows-0.11.1` / `linux-0.11.1` until their next build cut.
 
 ### Local AI, Logos & Cross-Platform Security (`origin/main` + `P0-1`–`P0-5`)
 - **DeepSeek-V4.1-Flash-1214 opt-in 64 GB+ local model (macOS, Windows & Linux):** Added SHA-256-pinned Unsloth Dynamic 3.0 1-bit `UD-IQ1_M` (250.4 GB, 5 shards) and `UD-IQ1_S` (233.0 GB, 5 shards) entries in `reference/models.json`, 64 GB+ RAM gating in macOS and Windows/Linux catalogs, and native `llama.cpp b12858` lazy `mmap` + CPU-pinned `per_layer_token_embd.weight` Engram streaming flags (`evaluationCandidate`, awaiting 64 GB+ hardware benchmark verification).
 - **Official integration logo pack & headless safety (macOS, Windows & Linux):** Replaced hand-drawn inline marks with bundled official brand assets across Cloud, Work, and Private rails (preserving the circle-framed Ethereum mark for `zkAPI` and excluding dev-only rail assets from production builds), added headless stderr exit in `Launch.stop` so automated checks never pop desktop modals, and fixed `cli_e2e` curated model count parity.
 - **Core security hardening (`P0-1`–`P0-5`):** Tightened `OwnerAuth` and Secrets Broker re-authentication, Windows Hello cancellation and locked-credential recovery, strict offline session enforcement across `lib.rs` and `Regents`/`Agent Home` `PolicyEpoch` checks, IMD isolation (`SM-B1`–`SM-B3`), and verified Techtree uplift download checks.
 
-### Cycle 5 Beta Feature & Hardening Lanes
+### Cycle 5 Feature, QA & Hardening Lanes
+- **Full-app `0.11.2` Screen QA & Arkhai UX polish (`1d09304f2`, `b0f5933af`):** Resolved all 7 P1 and P2 findings across Chat dark-mode composer pills, `CloudModelPickerRow` 7-day `New`/`Private` badges and serving chooser, `NetworkTrafficSigil` unavailable warning state, 320 px narrow layouts (`LlamaPane`, `LocalModelStudioSection`, `SettingsSubTabBar`), Darkbloom `isVisible` telemetry resume, compact `EmptyChat` CTA spacing, plain-English UI copy across macOS/Windows/Linux, isolated dedicated Arkhai Wallet custody, cross-platform Arkhai titles, responsive spinners, and bordered default registry styling.
 - **Darkbloom 10x Native Console (macOS + Rust MCP):** Added 4-tab native console (`Serve`, `Models`, `Activity`, `Hardware`) with demand-driven 1 Hz hardware telemetry, 24h median `by_chip` payout ranking, Autopilot enrollment/pinning with `MemoryGovernor` leases, 7d/30d Insights charts, Multi-Mac Fleet view, custom fan curves, verified zero-shell installer (`SLDQ2GJ6TL` leaf pin), and 6 local-only `cloak_darkbloom_*` MCP tools gated on `WriteDrafts` and owner-only `connection.json`.
 - **Bio, Molecule Labs & marimo Notebooks (macOS + shared Rust):** Upgraded Bio/Molecule funding & IP workflows, notebook hub templates and publish proposals, `requireTor` propagation through `LocalContextAPI`, expanded `cloak_bio_*` / `cloak_mol_*` / `cloak_notebook_*` MCP coverage, and 15 state-machine hardening fixes.
 - **Arkhai SCM 3B / 4A / 4B (macOS, Windows & Linux):** Completed Alkahest escrow supervision, hardware truth receipts, live orderbook comparison, funding plan checks, and 12 state-machine fixes with cross-OS `/break-ui` polish.

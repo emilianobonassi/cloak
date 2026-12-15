@@ -557,20 +557,55 @@ fn seal_v4_stream_frame(
     hex::encode([salt.as_slice(), &nonce, &ct].concat())
 }
 
+fn is_peer_close(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
 fn write_http_sse_chunked(tls: &mut StreamOwned<ServerConnection, TcpStream>, frames: &[String]) -> Vec<u8> {
-    write!(tls, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
     let mut raw_body = Vec::new();
+    let header = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    if let Err(err) = tls.write_all(header) {
+        if is_peer_close(&err) {
+            return raw_body;
+        }
+        panic!("write SSE response headers failed: {err}");
+    }
     for frame in frames {
         let bytes = frame.as_bytes();
         raw_body.extend_from_slice(bytes);
-        write!(tls, "{:x}\r\n", bytes.len()).unwrap();
-        tls.write_all(bytes).unwrap();
-        tls.write_all(b"\r\n").unwrap();
-        tls.flush().unwrap();
+        let chunk_head = format!("{:x}\r\n", bytes.len());
+        for part in [chunk_head.as_bytes(), bytes, b"\r\n"] {
+            if let Err(err) = tls.write_all(part) {
+                if is_peer_close(&err) {
+                    return raw_body;
+                }
+                panic!("write SSE chunk failed: {err}");
+            }
+        }
+        if let Err(err) = tls.flush() {
+            if is_peer_close(&err) {
+                return raw_body;
+            }
+            panic!("flush SSE chunk failed: {err}");
+        }
     }
-    tls.write_all(b"0\r\n\r\n").unwrap();
+    if let Err(err) = tls.write_all(b"0\r\n\r\n") {
+        if is_peer_close(&err) {
+            return raw_body;
+        }
+        panic!("write SSE terminator failed: {err}");
+    }
     tls.conn.send_close_notify();
-    tls.flush().unwrap();
+    if let Err(err) = tls.flush() {
+        if !is_peer_close(&err) {
+            panic!("flush SSE close_notify failed: {err}");
+        }
+    }
     raw_body
 }
 
