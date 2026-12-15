@@ -22,6 +22,7 @@ import {
 import { CopySnippet, Disclosure, Modal, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
+import { IntegrationLogo } from "../components/ProviderLogos";
 import { AlertBanner, CollapsiblePills, CopyButton, KvList, SectionCard, ShowMoreFooter, SubtlePanel, ToggleRow } from "../components/primitives";
 
 type GrantExpiryPreset = "24h" | "7d" | "30d" | "never" | "custom";
@@ -759,7 +760,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
       </SubtlePanel>
     );
   };
-  const tabBtn = (id: LocalWorkTab, label: string) => <button type="button" role="tab" data-testid={`cloak-tm-tab-${id}`} aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} className={`rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium cursor-pointer ${tab === id ? "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.14)]" : "text-sec hover:bg-hover hover:text-ink"}`}>{label}</button>;
+  const tabBtn = (id: LocalWorkTab, label: string) => <button type="button" role="tab" data-testid={`cloak-tm-tab-${id}`} aria-selected={tab === id} tabIndex={tab === id ? 0 : -1} onClick={() => setTab(id)} className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium cursor-pointer ${tab === id ? "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.14)]" : "text-sec hover:bg-hover hover:text-ink"}`}><IntegrationLogo id={id} className="h-3.5 w-3.5 shrink-0" /><span>{label}</span></button>;
   const subTabBtn = (id: TmSubTab, label: string, badgeCount = 0) => (
     <button key={id} type="button" role="tab" data-testid={`cloak-tm-subtab-${id}`} aria-selected={subTab === id} onClick={() => setSubTab(id)} className={`inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[12px] font-medium cursor-pointer transition-colors ${subTab === id ? "bg-cta text-cta-text shadow-[0_1px_2px_rgba(0,0,0,0.14)]" : "text-sec hover:bg-hover hover:text-ink"}`}>
       <span>{label}</span>{badgeCount > 0 && <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${subTab === id ? "bg-white/20 text-cta-text" : "bg-warn/20 text-warn"}`}>{formatCompactCount(badgeCount)}</span>}
@@ -812,7 +813,7 @@ export function LocalWorkView({ state, phase3Status, requestedTab, setTab, chatA
         const stale = Boolean(antscan && (!antscanAllowed || antscanErr || ageMins >= 10));
         return (
           <div className="space-y-4">
-            <SectionCard className="max-sm:px-[8px]" title="Antscan Network" subtitle={`Antseed provider & model index · Read-only on ${platformLabel(state.platform)}.`}
+            <SectionCard className="max-sm:px-[8px]" title="Antscan Network" icon={<IntegrationLogo id="antseed" className="h-4 w-4 shrink-0" />} subtitle={`Antseed provider & model index · Read-only on ${platformLabel(state.platform)}.`}
               badge={stale ? <span className="text-[12px] font-semibold text-warn [overflow-wrap:anywhere]">Last known</span> : undefined}
               actions={<Btn sm disabled={antscanBusy || !antscanAllowed} onClick={() => void loadAntscan()}><RefreshCw aria-hidden="true" className={`mr-1 inline h-3.5 w-3.5 ${antscanBusy ? "animate-spin" : ""}`} />Refresh</Btn>}>
               {!antscanAllowed && <AlertBanner tone="warn" title={state.offlineSessionEnforced ? "Offline Session is on" : "Cloud connections disabled"} actions={<Btn primary sm onClick={onOpenGeneral}>Open Settings…</Btn>}><p dir="auto">{state.offlineSessionEnforced ? "Turn off Offline Session to browse live Antscan offers." : <>Switch Allowed connections to <strong>Cloud allowed</strong> to browse live Antscan offers.</>}</p></AlertBanner>}

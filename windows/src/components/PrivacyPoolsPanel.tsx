@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Clock, Download, Loader2, Lock, Send, ShieldCheck, Wrench } from "lucide-react";
+import { AlertTriangle, ArrowDownLeft, ArrowUpRight, Clock, Download, Loader2, Lock, Send, Wrench } from "lucide-react";
 import { CopySnippet, StatusPill } from "./Controls";
+import { IntegrationLogo } from "./ProviderLogos";
 import { OutsideLink } from "./Feedback";
 import { AlertBanner, CopyButton, FormRow, MetricStrip, PaginatedList, PrivacyExitRiskAck, PrivacyHintsList, RefreshButton, SectionCard, SubtlePanel, TechnicalErrorBanner, useQuoteCountdown } from "./primitives";
 import { FreshRecipientButton } from "./WalletPrimitives";
@@ -142,7 +143,7 @@ export function PrivacyPoolsPanel({
 
   if (loading && !state) return <div role="status" className="flex items-center gap-2 py-8 text-[13px] text-sec"><Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /><span>Loading Privacy Pools v2 state…</span></div>;
   if (state && !state.supportedOnChain) return (
-    <SectionCard title="Privacy Pools v2 (0xbow)" subtitle="Available on Base, Ethereum, and Sepolia with per-transaction Tor circuit isolation and bulk-only ASP screening." className="p-5 space-y-4">
+    <SectionCard title="Privacy Pools v2 (0xbow)" icon={<IntegrationLogo id="privacyPools" className="h-4 w-4 shrink-0" />} subtitle="Available on Base, Ethereum, and Sepolia with per-transaction Tor circuit isolation and bulk-only ASP screening." className="p-5 space-y-4">
       <AlertBanner tone="info" title={`Not deployed on ${state.chainName ?? network}`}><p className="text-sec">Switch your active Cloak Private Funds network to Base or Ethereum to deposit, transfer, or withdraw with Privacy Pools v2.</p></AlertBanner>
       <div className="flex flex-wrap gap-2">{([["base", "Switch to Base", true], ["ethereum", "Switch to Ethereum", false], ["sepolia", "Switch to Sepolia", false]] as const).map(([n, l, p]) => <button key={n} type="button" className={p ? "cloak-btn-primary" : "cloak-btn-secondary"} onClick={() => onSwitchNetwork(n)}>{l}</button>)}</div>
     </SectionCard>
@@ -156,7 +157,7 @@ export function PrivacyPoolsPanel({
   return (
     <div className="space-y-4">
       <TechnicalErrorBanner error={errorMsg} />
-      <SectionCard title="Privacy Pools v2 (0xbow)" icon={<ShieldCheck aria-hidden="true" className="h-4 w-4" />} className="p-5 space-y-4"
+      <SectionCard title="Privacy Pools v2 (0xbow)" icon={<IntegrationLogo id="privacyPools" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
         badge={<StatusPill tone={state?.perTxTorIsolated && transportMode === "tor" ? "green" : "amber"} icon={<Lock aria-hidden="true" className="h-3 w-3" />}>{transportMode === "tor" ? "Private pool · Tor protected" : "Tor required for isolation"}</StatusPill>}
         subtitle={`${state?.chainName ?? network} · Private pool · Tor protected`}
         actions={<>

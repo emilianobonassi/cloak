@@ -192,8 +192,11 @@ struct BioMoleculeAirlockView: View {
     private var moleculeRoomColumn: some View {
         VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
-                Label("Molecule Lab Data Room", systemImage: "folder.badge.person.crop")
-                    .font(.headline).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 7) {
+                    BrandLogoView(asset: .molecule, size: 17)
+                    Text("Molecule Lab Data Room")
+                }
+                .font(.headline).accessibilityAddTraits(.isHeader)
             } trailing: {
                 if !labs.isEmpty {
                     Picker("Lab", selection: $store.selectedLabID) {

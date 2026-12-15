@@ -146,7 +146,8 @@ else
 fi
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/PlugIns" "$app/Contents/Resources/guest" \
-	"$app/Contents/Resources/tor" "$app/Contents/Resources/near" "$app/Contents/Resources/sender" "$app/Contents/Resources/worker"
+	"$app/Contents/Resources/tor" "$app/Contents/Resources/near" "$app/Contents/Resources/sender" "$app/Contents/Resources/worker" \
+	"$app/Contents/Resources/Logos"
 cp "$bin/RegentsCloak" "$bin/cloak" "$app/Contents/MacOS/"
 strip -x "$app/Contents/MacOS/RegentsCloak" "$app/Contents/MacOS/cloak"
 mkdir -p "$app/Contents/Helpers"
@@ -165,6 +166,7 @@ if [ -n "$dev" ]; then
 	ditto "$bin/Nanocode_Nanocode.bundle" "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
 	sign "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
 	cp app/.build/checkouts/nanocode-swift/LICENSE-APACHE app/.build/checkouts/nanocode-swift/LICENSE-MIT "$app/Contents/Resources/Nanocode-Licenses/"
+	cp app/Sources/RegentsCloak/Dev/Logos/*.png "$app/Contents/Resources/Logos/"
 	sign "$app/Contents/Helpers/cloak-workspace-agent"
 fi
 (cd handoff && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "../$app/Contents/MacOS/cloak-handoff" .)
@@ -173,6 +175,7 @@ ditto "$bin/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 # SwiftPM's run path is the binary's own folder; the framework is in Frameworks.
 install_name_tool -add_rpath @executable_path/../Frameworks "$app/Contents/MacOS/RegentsCloak"
 cp app/AppIcon.icns "$app/Contents/Resources/"
+cp app/Sources/RegentsCloak/Resources/Logos/*.png "$app/Contents/Resources/Logos/"
 if [ -f app/Assets.car ]; then
 	cp app/Assets.car "$app/Contents/Resources/"
 fi

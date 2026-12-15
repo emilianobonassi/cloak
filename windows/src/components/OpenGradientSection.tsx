@@ -6,6 +6,7 @@ import { errText, formatCount, formatDecimalString, formatInt, shortMiddle } fro
 import { useDirtyDrafts, useNotifiedAction } from "../lib/hooks";
 import { Disclosure, SegmentedControl, StatusPill } from "./Controls";
 import { OutsideLink } from "./Feedback";
+import { CloudProviderLogo } from "./ProviderLogos";
 import { AlertBanner, CopyButton, FilterableList, InlineSaveField, ItemRow, KvList, PaginatedList, ProviderApiKeyForm, RefreshButton, SectionCard, SubtlePanel, TechnicalErrorBanner, UncertainPaymentBanner } from "./primitives";
 import { OperatingWalletCard } from "./WalletPrimitives";
 
@@ -72,7 +73,7 @@ export function OpenGradientSection({ canReachCloud, termsAccepted, onOpenOvervi
     : status.authKind !== "none" || status.walletAddress ? ["green", "Connected"] : ["neutral", "Not connected"];
 
   return (
-    <SectionCard title="OpenGradient" className="p-5 space-y-3.5" subtitle="Use an OpenGradient account or API key, or pay per message in Base $OPG. Cloak verifies response signatures locally before showing answers." badge={<StatusPill tone={connBadge[0]}>{connBadge[1]}</StatusPill>}>
+    <SectionCard title="OpenGradient" icon={<CloudProviderLogo id="opengradient" className="h-4 w-4 shrink-0" />} className="p-5 space-y-3.5" subtitle="Use an OpenGradient account or API key, or pay per message in Base $OPG. Cloak verifies response signatures locally before showing answers." badge={<StatusPill tone={connBadge[0]}>{connBadge[1]}</StatusPill>}>
       <SegmentedControl<"private" | "verified" | "receipts"> ariaLabel="OpenGradient mode" value={tab} onChange={setTab} options={[
         { value: "private", label: "Account / Key" }, { value: "verified", label: "Pay per message ($OPG)" }, { value: "receipts", label: `Receipts (${formatInt(receipts.length)})` },
       ]} />

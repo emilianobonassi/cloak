@@ -65,9 +65,9 @@ const stopCopy = (stop: { title: string; remedy: string } | null, fallback: stri
 const InlineSaveRow = ({ value, onChange, placeholder, buttonLabel, onSubmit }: { value: string; onChange: (v: string) => void; placeholder: string; buttonLabel: string; onSubmit: () => void }) =>
   <InlineSaveField buttonLabel={buttonLabel} onSubmit={onSubmit}><input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className="cloak-input min-w-0 flex-1" /></InlineSaveField>;
 
-const ProviderCard = ({ title, rail, summary, status, advancedOpen, onToggleAdvanced, advancedContent, children }: { title: string; rail: ReactNode; summary: string; status: ReactNode; advancedOpen: boolean; onToggleAdvanced: () => void; advancedContent: ReactNode; children?: ReactNode }) => (
+const ProviderCard = ({ logoId, title, rail, summary, status, advancedOpen, onToggleAdvanced, advancedContent, children }: { logoId?: Exclude<CloudProviderTab, "wallets">; title: string; rail: ReactNode; summary: string; status: ReactNode; advancedOpen: boolean; onToggleAdvanced: () => void; advancedContent: ReactNode; children?: ReactNode }) => (
   <section className="cloak-card p-5 space-y-3.5">
-    <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0 flex-1"><h2 className="text-[15px] font-semibold tracking-tight break-words">{title}</h2><div className="text-[12px] text-muted break-words">{rail}</div></div>{status}</div>
+    <div className="flex flex-wrap items-start justify-between gap-2"><div className="flex min-w-0 flex-1 items-start gap-2.5">{logoId && <span className="mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-hairline bg-subtle text-ink"><CloudProviderLogo id={logoId} /></span>}<div className="min-w-0 flex-1"><h2 className="text-[15px] font-semibold tracking-tight break-words">{title}</h2><div className="text-[12px] text-muted break-words">{rail}</div></div></div>{status}</div>
     <p className="text-[12.5px] leading-relaxed text-sec">{summary}</p>{children}
     <Disclosure title="Advanced" open={advancedOpen} onToggle={onToggleAdvanced}>{advancedContent}</Disclosure>
   </section>
@@ -408,7 +408,7 @@ export function PrivateCloudView({
           )}
 
           {activeTab === "near" && (
-            <ProviderCard title="NEAR AI" rail="NEAR AI Cloud API key · verified private hardware" summary="Cloak verifies the model key before encrypting the complete request. It accepts only an authenticated reply."
+            <ProviderCard logoId="near" title="NEAR AI" rail="NEAR AI Cloud API key · verified private hardware" summary="Cloak verifies the model key before encrypting the complete request. It accepts only an authenticated reply."
               status={<div className="flex flex-wrap items-center gap-1.5">{keyStatus(creds?.hasNearKey)}{creds && !creds.nearSidecarAvailable && pill("amber", "Helper missing", { icon: <ShieldCheck aria-hidden="true" className="h-3 w-3" /> })}</div>}
               advancedOpen={Boolean(openAdv.near)} onToggleAdvanced={() => toggleAdv("near")}
               advancedContent={<div className="space-y-3">
@@ -436,7 +436,7 @@ export function PrivateCloudView({
           {activeTab === "phala" && (() => {
             const hasKey = Boolean(creds?.configuredProviders?.includes("phala")), model = state.chatModels.phala ?? PHALA_DEFAULT_MODEL, proof = phalaCheck?.proof ?? null;
             return (
-              <ProviderCard title="Phala" rail="Verified gateway · zero retention · API key" summary="Cloak checks Phala's gateway hardware before sending, and shows a reply only with Phala's signed receipt."
+              <ProviderCard logoId="phala" title="Phala" rail="Verified gateway · zero retention · API key" summary="Cloak checks Phala's gateway hardware before sending, and shows a reply only with Phala's signed receipt."
                 status={keyStatus(hasKey)} advancedOpen={Boolean(openAdv.phala)} onToggleAdvanced={() => toggleAdv("phala")}
                 advancedContent={<div className="space-y-3">{creds?.nearSidecarPath && <CopyablePathRow label="Helper" path={creds.nearSidecarPath} onAnnounce={onAnnounce} />}{proof ? <KvList className="space-y-0.5 text-[11.5px]" rows={[{ label: "App", value: shortMiddle(proof.appId, 10, 8), mono: true }, { label: "Commit", value: proof.repoCommit.slice(0, 7), mono: true }, { label: "Compose hash", value: shortMiddle(proof.composeSha256, 10, 6), mono: true }, { label: "Keyset digest", value: shortMiddle(proof.keysetDigest, 10, 6), mono: true }, { label: "Source", value: proof.repoUrl, mono: true }, { label: "Connection", value: [proof.tlsProtocol, proof.tlsKeyExchange].filter(Boolean).join(" · ") || "Verified", mono: true }]} /> : <p className="text-[12px] text-sec">Check Phala to inspect its verification details.</p>}</div>}>
                 <ProviderApiKeyForm id="phala-api-key-input" label="Phala API key" hasKey={hasKey} onSave={(k) => saveProviderKey("phala", k)} onClear={() => saveProviderKey("phala", null)} />
@@ -456,7 +456,7 @@ export function PrivateCloudView({
             const blocked = boundlessAct.busy || !tempoWallet || profile !== "privateCloud" || (fw.tokenTor && !torRunning);
             const tip = (action: string, okTip: string) => (!tempoWallet ? "Create a Tempo wallet first." : fw.tokenTor && !torRunning ? `Start Tor before ${action}.` : okTip);
             return (
-              <ProviderCard title="Boundless" rail="Tempo USDC.e · pay per prompt" summary="Pays per prompt in USDC.e on Tempo, with gas paid in USDC.e too. Cloak builds each payment on this PC and signs only those payments."
+              <ProviderCard logoId="boundless" title="Boundless" rail="Tempo USDC.e · pay per prompt" summary="Pays per prompt in USDC.e on Tempo, with gas paid in USDC.e too. Cloak builds each payment on this PC and signs only those payments."
                 status={creds && !creds.senderSidecarAvailable ? pill("amber", "Unavailable") : mutedNote(creds?.senderSidecarAvailable ? "Ready" : "Checking…")}
                 advancedOpen={Boolean(openAdv.boundless)} onToggleAdvanced={() => toggleAdv("boundless")}
                 advancedContent={<div className="space-y-3">{tokenTorToggle}<ToggleRow bordered title="Boundless attribution" description="Off by default. Tells Boundless your requests come from Cloak. Never sent to other providers, and always off under Local PC only and zkAPI only." disabled={profile !== "privateCloud"} checked={fw.boundlessAttribution} onChange={(boundlessAttribution) => void onUpdateRule({ boundlessAttribution })} /></div>}>
@@ -480,7 +480,7 @@ export function PrivateCloudView({
           })()}
 
           {activeTab === "venice" && (
-            <ProviderCard title="Venice" rail={state.venicePays === "key" ? "Venice account (DIEM / USD credits) · Private zero-retention" : "Base USDC prepaid · Private zero-retention"} summary="Contract-enforced zero data retention on Private models. Cloak does not verify Venice hardware quotes yet."
+            <ProviderCard logoId="venice" title="Venice" rail={state.venicePays === "key" ? "Venice account (DIEM / USD credits) · Private zero-retention" : "Base USDC prepaid · Private zero-retention"} summary="Contract-enforced zero data retention on Private models. Cloak does not verify Venice hardware quotes yet."
               status={<div className="flex flex-wrap items-center gap-1.5">{keyStatus(creds?.hasVeniceKey)}{fw.tokenTor && mutedNote(torRunning ? "via Tor" : "Tor required")}</div>}
               advancedOpen={Boolean(openAdv.venice)} onToggleAdvanced={() => toggleAdv("venice")}
               advancedContent={<div className="space-y-3">{tokenTorToggle}<ToggleRow bordered title="All tiers" description="Adds Anonymous models. The company that runs each one can read your messages and may keep them." disabled={profile !== "privateCloud"} checked={state.veniceAllTiers} onChange={(on) => void onSetVeniceAllTiers(on)} /></div>}>
@@ -512,7 +512,7 @@ export function PrivateCloudView({
               : activeTab === "chutes" ? (state.chutesE2eeEnabled ? "End-to-end encryption is required: Chutes chat stays blocked until encrypted sessions are supported. Cloak never falls back to standard HTTPS." : `Standard HTTPS only — picking an enclave model here does not add client-side encryption.${state.platform === "windows" ? " End-to-end encryption for Chutes is unavailable on Windows." : ""}`) : null;
             const rawRegions = engyRegionsDraft.split(",").map((s) => s.trim()).filter(Boolean), badRegions = rawRegions.filter((r) => !/^[a-z]{2}(-[a-z0-9]+)*$/i.test(r));
             return (
-              <ProviderCard title={displayName} rail={def?.baseUrl ? <span className="inline-flex flex-wrap items-center gap-1.5"><span className="font-mono-cloak text-[11.5px] break-all">{def.baseUrl}</span><CopyButton value={def.baseUrl} label="Copy" ariaLabel={`Copy ${def.displayName} base URL`} announceMsg={`Copied ${def.displayName} base URL`} onAnnounce={onAnnounce} size="xs" /></span> : ""} summary={COMPAT_SUMMARIES[activeTab]} status={<div className="flex items-center gap-2">{activeTab === "chutes" && state.chutesE2eeEnabled && pill("amber", "Blocked", { title: "Fail-closed HTTP 501 until live ML-KEM-768 negotiation is available." })}{keyStatus(hasKey)}<OutsideLink href={CLOUD_PROVIDER_URLS[activeTab]} label="Website" name={`Open ${displayName} website`} /></div>} advancedOpen={Boolean(openAdv[activeTab])} onToggleAdvanced={() => toggleAdv(activeTab)} advancedContent={
+              <ProviderCard logoId={activeTab} title={displayName} rail={def?.baseUrl ? <span className="inline-flex flex-wrap items-center gap-1.5"><span className="font-mono-cloak text-[11.5px] break-all">{def.baseUrl}</span><CopyButton value={def.baseUrl} label="Copy" ariaLabel={`Copy ${def.displayName} base URL`} announceMsg={`Copied ${def.displayName} base URL`} onAnnounce={onAnnounce} size="xs" /></span> : ""} summary={COMPAT_SUMMARIES[activeTab]} status={<div className="flex items-center gap-2">{activeTab === "chutes" && state.chutesE2eeEnabled && pill("amber", "Blocked", { title: "Blocked (HTTP 501) until live ML-KEM-768 negotiation is available." })}{keyStatus(hasKey)}<OutsideLink href={CLOUD_PROVIDER_URLS[activeTab]} label="Website" name={`Open ${displayName} website`} /></div>} advancedOpen={Boolean(openAdv[activeTab])} onToggleAdvanced={() => toggleAdv(activeTab)} advancedContent={
                 <div className="space-y-3">
                   {activeTab === "prime_inference" && <>
                     {boolRow("primeShowGatewayModels", "Show Prime Gateway models", "Shows third-party gateway models alongside Prime Hosted models (labeled separately).", state.primeShowGatewayModels ?? true)}
@@ -559,7 +559,7 @@ export function PrivateCloudView({
           {activeTab === "orbio" && <OrbioSection profile={profile} orbioTor={Boolean(state.orbioTor)} torRunning={torRunning} torBusy={torBusy} onToggleOrbioTor={(orbioTor) => patchSettings({ orbioTor })} onStartTor={() => toggleDaemon("tor")} onAnnounce={onAnnounce} />}
 
           {activeTab === "zkapi" && (
-            <ProviderCard title="Anon Inference (zkAPI)" rail="Ethereum Mainnet ETH · unlinkable proofs" summary={isLinux ? "Sealed VM and zkAPI Anon Inference are not available on Linux yet. Tor still works for Boundless, Venice, Surplus, and NEAR AI." : zkapiUnsupported ? "The Hyper-V Sealed VM isolates Tor-routed requests on this PC with no network card of its own. The encrypted zkAPI payment disk is currently macOS-only." : `Runs in a sealed virtual machine on this ${deviceNoun(state.platform)} with no network card of its own. All its traffic goes over Tor, and its payment disk is encrypted.`}
+            <ProviderCard logoId="zkapi" title="Anon Inference (zkAPI)" rail="Ethereum Mainnet ETH · unlinkable proofs" summary={isLinux ? "Sealed VM and zkAPI Anon Inference are not available on Linux yet. Tor still works for Boundless, Venice, Surplus, and NEAR AI." : zkapiUnsupported ? "The Hyper-V Sealed VM isolates Tor-routed requests on this PC with no network card of its own. The encrypted zkAPI payment disk is currently macOS-only." : `Runs in a sealed virtual machine on this ${deviceNoun(state.platform)} with no network card of its own. All its traffic goes over Tor, and its payment disk is encrypted.`}
               status={phase3Status?.zkapiReady || isLinux || zkapiUnsupported ? pill(phase3Status?.zkapiReady ? "green" : "amber", phase3Status?.zkapiReady ? "zkAPI Ready" : isLinux ? "Unavailable on Linux" : phase3Status?.vmState === "running" ? "VM running · macOS-only" : "macOS-only", { icon: phase3Status?.zkapiReady ? <ShieldCheck aria-hidden="true" className="h-3 w-3" /> : <Lock aria-hidden="true" className="h-3 w-3" /> }) : mutedNote("VM stopped")}
               advancedOpen={Boolean(openAdv.zkapi)} onToggleAdvanced={() => toggleAdv("zkapi")}
               advancedContent={<div className="space-y-3">

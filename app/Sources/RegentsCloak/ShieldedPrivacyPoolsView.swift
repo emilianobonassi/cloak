@@ -539,7 +539,10 @@ struct ShieldedPrivacyPoolsTabView: View {
             ShieldedWalletOfflineNote(wallet: wallet).font(.caption).foregroundStyle(.secondary)
             if let p = wallet.problem, p.place == .privacyPools { ShieldedWalletProblemText(message: p.message) }
         } header: {
-            Text("Privacy Pools v2 · \(wallet.network.title)")
+            HStack(spacing: 6) {
+                BrandLogoView(asset: .privacyPools, size: 14)
+                Text("Privacy Pools v2 · \(wallet.network.title)")
+            }
         } footer: {
             Text("Bulk association-set sync only — Cloak never queries individual deposit labels. Each sync, quote, and broadcast uses its own Tor circuit.")
         }

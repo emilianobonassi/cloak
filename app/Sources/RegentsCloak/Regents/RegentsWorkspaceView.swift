@@ -153,7 +153,17 @@ struct RegentsWorkspaceView: View {
         let focusTag = pinnedSection ? "pinned:\(entry.kind)" : entry.kind
         let axID = pinnedSection ? "cloak.regents.pinned.\(entry.kind)" : "cloak.regents.product.\(entry.kind)"
         return Button { session.slug = entry.kind } label: {
-            Label(entry.title, systemImage: entry.icon).frame(maxWidth: .infinity, alignment: .leading)
+            Group {
+                if entry.kind == "techtree" {
+                    HStack(spacing: 7) {
+                        BrandLogoView(asset: .techtree, size: 15)
+                        Text(entry.title)
+                    }
+                } else {
+                    Label(entry.title, systemImage: entry.icon)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 10).padding(.vertical, 7).contentShape(Rectangle())
                 .foregroundStyle(active ? Color.accentColor : .primary)
                 .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
@@ -169,7 +179,8 @@ struct RegentsWorkspaceView: View {
     }
 
     @ViewBuilder private func content(_ product: RegentsItem) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: .center, spacing: 8) {
+            if product.kind == "techtree" { BrandLogoView(asset: .techtree, size: 24) }
             Text(product.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 8)
             TMFlowLayout(spacing: 8) {

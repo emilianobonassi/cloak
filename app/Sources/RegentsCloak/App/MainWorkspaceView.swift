@@ -41,6 +41,13 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .pearl: ("sparkles.rectangle.stack", "cloak.localWork.tab.pearl")
         }
     }
+    var logoAsset: BrandLogoAsset? {
+        switch self {
+        case .overview: nil; case .darkbloom: .darkbloom; case .antseed: .antseed; case .malibu: .malibu
+        case .taskmarket: .taskmarket; case .poidh: .poidh; case .imd: .imd; case .arkhai: .arkhai
+        case .bio: .bio; case .yukon: .yukon; case .pearl: .pearl
+        }
+    }
     var category: LocalWorkCategory {
         switch self {
         case .overview, .darkbloom, .antseed, .malibu, .pearl: .earnCompute

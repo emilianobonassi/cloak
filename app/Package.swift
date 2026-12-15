@@ -56,7 +56,9 @@ let package = Package(
                 "CloakFFI", "CloakControl", "CloakSupervisor", "CloakChat", "CloakDarkbloom", "CloakAntseed", "CloakDoor",
                 .product(name: "FluidAudio", package: "FluidAudio"),
                 .product(name: "Sparkle", package: "Sparkle"),
-            ]),
+            ],
+            exclude: ["Dev/Logos"],
+            resources: [.copy("Resources/Logos")]),
         .executableTarget(
             name: "CloakWidgets",
             dependencies: ["CloakWidgetBridge"]),

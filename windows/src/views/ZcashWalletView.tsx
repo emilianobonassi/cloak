@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { ArrowDownLeft, ArrowUpRight, Droplet, Eye, EyeOff, KeyRound, Send, Trash2 } from "lucide-react";
 import { Disclosure, ExternalBrowserConfirmModal, Modal, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
+import { IntegrationLogo } from "../components/ProviderLogos";
 import { AlertBanner, ConfirmActionBar, CopyButton, ExpandableText, FormRow, PaginatedList, ProgressBar, QrCodeSvg, RefreshButton, SectionCard, TechnicalErrorBanner } from "../components/primitives";
 import { ForgetWalletModal, SeedBackupBlock, TransportStatusBanners, WalletEmptyOrLockedCard } from "../components/WalletPrimitives";
 import { formatInt, shortMiddle } from "../lib/format";
@@ -165,7 +166,7 @@ export function ZcashWalletView({ onOpenPrivateCloud, onStartTor, onOpenGeneral,
   return (
     <div className="space-y-4 min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-hairline bg-subtle px-4 py-3 min-w-0">
-        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full"><StatusPill tone="amber">Zcash Testnet Beta</StatusPill><StatusPill tone={tBadge.tone}>{tBadge.label}</StatusPill><span className={`inline-flex items-center gap-1 text-xs ${status.secretBacking.isOsManaged ? "text-sec" : "text-warn font-medium"}`} title={status.secretBacking.description}><KeyRound aria-hidden="true" className="h-3 w-3 shrink-0" />{status.secretBacking.label}</span></div>
+        <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full"><IntegrationLogo id="zcash" className="h-4 w-4 shrink-0" /><StatusPill tone="amber">Zcash Testnet Beta</StatusPill><StatusPill tone={tBadge.tone}>{tBadge.label}</StatusPill><span className={`inline-flex items-center gap-1 text-xs ${status.secretBacking.isOsManaged ? "text-sec" : "text-warn font-medium"}`} title={status.secretBacking.description}><KeyRound aria-hidden="true" className="h-3 w-3 shrink-0" />{status.secretBacking.label}</span></div>
         <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
           <button type="button" disabled={txLocked} title={status.endpoint} className="cloak-btn-secondary inline-flex items-center gap-1 max-w-full sm:max-w-[280px] min-w-0 text-xs" onClick={() => { setEndpointDraft(status.endpoint); openModal("endpoint"); }}><span className="shrink-0">Server:</span><Ltr className="min-w-0 flex-1 truncate">{formatEndpointLabel(status.endpoint)}</Ltr></button>
           {status.isOpen && <button type="button" disabled={txLocked || op.isBusy("sync")} className="cloak-btn-secondary text-xs" onClick={() => runStatus("lock", () => zcashRpc<ZcashStatusDto>("lock"), () => { setRevealedSeed(null); clearSensitiveClipboard(); })}>Lock</button>}

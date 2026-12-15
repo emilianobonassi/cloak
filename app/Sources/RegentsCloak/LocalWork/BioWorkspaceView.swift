@@ -92,7 +92,11 @@ struct BioWorkspaceView: View {
         let gateReason = activeSnap?.networkGate.reason.map { ScienceUI.nonEmpty($0, "") } ?? ""
         return VStack(alignment: .leading, spacing: 8) {
             TMFlowLayout(spacing: 8) {
-                Text("Bio & Molecule").font(.headline).accessibilityAddTraits(.isHeader)
+                HStack(spacing: 6) {
+                    BrandLogoView(asset: .bio, size: 18)
+                    BrandLogoView(asset: .molecule, size: 18)
+                    Text("Bio & Molecule").font(.headline).accessibilityAddTraits(.isHeader)
+                }
                 StatusPill("Literature & Conformation Only", .ready, symbol: "book.closed")
                     .help("Literature & Conformational Science Only — binder design, sequence optimization, wet-lab protocols, and pathogen engineering are permanently blocked.")
                 StatusPill(

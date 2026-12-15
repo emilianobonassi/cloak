@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { KeyRound, Play, ShieldCheck, Sparkles, Wallet } from "lucide-react";
+import { KeyRound, Play, ShieldCheck, Wallet } from "lucide-react";
 import {
   formatMicroUsd, parseUsdToMicro, type AppStateSnapshot, type ProviderCredentialsStatusDto,
   type SurplusPermit2Status, type SurplusPrivacyLevel, type SurplusProviderCatalog,
@@ -11,6 +11,7 @@ import { useDirtyDrafts, useKeyedAsync } from "../lib/hooks";
 import { Disclosure, SegmentedControl, StatusPill } from "./Controls";
 import { AlertBanner, CopyButton, FormRow, InlineSaveField, ProviderApiKeyForm, RefreshButton, SectionCard, StatusNote, SubtlePanel, ToggleRow, UncertainPaymentBanner } from "./primitives";
 import { OperatingWalletCard } from "./WalletPrimitives";
+import { CloudProviderLogo } from "./ProviderLogos";
 
 const PRIVACY_LEVELS: Array<{ value: SurplusPrivacyLevel; label: string }> = [{ value: "none", label: "Default" }, { value: "seller_private", label: "Seller Private" }, { value: "zero_retention", label: "Zero Retention" }, { value: "confidential", label: "Confidential" }];
 const ROUTE_OBJECTIVES: Array<{ value: SurplusRouteObjective; label: string }> = [{ value: "price", label: "Cheapest" }, { value: "latency", label: "Fastest" }, { value: "reliability", label: "Reliable" }, { value: "cache", label: "Cache" }];
@@ -40,7 +41,7 @@ export function SurplusProviderSection({
   const probeReportText = probeResult ? [probeResult.summary, probeResult.receipt?.requestId ? `Request: ${probeResult.receipt.requestId}` : null, probeResult.receipt?.discountPct != null ? `Discount: ${Math.round(probeResult.receipt.discountPct)}%` : null, probeResult.receipt?.paymentScheme ? `Scheme: ${probeResult.receipt.paymentScheme}` : null].filter(Boolean).join(" · ") : "";
 
   return (
-    <SectionCard headingId="surplus-provider-heading" title="Surplus Intelligence" icon={<Sparkles aria-hidden="true" className="h-4 w-4 text-info" />} className="p-5 space-y-4"
+    <SectionCard headingId="surplus-provider-heading" title="Surplus Intelligence" icon={<CloudProviderLogo id="surplus" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
       badge={<StatusPill tone={hasKey || surplusWallet ? "green" : "neutral"}>{surplusWallet ? "Isolated Base Wallet" : hasKey ? "API Key Saved" : "Not configured"}</StatusPill>}
       subtitle="Pay per message with Base USDC or a Surplus API key across 500+ no-logging models. Uses an isolated Base wallet separate from Venice."
       actions={<button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" disabled={!canProbe} title={!hasKey && !surplusWallet ? "Create a Surplus Base wallet or save a Surplus API key first." : uncertain ? "Clear the uncertain payment alert first." : undefined} onClick={() => void act.run("probe", async () => { setProbeResult(null); const r = await cloakIpc.probeSurplusRoute(state.chatModels.surplus || SURPLUS_DEFAULT_MODEL); setProbeResult(r); onAnnounce(r.summary); })}><Play aria-hidden="true" className="h-3.5 w-3.5" />{act.isBusy("probe") ? "Testing route…" : "Test Route ($0.05 cap)"}</button>}>

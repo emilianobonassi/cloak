@@ -194,8 +194,8 @@ struct ShieldedWalletView: View {
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
-                    walletButton(.evm, symbol: "lock.shield.fill", detail: "RAILGUN and Privacy Pools v2")
-                    walletButton(.zcash, symbol: "shield.lefthalf.filled", detail: "Shielded ZEC on the Zcash testnet")
+                    walletButton(.evm, detail: "RAILGUN and Privacy Pools v2")
+                    walletButton(.zcash, detail: "Shielded ZEC on the Zcash testnet")
                 }
             }
             .frame(maxWidth: 640, alignment: .leading)
@@ -203,13 +203,13 @@ struct ShieldedWalletView: View {
         }
     }
 
-    private func walletButton(_ destination: PrivateFundsRail, symbol: String, detail: String) -> some View {
+    private func walletButton(_ destination: PrivateFundsRail, detail: String) -> some View {
         Button {
             rail = destination
         } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: symbol).foregroundStyle(.tint)
+                    PrivateRailIcon(rail: destination, size: 22, paired: true)
                     Spacer()
                     Image(systemName: "chevron.forward").foregroundStyle(.secondary)
                 }
@@ -231,6 +231,33 @@ struct ShieldedWalletView: View {
     #endif
 }
 
+private struct PrivateRailIcon: View {
+    let rail: PrivateFundsRail; var size: CGFloat = 18; var paired = false
+    private var asset: BrandLogoAsset? {
+        switch rail {
+        case .overview: nil
+        case .evm: .railgun
+        case .zcash: .zcash
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        case .aztec: .aztec
+        #endif
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        case .tacit: .tacit
+        case .seal: .seal
+        #endif
+        }
+    }
+    var body: some View {
+        if rail == .evm && paired {
+            HStack(spacing: 6) { BrandLogoView(asset: .railgun, size: size); BrandLogoView(asset: .privacyPools, size: size) }
+        } else if let asset {
+            BrandLogoView(asset: asset, size: size)
+        } else {
+            Image(systemName: "square.grid.2x2").font(.system(size: size * 0.85, weight: .semibold)).frame(width: size, height: size)
+        }
+    }
+}
+
 #if CLOAK_DEV_PRIVATE_FUNDS
 private struct PrivateFundsSidebar: View {
     @Binding var selection: PrivateFundsRail
@@ -239,32 +266,32 @@ private struct PrivateFundsSidebar: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 3) {
-                sidebarButton(.overview, symbol: "square.grid.2x2")
+                sidebarButton(.overview)
                 Text("Private Rails")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
                     .padding(.leading, 10)
                     .padding(.top, 12)
-                sidebarButton(.evm, symbol: "lock.shield.fill")
-                sidebarButton(.zcash, symbol: "shield.lefthalf.filled")
+                sidebarButton(.evm)
+                sidebarButton(.zcash)
                 #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                sidebarButton(.aztec, symbol: "eye.slash.circle")
+                sidebarButton(.aztec)
                 #endif
-                sidebarButton(.tacit, symbol: "sparkles.rectangle.stack")
-                sidebarButton(.seal, symbol: "seal.fill")
+                sidebarButton(.tacit)
+                sidebarButton(.seal)
             }
             .padding(10)
         }
     }
 
-    private func sidebarButton(_ item: PrivateFundsRail, symbol: String) -> some View {
+    private func sidebarButton(_ item: PrivateFundsRail) -> some View {
         let active = selection == item
         let pinned = item != .overview && settings.isSphereAppPinned("private.\(item.adapterID ?? "overview")")
         return Button {
             selection = item
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: symbol)
+                PrivateRailIcon(rail: item, size: 15, paired: false)
                     .frame(width: 16)
                 Text(item.rawValue)
                     .lineLimit(1)
@@ -294,7 +321,6 @@ private struct PrivateFundsSidebar: View {
 
 private struct PrivateRailCatalogItem: Identifiable {
     let rail: PrivateFundsRail
-    let symbol: String
     let badge: String
     let badgeColor: Color
     let subtitle: String
@@ -317,7 +343,6 @@ private struct PrivateFundsOverviewView: View {
         var items: [PrivateRailCatalogItem] = [
             PrivateRailCatalogItem(
                 rail: .evm,
-                symbol: "lock.shield.fill",
                 badge: "Over Tor",
                 badgeColor: .green,
                 subtitle: "RAILGUN + Privacy Pools v2 over Tor (Ethereum, Base, Arbitrum, Polygon).",
@@ -325,7 +350,6 @@ private struct PrivateFundsOverviewView: View {
             ),
             PrivateRailCatalogItem(
                 rail: .zcash,
-                symbol: "shield.lefthalf.filled",
                 badge: "Isolated Vault",
                 badgeColor: .blue,
                 subtitle: "Shielded-only Zcash (Orchard) with isolated 24-word ZIP-32 vault over Tor.",
@@ -333,7 +357,6 @@ private struct PrivateFundsOverviewView: View {
             ),
             PrivateRailCatalogItem(
                 rail: .tacit,
-                symbol: "sparkles.rectangle.stack",
                 badge: "Dev Preview · Offline",
                 badgeColor: .orange,
                 subtitle: "Tacit V2 STARFISH dual-leg archive verifier, Swarm prover, and ERC-8810 PQ.",
@@ -341,7 +364,6 @@ private struct PrivateFundsOverviewView: View {
             ),
             PrivateRailCatalogItem(
                 rail: .seal,
-                symbol: "seal.fill",
                 badge: "Sepolia Preview · Tor",
                 badgeColor: .indigo,
                 subtitle: "Post-quantum hash-based SNARK pool (zero ASPs / viewing keys), Aave V3 earn, reclaimable/final sends, and RFQ quotes.",
@@ -352,7 +374,6 @@ private struct PrivateFundsOverviewView: View {
         items.append(
             PrivateRailCatalogItem(
                 rail: .aztec,
-                symbol: "eye.slash.circle",
                 badge: "Dev Alpha · Tor",
                 badgeColor: .purple,
                 subtitle: "Sandboxed Aztec v6 private notes, BN254 UltraHonk, and single-use receive requests over Tor.",
@@ -426,10 +447,7 @@ private struct PrivateRailCatalogCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: item.symbol)
-                    .font(.title3)
-                    .foregroundStyle(.tint)
-                    .frame(width: 24)
+                PrivateRailIcon(rail: item.rail, size: 22, paired: true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.rail.rawValue)
                         .font(.headline)

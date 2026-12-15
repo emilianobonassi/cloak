@@ -13,6 +13,7 @@ import {
 } from "../lib/yukon";
 import type { AppStateSnapshot, Phase3RuntimeStatusDto } from "../types/cloak";
 import { ChoicePills, Disclosure, ExternalBrowserConfirmModal, StatusPill } from "../components/Controls";
+import { IntegrationLogo } from "../components/ProviderLogos";
 import { AlertBanner, CopyButton, InlineConfirmButton, ProgressBar, RefreshButton, SectionCard, SubtlePanel } from "../components/primitives";
 
 type SubTab = "challenges" | "runs" | "submissions" | "settings";
@@ -224,7 +225,7 @@ export function YukonView({ state, phase3Status, chatAvailable, onOpenGeneral, o
 
   return (
     <div className="space-y-4">
-      <SectionCard title="Yukon Research" subtitle="Browse public benchmarks, check files for secrets before sharing, and track local experiments. Read-only."
+      <SectionCard title="Yukon Research" icon={<IntegrationLogo id="yukon" className="h-4 w-4 shrink-0" />} subtitle="Browse public benchmarks, check files for secrets before sharing, and track local experiments. Read-only."
         badge={online ? <StatusPill tone="blue">{viaTor ? "Tor" : "Direct"}</StatusPill> : undefined}
         actions={<ChoicePills ariaLabel="Yukon sections" value={subTab} onChange={setSubTab} options={SUB_TABS} className="flex flex-wrap gap-1 rounded-[8px] border border-hairline bg-subtle p-1" />}>
         {blockedReason && <AlertBanner tone="warn" actions={<button type="button" className="cloak-btn-secondary text-[12px]" onClick={onOpenGeneral}>Open Settings</button>}>{blockedReason}</AlertBanner>}

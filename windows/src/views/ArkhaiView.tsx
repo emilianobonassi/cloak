@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Settings } from "lucide-react";
 import { ChoicePills, StatusPill } from "../components/Controls";
+import { IntegrationLogo } from "../components/ProviderLogos";
 import { AlertBanner, InlineConfirmButton, SectionCard, SubtlePanel } from "../components/primitives";
 import { useCopyText, useQuoteCountdown } from "../lib/hooks";
 import { brief, cents, compare, gpus, initialDraft, quoteFormat, readDraft, requestIssue, tabs, usd, validHours, type Draft, type Quote } from "../lib/arkhai";
@@ -79,6 +80,7 @@ function Planner({ state, storageKey, chatAvailable, openChat, onAnnounce }: Pro
     <div className="min-w-0 space-y-3 text-[13px] [overflow-wrap:anywhere]">
       <div className={ROW}>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <IntegrationLogo id="arkhai" className="h-4 w-4 shrink-0" />
           <h2 className="text-[15px] font-semibold">Arkhai SCM</h2>
           <StatusPill tone="neutral">Local draft</StatusPill>
           <span className="text-sec">{SECURITY_PROFILE_META[state.securityProfile].title}{state.offlineSessionEnforced && " · Offline"}</span>

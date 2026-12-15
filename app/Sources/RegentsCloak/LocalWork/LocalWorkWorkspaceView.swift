@@ -381,8 +381,11 @@ private struct LocalWorkSidebar: View {
         let active = selection == tab
         return Button { selection = tab } label: {
             HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .frame(width: iconWidth)
+                if let asset = tab.logoAsset {
+                    BrandLogoView(asset: asset, size: 15).frame(width: iconWidth)
+                } else {
+                    Image(systemName: symbol).frame(width: iconWidth)
+                }
                 Text(verbatim: tab.rawValue)
                     .lineLimit(1)
                     .help(tab.rawValue)
@@ -453,6 +456,7 @@ private struct LocalWorkHeaderBar: View {
                             Label("Overview", systemImage: "chevron.backward").font(.callout.weight(.medium)).padding(.horizontal, 8).padding(.vertical, 4)
                         }
                         .buttonStyle(.tactile(cornerRadius: 6)).fixedSize().help("Return to Work Overview (⌘[)")
+                        if let asset = selection.logoAsset { BrandLogoView(asset: asset, size: 18) }
                         Text(selection.rawValue).font(.headline).lineLimit(1).help(selection.rawValue)
                     } else {
                         Text("Work Overview").font(.headline).lineLimit(1).help("Work Overview")
@@ -596,11 +600,17 @@ private struct WorkIntegrationCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: tab.button.symbol)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(isLive ? Color.green : Color.accentColor)
-                    .frame(width: iconBoxSize, height: iconBoxSize)
-                    .background((isLive ? Color.green : Color.accentColor).opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Group {
+                    if let asset = tab.logoAsset {
+                        BrandLogoView(asset: asset, size: 22)
+                    } else {
+                        Image(systemName: tab.button.symbol)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(isLive ? Color.green : Color.accentColor)
+                    }
+                }
+                .frame(width: iconBoxSize, height: iconBoxSize)
+                .background((isLive ? Color.green : Color.primary).opacity(isLive ? 0.14 : 0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: tab.rawValue).font(.headline).lineLimit(1).help(tab.rawValue)
                     Text(verbatim: tab.category.rawValue).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(tab.category.rawValue)

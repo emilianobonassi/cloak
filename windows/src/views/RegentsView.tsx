@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, Crown, KeyRound, Layers, LineChart, Link2, MessageSquare, Network, ShieldCheck, Smartphone, Sparkles, Users } from "lucide-react";
 import { ExternalBrowserConfirmModal, Modal } from "../components/Controls";
 import { RegentsCrown } from "../components/BrandMark";
+import { IntegrationLogo } from "../components/ProviderLogos";
 import { errText, formatDateTime } from "../lib/format";
 import { useCopyText, useGuardedAsync } from "../lib/hooks";
 import { cloakIpc, plural } from "../lib/ipc";
@@ -134,7 +135,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
     if (!product) return null;
     const Icon = icons[id];
     return <button type="button" key={id} className={listRow} onClick={() => show(id, resume)}>
-      <span className="shrink-0 rounded-lg bg-info-bg text-info p-2.5">{Icon ? <Icon aria-hidden="true" size={18} /> : <RegentsCrown />}</span>
+      <span className="shrink-0 rounded-lg bg-info-bg text-info p-2.5">{id === "techtree" ? <IntegrationLogo id="techtree" className="h-[18px] w-[18px]" /> : Icon ? <Icon aria-hidden="true" size={18} /> : <RegentsCrown />}</span>
       <span className="flex-1 min-w-0"><strong className="block font-semibold" dir="auto">{label}</strong>
         <span className="block text-sec text-[12.5px]">{resume ? product.title : product.detail}</span></span>
       <ChevronRight size={16} className="shrink-0 text-sec rtl:rotate-180" aria-hidden="true" />
@@ -158,7 +159,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
               {groups[kind] && <div className="px-3 pt-4 pb-1 text-[11px] font-medium uppercase tracking-wider text-sec">{groups[kind]}</div>}
               <button type="button" role="tab" aria-selected={active} tabIndex={active ? 0 : -1} data-testid={`cloak.regents.product.${kind}`} onClick={() => show(kind)}
                 className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 cursor-pointer ${active ? "bg-info-bg text-info font-semibold" : "hover:bg-hover"}`}>
-                {Icon ? <Icon aria-hidden="true" size={15} className="shrink-0" /> : <RegentsCrown className="w-[15px] shrink-0" />}<span className="truncate">{name}</span>
+                {kind === "techtree" ? <IntegrationLogo id="techtree" className="h-[15px] w-[15px] shrink-0" /> : Icon ? <Icon aria-hidden="true" size={15} className="shrink-0" /> : <RegentsCrown className="w-[15px] shrink-0" />}<span className="truncate">{name}</span>
               </button>
             </Fragment>;
           })}
@@ -168,7 +169,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
       <section role="tabpanel" aria-label={title} className="min-w-0 p-5 sm:p-7 space-y-5 [overflow-wrap:anywhere]">
         <header className={row + " justify-between"}>
           <div className="min-w-0 flex-auto">
-            <h2 className="text-[22px] font-semibold tracking-tight">{title}</h2>
+            <h2 className="flex items-center gap-2 text-[22px] font-semibold tracking-tight">{slug === "techtree" && <IntegrationLogo id="techtree" className="h-6 w-6 shrink-0" />}<span>{title}</span></h2>
             <p className="text-sec">{current.detail}</p>
           </div>
           {(slug === "today" || slug === "siwa") && <button type="button" data-testid={actionId("pair")} className="cloak-btn-primary inline-flex items-center gap-2" aria-haspopup="dialog" onClick={() => onOpenAgents(slug === "siwa" ? selected?.input : undefined)}>

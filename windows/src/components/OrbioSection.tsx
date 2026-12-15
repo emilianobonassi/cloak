@@ -9,6 +9,7 @@ import { errText, formatInt } from "../lib/format";
 import { useKeyedAsync } from "../lib/hooks";
 import { ConfirmModal, Modal, SegmentedControl, StatusPill } from "./Controls";
 import { OutsideLink } from "./Feedback";
+import { CloudProviderLogo } from "./ProviderLogos";
 import { AlertBanner, FilterableList, ItemRow, KvList, PaginatedList, RefreshButton, SectionCard, StatusNote, SubtlePanel, TechDetailsDisclosure, TechnicalErrorBanner, ToggleRow } from "./primitives";
 import { InlineTorBanner } from "./NetworkTrafficSigil";
 
@@ -124,7 +125,7 @@ export function OrbioSection({ profile, orbioTor = false, torRunning = false, to
   const helperTip = torBlocked ? "Start Tor or disable Orbio Tor routing first." : !suite?.incognitoWorkerReady ? "Orbio offline verification helper is missing." : undefined;
 
   return (
-    <SectionCard title="Orbio" className="p-5 space-y-4" subtitle="Encrypted private text, standard cloud models, hosted tools, and managed servers through your Orbio account."
+    <SectionCard title="Orbio" icon={<CloudProviderLogo id="orbio" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4" subtitle="Encrypted private text, standard cloud models, hosted tools, and managed servers through your Orbio account."
       badge={<StatusPill tone={connected ? "green" : (uncertain || revoked) ? "amber" : "neutral"}>{connected ? "Connected" : revoked ? "Revoked" : uncertain ? "Reconnect Needed" : "Not Connected"}</StatusPill>}
       actions={<OutsideLink href="https://www.orbio.so" label="Open Orbio" />}>
       {(uncertain || revoked) && (

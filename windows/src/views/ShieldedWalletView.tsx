@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { ChoicePills, Disclosure, Modal, SegmentedControl, StatusPill } from "../components/Controls";
 import { OutsideLink } from "../components/Feedback";
+import { IntegrationLogo } from "../components/ProviderLogos";
 import { AlertBanner, ConfirmActionBar, CopyButton, FormRow, ItemRow, PaginatedList, RefreshButton, SectionCard, SeedPhraseGrid, SubtlePanel, TechnicalErrorBanner } from "../components/primitives";
 import { ForgetWalletModal, SeedBackupBlock, TransportStatusBanners, WalletEmptyOrLockedCard } from "../components/WalletPrimitives";
 import { AnonFundsTermsGateCard, AnonFundsTermsModal } from "../components/TermsGate";
@@ -125,7 +126,23 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
         </div>
         <SegmentedControl ariaLabel="Private Funds rail" value={rail} onChange={onSelectRail} options={RAIL_OPTIONS} />
       </header>
-      {rail === null && <p className="text-sm text-sec"><span dir="auto">Choose a wallet to view its status.</span></p>}
+      {rail === null && (
+        <div className="space-y-3">
+          <p className="text-sm text-sec"><span dir="auto">Choose a wallet to view its status.</span></p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <button type="button" onClick={() => onSelectRail("evm")} className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover">
+              <div className="flex items-center gap-2"><IntegrationLogo id="railgun" className="h-5 w-5 shrink-0" /><IntegrationLogo id="privacyPools" className="h-5 w-5 shrink-0" /></div>
+              <span className="text-[14px] font-semibold">EVM Shielded</span>
+              <span className="text-[12px] text-sec">RAILGUN and Privacy Pools v2 over Tor</span>
+            </button>
+            <button type="button" onClick={() => onSelectRail("zcash")} className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover">
+              <IntegrationLogo id="zcash" className="h-5 w-5 shrink-0" />
+              <span className="text-[14px] font-semibold">Zcash (ZEC)</span>
+              <span className="text-[12px] text-sec">Shielded ZEC on the Zcash testnet</span>
+            </button>
+          </div>
+        </div>
+      )}
       {rail === "evm" && <EvmWalletView {...wallet} />}
       {rail === "zcash" && (
         <Suspense fallback={<p role="status">Loading Zcash Private Funds…</p>}>

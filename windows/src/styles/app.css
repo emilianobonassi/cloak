@@ -168,3 +168,13 @@ html[data-window="commandwheel"], html[data-window="commandwheel"] body, html[da
 .cloak-wheel-fg-strong { color: var(--text-primary); opacity: 1; }
 .cloak-wheel-fg-selected { color: var(--cta-text); opacity: 1; }
 .cloak-wheel-fg-disabled { color: var(--text-muted); opacity: 0.48; }
+.cloak-logo-dark { display: none; }
+:root[data-theme="dark"] .cloak-logo-mono { filter: invert(1); }
+:root[data-theme="dark"] .cloak-logo-light { display: none; }
+:root[data-theme="dark"] .cloak-logo-dark { display: inline-block; }
+.bg-cta .cloak-logo-mono { filter: invert(1); }
+:root[data-theme="dark"] .bg-cta .cloak-logo-mono { filter: none; }
+.bg-cta .cloak-logo-light { display: none; }
+.bg-cta .cloak-logo-dark { display: inline-block; }
+:root[data-theme="dark"] .bg-cta .cloak-logo-light { display: inline-block; }
+:root[data-theme="dark"] .bg-cta .cloak-logo-dark { display: none; }
