@@ -69,7 +69,18 @@ extension AppDelegate {
                         let reqPayload: [String: Any] = ["model": ext.modelID, "messages": [["role": "user", "content": text]], "stream": false]
                         let reqBody = try JSONSerialization.data(withJSONObject: reqPayload, options: [.withoutEscapingSlashes])
                         let kind = DiscoveredLocalModel.ServerKind(rawValue: ext.serverName)
-                        let responseData = try await LocalServerDiscovery.complete(baseURL: ext.baseURL, modelID: ext.modelID, body: reqBody, serverKind: kind, onPartial: onPartial)
+                        let bearerToken = await Self.resolveExternalBearerToken(
+                            for: kind,
+                            baseURL: ext.baseURL
+                        )
+                        let responseData = try await LocalServerDiscovery.complete(
+                            baseURL: ext.baseURL,
+                            modelID: ext.modelID,
+                            body: reqBody,
+                            bearerToken: bearerToken,
+                            serverKind: kind,
+                            onPartial: onPartial
+                        )
                         let reply = Chat.parseCompatCompletion(responseData).0.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !reply.isEmpty else {
                             throw LocalServerDiscovery.DiscoveryError.unreachable("\(ext.serverName) returned an empty reply.")

@@ -310,11 +310,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:f97f4d78dcab42256bee709e47e152d9b412746c8d34b2b3f753056c092d8856",
+        "liveFilesSha256": "sha256:79e4366d1d3f3f43c3cf28b217f3b5487e3a3c0e17fba95def82507d97e9b93a",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:f97f4d78dcab42256bee709e47e152d9b412746c8d34b2b3f753056c092d8856",
+            "expectedFilesSha256": "sha256:79e4366d1d3f3f43c3cf28b217f3b5487e3a3c0e17fba95def82507d97e9b93a",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -322,7 +322,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:f97f4d78dcab42256bee709e47e152d9b412746c8d34b2b3f753056c092d8856",
+            "expectedFilesSha256": "sha256:79e4366d1d3f3f43c3cf28b217f3b5487e3a3c0e17fba95def82507d97e9b93a",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -483,7 +483,7 @@
           "app/Sources/CloakChat/LocalServerDiscovery.swift",
           "app/Sources/CloakChat/SecurityProfile.swift"
         ],
-        "liveFilesSha256": "sha256:a766af8ef1f5a9d5edaf42e7ec0af7ac68f74b6c88a1b245f1ce8c45eea69922",
+        "liveFilesSha256": "sha256:5421a51a9f70ad8a32262957933dfb311b12574b36df9c12254de813686ac983",
         "platforms": {}
       },
       "releasedArtifactAvailability": {

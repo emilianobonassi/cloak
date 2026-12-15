@@ -16,6 +16,8 @@ struct DarkbloomModelsSection: View {
     let flashDownload: Bool
     let onRequestSwitch: () -> Void
     let onRequestCancelDownload: (String) -> Void
+    var onOpenHardware: (() -> Void)? = nil
+    var onOpenSettings: (() -> Void)? = nil
 
     @State private var filter: ModelFilter = .recommended
     @State private var searchQuery = ""
@@ -69,7 +71,21 @@ struct DarkbloomModelsSection: View {
         }()
         let hiddenCount = max(0, listed.count - topPreview.count)
 
-        if mode.snapshot?.pair == nil {
+        if mode.snapshot?.pair != nil {
+            Section {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Model Autopilot").font(.callout.weight(.semibold))
+                        Text("Paused while two-Mac cluster mode is active.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }.frame(minWidth: 0, alignment: .leading)
+                } trailing: {
+                    CalmStatusLabel("Cluster Active", .off, truncatable: false)
+                }
+            }
+        } else {
             autopilotSection(fitting: fitting)
         }
 
@@ -85,7 +101,21 @@ struct DarkbloomModelsSection: View {
                     .frame(minWidth: 130, maxWidth: 220)
             }
             if listed.isEmpty {
-                Text(verbatim: emptyMessage).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6) {
+                    Text(verbatim: emptyMessage).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
+                    let cleanQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if filter == .recommended,
+                       cleanQuery.isEmpty,
+                       mode.snapshot?.catalogError == nil,
+                       idleMaxRAMGB > 0,
+                       let onOpenHardware
+                    {
+                        Button("Open Hardware Limits", action: onOpenHardware)
+                            .controlSize(.small)
+                            .fixedSize()
+                    }
+                }
             } else {
                 ForEach(topPreview) { entry in
                     modelRow(
@@ -100,7 +130,12 @@ struct DarkbloomModelsSection: View {
                     DisclosureHeader(showAllModels ? "Show fewer" : "Show \(hiddenCount.formatted()) more", isExpanded: $showAllModels, secondaryTitle: true).monospacedDigit()
                 }
             }
-            if let error = mode.modelRefreshError { Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary) }
+            if let error = mode.modelRefreshError {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         } header: {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .flow) {
                 TMFlowLayout(spacing: 6) {
@@ -174,7 +209,13 @@ struct DarkbloomModelsSection: View {
                             Button("Sync Pool") { mode.refreshAutopilotModels() }.controlSize(.small).fixedSize()
                         }
                         Button("Disable", role: .destructive) { mode.disableAutopilot() }.controlSize(.small).fixedSize()
-                    } else if networkServingAllowed, !fitting.isEmpty {
+                    } else if !networkServingAllowed {
+                        if let onOpenSettings { Button("Open Settings", action: onOpenSettings).controlSize(.small).fixedSize() }
+                    } else if mode.snapshot?.linked != true {
+                        Button("Link Account") { mode.linkAccount() }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
+                    } else if fitting.isEmpty {
+                        if let onOpenHardware { Button("Open Hardware Limits", action: onOpenHardware).controlSize(.small).fixedSize() }
+                    } else {
                         Button("Enable Autopilot") {
                             let pool = Array(fitting.prefix(4)).map(\.id)
                             let pinned = mode.recommended.flatMap { rec in rec.downloaded && pool.contains(rec.id) ? [rec.id] : nil } ?? []
@@ -184,7 +225,23 @@ struct DarkbloomModelsSection: View {
                 }
             }
             if !enabled, !networkServingAllowed {
-                Text("Autopilot requires All modes (Private Cloud) in Settings → General.").font(.caption).foregroundStyle(.secondary)
+                Text("Autopilot requires All modes (Private Cloud) in Settings → General.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !enabled, mode.snapshot?.linked != true {
+                Text(
+                    "Link a free Darkbloom account first (no deposit or funding needed) "
+                        + "to enroll in Model Autopilot."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            } else if !enabled, fitting.isEmpty {
+                Text("Raise Idle Max RAM under Hardware to fit models into the Autopilot pool.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -199,7 +256,17 @@ struct DarkbloomModelsSection: View {
         let inPool = ap?.enabled == true && ap?.selected.contains(entry.id) == true
         let sizeText = entry.sizeGb.flatMap { $0.isFinite && $0 >= 0 ? "\($0.formatted(.number.precision(.fractionLength(1)))) GB" : nil }
         let chipEarnText = chipMedian.flatMap { $0 > 0 ? "~\(DarkbloomCloudEarnings.formatMicroUSD($0))/day" : nil }
-        let ctxText = entry.contextLength.flatMap { $0 >= 1_000 ? "\($0 / 1_000)K ctx" : nil }
+        let ctxText: String? = entry.contextLength.flatMap { length in
+            if length >= 1_000_000 {
+                if length % 1_000_000 == 0 {
+                    return "\(length / 1_000_000)M ctx"
+                }
+                let millions = (Double(length) / 1_000_000)
+                    .formatted(.number.precision(.fractionLength(1)))
+                return "\(millions)M ctx"
+            }
+            return length >= 1_000 ? "\(length / 1_000)K ctx" : nil
+        }
         let subtitle = [sizeText, chipEarnText, price?.compactRate, ctxText].compactMap(\.self).joined(separator: " · ")
         let desc = entry.description?.trimmingCharacters(in: .whitespacesAndNewlines)
         let serving = mode.isModelServing(entry)
@@ -256,7 +323,7 @@ struct DarkbloomModelsSection: View {
                     Group {
                         if let clamped { ProgressView(value: clamped).accessibilityValue(clamped.formatted(.percent.precision(.fractionLength(0)))) }
                         else { ProgressView(value: nil as Double?) }
-                    }.frame(width: 90).accessibilityLabel("Download")
+                    }.frame(minWidth: 56, idealWidth: 84, maxWidth: 96).accessibilityLabel("Download")
                     if let clamped {
                         Text(clamped.formatted(.percent.precision(.fractionLength(0)))).font(.caption).foregroundStyle(.secondary).monospacedDigit().frame(minWidth: pctMinWidth, alignment: .trailing).fixedSize()
                     }

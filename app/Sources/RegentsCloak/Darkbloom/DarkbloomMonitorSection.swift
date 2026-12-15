@@ -17,47 +17,67 @@ struct DarkbloomMonitorSection: View {
             let activeRequests = snapshot.activity?.activeRequests ?? live?.resolvedActive
             let waitingRequests = snapshot.activity?.waitingRequests ?? 0
             Section("Live Monitor") {
-                LabeledContent("Health") {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) { Text("Health") } trailing: {
                     if snapshot.state == "running" {
                         if mode.setup.job?.mode == .onlyMe { CalmStatusLabel("Healthy", .ready) }
                         else if routableCount > 0 {
-                            HStack(spacing: 6) { CalmStatusLabel("Live", .ready).fixedSize(); Text("\(routableCount.formatted()) \(routableCount == 1 ? "model" : "models")").monospacedDigit().foregroundStyle(.secondary) }
+                            TMFlowLayout(spacing: 6) {
+                                CalmStatusLabel("Live", .ready).fixedSize()
+                                let unit = routableCount == 1 ? "model" : "models"
+                                Text("\(routableCount.formatted()) \(unit)")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
                         } else if let ap = snapshot.autopilot, ap.enabled, snapshot.providerStatus == "online" {
-                            HStack(spacing: 6) {
+                            TMFlowLayout(spacing: 6) {
                                 CalmStatusLabel(ap.paused ? "Autopilot paused" : "Autopilot", ap.paused ? .off : .ready).fixedSize()
                                 if autopilotPool > 0 { Text("\(autopilotPool.formatted()) in pool").monospacedDigit().foregroundStyle(.secondary) }
                             }
-                        } else if snapshot.providerStatus == "untrusted" { CalmStatusLabel("Not verified", .attention) }
-                        else if let status = Self.cleanStatus(snapshot.providerStatus) { CalmStatusLabel(status, .attention) }
-                        else { CalmStatusLabel("Joining", .working) }
-                    } else { CalmStatusLabel(Self.cleanStatus(snapshot.state) ?? "Unknown", .off) }
+                        } else if snapshot.providerStatus == "untrusted" {
+                            CalmStatusLabel("Not verified", .attention)
+                        } else if let status = Self.cleanStatus(snapshot.providerStatus) {
+                            CalmStatusLabel(status, .attention, truncatable: status.count > 16)
+                                .help(status)
+                        } else {
+                            CalmStatusLabel("Joining", .working)
+                        }
+                    } else {
+                        let st = Self.cleanStatus(snapshot.state) ?? "Unknown"
+                        CalmStatusLabel(st, .off, truncatable: st.count > 16).help(st)
+                    }
                 }
                 if let budget = snapshot.memory.pinBudgetGb, budget.isFinite, budget >= 0 {
                     let effective = max(0, idleMaxRAMGB > 0 ? min(budget, Double(idleMaxRAMGB)) : budget)
                     let cloakGB = max(0, Double(mode.cloakMemory) / 1_073_741_824), totalRAMGB = max(1, Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
                     let combinedGB = cloakGB + memoryUsed
                     VStack(alignment: .leading, spacing: 5) {
-                        LabeledContent("Memory") {
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) { Text("Memory") } trailing: {
                             Text(snapshot.state == "running" && memoryUsed == 0
                                  ? "0.0 / \(effective, format: .number.precision(.fractionLength(1))) GB · loads on demand"
                                  : "\(memoryUsed, format: .number.precision(.fractionLength(1))) / \(effective, format: .number.precision(.fractionLength(1))) GB")
-                                .monospacedDigit().foregroundStyle(.secondary)
+                                .monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
                         }
                         ProgressView(value: min(max(combinedGB, 0), totalRAMGB), total: totalRAMGB)
                             .tint(combinedGB > totalRAMGB * 0.85 ? .orange : .green).accessibilityLabel("Memory")
                         Text("Cloak \(cloakGB, format: .number.precision(.fractionLength(1))) GB + Darkbloom \(memoryUsed, format: .number.precision(.fractionLength(1))) GB of \(totalRAMGB, format: .number.precision(.fractionLength(0))) GB RAM\(idleMaxRAMGB > 0 ? ", capped at \(idleMaxRAMGB) GB" : "")")
-                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                            .font(.caption2).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if let tps = live?.resolvedTPS, tps.isFinite, tps >= 0 { LabeledContent("Throughput") { Text("\(tps, format: .number.precision(.fractionLength(1))) tokens/s").monospacedDigit() } }
                 if let served = live?.resolvedRequests ?? snapshot.activity?.resolvedRequests, served >= 0 {
-                    LabeledContent("Requests") {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) { Text("Requests") } trailing: {
                         let liveParts = [
                             activeRequests.flatMap { $0 > 0 ? "\($0.formatted()) active" : nil },
                             waitingRequests > 0 ? "\(waitingRequests.formatted()) waiting" : nil,
                         ].compactMap(\.self)
-                        if !liveParts.isEmpty { Text("\(served.formatted()) (\(liveParts.joined(separator: ", ")))").monospacedDigit() }
-                        else { Text(served.formatted()).monospacedDigit().foregroundStyle(.secondary) }
+                        if !liveParts.isEmpty {
+                            Text("\(served.formatted()) (\(liveParts.joined(separator: ", ")))")
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        } else {
+                            Text(served.formatted()).monospacedDigit().foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if let sessionEarned = snapshot.activity?.earningsMicroUsd, sessionEarned > 0 {

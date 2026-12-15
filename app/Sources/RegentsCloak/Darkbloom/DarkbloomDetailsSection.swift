@@ -139,7 +139,14 @@ struct DarkbloomDetailsSection: View {
                     ForEach(Self.cliCommands, id: \.cmd) { item in
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) {
                             HStack(spacing: 6) {
-                                Text(verbatim: item.cmd).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).environment(\.layoutDirection, .leftToRight)
+                                Text(verbatim: item.cmd)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(minWidth: 0)
+                                    .environment(\.layoutDirection, .leftToRight)
+                                    .help(item.cmd)
                                 CopyButton(text: item.cmd)
                             }
                         } trailing: {
@@ -167,17 +174,20 @@ struct DarkbloomDetailsSection: View {
                     Text(mode.setup.job.map { $0.loaded && $0.runsAtLoad } == true ? "Starts" : "Off")
                 }
                 let ver = mode.version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let displayVer = ver.isEmpty ? "Unknown" : ver
                 let allowUpdates = settings.securityProfile.allowsNetworkServing && !settings.offlineSessionEnforced
-                LabeledContent("Version") {
-                    HStack(spacing: 6) {
-                        Text(verbatim: ver.isEmpty ? "Unknown" : ver).environment(\.layoutDirection, .leftToRight)
-                        if mode.isUpdating {
-                            ProgressView().controlSize(.mini)
-                        } else if allowUpdates, let latest = mode.updateAvailableVersion {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, trailingWrap: .flow) { Text("Version") } trailing: {
+                    TMFlowLayout(spacing: 6) {
+                        Text(verbatim: displayVer)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .environment(\.layoutDirection, .leftToRight)
+                            .help(displayVer)
+                        if mode.isUpdating { ProgressView().controlSize(.mini) }
+                        else if allowUpdates, let latest = mode.updateAvailableVersion {
                             Button("Update to \(latest)") { mode.updateRuntime() }.buttonStyle(.cloakProminent).controlSize(.mini).fixedSize()
-                        } else if mode.checkingUpdate {
-                            ProgressView().controlSize(.mini)
-                        } else if allowUpdates {
+                        } else if mode.checkingUpdate { ProgressView().controlSize(.mini) }
+                        else if allowUpdates {
                             if mode.latestRelease?.version != nil { Text("Up to date").font(.caption).foregroundStyle(.secondary) }
                             SymbolButton("Check for Darkbloom Update", symbol: "arrow.clockwise") { mode.checkForUpdate(force: true) }.overhanging()
                         }
@@ -187,6 +197,7 @@ struct DarkbloomDetailsSection: View {
         } footer: {
             Text("Cloak runs the same Darkbloom service as Terminal, so settings made there stay and show here.").foregroundStyle(.secondary)
         }
+        .onChange(of: mode.runningDiagnostic || mode.diagnosticOutput != nil, initial: true) { _, active in if active { more = true } }
     }
 }
 #endif

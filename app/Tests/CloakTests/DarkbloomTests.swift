@@ -1,3 +1,4 @@
+import CloakChat
 @testable import CloakDarkbloom
 import Foundation
 import Testing
@@ -807,12 +808,13 @@ struct DarkbloomTests {
         }
         #expect(matchedSettings)
 
-        // 4. Clearnet gating under LocalOnly / Offline clears cloud/network/insights and blocks clearnet actions
-        let before = spy.state()
+        // 4. Clearnet gating under LocalOnly / Offline pauses active Autopilot, clears caches, and blocks clearnet actions
         mode.enforceSecurityProfile(allowsNetworkServing: false)
+        await Self.until { spy.state().actions.contains(.autopilotPause) }
         #expect(mode.network == nil)
         #expect(mode.insights == nil)
         #expect(mode.cloudEarnings == nil)
+        let before = spy.state()
         mode.refreshNetwork(force: true)
         mode.refreshInsights(force: true)
         mode.refreshEarnings(force: true)
@@ -832,6 +834,632 @@ struct DarkbloomTests {
         mode.refreshCooling(force: true)
         mode.refreshRequestHistory(force: true)
         await Self.until { spy.state().cool > before.cool && spy.state().hist > before.hist && spy.state().actions.count > before.actions.count }
+    }
+
+    @Test("Lazy init with networkServingAllowed=false blocks clearnet calls and false->true refreshes automatically")
+    @MainActor
+    func lazyInitSecurityProfileBlocksClearnetAndReEnableRecovers() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var pricing = 0
+            var cloud = 0
+            var network = 0
+            var release = 0
+            func incPricing() { lock.withLock { pricing += 1 } }
+            func incCloud() { lock.withLock { cloud += 1 } }
+            func incNetwork() { lock.withLock { network += 1 } }
+            func incRelease() { lock.withLock { release += 1 } }
+            func counts() -> (pricing: Int, cloud: Int, network: Int, release: Int) {
+                lock.withLock { (pricing, cloud, network, release) }
+            }
+        }
+        let counter = Counter()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let snap = DarkbloomSnapshot(
+            version: "0.10.26",
+            linked: true,
+            state: "stopped",
+            models: [],
+            operations: [],
+            memory: .init(totalGb: 48, pinBudgetGb: 32)
+        )
+        let client = DarkbloomControlClient(
+            state: { snap },
+            cloud: {
+                counter.incCloud()
+                return DarkbloomCloudEarnings(linked: true, balanceMicroUsd: 500_000)
+            },
+            release: {
+                counter.incRelease()
+                return DarkbloomRelease(version: "0.10.27")
+            },
+            network: {
+                counter.incNetwork()
+                return DarkbloomNetwork(totalMacs: 42)
+            },
+            endpointKey: { nil },
+            act: { _ in DarkbloomSnapshot.Operation(id: "op-1", action: "noop", state: "succeeded") },
+            events: { events }
+        )
+        var parts = Self.makeParts(
+            client: client,
+            snapshot: { snap },
+            find: { .ready(Darkbloom.Found(binary: URL(filePath: "/tmp/darkbloom"), version: "0.10.26", flags: ["--local", "--me-first", "--route", "--bind", "--model"], control: client, snapshot: snap)) }
+        )
+        parts.fetchPricing = {
+            counter.incPricing()
+            return DarkbloomPricing(prices: [])
+        }
+        let mode = DarkbloomMode(parts: parts, initialNetworkServingAllowed: false)
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+        try? await Task.sleep(for: .milliseconds(50))
+        let blockedCounts = counter.counts()
+        #expect(blockedCounts.pricing == 0)
+        #expect(blockedCounts.cloud == 0)
+        #expect(blockedCounts.network == 0)
+        #expect(blockedCounts.release == 0)
+
+        mode.enforceSecurityProfile(allowsNetworkServing: true)
+        await Self.until {
+            let c = counter.counts()
+            return c.pricing >= 1 && c.cloud >= 1 && c.network >= 1 && c.release >= 1
+        }
+        let recoveredCounts = counter.counts()
+        #expect(recoveredCounts.pricing >= 1)
+        #expect(recoveredCounts.cloud >= 1)
+        #expect(recoveredCounts.network >= 1)
+        #expect(recoveredCounts.release >= 1)
+    }
+
+    @Test("Account sign-in never spoofs Earn servingMode, supports direct linkAccount, and cancelSignIn cancels both ops")
+    @MainActor
+    func accountSignInServingModeLinkAndCancel() async {
+        final class ActionSpy: @unchecked Sendable {
+            private let lock = NSLock()
+            var actions: [DarkbloomAction] = []
+            func record(_ a: DarkbloomAction) { lock.withLock { actions.append(a) } }
+            func all() -> [DarkbloomAction] { lock.withLock { actions } }
+        }
+        let spy = ActionSpy()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let model = DarkbloomSnapshot.Model(id: "qwen3-8b", displayName: "Qwen3 8B", sizeGb: 5, memoryGb: 6, downloaded: true, eligible: true, network: true)
+        let baseSnap = DarkbloomSnapshot(version: "0.10.26", linked: false, state: "stopped", models: [model], operations: [], memory: .init(totalGb: 48, pinBudgetGb: 32))
+        let client = DarkbloomControlClient(
+            state: { baseSnap },
+            cloud: { DarkbloomCloudEarnings(linked: false) },
+            endpointKey: { nil },
+            act: { a in
+                spy.record(a)
+                return DarkbloomSnapshot.Operation(id: "op-act", action: "link", state: "running")
+            },
+            events: { events }
+        )
+        let mode = DarkbloomMode(parts: Self.makeParts(
+            client: client,
+            snapshot: { baseSnap },
+            find: { .ready(Darkbloom.Found(binary: URL(filePath: "/tmp/darkbloom"), version: "0.10.26", flags: ["--local", "--me-first", "--route", "--bind", "--model"], control: client, snapshot: baseSnap)) }
+        ))
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+
+        // Direct linkAccount dispatches .link without flipping servingMode to .network
+        mode.linkAccount()
+        await Self.until { spy.all().contains(.link) }
+        #expect(mode.alsoServe == false)
+        #expect(mode.servingMode == .off)
+
+        // Running account-signin op while stopped must NEVER spoof servingMode == .network
+        var signInSnap = baseSnap
+        signInSnap.linked = true
+        signInSnap.link = DarkbloomSnapshot.Link(url: "https://console.darkbloom.dev/link", code: "ABCD-1234")
+        signInSnap.operations = [DarkbloomSnapshot.Operation(id: "op-signin-9", action: "account-signin", state: "running")]
+        emit.yield(signInSnap)
+        await Self.until { mode.linking?.code == "ABCD-1234" }
+        #expect(mode.servingMode == .off)
+
+        // cancelSignIn cancels running account-signin operation cleanly
+        mode.cancelSignIn()
+        await Self.until { spy.all().contains(.cancel(operation: "op-signin-9")) }
+    }
+
+    @Test("Autopilot requires linked account, syncs alsoServe when active, releases lease on failure, and clears local burst yield on Off")
+    @MainActor
+    func autopilotGuardsLeaseCleanupAndLocalBurstReset() async {
+        final class Tracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var actions: [DarkbloomAction] = []
+            var acquired: [UInt64] = []
+            var released: [UInt64] = []
+            var failAutopilot = false
+            func recordAction(_ a: DarkbloomAction) -> Bool {
+                lock.withLock {
+                    actions.append(a)
+                    return failAutopilot
+                }
+            }
+            func setFailAutopilot(_ v: Bool) { lock.withLock { failAutopilot = v } }
+            func acquire() -> UInt64 {
+                lock.withLock {
+                    let id = UInt64(acquired.count + 1)
+                    acquired.append(id)
+                    return id
+                }
+            }
+            func release(_ id: UInt64) { lock.withLock { released.append(id) } }
+            func snapshot() -> (actions: [DarkbloomAction], acquired: [UInt64], released: [UInt64]) {
+                lock.withLock { (actions, acquired, released) }
+            }
+        }
+        let tracker = Tracker()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let model = DarkbloomSnapshot.Model(id: "qwen3-8b", displayName: "Qwen3 8B", sizeGb: 5, memoryGb: 6, downloaded: true, eligible: true, network: true)
+        let unlinkedSnap = DarkbloomSnapshot(version: "0.10.26", linked: false, state: "stopped", models: [model], operations: [], memory: .init(totalGb: 48, pinBudgetGb: 32))
+        let client = DarkbloomControlClient(
+            state: { unlinkedSnap },
+            cloud: { DarkbloomCloudEarnings(linked: false) },
+            endpointKey: { nil },
+            act: { a throws(DarkbloomError) in
+                let shouldFail = tracker.recordAction(a)
+                if shouldFail {
+                    throw .refused("autopilot rejected")
+                }
+                return DarkbloomSnapshot.Operation(id: "op-1", action: "ok", state: "running")
+            },
+            events: { events }
+        )
+        var parts = Self.makeParts(
+            client: client,
+            snapshot: { unlinkedSnap },
+            find: { .ready(Darkbloom.Found(binary: URL(filePath: "/tmp/darkbloom"), version: "0.10.26", flags: ["--local", "--me-first", "--route", "--bind", "--model"], control: client, snapshot: unlinkedSnap)) }
+        )
+        parts.acquireWorkLease = { _ in .success(tracker.acquire()) }
+        parts.releaseWorkLease = { tracker.release($0) }
+        let mode = DarkbloomMode(parts: parts)
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+
+        // 1. Unlinked enrollAutopilot is refused immediately with clear failure and zero lease/action
+        mode.enrollAutopilot(models: ["qwen3-8b"])
+        #expect(mode.state == .failed(DarkbloomFailure("Account link required", detail: "Link your Darkbloom account before enabling Model Autopilot.")))
+        #expect(tracker.snapshot().acquired.isEmpty)
+        #expect(tracker.snapshot().actions.isEmpty)
+
+        // 2. dismissFailure clears transient failure cleanly
+        mode.dismissFailure()
+        #expect(mode.state == .stopped)
+
+        // 3. Linked enrollAutopilot failure releases work lease and resets alsoServe
+        var linkedStopped = unlinkedSnap
+        linkedStopped.linked = true
+        emit.yield(linkedStopped)
+        await Self.until { mode.snapshot?.linked == true }
+        tracker.setFailAutopilot(true)
+        mode.enrollAutopilot(models: ["qwen3-8b"])
+        await Self.until { tracker.snapshot().released.contains(1) }
+        #expect(mode.alsoServe == false)
+        mode.dismissFailure()
+
+        // 4. Active Autopilot syncs alsoServe=true even without launchd job metadata
+        var autopilotRunning = linkedStopped
+        autopilotRunning.state = "running"
+        autopilotRunning.providerStatus = "online"
+        autopilotRunning.autopilot = DarkbloomSnapshot.Autopilot(enabled: true, paused: false, selected: ["qwen3-8b"], pinned: [], phase: "active")
+        emit.yield(autopilotRunning)
+        await Self.until { mode.alsoServe && mode.isAutopilotEarning }
+        #expect(mode.servingMode == .network)
+
+        // 5. Local priority burst yielded -> explicit setServingMode(.off) clears yield state
+        tracker.setFailAutopilot(false)
+        mode.beginLocalPriorityBurst(reason: "Local coding burst")
+        #expect(mode.localBurstYielded == true)
+        mode.setServingMode(.off)
+        #expect(mode.localBurstYielded == false)
+    }
+
+    @Test("DarkbloomActionGraph deterministically classifies every lifecycle and blocked state with zero funding requirement")
+    func actionGraphCoversAllStagesAndZeroFundingClarification() {
+        let modelDownloaded = DarkbloomSnapshot.Model(id: "m1", displayName: "Qwen3 8B", sizeGb: 5, memoryGb: 6, downloaded: true, serving: false, loaded: false, eligible: true, network: true)
+        let modelRemote = DarkbloomSnapshot.Model(id: "m2", displayName: "Qwen3 14B", sizeGb: 9, memoryGb: 10, downloaded: false, serving: false, loaded: false, eligible: true, network: true)
+
+        // Pre-connect: not installed
+        let gNotInstalled = DarkbloomActionGraph.evaluate(
+            state: .notSetUp, connected: false, isOn: false, alsoServe: false, canAlsoServe: false,
+            installProgress: nil, snapshot: nil, cloudEarnings: nil, cloudEarningsError: nil, linking: nil,
+            recommended: nil, eligibleCount: 0, activeDownloadModel: nil, activeChatModelID: nil,
+            localEndpointAvailable: false, pausedByQoS: false, qosDecision: .allow, localBurstYielded: false,
+            lastHandoffNote: nil, resourcePolicyNeedsApply: false, networkServingAllowed: true,
+            offlineSessionEnforced: false, securityProfileTitle: "All modes", idleMaxRAMGB: 0
+        )
+        #expect(gNotInstalled.stage == .notInstalled)
+        #expect(gNotInstalled.availability(for: .installRuntime).isAvailable)
+        #expect(gNotInstalled.nextStep?.primaryRemediation == .installVerifiedRuntime)
+
+        // Connected, no downloaded model
+        let gNeedsModel = DarkbloomActionGraph.evaluate(
+            state: .noModel, connected: true, isOn: false, alsoServe: false, canAlsoServe: true,
+            installProgress: nil, snapshot: DarkbloomSnapshot(linked: false, state: "stopped", models: [modelRemote]),
+            cloudEarnings: nil, cloudEarningsError: nil, linking: nil, recommended: modelRemote,
+            eligibleCount: 1, activeDownloadModel: nil, activeChatModelID: nil, localEndpointAvailable: false,
+            pausedByQoS: false, qosDecision: .allow, localBurstYielded: false, lastHandoffNote: nil,
+            resourcePolicyNeedsApply: false, networkServingAllowed: true, offlineSessionEnforced: false,
+            securityProfileTitle: "All modes", idleMaxRAMGB: 0
+        )
+        #expect(gNeedsModel.stage == .needsModel)
+        #expect(gNeedsModel.nextStep?.primaryTitle == "Download Model")
+        #expect(!gNeedsModel.availability(for: .serveLocal).isAvailable)
+
+        // Connected, downloaded model, account not created/linked -> local apps available, earn blocked with Link Account
+        let gUnlinked = DarkbloomActionGraph.evaluate(
+            state: .stopped, connected: true, isOn: false, alsoServe: false, canAlsoServe: true,
+            installProgress: nil, snapshot: DarkbloomSnapshot(linked: false, state: "stopped", models: [modelDownloaded]),
+            cloudEarnings: nil, cloudEarningsError: nil, linking: nil, recommended: modelDownloaded,
+            eligibleCount: 1, activeDownloadModel: nil, activeChatModelID: "m1", localEndpointAvailable: false,
+            pausedByQoS: false, qosDecision: .allow, localBurstYielded: false, lastHandoffNote: nil,
+            resourcePolicyNeedsApply: false, networkServingAllowed: true, offlineSessionEnforced: false,
+            securityProfileTitle: "All modes", idleMaxRAMGB: 0
+        )
+        #expect(gUnlinked.stage == .needsAccountLink)
+        #expect(gUnlinked.fundingRequired == false)
+        #expect(gUnlinked.fundingNote != nil)
+        #expect(gUnlinked.availability(for: .serveLocal).isAvailable)
+        #expect(!gUnlinked.availability(for: .earnNetwork).isAvailable)
+        #expect(!gUnlinked.availability(for: .enableAutopilot).isAvailable)
+        #expect(gUnlinked.nextStep?.primaryRemediation == .linkAccount)
+        #expect(gUnlinked.nextStep?.secondaryRemediation == .startLocalServing)
+
+        // Connected, linked, unverified Mac identity (providerStatus == "untrusted")
+        let gUntrusted = DarkbloomActionGraph.evaluate(
+            state: .serving, connected: true, isOn: true, alsoServe: true, canAlsoServe: true,
+            installProgress: nil,
+            snapshot: DarkbloomSnapshot(linked: true, state: "running", providerStatus: "untrusted", models: [modelDownloaded], readiness: "Attestation pending"),
+            cloudEarnings: DarkbloomCloudEarnings(linked: true, balanceMicroUsd: 0, settledRecords: 0),
+            cloudEarningsError: nil, linking: nil, recommended: modelDownloaded, eligibleCount: 1,
+            activeDownloadModel: nil, activeChatModelID: "m1", localEndpointAvailable: true,
+            pausedByQoS: false, qosDecision: .allow, localBurstYielded: false, lastHandoffNote: nil,
+            resourcePolicyNeedsApply: false, networkServingAllowed: true, offlineSessionEnforced: false,
+            securityProfileTitle: "All modes", idleMaxRAMGB: 0
+        )
+        #expect(gUntrusted.stage == .identityUnverified)
+        #expect(gUntrusted.nextStep?.primaryRemediation == .runVerificationChecks)
+        #expect(!gUntrusted.availability(for: .withdrawPayouts).isAvailable)
+        #expect(gUntrusted.fundingNote != nil)
+
+        // Connected, linked, earning smoothly -> zero clutter (nextStep == nil)
+        let gEarning = DarkbloomActionGraph.evaluate(
+            state: .serving, connected: true, isOn: true, alsoServe: true, canAlsoServe: true,
+            installProgress: nil,
+            snapshot: DarkbloomSnapshot(linked: true, state: "running", providerStatus: "online", models: [modelDownloaded], account: .init(signedIn: true, email: "sean@example.com")),
+            cloudEarnings: DarkbloomCloudEarnings(linked: true, balanceMicroUsd: 1_500_000, settledRecords: 5),
+            cloudEarningsError: nil, linking: nil, recommended: modelDownloaded, eligibleCount: 1,
+            activeDownloadModel: nil, activeChatModelID: "m1", localEndpointAvailable: true,
+            pausedByQoS: false, qosDecision: .allow, localBurstYielded: false, lastHandoffNote: nil,
+            resourcePolicyNeedsApply: false, networkServingAllowed: true, offlineSessionEnforced: false,
+            securityProfileTitle: "All modes", idleMaxRAMGB: 0
+        )
+        #expect(gEarning.stage == .earning)
+        #expect(gEarning.nextStep == nil)
+        #expect(gEarning.fundingNote == nil)
+        #expect(gEarning.availability(for: .withdrawPayouts).isAvailable)
+        #expect(gEarning.availability(for: .chatWithModel).isAvailable)
+    }
+
+    @Test("Security profile downgrade cancels running clearnet ops when stopped and pauses idle Autopilot")
+    @MainActor
+    func enforceSecurityProfileCancelsStoppedOpsAndPausesIdleAutopilot() async {
+        final class Spy: @unchecked Sendable {
+            private let lock = NSLock()
+            var actions: [DarkbloomAction] = []
+            func record(_ a: DarkbloomAction) { lock.withLock { actions.append(a) } }
+            func all() -> [DarkbloomAction] { lock.withLock { actions } }
+        }
+        let spy = Spy()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let snap = DarkbloomSnapshot(
+            version: "0.10.26",
+            linked: true,
+            state: "stopped",
+            models: [],
+            operations: [
+                .init(id: "op-link-1", action: "link", state: "running"),
+                .init(id: "op-dl-1", action: "download", state: "running", model: "qwen3-8b"),
+                .init(id: "op-up-1", action: "update", state: "running"),
+                .init(id: "op-signin-1", action: "account-signin", state: "running"),
+            ],
+            memory: .init(totalGb: 48, pinBudgetGb: 32),
+            autopilot: .init(enabled: true, paused: false, selected: ["qwen3-8b"], pinned: [], phase: "idle")
+        )
+        let client = DarkbloomControlClient(
+            state: { snap },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            endpointKey: { nil },
+            act: { a in
+                spy.record(a)
+                return DarkbloomSnapshot.Operation(id: "op-ack", action: "ok", state: "succeeded")
+            },
+            events: { events }
+        )
+        let mode = DarkbloomMode(parts: Self.makeParts(
+            client: client,
+            snapshot: { snap },
+            find: {
+                .ready(Darkbloom.Found(
+                    binary: URL(filePath: "/tmp/darkbloom"),
+                    version: "0.10.26",
+                    flags: ["--local", "--me-first", "--route", "--bind", "--model"],
+                    control: client,
+                    snapshot: snap
+                ))
+            }
+        ))
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+        #expect(mode.isOn == false)
+        #expect(mode.alsoServe == false)
+        #expect(mode.isAutopilotEarning == true)
+
+        mode.enforceSecurityProfile(allowsNetworkServing: false)
+        await Self.until {
+            let acts = spy.all()
+            return acts.contains(.cancel(operation: "op-link-1"))
+                && acts.contains(.cancel(operation: "op-dl-1"))
+                && acts.contains(.cancel(operation: "op-up-1"))
+                && acts.contains(.cancel(operation: "op-signin-1"))
+                && acts.contains(.autopilotPause)
+        }
+    }
+
+    @Test("Cold-daemon policy downgrade and quit teardown detect and stop active Autopilot without launchd setup.job")
+    @MainActor
+    func coldDaemonAutopilotTeardownOnPolicyAndQuit() async {
+        final class Spy: @unchecked Sendable {
+            private let lock = NSLock()
+            var actions: [DarkbloomAction] = []
+            var stopped = false
+            func record(_ a: DarkbloomAction) {
+                lock.withLock {
+                    actions.append(a)
+                    if case .stop = a { stopped = true }
+                }
+            }
+            func isStopped() -> Bool { lock.withLock { stopped } }
+            func all() -> [DarkbloomAction] { lock.withLock { actions } }
+            func reset() {
+                lock.withLock {
+                    actions.removeAll()
+                    stopped = false
+                }
+            }
+        }
+        let spy = Spy()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let client = DarkbloomControlClient(
+            state: {
+                DarkbloomSnapshot(
+                    version: "0.10.26",
+                    linked: true,
+                    state: spy.isStopped() ? "stopped" : "running",
+                    models: [],
+                    operations: [.init(id: "op-cold-dl", action: "download", state: "running", model: "qwen3-8b")],
+                    memory: .init(totalGb: 48, pinBudgetGb: 32),
+                    autopilot: .init(enabled: true, paused: false, selected: ["qwen3-8b"], pinned: [], phase: "active")
+                )
+            },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            endpointKey: { nil },
+            act: { a in
+                spy.record(a)
+                return DarkbloomSnapshot.Operation(id: "op-ack", action: "ok", state: "succeeded")
+            },
+            events: { events }
+        )
+        let parts = Self.makeParts(
+            client: client,
+            snapshot: { DarkbloomSnapshot(version: "0.10.26", linked: true, state: "running") },
+            isDaemonAlive: { true },
+            readSetup: { _ in DarkbloomSetup(job: nil) },
+            qosPolicy: { ServingQoSPolicy(pauseOnBattery: true) }
+        )
+        // Cold mode: never opened, found?.control == nil, setup.job == nil
+        let mode = DarkbloomMode(parts: parts)
+        mode.enforceSecurityProfile(allowsNetworkServing: false)
+        await Self.until {
+            let acts = spy.all()
+            return acts.contains(.cancel(operation: "op-cold-dl"))
+                && acts.contains(.autopilotPause)
+                && acts.contains(.stop)
+        }
+
+        // Same cold-daemon Autopilot without setup.job is also paused + stopped on quit
+        spy.reset()
+        let quitMode = DarkbloomMode(parts: parts)
+        await quitMode.stopNetworkServingForQuit()
+        let quitActs = spy.all()
+        #expect(quitActs.contains(.autopilotPause))
+        #expect(quitActs.contains(.stop))
+    }
+
+    @Test("Darkbloom bearer token binding requires matching normalized loopback origin and rejects stale ports")
+    @MainActor
+    func darkbloomBearerTokenOriginBinding() async {
+        let verified = DarkbloomMode.normalizeEndpointURL("http://127.0.0.1:41234/v1")
+        #expect(verified?.scheme == "http")
+        #expect(verified?.host == "127.0.0.1")
+        #expect(verified?.port == 41234)
+        #expect(verified?.path != "/v1")
+
+        let exact = LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "http://127.0.0.1:41234")!,
+            verifiedEndpoint: verified,
+            key: "db-secret-key"
+        )
+        #expect(exact == "db-secret-key")
+
+        let localhostNorm = LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "http://localhost:41234/v1")!,
+            verifiedEndpoint: verified,
+            key: "db-secret-key"
+        )
+        #expect(localhostNorm == "db-secret-key")
+
+        // Stale port / scheme / host / remote host must NEVER receive the bearer token
+        #expect(LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "http://127.0.0.1:9999")!,
+            verifiedEndpoint: verified,
+            key: "db-secret-key"
+        ) == nil)
+        #expect(LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "https://127.0.0.1:41234")!,
+            verifiedEndpoint: verified,
+            key: "db-secret-key"
+        ) == nil)
+        #expect(LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "http://[::1]:41234")!,
+            verifiedEndpoint: verified,
+            key: "db-secret-key"
+        ) == nil)
+        #expect(LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "http://evil.example.com:41234")!,
+            verifiedEndpoint: verified,
+            key: "db-secret-key"
+        ) == nil)
+
+        // verifiedEndpointAndKey reads live control.state() endpoint rather than stale cached snapshot
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let staleSnap = DarkbloomSnapshot(
+            version: "0.10.26",
+            linked: true,
+            state: "running",
+            endpoint: .init(baseUrl: "http://127.0.0.1:40001/v1", authenticated: true)
+        )
+        let liveSnap = DarkbloomSnapshot(
+            version: "0.10.26",
+            linked: true,
+            state: "running",
+            endpoint: .init(baseUrl: "http://127.0.0.1:40002/v1", authenticated: true)
+        )
+        let client = DarkbloomControlClient(
+            state: { liveSnap },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            endpointKey: { "live-db-key" },
+            act: { _ in DarkbloomSnapshot.Operation(id: "op-1", action: "noop", state: "succeeded") },
+            events: { events }
+        )
+        let mode = DarkbloomMode(parts: Self.makeParts(
+            client: client,
+            snapshot: { staleSnap },
+            find: {
+                .ready(Darkbloom.Found(
+                    binary: URL(filePath: "/tmp/darkbloom"),
+                    version: "0.10.26",
+                    flags: ["--local", "--me-first", "--route", "--bind", "--model"],
+                    control: client,
+                    snapshot: staleSnap
+                ))
+            }
+        ))
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+        let livePair = await mode.verifiedEndpointAndKey()
+        #expect(LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "http://127.0.0.1:40001")!,
+            verifiedEndpoint: livePair?.endpoint,
+            key: livePair?.key
+        ) == nil)
+        #expect(LocalServerDiscovery.boundBearerToken(
+            for: URL(string: "http://127.0.0.1:40002")!,
+            verifiedEndpoint: livePair?.endpoint,
+            key: livePair?.key
+        ) == "live-db-key")
+    }
+
+    @Test("Autopilot lease upgrade releases superseded lease ID and non-recommended download reports downloadingModel")
+    @MainActor
+    func autopilotLeaseUpgradeReleasesOldLeaseAndNonRecommendedDownloadStage() async {
+        final class LeaseTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var nextID: UInt64 = 10
+            var released: [UInt64] = []
+            func acquire() -> UInt64 {
+                lock.withLock {
+                    let id = nextID
+                    nextID += 1
+                    return id
+                }
+            }
+            func release(_ id: UInt64) { lock.withLock { released.append(id) } }
+            func allReleased() -> [UInt64] { lock.withLock { released } }
+        }
+        let tracker = LeaseTracker()
+        let (events, emit) = AsyncThrowingStream.makeStream(of: DarkbloomSnapshot.self)
+        defer { emit.finish() }
+        let small = DarkbloomSnapshot.Model(
+            id: "small-4b", displayName: "Small 4B", sizeGb: 4, memoryGb: 5,
+            downloaded: false, eligible: true, network: true
+        )
+        let large = DarkbloomSnapshot.Model(
+            id: "large-14b", displayName: "Large 14B", sizeGb: 10, memoryGb: 12,
+            downloaded: false, eligible: true, network: true
+        )
+        let snap = DarkbloomSnapshot(
+            version: "0.10.26",
+            linked: true,
+            state: "stopped",
+            models: [small, large],
+            operations: [
+                .init(id: "op-dl-small", action: "download", state: "running", model: "small-4b", progress: 0.4),
+            ],
+            memory: .init(totalGb: 48, pinBudgetGb: 32)
+        )
+        let client = DarkbloomControlClient(
+            state: { snap },
+            cloud: { DarkbloomCloudEarnings(linked: true) },
+            endpointKey: { nil },
+            act: { _ in DarkbloomSnapshot.Operation(id: "op-ap", action: "autopilot", state: "running") },
+            events: { events }
+        )
+        var parts = Self.makeParts(
+            client: client,
+            snapshot: { snap },
+            find: {
+                .ready(Darkbloom.Found(
+                    binary: URL(filePath: "/tmp/darkbloom"),
+                    version: "0.10.26",
+                    flags: ["--local", "--me-first", "--route", "--bind", "--model"],
+                    control: client,
+                    snapshot: snap
+                ))
+            }
+        )
+        parts.acquireWorkLease = { _ in .success(tracker.acquire()) }
+        parts.releaseWorkLease = { tracker.release($0) }
+        let mode = DarkbloomMode(parts: parts)
+        defer { mode.close() }
+        mode.open()
+        await Self.until { mode.connected }
+
+        // Recommended is large-14b (larger memory), but small-4b is actively downloading -> stage must be downloadingModel
+        #expect(mode.recommended?.id == "large-14b")
+        let graph = mode.actionGraph(networkServingAllowed: true)
+        #expect(graph.stage == .downloadingModel)
+
+        // Enroll Autopilot on small-4b (lease #10), then upgrade to large-14b (lease #11) -> lease #10 must be released
+        mode.enrollAutopilot(models: ["small-4b"])
+        await Self.until { mode.alsoServe }
+        mode.enrollAutopilot(models: ["large-14b"])
+        await Self.until { tracker.allReleased().contains(10) }
+        #expect(tracker.allReleased().contains(10))
     }
 
     private static func until(_ condition: @MainActor () async -> Bool) async {
