@@ -906,6 +906,11 @@ public enum PersonalAgentHomeClient {
         return try await CloakFFI.invokeDetached("agent_home.proposal_deny", params: Req(dataDir: dataDir, proposalId: proposalId, approver: approver, reason: reason))
     }
 
+    public static func upgradeLegacyHandoffProposal(dataDir: String, proposalId: UUID, livePolicy: PolicySnapshot) async throws -> WorkProposal {
+        struct Req: Encodable, Sendable { let dataDir: String; let proposalId: UUID; let livePolicy: PolicySnapshot }
+        return try await CloakFFI.invokeDetached("agent_home.proposal_upgrade_legacy", params: Req(dataDir: dataDir, proposalId: proposalId, livePolicy: livePolicy))
+    }
+
     public static func commitHandoff(_ request: HandoffCommitRequest) async throws -> HandoffCommitOutcome {
         try await CloakFFI.invokeDetached("agent_home.handoff_commit", params: request)
     }

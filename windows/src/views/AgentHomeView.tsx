@@ -7,8 +7,8 @@ import {
   type AgentHomeVerifiedReceiptDto, type AppStateSnapshot, type SiwaGrantProposalDto,
 } from "../types/cloak";
 import {
-  formatAgentHomeProfile, formatJobState, formatProposalStatus, formatSiwaActionName,
-  isHandoffProposalStale, isSiwaProposalStale, jobActionKind, ownerAuthLabel, parseMultilineList,
+  canRecoverHandoffJob, formatAgentHomeProfile, formatJobState, formatProposalStatus, formatSiwaActionName,
+  isHandoffProposalStale, isLegacyPreV3Handoff, isSiwaProposalStale, jobActionKind, ownerAuthLabel, parseMultilineList,
 } from "../lib/agentHome";
 import { errText, shortMiddle } from "../lib/format";
 import { useKeyedAsync } from "../lib/hooks";
@@ -119,13 +119,50 @@ export function AgentHomeView({
       }
     });
 
+  const handleUpgradeLegacyProposal = (proposal: AgentHomeProposalDto) =>
+    void act.run(`upgrade:${proposal.proposalId}`, async () => {
+      try {
+        await cloakIpc.agentHomeAction("proposal_upgrade_legacy", { proposalId: proposal.proposalId });
+        setDraftPreview(null);
+        setError(null);
+        onAnnounce("Re-rehearsed draft under the current privacy settings. Review and approve it.");
+        await refresh();
+      } catch (err) {
+        setError(errText(err));
+        await refresh();
+      }
+    });
+
+  const handleRecoverHandoffJob = (job: AgentHomeDurableJobDto) => {
+    if (!job.proposalId || !policy || policy.policyEpoch <= 0) return;
+    const expectedPolicyEpoch = policy.policyEpoch;
+    void act.run(`recover:${job.jobId}`, async () => {
+      try {
+        await cloakIpc.agentHomeAction("handoff_recover", {
+          proposalId: job.proposalId,
+          expectedPolicyEpoch,
+        });
+        setError(null);
+        onAnnounce("Recovered verified handoff and Ed25519 receipt.");
+        await refresh();
+      } catch (err) {
+        setError(errText(err));
+        await refresh();
+      }
+    });
+  };
+
   const handleApproveSiwa = (proposal: SiwaGrantProposalDto) =>
     void act.run(`siwa-approve:${proposal.proposalId}`, async () => {
       try {
+        if (!proposal.policyEpoch || proposal.policyEpoch <= 0) {
+          setError("This SIWA grant request is missing a valid PolicyEpoch. Run cloak siwa grant again.");
+          return;
+        }
         await cloakIpc.agentHomeAction("siwa_grant_approve", {
           proposalId: proposal.proposalId,
           expectedProposalHash: proposal.proposalHash,
-          expectedPolicyEpoch: proposal.policyEpoch > 0 ? proposal.policyEpoch : (policy?.policyEpoch ?? 0),
+          expectedPolicyEpoch: proposal.policyEpoch,
         });
         setError(null);
         onAnnounce(`Approved SIWA access grant for ${proposal.agentName}.`);
@@ -264,7 +301,9 @@ export function AgentHomeView({
           <div className="space-y-2.5">
             {pendingHandoffs.map((prop) => {
               const staleMsg = isHandoffProposalStale(prop, policy);
+              const isLegacy = isLegacyPreV3Handoff(prop);
               const approving = act.isBusy(`approve:${prop.proposalId}`);
+              const upgrading = act.isBusy(`upgrade:${prop.proposalId}`);
               return (
                 <SubtlePanel key={prop.proposalId} className="space-y-2">
                   <div className="flex flex-wrap items-start justify-between gap-2">
@@ -278,15 +317,27 @@ export function AgentHomeView({
                     </div>
                     <div className="flex flex-wrap shrink-0 items-center gap-1.5">
                       <button type="button" className="cloak-btn-secondary" disabled={act.isBusy(`draft:${prop.proposalId}`)} onClick={() => handlePreviewDraft(prop.proposalId)}>Preview draft</button>
-                      <button
-                        type="button"
-                        className="cloak-btn-primary"
-                        disabled={Boolean(staleMsg) || approving}
-                        onClick={() => handleApproveHandoff(prop)}
-                        data-testid={`cloak.agentHome.approve.${prop.proposalId}`}
-                      >
-                        {approving ? "Verifying…" : "Approve & Save"}
-                      </button>
+                      {isLegacy ? (
+                        <button
+                          type="button"
+                          className="cloak-btn-primary"
+                          disabled={upgrading}
+                          onClick={() => handleUpgradeLegacyProposal(prop)}
+                          data-testid={`cloak.agentHome.upgrade.${prop.proposalId}`}
+                        >
+                          {upgrading ? "Re-rehearsing…" : "Re-rehearse for Approval"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="cloak-btn-primary"
+                          disabled={Boolean(staleMsg) || approving}
+                          onClick={() => handleApproveHandoff(prop)}
+                          data-testid={`cloak.agentHome.approve.${prop.proposalId}`}
+                        >
+                          {approving ? "Verifying…" : "Approve & Save"}
+                        </button>
+                      )}
                       <button type="button" className="cloak-btn-secondary" onClick={() => setDenyTarget({ kind: "handoff", id: prop.proposalId, title: prop.plainEnglishSummary })}>Dismiss</button>
                     </div>
                   </div>
@@ -427,7 +478,8 @@ export function AgentHomeView({
           <div className="space-y-2">
             {jobs.slice(0, 20).map((job) => {
               const actionKind = jobActionKind(job);
-              const busy = act.isBusy(`job:${job.jobId}`);
+              const recoverable = canRecoverHandoffJob(job);
+              const busy = act.isBusy(`job:${job.jobId}`) || act.isBusy(`recover:${job.jobId}`);
               return (
                 <SubtlePanel key={job.jobId} className="flex flex-wrap items-start justify-between gap-2">
                   <div className="min-w-0 flex-1 space-y-0.5">
@@ -435,11 +487,20 @@ export function AgentHomeView({
                     <p className="text-[11px] text-muted font-mono-cloak">{shortMiddle(job.jobId, 10, 6)} · Updated {formatRelativeTime(job.updatedAt)}</p>
                     {job.stopUnconfirmedReason && <p className="text-[11.5px] text-warn">{job.stopUnconfirmedReason}</p>}
                   </div>
-                  {actionKind && (
-                    <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 shrink-0" disabled={busy} onClick={() => handleJobAction(job, actionKind)}>
-                      <Square aria-hidden="true" className="h-3 w-3" />
-                      {actionKind === "stop" ? "Stop" : "Confirm stopped"}
-                    </button>
+                  {(recoverable || actionKind) && (
+                    <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+                      {recoverable && (
+                        <button type="button" className="cloak-btn-primary shrink-0" disabled={busy || !policy || policy.policyEpoch <= 0} onClick={() => handleRecoverHandoffJob(job)}>
+                          {act.isBusy(`recover:${job.jobId}`) ? "Recovering…" : "Recover Commit"}
+                        </button>
+                      )}
+                      {actionKind && (
+                        <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1 shrink-0" disabled={busy} onClick={() => handleJobAction(job, actionKind)}>
+                          <Square aria-hidden="true" className="h-3 w-3" />
+                          {actionKind === "stop" ? "Stop" : "Confirm stopped"}
+                        </button>
+                      )}
+                    </div>
                   )}
                 </SubtlePanel>
               );

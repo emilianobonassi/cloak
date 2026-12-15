@@ -727,6 +727,22 @@ impl JobJournal {
 
     pub fn request_stop(&mut self, job_id: Uuid, now: DateTime<Utc>) -> Result<DurableJob, AgentHomeError> {
         self.mutate_job(job_id, |job| {
+            ensure(
+                matches!(
+                    job.state,
+                    JobState::Queued
+                        | JobState::Running
+                        | JobState::Reconciling
+                        | JobState::SuspendedOnSleep
+                        | JobState::StopUnconfirmed
+                ),
+                || {
+                    AgentHomeError::integrity(
+                        "invalid_stop_transition",
+                        format!("Cannot request stop from state {:?}.", job.state),
+                    )
+                },
+            )?;
             job.state = JobState::StopRequested;
             job.stop_requested_at = Some(now);
             job.stop_confirmed_at = None;
@@ -1463,28 +1479,54 @@ impl ProjectContextPackStore {
         live_policy: &PolicySnapshot,
         now: DateTime<Utc>,
     ) -> Result<Proposal, AgentHomeError> {
-        let preview = self.inspect_staged_handoff(proposal_id)?;
-        ensure(preview.proposal.approval_binding_v3.is_none(), || {
+        let existing = self
+            .list_proposals()?
+            .into_iter()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        ensure(existing.status == ProposalStatus::Pending, || {
+            AgentHomeError::denied("proposal_not_pending", format!("Legacy proposal is {:?}, not pending.", existing.status))
+        })?;
+        ensure(existing.approval_binding_v3.is_none(), || {
             AgentHomeError::Invalid("Proposal already carries ApprovalBindingV3.".into())
         })?;
-        let pid = preview
-            .proposal
-            .project_id
-            .ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
-        let fresh = self.rehearse_handoff(
+        let pid = existing.project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+        let preview = self.inspect_staged_handoff(proposal_id)?;
+        // Claim the legacy proposal atomically under lock so concurrent callers cannot mint duplicates.
+        self.store.mutate_locked(AgentHomeError::Storage, |s| {
+            let old = s
+                .proposals
+                .iter_mut()
+                .find(|p| p.proposal_id == proposal_id)
+                .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+            ensure(old.status == ProposalStatus::Pending && old.approval_binding_v3.is_none(), || {
+                AgentHomeError::denied("proposal_not_pending", format!("Legacy proposal is {:?}, not pending.", old.status))
+            })?;
+            old.status = ProposalStatus::Stale;
+            Ok(())
+        })?;
+        let fresh = match self.rehearse_handoff(
             &preview.proposer,
             live_policy,
             pid,
             &preview.title,
             &preview.content,
             now,
-        )?;
-        self.store.mutate_locked(AgentHomeError::Storage, |s| {
-            if let Some(old) = s.proposals.iter_mut().find(|p| p.proposal_id == proposal_id) {
-                old.status = ProposalStatus::Stale;
+        ) {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                let _ = self.store.mutate_locked(AgentHomeError::Storage, |s| {
+                    if let Some(old) = s.proposals.iter_mut().find(|p| p.proposal_id == proposal_id)
+                        && old.status == ProposalStatus::Stale
+                    {
+                        old.status = ProposalStatus::Pending;
+                    }
+                    Ok(())
+                });
+                return Err(err);
             }
-            Ok(())
-        })?;
+        };
+        let _ = fs::remove_file(self.staged_draft_path(proposal_id));
         Ok(fresh)
     }
 
@@ -2538,5 +2580,145 @@ mod approval_binding_v3_enforcement_tests {
         let got_ids: Vec<Uuid> = got.iter().map(|e| e.receipt.payload.receipt_id).collect();
         assert_eq!(got_ids, newest_ids);
         assert!(got.iter().all(|e| e.verified));
+    }
+
+    #[test]
+    fn request_stop_rejects_terminal_states_and_allows_recoverable_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Utc::now();
+        let pid = Uuid::new_v4();
+        let mut journal = JobJournal::open(dir.path()).unwrap();
+
+        for terminal in [JobState::Completed, JobState::Failed, JobState::Cancelled, JobState::Stopped] {
+            let id = Uuid::new_v4();
+            journal
+                .upsert(DurableJob {
+                    job_id: id,
+                    principal_id: pid,
+                    op_id: "test.terminal".into(),
+                    state: terminal,
+                    created_at: base,
+                    updated_at: base,
+                    ..Default::default()
+                })
+                .unwrap();
+            let err = journal.request_stop(id, base).unwrap_err();
+            assert_eq!(err.code(), "invalid_stop_transition", "terminal state {terminal:?} must refuse request_stop");
+            let persisted = journal.list().unwrap().into_iter().find(|j| j.job_id == id).unwrap();
+            assert_eq!(persisted.state, terminal, "terminal state {terminal:?} must remain unchanged");
+        }
+
+        for active in [
+            JobState::Queued,
+            JobState::Running,
+            JobState::Reconciling,
+            JobState::SuspendedOnSleep,
+            JobState::StopUnconfirmed,
+        ] {
+            let id = Uuid::new_v4();
+            journal
+                .upsert(DurableJob {
+                    job_id: id,
+                    principal_id: pid,
+                    op_id: "test.active".into(),
+                    state: active,
+                    created_at: base,
+                    updated_at: base,
+                    ..Default::default()
+                })
+                .unwrap();
+            let stopped = journal.request_stop(id, base).unwrap();
+            assert_eq!(stopped.state, JobState::StopRequested, "active state {active:?} should transition to StopRequested");
+        }
+    }
+
+    #[test]
+    fn upgrade_legacy_handoff_proposal_rejects_replay_and_removes_legacy_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let mut policy_store = PolicyEpochStore::open(dir.path());
+        let policy = policy_store.observe(PolicyDimensions::default(), now).unwrap();
+        let mut store = ProjectContextPackStore::open(dir.path()).unwrap();
+        let pack = store
+            .upsert_pack(
+                ProjectContextPack {
+                    project_id: Uuid::new_v4(),
+                    name: "Legacy Replay Pack".into(),
+                    pack_version: 1,
+                    pack_sha256: String::new(),
+                    approved_folders: vec![],
+                    output_folder: None,
+                    private_terms: vec![],
+                    local_notes: String::new(),
+                    allowed_providers: vec![],
+                    max_task_cost_micro_usd: None,
+                    handoff_artifacts: vec![],
+                    updated_at: now,
+                },
+                now,
+            )
+            .unwrap();
+        let proposer = Principal {
+            principal_id: Uuid::new_v4(),
+            kind: PrincipalKind::LocalApp,
+            label: "Claude Code".into(),
+            parent_principal_id: None,
+            harness_id: Some("claude-code".into()),
+        };
+        let owner = Principal {
+            principal_id: Uuid::nil(),
+            kind: PrincipalKind::Owner,
+            label: "Owner".into(),
+            parent_principal_id: None,
+            harness_id: None,
+        };
+
+        let staged = store
+            .rehearse_handoff(&proposer, &policy, pack.project_id, "Legacy Draft", "Body content.", now)
+            .unwrap();
+        let rejected = store
+            .rehearse_handoff(&proposer, &policy, pack.project_id, "Denied Legacy", "Denied body.", now)
+            .unwrap();
+        store.deny_proposal(rejected.proposal_id, &owner, Some("no")).unwrap();
+
+        // Simulate preserved pre-V3 proposals by removing approvalBindingV3 on disk.
+        let packs_path = dir.path().join("agent-home").join("packs.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&packs_path).unwrap()).unwrap();
+        for p in doc["proposals"].as_array_mut().unwrap().iter_mut() {
+            p.as_object_mut().unwrap().remove("approvalBindingV3");
+        }
+        fs::write(&packs_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        let mut store = ProjectContextPackStore::open(dir.path()).unwrap();
+        // Upgrading a rejected legacy proposal must fail closed without minting a pending proposal.
+        let err_denied = store
+            .upgrade_legacy_handoff_proposal(rejected.proposal_id, &policy, now)
+            .unwrap_err();
+        assert_eq!(err_denied.code(), "proposal_not_pending");
+
+        // First upgrade of pending legacy proposal succeeds, marks old Stale, and deletes legacy staged draft.
+        let upgraded = store
+            .upgrade_legacy_handoff_proposal(staged.proposal_id, &policy, now)
+            .unwrap();
+        assert_eq!(upgraded.status, ProposalStatus::Pending);
+        assert!(upgraded.approval_binding_v3.is_some());
+        assert_ne!(upgraded.proposal_id, staged.proposal_id);
+        assert!(
+            !store.staged_draft_path(staged.proposal_id).exists(),
+            "legacy staged draft must be deleted after upgrade"
+        );
+
+        // Replaying upgrade on the same legacy proposal_id must fail with proposal_not_pending and never duplicate.
+        let err_replay = store
+            .upgrade_legacy_handoff_proposal(staged.proposal_id, &policy, now)
+            .unwrap_err();
+        assert_eq!(err_replay.code(), "proposal_not_pending");
+        let pending_count = store
+            .list_proposals()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.status == ProposalStatus::Pending)
+            .count();
+        assert_eq!(pending_count, 1, "replay must never mint duplicate pending proposals");
     }
 }

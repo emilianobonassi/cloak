@@ -149,7 +149,7 @@ final class MainWindowSelection {
     var privateRail: PrivateFundsRail = .defaultRail {
         didSet {
             if privateRail != oldValue {
-                requestedEVMTab = nil
+                if privateRail != .evm { requestedEVMTab = nil }
                 let name = privateRail.rawValue
                 Speed.untilDrawn("private rail \(name)")
             }

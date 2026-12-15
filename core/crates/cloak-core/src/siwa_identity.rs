@@ -791,12 +791,15 @@ impl SiwaIdentityManager {
         let bounded_calls = max_calls.clamp(1, 10_000);
         validate_siwa_grant_proposal_fields(&service_audience, &deduped, bounded_calls, ttl_minutes)?;
         let now = Utc::now();
-        let policy_epoch = crate::agent_home::PolicyEpochStore::open(&self.data_dir)
-            .current(now)
-            .ok()
-            .flatten()
-            .map(|s| s.policy_epoch)
-            .unwrap_or(0);
+        let mut epoch_store = crate::agent_home::PolicyEpochStore::open(&self.data_dir);
+        let policy_epoch = match epoch_store.current(now) {
+            Ok(Some(snap)) => snap.policy_epoch,
+            Ok(None) => epoch_store
+                .observe(crate::agent_home::PolicyDimensions::default(), now)
+                .map(|s| s.policy_epoch)
+                .map_err(|e| SiwaError::Io(std::io::Error::other(format!("policy epoch init: {e}"))))?,
+            Err(e) => return Err(SiwaError::Io(std::io::Error::other(format!("policy epoch read: {e}")))),
+        };
         let clean_label = task_label
             .map(|s| s.trim().chars().take(120).collect::<String>())
             .filter(|s| !s.is_empty());
@@ -914,11 +917,11 @@ impl SiwaIdentityManager {
                     reason: "Approved digest does not match the recomputed SIWA grant proposal contents.".into(),
                 });
             }
-            if snapshot.policy_epoch > 0 && snapshot.policy_epoch != live_policy_epoch {
+            if snapshot.policy_epoch == 0 || live_policy_epoch == 0 || snapshot.policy_epoch != live_policy_epoch {
                 return Err(SiwaError::ActionRefused {
                     code: "policy_epoch_drift".into(),
                     reason: format!(
-                        "Security posture changed since this grant was proposed (epoch {} vs live {}). Re-propose it to review.",
+                        "Security posture changed or lacked a valid epoch when this grant was proposed (epoch {} vs live {}). Re-propose it to review.",
                         snapshot.policy_epoch, live_policy_epoch
                     ),
                 });
@@ -1848,6 +1851,68 @@ mod tests {
             mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 1),
             Err(SiwaError::ActionRefused { ref code, .. }) if code == "empty_action_set"
         ));
+        assert!(mgr.list_grants(Some(agent.agent_id)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn propose_grant_initializes_policy_epoch_and_approve_rejects_epoch_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = SiwaIdentityManager::with_local_key_store(dir.path(), SiwaEndpointConfig::default());
+        let agent = mgr.create_identity("Fresh Epoch Bot", Some(8453)).unwrap();
+
+        // Even with no prior PolicyEpochStore observation, propose_action_grant initializes epoch >= 1.
+        let prop = mgr
+            .propose_action_grant(agent.agent_id, GrantCaller::NativeChat, "regents", vec![], vec![SiwaServiceAction::RegentsCheckIn], 2, Some(30), None)
+            .unwrap();
+        assert_eq!(prop.policy_epoch, 1);
+
+        // Live policy_epoch == 0 is always rejected fail-closed.
+        assert!(matches!(
+            mgr.approve_grant_proposal(prop.proposal_id, &prop.proposal_hash, 0),
+            Err(SiwaError::ActionRefused { ref code, .. }) if code == "policy_epoch_drift"
+        ));
+
+        // Legacy/tampered proposal with policyEpoch == 0 is rejected even if its hash matches epoch 0.
+        let zero_id = Uuid::new_v4();
+        let zero_hash = compute_siwa_proposal_hash(
+            zero_id,
+            agent.agent_id,
+            GrantCaller::NativeChat,
+            "regents",
+            &[DEFAULT_REGENTS_SERVICE_URL.to_string()],
+            &[SiwaServiceAction::RegentsCheckIn],
+            2,
+            Some(30),
+            None,
+            0,
+        )
+        .unwrap();
+        let state_path = dir.path().join("siwa").join("state.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        doc["grantProposals"].as_array_mut().unwrap().push(json!({
+            "proposalId": zero_id,
+            "agentId": agent.agent_id,
+            "agentName": agent.name,
+            "authenticatedCaller": {"kind": "nativeChat"},
+            "serviceAudience": "regents",
+            "allowedOrigins": [DEFAULT_REGENTS_SERVICE_URL],
+            "allowedActions": ["regents_check_in"],
+            "maxCalls": 2,
+            "ttlMinutes": 30,
+            "taskLabel": null,
+            "policyEpoch": 0,
+            "proposalHash": zero_hash,
+            "status": "pending",
+            "createdAt": Utc::now().to_rfc3339()
+        }));
+        fs::write(&state_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        for live_epoch in [0u64, 1u64] {
+            assert!(matches!(
+                mgr.approve_grant_proposal(zero_id, &zero_hash, live_epoch),
+                Err(SiwaError::ActionRefused { ref code, .. }) if code == "policy_epoch_drift"
+            ));
+        }
         assert!(mgr.list_grants(Some(agent.agent_id)).unwrap().is_empty());
     }
 }

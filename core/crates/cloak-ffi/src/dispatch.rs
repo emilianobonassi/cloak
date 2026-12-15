@@ -2166,6 +2166,10 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params; proposal_id: Uuid, approver: cloak_core::Principal, reason: Option<String>);
             val(packs()?.deny_proposal(p.proposal_id, &p.approver, p.reason.as_deref()).map_err(err)?)
         }
+        "agent_home.proposal_upgrade_legacy" => {
+            let p = ffi_params!(params; proposal_id: Uuid, live_policy: cloak_core::PolicySnapshot);
+            val(packs()?.upgrade_legacy_handoff_proposal(p.proposal_id, &p.live_policy, now).map_err(err)?)
+        }
         "agent_home.receipt_list" => {
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             val(cloak_core::ExecutionReceiptRecord::list_verified(&dir, limit).map_err(err)?)
@@ -2186,13 +2190,22 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
                 live_policy_epoch: u64,
                 expected_policy_epoch: Option<u64>
             );
-            if let Some(expected) = p.expected_policy_epoch
-                && expected > 0
-                && p.live_policy_epoch != expected
-            {
+            let Some(expected) = p.expected_policy_epoch.filter(|&e| e > 0) else {
                 return Err(FfiError::new(
                     "policy_epoch_drift",
-                    format!("expected epoch {expected}, live epoch is {}", p.live_policy_epoch),
+                    format!(
+                        "expectedPolicyEpoch must be a positive policy epoch (got {:?}, live epoch is {})",
+                        p.expected_policy_epoch, p.live_policy_epoch
+                    ),
+                ));
+            };
+            if p.live_policy_epoch == 0 || p.live_policy_epoch != expected {
+                return Err(FfiError::new(
+                    "policy_epoch_drift",
+                    format!(
+                        "expected epoch {expected}, live epoch is {}",
+                        p.live_policy_epoch
+                    ),
                 ));
             }
             let mgr = cloak_core::SiwaIdentityManager::open(&dir, Default::default());

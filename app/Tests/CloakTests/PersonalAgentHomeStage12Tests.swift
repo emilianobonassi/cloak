@@ -493,10 +493,121 @@ struct PersonalAgentHomeStage12Tests {
         #expect(approved.proposal.approvedGrantId == approved.grant.grantId)
         #expect(approved.grant.maxCalls == 3)
 
-        // Deny transitions the second proposal to denied.
+        // PolicyEpoch == 0 or omitted expectedPolicyEpoch is rejected fail-closed with policy_epoch_drift on pending pid2.
         let pid2 = try #require(UUID(uuidString: prop2Id))
+        for (liveEpoch, expectedEpoch) in [(UInt64(0), Optional(UInt64(0))), (UInt64(1), Optional(UInt64(0))), (UInt64(1), nil)] {
+            do {
+                _ = try await PersonalAgentHomeClient.approveSiwaGrantProposal(
+                    dataDir: root.path, proposalId: pid2, expectedProposalHash: hash2,
+                    livePolicyEpoch: liveEpoch, expectedPolicyEpoch: expectedEpoch
+                )
+                Issue.record("Expected policy_epoch_drift for live=\(liveEpoch), expected=\(String(describing: expectedEpoch))")
+            } catch let ffiErr as CloakFFIError {
+                #expect(ffiErr.code == "policy_epoch_drift")
+            }
+        }
+
+        // Deny transitions the second proposal to denied.
         let denied = try await PersonalAgentHomeClient.denySiwaGrantProposal(dataDir: root.path, proposalId: pid2, reason: "Not needed")
         #expect(denied.status == .denied)
         #expect(denied.denialReason == "Not needed")
+    }
+
+    @MainActor
+    @Test("State-machine hardening: terminal jobs refuse requestStopJob and legacy pre-V3 handoffs upgrade over FFI")
+    func terminalJobStopGuardAndLegacyHandoffUpgradeFFI() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "cloak-sm-hardening-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let policy = try await PersonalAgentHomeClient.observePolicy(
+            dataDir: root.path,
+            dimensions: PolicyDimensions(securityProfile: "localOnly", offlineSessionEnforced: false)
+        )
+        let principal = AgentPrincipal(kind: .owner, label: "Sean")
+        let running = try await PersonalAgentHomeClient.upsertJob(
+            dataDir: root.path,
+            job: DurableJob(principalId: principal.principalId, opId: "test.stop.guard", state: .running)
+        )
+        let stopReq = try await PersonalAgentHomeClient.requestStopJob(dataDir: root.path, jobId: running.jobId)
+        #expect(stopReq.state == .stopRequested)
+        let stopped = try await PersonalAgentHomeClient.confirmStopJob(dataDir: root.path, jobId: running.jobId)
+        #expect(stopped.state == .stopped)
+        // Terminal stopped job must reject further requestStopJob calls without mutating state.
+        await #expect(throws: Error.self) {
+            _ = try await PersonalAgentHomeClient.requestStopJob(dataDir: root.path, jobId: running.jobId)
+        }
+        let jobsAfter = try await PersonalAgentHomeClient.listJobs(dataDir: root.path)
+        #expect(jobsAfter.first(where: { $0.jobId == running.jobId })?.state == .stopped)
+
+        // Create a pack, stage a handoff via live MCP, strip approvalBindingV3 to simulate pre-V3 legacy draft, and upgrade via FFI.
+        let repoDir = root.appending(path: "repo")
+        let walletDir = root.appending(path: "wallet")
+        let permDir = root.appending(path: "perms")
+        let agentsFile = root.appending(path: "agents")
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: walletDir, withIntermediateDirectories: true)
+        let pack = try await PersonalAgentHomeClient.upsertPack(
+            dataDir: root.path,
+            pack: ProjectContextPack(name: "Legacy Upgrade Pack", approvedFolders: [repoDir.path], localNotes: "Test")
+        )
+        let sealingKey = SymmetricKey(size: .bits256)
+        let permCenter = PermissionCenter(folder: permDir)
+        let snapshot = LocalContextSnapshot(
+            approvedFolders: [repoDir.path],
+            taskmarketDataDir: root.path,
+            taskmarketSecurityProfile: "localOnly",
+            offlineSessionEnforced: false
+        )
+        let parts = Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue { _, _ in throw POSIXError(.EIO) },
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { sealingKey },
+            macRoute: { .local },
+            routeAllowed: { $0 == .local ? nil : "Cloud blocked" },
+            contextProvider: { _ in snapshot }
+        )
+        let door = Door(file: agentsFile, wallet: walletDir, parts: parts, permissionCenter: permCenter, port: { 0 })
+        await door.open()
+        defer { Task { await door.close() } }
+        let claudeKey = try #require(await door.add("Claude Code"))
+        let claudeApp = try #require(door.apps.first { $0.name == "Claude Code" })
+        permCenter.grant(appID: claudeApp.id, appName: claudeApp.name, scopes: [.writeDrafts], duration: .oneHour)
+        let rehearseBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": ["name": "cloak_pack_rehearse_handoff", "arguments": [
+                "projectId": pack.projectId.uuidString, "title": "Legacy Note", "content": "Preserve me."
+            ]]
+        ])
+        _ = try await cloakTestSendHTTP(method: "POST", url: door.contextMCPURL, apiKey: claudeKey, body: rehearseBody)
+        let staged = try #require(try await PersonalAgentHomeClient.listProposals(dataDir: root.path).first)
+        #expect(staged.approvalBindingV3 != nil)
+
+        let packsURL = root.appending(path: "agent-home/packs.json")
+        var packsJSON = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: packsURL)) as? [String: Any])
+        var propArray = try #require(packsJSON["proposals"] as? [[String: Any]])
+        propArray[0].removeValue(forKey: "approvalBindingV3")
+        packsJSON["proposals"] = propArray
+        try JSONSerialization.data(withJSONObject: packsJSON, options: [.prettyPrinted]).write(to: packsURL)
+
+        let upgraded = try await PersonalAgentHomeClient.upgradeLegacyHandoffProposal(
+            dataDir: root.path, proposalId: staged.proposalId, livePolicy: policy
+        )
+        #expect(upgraded.proposalId != staged.proposalId)
+        #expect(upgraded.status == .pending)
+        #expect(upgraded.approvalBindingV3 != nil)
+        let allProps = try await PersonalAgentHomeClient.listProposals(dataDir: root.path)
+        #expect(allProps.first(where: { $0.proposalId == staged.proposalId })?.status == .stale)
+        // Replaying upgrade on the same legacy proposal_id must fail and must not mint duplicate pending proposals.
+        await #expect(throws: Error.self) {
+            _ = try await PersonalAgentHomeClient.upgradeLegacyHandoffProposal(
+                dataDir: root.path, proposalId: staged.proposalId, livePolicy: policy
+            )
+        }
+        let afterReplay = try await PersonalAgentHomeClient.listProposals(dataDir: root.path)
+        #expect(afterReplay.filter { $0.status == .pending }.count == 1)
     }
 }

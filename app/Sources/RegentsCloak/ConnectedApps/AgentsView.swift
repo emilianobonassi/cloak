@@ -34,6 +34,8 @@ struct AgentsView: View {
     @State private var appHealthChecks: [UUID: Door.ConnectionCheck] = [:]; @State private var testingToolIDs: Set<String> = []
     @State private var toolTestResults: [String: Door.ConnectionCheck] = [:]; @State private var lastWireOutcome: AgentAutoWirer.WireOutcome?
     @State private var wireError: String?
+    @State private var detectToolsGen: UInt64 = 0
+    @State var hermesRefreshGen: UInt64 = 0
     @State var hermesStatus: HermesInstallationStatusDTO?; @State var hermesSelectedProfile = "default"
     @State var hermesLocalAux = false; @State var hermesWireMCP = true; @State var hermesBusy = false; @State var showHermesOptions = false
     @State var hermesAuditing = false; @State var hermesAuditReport: HermesCloudAuditReportDTO?
@@ -267,6 +269,8 @@ struct AgentsView: View {
     }
 
     func refreshDetectedTools() async {
+        detectToolsGen &+= 1
+        let gen = detectToolsGen
         let baseURL = door.baseURL, openAIBaseURL = door.address, contextMCPURL = door.contextMCPURL, registeredApps = door.apps
         let (tools, wired, mcpWired) = await Task.detached(priority: .utility) {
             let found = LocalToolDetector.detectInstalled(); var connections: [String: WiredTool] = [:], mcpSet: Set<String> = []
@@ -279,6 +283,7 @@ struct AgentsView: View {
             }
             return (found, connections, mcpSet)
         }.value
+        guard gen == detectToolsGen else { return }
         detectedTools = tools; wiredTools = wired; wiredContextMCP = mcpWired
     }
 

@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
-  formatAgentHomeProfile, formatJobState, formatProposalStatus, formatSiwaActionName,
-  isHandoffProposalStale, isSiwaProposalStale, jobActionKind, ownerAuthLabel, parseMultilineList,
+  canRecoverHandoffJob, formatAgentHomeProfile, formatJobState, formatProposalStatus, formatSiwaActionName,
+  isHandoffProposalStale, isLegacyPreV3Handoff, isSiwaProposalStale, jobActionKind, ownerAuthLabel, parseMultilineList,
 } from "../src/lib/agentHome.ts";
 import { resolveScreenRoute } from "../src/lib/navigation.ts";
 import type { AgentHomeDurableJobDto, AgentHomePolicySnapshotDto, AgentHomeProposalDto, SiwaGrantProposalDto } from "../src/types/cloak.ts";
@@ -86,17 +86,33 @@ test("Handoff and SIWA proposal staleness fail closed on PolicyEpoch drift, post
   };
   assert.equal(isSiwaProposalStale(siwaProp, samplePolicy), null);
   assert.match(isSiwaProposalStale(siwaProp, { ...samplePolicy, policyEpoch: 4 }) ?? "", /Epoch #3/);
+  // Missing / zero PolicyEpoch is always rejected fail-closed even when livePolicy is null or epoch 0.
+  assert.match(isSiwaProposalStale({ ...siwaProp, policyEpoch: 0 }, samplePolicy) ?? "", /missing a valid PolicyEpoch/i);
+  assert.match(isSiwaProposalStale({ ...siwaProp, policyEpoch: 0 }, null) ?? "", /missing a valid PolicyEpoch/i);
+
+  // Legacy pre-V3 handoff proposals require explicit re-rehearsal before approval.
+  const legacyHandoff: AgentHomeProposalDto = { ...baseHandoff, opId: "cloak_pack_save_handoff" };
+  assert.equal(isLegacyPreV3Handoff(legacyHandoff), true);
+  assert.match(isHandoffProposalStale(legacyHandoff, samplePolicy, beforeExpiry) ?? "", /ApprovalBindingV3/);
+  const v3Handoff: AgentHomeProposalDto = { ...legacyHandoff, approvalBindingV3: { schemaVersion: 3 } };
+  assert.equal(isLegacyPreV3Handoff(v3Handoff), false);
+  assert.equal(isHandoffProposalStale(v3Handoff, samplePolicy, beforeExpiry), null);
 });
 
-test("Durable job action helper separates stop request from stop confirmation", () => {
-  const mk = (state: string): AgentHomeDurableJobDto => ({
-    jobId: "j-1", opId: "handoff", state, createdAt: "2026-12-14T20:00:00Z", updatedAt: "2026-12-14T20:00:00Z",
+test("Durable job action helper separates stop request, stop confirmation, and handoff recovery", () => {
+  const mk = (state: string, opId = "handoff", proposalId?: string): AgentHomeDurableJobDto => ({
+    jobId: "j-1", opId, proposalId, state, createdAt: "2026-12-14T20:00:00Z", updatedAt: "2026-12-14T20:00:00Z",
   });
   assert.equal(jobActionKind(mk("running")), "stop");
   assert.equal(jobActionKind(mk("reconciling")), "stop");
   assert.equal(jobActionKind(mk("stopRequested")), "confirmStop");
   assert.equal(jobActionKind(mk("stopUnconfirmed")), "confirmStop");
   assert.equal(jobActionKind(mk("completed")), null);
+  assert.equal(canRecoverHandoffJob(mk("reconciling", "cloak_pack_save_handoff", "p-1")), true);
+  assert.equal(canRecoverHandoffJob(mk("partialCompleted", "cloak_pack_save_handoff", "p-1")), true);
+  assert.equal(canRecoverHandoffJob(mk("reconciling", "cloak_pack_save_handoff")), false);
+  assert.equal(canRecoverHandoffJob(mk("completed", "cloak_pack_save_handoff", "p-1")), false);
+  assert.equal(canRecoverHandoffJob(mk("reconciling", "other_op", "p-1")), false);
 });
 
 test("AgentHomeView wires agent_home_action and Tauri backend enforces OS owner auth on approvals", () => {
@@ -104,7 +120,14 @@ test("AgentHomeView wires agent_home_action and Tauri backend enforces OS owner 
   assert.doesNotMatch(view, /\bselect-none\b/);
   assert.match(view, /agentHomeAction/);
   assert.match(view, /proposal_approve_handoff/);
+  assert.match(view, /proposal_upgrade_legacy/);
+  assert.match(view, /handoff_recover/);
+  assert.match(view, /!policy \|\| policy\.policyEpoch <= 0/);
   assert.match(view, /siwa_grant_approve/);
+
+  const regentsView = fs.readFileSync(path.join(ROOT, "src/views/RegentsView.tsx"), "utf8");
+  assert.match(regentsView, /if \(torNeeded\) cancel\(\)/);
+  assert.match(regentsView, /targetSlug: string,\s*targetLocal: boolean/);
 
   const tauriLib = fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8");
   assert.match(tauriLib, /matches!\(action\.as_str\(\),\s*"proposal_approve_handoff"\s*\|\s*"handoff_recover"\s*\|\s*"siwa_grant_approve"\)/);
@@ -113,6 +136,8 @@ test("AgentHomeView wires agent_home_action and Tauri backend enforces OS owner 
   const macView = fs.readFileSync(path.resolve(ROOT, "../app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift"), "utf8");
   assert.match(macView, /OwnerAuth\.authenticateForSigning/);
   assert.match(macView, /approveSiwaGrantProposal/);
+  assert.match(macView, /upgradeLegacyHandoffProposal/);
+  assert.match(macView, /recoverHandoff/);
 
   const rustSiwa = fs.readFileSync(path.resolve(ROOT, "../core/crates/cloak-core/src/siwa_identity.rs"), "utf8");
   assert.match(rustSiwa, /recomputed != snapshot\.proposal_hash \|\| recomputed != expected_proposal_hash/);

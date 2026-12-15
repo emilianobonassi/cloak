@@ -693,6 +693,7 @@ export interface AgentHomeProposalDto {
   plainEnglishSummary: string; exactEffect: string; reversibility: string;
   secretCount: number; redactedTermCount: number; destinationLabel: string;
   costCeilingMicroUsd: number; expiresAt: string; status: AgentHomeProposalStatus;
+  approvalBindingV3?: Record<string, unknown> | null;
 }
 export interface AgentHomeStagedDraftDto {
   proposal: AgentHomeProposalDto; title: string; content: string; contentSha256: string;

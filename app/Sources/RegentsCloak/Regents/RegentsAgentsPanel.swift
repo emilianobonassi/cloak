@@ -31,6 +31,8 @@ struct RegentsAgentsPanel: View {
     @State private var progress: String?
     @State private var problem: String?
     @State private var showCodePage = false
+    @State private var opTask: Task<Void, Never>?
+    @State private var opSeq: UInt64 = 0
     private var busy: Bool { progress != nil }
     private var online: Bool { settings.regentsOnline }
     private var torNeeded: Bool { settings.regentsTorNeeded }
@@ -67,9 +69,10 @@ struct RegentsAgentsPanel: View {
         }
         .modalEditingGuard(busy)
         .onAppear(perform: refresh)
-        .onChange(of: online) { code = ""; showCodePage = false }
-        .onChange(of: settings.activeProjectProfileID) { code = ""; showCodePage = false; selection.activeSheet = nil }
-        .onDisappear { code = "" }
+        .onChange(of: online) { _, isOnline in code = ""; showCodePage = false; if !isOnline { cancelOp() } }
+        .onChange(of: torNeeded) { _, needed in if needed { cancelOp() } }
+        .onChange(of: settings.activeProjectProfileID) { cancelOp(); code = ""; showCodePage = false; selection.activeSheet = nil }
+        .onDisappear { cancelOp(); code = "" }
         .sheet(isPresented: $showCodePage) {
             let url = URL(string: "https://regents.sh/account/agents")!
             ExternalBrowserConfirmSheet(url: url, onConfirm: {
@@ -115,37 +118,58 @@ struct RegentsAgentsPanel: View {
         }
     }
 
-    private func close() { if !busy { code = ""; selection.activeSheet = nil } }
+    private func cancelOp() {
+        opSeq &+= 1
+        opTask?.cancel()
+        opTask = nil
+        progress = nil
+    }
+
+    private func close() { if !busy { cancelOp(); code = ""; selection.activeSheet = nil } }
 
     private func refresh() {
+        guard !busy else { return }
+        opSeq &+= 1
+        let seq = opSeq
         progress = "Reading agents…"; problem = nil
-        Task {
-            defer { progress = nil }
+        let call = RegentsWorkCall(settings, "identities")
+        opTask = Task {
+            defer { if opSeq == seq { progress = nil; opTask = nil } }
             do {
-                let page = try await RegentsWorkCall(settings, "identities").read()
+                let page = try await call.read()
+                guard !Task.isCancelled, opSeq == seq else { return }
                 agents = page.items
                 if let initialID { selected = page.items.first { $0.input == initialID }?.input ?? "" }
                 else { selected = page.items.first?.input ?? "" }
-            } catch { problem = error.localizedDescription }
+            } catch {
+                guard !Task.isCancelled, opSeq == seq else { return }
+                problem = error.localizedDescription
+            }
         }
     }
 
     private func submit(_ op: String, _ input: String) {
         guard !busy, op == "create" || (online && !torNeeded) else { return }
+        opSeq &+= 1
+        let seq = opSeq
         var request = ["op": op, "input": input]
         if op == "pair" { request["code"] = code.trimmingCharacters(in: .whitespacesAndNewlines) }
         code = ""; problem = nil
         progress = op == "create" ? "Creating…" : op == "pair" ? "Pairing…" : "Checking…"
         let call = RegentsWorkCall(settings, request: request)
-        Task {
-            defer { progress = nil }
+        opTask = Task {
+            defer { if opSeq == seq { progress = nil; opTask = nil } }
             do {
                 let updated = try await call.readAgent()
+                guard !Task.isCancelled, opSeq == seq, op == "create" || (online && !torNeeded) else { return }
                 if let index = agents?.firstIndex(where: { $0.input == updated.input }) { agents?[index] = updated }
                 else { agents?.append(updated) }
                 selected = updated.input; name = ""
                 AccessibilityNotification.Announcement(updated.kind).post()
-            } catch { problem = error.localizedDescription; AccessibilityNotification.Announcement(error.localizedDescription).post() }
+            } catch {
+                guard !Task.isCancelled, opSeq == seq else { return }
+                problem = error.localizedDescription; AccessibilityNotification.Announcement(error.localizedDescription).post()
+            }
         }
     }
 }

@@ -170,7 +170,7 @@ extension PrivateFundsTeardownCoordinator {
         if AppSettings.standard.offlineSessionEnforced {
             return .offlineEnforced
         }
-        if AppSettings.standard.securityProfile == .localOnly {
+        if AppSettings.standard.effectiveSecurityProfile == .localOnly {
             return .localOnlyProfile
         }
         return nil
