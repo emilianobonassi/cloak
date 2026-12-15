@@ -1,8 +1,8 @@
 # Regents Cloak: agent instructions
 
 Live desktop release line as of `2026-12-15`:
-- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.2` release line superseding `0.11.1 (1277)` (integrates DeepSeek-V4.1-Flash-1214, Darkbloom 10x, Bio/Molecule/marimo, Arkhai SCM + dedicated Arkhai Wallet, Pearl B9–B11, NEAR E2EE v4, Yukon Phase 2–3, POIDH 10x, IMD PR4/5, official logos, `0.11.2` Screen QA polish, and `50` TLA+ models / `233` configs; dev-gated Zama/Tacit/SEAL remain excluded from production bundles).
-- **Windows 11 & Linux (`0.11.1`):** Published Beta prereleases (`windows-0.11.1`, `linux-0.11.1`) via `windows-hyperv-boot.yml` and `linux-release.yml` (next synchronized cut follows `0.11.2`).
+- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.3` release line superseding `0.11.2 (1414)` (integrates 1-click Paranoid Mode, Aztec Private preview + `zk.money` + `anon_funds_aztec`, live `hegota-devnet-0` + `EIP-8182`, Nemotron-3.5-Decision-8B + 4-category Local Models tabs, OpenFace 10x Hub, Local PQC Audit, native Antseed Colony worker, IMD Phase 2C+2D + virtualized scrolling, Arkhai/Darkbloom/Bio/Tacit state-machine & `/break-ui` upgrades, macOS 26.0 Metal shaders, Regents colored Crown gallery, and `50` TLA+ models / `233` configs; Aztec/PQAI/SEAL/Tacit/Zama mainnet locks remain active).
+- **Windows 11 & Linux (`0.11.1`):** Published Beta prereleases (`windows-0.11.1`, `linux-0.11.1`) via `windows-hyperv-boot.yml` and `linux-release.yml` (next synchronized cut follows `0.11.3`).
 
 Verify each platform's release record, signed artifact, and download independently before announcing availability. Never describe unshipped `main` commits as released.
 

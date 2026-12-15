@@ -8,7 +8,7 @@
 
 **Mac 0.10.9 Beta (878).** IMD and POIDH lookups are public reads. Drafting a review in Chat does not authorize any transaction. Arkhai SCM compares quotes locally and cannot reserve capacity.
 
-> **Beta software** — Mac Stable + Beta `0.11.2` (superseding `0.11.1 (1277)`), Windows `0.11.1`, Linux `0.11.1`. Cloak is public beta software and has not yet undergone an independent third-party security audit. Treat Cloak wallets as **small working balances only** (e.g., $5–$20), not long-term storage.
+> **Beta software** — Mac Stable + Beta `0.11.3` (superseding `0.11.2 (1414)`), Windows `0.11.1`, Linux `0.11.1`. Cloak is public beta software and has not yet undergone an independent third-party security audit. Treat Cloak wallets as **small working balances only** (e.g., $5–$20), not long-term storage; Aztec, PQAI, SEAL, Tacit, and Zama mainnet locks remain active.
 
 Cloak never requires a Regents account and never holds custody of your keys or funds. Every crypto payment rail in Cloak generates a local key on your device, isolated per rail, and **never synced to iCloud** (or cloud backup).
 

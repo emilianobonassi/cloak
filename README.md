@@ -14,7 +14,7 @@
 ![Regents Cloak](docs/media/cloak-hero.jpg)
 
 > **Desktop releases**
-> - **macOS** synchronized **0.11.2 (Stable + Beta)** supersedes `0.11.1 (1277)` with DeepSeek-V4.1-Flash-1214 (64 GB+), Darkbloom 10x Console, Bio/Molecule/marimo, Arkhai SCM 3B/4A/4B + dedicated Arkhai Wallet, Pearl B9–B11, NEAR E2EE v4, Yukon Phase 2–3, POIDH 10x, IMD PR4/5, official integration logos, full-app `0.11.2` Screen QA polish, and `50` Everystate TLA+ models (`233` configs).
+> - **macOS** synchronized **0.11.3 (Stable + Beta)** supersedes `0.11.2 (1414)` with 1-click Paranoid Mode, Aztec Private preview (`zk.money`), live `hegota-devnet-0` + `EIP-8182`, NVIDIA Nemotron-3.5-Decision-8B & 4-category Local Models tabs, OpenFace 10x Hub, Local PQC Audit, native Antseed Colony worker, IMD Phase 2C+2D + virtualized scrolling, Arkhai/Darkbloom/Bio/Tacit Pass-2 upgrades, macOS 26.0 Metal shaders, colored Regents Crown gallery, and `50` Everystate TLA+ models (`233` configs). Mainnet locks remain active on Aztec, PQAI, SEAL, Tacit, and Zama previews.
 > - **Upgrading from 0.10.8 (774), 0.10.10 (919), or 0.11.0 (1188)?** In **All modes**, choose **Check for Updates…** in the Cloak menu. See [Mac update instructions](docs/release.md#updating-cloak-on-macos) for offline installation and future previews.
 > - **Windows 11** offers [0.11.1 Beta](https://github.com/regents-ai/cloak/releases/tag/windows-0.11.1) Setup and MSI installers (signed for in-app updates via `windows/beta-update.json`).
 > - **Linux** offers [0.11.1 Beta](https://github.com/regents-ai/cloak/releases/tag/linux-0.11.1) as DEB and RPM packages for x64 and ARM64, plus an AppImage for x64.
