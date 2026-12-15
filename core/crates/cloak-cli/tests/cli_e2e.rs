@@ -67,7 +67,11 @@ fn binary_rag_index_search_and_vault_export_inspect_work_end_to_end() {
 fn binary_models_bridge_tor_and_hyperv_commands_output_valid_json() {
     let (bin, dir) = (env!("CARGO_BIN_EXE_cloak"), tempfile::tempdir().unwrap());
     let dp = dir.path().to_str().unwrap();
-    assert_eq!(run_ok_json(bin, &["models", "list", "--models-dir", dp, "--json"], "models")["models"].as_array().unwrap().len(), 9);
+    let listed_models = run_ok_json(bin, &["models", "list", "--models-dir", dp, "--json"], "models");
+    let models = listed_models["models"].as_array().unwrap();
+    assert_eq!(models.len(), 11);
+    let model_ids: Vec<&str> = models.iter().filter_map(|m| m["spec"]["id"].as_str()).collect();
+    assert!(model_ids.contains(&"deepseek-v41-flash-1214-iq1m") && model_ids.contains(&"deepseek-v41-flash-1214-iq1s"));
     let b = run_ok_json(bin, &["bridge", "quote", "--origin", "arcUSDC", "--destination", "baseUSDC", "--amount", "$5.25", "--json"], "bridge");
     assert_eq!((&b["origin"], &b["destination"], &b["amountAtomic"]), (&serde_json::json!("arcUSDC"), &serde_json::json!("baseUSDC"), &serde_json::json!("5250000000000000000")));
     let tor = run_ok_json(bin, &["tor", "status", "--data-dir", dp, "--json"], "tor");
