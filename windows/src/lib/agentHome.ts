@@ -59,12 +59,27 @@ export function formatSiwaActionName(code: string): string {
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+export function isLegacyPreV3Handoff(proposal: AgentHomeProposalDto): boolean {
+  return proposal.status === "pending"
+    && proposal.opId.trim().toLowerCase() === "cloak_pack_save_handoff"
+    && !proposal.approvalBindingV3;
+}
+
+export function canRecoverHandoffJob(job: AgentHomeDurableJobDto): boolean {
+  return (job.state === "reconciling" || job.state === "partialCompleted")
+    && job.opId === "cloak_pack_save_handoff"
+    && Boolean(job.proposalId);
+}
+
 export function isHandoffProposalStale(
   proposal: AgentHomeProposalDto,
   livePolicy: AgentHomePolicySnapshotDto | null,
   nowMs: number = Date.now(),
 ): string | null {
   if (proposal.status !== "pending") return null;
+  if (isLegacyPreV3Handoff(proposal)) {
+    return "This draft predates exact-effect ApprovalBindingV3. Re-rehearse it under your current privacy settings before approving.";
+  }
   const expiresMs = Date.parse(proposal.expiresAt);
   if (Number.isFinite(expiresMs) && nowMs >= expiresMs) {
     return "This draft expired before approval. Ask the agent to prepare it again.";
@@ -80,7 +95,10 @@ export function isSiwaProposalStale(
   livePolicy: AgentHomePolicySnapshotDto | null,
 ): string | null {
   if (proposal.status !== "pending") return null;
-  if (livePolicy && proposal.policyEpoch > 0 && livePolicy.policyEpoch !== proposal.policyEpoch) {
+  if (!proposal.policyEpoch || proposal.policyEpoch <= 0) {
+    return "This grant request is missing a valid PolicyEpoch. Run cloak siwa grant again.";
+  }
+  if (livePolicy && livePolicy.policyEpoch !== proposal.policyEpoch) {
     return `Privacy settings changed since Epoch #${proposal.policyEpoch} (now #${livePolicy.policyEpoch}). Run cloak siwa propose-grant again.`;
   }
   return null;

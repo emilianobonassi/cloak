@@ -2,6 +2,7 @@ import CloakChat
 import CloakControl
 import CloakDoor
 import CloakSupervisor
+import CryptoKit
 import Foundation
 import Observation
 import SwiftUI
@@ -18,22 +19,54 @@ final class AgentHomeStore {
     private(set) var jobs: [DurableJob] = []
     private(set) var receipts: [VerifiedReceiptEntry] = []
     private(set) var loading = false
+    private(set) var busyJobIDs: Set<UUID> = []
     var errorMessage: String?
     var statusNotice: String?
 
     private var refreshGen: UInt64 = 0
+    private var startupReconciled = false
+
+    private static func privateTermsDigest(_ raw: String) -> String {
+        let terms = Array(Set(PrivacyShieldPolicy.parsePrivateTerms(raw))).sorted()
+        guard !terms.isEmpty else { return "" }
+        var hasher = SHA256()
+        for term in terms {
+            hasher.update(data: Data(term.utf8))
+            hasher.update(data: Data([0]))
+        }
+        return "sha256:" + hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
 
     static func liveDimensions(settings: AppSettings, supervisor: Supervisor) -> PolicyDimensions {
+        let effective = settings.effectiveSecurityProfile
+        let offline = settings.offlineSessionEnforced
+        let requireTor = settings.tokenTor || effective == .anonCloud
+        let antseedServing = (AppDelegate.current?.madeAntseedMode?.servingActive == true)
+            || (AppDelegate.current?.madeAntseedMode?.colony.active == true)
+        let malibuServing = AppDelegate.current?.madeMalibuStore?.hostDaemonRunning == true
+        #if DARKBLOOM
+        let dbState = AppDelegate.current?.madeDarkbloomMode?.state
+        let darkbloomServing = dbState == .serving || dbState == .loading || dbState == .connecting
+        #else
+        let darkbloomServing = false
+        #endif
         var dims = PolicyDimensions(
-            securityProfile: settings.effectiveSecurityProfile.rawValue,
-            offlineSessionEnforced: settings.offlineSessionEnforced,
+            securityProfile: effective.rawValue,
+            offlineSessionEnforced: offline,
             torRunning: supervisor.phase == .running,
             appsPaused: settings.doorPaused,
-            servingEnabled: false,
-            requireTorForWork: settings.tokenTor
+            servingEnabled: antseedServing || malibuServing || darkbloomServing,
+            requireTorForWork: requireTor
         )
-        dims.requireTorForCloud = settings.tokenTor
+        dims.requireTorForCloud = requireTor
+        dims.coverTrafficEnabled = settings.cover && !offline && effective != .localOnly
+        dims.localRewriterRequired = settings.promptRewriting != .off
+        dims.allowHttpsProvisioning = !offline && effective != .localOnly
+        dims.allowP2pDownload = !offline && effective == .privateCloud
+        dims.allowP2pSeeding = !offline && effective == .privateCloud
         dims.firewallLevel = settings.firewallLevel.rawValue
+        dims.neuralPiiFailClosed = settings.doorNeuralPIIFailurePolicy == .block
+        dims.globalPrivateTermsDigest = privateTermsDigest(settings.doorPrivateTerms)
         return dims
     }
 
@@ -43,6 +76,10 @@ final class AgentHomeStore {
         loading = true
         defer { if gen == refreshGen { loading = false } }
         let dir = Launch.layout.support.path
+        if !startupReconciled {
+            startupReconciled = true
+            _ = try? await PersonalAgentHomeClient.reconcileJobsOnStartup(dataDir: dir)
+        }
         let dims = Self.liveDimensions(settings: settings, supervisor: supervisor)
         do {
             async let policyTask = PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
@@ -94,9 +131,26 @@ final class AgentHomeStore {
 
     func approveStagedProposal(_ proposal: WorkProposal, settings: AppSettings, supervisor: Supervisor) async -> HandoffCommitOutcome? {
         let dir = Launch.layout.support.path
-        let dims = Self.liveDimensions(settings: settings, supervisor: supervisor)
         do {
-            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
+            let prePolicy = try await PersonalAgentHomeClient.observePolicy(
+                dataDir: dir,
+                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
+            )
+            _ = try prePolicy.requireAuthoritativeHash()
+            try proposal.validateBindingV3ForApproval(livePolicy: prePolicy, expectedStage: .finalPublish)
+            do {
+                try await OwnerAuth.authenticateForSigning(
+                    reason: "Approve and save staged agent handoff",
+                    bypassGrace: true
+                )
+            } catch OwnerAuth.Failure.cancelled {
+                errorMessage = "Touch ID / password verification was cancelled — proposal was not approved."
+                return nil
+            }
+            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(
+                dataDir: dir,
+                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
+            )
             _ = try freshPolicy.requireAuthoritativeHash()
             try proposal.validateBindingV3ForApproval(livePolicy: freshPolicy, expectedStage: .finalPublish)
             let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
@@ -116,6 +170,71 @@ final class AgentHomeStore {
             errorMessage = error.localizedDescription
             await refresh(settings: settings, supervisor: supervisor)
             await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return nil
+        }
+    }
+
+    func upgradeLegacyProposal(_ proposal: WorkProposal, settings: AppSettings, supervisor: Supervisor) async -> WorkProposal? {
+        let dir = Launch.layout.support.path
+        do {
+            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(
+                dataDir: dir,
+                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
+            )
+            let upgraded = try await PersonalAgentHomeClient.upgradeLegacyHandoffProposal(
+                dataDir: dir,
+                proposalId: proposal.proposalId,
+                livePolicy: freshPolicy
+            )
+            statusNotice = "Re-rehearsed draft under Epoch #\(freshPolicy.policyEpoch). Review and approve with Touch ID."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return upgraded
+        } catch {
+            errorMessage = error.localizedDescription
+            await refresh(settings: settings, supervisor: supervisor)
+            return nil
+        }
+    }
+
+    func recoverHandoffJob(_ job: DurableJob, settings: AppSettings, supervisor: Supervisor) async -> HandoffCommitOutcome? {
+        guard busyJobIDs.insert(job.jobId).inserted else { return nil }
+        defer { busyJobIDs.remove(job.jobId) }
+        guard let proposalId = job.proposalId else {
+            errorMessage = "Job is missing its proposal reference and cannot be recovered automatically."
+            return nil
+        }
+        let dir = Launch.layout.support.path
+        do {
+            do {
+                try await OwnerAuth.authenticateForSigning(
+                    reason: "Recover and finish interrupted agent handoff commit",
+                    bypassGrace: true
+                )
+            } catch OwnerAuth.Failure.cancelled {
+                errorMessage = "Touch ID / password verification was cancelled — recovery did not run."
+                return nil
+            }
+            let freshPolicy = try await PersonalAgentHomeClient.observePolicy(
+                dataDir: dir,
+                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
+            )
+            let owner = AgentPrincipal(kind: .owner, label: NSFullUserName().isEmpty ? "Owner" : NSFullUserName())
+            let outcome = try await PersonalAgentHomeClient.recoverHandoff(
+                dataDir: dir,
+                proposalId: proposalId,
+                approver: owner,
+                livePolicy: freshPolicy
+            )
+            statusNotice = "Recovered verified handoff \(outcome.artifact.fileName) (0600) with Ed25519 receipt."
+            errorMessage = nil
+            await refresh(settings: settings, supervisor: supervisor)
+            await UnifiedAgentProposalsStore.shared.refresh(settings: settings)
+            return outcome
+        } catch {
+            errorMessage = error.localizedDescription
+            await refresh(settings: settings, supervisor: supervisor)
             return nil
         }
     }
@@ -143,11 +262,16 @@ final class AgentHomeStore {
 
     func approveSiwaProposal(_ proposal: SiwaGrantProposalRecord, settings: AppSettings, supervisor: Supervisor) async -> SiwaGrantApprovalOutcome? {
         let dir = Launch.layout.support.path
-        let dims = Self.liveDimensions(settings: settings, supervisor: supervisor)
         do {
-            let prePolicy = try await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
-            let expectedEpoch = proposal.policyEpoch > 0 ? proposal.policyEpoch : prePolicy.policyEpoch
-            if proposal.policyEpoch > 0, prePolicy.policyEpoch != proposal.policyEpoch {
+            guard proposal.policyEpoch > 0 else {
+                errorMessage = "This SIWA grant proposal is missing a valid PolicyEpoch. Run cloak siwa grant again to re-stage."
+                return nil
+            }
+            let prePolicy = try await PersonalAgentHomeClient.observePolicy(
+                dataDir: dir,
+                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
+            )
+            if prePolicy.policyEpoch != proposal.policyEpoch {
                 errorMessage = "Security posture changed since Epoch #\(proposal.policyEpoch) (now #\(prePolicy.policyEpoch)). Re-propose this grant to review."
                 await refresh(settings: settings, supervisor: supervisor)
                 return nil
@@ -164,13 +288,16 @@ final class AgentHomeStore {
                 errorMessage = error.localizedDescription
                 return nil
             }
-            let livePolicy = try await PersonalAgentHomeClient.observePolicy(dataDir: dir, dimensions: dims)
+            let livePolicy = try await PersonalAgentHomeClient.observePolicy(
+                dataDir: dir,
+                dimensions: Self.liveDimensions(settings: settings, supervisor: supervisor)
+            )
             let outcome = try await PersonalAgentHomeClient.approveSiwaGrantProposal(
                 dataDir: dir,
                 proposalId: proposal.proposalId,
                 expectedProposalHash: proposal.proposalHash,
                 livePolicyEpoch: livePolicy.policyEpoch,
-                expectedPolicyEpoch: expectedEpoch
+                expectedPolicyEpoch: proposal.policyEpoch
             )
             statusNotice = "Approved SIWA access grant \(outcome.grant.grantId.uuidString.lowercased().prefix(8))… for \(proposal.agentName)."
             errorMessage = nil
@@ -206,6 +333,8 @@ final class AgentHomeStore {
     }
 
     func requestStop(jobId: UUID, settings: AppSettings, supervisor: Supervisor) async {
+        guard busyJobIDs.insert(jobId).inserted else { return }
+        defer { busyJobIDs.remove(jobId) }
         let dir = Launch.layout.support.path
         do {
             _ = try await PersonalAgentHomeClient.requestStopJob(dataDir: dir, jobId: jobId)
@@ -218,6 +347,8 @@ final class AgentHomeStore {
     }
 
     func confirmStop(jobId: UUID, settings: AppSettings, supervisor: Supervisor) async {
+        guard busyJobIDs.insert(jobId).inserted else { return }
+        defer { busyJobIDs.remove(jobId) }
         let dir = Launch.layout.support.path
         do {
             _ = try await PersonalAgentHomeClient.confirmStopJob(dataDir: dir, jobId: jobId)
@@ -279,6 +410,10 @@ struct AgentHomeView: View {
         showResolvedProposals ? store.siwaProposals : pendingSiwaProposals
     }
 
+    private var postureObservationKey: PolicyDimensions {
+        AgentHomeStore.liveDimensions(settings: settings, supervisor: supervisor)
+    }
+
     var body: some View {
         Form {
             postureSection
@@ -311,10 +446,14 @@ struct AgentHomeView: View {
         .textSelection(.enabled)
         .task {
             await store.refresh(settings: settings, supervisor: supervisor)
-            openDeepLinkedProposalIfNeeded()
+            await openDeepLinkedProposalIfNeeded(allowRefresh: false)
         }
-        .onChange(of: selection.selectedAgentHomeProposalID) { _, _ in
-            openDeepLinkedProposalIfNeeded()
+        .onChange(of: postureObservationKey) { _, _ in
+            Task { await store.refresh(settings: settings, supervisor: supervisor) }
+        }
+        .onChange(of: selection.selectedAgentHomeProposalID) { _, next in
+            guard let next, !next.isEmpty else { return }
+            Task { await openDeepLinkedProposalIfNeeded(allowRefresh: true) }
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -335,14 +474,19 @@ struct AgentHomeView: View {
             case .reviewProposal(let proposal):
                 ProposalReviewSheet(
                     proposal: proposal,
-                    livePolicy: store.livePolicy,
+                    store: store,
                     onApprove: { await store.approveStagedProposal(proposal, settings: settings, supervisor: supervisor) != nil },
+                    onUpgradeLegacy: {
+                        if let upgraded = await store.upgradeLegacyProposal(proposal, settings: settings, supervisor: supervisor) {
+                            activeSheet = .reviewProposal(upgraded)
+                        }
+                    },
                     onDeny: { reason in await store.denyProposal(proposal, reason: reason, settings: settings, supervisor: supervisor) }
                 )
             case .reviewSiwaProposal(let siwaProposal):
                 SiwaProposalReviewSheet(
                     proposal: siwaProposal,
-                    livePolicy: store.livePolicy,
+                    store: store,
                     onApprove: { await store.approveSiwaProposal(siwaProposal, settings: settings, supervisor: supervisor) != nil },
                     onDeny: { reason in await store.denySiwaProposal(siwaProposal, reason: reason, settings: settings, supervisor: supervisor) }
                 )
@@ -364,15 +508,29 @@ struct AgentHomeView: View {
         }
     }
 
-    private func openDeepLinkedProposalIfNeeded() {
+    private func openDeepLinkedProposalIfNeeded(allowRefresh: Bool) async {
         guard let target = selection.selectedAgentHomeProposalID, !target.isEmpty else { return }
-        if let match = store.proposals.first(where: { $0.proposalId.uuidString.caseInsensitiveCompare(target) == .orderedSame }) {
-            activeSheet = .reviewProposal(match)
-            selection.selectedAgentHomeProposalID = nil
-        } else if let siwaMatch = store.siwaProposals.first(where: { $0.proposalId.uuidString.caseInsensitiveCompare(target) == .orderedSame }) {
-            activeSheet = .reviewSiwaProposal(siwaMatch)
-            selection.selectedAgentHomeProposalID = nil
+        func tryOpen(_ id: String) -> Bool {
+            if let match = store.proposals.first(where: { $0.proposalId.uuidString.caseInsensitiveCompare(id) == .orderedSame }) {
+                activeSheet = .reviewProposal(match)
+                selection.selectedAgentHomeProposalID = nil
+                return true
+            }
+            if let siwaMatch = store.siwaProposals.first(where: { $0.proposalId.uuidString.caseInsensitiveCompare(id) == .orderedSame }) {
+                activeSheet = .reviewSiwaProposal(siwaMatch)
+                selection.selectedAgentHomeProposalID = nil
+                return true
+            }
+            return false
         }
+        if tryOpen(target) { return }
+        if allowRefresh {
+            await store.refresh(settings: settings, supervisor: supervisor)
+            guard selection.selectedAgentHomeProposalID == target else { return }
+            if tryOpen(target) { return }
+        }
+        selection.selectedAgentHomeProposalID = nil
+        store.statusNotice = "That proposal is no longer waiting for approval."
     }
 
     private var postureSection: some View {
@@ -663,16 +821,29 @@ struct AgentHomeView: View {
                                 .foregroundStyle(.tertiary)
                         }
                     } trailing: {
-                        if job.state == .running || job.state == .reconciling {
-                            Button("Request Stop") {
-                                Task { await store.requestStop(jobId: job.jobId, settings: settings, supervisor: supervisor) }
+                        let jobBusy = store.busyJobIDs.contains(job.jobId)
+                        HStack(spacing: 6) {
+                            if (job.state == .reconciling || job.state == .partialCompleted), job.opId == "cloak_pack_save_handoff", job.proposalId != nil {
+                                Button(jobBusy ? "Recovering…" : "Recover Commit") {
+                                    Task { _ = await store.recoverHandoffJob(job, settings: settings, supervisor: supervisor) }
+                                }
+                                .buttonStyle(.cloakProminent)
+                                .controlSize(.mini)
+                                .disabled(jobBusy)
                             }
-                            .controlSize(.mini)
-                        } else if job.state == .stopRequested || job.state == .stopUnconfirmed {
-                            Button("Confirm Stopped") {
-                                Task { await store.confirmStop(jobId: job.jobId, settings: settings, supervisor: supervisor) }
+                            if job.state == .running || job.state == .reconciling || job.state == .queued || job.state == .suspendedOnSleep {
+                                Button("Request Stop") {
+                                    Task { await store.requestStop(jobId: job.jobId, settings: settings, supervisor: supervisor) }
+                                }
+                                .controlSize(.mini)
+                                .disabled(jobBusy)
+                            } else if job.state == .stopRequested || job.state == .stopUnconfirmed {
+                                Button("Confirm Stopped") {
+                                    Task { await store.confirmStop(jobId: job.jobId, settings: settings, supervisor: supervisor) }
+                                }
+                                .controlSize(.mini)
+                                .disabled(jobBusy)
                             }
-                            .controlSize(.mini)
                         }
                     }
                 }
@@ -723,7 +894,7 @@ struct AgentHomeView: View {
             handoffError = nil
             activeSheet = .previewHandoff(verified)
         } catch {
-            handoffError = "Fail-closed read verification failed: \(error.localizedDescription)"
+            handoffError = "Read verification failed: \(error.localizedDescription)"
         }
     }
 
@@ -733,7 +904,8 @@ struct AgentHomeView: View {
     }
 
     private func isSiwaDrifted(_ prop: SiwaGrantProposalRecord) -> Bool {
-        guard let live = store.livePolicy, prop.policyEpoch > 0 else { return false }
+        if prop.policyEpoch == 0 { return true }
+        guard let live = store.livePolicy else { return false }
         return prop.policyEpoch != live.policyEpoch
     }
 
@@ -811,8 +983,9 @@ struct AgentHomeView: View {
 
 private struct ProposalReviewSheet: View {
     let proposal: WorkProposal
-    let livePolicy: PolicySnapshot?
+    let store: AgentHomeStore
     let onApprove: () async -> Bool
+    let onUpgradeLegacy: () async -> Void
     let onDeny: (String?) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
@@ -822,6 +995,7 @@ private struct ProposalReviewSheet: View {
     @State private var busy = false
     @State private var denyReason = ""
 
+    private var livePolicy: PolicySnapshot? { store.livePolicy }
     private var drifted: Bool {
         guard let live = livePolicy else { return false }
         return proposal.policyEpoch != live.policyEpoch || proposal.postureHash != live.postureHash
@@ -851,13 +1025,13 @@ private struct ProposalReviewSheet: View {
             if proposal.isLegacyPreV3Proposal {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.triangle.2.circlepath.circle.fill").foregroundStyle(.orange)
-                    Text("This draft predates exact-effect ApprovalBindingV3. Your draft content below is preserved, but it must be rehearsed again under the current security posture before you can approve it.")
+                    Text("This draft predates exact-effect ApprovalBindingV3. Your draft content below is preserved — re-rehearse it under the current security posture to approve with Touch ID.")
                         .font(.caption)
                 }
             } else if drifted {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
-                    Text("Security posture changed after this handoff was rehearsed. Approval is blocked fail-closed; ask the agent to rehearse again.")
+                    Text("Security posture changed after this handoff was rehearsed. Approval is blocked until the agent rehearses again.")
                         .font(.caption)
                 }
             } else if expired {
@@ -872,7 +1046,7 @@ private struct ProposalReviewSheet: View {
                     .frame(maxWidth: .infinity, minHeight: 160)
             } else if let err = loadError {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("Staged draft failed fail-closed verification", systemImage: "xmark.shield.fill")
+                    Label("Staged draft failed integrity verification", systemImage: "xmark.shield.fill")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.red)
                     Text(verbatim: err).font(.caption).foregroundStyle(.secondary)
@@ -922,31 +1096,48 @@ private struct ProposalReviewSheet: View {
                     }
                 }
                 .disabled(busy)
-                Button("Approve & Save (0600)") {
-                    busy = true
-                    Task {
-                        let ok = await onApprove()
-                        busy = false
-                        if ok { dismiss() }
+                if proposal.isLegacyPreV3Proposal, proposal.status == .pending, preview?.verified == true {
+                    Button("Re-rehearse for Approval") {
+                        busy = true
+                        Task {
+                            await onUpgradeLegacy()
+                            busy = false
+                        }
                     }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(busy)
+                } else {
+                    Button("Approve with Touch ID") {
+                        busy = true
+                        Task {
+                            let ok = await onApprove()
+                            busy = false
+                            if ok { dismiss() }
+                        }
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(!canApprove)
                 }
-                .buttonStyle(.cloakProminent)
-                .disabled(!canApprove)
             }
         }
         .padding(20)
         .frame(width: 580)
-        .task {
+        .task(id: proposal.proposalId) {
+            preview = nil
+            loadError = nil
             loading = true
             do {
-                preview = try await PersonalAgentHomeClient.inspectStagedHandoff(
+                let loaded = try await PersonalAgentHomeClient.inspectStagedHandoff(
                     dataDir: Launch.layout.support.path,
                     proposalId: proposal.proposalId
                 )
+                guard !Task.isCancelled else { return }
+                preview = loaded
             } catch {
+                guard !Task.isCancelled else { return }
                 loadError = error.localizedDescription
             }
-            loading = false
+            if !Task.isCancelled { loading = false }
         }
     }
 }
@@ -1072,7 +1263,7 @@ private struct VerifiedHandoffSheet: View {
 
 private struct SiwaProposalReviewSheet: View {
     let proposal: SiwaGrantProposalRecord
-    let livePolicy: PolicySnapshot?
+    let store: AgentHomeStore
     let onApprove: () async -> Bool
     let onDeny: (String?) async -> Bool
 
@@ -1080,8 +1271,10 @@ private struct SiwaProposalReviewSheet: View {
     @State private var busy = false
     @State private var denyReason = ""
 
+    private var livePolicy: PolicySnapshot? { store.livePolicy }
     private var drifted: Bool {
-        guard let live = livePolicy, proposal.policyEpoch > 0 else { return false }
+        if proposal.policyEpoch == 0 { return true }
+        guard let live = livePolicy else { return false }
         return proposal.policyEpoch != live.policyEpoch
     }
 
@@ -1094,9 +1287,7 @@ private struct SiwaProposalReviewSheet: View {
             HStack {
                 Text("Review SIWA Grant Proposal").font(.title3.weight(.semibold))
                 Spacer()
-                if proposal.policyEpoch > 0 {
-                    StatusPill("Staged Epoch #\(proposal.policyEpoch)", .off)
-                }
+                StatusPill(proposal.policyEpoch > 0 ? "Staged Epoch #\(proposal.policyEpoch)" : "Missing Epoch", proposal.policyEpoch > 0 ? .off : .blocked)
                 if let live = livePolicy {
                     StatusPill("Live Epoch #\(live.policyEpoch)", drifted ? .blocked : .ready)
                 }
@@ -1122,7 +1313,9 @@ private struct SiwaProposalReviewSheet: View {
             if drifted {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
-                    Text("Security posture changed after this grant was proposed. Approval is blocked fail-closed; run cloak siwa grant again to re-stage.")
+                    Text(proposal.policyEpoch == 0
+                         ? "This grant proposal predates PolicyEpoch tracking. Approval is blocked until you run cloak siwa grant again."
+                         : "Security posture changed after this grant was proposed. Approval is blocked until you run cloak siwa grant again to re-stage.")
                         .font(.caption)
                 }
             }

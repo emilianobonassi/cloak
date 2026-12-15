@@ -51,15 +51,15 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
   const [prompt, setPrompt] = useState<string | null>(null), [include, setInclude] = useState(false), [confirmUrl, setConfirmUrl] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const activeReqId = useRef<string | null>(null), listRef = useRef<HTMLDivElement>(null);
-  const prevAgentsOpen = useRef(agentsOpen), siwaLoaded = useRef(false);
+  const prevAgentsOpen = useRef(agentsOpen), reloadSiwaOnAgentsClose = useRef(false);
   const { copy } = useCopyText(onAnnounce);
   const { online, local, torNeeded } = evaluateRegentsAccess({ securityProfile: state.securityProfile, offlineSessionEnforced: state.offlineSessionEnforced, tokenTor: state.firewallSnapshot.tokenTor, torRunning }, slug);
   const profile = state.offlineSessionEnforced ? "Offline session" : SECURITY_PROFILE_META[state.securityProfile].title;
   const current = catalog.find((p) => p.kind === slug), page = pages[slug], draft = drafts[slug];
   const selected = page?.selected == null ? null : page.list.items[page.selected];
 
-  const readAct = useGuardedAsync(async (isCurrent, op: string, input: string = "", file?: File) => {
-    const reqId = !local && op !== "catalog" ? nextRequestId() : undefined;
+  const readAct = useGuardedAsync(async (isCurrent, targetSlug: string, targetLocal: boolean, op: string, input: string = "", file?: File, detailForOp?: string) => {
+    const reqId = !targetLocal && op !== "catalog" ? nextRequestId() : undefined;
     activeReqId.current = reqId ?? null;
     try {
       if (file) {
@@ -72,8 +72,13 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
         : await cloakIpc.regentsWork(op, input, reqId);
       if (!isCurrent()) return;
       if (op === "catalog") setCatalog(result.items);
-      else if (selected?.op === op && page) updatePage({ ...page, detail: result });
-      else updatePage({ list: result, selected: local && result.items.length === 1 ? 0 : undefined });
+      else {
+        setPages((all) => {
+          const cur = all[targetSlug];
+          if (detailForOp && detailForOp === op && cur) return { ...all, [targetSlug]: { ...cur, detail: result } };
+          return { ...all, [targetSlug]: { list: result, selected: targetLocal && result.items.length === 1 ? 0 : undefined } };
+        });
+      }
     } finally { if (isCurrent()) activeReqId.current = null; }
   });
   const busy = readAct.busy && !cancelled, error = readAct.error ?? "";
@@ -83,27 +88,42 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
     const cid = activeReqId.current; activeReqId.current = null;
     if (cid) void cloakIpc.regentsWork("cancel", cid, cid).catch(() => {});
   }
-  const show = (product: string, edit = false) => { if (slug === "siwa") clearPage(); else cancel(); setSlug(product); setEditing(edit); };
-  const updatePage = (value: Page) => setPages((all) => ({ ...all, [slug]: value }));
+  const show = (product: string, edit = false) => { if (slug === "siwa") clearPage("siwa"); else cancel(); setSlug(product); setEditing(edit); };
+  const updatePage = (value: Page, targetSlug = slug) => setPages((all) => ({ ...all, [targetSlug]: value }));
   const clearPage = (product = slug) => { cancel(); setPages((all) => { const next = { ...all }; delete next[product]; return next; }); };
-  const read = (op: string, input = "", file?: File) => { cancel(); setCancelled(false); return readAct.run(op, input, file); };
+  const read = (op: string, input = "", file?: File, targetSlug = slug, detailForOp?: string) => {
+    const targetLocal = evaluateRegentsAccess(
+      { securityProfile: state.securityProfile, offlineSessionEnforced: state.offlineSessionEnforced, tokenTor: state.firewallSnapshot.tokenTor, torRunning },
+      targetSlug,
+    ).local;
+    cancel(); setCancelled(false);
+    return readAct.run(targetSlug, targetLocal, op, input, file, detailForOp);
+  };
 
   useEffect(() => {
-    if (!catalog.length) void read("catalog");
+    if (!catalog.length) void read("catalog", "", undefined, "today");
     return () => { cancel(); setPages({}); setPrompt(null); setConfirmUrl(null); };
   }, [state.securityProfile, state.offlineSessionEnforced]);
 
+  useEffect(() => {
+    if (torNeeded) cancel();
+  }, [torNeeded]);
+
   useEffect(() => () => cancel(), []);
   useEffect(() => {
-    if (slug === "siwa" && pages.siwa) siwaLoaded.current = true;
-    else if (slug !== "siwa") siwaLoaded.current = false;
-  }, [slug, pages.siwa]);
+    if (slug !== "siwa") reloadSiwaOnAgentsClose.current = false;
+  }, [slug]);
   useEffect(() => {
     const wasOpen = prevAgentsOpen.current;
     prevAgentsOpen.current = agentsOpen;
-    if (agentsOpen && slug === "siwa") clearPage("siwa");
-    else if (wasOpen && !agentsOpen && slug === "siwa" && siwaLoaded.current) void read("identities");
-  }, [agentsOpen]);
+    if (agentsOpen && slug === "siwa") {
+      reloadSiwaOnAgentsClose.current = Boolean(pages.siwa);
+      clearPage("siwa");
+    } else if (wasOpen && !agentsOpen && slug === "siwa" && reloadSiwaOnAgentsClose.current) {
+      reloadSiwaOnAgentsClose.current = false;
+      void read("identities", "", undefined, "siwa");
+    }
+  }, [agentsOpen, slug]);
 
   if (!current) return error ? <p role="alert">{error} <button type="button" className="cloak-btn-secondary" onClick={() => read("catalog")}>Try again</button></p> : <p role="status">Opening Regents…</p>;
 
@@ -225,7 +245,7 @@ export default function RegentsView({ state, torRunning, agentsOpen, onOpenAgent
               <p className="whitespace-pre-wrap select-text" dir="auto">{item.detail}</p>
               {selected.op === "pulse" && detail && (detail.items.length ? detail.items.map((entry, index) => <p key={index} dir="auto">{entry.title} <span className="text-sec">{entry.detail}</span></p>) : <p>No recent activity.</p>)}
               <div className={row}>
-                {slug !== "siwa" && selected.op && <button type="button" data-testid={actionId(selected.op)} className="cloak-btn-primary" disabled={!!busy || !online || torNeeded} onClick={() => read(selected.op, selected.input)}>{detail ? "Refresh details" : actions[selected.op]}</button>}
+                {slug !== "siwa" && selected.op && <button type="button" data-testid={actionId(selected.op)} className="cloak-btn-primary" disabled={!!busy || !online || torNeeded} onClick={() => read(selected.op, selected.input, undefined, slug, selected.op)}>{detail ? "Refresh details" : actions[selected.op]}</button>}
                 {link(item.url, `Open ${item.kind.toLowerCase()}`)}
               </div>
             </article> : page.list.items.length > 0 ? <div ref={listRef} className="divide-y divide-hairline rounded-xl border border-hairline max-h-[46vh] overflow-auto">

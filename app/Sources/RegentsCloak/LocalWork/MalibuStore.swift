@@ -49,14 +49,20 @@ final class MalibuStore {
     private(set) var cliVersion: String?
     private(set) var hostDaemonRunning = false
 
-    private(set) var isStagingScript = false
-    private(set) var isRunningDryRun = false
-    private(set) var isExecutingScript = false
+    enum InstallerPhase: Equatable, Sendable {
+        case idle, staging, dryRunning, executing
+    }
+
+    private(set) var installerPhase: InstallerPhase = .idle
+    var isStagingScript: Bool { installerPhase == .staging }
+    var isRunningDryRun: Bool { installerPhase == .dryRunning }
+    var isExecutingScript: Bool { installerPhase == .executing }
     private(set) var stagedScript: MalibuStagedScript?
     private(set) var installerMessage: String?
     private(set) var lastInstallClassification: WorkInstallExitClassification?
 
     private var refreshTask: Task<Void, Never>?
+    private var refreshGen: UInt64 = 0
     private var probeGeneration: UInt64 = 0
     @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) async -> Result<UInt64, WorkLeaseFailure>
     @ObservationIgnored private let releaseWorkLease: @MainActor (UInt64) -> Void
@@ -220,12 +226,16 @@ final class MalibuStore {
         if isBreakUIFixture { return }
         #endif
         refreshTask?.cancel()
+        refreshGen &+= 1
+        let gen = refreshGen
         guard canUseNetwork(settings: settings) else {
+            isRefreshing = false
             networkError = blockMessage(settings: settings)
             return
         }
         rateLimitGate.clearIfExpired()
         if rateLimitGate.isLimited() {
+            isRefreshing = false
             let rem = rateLimitGate.remainingSeconds()
             networkError = "Malibu rate limit active — retry in \(rem)s."
             return
@@ -235,7 +245,7 @@ final class MalibuStore {
             guard let self else { return }
             self.isRefreshing = true
             self.networkError = nil
-            defer { self.isRefreshing = false }
+            defer { if self.refreshGen == gen { self.isRefreshing = false } }
 
             do {
                 async let statusData = Self.fetchJSON(url: MalibuEndpoints.statusURL)
@@ -243,7 +253,11 @@ final class MalibuStore {
                 async let modelsData = Self.fetchJSON(url: MalibuEndpoints.modelsURL)
 
                 let (stRes, statsRes, modRes) = try await (statusData, statsData, modelsData)
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.refreshGen == gen else { return }
+                guard self.canUseNetwork(settings: settings) else {
+                    self.networkError = self.blockMessage(settings: settings)
+                    return
+                }
 
                 for res in [stRes, statsRes, modRes] {
                     if MalibuPostureGate.applyRateLimitIfNeeded(
@@ -275,15 +289,19 @@ final class MalibuStore {
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled, self.refreshGen == gen else { return }
                 self.networkError = error.localizedDescription
             }
         }
     }
 
     func runReadOnlyCLI(_ action: MalibuCLIAction, settings: AppSettings) async {
+        guard !isRunningCLI else { return }
+        isRunningCLI = true
+        lastCLIAction = action
+        defer { isRunningCLI = false }
         await refreshLocalHostProbe()
         guard let executable = localProbe.cliPath else {
-            lastCLIAction = action
             lastCLIExitCode = nil
             if case .rejected(let path, let reason) = localProbe.codesignStatus {
                 lastCLIOutput = "Refused unverified Malibu binary at \(path): \(reason)."
@@ -293,14 +311,10 @@ final class MalibuStore {
             return
         }
         if !action.isOfflineSafe && !canUseNetwork(settings: settings) {
-            lastCLIAction = action
             lastCLIExitCode = nil
             lastCLIOutput = blockMessage(settings: settings) ?? "Blocked by current security posture."
             return
         }
-        isRunningCLI = true
-        lastCLIAction = action
-        defer { isRunningCLI = false }
 
         let result = await Self.runProcess(
             executablePath: executable,
@@ -330,6 +344,7 @@ final class MalibuStore {
     /// Stage 1 & 2 ONLY: Fetch from pinned origin, atomically write `0600` via `O_NOFOLLOW`, compute SHA-256,
     /// and run parse-only `bash -n -s` over verified in-memory bytes. NEVER executes the script during Fetch & Inspect.
     func stageAndInspectScript(_ kind: MalibuScriptKind, settings: AppSettings) async {
+        guard installerPhase == .idle else { return }
         installerMessage = nil
         discardStagedScript()
         guard canUseNetwork(settings: settings) else {
@@ -340,11 +355,15 @@ final class MalibuStore {
             installerMessage = "Refused unapproved script URL."
             return
         }
-        isStagingScript = true
-        defer { isStagingScript = false }
+        installerPhase = .staging
+        defer { if installerPhase == .staging { installerPhase = .idle } }
 
         do {
             let fetched = try await Self.fetchJSON(url: kind.pinnedURL, maxBytes: MalibuVerifiedInstaller.maxScriptBytes)
+            guard canUseNetwork(settings: settings) else {
+                installerMessage = blockMessage(settings: settings)
+                return
+            }
             guard (200..<300).contains(fetched.statusCode) else {
                 installerMessage = "Failed to fetch \(kind.stagedFilename) (HTTP \(fetched.statusCode))."
                 return
@@ -392,6 +411,7 @@ final class MalibuStore {
     /// Stage 3 (Explicit Human-Approved Dry-Run): Re-reads & verifies exact staged bytes into memory via `O_NOFOLLOW`,
     /// then pipes verified bytes to `/bin/bash -s -- --dry-run` (zero verify->close->exec path TOCTOU).
     func runVerifiedDryRun(settings: AppSettings) async {
+        guard installerPhase == .idle else { return }
         guard let script = stagedScript, script.canExecuteVerified else {
             installerMessage = "Fetch and verify the script first."
             return
@@ -400,6 +420,9 @@ final class MalibuStore {
             installerMessage = blockMessage(settings: settings)
             return
         }
+        installerPhase = .dryRunning
+        installerMessage = nil
+        defer { if installerPhase == .dryRunning { installerPhase = .idle } }
         let path = script.stagedPath
         let expectedSHA = script.sha256Hex
         let verifiedBytes = await Task.detached(priority: .userInitiated) {
@@ -410,10 +433,10 @@ final class MalibuStore {
             discardStagedScript()
             return
         }
-
-        isRunningDryRun = true
-        installerMessage = nil
-        defer { isRunningDryRun = false }
+        guard canUseNetwork(settings: settings) else {
+            installerMessage = blockMessage(settings: settings)
+            return
+        }
 
         let dry = await Self.runProcess(
             executablePath: "/bin/bash",
@@ -446,6 +469,7 @@ final class MalibuStore {
     /// and when installing with a Keychain invite key, hands it off via an ephemeral `0600` `MACPROVIDER_REFERRAL_CODE_FILE`
     /// that is zeroized and unlinked immediately on exit.
     func executeVerifiedStagedScript(settings: AppSettings) async {
+        guard installerPhase == .idle else { return }
         guard let script = stagedScript, script.canExecuteVerified else {
             installerMessage = "Fetch and verify the script first."
             return
@@ -454,6 +478,10 @@ final class MalibuStore {
             installerMessage = blockMessage(settings: settings)
             return
         }
+        installerPhase = .executing
+        installerMessage = nil
+        lastInstallClassification = nil
+        defer { if installerPhase == .executing { installerPhase = .idle } }
         let path = script.stagedPath
         let expectedSHA = script.sha256Hex
         let verifiedBytes = await Task.detached(priority: .userInitiated) {
@@ -462,6 +490,10 @@ final class MalibuStore {
         guard let verifiedBytes else {
             installerMessage = "Staged script hash changed on disk — execution aborted. Re-fetch to inspect."
             discardStagedScript()
+            return
+        }
+        guard canUseNetwork(settings: settings) else {
+            installerMessage = blockMessage(settings: settings)
             return
         }
         var acquiredLeaseForInstall: UInt64?
@@ -475,11 +507,6 @@ final class MalibuStore {
                 return
             }
         }
-
-        isExecutingScript = true
-        installerMessage = nil
-        lastInstallClassification = nil
-        defer { isExecutingScript = false }
 
         let stagingDir = Launch.layout.support.appendingPathComponent("malibu-staging", isDirectory: true)
         var referralFile: EphemeralSecretFile?
@@ -544,6 +571,7 @@ final class MalibuStore {
     }
 
     func discardStagedScript() {
+        guard installerPhase == .idle else { return }
         if let path = stagedScript?.stagedPath {
             unlink(path)
         }
@@ -556,11 +584,12 @@ final class MalibuStore {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
-        // Do NOT release an active Malibu work lease here: changing settings or clearing view
-        // telemetry does not stop an external Malibu host daemon.
+        refreshGen &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false
+        // Do NOT release an active Malibu work lease here: changing settings or clearing view
+        // telemetry does not stop an external Malibu host daemon.
         discardStagedScript()
         status = nil
         statsByModel = [:]

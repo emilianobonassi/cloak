@@ -235,6 +235,8 @@ extension AgentsView {
     }
 
     func refreshHermesState() async {
+        hermesRefreshGen &+= 1
+        let gen = hermesRefreshGen
         let openAIBase = door.address, mcpURL = door.contextMCPURL
         let homePath = FileManager.default.homeDirectoryForCurrentUser.path
         let dataDir = Launch.layout.support.path
@@ -247,6 +249,7 @@ extension AgentsView {
                 try? CloakFFI.appPlatformDomainCatalog()
             )
         }.value
+        guard gen == hermesRefreshGen else { return }
         hermesStatus = fetched
         hermesRemoteMCP = remote
         if let catalog { hermesRemoteDomains = catalog.domains }
@@ -293,6 +296,7 @@ extension AgentsView {
     }
 
     private func setHermesPrivacy(enabled: Bool) {
+        guard !hermesBusy else { return }
         hermesBusy = true; hermesError = nil; hermesNote = nil
         let targetProfile = hermesSelectedProfile
         let localAux = hermesLocalAux, wireMCP = hermesWireMCP
@@ -346,6 +350,7 @@ extension AgentsView {
     }
 
     private func runHermesCloudAudit() {
+        guard !hermesAuditing else { return }
         hermesAuditing = true; hermesError = nil
         let targetProfile = hermesSelectedProfile
         let homePath = FileManager.default.homeDirectoryForCurrentUser.path
@@ -362,6 +367,7 @@ extension AgentsView {
     }
 
     private func exportHermesCloudBundle() {
+        guard !hermesExportingBundle else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose Folder for Scrubbed Hermes Cloud Bundle"
         panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.canCreateDirectories = true; panel.allowsMultipleSelection = false
@@ -382,6 +388,7 @@ extension AgentsView {
     }
 
     private func createHermesRemoteLease() {
+        guard !hermesRemoteBusy else { return }
         hermesRemoteBusy = true; hermesError = nil
         let dataDir = Launch.layout.support.path, port = door.port, ttl = hermesRemoteTTLMinutes
         let label = hermesRemoteLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Cloud Agent" : hermesRemoteLabel.trimmingCharacters(in: .whitespacesAndNewlines)

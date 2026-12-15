@@ -3499,6 +3499,11 @@ fn run_agent_home_action(dir: &Path, cfg: &CloakConfig, ctx: &agent_home_policy:
             let reason = params.get("reason").and_then(Value::as_str);
             to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.deny_proposal(pid, &owner, reason).map_err(map_err)?)
         }
+        "proposal_upgrade_legacy" => {
+            let pid = parse_uuid("proposalId")?;
+            let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
+            to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.upgrade_legacy_handoff_proposal(pid, &live, now).map_err(map_err)?)
+        }
         "handoff_read_verified" => to_val(cloak_core::ProjectContextPackStore::open(dir).map_err(map_err)?.read_verified_handoff(parse_uuid("projectId")?, parse_uuid("artifactId")?).map_err(map_err)?),
         "pending_proposals" => {
             let live = agent_home_policy::observe_live_policy(dir, cfg, ctx, now).map_err(map_err)?;
@@ -6136,5 +6141,76 @@ mod tests {
         assert_eq!(req["state"], json!("stopRequested"));
         let conf = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "job_confirm_stop", json!({ "jobId": live_job_id })).unwrap();
         assert_eq!(conf["state"], json!("stopped"));
+        // Terminal stopped job must refuse further stop requests without corrupting state.
+        assert!(run_agent_home_action(&rt.data_dir, &cfg, &ctx, "job_request_stop", json!({ "jobId": live_job_id })).is_err());
+
+        // SIWA grant approve rejects expectedPolicyEpoch == 0 fail-closed.
+        let siwa_prop2 = siwa_mgr
+            .propose_action_grant(
+                siwa_agent.agent_id,
+                cloak_core::GrantCaller::NativeChat,
+                cloak_core::DEFAULT_SIWA_AUDIENCE,
+                vec![],
+                vec![cloak_core::SiwaServiceAction::RegentsWhoAmI],
+                2,
+                Some(15),
+                None,
+            )
+            .unwrap();
+        assert!(siwa_prop2.policy_epoch >= 1);
+        assert!(
+            run_agent_home_action(
+                &rt.data_dir,
+                &cfg,
+                &ctx,
+                "siwa_grant_approve",
+                json!({ "proposalId": siwa_prop2.proposal_id, "expectedProposalHash": siwa_prop2.proposal_hash, "expectedPolicyEpoch": 0 }),
+            )
+            .is_err()
+        );
+
+        // Pre-V3 handoff proposal upgrade marks legacy proposal stale and creates a fresh V3-bound pending proposal.
+        let legacy_prop = cloak_core::ProjectContextPackStore::open(&rt.data_dir)
+            .unwrap()
+            .rehearse_handoff(&agent, &live, project_id, "Legacy Upgrade Test", "Safe handoff note.", Utc::now())
+            .unwrap();
+        let packs_path = rt.data_dir.join("agent-home").join("packs.json");
+        let mut packs_doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&packs_path).unwrap()).unwrap();
+        for p in packs_doc["proposals"].as_array_mut().unwrap().iter_mut() {
+            if p["proposalId"].as_str() == Some(&legacy_prop.proposal_id.to_string()) {
+                p.as_object_mut().unwrap().remove("approvalBindingV3");
+            }
+        }
+        std::fs::write(&packs_path, serde_json::to_vec_pretty(&packs_doc).unwrap()).unwrap();
+        let upgraded = run_agent_home_action(
+            &rt.data_dir,
+            &cfg,
+            &ctx,
+            "proposal_upgrade_legacy",
+            json!({ "proposalId": legacy_prop.proposal_id }),
+        )
+        .unwrap();
+        assert_eq!(upgraded["status"], json!("pending"));
+        assert!(upgraded["approvalBindingV3"].is_object());
+        assert_ne!(upgraded["proposalId"], json!(legacy_prop.proposal_id));
+        let after_upgrade = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "proposal_list", json!({})).unwrap();
+        let old_row = after_upgrade.as_array().unwrap().iter().find(|p| p["proposalId"] == json!(legacy_prop.proposal_id)).unwrap();
+        assert_eq!(old_row["status"], json!("stale"));
+        // Replaying proposal_upgrade_legacy on the already-upgraded (now stale) proposal must fail without minting duplicates.
+        assert!(
+            run_agent_home_action(
+                &rt.data_dir,
+                &cfg,
+                &ctx,
+                "proposal_upgrade_legacy",
+                json!({ "proposalId": legacy_prop.proposal_id }),
+            )
+            .is_err()
+        );
+        let after_replay = run_agent_home_action(&rt.data_dir, &cfg, &ctx, "proposal_list", json!({})).unwrap();
+        assert_eq!(
+            after_replay.as_array().unwrap().iter().filter(|p| p["status"] == json!("pending")).count(),
+            1
+        );
     }
 }

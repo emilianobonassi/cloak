@@ -68,6 +68,8 @@ struct RegentsWorkspaceView: View {
     @State private var prompt = ""
     @State private var choosingFile = false
     @State private var loading: Task<Void, Never>?
+    @State private var catalogTask: Task<Void, Never>?
+    @State private var catalogSeq: UInt64 = 0
     @State private var loadSeq = 0
     @State private var activeRequestID: String?
     @State private var problem: String?
@@ -113,6 +115,7 @@ struct RegentsWorkspaceView: View {
         }
         .onChange(of: slug) { leave() }
         .onChange(of: online) { cancel(); session.pages.removeAll(); session.detail.removeAll(); if sheet != .note { sheet = nil } }
+        .onChange(of: torNeeded) { _, needed in if needed { cancel() } }
         .sheet(item: $sheet) { item in
             switch item {
             case .note: editor
@@ -371,13 +374,19 @@ struct RegentsWorkspaceView: View {
     }
 
     private func catalog() {
+        catalogTask?.cancel()
+        catalogSeq &+= 1
+        let seq = catalogSeq
         let call = RegentsWorkCall(settings, "catalog")
-        Task {
+        catalogTask = Task {
+            defer { if catalogSeq == seq { catalogTask = nil } }
             do {
                 let page = try await call.read()
+                guard !Task.isCancelled, catalogSeq == seq else { return }
                 session.catalog = page.items
                 problem = nil
             } catch {
+                guard !Task.isCancelled, catalogSeq == seq else { return }
                 problem = "Couldn’t load the product list."
             }
         }
@@ -394,7 +403,10 @@ struct RegentsWorkspaceView: View {
             }
         }
     }
-    private func leave() { cancel(); session.pages["siwa"] = nil; session.detail["siwa"] = nil }
+    private func leave() {
+        catalogTask?.cancel(); catalogTask = nil; catalogSeq &+= 1
+        cancel(); session.pages["siwa"] = nil; session.detail["siwa"] = nil
+    }
     private func clearResults() { cancel(); session.detail[slug] = nil; session.pages[slug] = nil }
 
     private func load(_ op: String, _ input: String, detail: Bool = false) {
@@ -421,7 +433,7 @@ struct RegentsWorkspaceView: View {
                 }
                 AccessibilityNotification.Announcement("\(page.items.count) results").post()
             } catch {
-                if !Task.isCancelled, loadSeq == seq { problem = error.localizedDescription; AccessibilityNotification.Announcement(error.localizedDescription).post() }
+                if !Task.isCancelled, loadSeq == seq, slug == target { problem = error.localizedDescription; AccessibilityNotification.Announcement(error.localizedDescription).post() }
             }
         }
     }
