@@ -105,5 +105,143 @@ struct ShieldedWalletPqFramesTests {
         #expect(decoded.protocolVersion == PqFramesDisclosure.pinnedProtocolVersion)
         #expect(decoded.signatureBytes == PqFramesDisclosure.pinnedSignatureBytes)
         #expect(decoded.honestLabel == PqFramesDisclosure.honestSecurityLabel)
+        #expect(decoded.daisugiManifest == nil)
+    }
+
+    @Test("Wire models decode full daisugiManifest and encode pqFramesPlanPreview request")
+    func wireModelDecodesManifestAndEncodesPreviewRequest() throws {
+        let manifest = PqFramesDaisugiManifest.pinned
+        #expect(manifest.chainId == PqFramesDisclosure.pinnedDaisugiChainId)
+        #expect(manifest.pinnedProtocolVersion == PqFramesDisclosure.pinnedProtocolVersion)
+        let req = PqFramesPlanPreviewRequest(
+            opId: "pqai-test-1",
+            chainId: manifest.chainId,
+            framesProfile: .daisugiDemo,
+            authorizedPqPubkeyHex: "0x" + String(repeating: "ab", count: 32),
+            accountDeployed: false,
+            nonce: 0,
+            maxFeePerGasWei: 1_100_000_000,
+            maxPriorityFeePerGasWei: 100_000_000,
+            maxFeeCeilingWei: 5_000_000_000_000_000,
+            atomicBatch: true,
+            calls: [
+                PqFramesActionCallInput(
+                    target: "0x2222222222222222222222222222222222222222",
+                    valueWei: "0x0",
+                    data: [0x09, 0x5e, 0xa7, 0xb3],
+                    label: "Approve token spend"
+                )
+            ]
+        )
+        let encoded = try JSONEncoder().encode(req)
+        let decoded = try JSONDecoder().decode(PqFramesPlanPreviewRequest.self, from: encoded)
+        #expect(decoded == req)
+    }
+
+    @Test("Pinned Daisugi manifest addresses, wei display formatter, and chain/sender edge cases")
+    func pinnedManifestWeiFormatterAndEdgeGuards() {
+        let m = PqFramesDaisugiManifest.pinned
+        for addr in [
+            m.entryPoint,
+            m.eip8141ExpiryVerifier,
+            m.eip8250NonceManager,
+            m.nativeVerifier,
+            m.nativeFactory,
+            m.nativeImplementation,
+        ] {
+            #expect(addr.hasPrefix("0x") && addr.count == 42)
+        }
+        #expect(m.pinnedLeanVmCommit.count == 40)
+
+        #expect(PqFramesDisclosure.formatWeiDisplay("") == "0 wei")
+        #expect(PqFramesDisclosure.formatWeiDisplay("   ") == "0 wei")
+        #expect(PqFramesDisclosure.formatWeiDisplay("0") == "0 wei")
+        #expect(PqFramesDisclosure.formatWeiDisplay("1000") == "\(UInt64(1000).formatted()) wei")
+        let huge = PqFramesDisclosure.formatWeiDisplay("99999999999999999999999999999")
+        #expect(huge == "9999999999…999999 wei")
+
+        let unknownChain = eval(samplePlan(chainId: 999_999))
+        #expect(!unknownChain.isAllowed && unknownChain.blockCode == "frames_profile_chain_mismatch")
+
+        let nonAtomic = eval(samplePlan(includesFirstUseDeployment: false, atomicBatch: false))
+        #expect(nonAtomic.isAllowed)
+        #expect(nonAtomic.disclosures.contains(PqFramesDisclosure.nonAtomicBatchNotice))
+        #expect(!nonAtomic.disclosures.contains(PqFramesDisclosure.firstUseDeploymentNotice))
+
+        let noSenderPlan = PqFramesIntentReviewModel(
+            opId: "op_no_sender",
+            chainId: PqFramesDisclosure.pinnedDaisugiChainId,
+            framesProfile: .daisugiDemo,
+            protocolVersion: PqFramesDisclosure.pinnedProtocolVersion,
+            routingAddress: "0x1111111111111111111111111111111111111111",
+            authorizedPqPubkeyHex: "0x" + String(repeating: "ab", count: 32),
+            authorizedPqPubkeyFingerprint: String(repeating: "cd", count: 32),
+            accountDeployed: true,
+            includesFirstUseDeployment: false,
+            nonce: 0,
+            atomicBatch: false,
+            feePayer: "0x1111111111111111111111111111111111111111",
+            maxFeePerGasWei: 1_000_000_000,
+            maxPriorityFeePerGasWei: 100_000_000,
+            estimatedFeeCeilingWei: 1_000_000,
+            frameSummaries: [
+                PqFramesFrameSummary(
+                    index: 0, mode: .verify, flags: 3,
+                    target: "0x1111111111111111111111111111111111111111",
+                    valueWei: "0", calldataBytes: 19, selectorHex: nil, label: "Verify only"
+                ),
+            ],
+            sigHashHex: "0x" + String(repeating: "12", count: 32),
+            approvedIntentSha256: String(repeating: "ef", count: 32),
+            honestLabel: PqFramesDisclosure.honestSecurityLabel
+        )
+        let noSenderDecision = eval(noSenderPlan, reviewed: 0)
+        #expect(!noSenderDecision.isAllowed && noSenderDecision.blockCode == "frames_incomplete_intent_review")
+    }
+
+    @Test("PqaiEthereumView exposes SEAL (Sepolia) cross-link strictly under CLOAK_DEV_PRIVATE_FUNDS and never in PROD")
+    func pqaiSealCrossLinkDevGateAndProdAbsence() throws {
+        let appRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let viewSource = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/PqaiEthereumView.swift"),
+            encoding: .utf8
+        )
+        let modelSource = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/CloakChat/ShieldedWalletPqFrames.swift"),
+            encoding: .utf8
+        )
+
+        #expect(viewSource.hasPrefix("#if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV"))
+        #expect(viewSource.contains("PqaiCrossLinkDescriptor.sealSepolia"))
+        #expect(viewSource.contains("onSelectRail(.seal)"))
+
+        // Verify every SEAL cross-link line in both files sits inside an active `#if CLOAK_DEV_PRIVATE_FUNDS` block.
+        for (fileName, src) in [("PqaiEthereumView.swift", viewSource), ("ShieldedWalletPqFrames.swift", modelSource)] {
+            var guardStack: [String] = []
+            for line in src.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("#if ") {
+                    guardStack.append(trimmed)
+                } else if trimmed.hasPrefix("#else") {
+                    if !guardStack.isEmpty { guardStack[guardStack.count - 1] = "ELSE:" + guardStack[guardStack.count - 1] }
+                } else if trimmed.hasPrefix("#endif") {
+                    if !guardStack.isEmpty { guardStack.removeLast() }
+                } else if trimmed.contains("sealSepolia") || trimmed.contains("onSelectRail(.seal)") || trimmed.contains("SEAL (Sepolia)") {
+                    let strictlyDevPrivateFunds = guardStack.contains { $0 == "#if CLOAK_DEV_PRIVATE_FUNDS" }
+                    #expect(strictlyDevPrivateFunds, "Unguarded SEAL reference in \(fileName): \(trimmed)")
+                }
+            }
+        }
+
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        let link = PqaiCrossLinkDescriptor.sealSepolia
+        #expect(link.id == "seal")
+        #expect(link.title.contains("SEAL (Sepolia)"))
+        #expect(link.actionLabel == "Open SEAL (Sepolia)")
+        #expect(link.detail.contains("hash-based SNARK"))
+        #endif
     }
 }

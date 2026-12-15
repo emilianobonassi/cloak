@@ -10,7 +10,7 @@ Regents Cloak includes an isolated, **shielded-only Zcash (ZEC)** wallet alongsi
 
 1. **Open Private Funds Wallet**
    - In Regents Cloak, open **Settings → Private Funds Wallet** (and accept the local Cloak Private Funds Beta Terms if prompted).
-   - Switch the rail selector at the top from **EVM Shielded** to **Zcash (ZEC)**.
+   - Switch the rail selector at the top from **Privacy Pools v2** or **RAILGUN** to **Zcash (ZEC)**.
 2. **Install the verified Zcash runtime (once)**
    - **macOS:** Click **Install over Tor** (or click **Create 24-word Wallet** / **Restore 24-word Seed…** to install inline with live progress and a clickable GitHub source URL) to download Runtime Pack 4 (`anon_funds_zcash`). Cloak blocks wallet creation and restoration fail-closed until both the archive and binary SHA-256 verify as `.ready` (rejecting missing or `.stalePin` binaries on disk).
    - **Windows & Linux:** Uses the SHA-256-pinned `cloak-zcash-wallet` sidecar verified at launch by `verify_zcash_sidecar_pin`.

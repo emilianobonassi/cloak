@@ -183,9 +183,29 @@ impl Session {
             }),
             Op::PqFramesCapabilities => parse_do!(frames_account::PqFramesCapabilitiesRequest, |r| Ok(Reply::PqFramesCapabilities(frames_account::capabilities_reply(r.chain_id)))),
             Op::PqFramesPlanPreview => parse_do!(frames_account::PqFramesPlanPreviewRequest, |r| frames_account::build_dev_plan_preview(&r).map(|p| Reply::PqFramesPlanPreview(Box::new(p)))),
-            Op::LeanPcsStatus => parse_do!(wallet lean_pcs::LeanPcsStatusRequest, |w, r| lean_pcs::handle_status(&w.keys, w.network.chain_id(), &r).map(Reply::LeanPcsStatus)),
-            Op::LeanPcsProvePrototypeMembership => parse_do!(wallet lean_pcs::LeanPcsProveRequest, |w, r| lean_pcs::handle_prove_prototype(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProvePrototypeMembership)),
-            Op::LeanPcsProveWhirClaim => parse_do!(wallet lean_pcs::LeanPcsWhirRequest, |w, r| lean_pcs::handle_prove_whir(w.network.chain_id(), w.meta.recovery_complete, &r).map(Reply::LeanPcsProveWhirClaim)),
+            Op::LeanPcsStatus => parse_do!(lean_pcs::LeanPcsStatusRequest, |r| {
+                let (keys, chain_id) = match self.wallet.as_ref() {
+                    Some(w) => (Some(&w.keys), w.network.chain_id()),
+                    None => (None, 31_337),
+                };
+                lean_pcs::handle_status_optional(keys, chain_id, &r).map(Reply::LeanPcsStatus)
+            }),
+            Op::LeanPcsProvePrototypeMembership => parse_do!(lean_pcs::LeanPcsProveRequest, |r| {
+                let (chain_id, recovery_complete) = self
+                    .wallet
+                    .as_ref()
+                    .map_or((31_337, true), |w| (w.network.chain_id(), w.meta.recovery_complete));
+                lean_pcs::handle_prove_prototype(chain_id, recovery_complete, &r)
+                    .map(Reply::LeanPcsProvePrototypeMembership)
+            }),
+            Op::LeanPcsProveWhirClaim => parse_do!(lean_pcs::LeanPcsWhirRequest, |r| {
+                let (chain_id, recovery_complete) = self
+                    .wallet
+                    .as_ref()
+                    .map_or((31_337, true), |w| (w.network.chain_id(), w.meta.recovery_complete));
+                lean_pcs::handle_prove_whir(chain_id, recovery_complete, &r)
+                    .map(Reply::LeanPcsProveWhirClaim)
+            }),
             Op::LeanPcsBuildEnvelope => parse_do!(wallet lean_pcs::LeanPcsBuildEnvelopeRequest, |w, req| {
                 let resp = lean_pcs::handle_build_envelope(&w.keys, w.network.chain_id(), w.meta.recovery_complete, &req).await?;
                 w.meta.lean_pcs_submissions.push(LeanPcsSubmissionRecord {

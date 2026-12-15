@@ -373,12 +373,37 @@ impl ProviderRegistry {
         items.push(entry("ens_tor", IntegrationSphere::Private, "Private Naming", "ENS (.eth over Tor)", "Mainnet ENS and ERC-3668 CCIP-Read lookup routed strictly over isolated Tor.", Some("https://ens.domains"), false, true, ALL_PLATFORMS, &["ens", "eth", "ccip", "naming", "tor"]));
         #[cfg(feature = "dev-private-funds")]
         items.push(entry(
+            "pqai_ethereum",
+            IntegrationSphere::Private,
+            "Post-Quantum Ethereum",
+            "PQAI Ethereum",
+            "Dev Preview: Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 posture.",
+            Some("https://daisugi.fyi"),
+            false,
+            false,
+            MACOS_ONLY,
+            &[
+                "pqai",
+                "ethereum",
+                "daisugi",
+                "eip8141",
+                "eip8250",
+                "frames",
+                "leansphincs",
+                "leanpcs",
+                "whir",
+                "bn254",
+                "quantum",
+            ],
+        ));
+        #[cfg(feature = "dev-private-funds")]
+        items.push(entry(
             "tacit",
             IntegrationSphere::Private,
             "Post-Quantum Privacy Pools",
-            "Tacit & STARFISH V2",
-            "Dev Preview: Dual-leg Ziren + SP1 yield privacy pool, Swarm prover, and ERC-8810 PQ recovery.",
-            Some("https://tacit.finance/starfish/"),
+            "Tacit",
+            "Dev Preview: Starfish V2 dual-leg archive verifier, Swarm prover, and ERC-8810 PQ recovery.",
+            Some("https://tacit.finance/"),
             false,
             true,
             MACOS_ONLY,

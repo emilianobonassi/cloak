@@ -173,7 +173,7 @@ struct GeneralPane: View {
             LabeledContent {
                 HStack(spacing: 8) {
                     StatusPill(evmShielded.0, evmShielded.1)
-                    Button("Open…") { AppDelegate.current?.showShieldedWallet(rail: .evm) }.controlSize(.small)
+                    Button("Open…") { AppDelegate.current?.showShieldedWallet(rail: .privacyPools) }.controlSize(.small)
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 1) {

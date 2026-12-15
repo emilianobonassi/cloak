@@ -221,6 +221,7 @@ mod disabled {
         Failure::invalid_request("Experimental leanPCS support is not enabled in this build.", "lean_pcs disabled")
     }
     pub fn handle_status(_: &Keys, _: u64, _: &LeanPcsStatusRequest) -> Result<LeanPcsStatusResponse, Failure> { Err(err()) }
+    pub fn handle_status_optional(_: Option<&Keys>, _: u64, _: &LeanPcsStatusRequest) -> Result<LeanPcsStatusResponse, Failure> { Err(err()) }
     pub fn handle_prove_prototype(_: u64, _: bool, _: &LeanPcsProveRequest) -> Result<LeanPcsProveResponse, Failure> { Err(err()) }
     pub fn handle_prove_whir(_: u64, _: bool, _: &LeanPcsWhirRequest) -> Result<LeanPcsWhirResponse, Failure> { Err(err()) }
     pub async fn handle_build_envelope(_: &Keys, _: u64, _: bool, _: &LeanPcsBuildEnvelopeRequest) -> Result<LeanPcsBuildEnvelopeResponse, Failure> { Err(err()) }
@@ -300,9 +301,19 @@ mod enabled {
         chain_id: u64,
         req: &LeanPcsStatusRequest,
     ) -> Result<LeanPcsStatusResponse, Failure> {
+        handle_status_optional(Some(keys), chain_id, req)
+    }
+
+    pub fn handle_status_optional(
+        keys: Option<&Keys>,
+        chain_id: u64,
+        req: &LeanPcsStatusRequest,
+    ) -> Result<LeanPcsStatusResponse, Failure> {
         let spec = SpecFingerprint::from_profile_name(req.profile.as_deref(), chain_id);
         let deriv = DerivationProfile::erc8499_leansphincs_primary();
-        let pq_public_key_hex = signer_from_keys(keys).ok().map(|(s, _, _)| hex0x(s.public_key_bytes()));
+        let pq_public_key_hex = keys
+            .and_then(|k| signer_from_keys(k).ok())
+            .map(|(s, _, _)| hex0x(s.public_key_bytes()));
         let posture = CryptoPosture::railgun_with_experimental_pq_auth(&deriv.derivation_profile_id);
         Ok(LeanPcsStatusResponse {
             experimental_enabled: true,
@@ -568,5 +579,5 @@ mod enabled {
 #[cfg(feature = "lean-pcs-experimental")]
 pub use enabled::{
     handle_benchmark, handle_build_envelope, handle_prove_prototype, handle_prove_whir,
-    handle_status,
+    handle_status, handle_status_optional,
 };

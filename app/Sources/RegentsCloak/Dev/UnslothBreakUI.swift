@@ -6,6 +6,17 @@ enum BreakUIDatasetMode: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 enum BreakUIDirection: String, CaseIterable, Identifiable { case ltr = "LTR", rtl = "RTL"; var id: Self { self } }
+struct BreakUIPrivateCardOverride {
+    let rail: PrivateFundsRail
+    let symbol: String
+    let badge: String
+    let badgeColor: Color
+    let subtitle: String
+    let websiteURL: URL?
+}
+
+typealias PqaiBreakUIOverride = PqaiEthereumSession.Snapshot
+
 struct BreakUIArkhaiOverride {
     var storage: ArkhaiDraft.StorageState
     var pasteRejected = false
@@ -286,7 +297,8 @@ final class BreakUIStore {
     @ObservationIgnored private var cachedOrbio: OrbioMode?; @ObservationIgnored private var cachedOG: OpenGradientMode?
     @ObservationIgnored private var cachedSurplus: SurplusMode?; @ObservationIgnored private var cachedVenice: VeniceMode?; @ObservationIgnored private var cachedArc: ArcMode?; @ObservationIgnored private var cachedZcash: ZcashWallet?; @ObservationIgnored private var cachedAntseed: AntseedMode?
     @ObservationIgnored private var cachedBoundless: Wallet?; @ObservationIgnored private var cachedPayer: Payer?; @ObservationIgnored private var cachedNear: NearMode?; @ObservationIgnored private var cachedPhala: PhalaMode?; @ObservationIgnored private var cachedSecretsBroker: SecretsBrokerService?
-    private func syncCloudCache() { if cloudCacheKey != mode { cloudCacheKey = mode; cachedOrbio = nil; cachedOG = nil; cachedSurplus = nil; cachedVenice = nil; cachedArc = nil; cachedZcash = nil; cachedAntseed = nil; cachedBoundless = nil; cachedPayer = nil; cachedNear = nil; cachedPhala = nil; cachedSecretsBroker = nil } }
+    @ObservationIgnored private var cachedPPWallet: ShieldedWallet?; @ObservationIgnored private var cachedRailgunWallet: ShieldedWallet?
+    private func syncCloudCache() { if cloudCacheKey != mode { cloudCacheKey = mode; cachedOrbio = nil; cachedOG = nil; cachedSurplus = nil; cachedVenice = nil; cachedArc = nil; cachedZcash = nil; cachedAntseed = nil; cachedBoundless = nil; cachedPayer = nil; cachedNear = nil; cachedPhala = nil; cachedSecretsBroker = nil; cachedPPWallet = nil; cachedRailgunWallet = nil } }
 
     fileprivate static func decodeZ<T: Decodable>(_ type: T.Type, _ dict: [String: Any]) -> T { try! JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: dict)) }
 
@@ -328,27 +340,415 @@ final class BreakUIStore {
             ]
             return Self.decodeZ(PrivacyPoolsRecoveryRowView.self, d)
         }
+        let workerHint: String = switch mode {
+        case .empty: "Privacy Pools v2 worker unavailable — install the runtime pack from GitHub Releases."
+        case .worst, .huge: "Worker failed against https://relayer-v2-prod-northwind-industries-holdings.example.com/v2/unbreakable-circuit-path (<script>alert(1)</script>) · نور الهدى عبد الرحمن · Benachrichtigungseinstellungen"
+        default: "Ready"
+        }
         return PrivacyPoolsLiveState(
             supportedOnChain: true,
             chainId: 8453,
             chainName: "Base",
-            workerAvailable: true,
-            workerHint: "Ready",
-            artifactsReady: !empty,
-            cachedCircuits: empty ? [] : ["deposit"],
-            missingCircuits: empty ? ["deposit"] : [],
-            syncedBlock: empty ? 0 : 21_480_999,
+            workerAvailable: !empty && !isW,
+            workerHint: workerHint,
+            artifactsReady: !empty && !isW,
+            cachedCircuits: empty ? [] : (mode == .one ? ["deposit"] : ["deposit", "withdraw"]),
+            missingCircuits: empty ? ["deposit", "withdraw", "ragequit"] : (isW ? ["withdraw_1x2_benachrichtigungseinstellungen"] : []),
+            syncedBlock: empty ? 0 : (isW ? 999_999_999 : 21_480_999),
             lastVerifiedAspRoot: empty ? "" : "0x" + String(repeating: "a", count: 64),
-            verifierCodehashVerified: true,
+            verifierCodehashVerified: !empty,
             relayerProcessorVerified: !empty,
-            perTxTorIsolated: true,
+            perTxTorIsolated: !isW,
             routes: [],
             notes: notes,
             inFlightOps: ops,
-            spendableByAsset: empty ? [:] : ["USDC": isW ? "12345678.901234" : "100"],
-            pendingByAsset: isW ? ["USDC": "9876543.210000"] : [:],
-            aspLeafCount: empty ? 0 : (mode == .one ? 1 : 420)
+            spendableByAsset: empty ? [:] : (mode == .one ? ["USDC": "1"] : ["USDC": isW ? "12345678.901234" : "100", "ETH": isW ? "999999.123456789" : "0.25"]),
+            pendingByAsset: isW ? ["USDC": "9876543.210000", "ETH": "0.000000000000000001"] : [:],
+            aspLeafCount: empty ? 0 : (mode == .one ? 1 : (isW ? 1_284_000 : 420))
         )
+    }
+
+    var privateOverviewCatalogOverrides: [BreakUIPrivateCardOverride]? {
+        guard mode == .worst || mode == .one else { return nil }
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        if mode == .one {
+            return [
+                BreakUIPrivateCardOverride(
+                    rail: .pqaiEthereum,
+                    symbol: "atom",
+                    badge: "Dev Preview · Daisugi & WHIR",
+                    badgeColor: .teal,
+                    subtitle: "Daisugi devnet-0 (EIP-8141/8250 Frames & LeanSPHINCS), leanPCS WHIR lab, and BN254 post-quantum posture.",
+                    websiteURL: URL(string: "https://daisugi.fyi")
+                )
+            ]
+        }
+        return [
+            BreakUIPrivateCardOverride(
+                rail: .privacyPools,
+                symbol: "shield.lefthalf.filled",
+                badge: "Over Tor · Benachrichtigungseinstellungen · Base & ETH",
+                badgeColor: .green,
+                subtitle: "0xbow Privacy Pools v2 · bartholomew.fitzgerald@northwind-industries-holdings.example.com · Đặng Thị Ngọc Hân · <script>alert(1)</script> · Paramètres de confidentialité et de sécurité.",
+                websiteURL: URL(string: "https://privacypools.com")
+            ),
+            BreakUIPrivateCardOverride(
+                rail: .railgun,
+                symbol: "lock.shield.fill",
+                badge: "Over Tor · Multi-Chain · Invitation expired 12 days ago",
+                badgeColor: .blue,
+                subtitle: "Kohaku 0zk · Aleksandra Wiśniewska-Kowalczyk · نور الهدى عبد الرحمن · 👩🏽‍💻 Priya · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a",
+                websiteURL: URL(string: "https://railgun.org")
+            ),
+            BreakUIPrivateCardOverride(
+                rail: .pqaiEthereum,
+                symbol: "atom",
+                badge: "Dev Preview · Daisugi & WHIR · 1,284,000 leaves",
+                badgeColor: .teal,
+                subtitle: "J",
+                websiteURL: nil
+            ),
+        ]
+        #else
+        return nil
+        #endif
+    }
+
+    func shieldedWallet(forPrivacyPools: Bool) -> ShieldedWallet? {
+        syncCloudCache()
+        guard mode != .off else { return nil }
+        if forPrivacyPools, let c = cachedPPWallet { return c }
+        if !forPrivacyPools, let c = cachedRailgunWallet { return c }
+        let w = ShieldedWallet(breakUIFixture: true)
+        let isW = mode == .worst || mode == .huge
+        let net: ShieldedWalletNetwork = forPrivacyPools ? .base : .ethereum
+        let pubAddr = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+        let privAddr = "0zk1qyq9x2k3m4n5p6q7r8s9t0u2v3w4x5y6z7a8c9d0e2f3g4h5j6k7m8n9p0q2r3s4t5u6v7w8x9y0z2a3c4d5e6f7g8h9j0k2m3n4p5q6r7s8t9u0"
+        let stealth = Self.decodeZ(ShieldedStealthAddressInfo.self, [
+            "schemaVersion": "cloak-wallet/v1",
+            "stealthMetaAddressUri": "st:eth:0x02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9003b1c2d3e4f5061728394a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            "spendingPubkeyHex": "0x" + String(repeating: "aa", count: 33),
+            "viewingPubkeyHex": "0x" + String(repeating: "bb", count: 33),
+            "announcerAddress": pubAddr,
+            "registryAddress": pubAddr,
+            "registerKeysCalldataHex": "0x1234",
+            "chainId": net.chainId,
+            "schemeId": 1,
+            "stealthStartBlock": 21_000_000,
+            "atomicAnnounceEnforced": true,
+        ])
+        let sc = Self.decodeZ(ShieldedSyncCacheStatus.self, [
+            "schemaVersion": "cloak-wallet/v1",
+            "installed": mode != .empty,
+            "dualSignatureRequired": true,
+            "quorumAnchorRequired": true,
+            "chainId": net.chainId,
+            "finalizedBlockNumber": isW ? UInt64(999_999_999) : UInt64(21_480_999),
+            "verifiedFileCount": mode == .one ? 1 : (isW ? 1_284 : 12),
+            "totalFileCount": mode == .one ? 1 : (isW ? 1_284 : 12),
+        ])
+        let hw = isW ? HardwareCustodyMetadata(
+            vendor: "ledger-benachrichtigungseinstellungen",
+            model: "Flex",
+            firmwareVersion: "1.4.0",
+            appVersion: "1.14.0",
+            accountIndex: 0,
+            derivationPath: "m/44'/60'/0'/0/0",
+            deviceAddress: pubAddr,
+            secureEnclaveWrapped: false
+        ) : nil
+        let privCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : (isW ? 6 : 2)))
+        let pubCount = mode == .empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : (isW ? 6 : 2)))
+        let privTokens: [ShieldedWalletSnapshot.Private] = (0..<privCount).map { i in
+            let sym: String = switch (isW, i) {
+            case (true, 0): "USDC"
+            case (true, 1): "BENACHRICHTIGUNGSEINSTELLUNGEN-WSTETH"
+            case (true, 2): "ETH"
+            case (true, 3): "نور-DAI"
+            default: i == 0 ? "ETH" : "USDC-\(i)"
+            }
+            let dec = (sym.contains("USDC")) ? 6 : 18
+            let avail: UInt128 = isW ? (i == 0 ? 12_345_678_901_234 : (i == 2 ? 1 : 999_999_123_456_789_000_000)) : (i == 0 ? 14_250_000_000_000_000_000 : 12_400_000_000)
+            let pend: UInt128 = isW ? (i == 0 ? 9_876_543_210_000 : (i == 1 ? 123_456_789_000_000_000_000 : 0)) : (i == 0 ? 2_500_000_000_000_000_000 : 0)
+            return ShieldedWalletSnapshot.Private(token: "0x\(String(format: "%040x", i + 1))", symbol: sym, decimals: dec, available: ShieldedUnits(avail), pending: ShieldedUnits(pend))
+        }
+        let pubTokens: [ShieldedWalletSnapshot.Public] = (0..<pubCount).map { i in
+            let sym = isW && i == 1 ? "BENACHRICHTIGUNGSEINSTELLUNGEN-USDC" : (i == 0 ? "ETH" : "USDC-\(i)")
+            let dec = sym.contains("USDC") ? 6 : 18
+            let amt: UInt128 = isW ? (i == 0 ? 1 : 12_345_678_901_234) : (i == 0 ? 500_000_000_000_000_000 : 250_000_000)
+            return ShieldedWalletSnapshot.Public(token: i == 0 ? nil : "0x\(String(format: "%040x", i + 100))", symbol: sym, decimals: dec, amount: ShieldedUnits(amt))
+        }
+        let snap: ShieldedWalletSnapshot? = mode == .empty ? nil : ShieldedWalletSnapshot(block: isW ? 999_999_999 : 21_480_999, privateTokens: privTokens, publicTokens: pubTokens)
+        let arts = ShieldedArtifactStatus(ready: !isW && mode != .empty, cachedCircuits: mode == .one ? ["01x02"] : (isW ? ["01x02"] : ["01x02", "02x02"]), missingCircuits: isW ? ["02x04", "08x02", "10x02"] : (mode == .one ? ["02x02"] : []), pinnedCommit: "98e6a525")
+        let opened = ShieldedWalletOpened(
+            walletID: "break-\(forPrivacyPools ? "pp" : "rg")-\(mode.rawValue)",
+            privateAddress: privAddr,
+            publicAddress: pubAddr,
+            canSend: true,
+            snapshot: snap,
+            artifacts: arts,
+            poiPosture: isW ? "unverified_northwind_holdings_custom_poi_provider_v2_benachrichtigungseinstellungen" : (forPrivacyPools ? "privacy-pools-asp-only" : "local-merkle-poi"),
+            rpcQuorumCount: mode == .one ? 1 : (isW ? 1_284 : 3),
+            syncedBlock: snap?.block,
+            pendingRecoveryKeys: nil
+        )
+        let adv = isW ? Self.decodeZ(ShieldedBn254Advisory.self, [
+            "schemaVersion": "cloak-wallet/v1",
+            "advisoryDate": "2026-12-06 · Critical Update",
+            "affectedProtocols": ["RAILGUN v2 (Groth16 BN254)", "Privacy Pools v2 (Groth16 BN254)"],
+            "title": "BN254 cryptography advisory — Benachrichtigungseinstellungen",
+            "summary": "Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya · <script>alert(1)</script> **bold** https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a",
+            "guidance": "Keep shielded deposits modest. Paramètres de confidentialité et de sécurité — Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
+            "migrationStatus": "LeanSPHINCS + EIP-8141 Frames and leanPCS/WHIR prototypes active; 1,284 audits pending.",
+            "referenceUrl": "https://blog.ethereum.org/2026/12/06/bn254-security-warning",
+        ]) : ShieldedBn254Advisory.standard
+        let ephCount = mode == .empty ? 0 : (mode == .one ? 1 : (isW ? 12 : 2))
+        let ephs: [EphemeralVaultStatus] = (0..<ephCount).map { i in
+            Self.decodeZ(EphemeralVaultStatus.self, [
+                "addressIndex": i,
+                "ephemeralAddress": pubAddr,
+                "target": isW ? "venice_benachrichtigungseinstellungen_\(i)" : "venice",
+                "destinationChainId": net.chainId,
+                "tokenSymbol": "USDC",
+                "fundedAmountDecimal": isW ? "12345678.90" : "25.00",
+                "liveUsdcDecimal": isW ? "12345678.90" : "25.00",
+                "liveEthDecimal": "0",
+                "fundingTxHash": "0x" + String(format: "%064x", i + 1),
+                "createdAtUnix": Int64(1_796_935_000),
+                "status": "funded",
+            ])
+        }
+        w.applyBreakUIFixture(
+            network: net,
+            phase: .ready(opened),
+            torPosture: isW ? .directClearnet : .connected,
+            snapshot: snap,
+            savedAt: isW ? Date(timeIntervalSince1970: 0) : Date().addingTimeInterval(-180),
+            syncedCheckpointBlock: isW ? 999_999_999 : (snap?.block ?? 0),
+            syncs: isW ? 1 : 0,
+            syncProgress: isW ? ShieldedWalletSyncProgress(block: 999_123_456, target: 999_999_999) : nil,
+            prewarming: isW,
+            artifactProgress: isW ? ShieldedArtifactProgress(circuit: "02x04_benachrichtigungseinstellungen_northwind", done: 1, total: 18) : nil,
+            artifactStatus: arts,
+            custodyMetadata: hw,
+            stealthAddressInfo: mode == .empty ? nil : stealth,
+            syncCacheStatus: sc,
+            bn254Advisory: adv,
+            privacyPoolsState: privacyPoolsState,
+            ephemeralVaults: ephs,
+            problem: isW ? .init(place: .sync, message: "Sync failed against https://ethereum-rpc.northwind-industries-holdings.example.com/v2/unbreakable-path (<script>alert(1)</script>) — نور الهدى عبد الرحمن.") : nil
+        )
+        if forPrivacyPools { cachedPPWallet = w } else { cachedRailgunWallet = w }
+        return w
+    }
+
+    var pqaiOverride: PqaiBreakUIOverride? {
+        guard mode != .off else { return nil }
+        let isW = mode == .worst || mode == .huge
+        let pub = "0x" + String(repeating: "ab", count: 32)
+        let fp = String(repeating: "cd", count: 32)
+        let sigH = "0x" + String(repeating: "12", count: 32)
+        let sha = String(repeating: "ef", count: 32)
+        let demoPostureDict: [String: Any] = [
+            "accountAuthorization": "LeanSPHINCS (devnet software key)",
+            "applicationProofAndWrapper": "leanPCS WHIR (non-ZK prototype)",
+            "privacyRailSpendAuth": "Groth16 BN254",
+            "noteEncryption": "X25519 + ChaCha20-Poly1305",
+            "recoveryAndUpgradeAuthority": "Local 12-word BIP-39",
+        ]
+        func mkCaps(chainId: UInt64, native: Bool, profiles: [String], proto: UInt32, sigBytes: Int, atomic: Bool, deploy: Bool) -> PqFramesCapabilitiesReply {
+            Self.decodeZ(PqFramesCapabilitiesReply.self, [
+                "chainId": chainId, "nativeFrames": native, "allowedFramesProfiles": profiles,
+                "protocolVersion": proto, "signatureBytes": sigBytes, "publicKeyBytes": 32,
+                "atomicBatching": atomic, "firstUseDeployment": deploy, "sponsorship": false,
+                "poolCompatibility": false, "honestLabel": PqFramesDisclosure.honestSecurityLabel,
+            ])
+        }
+        func mkStatus(profileId: String, dialect: String, hiding: String, gates: [String]) -> LeanPcsStatusResponse {
+            Self.decodeZ(LeanPcsStatusResponse.self, [
+                "experimentalEnabled": true, "profileId": profileId, "dialect": dialect,
+                "hidingMode": hiding, "isZeroKnowledge": false, "interoperatingExecutionClients": 1,
+                "derivationProfileId": "bip39", "derivationKeyType": "lean_sphincs", "pqPublicKeyHex": pub,
+                "cryptoPosture": demoPostureDict, "unsatisfiedProductionGates": gates,
+            ])
+        }
+        func mkWhir(profileId: String, hiding: String, level: String, vars: UInt8, words: Int, wire: Int, cUs: UInt64, oUs: UInt64, vUs: UInt64, ok: Bool, rss: UInt64, warn: String) -> LeanPcsWhirResponse {
+            Self.decodeZ(LeanPcsWhirResponse.self, [
+                "profileId": profileId, "hidingMode": hiding, "isZeroKnowledge": false,
+                "evidenceLevel": level, "backendId": "leanPCS", "backendRevision": "db77697f",
+                "numVariables": vars, "committedWords": words, "claimWireBytes": wire,
+                "claimHashHex": sigH, "commitTimeUs": cUs, "openTimeUs": oUs, "verifyTimeUs": vUs,
+                "streamElements": words, "merkleBatchCount": 8, "verifiedByUpstreamWhir": ok,
+                "peakRssBytes": rss, "warning": warn,
+            ])
+        }
+        func mkProto(profileId: String, hiding: String, level: String, bytes: Int, pUs: UInt64, vUs: UInt64, ok: Bool, rss: UInt64, warn: String) -> LeanPcsProveResponse {
+            Self.decodeZ(LeanPcsProveResponse.self, [
+                "profileId": profileId, "hidingMode": hiding, "isZeroKnowledge": false,
+                "evidenceLevel": level, "backendId": "leanPCS", "backendRevision": "db77697f",
+                "statementHex": sigH, "verifierKeyHex": pub, "calldataBytes": bytes,
+                "proveTimeUs": pUs, "verifyTimeUs": vUs, "peakRssBytes": rss,
+                "verifiedLocally": ok, "warning": warn,
+            ])
+        }
+        switch mode {
+        case .off: return nil
+        case .empty:
+            return PqaiBreakUIOverride(
+                capabilitiesState: .idle,
+                planPreviewState: .idle,
+                whirLabState: .idle,
+                leanPcsStatus: nil,
+                whirResult: nil,
+                prototypeResult: nil,
+                advisory: .standard,
+                advisoryState: .idle,
+                syncCacheStatus: nil
+            )
+        case .one:
+            let caps = mkCaps(chainId: PqFramesDisclosure.pinnedDaisugiChainId, native: true, profiles: ["daisugi_demo"], proto: 5, sigBytes: 7_740, atomic: true, deploy: true)
+            let frame = PqFramesFrameSummary(index: 0, mode: .sender, flags: 0, target: "0x2222222222222222222222222222222222222222", valueWei: "1", calldataBytes: 4, selectorHex: "0x095ea7b3", label: "J")
+            let plan = PqFramesIntentReviewModel(
+                opId: "op-1", chainId: PqFramesDisclosure.pinnedDaisugiChainId, framesProfile: .daisugiDemo, protocolVersion: 5,
+                routingAddress: "0x1111111111111111111111111111111111111111", authorizedPqPubkeyHex: pub, authorizedPqPubkeyFingerprint: fp,
+                accountDeployed: true, includesFirstUseDeployment: false, nonce: 1, atomicBatch: false,
+                feePayer: "0x1111111111111111111111111111111111111111", maxFeePerGasWei: 1_000_000_000, maxPriorityFeePerGasWei: 100_000_000,
+                estimatedFeeCeilingWei: 1, frameSummaries: [frame], sigHashHex: sigH, approvedIntentSha256: sha, honestLabel: PqFramesDisclosure.honestSecurityLabel
+            )
+            let dec = PqFramesPreflightDecision(isAllowed: true, blockCode: nil, disclosures: [PqFramesDisclosure.honestSecurityLabel])
+            let st = mkStatus(profileId: "daisugi-devnet-0-abc42c65", dialect: "daisugi_devnet0", hiding: "non_hiding_prototype", gates: ["1 gate remaining: formal hiding wrapper"])
+            let whir = mkWhir(profileId: "leanpcs-pr15", hiding: "non_hiding_prototype", level: "pcs_opening_verified", vars: 15, words: 1, wire: 442, cUs: 1_000, oUs: 500, vUs: 100, ok: true, rss: 1_048_576, warn: "Synthetic 1-word check.")
+            return PqaiBreakUIOverride(
+                capabilitiesState: .loaded(caps),
+                planPreviewState: .ready(plan: plan, decision: dec),
+                whirLabState: .idle,
+                leanPcsStatus: st,
+                whirResult: whir,
+                prototypeResult: nil,
+                advisory: .standard,
+                advisoryState: .loaded(.standard),
+                syncCacheStatus: Self.decodeZ(ShieldedSyncCacheStatus.self, ["schemaVersion": "v1", "installed": true, "dualSignatureRequired": true, "quorumAnchorRequired": true, "chainId": 1, "finalizedBlockNumber": 1, "verifiedFileCount": 1, "totalFileCount": 1])
+            )
+        case .demo:
+            let caps = mkCaps(chainId: PqFramesDisclosure.pinnedDaisugiChainId, native: true, profiles: ["daisugi_demo"], proto: 5, sigBytes: 7_740, atomic: true, deploy: true)
+            let frames: [PqFramesFrameSummary] = [
+                .init(index: 0, mode: .proof, flags: 0, target: PqFramesDaisugiManifest.pinned.nativeVerifier, valueWei: "0", calldataBytes: 7_804, selectorHex: nil, label: "LeanSPHINCS PROOF frame (7,740B signature)"),
+                .init(index: 1, mode: .default, flags: 0, target: PqFramesDaisugiManifest.pinned.nativeFactory, valueWei: "0", calldataBytes: 68, selectorHex: "0x183815c8", label: "First-use smart-account CREATE2 deployment"),
+                .init(index: 2, mode: .verify, flags: 3, target: "0x1111111111111111111111111111111111111111", valueWei: "0", calldataBytes: 19, selectorHex: nil, label: "Verify LeanSPHINCS approval & self-paid fees"),
+                .init(index: 3, mode: .sender, flags: 4, target: "0x2222222222222222222222222222222222222222", valueWei: "0", calldataBytes: 68, selectorHex: "0x095ea7b3", label: "Approve token spend (synthetic dry-run)"),
+                .init(index: 4, mode: .sender, flags: 0, target: "0x3333333333333333333333333333333333333333", valueWei: "100000", calldataBytes: 4, selectorHex: "0x38ed1739", label: "Execute batched contract call (synthetic dry-run)"),
+            ]
+            let plan = PqFramesIntentReviewModel(
+                opId: "pqai-demo", chainId: PqFramesDisclosure.pinnedDaisugiChainId, framesProfile: .daisugiDemo, protocolVersion: 5,
+                routingAddress: "0x1111111111111111111111111111111111111111", authorizedPqPubkeyHex: pub, authorizedPqPubkeyFingerprint: fp,
+                accountDeployed: false, includesFirstUseDeployment: true, nonce: 0, atomicBatch: true,
+                feePayer: "0x1111111111111111111111111111111111111111", maxFeePerGasWei: 1_100_000_000, maxPriorityFeePerGasWei: 100_000_000,
+                estimatedFeeCeilingWei: 1_815_000_000_000_000, frameSummaries: frames, sigHashHex: sigH, approvedIntentSha256: sha, honestLabel: PqFramesDisclosure.honestSecurityLabel
+            )
+            let dec = PqFramesClientPolicy.evaluatePlanForSigning(plan: plan, ownerAuthenticated: true, reviewedIntentSha256: sha, reviewedSenderFrameCount: 2)
+            let st = mkStatus(profileId: "leanpcs-draft-20261206-pr15-db77697f", dialect: "lean_pcs_draft_pr15", hiding: "non_hiding_prototype", gates: ["No zero-knowledge hiding wrapper", "Single execution client dialect (Nethermind af50ed19)", "Not audited for mainnet assets"])
+            let whir = mkWhir(profileId: "leanpcs-pr15", hiding: "non_hiding_prototype", level: "pcs_opening_verified", vars: 15, words: 32_768, wire: 442, cUs: 42_500, oUs: 18_200, vUs: 3_100, ok: true, rss: 18_874_368, warn: "Non-ZK synthetic pcs_claim benchmark only.")
+            let proto = mkProto(profileId: "leanpcs-pr15", hiding: "non_hiding_prototype", level: "prototype_local_verified", bytes: 1_024, pUs: 12_400, vUs: 980, ok: true, rss: 9_437_184, warn: "Synthetic membership prototype — not hiding.")
+            return PqaiBreakUIOverride(
+                capabilitiesState: .loaded(caps),
+                planPreviewState: .ready(plan: plan, decision: dec),
+                whirLabState: .idle,
+                leanPcsStatus: st,
+                whirResult: whir,
+                prototypeResult: proto,
+                advisory: .standard,
+                advisoryState: .loaded(.standard),
+                syncCacheStatus: Self.decodeZ(ShieldedSyncCacheStatus.self, ["schemaVersion": "v1", "installed": true, "dualSignatureRequired": true, "quorumAnchorRequired": true, "chainId": 1, "finalizedBlockNumber": 21_480_999, "verifiedFileCount": 12, "totalFileCount": 12])
+            )
+        case .worst, .huge:
+            let caps = mkCaps(chainId: 1, native: false, profiles: ["daisugi_demo", "eip8141_proof_frame", "standard_eip1559"], proto: 99, sigBytes: 1_234_567, atomic: false, deploy: false)
+            let frameCount = mode == .huge ? 1_000 : 6
+            let frames: [PqFramesFrameSummary] = (0..<frameCount).map { i in
+                let modeVal: PqFramesFrameMode = [.proof, .default, .verify, .sender][i % 4]
+                let lbl: String = switch i {
+                case 0: "Approve bartholomew.fitzgerald@northwind-industries-holdings.example.com · Benachrichtigungseinstellungen · Aleksandra Wiśniewska-Kowalczyk · <script>alert(1)</script> **bold**"
+                case 1: "نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments"
+                case 2: "J"
+                case 3: "   "
+                case 4: "Line one\nLine two\nLine three"
+                default: "Batched EIP-8141 call #\(i) — Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf"
+                }
+                return PqFramesFrameSummary(
+                    index: i,
+                    mode: modeVal,
+                    flags: i == 0 ? 0x0c : (i % 2 == 0 ? 0x04 : 0),
+                    target: "0x\(String(format: "%040x", i + 0x1111))",
+                    valueWei: i == 0 ? "99999999999999999999999999999" : "\(i * 1000)",
+                    calldataBytes: i == 0 ? 1_284_000 : 7_804,
+                    selectorHex: i == 2 ? nil : "0x38ed1739",
+                    label: lbl
+                )
+            }
+            let plan = PqFramesIntentReviewModel(
+                opId: "pqai-worst", chainId: 1, framesProfile: .daisugiDemo, protocolVersion: 5,
+                routingAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", authorizedPqPubkeyHex: pub, authorizedPqPubkeyFingerprint: fp,
+                accountDeployed: false, includesFirstUseDeployment: true, nonce: 1_284_000, atomicBatch: true,
+                feePayer: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", maxFeePerGasWei: 999_999_999_999, maxPriorityFeePerGasWei: 100_000_000_000,
+                estimatedFeeCeilingWei: 12_345_678_901_234_567_890, frameSummaries: frames, sigHashHex: sigH, approvedIntentSha256: sha, honestLabel: PqFramesDisclosure.honestSecurityLabel
+            )
+            let dec = PqFramesPreflightDecision(
+                isAllowed: false,
+                blockCode: "frames_profile_not_activated_benachrichtigungseinstellungen",
+                disclosures: [
+                    PqFramesDisclosure.honestSecurityLabel,
+                    "**WARNING**: bartholomew.fitzgerald@northwind-industries-holdings.example.com · <script>alert(1)</script> · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya",
+                    PqFramesDisclosure.firstUseDeploymentNotice,
+                ]
+            )
+            let gateCount = mode == .huge ? 1_000 : 8
+            let gates = (0..<gateCount).map { i in
+                i == 0
+                    ? "**Unverified**: bartholomew.fitzgerald@northwind-industries-holdings.example.com · <script>alert(1)</script> · Benachrichtigungseinstellungen · نور الهدى عبد الرحمن"
+                    : "Production gate #\(i + 1): https://example.com/workspaces/acme/projects/q3-launch/docs/gate-\(i)?filter=unresolved — Đặng Thị Ngọc Hân"
+            }
+            let st = mkStatus(
+                profileId: "leanpcs-draft-20261206-pr15-benachrichtigungseinstellungen-northwind-holdings-db77697f",
+                dialect: "lean_pcs_draft_pr15_ethrex_eip8288_candidate_northwind_holdings",
+                hiding: "non_hiding_prototype_benachrichtigungseinstellungen",
+                gates: gates
+            )
+            let whir = mkWhir(
+                profileId: st.profileId, hiding: st.hidingMode,
+                level: "pcs_opening_verified_benachrichtigungseinstellungen",
+                vars: 18, words: 262_144, wire: 987_654,
+                cUs: 1_284_500_000, oUs: 987_654_321, vUs: 12_345_678,
+                ok: false, rss: 12_345_678_901,
+                warn: "Synthetic check failed for https://example.com/leanpcs/unbreakable-trace-id/9f8e7d6c5b4a · <script>alert(1)</script> · نور الهدى عبد الرحمن."
+            )
+            let proto = mkProto(
+                profileId: st.profileId, hiding: st.hidingMode,
+                level: "prototype_local_failed_benachrichtigungseinstellungen",
+                bytes: 1_284_000, pUs: 987_654_321, vUs: 12_345_678,
+                ok: false, rss: 9_876_543_210,
+                warn: "Prototype failed for Aleksandra Wiśniewska-Kowalczyk · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya (<script>alert(1)</script>)."
+            )
+            let adv = Self.decodeZ(ShieldedBn254Advisory.self, [
+                "schemaVersion": "cloak-wallet/v1",
+                "advisoryDate": "2026-12-06 · Critical BN254 Advisory",
+                "affectedProtocols": ["RAILGUN v2", "Privacy Pools v2"],
+                "title": "BN254 cryptography advisory — Benachrichtigungseinstellungen · Paramètres de confidentialité",
+                "summary": "**Critical**: Aleksandra Wiśniewska-Kowalczyk · bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن · Đặng Thị Ngọc Hân · 👩🏽‍💻 Priya · <script>alert(1)</script> · https://example.com/workspaces/acme/projects/q3-launch/docs/9f8e7d6c5b4a?tab=comments&filter=unresolved",
+                "guidance": "**Action**: Keep shielded balances modest. Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf",
+                "migrationStatus": "**In progress**: LeanSPHINCS + EIP-8141 Frames & leanPCS/WHIR across 1,284 checkpoints.",
+                "referenceUrl": "https://blog.ethereum.org/2026/12/06/bn254-security-warning",
+            ])
+            return PqaiBreakUIOverride(
+                capabilitiesState: .loaded(caps),
+                planPreviewState: .ready(plan: plan, decision: dec),
+                whirLabState: isW ? .failed("Engine timeout against https://rpc.daisugi-devnet-0.northwind-industries-holdings.example.com/v2/unbreakable-endpoint-path (<script>alert(1)</script>).") : .idle,
+                leanPcsStatus: st,
+                whirResult: whir,
+                prototypeResult: proto,
+                advisory: adv,
+                advisoryState: .failed("Local engine exited while reading `bn254Advisory` for bartholomew.fitzgerald@northwind-industries-holdings.example.com."),
+                syncCacheStatus: Self.decodeZ(ShieldedSyncCacheStatus.self, ["schemaVersion": "v1", "installed": true, "dualSignatureRequired": true, "quorumAnchorRequired": true, "chainId": 1, "finalizedBlockNumber": 999_999_999, "verifiedFileCount": 1_284, "totalFileCount": 1_284])
+            )
+        }
     }
     var zcashWallet: ZcashWallet? {
         syncCloudCache(); guard mode != .off else { return nil }; if let c = cachedZcash { return c }
@@ -1322,6 +1722,7 @@ enum BreakUISnapshotRunner {
         if CommandLine.arguments.contains("--only-model-share") { runModelShareBreakUISnapshots(out: out, set: AppSettings.standard); return }
         if CommandLine.arguments.contains("--only-taskmarket") { runTaskmarketBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
         if CommandLine.arguments.contains("--only-arkhai") { runArkhaiBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
+        if CommandLine.arguments.contains("--only-private-cards") { runPrivateCardsBreakUISnapshots(out: out, store: s); return }
         let chat = app.conversations, set = AppSettings.standard
         var conv = Conversation(turns: [Turn(original: "Audit Qwen3.8 quant fit with @benachrichtigungseinstellungen-aleksandra-wisniewska-kowalczyk", reworded: nil, answer: "Verified.")]); conv.llama = true
         chat.conversations.insert(conv, at: 0); chat.selection = conv.id; chat.kind = .llama
@@ -1447,6 +1848,126 @@ enum BreakUISnapshotRunner {
         runTaskmarketBreakUISnapshots(out: out, set: set, store: s)
     }
 
+    private static func runPrivateCardsBreakUISnapshots(out: URL, store s: BreakUIStore) {
+        var timings: [String] = []
+        #if CLOAK_DEV_PRIVATE_FUNDS
+        s.mode = .off
+        snap("20_overview_real_960", out, w: 960, h: 620, ShieldedWalletView.breakUIDevShell(rail: .overview))
+        snap("20_overview_real_680", out, w: 680, h: 680, ShieldedWalletView.breakUIDevShell(rail: .overview))
+        snap("20_overview_real_320", out, w: 320, h: 980, ShieldedWalletView.breakUIOverview())
+        snap("20_overview_real_1440", out, w: 1440, h: 520, ShieldedWalletView.breakUIDevShell(rail: .overview))
+        snap("20_overview_real_xxl_960", out, w: 960, h: 860, ts: .accessibility3, ShieldedWalletView.breakUIDevShell(rail: .overview))
+        snap("20_overview_real_light_960", out, w: 960, h: 620, scheme: .light, ShieldedWalletView.breakUIDevShell(rail: .overview))
+        snap("20_overview_real_rtl_960", out, w: 960, h: 620, dir: .rightToLeft, ShieldedWalletView.breakUIDevShell(rail: .overview))
+        snap("20_overview_empty_search_680", out, w: 680, h: 360, ShieldedWalletView.breakUIOverview(searchQuery: "nonexistent-rail-xyz-benachrichtigungseinstellungen"))
+        s.mode = .worst
+        snap("20_overview_worst_960", out, w: 960, h: 680, ShieldedWalletView.breakUIOverview())
+        snap("20_overview_worst_320", out, w: 320, h: 860, ShieldedWalletView.breakUIOverview())
+        snap("20_overview_worst_xxl_680", out, w: 680, h: 920, ts: .accessibility3, ShieldedWalletView.breakUIOverview())
+        s.mode = .one
+        snap("20_overview_one_960", out, w: 960, h: 420, ShieldedWalletView.breakUIOverview())
+        #endif
+
+        // Card 1: Privacy Pools v2
+        s.mode = .demo
+        if let w = s.shieldedWallet(forPrivacyPools: true) {
+            snap("21_ppv2_demo_pools_680", out, w: 680, h: 980, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 0))
+            snap("21_ppv2_demo_wallet_680", out, w: 680, h: 1080, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+        }
+        s.mode = .worst
+        if let w = s.shieldedWallet(forPrivacyPools: true) {
+            snap("21_ppv2_worst_pools_680", out, w: 680, h: 1180, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 0))
+            snap("21_ppv2_worst_pools_320", out, w: 320, h: 1320, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 0))
+            snap("21_ppv2_worst_wallet_680", out, w: 680, h: 1220, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+            snap("21_ppv2_worst_wallet_320", out, w: 320, h: 1380, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+            snap("21_ppv2_worst_wallet_xxl_680", out, w: 680, h: 1420, ts: .accessibility3, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+            snap("21_ppv2_worst_wallet_rtl_680", out, w: 680, h: 1220, dir: .rightToLeft, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+            snap("21_ppv2_worst_wallet_light_680", out, w: 680, h: 1220, scheme: .light, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+            // Sepolia Fund AI guard screen
+            let wSep = ShieldedWallet(breakUIFixture: true)
+            wSep.applyBreakUIFixture(network: .sepolia, phase: w.phase, torPosture: .connected)
+            snap("21_ppv2_sepolia_fundai_680", out, w: 680, h: 520, ShieldedWalletView.breakUIPrivacyPools(wallet: wSep, tab: 1))
+        }
+        let wEmptyPP = ShieldedWallet(breakUIFixture: true)
+        wEmptyPP.applyBreakUIFixture(network: .base, phase: .noWallet, torPosture: .offline)
+        snap("21_ppv2_nowallet_320", out, w: 320, h: 520, ShieldedWalletView.breakUIPrivacyPools(wallet: wEmptyPP, tab: 0))
+        s.mode = .one
+        if let w = s.shieldedWallet(forPrivacyPools: true) {
+            snap("21_ppv2_one_pools_680", out, w: 680, h: 980, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 0))
+            snap("21_ppv2_one_wallet_680", out, w: 680, h: 980, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+        }
+        s.mode = .huge
+        if let w = s.shieldedWallet(forPrivacyPools: true) {
+            let t0 = Date()
+            snap("21_ppv2_1000_pools_680", out, w: 680, h: 1080, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 0))
+            timings.append("ppv2_1000_pools_ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
+            let t1 = Date()
+            snap("21_ppv2_1000_wallet_680", out, w: 680, h: 1080, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+            timings.append("ppv2_1000_wallet_ms=\(Int(Date().timeIntervalSince(t1) * 1000))")
+        }
+
+        // Card 2: RAILGUN
+        s.mode = .demo
+        if let w = s.shieldedWallet(forPrivacyPools: false) {
+            snap("22_railgun_demo_overview_680", out, w: 680, h: 1180, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+        }
+        s.mode = .worst
+        if let w = s.shieldedWallet(forPrivacyPools: false) {
+            snap("22_railgun_worst_overview_680", out, w: 680, h: 1380, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+            snap("22_railgun_worst_overview_320", out, w: 320, h: 1580, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+            snap("22_railgun_worst_overview_xxl_680", out, w: 680, h: 1580, ts: .accessibility3, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+            snap("22_railgun_worst_overview_rtl_680", out, w: 680, h: 1380, dir: .rightToLeft, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+            snap("22_railgun_worst_overview_light_680", out, w: 680, h: 1380, scheme: .light, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+        }
+        let wEmptyRG = ShieldedWallet(breakUIFixture: true)
+        wEmptyRG.applyBreakUIFixture(network: .ethereum, phase: .noWallet, torPosture: .offline)
+        snap("22_railgun_nowallet_320", out, w: 320, h: 520, ShieldedWalletView.breakUIRailgun(wallet: wEmptyRG, tab: 0))
+        s.mode = .one
+        if let w = s.shieldedWallet(forPrivacyPools: false) {
+            snap("22_railgun_one_overview_680", out, w: 680, h: 1080, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+        }
+        s.mode = .huge
+        if let w = s.shieldedWallet(forPrivacyPools: false) {
+            let t0 = Date()
+            snap("22_railgun_1000_overview_680", out, w: 680, h: 1180, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+            timings.append("railgun_1000_overview_ms=\(Int(Date().timeIntervalSince(t0) * 1000))")
+        }
+
+        // Card 3: PQAI Ethereum
+        let mkPQ = { (tab: PqaiEthereumSession.Tab) in PqaiEthereumView(onSelectRail: { _ in }, onExternalURL: nil, initialTab: tab) }
+        s.mode = .demo
+        snap("23_pqai_demo_daisugi_680", out, w: 680, h: 1480, mkPQ(.daisugi))
+        snap("23_pqai_demo_whir_680", out, w: 680, h: 1180, mkPQ(.whirLab))
+        snap("23_pqai_demo_posture_680", out, w: 680, h: 1180, mkPQ(.posture))
+        s.mode = .empty
+        snap("23_pqai_empty_daisugi_680", out, w: 680, h: 980, mkPQ(.daisugi))
+        snap("23_pqai_empty_whir_680", out, w: 680, h: 780, mkPQ(.whirLab))
+        s.mode = .one
+        snap("23_pqai_one_daisugi_680", out, w: 680, h: 1280, scrollEnd: true, mkPQ(.daisugi))
+        snap("23_pqai_one_whir_680", out, w: 680, h: 980, mkPQ(.whirLab))
+        s.mode = .worst
+        snap("23_pqai_worst_daisugi_680", out, w: 680, h: 1680, scrollEnd: true, mkPQ(.daisugi))
+        snap("23_pqai_worst_daisugi_320", out, w: 320, h: 1880, scrollEnd: true, mkPQ(.daisugi))
+        snap("23_pqai_worst_daisugi_xxl_680", out, w: 680, h: 1880, ts: .accessibility3, scrollEnd: true, mkPQ(.daisugi))
+        snap("23_pqai_worst_daisugi_rtl_680", out, w: 680, h: 1680, dir: .rightToLeft, scrollEnd: true, mkPQ(.daisugi))
+        snap("23_pqai_worst_whir_680", out, w: 680, h: 1480, mkPQ(.whirLab))
+        snap("23_pqai_worst_whir_320", out, w: 320, h: 1680, mkPQ(.whirLab))
+        snap("23_pqai_worst_whir_xxl_680", out, w: 680, h: 1680, ts: .accessibility3, mkPQ(.whirLab))
+        snap("23_pqai_worst_posture_680", out, w: 680, h: 1480, mkPQ(.posture))
+        snap("23_pqai_worst_posture_320", out, w: 320, h: 1680, mkPQ(.posture))
+        snap("23_pqai_worst_posture_xxl_680", out, w: 680, h: 1680, ts: .accessibility3, mkPQ(.posture))
+        snap("23_pqai_worst_posture_rtl_680", out, w: 680, h: 1480, dir: .rightToLeft, mkPQ(.posture))
+        snap("23_pqai_worst_posture_light_680", out, w: 680, h: 1480, scheme: .light, mkPQ(.posture))
+        s.mode = .huge
+        let tPQ1 = Date()
+        snap("23_pqai_1000_daisugi_680", out, w: 680, h: 1280, scrollEnd: true, mkPQ(.daisugi))
+        timings.append("pqai_1000_daisugi_frames_ms=\(Int(Date().timeIntervalSince(tPQ1) * 1000))")
+        let tPQ2 = Date()
+        snap("23_pqai_1000_whir_680", out, w: 680, h: 1280, mkPQ(.whirLab))
+        timings.append("pqai_1000_whir_gates_ms=\(Int(Date().timeIntervalSince(tPQ2) * 1000))")
+        try? (timings.joined(separator: "\n") + "\n").write(to: out.appending(path: "private_cards_timings.txt"), atomically: true, encoding: .utf8)
+    }
+
     private static func runArkhaiBreakUISnapshots(out: URL, set: AppSettings, store s: BreakUIStore) {
         let mk = { (tab: ArkhaiDraft.Tab, ov: BreakUIArkhaiOverride?) -> ArkhaiView in
             var copy = ov
@@ -1527,7 +2048,7 @@ enum BreakUISnapshotRunner {
             snap("16_zcash_sheet_create_download_580", out, w: 580, h: 340, ZcashWalletView.breakUICreateSheet(wallet: wNoPack, pack: zPack, packState: .downloading(bytesDone: 16_200_000, totalBytes: 28_400_000)))
             snap("16_zcash_sheet_create_ready_dl_580", out, w: 580, h: 340, ZcashWalletView.breakUICreateSheet(wallet: wNoPack, pack: zPack, packState: .notInstalled))
             struct BreakTab: Hashable, Identifiable { let id: String }
-            snap("16_private_funds_header_960", out, w: 960, h: 240, VStack(spacing: 0) { HStack(spacing: 12) { Picker("Private Funds Wallet Rail", selection: .constant("EVM Shielded")) { Text("EVM Shielded").tag("EVM Shielded"); Text("Zcash (ZEC)").tag("Zcash (ZEC)") }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 280); Spacer(); NetworkTrafficSigil() }.padding(.horizontal, 16).padding(.vertical, 8).background(.bar); Divider(); SettingsSubTabBar(tabs: ["Overview", "Privacy Pools", "Pool & Notes", "Swap", "Fund AI"].map { BreakTab(id: $0) }, selection: .constant(BreakTab(id: "Overview")), title: \.id, showsTrafficSigil: false) })
+            snap("16_private_funds_header_960", out, w: 960, h: 240, VStack(spacing: 0) { HStack(spacing: 12) { Picker("Private Funds Wallet Rail", selection: .constant("Privacy Pools v2")) { Text("Privacy Pools v2").tag("Privacy Pools v2"); Text("RAILGUN").tag("RAILGUN"); Text("Zcash (ZEC)").tag("Zcash (ZEC)") }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 380); Spacer(); NetworkTrafficSigil() }.padding(.horizontal, 16).padding(.vertical, 8).background(.bar); Divider(); SettingsSubTabBar(tabs: ["Pools & Notes", "Fund AI", "Wallet & Nodes"].map { BreakTab(id: $0) }, selection: .constant(BreakTab(id: "Pools & Notes")), title: \.id, showsTrafficSigil: false) })
             snap("16_zcash_sheet_seed_560", out, w: 560, h: 480, ZcashWalletView.breakUISeedSheet(record: rec)); snap("16_zcash_sheet_seed_xxl_560", out, w: 560, h: 640, ts: .accessibility3, ZcashWalletView.breakUISeedSheet(record: rec))
             snap("16_zcash_sheet_restore_520", out, w: 520, h: 440, ZcashWalletView.breakUIRestoreSheet(wallet: w, phrase: "one two three four five six seven eight nine ten eleven twelve", birthday: "12345678", error: ZcashWalletError.requires24WordSeed.localizedDescription))
             snap("16_zcash_sheet_send_compose_540", out, w: 540, h: 460, ZcashWalletView.breakUISendSheet(wallet: w, recipient: w.opened?.unifiedAddress ?? "", amount: "20999999.99990000", memo: longMemo520))

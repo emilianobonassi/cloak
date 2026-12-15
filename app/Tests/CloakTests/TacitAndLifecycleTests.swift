@@ -49,7 +49,7 @@ struct TacitAndLifecycleTests {
         #expect(coordinator.surfaceState == .active(railID: "tacit"))
         var zombieReopenAllowed = true
         coordinator.deactivateAll(reason: .sphereChanged) {
-            // Simulates mounted ShieldedWalletView.onChange(of: rail) firing when privateRail resets from .zcash/.tacit -> .evm
+            // Simulates mounted ShieldedWalletView.onChange(of: rail) firing when privateRail resets from .zcash/.tacit -> .overview
             zombieReopenAllowed = coordinator.selectRail("evm", termsAccepted: true)
         }
         #expect(!zombieReopenAllowed)
@@ -81,6 +81,17 @@ struct TacitAndLifecycleTests {
         #expect(evmDeactivations.last == .offlineEnforced)
         #expect(tacitDeactivations.last == .offlineEnforced)
 
+        // Hard-lock reasons (e.g. .projectProfileSwitched) MUST force teardown & clipboard wipe even when lockedOut == false
+        let clearsBeforeHard = clipboardClears
+        let genBeforeHard = coordinator.sessionGeneration
+        #expect(coordinator.enterSurface(railID: "evm", termsAccepted: true))
+        coordinator.handleSecurityOrProfileChange(reason: .projectProfileSwitched, lockedOut: false)
+        #expect(coordinator.surfaceState == .inactive)
+        #expect(coordinator.sessionGeneration > genBeforeHard)
+        #expect(evmDeactivations.last == .projectProfileSwitched)
+        #expect(tacitDeactivations.last == .projectProfileSwitched)
+        #expect(clipboardClears == clearsBeforeHard + 1)
+
         // Entering surface and idempotent re-entry (e.g. onBecomeKey) MUST NOT bump sessionGeneration or clear clipboard
         evmDeactivations.removeAll()
         tacitDeactivations.removeAll()
@@ -91,14 +102,39 @@ struct TacitAndLifecycleTests {
         #expect(coordinator.sessionGeneration == genActive)
         #expect(clipboardClears == clearsActive)
 
-        // Switching rail via selectRail while active deactivates prior rail and clears clipboard
+        // Switching between Privacy Pools v2 and RAILGUN keeps shared "evm" adapter warm without teardown churn
+        var pqaiDeactivations: [PrivateFundsTeardownReason] = []
+        coordinator.registerAdapter(.init(
+            id: "pqai",
+            deactivate: { pqaiDeactivations.append($0) },
+            profileChanged: { profileChanges.append($0) },
+            stopForQuit: { quitCount += 1 }
+        ))
+        evmDeactivations.removeAll()
+        tacitDeactivations.removeAll()
+        #expect(coordinator.enterSurface(railID: "evm", termsAccepted: true))
+        let genEvm = coordinator.sessionGeneration
+        let clearsEvm = clipboardClears
+        #expect(coordinator.selectRail("evm", termsAccepted: true))
+        #expect(coordinator.sessionGeneration == genEvm)
+        #expect(clipboardClears == clearsEvm)
+        #expect(evmDeactivations.isEmpty)
+
+        // Switching from shared EVM to PQAI Ethereum tears down EVM cleanly and activates PQAI
+        #expect(coordinator.selectRail("pqai", termsAccepted: true))
+        #expect(coordinator.surfaceState == .active(railID: "pqai"))
+        #expect(evmDeactivations == [.railSwitched])
+        #expect(pqaiDeactivations.isEmpty)
+        #expect(clipboardClears == clearsEvm + 1)
+
+        // Switching from PQAI Ethereum back to Overview (nil) tears down PQAI cleanly
         #expect(coordinator.selectRail(nil, termsAccepted: true))
         #expect(coordinator.surfaceState == .active(railID: nil))
-        #expect(evmDeactivations == [.railSwitched])
-        #expect(clipboardClears == clearsActive + 1)
+        #expect(pqaiDeactivations == [.railSwitched])
+        #expect(clipboardClears == clearsEvm + 2)
 
         coordinator.stopAllForQuit()
-        #expect(quitCount == 2)
+        #expect(quitCount == 3)
         #expect(coordinator.surfaceState == .inactive)
 
         let hardReasons: [PrivateFundsTeardownReason] = [
@@ -426,6 +462,55 @@ struct TacitAndLifecycleTests {
         #expect(res.iterationsRun == 16)
         #expect(res.predictedAddress.hasPrefix("0x"))
         #expect(res.calldataGasSaved == UInt32(res.totalZeroBytes) * 12)
+    }
+
+    @Test("CloakFFI catalog exposes Tacit and PQAI Ethereum in dev-private-funds and updates Starfish checklist")
+    func ffiDevCatalogAndStarfishChecklist() throws {
+        struct CatalogEntry: Decodable {
+            let id: String
+            let displayName: String
+            let websiteUrl: String?
+        }
+        let entries: [CatalogEntry] = try CloakFFI.invoke("providers.integration_catalog")
+        let tacit = try #require(entries.first { $0.id == "tacit" })
+        #expect(tacit.displayName == "Tacit")
+        let pqai = try #require(entries.first { $0.id == "pqai_ethereum" })
+        #expect(pqai.displayName == "PQAI Ethereum")
+        #expect(pqai.websiteUrl == "https://daisugi.fyi")
+        #expect(entries.contains { $0.id == "privacy_pools_v2" })
+        #expect(entries.contains { $0.id == "railgun" })
+
+        struct CheckParams: Encodable { let path: String }
+        struct CheckRes: Decodable { let title: String; let content: String }
+        let chk: CheckRes = try CloakFFI.invoke("starfish.review_checklist", params: CheckParams(path: "Starfish"))
+        #expect(chk.title == "Tacit · Starfish V2 review")
+        #expect(chk.content.contains("Private → Tacit → Starfish"))
+    }
+    #else
+    @Test("Default production FFI hides Tacit & PQAI Ethereum from catalog and rejects starfish.* ops")
+    func ffiProdExcludesTacitAndPqaiCatalogEntries() throws {
+        struct CatalogEntry: Decodable { let id: String }
+        let entries: [CatalogEntry] = try CloakFFI.invoke("providers.integration_catalog")
+        #expect(!entries.contains { $0.id == "tacit" })
+        #expect(!entries.contains { $0.id == "pqai_ethereum" })
+        #expect(entries.contains { $0.id == "privacy_pools_v2" })
+        #expect(entries.contains { $0.id == "railgun" })
+
+        struct AnyJSON: Decodable {}
+        for op in [
+            "starfish.registry",
+            "starfish.live_status",
+            "starfish.pq_coverage",
+            "starfish.mine_vanity_batch",
+            "starfish.cancel",
+        ] {
+            do {
+                let _: AnyJSON = try CloakFFI.invoke(op)
+                Issue.record("Production FFI unexpectedly accepted \(op)")
+            } catch let err as CloakFFIError {
+                #expect(err.code == "unknown_op")
+            }
+        }
     }
     #endif
 }

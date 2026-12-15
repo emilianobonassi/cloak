@@ -15,7 +15,9 @@ use cloak_wallet::{
         handle_build_envelope, handle_prove_prototype, handle_status,
     },
     protocol::Code,
+    session::Session,
 };
+use std::sync::Arc;
 use serde_json::{Value, json};
 use support::{EnvGuard, TEST_PHRASE, read_http_request_async, write_http_json_async};
 use tokio::net::TcpListener;
@@ -107,4 +109,50 @@ async fn engine_lean_pcs_status_prototype_guard_and_chaos_aggregator_modes() {
 
     let bench = handle_benchmark(&k, 31_337).unwrap();
     assert!(!bench.is_zero_knowledge && bench.signature_bytes > 1000);
+}
+
+#[tokio::test]
+async fn stateless_session_serves_lean_pcs_status_and_synthetic_provers_without_wallet() {
+    let mut session = Session::default();
+    let noop_report: cloak_wallet::session::Report = Arc::new(|_| {});
+
+    let status = session
+        .handle(r#"{"op":"leanPcsStatus"}"#, &noop_report)
+        .await
+        .expect("stateless leanPcsStatus must succeed with zero wallet keys");
+    let status_json = serde_json::to_value(&status).unwrap();
+    assert_eq!(status_json["experimentalEnabled"], json!(true));
+    assert_eq!(status_json["isZeroKnowledge"], json!(false));
+    assert!(status_json["pqPublicKeyHex"].is_null());
+
+    let proto = session
+        .handle(
+            r#"{"op":"leanPcsProvePrototypeMembership","syntheticSeedTag":42,"witnessClassification":"synthetic_test_fixture"}"#,
+            &noop_report,
+        )
+        .await
+        .expect("stateless prototype membership must succeed on synthetic fixtures");
+    let proto_json = serde_json::to_value(&proto).unwrap();
+    assert_eq!(proto_json["verifiedLocally"], json!(true));
+
+    let blocked = session
+        .handle(
+            r#"{"op":"leanPcsProvePrototypeMembership","syntheticSeedTag":42,"witnessClassification":"real_wallet_note"}"#,
+            &noop_report,
+        )
+        .await
+        .err()
+        .expect("real_wallet_note must be rejected");
+    assert!(matches!(blocked.code, Code::NonZkPrototypeGuard));
+
+    let whir = session
+        .handle(
+            r#"{"op":"leanPcsProveWhirClaim","numVariables":15,"syntheticSeedTag":42,"witnessClassification":"synthetic_test_fixture"}"#,
+            &noop_report,
+        )
+        .await
+        .expect("stateless WHIR pcs_claim must succeed on synthetic fixtures");
+    let whir_json = serde_json::to_value(&whir).unwrap();
+    assert_eq!(whir_json["verifiedByUpstreamWhir"], json!(true));
+    assert_eq!(whir_json["numVariables"], json!(15));
 }

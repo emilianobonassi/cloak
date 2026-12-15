@@ -2,7 +2,7 @@
 
 use cloak_core::provider_registry::{IntegrationSphere, ProviderRegistry};
 use cloak_core::starfish::{
-    registry_snapshot, review_checklist, verify_archive, STARFISH_EXAMPLE_LANDER,
+    STARFISH_EXAMPLE_LANDER, registry_snapshot, review_checklist, verify_archive,
 };
 use sha2::{Digest, Sha256};
 
@@ -69,11 +69,24 @@ fn registry_and_review_checklist_invariants() {
     assert_eq!(snap.contracts.len(), 14);
     assert!(snap.quantum_status_notice.contains("ML-KEM-768"));
     assert!(review_checklist("STARFISH").is_ok());
+    let (title, body) = review_checklist("Starfish").expect("Starfish checklist");
+    assert_eq!(title, "Tacit · Starfish V2 review");
+    assert!(body.contains("Private → Tacit → Starfish"));
     assert!(review_checklist("Invalid").is_err());
 
     let private_catalog =
         ProviderRegistry::bundled().integration_catalog(Some(IntegrationSphere::Private));
-    assert!(private_catalog.iter().any(|item| item.id == "tacit"));
+    let tacit = private_catalog
+        .iter()
+        .find(|item| item.id == "tacit")
+        .expect("dev catalog must expose tacit");
+    assert_eq!(tacit.display_name, "Tacit");
+    let pqai = private_catalog
+        .iter()
+        .find(|item| item.id == "pqai_ethereum")
+        .expect("dev catalog must expose pqai_ethereum");
+    assert_eq!(pqai.display_name, "PQAI Ethereum");
+    assert_eq!(pqai.website_url.as_deref(), Some("https://daisugi.fyi"));
 }
 
 #[test]
@@ -81,44 +94,56 @@ fn tor_policy_and_rpc_allowlist_fail_closed() {
     use cloak_core::security_profile::SecurityProfile;
     use cloak_core::starfish_live::{enforce_tor_policy, validate_rpc_url};
 
-    assert!(enforce_tor_policy(
-        SecurityProfile::LocalOnly,
-        false,
-        Some("socks5h://127.0.0.1:9050")
-    )
-    .is_err());
-    assert!(enforce_tor_policy(
-        SecurityProfile::AnonCloud,
-        true,
-        Some("socks5h://127.0.0.1:9050")
-    )
-    .is_err());
+    assert!(
+        enforce_tor_policy(
+            SecurityProfile::LocalOnly,
+            false,
+            Some("socks5h://127.0.0.1:9050")
+        )
+        .is_err()
+    );
+    assert!(
+        enforce_tor_policy(
+            SecurityProfile::AnonCloud,
+            true,
+            Some("socks5h://127.0.0.1:9050")
+        )
+        .is_err()
+    );
     assert!(enforce_tor_policy(SecurityProfile::AnonCloud, false, None).is_err());
     assert!(enforce_tor_policy(SecurityProfile::AnonCloud, false, Some("")).is_err());
-    assert!(enforce_tor_policy(
-        SecurityProfile::AnonCloud,
-        false,
-        Some("socks5h://evil.example:9050")
-    )
-    .is_err());
-    assert!(enforce_tor_policy(
-        SecurityProfile::AnonCloud,
-        false,
-        Some("http://127.0.0.1:8080")
-    )
-    .is_err());
-    assert!(enforce_tor_policy(
-        SecurityProfile::AnonCloud,
-        false,
-        Some("socks5h://127.0.0.1:9050")
-    )
-    .is_ok());
-    assert!(enforce_tor_policy(
-        SecurityProfile::PrivateCloud,
-        false,
-        Some("/tmp/cloak-wallet-tor.abc123/socks")
-    )
-    .is_ok());
+    assert!(
+        enforce_tor_policy(
+            SecurityProfile::AnonCloud,
+            false,
+            Some("socks5h://evil.example:9050")
+        )
+        .is_err()
+    );
+    assert!(
+        enforce_tor_policy(
+            SecurityProfile::AnonCloud,
+            false,
+            Some("http://127.0.0.1:8080")
+        )
+        .is_err()
+    );
+    assert!(
+        enforce_tor_policy(
+            SecurityProfile::AnonCloud,
+            false,
+            Some("socks5h://127.0.0.1:9050")
+        )
+        .is_ok()
+    );
+    assert!(
+        enforce_tor_policy(
+            SecurityProfile::PrivateCloud,
+            false,
+            Some("/tmp/cloak-wallet-tor.abc123/socks")
+        )
+        .is_ok()
+    );
 
     assert_eq!(
         validate_rpc_url("https://ethereum-rpc.publicnode.com").unwrap(),
@@ -277,13 +302,19 @@ fn decode_pq_chain_batch_covers_eoa_7702_contract_and_contested() {
     assert!(!contract.registered);
     assert_eq!(contract.account_kind, "Contract");
     assert!(contract.commitment.is_none());
+
+    // Contested chains must never be counted as protected (green badge invariant).
+    let (protected, contested) =
+        cloak_core::starfish_live::summarize_pq_coverage_counts(&[eoa, delegated, contract]);
+    assert_eq!(protected, 1);
+    assert_eq!(contested, 1);
 }
 
 #[test]
 fn vanity_miner_matches_eip1014_vectors_and_rejects_zero_init_hash() {
     use cloak_core::starfish_live::{
-        compute_vanity_address, eip55_checksum, keccak256, mine_vanity_batch, parse_address_strict,
-        VanityMineRequest, VanityScheme,
+        VanityMineRequest, VanityScheme, compute_vanity_address, eip55_checksum, keccak256,
+        mine_vanity_batch, parse_address_strict,
     };
 
     // EIP-1014 Example 0 & Example 1 (verified against ethereum/EIPs/EIPS/eip-1014.md)

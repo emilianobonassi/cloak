@@ -37,6 +37,44 @@ public enum PqFramesDisclosure {
     public static let firstUseDeploymentNotice = "Includes automatic first-use smart-account CREATE2 deployment frame before execution."
     public static let atomicBatchNotice = "Atomic batch enabled (EIP-8141 ATOMIC_BATCH_FLAG): if any batched sender frame reverts, subsequent frames in the batch are skipped."
     public static let nonAtomicBatchNotice = "Non-atomic frames: earlier frames can succeed even if a later frame reverts (per-frame receipt status is tracked individually)."
+
+    public static func formatWeiDisplay(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "0 wei" }
+        if let val = UInt64(trimmed) {
+            return "\(val.formatted()) wei"
+        }
+        if trimmed.count > 20 {
+            return "\(trimmed.prefix(10))…\(trimmed.suffix(6)) wei"
+        }
+        return "\(trimmed) wei"
+    }
+}
+
+public struct PqFramesDaisugiManifest: Codable, Equatable, Sendable {
+    public let chainId: UInt64
+    public let networkName, nativeAccountScheme, eip8288Format: String
+    public let entryPoint, eip8141ExpiryVerifier, eip8250NonceManager: String
+    public let nativeVerifier, nativeFactory, nativeImplementation: String
+    public let pinnedLeanVmCommit: String
+    public let pinnedProtocolVersion: UInt32
+
+    #if CLOAK_DEV_PRIVATE_FUNDS || DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    public static let pinned = Self(
+        chainId: PqFramesDisclosure.pinnedDaisugiChainId,
+        networkName: "Daisugi Devnet",
+        nativeAccountScheme: "lean-sphincs",
+        eip8288Format: "eip8288-lean",
+        entryPoint: "0x00000000000000000000000000000000000e4337",
+        eip8141ExpiryVerifier: "0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf",
+        eip8250NonceManager: "0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7",
+        nativeVerifier: "0x6965C62Ad830067492f1b5528AAeF376a4AC4f76",
+        nativeFactory: "0x605C0B9e96313679805deF28e5CBDf11Bc6d7579",
+        nativeImplementation: "0x80983a0815Bd01709E14515bD02C58DB48Af184D",
+        pinnedLeanVmCommit: "56f4864cba0a9505c0faa607707daf831db704d0",
+        pinnedProtocolVersion: PqFramesDisclosure.pinnedProtocolVersion
+    )
+    #endif
 }
 
 public struct PqFramesCapabilitiesReply: Codable, Equatable, Sendable {
@@ -46,7 +84,53 @@ public struct PqFramesCapabilitiesReply: Codable, Equatable, Sendable {
     public let protocolVersion: UInt32
     public let signatureBytes, publicKeyBytes: Int
     public let atomicBatching, firstUseDeployment, sponsorship, poolCompatibility: Bool
+    public let daisugiManifest: PqFramesDaisugiManifest?
     public let honestLabel: String
+}
+
+public struct PqFramesActionCallInput: Codable, Equatable, Sendable {
+    public let target: String
+    public let valueWei: String
+    public let data: [UInt8]
+    public let label: String
+
+    public init(target: String, valueWei: String, data: [UInt8], label: String) {
+        self.target = target
+        self.valueWei = valueWei
+        self.data = data
+        self.label = label
+    }
+}
+
+public struct PqFramesPlanPreviewRequest: Codable, Equatable, Sendable {
+    public let opId: String
+    public let chainId: UInt64
+    public let framesProfile: PqFramesProfile
+    public let authorizedPqPubkeyHex: String
+    public let accountDeployed: Bool
+    public let nonce: UInt64
+    public let maxFeePerGasWei, maxPriorityFeePerGasWei, maxFeeCeilingWei: UInt64
+    public let atomicBatch: Bool
+    public let calls: [PqFramesActionCallInput]
+
+    public init(
+        opId: String, chainId: UInt64, framesProfile: PqFramesProfile,
+        authorizedPqPubkeyHex: String, accountDeployed: Bool, nonce: UInt64,
+        maxFeePerGasWei: UInt64, maxPriorityFeePerGasWei: UInt64, maxFeeCeilingWei: UInt64,
+        atomicBatch: Bool, calls: [PqFramesActionCallInput]
+    ) {
+        self.opId = opId
+        self.chainId = chainId
+        self.framesProfile = framesProfile
+        self.authorizedPqPubkeyHex = authorizedPqPubkeyHex
+        self.accountDeployed = accountDeployed
+        self.nonce = nonce
+        self.maxFeePerGasWei = maxFeePerGasWei
+        self.maxPriorityFeePerGasWei = maxPriorityFeePerGasWei
+        self.maxFeeCeilingWei = maxFeeCeilingWei
+        self.atomicBatch = atomicBatch
+        self.calls = calls
+    }
 }
 
 public struct PqFramesFrameSummary: Codable, Equatable, Sendable {
@@ -57,6 +141,18 @@ public struct PqFramesFrameSummary: Codable, Equatable, Sendable {
     public let calldataBytes: Int
     public let selectorHex: String?
     public let label: String
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    public init(index: Int, mode: PqFramesFrameMode, flags: UInt8, target: String, valueWei: String, calldataBytes: Int, selectorHex: String?, label: String) {
+        self.index = index
+        self.mode = mode
+        self.flags = flags
+        self.target = target
+        self.valueWei = valueWei
+        self.calldataBytes = calldataBytes
+        self.selectorHex = selectorHex
+        self.label = label
+    }
+    #endif
 }
 
 public struct PqFramesIntentReviewModel: Codable, Equatable, Sendable {
@@ -72,6 +168,35 @@ public struct PqFramesIntentReviewModel: Codable, Equatable, Sendable {
     public let maxFeePerGasWei, maxPriorityFeePerGasWei, estimatedFeeCeilingWei: UInt64
     public let frameSummaries: [PqFramesFrameSummary]
     public let sigHashHex, approvedIntentSha256, honestLabel: String
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    public init(
+        opId: String, chainId: UInt64, framesProfile: PqFramesProfile, protocolVersion: UInt32,
+        routingAddress: String, authorizedPqPubkeyHex: String, authorizedPqPubkeyFingerprint: String,
+        accountDeployed: Bool, includesFirstUseDeployment: Bool, nonce: UInt64, atomicBatch: Bool,
+        feePayer: String, maxFeePerGasWei: UInt64, maxPriorityFeePerGasWei: UInt64, estimatedFeeCeilingWei: UInt64,
+        frameSummaries: [PqFramesFrameSummary], sigHashHex: String, approvedIntentSha256: String, honestLabel: String
+    ) {
+        self.opId = opId
+        self.chainId = chainId
+        self.framesProfile = framesProfile
+        self.protocolVersion = protocolVersion
+        self.routingAddress = routingAddress
+        self.authorizedPqPubkeyHex = authorizedPqPubkeyHex
+        self.authorizedPqPubkeyFingerprint = authorizedPqPubkeyFingerprint
+        self.accountDeployed = accountDeployed
+        self.includesFirstUseDeployment = includesFirstUseDeployment
+        self.nonce = nonce
+        self.atomicBatch = atomicBatch
+        self.feePayer = feePayer
+        self.maxFeePerGasWei = maxFeePerGasWei
+        self.maxPriorityFeePerGasWei = maxPriorityFeePerGasWei
+        self.estimatedFeeCeilingWei = estimatedFeeCeilingWei
+        self.frameSummaries = frameSummaries
+        self.sigHashHex = sigHashHex
+        self.approvedIntentSha256 = approvedIntentSha256
+        self.honestLabel = honestLabel
+    }
+    #endif
 
     public var senderFrames: [PqFramesFrameSummary] { frameSummaries.filter { $0.mode == .sender } }
     public var batchingDisclosure: String { atomicBatch ? PqFramesDisclosure.atomicBatchNotice : PqFramesDisclosure.nonAtomicBatchNotice }
@@ -81,6 +206,11 @@ public struct PqFramesPreflightDecision: Equatable, Sendable {
     public let isAllowed: Bool
     public let blockCode: String?
     public let disclosures: [String]
+    public init(isAllowed: Bool, blockCode: String?, disclosures: [String]) {
+        self.isAllowed = isAllowed
+        self.blockCode = blockCode
+        self.disclosures = disclosures
+    }
 }
 
 public enum PqFramesClientPolicy {
@@ -113,3 +243,21 @@ public enum PqFramesClientPolicy {
         return ok.isEmpty ? .allFailed(revertedIndices: rev, skippedIndices: skip) : .partialRevert(succeededIndices: ok, revertedIndices: rev, skippedIndices: skip)
     }
 }
+
+#if CLOAK_DEV_PRIVATE_FUNDS
+public struct PqaiCrossLinkDescriptor: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let badge: String
+    public let detail: String
+    public let actionLabel: String
+
+    public static let sealSepolia = Self(
+        id: "seal",
+        title: "SEAL (Sepolia) — Hash-Based SNARK Private Pool",
+        badge: "Hash-Based SNARK · Sepolia",
+        detail: "Post-quantum hash-based SNARK private pool on Sepolia (zero ASPs / viewing keys), Aave V3 earn, reclaimable/final sends, and RFQ quotes over Tor.",
+        actionLabel: "Open SEAL (Sepolia)"
+    )
+}
+#endif

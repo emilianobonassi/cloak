@@ -16,11 +16,11 @@ fn starfish_dispatch_matches_dev_private_funds_feature() {
     let reg = invoke("starfish.registry", json!({}));
     let catalog = invoke("providers.integration_catalog", json!({}));
     assert_eq!(catalog["ok"], true, "{catalog}");
-    let has_tacit = catalog["result"]
-        .as_array()
-        .unwrap()
+    let catalog_items = catalog["result"].as_array().unwrap();
+    let has_tacit = catalog_items.iter().any(|item| item["id"] == "tacit");
+    let has_pqai = catalog_items
         .iter()
-        .any(|item| item["id"] == "tacit");
+        .any(|item| item["id"] == "pqai_ethereum");
     if cfg!(feature = "dev-private-funds") {
         assert_eq!(reg["ok"], true, "{reg}");
         assert!(reg["result"]["quantumStatusNotice"]
@@ -30,6 +30,10 @@ fn starfish_dispatch_matches_dev_private_funds_feature() {
         let chk = invoke("starfish.review_checklist", json!({ "path": "STARFISH" }));
         assert_eq!(chk["ok"], true, "{chk}");
         assert!(has_tacit, "dev-private-funds catalog must expose tacit");
+        assert!(
+            has_pqai,
+            "dev-private-funds catalog must expose pqai_ethereum"
+        );
 
         // Fail closed on LocalOnly / missing Tor
         let live_blocked = invoke(
@@ -168,5 +172,6 @@ fn starfish_dispatch_matches_dev_private_funds_feature() {
             assert_eq!(res["error"]["code"], "unknown_op", "{op}: {res}");
         }
         assert!(!has_tacit, "release catalog must never expose tacit");
+        assert!(!has_pqai, "release catalog must never expose pqai_ethereum");
     }
 }

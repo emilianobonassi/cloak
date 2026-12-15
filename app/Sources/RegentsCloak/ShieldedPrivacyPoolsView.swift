@@ -338,6 +338,7 @@ private struct PrivacyPoolsExecutionStatusBanner: View {
 struct ShieldedPrivacyPoolsTabView: View {
     @Bindable var wallet: ShieldedWallet
     let opened: ShieldedWalletOpened
+    var networks: [ShieldedWalletNetwork] = ShieldedWalletNetwork.privacyPoolsCases
     @State private var opSheet: OpLaunch?
     @State private var loadingPoolStats = false
     @State private var poolStatsError: String?
@@ -363,7 +364,7 @@ struct ShieldedPrivacyPoolsTabView: View {
 
     var body: some View {
         Form {
-            ShieldedNetworkSection(wallet: wallet)
+            ShieldedNetworkSection(wallet: wallet, networks: networks)
 
             if let pp = effectivePPState, !pp.supportedOnChain {
                 Section("Privacy Pools v2") {
@@ -564,8 +565,10 @@ struct ShieldedPrivacyPoolsTabView: View {
                         TMFlowLayout(spacing: 6, lineSpacing: 4) {
                             if let spendText { Text(spendText).monospacedDigit().privacySensitive().fixedSize() }
                             if let pendText {
-                                Text(pendText).monospacedDigit().foregroundStyle(.secondary).privacySensitive().fixedSize()
-                                ShieldedWalletPill(words: "ASP Pending", color: .orange).fixedSize()
+                                HStack(spacing: 4) {
+                                    Text(pendText).monospacedDigit().foregroundStyle(.secondary).privacySensitive().fixedSize()
+                                    ShieldedWalletPill(words: "ASP Pending", color: .orange).fixedSize()
+                                }
                             }
                         }
                     }
@@ -1082,6 +1085,7 @@ private struct PrivacyPoolsOperationSheet: View {
 /// Live Privacy Pools v2 Cloud & Work funding hub (Base ppUSDC -> Venice/Surplus/OpenGradient/Taskmarket Requester; Ethereum ETH -> zkAPI).
 struct ShieldedPPv2CloudWorkFunderView: View {
     let wallet: ShieldedWallet; let opened: ShieldedWalletOpened
+    var networks: [ShieldedWalletNetwork] = ShieldedWalletNetwork.privacyPoolsCases
     enum Target: String, CaseIterable, Identifiable {
         case venice, surplus, openGradient, taskmarketRequester, zkapi
         var id: String { rawValue }
@@ -1110,7 +1114,18 @@ struct ShieldedPPv2CloudWorkFunderView: View {
     }
     var body: some View {
         Form {
-            ShieldedNetworkSection(wallet: wallet).disabled(busy)
+            ShieldedNetworkSection(wallet: wallet, networks: networks).disabled(busy)
+            if wallet.network != .base && wallet.network != .ethereum {
+                Section("Live Privacy Pools v2 → Cloud & Work Funding") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Live Cloud & Work funding through Privacy Pools v2 runs on Base (ppUSDC) and Ethereum (ETH) — not on \(wallet.network.title).").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        TMFlowLayout(spacing: 8, lineSpacing: 6) {
+                            Button("Switch to Base") { wallet.network = .base }.buttonStyle(.cloakProminent).fixedSize()
+                            Button("Switch to Ethereum") { wallet.network = .ethereum }.fixedSize()
+                        }
+                    }.padding(.vertical, 4)
+                }
+            } else {
             Section("Live Privacy Pools v2 → Cloud & Work Funding") {
                 Picker("Destination", selection: $target) { ForEach(targetsForNetwork) { Text($0.title).tag($0) } }.pickerStyle(.menu).disabled(busy)
                 Text(target.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1161,6 +1176,7 @@ struct ShieldedPPv2CloudWorkFunderView: View {
                     if let cyc = s.truncatedCyclesNote { Text(cyc).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     if let rem = s.remainderText { Text("Leave \(rem) unshielded or as shielded change to avoid unique-amount fingerprinting.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
                 }
+            }
             }
         }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
         .onAppear { applyInitialTarget() }.task { await CloakFundedWalletsStore.shared.ensureLocalPersonaAddressesLoaded() }
