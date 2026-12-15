@@ -307,10 +307,11 @@ struct SealPrivateRailTests {
         #expect(hugeSnap.payments[0].isOutgoing)
 
         struct EnvParams: Encodable { let rawStdout: String }
-        let reviewStdout = #"{"schemaVersion":1,"ok":true,"data":{"action":"deposit","execute":false,"review":{"assets":"1000000","shares":"998000","minShares":"993010","nested":{"ok":true}}}}"#
+        let reviewStdout = #"{"schemaVersion":1,"ok":true,"data":{"action":"deposit","execute":false,"review":{"assets":1000000,"shares":"998000","minShares":"993010","nested":{"ok":true}}}}"#
         let reviewData: SealDynamicDataDTO = try CloakFFI.invoke("seal.parse_envelope", params: EnvParams(rawStdout: reviewStdout))
         #expect(reviewData.action == "deposit")
         #expect(reviewData.execute == false)
+        #expect(reviewData.review?.assets == "1000000")
         #expect(reviewData.review?.minShares == "993010")
 
         let failedStdout = #"{"schemaVersion":1,"ok":false,"error":{"code":"command_failed","message":"export failed with SEAL_SENDER_PRIVATE_KEY=0xdeadbeef"}}"#
@@ -339,10 +340,10 @@ struct SealPrivateRailTests {
                     securityProfile: "anonCloud",
                     torSocksProxy: "socks5h://127.0.0.1:9050",
                     rpcUrl: "https://ethereum-sepolia-rpc.publicnode.com",
-                    configPath: "/tmp/cfg.json",
-                    dbPath: "/tmp/db.json",
-                    keyFile: "/tmp/k.key",
-                    workDir: "/tmp",
+                    configPath: "/private/tmp/cloak-seal-plan/cfg.json",
+                    dbPath: "/private/tmp/cloak-seal-plan/db.json",
+                    keyFile: "/private/tmp/cloak-seal-plan/k.key",
+                    workDir: "/private/tmp/cloak-seal-plan",
                     offlineSessionEnforced: false,
                     touchIdConfirmed: true
                 )

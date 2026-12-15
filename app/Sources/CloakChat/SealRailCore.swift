@@ -134,6 +134,31 @@ public struct SealReviewDetailDTO: Decodable, Equatable, Sendable {
     public let minAssets: String?
     public let destinationShares: String?
     public let recipient: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case assets, shares, minShares, minAssets, destinationShares, recipient
+    }
+
+    private static func decodeScalar(
+        _ c: KeyedDecodingContainer<CodingKeys>?,
+        forKey key: CodingKeys
+    ) -> String? {
+        guard let c else { return nil }
+        if let s = try? c.decodeIfPresent(String.self, forKey: key) { return s }
+        if let u = try? c.decodeIfPresent(UInt64.self, forKey: key) { return String(u) }
+        if let i = try? c.decodeIfPresent(Int64.self, forKey: key) { return String(i) }
+        return nil
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        assets = Self.decodeScalar(c, forKey: .assets)
+        shares = Self.decodeScalar(c, forKey: .shares)
+        minShares = Self.decodeScalar(c, forKey: .minShares)
+        minAssets = Self.decodeScalar(c, forKey: .minAssets)
+        destinationShares = Self.decodeScalar(c, forKey: .destinationShares)
+        recipient = Self.decodeScalar(c, forKey: .recipient)
+    }
 }
 
 public struct SealDynamicDataDTO: Decodable, Equatable, Sendable {

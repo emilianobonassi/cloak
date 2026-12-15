@@ -185,10 +185,21 @@ pub fn prepare_owner_only_dir(path: &Path) -> Result<PathBuf, SealError> {
             )?;
             true
         }
-        Err(_) => {
-            fs::create_dir_all(&dir)
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&dir)
                 .map_err(map_err("seal_unsafe_path", "Cannot create work dir"))?;
             false
+        }
+        Err(e) => {
+            return err("seal_unsafe_path", format!("Cannot stat work dir: {e}"));
         }
     };
     #[cfg(unix)]
@@ -218,7 +229,10 @@ pub fn prepare_owner_only_dir(path: &Path) -> Result<PathBuf, SealError> {
     Ok(PathBuf::from(canonicalize_seatbelt_path(&clean)?))
 }
 
-fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SealError> {
+fn read_regular_file_nofollow_with_mode(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, String), SealError> {
     let raw = path
         .to_str()
         .ok_or_else(|| SealError::new("seal_unsafe_path", "File path must be UTF-8."))?;
@@ -232,6 +246,13 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
         "seal_unsafe_path",
         "Expected a regular file.",
     )?;
+    #[cfg(unix)]
+    let mode_octal = {
+        use std::os::unix::fs::PermissionsExt;
+        format!("{:04o}", md.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode_octal = "0600".into();
     let mut buf = Vec::new();
     (&mut f)
         .take((max_bytes as u64).saturating_add(1))
@@ -242,7 +263,11 @@ fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, 
         "seal_output_too_large",
         "File exceeded maximum allowed size.",
     )?;
-    Ok(buf)
+    Ok((buf, mode_octal))
+}
+
+fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SealError> {
+    read_regular_file_nofollow_with_mode(path, max_bytes).map(|(buf, _)| buf)
 }
 
 fn verify_or_stage_binary(
@@ -375,19 +400,11 @@ pub fn verify_pinned_binary(
     verify_or_stage_binary(path, expected_sha256_hex, None).map(|(v, _)| v)
 }
 
-/// Validates an encrypted `seal-account` backup file on disk via `O_NOFOLLOW`.
+/// Validates an encrypted `seal-account` backup file on disk via `O_NOFOLLOW` + `fstat`.
 pub fn verify_backup_file(path: &str) -> Result<SealBackupReceipt, SealError> {
-    let bytes = read_regular_file_nofollow(Path::new(path), MAX_BACKUP_BYTES)?;
+    let (bytes, mode_octal) =
+        read_regular_file_nofollow_with_mode(Path::new(path), MAX_BACKUP_BYTES)?;
     let (format, stack) = validate_encrypted_backup_bytes(&bytes)?;
-    #[cfg(unix)]
-    let mode_octal = {
-        use std::os::unix::fs::PermissionsExt;
-        fs::symlink_metadata(path)
-            .map(|m| format!("{:04o}", m.permissions().mode() & 0o777))
-            .unwrap_or_else(|_| "0600".into())
-    };
-    #[cfg(not(unix))]
-    let mode_octal = "0600".into();
     Ok(SealBackupReceipt {
         path: path.trim().into(),
         bytes: bytes.len(),
@@ -858,32 +875,33 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
     drop(staged_bin_guard);
 
     let raw_stdout = String::from_utf8_lossy(&stdout);
-    let mut data = if !raw_stdout.trim().is_empty() {
-        parse_cli_envelope(&raw_stdout)?
-    } else if exit_code == 0 {
+    if exit_code != 0 {
+        if !raw_stdout.trim().is_empty()
+            && let Err(env_err) = parse_cli_envelope(&raw_stdout)
+            && env_err.code == "seal_cli_error"
+        {
+            return Err(env_err);
+        }
+        let detail = redact_seal_secrets(&String::from_utf8_lossy(&stderr));
+        let fallback = if !detail.trim().is_empty() {
+            detail
+        } else if !raw_stdout.trim().is_empty() {
+            redact_seal_secrets(&raw_stdout)
+        } else {
+            format!("SEAL worker exited with status {exit_code}.")
+        };
+        return err("seal_cli_error", fallback);
+    }
+    if raw_stdout.trim().is_empty() {
         return err(
             "seal_invalid_envelope",
             "SEAL worker exited without emitting a JSON envelope.",
         );
-    } else {
-        let detail = redact_seal_secrets(&String::from_utf8_lossy(&stderr));
-        return err(
-            "seal_cli_error",
-            if detail.trim().is_empty() {
-                format!("SEAL worker exited with status {exit_code}.")
-            } else {
-                detail
-            },
-        );
-    };
+    }
+    let mut data = parse_cli_envelope(&raw_stdout)?;
     if let Some(map) = data.as_object_mut() {
         map.remove("wordsFile");
     }
-    ensure(
-        exit_code == 0,
-        "seal_cli_error",
-        format!("SEAL worker exited with status {exit_code}."),
-    )?;
 
     let balances = if matches!(
         effective_action,
@@ -922,6 +940,30 @@ pub async fn execute_confined(mut req: SealExecuteRequest) -> Result<SealExecute
 }
 
 #[cfg(target_os = "macos")]
+struct ProcessGroupGuard(Option<u32>);
+
+#[cfg(target_os = "macos")]
+impl ProcessGroupGuard {
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take()
+            && let Ok(pgid) = i32::try_from(pid)
+            && pgid > 0
+        {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(target_os = "macos")]
 async fn run_sandboxed_process(
     binary: &Path,
     argv: &[String],
@@ -943,6 +985,7 @@ async fn run_sandboxed_process(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| {
@@ -951,6 +994,7 @@ async fn run_sandboxed_process(
                 format!("Could not start SEAL worker: {e}"),
             )
         })?;
+    let mut pg_guard = ProcessGroupGuard(child.id());
     let stdout = child
         .stdout
         .take()
@@ -959,7 +1003,7 @@ async fn run_sandboxed_process(
         .stderr
         .take()
         .ok_or_else(|| SealError::new("seal_launch_failed", "Missing stderr."))?;
-    let out_task = tokio::spawn(read_bounded_pipe(stdout, MAX_CLI_OUTPUT_BYTES));
+    let mut out_task = tokio::spawn(read_bounded_pipe(stdout, MAX_CLI_OUTPUT_BYTES));
     let err_task = tokio::spawn(async move {
         let (mut collected, mut buf) = (Vec::new(), [0u8; 4096]);
         while let Ok(n) = stderr.read(&mut buf).await {
@@ -975,23 +1019,56 @@ async fn run_sandboxed_process(
     });
     let (out_abort, err_abort) = (out_task.abort_handle(), err_task.abort_handle());
     let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
-        let Ok(stdout_bytes) = out_task.await.unwrap_or(Ok(Vec::new())) else {
-            err_abort.abort();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return err(
-                "seal_output_too_large",
-                "SEAL worker output exceeded 1 MiB safety limit.",
-            );
+        let (status, stdout_bytes) = tokio::select! {
+            out = &mut out_task => {
+                let Ok(bytes) = out.unwrap_or(Ok(Vec::new())) else {
+                    err_abort.abort();
+                    pg_guard.kill_now();
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return err(
+                        "seal_output_too_large",
+                        "SEAL worker output exceeded 1 MiB safety limit.",
+                    );
+                };
+                let status = child.wait().await.map_err(|e| {
+                    SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
+                })?;
+                // Reap any orphaned grandchildren that could keep pipes open past worker exit.
+                pg_guard.kill_now();
+                (status, bytes)
+            }
+            status_res = child.wait() => {
+                let status = status_res.map_err(|e| {
+                    SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
+                })?;
+                // Worker exited while stdout may still be held open by an orphaned grandchild.
+                pg_guard.kill_now();
+                let bytes = match tokio::time::timeout(Duration::from_secs(2), out_task).await {
+                    Ok(Ok(Ok(bytes))) => bytes,
+                    Ok(Ok(Err(_))) => {
+                        err_abort.abort();
+                        return err(
+                            "seal_output_too_large",
+                            "SEAL worker output exceeded 1 MiB safety limit.",
+                        );
+                    }
+                    _ => {
+                        out_abort.abort();
+                        Vec::new()
+                    }
+                };
+                (status, bytes)
+            }
         };
-        let status = child.wait().await.map_err(|e| {
-            SealError::new("seal_launch_failed", format!("Worker wait failed: {e}"))
-        })?;
-        Ok((
-            status.code().unwrap_or(-1),
-            stdout_bytes,
-            err_task.await.unwrap_or_default(),
-        ))
+        let stderr_bytes = match tokio::time::timeout(Duration::from_secs(2), err_task).await {
+            Ok(Ok(bytes)) => bytes,
+            _ => {
+                err_abort.abort();
+                Vec::new()
+            }
+        };
+        Ok((status.code().unwrap_or(-1), stdout_bytes, stderr_bytes))
     })
     .await;
     match wait_res {
@@ -999,6 +1076,7 @@ async fn run_sandboxed_process(
         Err(_) => {
             out_abort.abort();
             err_abort.abort();
+            pg_guard.kill_now();
             let _ = child.kill().await;
             let _ = child.wait().await;
             err(

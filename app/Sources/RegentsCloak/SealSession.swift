@@ -8,6 +8,23 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
+private struct SealExecParams<A: Encodable & Sendable>: Encodable, Sendable {
+    let action: A
+    let binaryPath: String
+    let expectedBinarySha256: String
+    let workDir: String
+    let securityProfile: String
+    let offlineSessionEnforced: Bool
+    let torSocksProxy: String?
+    let rpcUrl: String
+    let signerKeyHex: String
+    let recoveryWords: String?
+    let backupDestPath: String?
+    let touchIdConfirmed: Bool
+    let hostRamBytes: UInt64
+    let timeoutSecs: UInt64
+}
+
 @MainActor
 @Observable
 final class SealSession {
@@ -300,26 +317,10 @@ final class SealSession {
             Launch.supervisor.unloadLocalModels()
         }
         let signerHex = try loadSignerKeyHex()
-        struct ExecParams<A: Encodable & Sendable>: Encodable, Sendable {
-            let action: A
-            let binaryPath: String
-            let expectedBinarySha256: String
-            let workDir: String
-            let securityProfile: String
-            let offlineSessionEnforced: Bool
-            let torSocksProxy: String?
-            let rpcUrl: String
-            let signerKeyHex: String
-            let recoveryWords: String?
-            let backupDestPath: String?
-            let touchIdConfirmed: Bool
-            let hostRamBytes: UInt64
-            let timeoutSecs: UInt64
-        }
         let settings = AppSettings.standard
         return try await CloakFFI.invokeDetached(
             "seal.execute",
-            params: ExecParams(
+            params: SealExecParams(
                 action: action,
                 binaryPath: binary.executablePath,
                 expectedBinarySha256: binary.sha256Hex,

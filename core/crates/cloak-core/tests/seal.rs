@@ -1453,3 +1453,93 @@ print(json.dumps({"schemaVersion": 1, "ok": True, "data": {"smugglingBlocked": T
         "timeout leaked ephemeral files: {leftovers:?}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn execute_confined_surfaces_redacted_stderr_on_nonzero_and_reaps_grandchild_pipes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let nested_work = dir.path().join("nested").join("work");
+    let backup_dest = dir.path().join("err-backup.json");
+    let dummy_key = format!("0x{}", "56".repeat(32));
+
+    // Nested newly-created parent & leaf dirs must both be 0700 (no 0755 umask gap).
+    let prepared = prepare_owner_only_dir(&nested_work).expect("nested work dir created 0700");
+    assert_eq!(
+        fs::metadata(dir.path().join("nested"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&prepared).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Non-zero exit with non-JSON stdout + secret-bearing stderr surfaces redacted seal_cli_error.
+    let fail_script = b"#!/bin/sh\necho 'plain text banner'\necho 'boom SEAL_SENDER_PRIVATE_KEY=0xdeadbeef' >&2\nexit 2\n";
+    let fail_bin = dir.path().join("fail-seal");
+    fs::write(&fail_bin, fail_script).unwrap();
+    fs::set_permissions(&fail_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let fail_sha = hex::encode(Sha256::digest(fail_script));
+    let fail_err = execute_confined(SealExecuteRequest {
+        action: SealAction::AccountExport {
+            output_path: String::new(),
+        },
+        binary_path: fail_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: fail_sha,
+        work_dir: nested_work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::LocalOnly,
+        offline_session_enforced: true,
+        tor_socks_proxy: None,
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: Some(dummy_key.clone()),
+        recovery_words: None,
+        backup_dest_path: Some(backup_dest.to_string_lossy().into_owned()),
+        touch_id_confirmed: true,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(10),
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(fail_err.code, "seal_cli_error");
+    assert!(fail_err.message.contains("boom"));
+    assert!(!fail_err.message.contains("SEAL_SENDER_PRIVATE_KEY"));
+
+    // Worker spawning a background grandchild holding both stdout & stderr open must finish promptly.
+    let orphan_script = r#"#!/bin/sh
+(sleep 30) &
+echo '{"schemaVersion":1,"ok":true,"data":{"reaped":true}}'
+"#;
+    let orphan_bin = dir.path().join("orphan-seal");
+    fs::write(&orphan_bin, orphan_script).unwrap();
+    fs::set_permissions(&orphan_bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let orphan_sha = hex::encode(Sha256::digest(orphan_script.as_bytes()));
+    let started = Instant::now();
+    let res = execute_confined(SealExecuteRequest {
+        action: SealAction::Positions,
+        binary_path: orphan_bin.to_string_lossy().into_owned(),
+        expected_binary_sha256: orphan_sha,
+        work_dir: nested_work.to_string_lossy().into_owned(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        tor_socks_proxy: Some("socks5h://127.0.0.1:9050".into()),
+        rpc_url: SEPOLIA_DEFAULT_RPC_URL.into(),
+        signer_key_hex: None,
+        recovery_words: None,
+        backup_dest_path: None,
+        touch_id_confirmed: false,
+        host_ram_bytes: Some(16 * (1 << 30)),
+        timeout_secs: Some(15),
+    })
+    .await
+    .expect("process-group kill reaps grandchild holding stderr without hanging");
+    assert_eq!(res.data["reaped"], true);
+    assert!(
+        started.elapsed().as_secs() < 5,
+        "grandchild delayed exit: {:?}",
+        started.elapsed()
+    );
+}
