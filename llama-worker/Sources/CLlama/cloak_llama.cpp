@@ -9,6 +9,7 @@
 #include "common.h"
 #include "sampling.h"
 #include "ggml-backend.h"
+#include "gguf.h"
 #include "llama-cpp.h"
 #include "log.h"
 #include "mtmd.h"
@@ -133,10 +134,35 @@ ggml_backend_dev_t metal_device() {
     return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
 }
 
-llama_model_params model_params(ggml_backend_dev_t * devices, bool load_mtp = false) {
+bool model_uses_engram_lazy_mmap(const char * model_path) {
+    if (!model_path || model_path[0] == '\0') { return false; }
+    gguf_context * ctx = gguf_init_from_file(model_path, { /* no_alloc = */ true, /* ctx = */ nullptr });
+    if (!ctx) { return false; }
+    bool uses_engram = gguf_find_key(ctx, "engram.pad_token_id") >= 0
+        || gguf_find_key(ctx, "deepseek41.engram.pad_token_id") >= 0;
+    if (!uses_engram) {
+        const int64_t arch_key = gguf_find_key(ctx, "general.architecture");
+        if (arch_key >= 0 && gguf_get_kv_type(ctx, arch_key) == GGUF_TYPE_STRING) {
+            const char * arch = gguf_get_val_str(ctx, arch_key);
+            if (arch) {
+                const std::string arch_str(arch);
+                uses_engram = arch_str == "deepseek41"
+                    || gguf_find_key(ctx, (arch_str + ".engram.pad_token_id").c_str()) >= 0;
+            }
+        }
+    }
+    gguf_free(ctx);
+    return uses_engram;
+}
+
+llama_model_params model_params(ggml_backend_dev_t * devices, bool load_mtp = false, bool engram_lazy_mmap = false) {
     llama_model_params params = llama_model_default_params();
+    static const llama_model_tensor_buft_override engram_cpu_overrides[] = {
+        {"^per_layer_token_embd\\.weight$", ggml_backend_cpu_buffer_type()},
+        {nullptr, nullptr},
+    };
     params.devices               = devices;                // Metal, and nothing else
-    params.tensor_buft_overrides = nullptr;
+    params.tensor_buft_overrides = engram_lazy_mmap ? engram_cpu_overrides : nullptr;
     params.n_gpu_layers          = -1;                     // every layer on the GPU
     params.split_mode            = LLAMA_SPLIT_MODE_NONE;  // one GPU
     params.main_gpu              = 0;
@@ -421,12 +447,13 @@ extern "C" cloak_engine * cloak_engine_load(const char * model_path, const char 
             want_mtp = true;
         }
     }
+    const bool engram_lazy_mmap = model_uses_engram_lazy_mmap(model_path);
     auto engine = std::make_unique<cloak_engine>();
     engine->metal_dev = devices[0];
-    engine->model.reset(llama_model_load_from_file(model_path, model_params(devices, want_mtp)));
+    engine->model.reset(llama_model_load_from_file(model_path, model_params(devices, want_mtp, engram_lazy_mmap)));
     if (!engine->model && want_mtp) {
         // Safe fallback when a model file does not ship an MTP speculative head.
-        engine->model.reset(llama_model_load_from_file(model_path, model_params(devices, false)));
+        engine->model.reset(llama_model_load_from_file(model_path, model_params(devices, false, engram_lazy_mmap)));
     }
     if (!engine->model) {
         return fail("llama.cpp could not load the model file");

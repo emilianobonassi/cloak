@@ -2662,6 +2662,173 @@
           "from": "qwen4-35b-a3b-base"
         }
       ]
+    },
+    {
+      "name": "deepseek-v41-flash-1214-base",
+      "role": "Base provenance checkpoint for deepseek-ai/DeepSeek-V4.1-Flash-1214 (MIT, sparse MoE + Engram n-gram architecture), supplying the official chat_template.jinja.",
+      "repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+      "gated": false,
+      "license": "mit",
+      "license_name": null,
+      "base_model": null,
+      "library": "transformers",
+      "architectures": null,
+      "quantization": null,
+      "total_bytes": 17077,
+      "files": [
+        {
+          "path": "chat_template.jinja",
+          "size": 17077,
+          "sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910"
+        }
+      ]
+    },
+    {
+      "name": "deepseek-v41-flash-1214-iq1m",
+      "role": "Opt-in 64 GB+ RAM / ~250 GB SSD Local Llama answer model: Unsloth Dynamic 3.0 1-bit UD-IQ1_M GGUF of deepseek-ai/DeepSeek-V4.1-Flash-1214 (~91.2% retention, MIT, 5 shards including 110.6 GB SSD-streamed Engram n-gram table on llama.cpp b12858 deepseek41 lazy mmap).",
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "only": [
+        "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+        "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+        "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+        "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+        "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf"
+      ],
+      "vendor_files": {
+        "from": "deepseek-v41-flash-1214-base",
+        "paths": [
+          "chat_template.jinja"
+        ]
+      },
+      "chat_template_context": {},
+      "answers": {
+        "label": "DeepSeek V4.1 Flash 1214 (64 GB+ · 1-bit)",
+        "memory_gib": 46.0,
+        "context_tokens": 32768
+      },
+      "gated": false,
+      "license": "mit",
+      "license_name": null,
+      "base_model": [
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+      ],
+      "library": null,
+      "architectures": null,
+      "quantization": "UD-IQ1_M",
+      "total_bytes": 250404372498,
+      "files": [
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "remote_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+          "size": 5782365,
+          "sha256": "0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "remote_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+          "size": 49707334240,
+          "sha256": "36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "remote_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+          "size": 49292779104,
+          "sha256": "630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+          "remote_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+          "size": 40803169120,
+          "sha256": "0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf",
+          "remote_path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf",
+          "size": 110595290592,
+          "sha256": "64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371"
+        },
+        {
+          "path": "chat_template.jinja",
+          "size": 17077,
+          "sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910",
+          "from": "deepseek-v41-flash-1214-base"
+        }
+      ]
+    },
+    {
+      "name": "deepseek-v41-flash-1214-iq1s",
+      "role": "Opt-in compact 64 GB+ RAM / ~233 GB SSD Local Llama answer model: Unsloth Dynamic 3.0 1-bit UD-IQ1_S GGUF of deepseek-ai/DeepSeek-V4.1-Flash-1214 (MIT, 5 shards including 110.6 GB SSD-streamed Engram n-gram table on llama.cpp b12858 deepseek41 lazy mmap).",
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "only": [
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf",
+        "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf"
+      ],
+      "vendor_files": {
+        "from": "deepseek-v41-flash-1214-base",
+        "paths": [
+          "chat_template.jinja"
+        ]
+      },
+      "chat_template_context": {},
+      "answers": {
+        "label": "DeepSeek V4.1 Flash 1214 Compact (64 GB+ · 1-bit)",
+        "memory_gib": 46.0,
+        "context_tokens": 32768
+      },
+      "gated": false,
+      "license": "mit",
+      "license_name": null,
+      "base_model": [
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+      ],
+      "library": null,
+      "architectures": null,
+      "quantization": "UD-IQ1_S",
+      "total_bytes": 232979630002,
+      "files": [
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+          "remote_path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+          "size": 5782365,
+          "sha256": "db57d7c49eae10aeb69c8b15ebfe103716b22e8bebe247de19456f3396f8c6e8"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf",
+          "remote_path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf",
+          "size": 49120285760,
+          "sha256": "ca57e3c3ff9bb4181b349c55e8da6ccba8ee25fa8ae5366801a3c35d227a95c5"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf",
+          "remote_path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf",
+          "size": 48899707968,
+          "sha256": "dc2afbeda2a6ffc1fa8a214efd8517c7f0a709885e1ae9cd8357dc29183231ce"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf",
+          "remote_path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf",
+          "size": 24358546240,
+          "sha256": "389ee98fcaa99d103585c9bd869b8fbf9469b968697466a9b74333a79948481c"
+        },
+        {
+          "path": "DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf",
+          "remote_path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf",
+          "size": 110595290592,
+          "sha256": "64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371"
+        },
+        {
+          "path": "chat_template.jinja",
+          "size": 17077,
+          "sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910",
+          "from": "deepseek-v41-flash-1214-base"
+        }
+      ]
     }
   ]
 }

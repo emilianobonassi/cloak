@@ -95,8 +95,8 @@ struct LocalCapabilitiesPhase1Tests {
     }
 
     @Test func testedCatalogSeparatesMetricsAndEnforcesHonestCapabilityBadges() throws {
-        let ssdStreamedIDs: Set<String> = ["qwen38-flash-next-jang2l", "qwen38-flash-next-jang4m", "qwen4-35b-a3b-ud-q3"]
-        for name in ["qwen35-4b-vmlx", "inkling-mini-jangh2", "qwen4-35b-a3b-ud-q3", "inkling-mini-nano", "inkling-mini-ora-2.6bpw", "inkling-mini-ora-2.4bpw", "inkling-mini-ud-q3-gguf", "inkling-mini-nvfp4-gguf", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "qwen38-27b-vmlx", "qwen38-flash-next-jang2l", "qwen38-flash-next-jang4m"] {
+        let ssdStreamedIDs: Set<String> = ["qwen38-flash-next-jang2l", "qwen38-flash-next-jang4m", "qwen4-35b-a3b-ud-q3", "deepseek-v41-flash-1214-iq1m", "deepseek-v41-flash-1214-iq1s"]
+        for name in ["qwen35-4b-vmlx", "inkling-mini-jangh2", "qwen4-35b-a3b-ud-q3", "inkling-mini-nano", "inkling-mini-ora-2.6bpw", "inkling-mini-ora-2.4bpw", "inkling-mini-ud-q3-gguf", "inkling-mini-nvfp4-gguf", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "qwen38-27b-vmlx", "qwen38-flash-next-jang2l", "qwen38-flash-next-jang4m", "deepseek-v41-flash-1214-iq1m", "deepseek-v41-flash-1214-iq1s"] {
             let rec = LocalModelCatalog.builtInRecord(for: name); #expect(rec != nil, "Missing tested catalog record for built-in model \(name)")
             if let rec {
                 #expect(rec.downloadGB > 0); #expect(rec.workingMemoryGB > 0); #expect(rec.testedContextTokens > 0)
@@ -109,8 +109,15 @@ struct LocalCapabilitiesPhase1Tests {
         let inklingOra26 = try #require(LocalModelCatalog.builtInRecord(for: "inkling-mini-ora-2.6bpw")); #expect(inklingOra26.capabilities.images && !inklingOra26.capabilities.tools && inklingOra26.capabilities.badges.contains("Photos") && inklingOra26.minMacRAMGiB == 16)
         let inklingOra24 = try #require(LocalModelCatalog.builtInRecord(for: "inkling-mini-ora-2.4bpw")); #expect(inklingOra24.capabilities.images && !inklingOra24.capabilities.tools && inklingOra24.capabilities.badges.contains("Photos") && inklingOra24.minMacRAMGiB == 16)
         let qwen27b = try #require(LocalModelCatalog.builtInRecord(for: "qwen38-27b-vmlx")); #expect(qwen27b.capabilities.images && qwen27b.capabilities.tools && qwen27b.minMacRAMGiB == 36 && qwen27b.recommendedMinChipTier == .max)
-        let qwenFlash2L = try #require(LocalModelCatalog.builtInRecord(for: "qwen38-flash-next-jang2l")); #expect(qwenFlash2L.capabilities.images && qwenFlash2L.capabilities.tools && qwenFlash2L.capabilities.badges.contains("Photos") && qwenFlash2L.capabilities.badges.contains("Coding tools") && qwenFlash2L.minMacRAMGiB == 64 && qwenFlash2L.license == "qwen-community-1.0")
+        let qwenFlash2L = try #require(LocalModelCatalog.builtInRecord(for: "qwen38-flash-next-jang2l")); #expect(qwenFlash2L.status == .verifiedDefault && qwenFlash2L.capabilities.images && qwenFlash2L.capabilities.tools && qwenFlash2L.capabilities.badges.contains("Photos") && qwenFlash2L.capabilities.badges.contains("Coding tools") && qwenFlash2L.minMacRAMGiB == 64 && qwenFlash2L.license == "qwen-community-1.0")
         let qwenFlash4M = try #require(LocalModelCatalog.builtInRecord(for: "qwen38-flash-next-jang4m")); #expect(qwenFlash4M.capabilities.images && qwenFlash4M.capabilities.tools && qwenFlash4M.minMacRAMGiB == 128 && qwenFlash4M.recommendedMinChipTier == .max && qwenFlash4M.license == "qwen-community-1.0")
+        let dsv4M = try #require(LocalModelCatalog.builtInRecord(for: "deepseek-v41-flash-1214-iq1m"))
+        #expect(dsv4M.role == .codingTools && dsv4M.status == .evaluationCandidate && !dsv4M.capabilities.images && !dsv4M.capabilities.tools && dsv4M.capabilities.reasoningEffort && dsv4M.minMacRAMGiB == 64 && dsv4M.highlightBadge == "64 GB+ · 1-bit MoE" && dsv4M.license == "MIT")
+        #expect(!dsv4M.fits(memoryGiB: 48) && dsv4M.fits(memoryGiB: 64) && dsv4M.fits(memoryGiB: 128))
+        let dsv4S = try #require(LocalModelCatalog.builtInRecord(for: "deepseek-v41-flash-1214-iq1s"))
+        #expect(dsv4S.role == .specialist && dsv4S.status == .evaluationCandidate && !dsv4S.capabilities.images && !dsv4S.capabilities.tools && dsv4S.capabilities.reasoningEffort && dsv4S.minMacRAMGiB == 64 && dsv4S.license == "MIT")
+        #expect(!dsv4S.fits(memoryGiB: 48) && dsv4S.fits(memoryGiB: 64))
+        #expect(LocalModelCatalog.externalCapabilities(server: .llamaServer, modelID: "DeepSeek-V4.1-Flash-1214-UD-IQ1_M").reasoningEffort)
         let inklingGGUF = try #require(LocalModelCatalog.builtInRecord(for: "inkling-mini-nvfp4-gguf")); #expect(!inklingGGUF.capabilities.images && !inklingGGUF.capabilities.tools)
         let inklingCyberIQ4 = try #require(LocalModelCatalog.builtInRecord(for: "inkling-mini-cyber-iq4")); #expect(inklingCyberIQ4.role == .specialist && inklingCyberIQ4.capabilities.images && inklingCyberIQ4.capabilities.reasoningEffort && !inklingCyberIQ4.capabilities.tools && inklingCyberIQ4.capabilities.badges.contains("Photos") && inklingCyberIQ4.capabilities.badges.contains("Thinking depth") && inklingCyberIQ4.minMacRAMGiB == 32 && inklingCyberIQ4.license == "Apache-2.0")
         let inklingCyberQ6K = try #require(LocalModelCatalog.builtInRecord(for: "inkling-mini-cyber-q6k")); #expect(inklingCyberQ6K.role == .specialist && inklingCyberQ6K.capabilities.images && inklingCyberQ6K.capabilities.reasoningEffort && inklingCyberQ6K.minMacRAMGiB == 36)

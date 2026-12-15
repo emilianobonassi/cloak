@@ -41,6 +41,9 @@ impl ModelFileSpec {
     pub is_gguf: bool, pub has_mmproj: bool, pub total_bytes: u64, pub memory_gib: f64, pub context_tokens: u32, pub files: Vec<ModelFileSpec>,
     pub unfiltered_lora: Option<AdapterSpec>, #[serde(default, skip_serializing_if = "Option::is_none")] pub min_engine_build: Option<u32>, #[serde(default)]
     pub drafters: Vec<DrafterSpec>, }
+impl CatalogModelSpec {
+    pub fn requires_engram_ssd_streaming(&self) -> bool { self.manifest_name.starts_with("deepseek-v41-flash-") }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub struct VerifiedFileRecord { pub path: String, pub size_bytes: u64, pub sha256: String }
 /// Authoritative proof that every required file in an installation passed complete size + SHA-256
@@ -88,10 +91,14 @@ const fn curated(id: &'static str, manifest_name: &'static str, display_name: &'
         "Compact 3.1 GB multimodal model for quick replies, summaries, and tight-memory systems (8 GB+ RAM).", 4.2, 32_768),
     curated("qwen38-27b", "qwen38-27b-vmlx", "Qwen 3.8 27B (Coding + Vision)", ModelRole::CodingTools,
         "Flagship 27B coding, tool-calling, and vision checkpoint for high-memory workstations (32 GB+ RAM).", 26.0, 32_768),
+    curated("deepseek-v41-flash-1214-iq1m", "deepseek-v41-flash-1214-iq1m", "DeepSeek V4.1 Flash 1214 (64 GB+ · 1-bit)", ModelRole::CodingTools,
+        "Opt-in Unsloth Dynamic 3.0 1-bit UD-IQ1_M (250.4 GB across 5 shards, 110.6 GB SSD-streamed Engram table; 64 GB+ RAM).", 48.0, 32_768),
     curated("inkling-mini-cyber-iq4", "inkling-mini-cyber-iq4", "Inkling 2 Mini Cyber (Security + Vision · IQ4_NL)", ModelRole::MoreModels,
         "Opt-in cybersecurity & CVE triage GGUF specialist + F16 mmproj vision projector (24 GB+ VRAM / 32 GB RAM).", 19.0, 19_456),
     curated("inkling-mini-cyber-q6k", "inkling-mini-cyber-q6k", "Inkling 2 Mini Cyber (High Precision · Q6_K)", ModelRole::MoreModels,
-        "Higher-precision Q6_K cybersecurity GGUF specialist + F16 mmproj vision projector (32 GB+ VRAM / 36 GB+ RAM).", 26.0, 19_456),];
+        "Higher-precision Q6_K cybersecurity GGUF specialist + F16 mmproj vision projector (32 GB+ VRAM / 36 GB+ RAM).", 26.0, 19_456),
+    curated("deepseek-v41-flash-1214-iq1s", "deepseek-v41-flash-1214-iq1s", "DeepSeek V4.1 Flash 1214 Compact (64 GB+ · 1-bit)", ModelRole::MoreModels,
+        "Opt-in compact Unsloth Dynamic 3.0 1-bit UD-IQ1_S (233.0 GB across 5 shards, 110.6 GB SSD-streamed Engram table; 64 GB+ RAM).", 46.0, 32_768),];
 pub fn load_curated_catalog(override_path: Option<&Path>) -> Result<Vec<CatalogModelSpec>, ModelError> { let raw_str = match override_path {
         Some(path) if path.is_file() => fs::read_to_string(path)?, _ => EMBEDDED_MODELS_JSON.to_string(), }; parse_curated_catalog_json(&raw_str) }
 pub fn parse_curated_catalog_json(json_str: &str) -> Result<Vec<CatalogModelSpec>, ModelError> { let mut manifest: RawManifest =
@@ -607,13 +614,43 @@ mod tests { use super::*; use tokio::io::{AsyncReadExt, AsyncWriteExt}; use toki
     }
     #[test]
     fn embedded_manifest_exposes_curated_models_with_pinned_digests() { let catalog = load_curated_catalog(None).expect("embedded manifest must parse");
-        assert_eq!(catalog.len(), 9); let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, ["inkling-2-mini-2.6", "inkling-2-mini-2.4", "qwen4-35b-a3b-ud-q3", "smollm2-360m-instruct", "qwen3-4b", "qwen35-4b", "qwen38-27b", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k"]);
+        assert_eq!(catalog.len(), 11); let ids: Vec<&str> = catalog.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["inkling-2-mini-2.6", "inkling-2-mini-2.4", "qwen4-35b-a3b-ud-q3", "smollm2-360m-instruct", "qwen3-4b", "qwen35-4b", "qwen38-27b", "deepseek-v41-flash-1214-iq1m", "inkling-mini-cyber-iq4", "inkling-mini-cyber-q6k", "deepseek-v41-flash-1214-iq1s"]);
         let inkling26 = &catalog[0]; assert!(inkling26.role == ModelRole::Everyday && inkling26.is_gguf && inkling26.has_mmproj && inkling26.revision.len() == 40);
         let template = inkling26.files.iter().find(|f| f.path == "chat_template.jinja").expect("chat_template.jinja");
         assert_eq!((template.source_repo.as_str(), template.sha256.len()), ("thinkingmachines/Inkling-2-Mini", 64));
-        let cyber_iq4 = find_curated_model("inkling-mini-cyber-iq4", None).unwrap(); assert!(cyber_iq4.role == ModelRole::MoreModels && cyber_iq4.is_gguf && cyber_iq4.has_mmproj);
+        let cyber_iq4 = find_curated_model("inkling-mini-cyber-iq4", None).unwrap(); assert!(cyber_iq4.role == ModelRole::MoreModels && cyber_iq4.is_gguf && cyber_iq4.has_mmproj && !cyber_iq4.requires_engram_ssd_streaming());
         assert_eq!(find_curated_model("inkling-mini-ora-2.6bpw", None).unwrap().id, "inkling-2-mini-2.6"); }
+    #[test]
+    fn deepseek_v41_flash_five_shard_engram_manifest_and_weights_resolution() {
+        for (id, role, quant_dir, total_bytes, shard1_sha) in [
+            ("deepseek-v41-flash-1214-iq1m", ModelRole::CodingTools, "UD-IQ1_M", 250_404_372_498u64, "0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"),
+            ("deepseek-v41-flash-1214-iq1s", ModelRole::MoreModels, "UD-IQ1_S", 232_979_630_002u64, "db57d7c49eae10aeb69c8b15ebfe103716b22e8bebe247de19456f3396f8c6e8"),
+        ] {
+            let spec = find_curated_model(id, None).unwrap();
+            assert_eq!((spec.role, spec.engine.as_str(), spec.license.as_str(), spec.context_tokens, spec.total_bytes), (role, "llama.cpp", "mit", 32_768, total_bytes));
+            assert!(spec.is_gguf && !spec.has_mmproj && spec.requires_engram_ssd_streaming() && spec.files.len() == 6);
+            assert_eq!(spec.files.iter().map(|f| f.size).sum::<u64>(), total_bytes);
+            assert_eq!(spec.files.iter().filter(|f| f.is_weights_gguf()).count(), 5);
+            for (idx, f) in spec.files.iter().take(5).enumerate() {
+                let expected_name = format!("DeepSeek-V4.1-Flash-1214-{quant_dir}-{:05}-of-00005.gguf", idx + 1);
+                assert_eq!(f.path, expected_name);
+                assert_eq!(f.remote_path, format!("{quant_dir}/{expected_name}"));
+                assert_eq!(f.download_url(DEFAULT_HUGGINGFACE_BASE_URL), format!("https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF/resolve/d84dcdef7b153330554f89c54070152486b12b8f/{quant_dir}/{expected_name}"));
+            }
+            assert_eq!(spec.files[0].sha256, shard1_sha);
+            let tpl = &spec.files[5];
+            assert_eq!((tpl.path.as_str(), tpl.source_repo.as_str(), tpl.size), ("chat_template.jinja", "deepseek-ai/DeepSeek-V4.1-Flash-1214", 17_077));
+            assert_eq!(tpl.download_url(DEFAULT_HUGGINGFACE_BASE_URL), "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/resolve/1589ebaad349c28fa53ee02584ff0b48c1728522/chat_template.jinja");
+            let dir = tempfile::tempdir().unwrap();
+            let mut synthetic = spec.clone();
+            let mdir = dir.path().join(&synthetic.id); fs::create_dir_all(&mdir).unwrap();
+            for f in &mut synthetic.files { f.size = 4; fs::write(mdir.join(&f.path), b"gguf").unwrap(); }
+            let st = inspect_model_on_disk(dir.path(), synthetic);
+            assert!(st.installed && st.mmproj_path.is_none());
+            assert_eq!(st.weights_path.unwrap().file_name().unwrap(), format!("DeepSeek-V4.1-Flash-1214-{quant_dir}-00001-of-00005.gguf").as_str());
+        }
+    }
     async fn spawn_mock_file_server(payload: Vec<u8>) -> String { let listener = TcpListener::bind("127.0.0.1:0").await.unwrap(); let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { while let Ok((mut sock, _)) = listener.accept().await { let body = payload.clone(); tokio::spawn(async move {
                     let _ = sock.read(&mut [0u8; 1024]).await; let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
