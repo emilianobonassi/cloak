@@ -4,20 +4,26 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::time::Instant;
 
 use cloak_core::memory_governor::{HeavyModelKind, MemoryGovernor};
+#[cfg(target_os = "macos")]
 use cloak_core::privacy_shield::{PrivacyShield, RedactionMap};
+#[cfg(target_os = "macos")]
+use cloak_core::seal::{check_prover_memory_with_reserved, review_draft};
 use cloak_core::seal::{
     BACKUP_WARNING, MAX_CLI_OUTPUT_BYTES, PROVER_MIN_HEADROOM_BYTES, SEAL_ADDRESS_LEN,
     SEAL_MAINNET_AUDITED, SEPOLIA_CHAIN_ID, SEPOLIA_DEFAULT_RPC_URL, SEPOLIA_DEPLOYMENT_BLOCK,
     SEPOLIA_POOL, SEPOLIA_RFQ_ADAPTER, SealAction, build_cli_invocation,
     build_loopback_rpc_seatbelt_profile, build_seatbelt_profile, canonical_sepolia_config_json,
-    check_prover_memory, check_prover_memory_with_reserved, enforce_network_policy,
-    parse_balance_envelope, parse_cli_envelope, redact_seal_secrets, registry_snapshot,
-    reject_http_redirect_status, review_draft, validate_deployment_config, validate_endpoint_url,
-    validate_seal_address, write_encrypted_backup_atomic,
+    check_prover_memory, enforce_network_policy, parse_balance_envelope, parse_cli_envelope,
+    redact_seal_secrets, registry_snapshot, reject_http_redirect_status,
+    validate_deployment_config, validate_endpoint_url, validate_seal_address,
+    write_encrypted_backup_atomic,
+};
+#[cfg(target_os = "macos")]
+use cloak_core::seal_exec::{
+    SealExecuteRequest, cancel_work_dir_executions, execute_confined, verify_backup_file,
 };
 use cloak_core::seal_exec::{
-    SealExecuteRequest, cancel_work_dir_executions, execute_confined, prepare_owner_only_dir,
-    rpc_method_allowed, sweep_stale_ephemeral_files, verify_backup_file, verify_pinned_binary,
+    prepare_owner_only_dir, rpc_method_allowed, sweep_stale_ephemeral_files, verify_pinned_binary,
 };
 use cloak_core::security_profile::SecurityProfile;
 use serde_json::json;
@@ -1622,7 +1628,6 @@ fn sweep_stale_ephemeral_files_cleans_orphans_and_preserves_durable_state() {
     let durable_cfg = work.join("testnet-config.json");
     let durable_payment = state.join("payment-123.json");
     let symlink_target = dir.path().join("outside-target.txt");
-    let symlink_orphan = work.join(".cloak-seal-link");
 
     fs::write(&stale_key, "0xdeadbeef").unwrap();
     fs::write(&stale_bin, b"elf").unwrap();
@@ -1633,7 +1638,10 @@ fn sweep_stale_ephemeral_files_cleans_orphans_and_preserves_durable_state() {
     fs::write(&durable_payment, "{}").unwrap();
     fs::write(&symlink_target, "keep me").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&symlink_target, &symlink_orphan).unwrap();
+    {
+        let symlink_orphan = work.join(".cloak-seal-link");
+        symlink(&symlink_target, &symlink_orphan).unwrap();
+    }
 
     // Fresh files must survive a 600s threshold.
     assert_eq!(
