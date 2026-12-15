@@ -651,8 +651,10 @@ fn sprint3_swarm_mcp_tools_local_only_proposals_and_bench_model_provenance() {
         is_remote: true,
         security_profile: Some(SecurityProfile::PrivateCloud),
         offline_session_enforced: false,
+        require_tor: None,
         tor_socks_port: None,
         tor_socks_unix_path: None,
+        private_terms: Vec::new(),
         private_corpus: Vec::new(),
     };
     let blocked = dispatch_swarm_mcp_tool(tmp.path(), tmp.path(), "cloak_swarm_status", &json!({}), &remote_ctx);

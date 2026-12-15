@@ -2821,19 +2821,6 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                     .block_on(cloak_core::dispatch_taskmarket_mcp_tool_with_context(&dir, &p.name, &p.arguments, &ctx))
                     .map_err(|(_st, code, msg)| FfiError::new(code, msg));
             }
-            if p.name.starts_with("cloak_swarm_") {
-                let ctx = cloak_core::DomainMcpCallContext {
-                    caller_label: p.caller_label,
-                    is_remote: p.is_remote,
-                    security_profile: eff_sp,
-                    offline_session_enforced: eff_off,
-                    tor_socks_port: p.tor_socks_port,
-                    tor_socks_unix_path: p.tor_socks_unix_path,
-                    private_corpus: corpus,
-                };
-                return cloak_model_share::mcp::dispatch_swarm_mcp_tool(&dir, &home, &p.name, &p.arguments, &ctx)
-                    .map_err(|(_st, code, msg)| FfiError::new(code, msg));
-            }
             let ctx = cloak_core::DomainMcpCallContext {
                 caller_label: p.caller_label,
                 is_remote: p.is_remote,
@@ -2845,6 +2832,10 @@ fn dispatch_app_platform(op: &str, params: Value) -> FfiResult {
                 private_terms: p.private_terms,
                 private_corpus: corpus,
             };
+            if p.name.starts_with("cloak_swarm_") {
+                return cloak_model_share::mcp::dispatch_swarm_mcp_tool(&dir, &home, &p.name, &p.arguments, &ctx)
+                    .map_err(|(_st, code, msg)| FfiError::new(code, msg));
+            }
             cloak_core::dispatch_domain_mcp_tool_sync(&dir, &home, &p.name, &p.arguments, &ctx)
                 .map_err(|(_st, code, msg)| FfiError::new(code, msg))
         }
