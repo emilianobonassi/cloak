@@ -57,6 +57,9 @@ final class IMDStore {
     private var activeTask: Task<Void, Never>?
     private var activeRequestID: String?
     private var draftCheckGen: UInt64 = 0
+    private var capabilitiesGen: UInt64 = 0
+    private var watchlistGen: UInt64 = 0
+    private var watchlistTask: Task<Void, Never>?
     private var lastCompletedPath: [IMDRoute] = [.workers]
 
     private struct InspectReq: Encodable, Sendable {
@@ -127,7 +130,7 @@ final class IMDStore {
         policy = nextPolicy
         if changed {
             abortPending(markInterruptedRefresh: next == .hidden)
-            loadPersistedState()
+            if next != .hidden { loadPersistedState() }
         }
         guard next != .hidden, snapshot == nil else { return }
         let onRootList = path.count == 1 && (section == .workers || section == .activity)
@@ -202,6 +205,7 @@ final class IMDStore {
                 protocolFailure = nil
                 versionProtocol = reply.versionProtocol
                 versionCommit = reply.versionCommit
+                capabilitiesGen &+= 1
                 capabilities = reply.capabilities
                 let previous = reply.previousSummary ?? (prevSummary == reply.summary ? nil : prevSummary)
                 snapshots[target] = makeSnapshot(reply, previous: previous, fromCache: reply.fromCache)
@@ -243,13 +247,21 @@ final class IMDStore {
     }
 
     private func updateWatchlist<P: Encodable & Sendable>(_ op: String, params: P) {
+        watchlistGen &+= 1
+        let gen = watchlistGen
         watchError = nil
-        Task {
+        let prior = watchlistTask
+        watchlistTask = Task {
+            _ = await prior?.value
             do {
-                watchlist = try await CloakFFI.invokeDetached(op, params: params)
+                let updated: [IMDWatchEntry] = try await CloakFFI.invokeDetached(op, params: params)
+                guard gen == watchlistGen else { return }
+                watchlist = updated
             } catch let err as CloakFFIError {
+                guard gen == watchlistGen else { return }
                 watchError = err.message
             } catch {
+                guard gen == watchlistGen else { return }
                 watchError = error.localizedDescription
             }
         }
@@ -324,11 +336,14 @@ final class IMDStore {
 
     private func loadPersistedState() {
         guard let policy else { return }
+        capabilitiesGen &+= 1
+        let capGen = capabilitiesGen
+        let watchGen = watchlistGen
         let req = inspectReq(policy)
         Task {
             if let st: IMDWorkspaceState = try? await CloakFFI.invokeDetached("imd.state", params: req) {
-                capabilities = st.capabilities
-                watchlist = st.watchlist
+                if capGen == capabilitiesGen { capabilities = st.capabilities }
+                if watchGen == watchlistGen { watchlist = st.watchlist }
             }
         }
     }
@@ -338,7 +353,8 @@ final class IMDStore {
         let req = inspectReq(policy, route: target, requestId: nil)
         Task {
             if let reply: IMDInspectReply = try? await CloakFFI.invokeDetached("imd.inspect", params: req),
-               reply.fromCache, !available, snapshots[target] == nil {
+               connection != .hidden, reply.fromCache, !available, snapshots[target] == nil,
+               target == .workers || target == .activity || path.contains(target) {
                 snapshots[target] = makeSnapshot(reply, previous: reply.previousSummary, fromCache: true)
             }
         }

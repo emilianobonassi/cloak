@@ -1,3 +1,5 @@
+import CloakChat
+@testable import CloakDoor
 import CloakFFI
 import Foundation
 import Testing
@@ -613,5 +615,103 @@ struct IMDHardeningTests {
         } catch let err as CloakFFIError {
             #expect(err.message.contains("4 MiB"))
         }
+    }
+
+    @Test("LocalContextAPI propagates tokenTor and merged global+project privateTerms to IMD MCP calls (SM-B3)")
+    @MainActor
+    func localContextAPIPropagatesTokenTorAndPrivateTermsToIMD() async throws {
+        let dir = try tempDir("mcp-policy")
+        let permDir = dir.appending(path: "permissions", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: permDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pc = PermissionCenter(folder: permDir)
+        let app = AgentApp(id: UUID(), name: "TestAgent", added: .now, fingerprint: Data())
+        _ = pc.grant(
+            appID: app.id,
+            appName: app.name,
+            scopes: [.readProjects, .writeDrafts],
+            purpose: "IMD MCP policy test",
+            duration: .untilRevoked
+        )
+        let req = try HTTPRequest(
+            head: Array("POST /v1/context/mcp HTTP/1.1\r\nHost: 127.0.0.1".utf8)[...]
+        )
+
+        func callMCPRaw(
+            name: String, arguments: [String: Any], snapshot: LocalContextSnapshot
+        ) async throws -> [String: Any] {
+            let body = try JSONSerialization.data(withJSONObject: [
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": ["name": name, "arguments": arguments],
+            ])
+            let resp = await LocalContextAPI.handle(
+                req, body: Array(body), app: app, permissionCenter: pc, snapshot: snapshot
+            )
+            #expect(resp.status == 200)
+            return try #require(try JSONSerialization.jsonObject(with: resp.body) as? [String: Any])
+        }
+
+        func callMCP(name: String, arguments: [String: Any], snapshot: LocalContextSnapshot) async throws -> [String: Any] {
+            let root = try await callMCPRaw(name: name, arguments: arguments, snapshot: snapshot)
+            let result = try #require(root["result"] as? [String: Any])
+            return try #require(result["structuredContent"] as? [String: Any])
+        }
+
+        // Direct HTTPS (tokenTor = false) in privateCloud allows public IMD reads without a Tor socket.
+        let directSnap = LocalContextSnapshot(
+            scopedProject: ProjectProfile(name: "Alpha", privateTerms: "CedarRelay"),
+            taskmarketDataDir: dir.path,
+            taskmarketSecurityProfile: "privateCloud",
+            tokenTor: false,
+            privateTerms: ["ProjectHelios"]
+        )
+        let directStatus = try await callMCP(name: "cloak_imd_status", arguments: [:], snapshot: directSnap)
+        let directCaps = try #require(directStatus["capabilities"] as? [String: Any])
+        #expect(directCaps["publicReadsAllowed"] as? Bool == true)
+
+        // Default tokenTor = true without a Tor socket still requires Tor for public IMD reads.
+        let torSnap = LocalContextSnapshot(
+            taskmarketDataDir: dir.path,
+            taskmarketSecurityProfile: "privateCloud"
+        )
+        let torStatus = try await callMCP(name: "cloak_imd_status", arguments: [:], snapshot: torSnap)
+        let torCaps = try #require(torStatus["capabilities"] as? [String: Any])
+        #expect(torCaps["publicReadsAllowed"] as? Bool == false)
+        #expect(((torCaps["blockedReason"] as? String) ?? "").localizedCaseInsensitiveContains("tor"))
+
+        // Global privateTerms + scopedProject parsedPrivateTerms both enforce on cloak_imd_draft_request.
+        let blockedRoot = try await callMCPRaw(
+            name: "cloak_imd_draft_request",
+            arguments: [
+                "outputKind": "report",
+                "brief": "Compare ProjectHelios and CedarRelay public throughput.",
+            ],
+            snapshot: directSnap
+        )
+        let errObj = try #require(blockedRoot["error"] as? [String: Any])
+        #expect(errObj["code"] as? Int == -32003)
+        let errMsg = (errObj["message"] as? String) ?? ""
+        // Firewall reports both matches by length (CedarRelay=10, ProjectHelios=13) without echoing raw terms.
+        #expect(errMsg.contains("2 finding(s)"))
+        #expect(errMsg.contains("(10 chars)"))
+        #expect(errMsg.contains("(13 chars)"))
+        #expect(!errMsg.localizedCaseInsensitiveContains("ProjectHelios"))
+        #expect(!errMsg.localizedCaseInsensitiveContains("CedarRelay"))
+
+        // Clean draft without private terms passes local check cleanly (draft_checked_only, never submitted/signed).
+        let cleanDraft = try await callMCP(
+            name: "cloak_imd_draft_request",
+            arguments: [
+                "outputKind": "report",
+                "brief": "Compare public Ethereum validator throughput over the last 30 days.",
+            ],
+            snapshot: directSnap
+        )
+        #expect(cleanDraft["state"] as? String == "draft_checked_only")
+        #expect(cleanDraft["submitted"] as? Bool == false)
+        #expect(cleanDraft["signed"] as? Bool == false)
     }
 }

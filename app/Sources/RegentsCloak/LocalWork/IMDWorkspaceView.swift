@@ -32,6 +32,20 @@ struct IMDWorkspaceView: View {
         )
     }
 
+    private var isReadSection: Bool { store.section == .workers || store.section == .activity }
+
+    private var disclosureFingerprint: [String] {
+        let p = settings.activeProjectProfile
+        let folders = ProjectProfileResolver.effectiveApprovedFolders(
+            active: p, globalFolders: settings.localApprovedFolders
+        )
+        return [
+            requestKind, requestBrief, requestSourceURL, settings.doorPrivateTerms,
+            p?.id.uuidString ?? "", p?.name ?? "", p?.privateTerms ?? "", p?.localNotes ?? "",
+            "\(settings.localUseMemory):\(settings.localSyncHermesMemory)",
+        ] + folders
+    }
+
     var body: some View {
         // +0.25s epsilon prevents TimelineView vsync from freezing stale/cooldown UI (SM-3).
         let dates = [
@@ -46,7 +60,7 @@ struct IMDWorkspaceView: View {
         .onChange(of: policyContext) { _, _ in syncConnection() }
         .onChange(of: store.route) { _, _ in input = "" }
         .onChange(of: store.draftCheck) { _, _ in findingsLimit = 25 }
-        .onChange(of: [requestKind, requestBrief, requestSourceURL]) { _, _ in store.clearDraftCheck() }
+        .onChange(of: disclosureFingerprint) { _, _ in store.clearDraftCheck() }
         .onDisappear { store.connect(.hidden, policy: policyContext) }
     }
 
@@ -101,22 +115,22 @@ struct IMDWorkspaceView: View {
                 )
             }
         }
-        if let date = store.retryAfter, date > now {
+        if isReadSection, let date = store.retryAfter, date > now {
             Section {
                 let until = date.formatted(date: .omitted, time: .standard)
                 iconBanner("IMD paused reads until \(until).", systemImage: "clock", color: .primary).monospacedDigit()
             }
-        } else if let failure = store.failure, !store.loading {
+        } else if isReadSection, let failure = store.failure, !store.loading {
             Section { iconBanner(failure, systemImage: "exclamationmark.triangle") }
         }
     }
 
     private func header(at now: Date) -> some View {
-        let stalePill: StatusPill? = activeSnapshot.flatMap { snap in
+        let stalePill: StatusPill? = isReadSection ? activeSnapshot.flatMap { snap in
             isStale(snap, at: now)
                 ? StatusPill(snap.fromCache ? "Cached" : "Last known", .attention)
                 : nil
-        }
+        } : nil
         let pills = AdaptiveSplitRow(spacing: 6, minSpacer: nil) {
             HStack(spacing: 6) {
                 Text("IMD").font(.headline)
@@ -152,8 +166,12 @@ struct IMDWorkspaceView: View {
         }.accessibilityIdentifier("cloak.imd.section")
 
         return VStack(alignment: .leading, spacing: 10) {
-            AdaptiveSplitRow { pills } trailing: { controls }
-            if (store.section == .workers || store.section == .activity),
+            if isReadSection {
+                AdaptiveSplitRow { pills } trailing: { controls }
+            } else {
+                pills
+            }
+            if isReadSection,
                let parent = store.path.dropLast().last {
                 AdaptiveSplitRow { sections } trailing: {
                     HStack(spacing: 6) {

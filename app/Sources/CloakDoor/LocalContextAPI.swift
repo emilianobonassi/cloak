@@ -14,6 +14,8 @@ public struct LocalContextSnapshot: Sendable {
     public let taskmarketDataDir: String?
     public let taskmarketSecurityProfile: String?
     public let offlineSessionEnforced: Bool
+    public let tokenTor: Bool
+    public let privateTerms: [String]
     public let securityProfile: String
     public let pearlHasAPIKey: Bool
     public let pearlDataDir: String?
@@ -29,6 +31,7 @@ public struct LocalContextSnapshot: Sendable {
         inboxStore: PrivateInboxStore = .shared,
         taskmarketDataDir: String? = nil, taskmarketSecurityProfile: String? = nil,
         offlineSessionEnforced: Bool = false,
+        tokenTor: Bool = true, privateTerms: [String] = [],
         securityProfile: String? = nil, pearlHasAPIKey: Bool = false, pearlDataDir: String? = nil,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
         onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil,
@@ -40,6 +43,7 @@ public struct LocalContextSnapshot: Sendable {
         self.ragIndex = ragIndex; self.inboxStore = inboxStore
         self.taskmarketDataDir = taskmarketDataDir; self.taskmarketSecurityProfile = taskmarketSecurityProfile
         self.offlineSessionEnforced = offlineSessionEnforced
+        self.tokenTor = tokenTor; self.privateTerms = privateTerms
         let resolvedProfile = securityProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackProfile = taskmarketSecurityProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.securityProfile = (resolvedProfile?.isEmpty == false ? resolvedProfile! : nil)
@@ -618,10 +622,14 @@ enum LocalContextAPI {
                 if let dir = snapshot.taskmarketDataDir, !dir.isEmpty { payload["dataDir"] = dir }
                 if let prof = snapshot.taskmarketSecurityProfile, !prof.isEmpty { payload["securityProfile"] = prof }
                 let torKey = op == "imd.mcp_call" ? "torSocksProxy" : "torSocksUnixPath"
-                if op == "imd.mcp_call" { payload["viaTor"] = true }
+                if op == "imd.mcp_call" { payload["viaTor"] = snapshot.tokenTor }
                 if let sock = snapshot.taskmarketTorSocketProvider?(), !sock.isEmpty { payload[torKey] = sock }
                 let probe: String?
                 if op == "imd.mcp_call", name == "cloak_imd_draft_request" {
+                    let terms = Array(
+                        Set(snapshot.privateTerms + (snapshot.scopedProject?.parsedPrivateTerms ?? []))
+                    ).sorted()
+                    if !terms.isEmpty { payload["privateTerms"] = terms }
                     probe = "\((args["brief"] as? String) ?? "") \((args["publicSourceUrl"] as? String) ?? "")"
                 } else if op != "imd.mcp_call", name == "cloak_bio_stage_openlabs_post" || name == "cloak_mol_stage_upload" {
                     probe = (args["body"] as? String) ?? (args["inlineContent"] as? String) ?? ""

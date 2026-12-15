@@ -631,6 +631,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let scoped = appProjectID.flatMap { id in AppSettings.projectProfiles(in: d).first { $0.id == id } } ?? AppSettings.activeProjectProfile(in: d)
                     let memoryOn = AppSettings.localUseMemory(in: d)
                     let liveProfile = AppSettings.effectiveSecurityProfile(in: d).rawValue
+                    let tokenTor = d.object(forKey: AppSettings.Key.tokenTor.rawValue) as? Bool
+                        ?? AppSettings.defaultTokenTor
+                    let mergedTerms = PrivacyShieldPolicy.parsePrivateTerms(
+                        ProjectProfileResolver.mergedPrivateTermsRaw(
+                            active: scoped,
+                            globalTermsRaw: d.string(forKey: AppSettings.Key.doorPrivateTerms.rawValue) ?? ""
+                        )
+                    )
                     let pearlKeySaved = ProviderKeychain.pearl.hasSync()
                     return LocalContextSnapshot(
                         approvedFolders: ProjectProfileResolver.effectiveApprovedFolders(active: scoped, globalFolders: AppSettings.localApprovedFolders(in: d)),
@@ -640,6 +648,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         taskmarketDataDir: tmDataDir,
                         taskmarketSecurityProfile: liveProfile,
                         offlineSessionEnforced: d.bool(forKey: AppSettings.Key.offlineSessionEnforced.rawValue),
+                        tokenTor: tokenTor,
+                        privateTerms: mergedTerms,
                         securityProfile: liveProfile,
                         pearlHasAPIKey: pearlKeySaved,
                         pearlDataDir: tmDataDir,
