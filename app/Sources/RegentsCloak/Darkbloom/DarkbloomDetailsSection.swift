@@ -91,6 +91,12 @@ struct DarkbloomDetailsSection: View {
     @ScaledMetric(relativeTo: .body) private var diagnosticMaxHeight: CGFloat = 200
 
     private static let cliCommands: [(cmd: String, note: String)] = [
+        ("darkbloom update", "Check for and install the latest signed Darkbloom release"),
+        ("darkbloom update --rollback", "Roll back to the previous Darkbloom release"),
+        ("darkbloom switch", "Hot-swap hosted models without restarting the service"),
+        ("darkbloom autopilot status", "Show demand-based Model Autopilot enrollment and state"),
+        ("darkbloom cache status", "Inspect encrypted SSD prefix-cache storage and limits"),
+        ("darkbloom fan status", "Check native cooling & fan control status"),
         ("darkbloom doctor", "Run hardware, RAM, port & coordinator diagnostics"),
         ("darkbloom status", "Show service state, active model, and request counts"),
         ("darkbloom logs", "Stream provider logs from macOS unified logging"),
@@ -133,7 +139,7 @@ struct DarkbloomDetailsSection: View {
                     ForEach(Self.cliCommands, id: \.cmd) { item in
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 2) {
                             HStack(spacing: 6) {
-                                Text(verbatim: item.cmd).font(.caption.monospaced()).textSelection(.enabled).fixedSize().environment(\.layoutDirection, .leftToRight)
+                                Text(verbatim: item.cmd).font(.caption.monospaced()).textSelection(.enabled).lineLimit(1).truncationMode(.middle).frame(minWidth: 0).environment(\.layoutDirection, .leftToRight)
                                 CopyButton(text: item.cmd)
                             }
                         } trailing: {
@@ -161,7 +167,22 @@ struct DarkbloomDetailsSection: View {
                     Text(mode.setup.job.map { $0.loaded && $0.runsAtLoad } == true ? "Starts" : "Off")
                 }
                 let ver = mode.version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                LabeledContent("Version") { Text(verbatim: ver.isEmpty ? "Unknown" : ver).environment(\.layoutDirection, .leftToRight) }
+                let allowUpdates = settings.securityProfile.allowsNetworkServing && !settings.offlineSessionEnforced
+                LabeledContent("Version") {
+                    HStack(spacing: 6) {
+                        Text(verbatim: ver.isEmpty ? "Unknown" : ver).environment(\.layoutDirection, .leftToRight)
+                        if mode.isUpdating {
+                            ProgressView().controlSize(.mini)
+                        } else if allowUpdates, let latest = mode.updateAvailableVersion {
+                            Button("Update to \(latest)") { mode.updateRuntime() }.buttonStyle(.cloakProminent).controlSize(.mini).fixedSize()
+                        } else if mode.checkingUpdate {
+                            ProgressView().controlSize(.mini)
+                        } else if allowUpdates {
+                            if mode.latestRelease?.version != nil { Text("Up to date").font(.caption).foregroundStyle(.secondary) }
+                            SymbolButton("Check for Darkbloom Update", symbol: "arrow.clockwise") { mode.checkForUpdate(force: true) }.overhanging()
+                        }
+                    }
+                }
             }
         } footer: {
             Text("Cloak runs the same Darkbloom service as Terminal, so settings made there stay and show here.").foregroundStyle(.secondary)

@@ -731,6 +731,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "darkbloom",
+        display_name: "Darkbloom",
+        sphere: "localWork",
+        tab_id: "darkbloom",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_darkbloom_"],
+        read_tools: crate::darkbloom_mcp::DARKBLOOM_MCP_READ_TOOLS,
+        propose_tools: crate::darkbloom_mcp::DARKBLOOM_MCP_PROPOSE_TOOLS,
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -774,6 +788,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(poidh_mcp_tool_definitions());
     #[cfg(feature = "dev-private-funds")]
     out.extend(crate::zama::zama_mcp_tool_definitions());
+    out.extend(crate::darkbloom_mcp::darkbloom_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out
 }
@@ -1078,6 +1093,7 @@ pub fn dispatch_domain_mcp_tool_sync(
         "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, home_dir, name, args, ctx),
         #[cfg(feature = "dev-private-funds")]
         "zama" => crate::zama::dispatch_zama_mcp_tool(data_dir, name, args, ctx),
+        "darkbloom" => crate::darkbloom_mcp::dispatch_darkbloom_mcp_tool(data_dir, home_dir, name, args, ctx),
         "agent_home" => {
             let actx = crate::agent_home::AgentHomeMcpContext {
                 principal_id: None,

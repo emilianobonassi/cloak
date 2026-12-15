@@ -531,6 +531,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
                         "cloak_yukon_ledger" if action != Some("list") => Some(ContextPermissionScope::WriteDrafts),
                         #[cfg(feature = "dev-private-funds")]
                         "cloak_zama_propose_payment" => Some(ContextPermissionScope::WriteDrafts),
+                        "cloak_darkbloom_switch_model" | "cloak_darkbloom_autopilot" => Some(ContextPermissionScope::WriteDrafts),
                         _ => Some(ContextPermissionScope::ReadProjects),
                     };
                     let auth_res = match required_scope {

@@ -20,6 +20,8 @@ public enum Darkbloom {
     private static let cacheLock = NSLock()
     private nonisolated(unsafe) static var cachedBinary: VerifiedBinary?
 
+    public static func invalidateBinaryCache() { cacheLock.withLock { cachedBinary = nil } }
+
     private static func fileIdentity(_ binary: URL) -> (inode: UInt64, mtimeSec: Int)? {
         var st = stat(); return stat(binary.path, &st) == 0 ? (st.st_ino, st.st_mtimespec.tv_sec) : nil
     }
@@ -73,6 +75,11 @@ public enum Darkbloom {
         return p.count == 3 && n.count == 3 ? n : nil
     }
 
+    public static func isUpdateAvailable(installed: String?, latest: String?) -> Bool {
+        guard let installed, let latest, let cur = release(installed), let next = release(latest) else { return false }
+        return cur.lexicographicallyPrecedes(next)
+    }
+
     private static func startFlags(_ binary: URL) async -> Set<String> {
         var flags = Set<String>()
         do { for try await l in lines(binary, ["start", "--help"]) { for w in l.split(whereSeparator: { " ,/<>[]=".contains($0) }) where w.hasPrefix("--") { flags.insert(String(w)) } } } catch { return [] }
@@ -102,6 +109,8 @@ public enum Darkbloom {
         }
         return true
     }
+
+    public static func hostChipBrand() -> String { cpuBrandString() }
 
     private static func cpuBrandString() -> String {
         var size = 0; guard sysctlbyname("machdep.cpu.brand_string", nil, &size, nil, 0) == 0, size > 1 else { return "" }
@@ -172,23 +181,25 @@ public enum Darkbloom {
     }
 
     @concurrent public static func readSetup(listening: Bool) async -> DarkbloomSetup {
-        let home = URL.homeDirectory; var setup = DarkbloomSetup(), hasConfig = false
-        if let data = try? Data(contentsOf: home.appending(path: "Library/LaunchAgents/io.darkbloom.provider.plist")),
-           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any], let args = plist["ProgramArguments"] as? [String] {
+        let home = URL.homeDirectory; var setup = DarkbloomSetup()
+        let plist = (try? Data(contentsOf: home.appending(path: "Library/LaunchAgents/io.darkbloom.provider.plist")))
+            .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] }
+        let args = plist?["ProgramArguments"] as? [String]
+        let localCfg = args?.contains("--config") == true ? nil
+            : (try? String(contentsOf: home.appending(path: ".config/darkbloom/provider.toml"), encoding: .utf8)).map(DarkbloomSetup.localConfig(in:))
+        if let args {
             let mode: DarkbloomSetup.Mode = args.contains("--local") ? .onlyMe : (args.contains("--local-endpoint") || args.contains("--me-first")) ? .both : .network
-            let bind = args.firstIndex(of: "--bind").flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
+            let flagValue: (String) -> String? = { flag in args.firstIndex(of: flag).flatMap { args.indices.contains($0 + 1) ? args[$0 + 1] : nil } }
             let models = args.indices.compactMap { args[$0] == "--model" && args.indices.contains($0 + 1) ? args[$0 + 1] : nil }
-            let allowInUse: Bool? = mode == .onlyMe ? nil : (args.contains("--no-me-first") || (mode == .network && !args.contains("--me-first")))
-            let idleMins = args.firstIndex(of: "--me-first-idle").flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil } ?? (allowInUse == false ? 2 : nil)
-            let capPct = args.firstIndex(of: Self.computeCapFlag).flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil }
+            let allowInUse: Bool? = mode == .onlyMe ? nil : args.contains("--no-me-first") ? true : args.contains("--me-first") ? false : (localCfg?.meFirst.map(!) ?? (mode == .network))
+            let idleMins = flagValue("--me-first-idle").flatMap(Int.init) ?? localCfg?.meFirstIdleMinutes ?? (allowInUse == false ? 2 : nil)
             let (loaded, running) = await launchd()
-            setup.job = .init(mode: mode, bind: bind, models: models, loaded: loaded, running: running, runsAtLoad: plist["RunAtLoad"] as? Bool == true, allowWhileInUse: allowInUse, meFirstIdleMinutes: idleMins, computePercent: capPct)
-            hasConfig = args.contains("--config")
+            setup.job = .init(mode: mode, bind: flagValue("--bind"), models: models, loaded: loaded, running: running, runsAtLoad: plist?["RunAtLoad"] as? Bool == true, allowWhileInUse: allowInUse, meFirstIdleMinutes: idleMins, computePercent: flagValue(Self.computeCapFlag).flatMap(Int.init))
         }
         if listening, let data = try? Data(contentsOf: home.appending(path: ".darkbloom/local.json")) {
             struct Record: Decodable { let host: String }; setup.listens = (try? JSONDecoder().decode(Record.self, from: data))?.host
         }
-        if !hasConfig, let toml = try? String(contentsOf: home.appending(path: ".config/darkbloom/provider.toml"), encoding: .utf8) { setup.route = DarkbloomSetup.route(in: toml) }
+        setup.route = localCfg?.route
         return setup
     }
 
@@ -218,14 +229,56 @@ private final class DarkbloomNoRedirect: NSObject, URLSessionTaskDelegate, Senda
 public struct DarkbloomControlClient: Sendable {
     public var state: @Sendable () async throws(DarkbloomError) -> DarkbloomSnapshot
     public var cloud: @Sendable () async throws(DarkbloomError) -> DarkbloomCloudEarnings
+    public var release: @Sendable () async throws(DarkbloomError) -> DarkbloomRelease
+    public var hardware: @Sendable () async throws(DarkbloomError) -> DarkbloomHardware
+    public var hardwareEvents: @Sendable () -> AsyncThrowingStream<DarkbloomHardware.Sample, any Error>
+    public var network: @Sendable () async throws(DarkbloomError) -> DarkbloomNetwork
+    public var insights: @Sendable (String) async throws(DarkbloomError) -> DarkbloomInsights
+    public var requestHistory: @Sendable () async throws(DarkbloomError) -> DarkbloomRequestHistory
+    public var cooling: @Sendable () async throws(DarkbloomError) -> DarkbloomCooling
     public var endpointKey: @Sendable () async throws(DarkbloomError) -> String?
     public var act: @Sendable (DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation
     public var events: @Sendable () -> AsyncThrowingStream<DarkbloomSnapshot, any Error>
+
+    public init(
+        state: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomSnapshot,
+        cloud: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomCloudEarnings,
+        release: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomRelease = { () async throws(DarkbloomError) in DarkbloomRelease() },
+        hardware: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomHardware = { () async throws(DarkbloomError) in throw .unreachable },
+        hardwareEvents: @escaping @Sendable () -> AsyncThrowingStream<DarkbloomHardware.Sample, any Error> = { AsyncThrowingStream { $0.finish() } },
+        network: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomNetwork = { () async throws(DarkbloomError) in throw .unreachable },
+        insights: @escaping @Sendable (String) async throws(DarkbloomError) -> DarkbloomInsights = { _ async throws(DarkbloomError) in throw .unreachable },
+        requestHistory: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomRequestHistory = { () async throws(DarkbloomError) in throw .unreachable },
+        cooling: @escaping @Sendable () async throws(DarkbloomError) -> DarkbloomCooling = { () async throws(DarkbloomError) in throw .unreachable },
+        endpointKey: @escaping @Sendable () async throws(DarkbloomError) -> String?,
+        act: @escaping @Sendable (DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation,
+        events: @escaping @Sendable () -> AsyncThrowingStream<DarkbloomSnapshot, any Error>
+    ) {
+        self.state = state
+        self.cloud = cloud
+        self.release = release
+        self.hardware = hardware
+        self.hardwareEvents = hardwareEvents
+        self.network = network
+        self.insights = insights
+        self.requestHistory = requestHistory
+        self.cooling = cooling
+        self.endpointKey = endpointKey
+        self.act = act
+        self.events = events
+    }
 
     public static func live(_ control: DarkbloomControl) -> DarkbloomControlClient {
         DarkbloomControlClient(
             state: { () async throws(DarkbloomError) in try await control.state() },
             cloud: { () async throws(DarkbloomError) in try await control.cloud() },
+            release: { () async throws(DarkbloomError) in try await control.release() },
+            hardware: { () async throws(DarkbloomError) in try await control.hardware() },
+            hardwareEvents: { control.hardwareEvents() },
+            network: { () async throws(DarkbloomError) in try await control.network() },
+            insights: { w async throws(DarkbloomError) in try await control.insights(window: w) },
+            requestHistory: { () async throws(DarkbloomError) in try await control.requestHistory() },
+            cooling: { () async throws(DarkbloomError) in try await control.cooling() },
             endpointKey: { () async throws(DarkbloomError) in try await control.endpointKey() },
             act: { action throws(DarkbloomError) in try await control.act(action) },
             events: { control.events() })
@@ -250,6 +303,12 @@ public struct DarkbloomControl: Sendable {
 
     public func state() async throws(DarkbloomError) -> DarkbloomSnapshot { try await send(request("state")) }
     public func cloud() async throws(DarkbloomError) -> DarkbloomCloudEarnings { try await send(request("cloud")) }
+    public func release() async throws(DarkbloomError) -> DarkbloomRelease { try await send(request("release")) }
+    public func hardware() async throws(DarkbloomError) -> DarkbloomHardware { try await send(request("hardware")) }
+    public func network() async throws(DarkbloomError) -> DarkbloomNetwork { try await send(request("network")) }
+    public func insights(window: String) async throws(DarkbloomError) -> DarkbloomInsights { try await send(request(window == "30d" ? "insights-month" : "insights-week")) }
+    public func requestHistory() async throws(DarkbloomError) -> DarkbloomRequestHistory { try await send(request("request-history")) }
+    public func cooling() async throws(DarkbloomError) -> DarkbloomCooling { try await send(request("cooling")) }
     public func endpointKey() async throws(DarkbloomError) -> String? { struct Key: Decodable { let key: String? }; let k: Key = try await send(request("endpoint-key")); return k.key }
 
     public func act(_ action: DarkbloomAction) async throws(DarkbloomError) -> DarkbloomSnapshot.Operation {
@@ -257,16 +316,19 @@ public struct DarkbloomControl: Sendable {
         return try await send(req)
     }
 
-    public func events() -> AsyncThrowingStream<DarkbloomSnapshot, any Error> {
-        let req = request("events")
+    public func events() -> AsyncThrowingStream<DarkbloomSnapshot, any Error> { sseStream("events", as: DarkbloomSnapshot.self) }
+    public func hardwareEvents() -> AsyncThrowingStream<DarkbloomHardware.Sample, any Error> { sseStream("hardware/events", as: DarkbloomHardware.Sample.self) }
+
+    private func sseStream<T: Decodable & Sendable>(_ resource: String, as type: T.Type) -> AsyncThrowingStream<T, any Error> {
+        let req = request(resource)
         return AsyncThrowingStream { c in
             let task = Task {
                 do {
                     let (bytes, resp) = try await Self.session.bytes(for: req)
                     guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw DarkbloomError.unreachable }
                     for try await line in bytes.lines where line.hasPrefix("data:") {
-                        guard let snap = try? JSONDecoder.darkbloom.decode(DarkbloomSnapshot.self, from: Data(line.dropFirst(5).utf8)) else { throw DarkbloomError.unreadable }
-                        c.yield(snap)
+                        guard let item = try? JSONDecoder.darkbloom.decode(T.self, from: Data(line.dropFirst(5).utf8)) else { throw DarkbloomError.unreadable }
+                        c.yield(item)
                     }
                     c.finish()
                 } catch let error as DarkbloomError { c.finish(throwing: error) } catch { c.finish(throwing: DarkbloomError.unreachable) }
