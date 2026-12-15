@@ -696,10 +696,16 @@ mod tests {
         fs::write(dev_dir.join("idVendor"), "1209\n").unwrap();
         fs::write(dev_dir.join("idProduct"), "53c1\n").unwrap();
         fs::write(dev_dir.join("product"), "Trezor Safe 3\n").unwrap();
-        let iface_dir = sysfs.path().join("1-2:1.0");
-        fs::create_dir_all(&iface_dir).unwrap();
-        fs::write(iface_dir.join("idVendor"), "1209\n").unwrap();
-        fs::write(iface_dir.join("idProduct"), "53c1\n").unwrap();
+        // Windows disallows `:` in directory names, so exercise the Linux sysfs
+        // interface-directory skip (`1-2:1.0`) on Unix/Linux while still validating
+        // device-directory parsing (`1-2`) across all platforms.
+        #[cfg(unix)]
+        {
+            let iface_dir = sysfs.path().join("1-2:1.0");
+            fs::create_dir_all(&iface_dir).unwrap();
+            fs::write(iface_dir.join("idVendor"), "1209\n").unwrap();
+            fs::write(iface_dir.join("idProduct"), "53c1\n").unwrap();
+        }
         let found = enumerate_sysfs_usb_dir(sysfs.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].product_name.as_deref(), Some("Trezor Safe 3"));
