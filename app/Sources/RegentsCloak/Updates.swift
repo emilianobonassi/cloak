@@ -219,7 +219,7 @@ final class Updates: NSObject {
     }
 
     fileprivate func accepts(_ item: SUAppcastItem) -> Bool {
-        acceptsCheckResult && item.channel == (channel == .beta ? "beta" : nil)
+        acceptsCheckResult && (channel == .beta ? (item.channel == "beta" || item.channel == nil) : item.channel == nil)
     }
 
     fileprivate func reject(_ item: SUAppcastItem, _ state: SPUUserUpdateState?) -> SPUUserUpdateChoice {

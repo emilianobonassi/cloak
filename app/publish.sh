@@ -143,5 +143,9 @@ if ! app/update-homebrew-tap.sh --tag "$tag" --sha256 "$dmg_sha256"; then
 	exit 1
 fi
 
+# Also promote the Stable release into app/beta-appcast.xml so Beta channel
+# users never stay stranded on an older Beta build behind a newer Stable cut.
+python3 scripts/sync_beta_appcast.py "$out/appcast.xml" app/beta-appcast.xml
+
 echo "Published $tag on $repo (commit ${commit}); $feed and regents-ai/homebrew-tap name it."
-echo "Next: sync regents /changelog/cloak + /docs/cloak and verify: python3 scripts/check_release_readiness.py --audit-checklist --regents-dir <path-to-regents> $release"
+echo "Next: push updated app/beta-appcast.xml to main so Beta users also receive $tag, and sync regents /changelog/cloak + /docs/cloak."
