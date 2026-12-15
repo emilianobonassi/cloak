@@ -737,12 +737,12 @@ pub fn pearl_state_path(data_dir: &Path) -> PathBuf {
     data_dir.join("pearl_state.json")
 }
 
-pub fn load_pearl_state(data_dir: &Path) -> PearlPersistedState {
+fn load_pearl_state_raw(data_dir: &Path) -> PearlPersistedState {
     let path = pearl_state_path(data_dir);
     let Ok(bytes) = fs::read(&path) else {
         return PearlPersistedState::default();
     };
-    let mut state = serde_json::from_slice::<PearlPersistedState>(&bytes).unwrap_or_else(|_| {
+    serde_json::from_slice::<PearlPersistedState>(&bytes).unwrap_or_else(|_| {
         let quarantine = data_dir.join(format!("pearl_state.corrupt-{}.json", Utc::now().timestamp()));
         let _ = storage::write_owner_only_atomically(&quarantine, &bytes);
         let _ = fs::remove_file(&path);
@@ -750,7 +750,11 @@ pub fn load_pearl_state(data_dir: &Path) -> PearlPersistedState {
             quarantined_corrupt_path: Some(quarantine.display().to_string()),
             ..PearlPersistedState::default()
         }
-    });
+    })
+}
+
+pub fn load_pearl_state(data_dir: &Path) -> PearlPersistedState {
+    let mut state = load_pearl_state_raw(data_dir);
     state.sync_daily_spend_for_day(Utc::now());
     state
 }
@@ -764,19 +768,29 @@ pub fn save_pearl_state(data_dir: &Path, state: &PearlPersistedState) -> Result<
         .map_err(|e| PearlError::Storage(e.to_string()))
 }
 
-/// Serializes a read-modify-write mutation on `pearl_state.json` under an in-process mutex.
-/// Callers must NEVER hold this lock across network awaits.
-pub fn mutate_pearl_state<T, F>(data_dir: &Path, f: F) -> Result<T, PearlError>
+fn mutate_pearl_state_raw<T, F>(data_dir: &Path, f: F) -> Result<T, PearlError>
 where
     F: FnOnce(&mut PearlPersistedState) -> Result<T, PearlError>,
 {
     let _guard = pearl_state_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = load_pearl_state(data_dir);
+    let mut state = load_pearl_state_raw(data_dir);
     let out = f(&mut state)?;
     save_pearl_state(data_dir, &state)?;
     Ok(out)
+}
+
+/// Serializes a read-modify-write mutation on `pearl_state.json` under an in-process mutex.
+/// Callers must NEVER hold this lock across network awaits.
+pub fn mutate_pearl_state<T, F>(data_dir: &Path, f: F) -> Result<T, PearlError>
+where
+    F: FnOnce(&mut PearlPersistedState) -> Result<T, PearlError>,
+{
+    mutate_pearl_state_raw(data_dir, |state| {
+        state.sync_daily_spend_for_day(Utc::now());
+        f(state)
+    })
 }
 
 /// Commits ONLY `cached_catalog` against the latest persisted state when the current
@@ -844,7 +858,7 @@ pub fn record_pearl_receipt_durable(
     conservative_fallback_micro_usd: u64,
     now: DateTime<Utc>,
 ) -> Result<PearlPersistedState, PearlError> {
-    mutate_pearl_state(data_dir, |state| {
+    mutate_pearl_state_raw(data_dir, |state| {
         state.sync_daily_spend_for_day(now);
         receipt.redacted_summary = redact_diagnostic_text(&receipt.redacted_summary);
         receipt.upstream_request_id = receipt
@@ -881,7 +895,7 @@ pub fn clear_pearl_receipts_preserving_spend(
     data_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<(usize, PearlPersistedState), PearlError> {
-    mutate_pearl_state(data_dir, |state| {
+    mutate_pearl_state_raw(data_dir, |state| {
         state.sync_daily_spend_for_day(now);
         let removed = state.recent_receipts.len();
         state.recent_receipts.clear();
@@ -894,7 +908,7 @@ pub fn pearl_active_spend_summary(data_dir: &Path, now: DateTime<Utc>) -> PearlS
     let _guard = pearl_state_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = load_pearl_state(data_dir);
+    let mut state = load_pearl_state_raw(data_dir);
     state.sync_daily_spend_for_day(now);
     let today = pearl_utc_day(now);
     let settled = state.settled_today_micro_usd(now);
@@ -925,7 +939,7 @@ pub fn pearl_reserve_turn(
     let _guard = pearl_state_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = load_pearl_state(data_dir);
+    let mut state = load_pearl_state_raw(data_dir);
     state.sync_daily_spend_for_day(now);
     let today = pearl_utc_day(now);
     let settled = state.settled_today_micro_usd(now);
@@ -977,7 +991,7 @@ pub fn pearl_settle_turn(
     let _guard = pearl_state_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state = load_pearl_state(data_dir);
+    let mut state = load_pearl_state_raw(data_dir);
     state.sync_daily_spend_for_day(now);
     let today = pearl_utc_day(now);
     let key = canonical_pearl_dir(data_dir);
