@@ -562,7 +562,17 @@ fn ordered_ids(list: &[u8]) -> Option<Vec<String>> {
 
 fn every_route_refused(cfg: &CloakConfig, candidates: &[DoorRoute]) -> Option<String> {
     let profile = cfg.effective_security_profile();
-    candidates.iter().map(|&r| profile.route_refusal(r)).collect::<Option<Vec<_>>>().and_then(|v| v.into_iter().next())
+    candidates
+        .iter()
+        .map(|&r| {
+            if r.is_cloud() && cfg.offline_session_enforced {
+                Some("Cloud routes are disabled while Offline Session is enabled.".into())
+            } else {
+                profile.route_refusal(r)
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|v| v.into_iter().next())
 }
 
 fn preferred_model(cfg: &CloakConfig, route: DoorRoute) -> Option<&str> {
