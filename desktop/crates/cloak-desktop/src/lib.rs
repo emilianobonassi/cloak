@@ -8,11 +8,12 @@
 
 extern crate gpui_kit as gpui;
 
+pub mod preferences_ui;
 pub mod state;
 pub mod workspace;
 
 pub use state::{
     AppSession, ChatStore, CloakSphere, FundsStore, InboxStore, LocalWorkIntegration,
-    ReviewSession, cloud_tabs_for_profile,
+    PreferencesStore, ReviewSession, cloud_tabs_for_profile,
 };
 pub use workspace::WorkspaceWindow;

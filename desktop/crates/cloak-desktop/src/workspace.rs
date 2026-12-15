@@ -3,13 +3,14 @@
 
 use crate::state::{
     AppSession, ChatStore, CloakSphere, FundsStore, InboxStore, LOCAL_WORK_INTEGRATIONS,
-    ReviewSession, cloud_tabs_for_profile,
+    PreferencesStore, ReviewSession, cloud_tabs_for_profile,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
     DesktopService, DispatchFaultInjector, EventSubscriber, LifecycleEvent, PresenceEvidence,
     ServiceEventKind,
 };
+use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -29,7 +30,7 @@ use wallet_clear_sign_core::{
 };
 
 pub struct WorkspaceWindow {
-    service: DesktopService,
+    pub(crate) service: DesktopService,
     window_id: String,
     window_focus: FocusHandle,
     review_heading_focus: FocusHandle,
@@ -38,9 +39,11 @@ pub struct WorkspaceWindow {
     inbox: Entity<InboxStore>,
     funds: Entity<FundsStore>,
     chat: Entity<ChatStore>,
+    pub(crate) prefs: Entity<PreferencesStore>,
     active_review: Option<ReviewSession>,
     chat_input: Entity<InputState>,
     amount_input: Entity<InputState>,
+    pub(crate) candidate_input: Entity<InputState>,
     subscriber: Arc<Mutex<EventSubscriber>>,
     first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
     frame_count: u64,
@@ -75,11 +78,29 @@ impl WorkspaceWindow {
         });
         let funds = cx.new(|_| FundsStore::from_snapshot(&snap));
         let chat = cx.new(|_| ChatStore::new(service.chat_state()));
+        let pref_doc = service.preferences_snapshot();
+        let pref_req = ResolveRequest::for_local_agent(pref_doc.active_agent_guide_id.clone());
+        let pref_preview = service.preview_preferences_for(&pref_req).ok();
+        let initial_candidate_text = pref_doc
+            .items
+            .iter()
+            .find(|i| i.status == PreferenceStatus::Pending)
+            .map(|i| i.text.clone())
+            .unwrap_or_default();
+        let prefs = cx.new(|_| PreferencesStore::new(pref_doc, pref_preview));
 
         let chat_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Draft a local chat message..."));
         let amount_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Verify exact decimal (e.g. 25.000001)")
+        });
+        let candidate_input = cx.new(|cx| {
+            let mut st =
+                InputState::new(window, cx).placeholder("Edit preference text before saving...");
+            if !initial_candidate_text.is_empty() {
+                st.set_value(initial_candidate_text, window, cx);
+            }
+            st
         });
 
         let amount_sub = cx.subscribe_in(
@@ -141,9 +162,11 @@ impl WorkspaceWindow {
             inbox,
             funds,
             chat,
+            prefs,
             active_review: None,
             chat_input,
             amount_input,
+            candidate_input,
             subscriber,
             first_frame_probe,
             frame_count: 0,
@@ -859,24 +882,31 @@ impl WorkspaceWindow {
                         )),
                         None => el.child(
                             v_flex()
+                                .id("apps-idle-right-pane")
                                 .size_full()
-                                .p_4()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .gap_1()
+                                .gap_3()
+                                .overflow_y_scroll()
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .child("Select a proposal from Agent Home"),
+                                    v_flex()
+                                        .p_4()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .child("Select a proposal from Agent Home"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("No sensitive financial details are mounted until you open an authorized review."),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("No sensitive financial details are mounted until you open an authorized review."),
-                                ),
+                                .child(self.render_connected_apps_share_card(cx)),
                         ),
                     }),
             )
@@ -1311,10 +1341,12 @@ impl WorkspaceWindow {
             .size_full()
             .p_4()
             .gap_3()
+            .child(self.render_chat_preferences_header(cx))
             .child(
                 v_flex()
                     .id("chat-transcript-scroll")
                     .flex_1()
+                    .min_h_0()
                     .gap_2()
                     .overflow_y_scroll()
                     .children(replay.messages.into_iter().rev().take(24).rev().map(|m| {
@@ -1680,14 +1712,9 @@ impl Render for WorkspaceWindow {
                         .child(div().flex_1().overflow_hidden().map(
                             |el| match self.active_sphere {
                                 CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
-                                CloakSphere::Local => el.child(self.render_placeholder_sphere(
-                                    "Local Workspace (Shell Route)",
-                                    concat!(
-                                        "Models, Files, Voice/Translate, Inbox & Profile, ",
-                                        "Secrets & SSH, and Offline Packs migrate in Change E."
-                                    ),
-                                    cx,
-                                )),
+                                CloakSphere::Local => {
+                                    el.child(self.render_local_ai_profile_sphere(cx))
+                                }
                                 CloakSphere::Cloud => el.child(self.render_cloud_sphere(cx)),
                                 CloakSphere::Apps => el.child(self.render_apps_and_review(cx)),
                                 CloakSphere::PrivateFunds => {

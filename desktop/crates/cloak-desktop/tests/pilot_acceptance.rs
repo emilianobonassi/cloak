@@ -317,3 +317,114 @@ fn checked_decimal_text_input_and_private_funds_teardown(cx: &mut TestAppContext
         assert!(window.find("wallet-unlock-btn").visible());
     });
 }
+
+#[gpui_kit::test]
+fn juniper_pottery_ai_profile_chat_disclosure_apply_gate_and_connected_apps_share(
+    cx: &mut TestAppContext,
+) {
+    use cloak_desktop_service::{JUNIPER_DEFAULT_CANDIDATE_TEXT, JUNIPER_PLAIN_LANGUAGE_REPLY};
+
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+
+    // 1. Local → AI Profile → How I work: save the pending Juniper Pottery candidate preference.
+    vcx.update(|window, cx| {
+        window.click("sphere-local", cx);
+        window.render_frame(cx);
+        assert!(window.find("pref-candidate-save").visible());
+        window.click("pref-candidate-save", cx);
+        window.render_frame(cx);
+        // Saving a Cloak preference NEVER touches external app files!
+        assert!(!svc.disposable_apps_home().exists());
+        // Opt saved item into Claude Code sharing & select the optional Writing guide.
+        window.click("pref-share-claude-0", cx);
+        window.click("pref-guide-toggle-writing", cx);
+        window.render_frame(cx);
+    });
+
+    // 2. Chat / Agent: run Juniper Pottery check, inspect Details → Preferences used, verify Apply gate.
+    vcx.update(|window, cx| {
+        window.click("sphere-chat", cx);
+        window.render_frame(cx);
+        window.click("juniper-run-check", cx);
+        window.render_frame(cx);
+        window.click("chat-prefs-details-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.find("chat-prefs-turn-off").visible());
+    });
+
+    let run1 = vcx
+        .read(|cx| view.read(cx).preferences_state(cx).last_juniper_run.clone())
+        .expect("juniper run recorded");
+    assert_eq!(run1.reply_text, JUNIPER_PLAIN_LANGUAGE_REPLY);
+    assert_eq!(
+        run1.captured_prompt
+            .matches(JUNIPER_DEFAULT_CANDIDATE_TEXT)
+            .count(),
+        1
+    );
+    assert!(run1.captured_prompt.contains("Guide: Writing"));
+    assert!(!run1.patch_applied);
+    assert!(svc.juniper_project().homepage_md.contains("10 am"));
+
+    // Only explicit Apply modifies homepage.md!
+    vcx.update(|window, cx| {
+        window.click("juniper-apply-patch", cx);
+        window.render_frame(cx);
+    });
+    assert!(svc.juniper_project().homepage_md.contains("2 pm"));
+    assert!(vcx.read(|cx| {
+        view.read(cx)
+            .preferences_state(cx)
+            .last_juniper_run
+            .unwrap()
+            .patch_applied
+    }));
+
+    // Revoking active preferences disables Apply and shows "Changes apply to new conversations."
+    vcx.update(|window, cx| {
+        window.click("juniper-revoke-prefs", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("juniper-apply-patch").disabled(), Some(true));
+    });
+
+    // 3. Connected Apps → Share preferences (preview, approve & copy, check, preview & remove).
+    let claude_dir = svc.disposable_apps_home().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let claude_md = claude_dir.join("CLAUDE.md");
+    std::fs::write(&claude_md, "# User notes\nKeep outside markers.\n").unwrap();
+
+    vcx.update(|window, cx| {
+        window.click("sphere-apps", cx);
+        window.render_frame(cx);
+        window.click("apps-share-preview-claude", cx);
+        window.render_frame(cx);
+        assert!(window.find("apps-share-apply").visible());
+        window.click("apps-share-apply", cx);
+        window.render_frame(cx);
+        window.click("apps-share-check", cx);
+        window.render_frame(cx);
+    });
+
+    let shared_text = std::fs::read_to_string(&claude_md).unwrap();
+    assert!(shared_text.contains("Keep outside markers."));
+    assert!(shared_text.contains(JUNIPER_DEFAULT_CANDIDATE_TEXT));
+    assert!(vcx.read(|cx| {
+        view.read(cx)
+            .preferences_state(cx)
+            .last_share_check
+            .unwrap()
+            .ok
+    }));
+
+    vcx.update(|window, cx| {
+        window.click("apps-share-remove-preview", cx);
+        window.render_frame(cx);
+        window.click("apps-share-remove-apply", cx);
+        window.render_frame(cx);
+    });
+    let removed_text = std::fs::read_to_string(&claude_md).unwrap();
+    assert!(removed_text.contains("Keep outside markers."));
+    assert!(!removed_text.contains("onefold:begin"));
+}

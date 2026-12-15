@@ -4,6 +4,7 @@
 //! Custody worker storage lives in a separate database and is coordinated via durable attempt IDs.
 
 use chrono::Utc;
+use cloak_preferences::PreferencesDocument;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -244,6 +245,31 @@ impl HostLedger {
         let json = serde_json::to_string(meta)?;
         self.conn.execute(
             "INSERT INTO service_meta (key, value) VALUES ('meta_v1', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_preferences(&self) -> Result<Option<PreferencesDocument>, LedgerError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM service_meta WHERE key = 'preferences_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_preferences(&self, doc: &PreferencesDocument) -> Result<(), LedgerError> {
+        let json = serde_json::to_string(doc)?;
+        self.conn.execute(
+            "INSERT INTO service_meta (key, value) VALUES ('preferences_v1', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![json],
         )?;

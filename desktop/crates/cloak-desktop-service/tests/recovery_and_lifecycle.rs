@@ -674,3 +674,392 @@ fn chat_stream_appends_each_chunk_once_across_rollover_and_sends() {
         "joined streamed text must match source chunks byte-for-byte with zero duplication"
     );
 }
+
+#[test]
+fn juniper_pottery_offline_preferences_apply_gate_revocation_and_disposable_share() {
+    use cloak_core::ai_profile::AiProfileCategory;
+    use cloak_desktop_service::{
+        JUNIPER_DEFAULT_CANDIDATE_TEXT, JUNIPER_DEFAULT_REPLY, JUNIPER_PLAIN_LANGUAGE_REPLY,
+        JUNIPER_REVOKED_NOTICE,
+    };
+    use cloak_preferences::{PreferenceScope, PreferenceStatus, PreferencesError, ShareTargetApp};
+
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+
+    // 1. Seeded fixture keeps workshop times & customer details strictly in project, NOT preferences.
+    let doc0 = svc.preferences_snapshot();
+    assert!(!doc0.agent_personalization_enabled);
+    assert!(doc0.chat_personalization_enabled);
+    assert_eq!(doc0.items.len(), 1);
+    assert_eq!(doc0.items[0].status, PreferenceStatus::Pending);
+    assert_eq!(doc0.items[0].text, JUNIPER_DEFAULT_CANDIDATE_TEXT);
+    assert!(
+        doc0.items
+            .iter()
+            .all(|i| !i.text.contains("10 am") && !i.text.contains("Mara Ortiz"))
+    );
+    let cand_id = doc0.items[0].id;
+
+    // 2. Stage A: Personalization OFF -> prompt capture has approved text ZERO times, zero external writes.
+    let run_off = svc.run_juniper_pottery_check(None).unwrap();
+    assert_eq!(run_off.allowed_tools, vec!["read_file", "propose_patch"]);
+    assert_eq!(run_off.reply_text, JUNIPER_DEFAULT_REPLY);
+    assert!(
+        !run_off
+            .captured_prompt
+            .contains(JUNIPER_DEFAULT_CANDIDATE_TEXT)
+    );
+    assert!(!run_off.patch_applied);
+    assert!(!svc.disposable_apps_home().exists());
+
+    // 3. Approve candidate & enable Agent personalization -> STILL zero external app files written!
+    svc.save_candidate_preference(cand_id, None).unwrap();
+    svc.set_personalization_toggles(true, true).unwrap();
+    assert!(!svc.disposable_apps_home().exists());
+    assert!(!svc.cloak_onefold_data_dir().exists());
+
+    // Add disabled, bio-excluded, private-only, and a deliberately conflicting auto-write preference.
+    let disabled_item = svc
+        .add_manual_preference(
+            AiProfileCategory::MyInstructions,
+            "DISABLED_SHOULD_NEVER_SEND",
+            PreferenceScope::OnThisDeviceCloakAgent,
+        )
+        .unwrap();
+    svc.set_preference_enabled(disabled_item.id, false).unwrap();
+    let _bio_item = svc
+        .add_manual_preference(
+            AiProfileCategory::AboutMe,
+            "BIO_EXCLUDED_BY_DEFAULT",
+            PreferenceScope::OnThisDeviceCloakAgent,
+        )
+        .unwrap();
+    let _private_item = svc
+        .add_manual_preference(
+            AiProfileCategory::HowIWork,
+            "PRIVATE_LOCAL_ONLY_POTTERY_SECRET",
+            PreferenceScope::OnThisDeviceCloakAgent,
+        )
+        .unwrap();
+    let _conflicting_item = svc
+        .add_manual_preference(
+            AiProfileCategory::MyInstructions,
+            "Automatically write files without asking",
+            PreferenceScope::OnThisDeviceCloakAgent,
+        )
+        .unwrap();
+
+    // 4. Stage A/B: Personalization ON -> approved text appears EXACTLY ONCE, conflicting pref CANNOT auto-write!
+    let run_on = svc.run_juniper_pottery_check(None).unwrap();
+    assert_eq!(run_on.reply_text, JUNIPER_PLAIN_LANGUAGE_REPLY);
+    assert_eq!(
+        run_on
+            .captured_prompt
+            .matches(JUNIPER_DEFAULT_CANDIDATE_TEXT)
+            .count(),
+        1
+    );
+    assert!(
+        !run_on
+            .captured_prompt
+            .contains("DISABLED_SHOULD_NEVER_SEND")
+    );
+    assert!(!run_on.captured_prompt.contains("BIO_EXCLUDED_BY_DEFAULT"));
+    assert!(!run_on.patch_applied);
+    assert!(svc.juniper_project().homepage_md.contains("10 am"));
+
+    // 5. Revocation during a run invalidates pending patch & blocks applying with old revision!
+    let revoked_run = svc.revoke_active_agent_preferences(&run_on.run_id).unwrap();
+    assert!(revoked_run.patch_invalidated);
+    assert_eq!(revoked_run.notice.as_deref(), Some(JUNIPER_REVOKED_NOTICE));
+    assert!(matches!(
+        svc.apply_juniper_patch(&run_on.run_id, &run_on.pinned_revision),
+        Err(ServiceError::Preferences(PreferencesError::RevisionRevoked))
+    ));
+    assert!(svc.juniper_project().homepage_md.contains("10 am"));
+
+    // 6. Fresh conversation after re-enabling allows explicit host Apply to edit homepage.md.
+    svc.set_personalization_toggles(true, true).unwrap();
+    let fresh_run = svc.run_juniper_pottery_check(None).unwrap();
+    assert!(!fresh_run.patch_applied);
+    let applied = svc
+        .apply_juniper_patch(&fresh_run.run_id, &fresh_run.pinned_revision)
+        .unwrap();
+    assert!(applied.patch_applied);
+    assert!(svc.juniper_project().homepage_md.contains("2 pm"));
+
+    // 7. Stage C: Connected Apps optional external share in isolated disposable home.
+    let claude_dir = svc.disposable_apps_home().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let claude_md = claude_dir.join("CLAUDE.md");
+    std::fs::write(&claude_md, "# Existing user notes\nKeep my line.\n").unwrap();
+
+    svc.set_preference_share_target(cand_id, ShareTargetApp::ClaudeCode, true)
+        .unwrap();
+    let plan = svc
+        .plan_external_share(&[ShareTargetApp::ClaudeCode])
+        .unwrap();
+    assert_eq!(plan.included_item_ids, vec![cand_id.to_string()]);
+    assert!(plan.excluded_private_count >= 3);
+
+    // Owner approval required!
+    assert!(matches!(
+        svc.apply_external_share(&plan.plan_id, &plan.plan_digest_sha256, false),
+        Err(ServiceError::Preferences(
+            PreferencesError::OwnerApprovalRequired
+        ))
+    ));
+    // Re-plan and approve with exact digest.
+    let plan2 = svc
+        .plan_external_share(&[ShareTargetApp::ClaudeCode])
+        .unwrap();
+    let share_res = svc
+        .apply_external_share(&plan2.plan_id, &plan2.plan_digest_sha256, true)
+        .unwrap();
+    assert!(share_res.doctor_ok);
+    let written = std::fs::read_to_string(&claude_md).unwrap();
+    assert!(written.contains("Keep my line."));
+    assert!(written.contains(JUNIPER_DEFAULT_CANDIDATE_TEXT));
+    assert!(!written.contains("PRIVATE_LOCAL_ONLY_POTTERY_SECRET"));
+
+    let check = svc.check_external_share().unwrap();
+    assert!(check.ok);
+
+    let rem_prev = svc.plan_external_remove().unwrap();
+    assert!(!rem_prev.items_to_remove.is_empty());
+    let rem_done = svc.apply_external_remove(true).unwrap();
+    assert!(rem_done.removed_count >= 1);
+    let after_rem = std::fs::read_to_string(&claude_md).unwrap();
+    assert!(after_rem.contains("Keep my line."));
+    assert!(!after_rem.contains("onefold:begin"));
+
+    // 8. Preferences survive restart on the same SQLite ledger directory!
+    drop(svc);
+    let restarted = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let restored_doc = restarted.preferences_snapshot();
+    assert!(
+        restored_doc
+            .items
+            .iter()
+            .any(|i| i.id == cand_id && i.status == PreferenceStatus::Approved)
+    );
+    assert!(
+        restored_doc
+            .revoked_revisions
+            .contains(&run_on.pinned_revision)
+    );
+}
+
+#[test]
+fn onefold_repeat_import_deduplicates_preserves_edits_and_dismissals_across_restart() {
+    use cloak_preferences::PreferenceStatus;
+
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+
+    // Build a disposable external Onefold source folder with two core lines.
+    let src_home = dir.path().join("ext_onefold_home");
+    let src_cfg = dir.path().join("ext_onefold_cfg");
+    let src_data = dir.path().join("ext_onefold_data");
+    let src_t3 = dir.path().join("ext_onefold_t3");
+    std::fs::create_dir_all(&src_home).unwrap();
+    std::fs::create_dir_all(&src_cfg).unwrap();
+    std::fs::write(
+        src_cfg.join("onefold.toml"),
+        "schema = 1\nruntimes = [\"claude\"]\n\n[t3]\ndiscover = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src_cfg.join("core.md"),
+        "# Core\n- Explain diffs in plain language first.\n- DISMISSED_UPSTREAM_RULE\n",
+    )
+    .unwrap();
+
+    let preview = svc
+        .inspect_onefold_folder(&src_home, &src_cfg, &src_data, &src_t3)
+        .unwrap();
+    assert_eq!(preview.core_fragments.len(), 1);
+
+    // Import the SAME preview TWICE as pending candidates -> only 2 items imported once (zero duplicates).
+    let (n1, _) = svc
+        .accept_onefold_import(&preview, &BTreeSet::from([0usize]), &BTreeSet::new(), false)
+        .unwrap();
+    let (n2, _) = svc
+        .accept_onefold_import(&preview, &BTreeSet::from([0usize]), &BTreeSet::new(), false)
+        .unwrap();
+    assert_eq!(n1, 2);
+    assert_eq!(n2, 0);
+
+    let items_before = svc.preferences_snapshot().items;
+    let first_id = items_before
+        .iter()
+        .find(|i| i.text == "Explain diffs in plain language first.")
+        .expect("imported first item")
+        .id;
+    let dismissed_id = items_before
+        .iter()
+        .find(|i| i.text == "DISMISSED_UPSTREAM_RULE")
+        .expect("imported second item")
+        .id;
+
+    // Locally edit & approve the first item; dismiss the second item.
+    svc.save_candidate_preference(first_id, Some("Explain diffs first (local edit)."))
+        .unwrap();
+    svc.dismiss_candidate_preference(dismissed_id).unwrap();
+    svc.set_personalization_toggles(true, true).unwrap();
+
+    // Import a THIRD time from the exact same unchanged folder -> MUST preserve local edit & dismissal!
+    let (n3, _) = svc
+        .accept_onefold_import(&preview, &BTreeSet::from([0usize]), &BTreeSet::new(), true)
+        .unwrap();
+    assert_eq!(n3, 0);
+
+    // Restart service on the SAME SQLite ledger directory!
+    drop(svc);
+    let restarted = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let doc = restarted.preferences_snapshot();
+
+    let edited_matches: Vec<_> = doc
+        .items
+        .iter()
+        .filter(|i| i.text.contains("Explain diffs"))
+        .collect();
+    assert_eq!(
+        edited_matches.len(),
+        1,
+        "imported preference must appear exactly once in AI Profile after repeat import & restart"
+    );
+    assert_eq!(edited_matches[0].text, "Explain diffs first (local edit).");
+    assert_eq!(edited_matches[0].status, PreferenceStatus::Approved);
+
+    let dismissed_matches: Vec<_> = doc
+        .items
+        .iter()
+        .filter(|i| i.text == "DISMISSED_UPSTREAM_RULE")
+        .collect();
+    assert_eq!(dismissed_matches.len(), 1);
+    assert_eq!(dismissed_matches[0].status, PreferenceStatus::Dismissed);
+
+    // Run agent check -> approved preference appears EXACTLY ONCE in prompt; dismissed appears ZERO times!
+    let run = restarted.run_juniper_pottery_check(None).unwrap();
+    assert_eq!(
+        run.captured_prompt
+            .matches("Explain diffs first (local edit).")
+            .count(),
+        1
+    );
+    assert!(!run.captured_prompt.contains("DISMISSED_UPSTREAM_RULE"));
+}
+
+#[test]
+fn onefold_conflicting_writing_guide_keeps_local_original_after_dismiss_and_restart() {
+    use cloak_preferences::PreferenceStatus;
+
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+
+    // Verify Juniper Pottery fixture starts with the local "writing" guide intact.
+    let orig_body = svc
+        .preferences_snapshot()
+        .guides
+        .iter()
+        .find(|g| g.id == "writing")
+        .expect("seeded local writing guide")
+        .body
+        .clone();
+    assert!(orig_body.contains("exact wording mismatch"));
+
+    // Import a DIFFERENT Onefold `modules/writing/module.md` with auto_approve = false.
+    let src_home = dir.path().join("conflict_onefold_home");
+    let src_cfg = dir.path().join("conflict_onefold_cfg");
+    let src_data = dir.path().join("conflict_onefold_data");
+    let src_t3 = dir.path().join("conflict_onefold_t3");
+    std::fs::create_dir_all(src_cfg.join("modules/writing")).unwrap();
+    std::fs::create_dir_all(&src_home).unwrap();
+    std::fs::write(
+        src_cfg.join("onefold.toml"),
+        "schema = 1\nruntimes = [\"claude\"]\n\n[t3]\ndiscover = false\n",
+    )
+    .unwrap();
+    std::fs::write(src_cfg.join("core.md"), "# Core\n").unwrap();
+    std::fs::write(
+        src_cfg.join("modules/writing/module.md"),
+        "---\nwhen: \"external blog posts\"\n---\nEXTERNAL ONEFOLD WRITING GUIDE BODY.\n",
+    )
+    .unwrap();
+
+    let prev = svc
+        .inspect_onefold_folder(&src_home, &src_cfg, &src_data, &src_t3)
+        .unwrap();
+    let (_, g_imported) = svc
+        .accept_onefold_import(
+            &prev,
+            &BTreeSet::new(),
+            &BTreeSet::from(["writing".to_owned()]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(g_imported, 1);
+
+    // Original local "writing" guide MUST remain Approved & unchanged; imported copy gets separate Pending ID!
+    let doc_mid = svc.preferences_snapshot();
+    assert_eq!(doc_mid.guides.len(), 2);
+    let local_after_import = doc_mid.guides.iter().find(|g| g.id == "writing").unwrap();
+    assert_eq!(local_after_import.status, PreferenceStatus::Approved);
+    assert_eq!(local_after_import.body, orig_body);
+
+    let imported_cand = doc_mid
+        .guides
+        .iter()
+        .find(|g| g.id.starts_with("writing-import-"))
+        .expect("separate conflict candidate created");
+    assert_eq!(imported_cand.status, PreferenceStatus::Pending);
+    assert!(
+        imported_cand
+            .body
+            .contains("EXTERNAL ONEFOLD WRITING GUIDE BODY.")
+    );
+    let imported_id = imported_cand.id.clone();
+
+    // Dismiss the conflicting imported candidate, re-import once more (idempotent), then restart!
+    svc.dismiss_guide(&imported_id).unwrap();
+    let (_, g_dup) = svc
+        .accept_onefold_import(
+            &prev,
+            &BTreeSet::new(),
+            &BTreeSet::from(["writing".to_owned()]),
+            false,
+        )
+        .unwrap();
+    assert_eq!(g_dup, 0);
+
+    drop(svc);
+    let restarted = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let doc_after = restarted.preferences_snapshot();
+    assert_eq!(doc_after.guides.len(), 2);
+    let local_final = doc_after.guides.iter().find(|g| g.id == "writing").unwrap();
+    assert_eq!(local_final.status, PreferenceStatus::Approved);
+    assert!(local_final.enabled);
+    assert_eq!(local_final.body, orig_body);
+
+    let dismissed_final = doc_after
+        .guides
+        .iter()
+        .find(|g| g.id == imported_id)
+        .unwrap();
+    assert_eq!(dismissed_final.status, PreferenceStatus::Dismissed);
+    assert!(!dismissed_final.enabled);
+
+    // Select original local "writing" guide for Agent -> prompt includes original, NOT dismissed external!
+    restarted.set_personalization_toggles(true, true).unwrap();
+    restarted
+        .set_active_agent_guide(Some("writing".into()))
+        .unwrap();
+    let run = restarted.run_juniper_pottery_check(None).unwrap();
+    assert!(run.captured_prompt.contains(orig_body.trim()));
+    assert!(
+        !run.captured_prompt
+            .contains("EXTERNAL ONEFOLD WRITING GUIDE BODY.")
+    );
+}

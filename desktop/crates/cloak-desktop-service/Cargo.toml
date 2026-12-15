@@ -15,6 +15,7 @@ fixture-pilot = []
 [dependencies]
 chrono.workspace = true
 cloak-core.workspace = true
+cloak-preferences.workspace = true
 hex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

@@ -2,7 +2,11 @@
 //! and `(proposal_id, revision, service_generation)`-keyed `ReviewSession`.
 
 use cloak_core::security_profile::SecurityProfile;
-use cloak_desktop_service::{ChatReplayState, ServiceSnapshot};
+use cloak_desktop_service::{ChatReplayState, JuniperAgentRun, ServiceSnapshot};
+use cloak_preferences::{
+    PreferencesDocument, PreferencesPreview, RemovePlanPreview, ShareApplyResult, ShareCheckReport,
+    SharePlanPreview,
+};
 use std::collections::BTreeSet;
 use wallet_clear_sign_core::{
     DecimalParseError, DisplayLocale, InboxProposalRef, OwnerReviewProjection, Position, U256,
@@ -278,6 +282,39 @@ pub struct ChatStore {
 impl ChatStore {
     pub fn new(replay: ChatReplayState) -> Self {
         Self { replay }
+    }
+}
+
+/// Domain store for AI Profile preferences, Juniper Pottery agent check runs,
+/// and optional Connected Apps Onefold sharing state.
+#[derive(Debug, Clone)]
+pub struct PreferencesStore {
+    pub doc: PreferencesDocument,
+    pub agent_preview: Option<PreferencesPreview>,
+    pub last_juniper_run: Option<JuniperAgentRun>,
+    pub show_preferences_used_details: bool,
+    pub show_advanced_onefold: bool,
+    pub pending_share_preview: Option<SharePlanPreview>,
+    pub last_share_result: Option<ShareApplyResult>,
+    pub last_share_check: Option<ShareCheckReport>,
+    pub last_remove_preview: Option<RemovePlanPreview>,
+    pub status_notice: Option<String>,
+}
+
+impl PreferencesStore {
+    pub fn new(doc: PreferencesDocument, agent_preview: Option<PreferencesPreview>) -> Self {
+        Self {
+            doc,
+            agent_preview,
+            last_juniper_run: None,
+            show_preferences_used_details: false,
+            show_advanced_onefold: false,
+            pending_share_preview: None,
+            last_share_result: None,
+            last_share_check: None,
+            last_remove_preview: None,
+            status_notice: None,
+        }
     }
 }
 

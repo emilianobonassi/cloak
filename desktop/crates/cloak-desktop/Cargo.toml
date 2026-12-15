@@ -17,11 +17,13 @@ anyhow.workspace = true
 chrono.workspace = true
 cloak-core.workspace = true
 cloak-desktop-service = { path = "../cloak-desktop-service" }
+cloak-preferences.workspace = true
 gpui-kit = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
 tempfile.workspace = true
+uuid.workspace = true
 wallet-clear-sign-core.workspace = true
 
 [dev-dependencies]

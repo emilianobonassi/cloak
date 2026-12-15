@@ -10,11 +10,16 @@
 #[cfg(any(test, feature = "fixture-pilot"))]
 pub mod fake_worker;
 pub mod ledger;
+pub mod preferences;
 pub mod service;
 
 #[cfg(any(test, feature = "fixture-pilot"))]
 pub use fake_worker::{FakeCustodyWorker, WorkerDispatchBehavior, WorkerPrepBehavior};
 pub use ledger::{AttemptRecord, HostLedger, LedgerError, ProposalRecord, ServiceMeta};
+pub use preferences::{
+    JUNIPER_DEFAULT_CANDIDATE_TEXT, JUNIPER_DEFAULT_REPLY, JUNIPER_PLAIN_LANGUAGE_REPLY,
+    JUNIPER_REVOKED_NOTICE, JuniperAgentRun, JuniperProjectFixture,
+};
 pub use service::{
     ChatMessage, ChatReplayState, DesktopService, DispatchFaultInjector, EventSubscriber,
     HostInterruptionPoint, LifecycleEvent, PresenceEvidence, ProverLeaseHandle, ServiceError,
