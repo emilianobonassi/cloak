@@ -672,7 +672,7 @@ pub fn scan_machine() -> PqcAuditReport {
             not_in_use.push(format!("{} ({} not found)", r.technology, r.bin));
         }
     }
-    let mac_cfgs: Vec<(PathBuf, &str)> = if cfg!(target_os = "macos") {
+    let extra_cfgs: Vec<(PathBuf, &str)> = if cfg!(target_os = "macos") {
         vec![
             (
                 PathBuf::from("/private/etc/ssh/ssh_config"),
@@ -683,16 +683,16 @@ pub fn scan_machine() -> PqcAuditReport {
                 "/etc/ssh/crypto/apple.conf",
             ),
         ]
+    } else if cfg!(unix) {
+        vec![(PathBuf::from("/etc/ssh/ssh_config"), "/etc/ssh/ssh_config")]
     } else {
         Vec::new()
     };
     let ssh_cfgs: Vec<(PathBuf, &str)> = crate::storage::user_home_dir()
         .map(|h| (h.join(".ssh").join("config"), "~/.ssh/config"))
         .into_iter()
-        .chain(mac_cfgs)
+        .chain(extra_cfgs)
         .collect();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    ssh_cfgs.push((PathBuf::from("/etc/ssh/ssh_config"), "/etc/ssh/ssh_config"));
     for (p, label) in ssh_cfgs {
         if let BoundedRead::Bytes(bytes) = read_regular_bounded(&p, 64 * 1024) {
             let lns: Vec<String> = String::from_utf8_lossy(&bytes)
