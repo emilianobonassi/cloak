@@ -54,4 +54,129 @@ struct FeedbackSubmitterTests {
         let svg = FeedbackSubmissionRequest(kind: .bugReport, message: "svg", appVersion: "0.9.0", attachments: [FeedbackAttachmentPayload(filename: "evil.svg", data: Data("<svg onload=\"alert(1)\"/>".utf8))])
         #expect(throws: FeedbackSubmitError.invalidImage(name: "evil.svg")) { _ = try FeedbackSubmitter.buildRequest(svg, securityProfile: .privateCloud) }
     }
+
+    @Test func blocksStatusPollingInLocalOnlyAndAnonProfiles() throws {
+        let items = [FeedbackStatusQueryItem(id: "fb_0123456789abcdef", token: "tok_secret_value_1234567890")]
+        #expect(throws: FeedbackSubmitError.blockedByLocalOnlyProfile) {
+            _ = try FeedbackSubmitter.buildStatusRequest(items, securityProfile: .localOnly)
+        }
+        #expect(throws: FeedbackSubmitError.blockedByLocalOnlyProfile) {
+            _ = try FeedbackSubmitter.buildStatusRequest(items, securityProfile: .anonCloud)
+        }
+        let req = try FeedbackSubmitter.buildStatusRequest(
+            items,
+            securityProfile: .privateCloud,
+            appVersion: "0.11.1",
+            endpoint: FeedbackSubmitter.productionEndpoint
+        )
+        #expect(req.httpMethod == "POST")
+        #expect(req.url?.absoluteString == "https://sentinel.regents.sh/api/feedback/status")
+        let body = String(decoding: try #require(req.httpBody), as: UTF8.self)
+        #expect(body.contains("fb_0123456789abcdef"))
+    }
+
+    @Test func ledgerHidesNotificationsInLocalModeAndValidatesPatchbayURL() {
+        let receipt = FeedbackSubmissionReceipt(
+            ok: true,
+            id: "fb_abcdef0123456789",
+            statusToken: "opaque-token-1234567890abcdef",
+            riskLevel: "clean",
+            attachmentCount: 0,
+            secretsRedacted: false,
+            message: "Feedback received."
+        )
+        var records = FeedbackAckLedger.recordSubmission(
+            records: [],
+            receipt: receipt,
+            kind: .bugReport,
+            preview: "Sidebar clips on narrow screens"
+        )
+        #expect(FeedbackAckLedger.queryItems(from: records, securityProfile: .localOnly).isEmpty)
+        #expect(FeedbackAckLedger.queryItems(from: records, securityProfile: .privateCloud).count == 1)
+
+        let update = FeedbackStatusUpdate(
+            id: receipt.id,
+            acknowledged: true,
+            acknowledgedAt: "2026-12-15T05:20:00Z",
+            acknowledgmentNote: "Fixed in next build!",
+            patchbayThreadURL: "https://regents.sh/patchbay/cloak/threads/123"
+        )
+        records = FeedbackAckLedger.apply(updates: [update], to: records)
+
+        #expect(FeedbackAckLedger.visibleNotifications(in: records, securityProfile: .localOnly).isEmpty)
+        #expect(FeedbackAckLedger.visibleNotifications(in: records, securityProfile: .anonCloud).isEmpty)
+        let visible = FeedbackAckLedger.visibleNotifications(in: records, securityProfile: .privateCloud)
+        #expect(visible.count == 1)
+        #expect(visible.first?.acknowledgmentNote == "Fixed in next build!")
+        #expect(visible.first?.validatedPatchbayURL?.absoluteString == "https://regents.sh/patchbay/cloak/threads/123")
+
+        let hostileURL = FeedbackStatusUpdate.validatePatchbayURL("https://evil.example/patchbay/cloak")
+        #expect(hostileURL == nil)
+
+        records = FeedbackAckLedger.dismiss(id: receipt.id, in: records)
+        #expect(FeedbackAckLedger.visibleNotifications(in: records, securityProfile: .privateCloud).isEmpty)
+        #expect(FeedbackAckLedger.queryItems(from: records, securityProfile: .privateCloud).isEmpty)
+
+        let clearedNote = FeedbackStatusUpdate(
+            id: receipt.id,
+            acknowledged: true,
+            acknowledgedAt: "2026-12-15T05:25:00.250Z",
+            acknowledgmentNote: "   ",
+            patchbayThreadURL: nil
+        )
+        records = FeedbackAckLedger.apply(updates: [clearedNote], to: records)
+        #expect(records.first?.acknowledgmentNote == nil)
+        #expect(records.first?.dismissedAt != nil)
+        #expect(records.first?.validatedPatchbayURL?.absoluteString == "https://regents.sh/patchbay/cloak/threads/123")
+    }
+
+    @Test func ledgerSkipsMissingTokensNormalizesPreviewAndCapsStatusBatch() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let noToken = FeedbackSubmissionReceipt(
+            ok: true,
+            id: "fb_notoken",
+            statusToken: nil,
+            riskLevel: "clean",
+            attachmentCount: 0,
+            secretsRedacted: false,
+            message: "ok"
+        )
+        #expect(FeedbackAckLedger.recordSubmission(records: [], receipt: noToken, kind: .feedback, preview: "Hi", now: now).isEmpty)
+
+        var records: [FeedbackAckRecord] = []
+        for idx in 0..<25 {
+            let r = FeedbackSubmissionReceipt(
+                ok: true,
+                id: "fb_\(idx)",
+                statusToken: "tok-\(idx)-1234567890",
+                riskLevel: "clean",
+                attachmentCount: 0,
+                secretsRedacted: false,
+                message: "ok"
+            )
+            records = FeedbackAckLedger.recordSubmission(
+                records: records,
+                receipt: r,
+                kind: .feedback,
+                preview: "  line1\n\tline2  ",
+                now: now.addingTimeInterval(TimeInterval(idx))
+            )
+        }
+        #expect(records.count == FeedbackAckLedger.maxStoredRecords)
+        #expect(records.first?.preview == "line1 line2")
+
+        let stale = now.addingTimeInterval(FeedbackAckLedger.retentionSeconds + 60)
+        #expect(FeedbackAckLedger.queryItems(from: records, securityProfile: .privateCloud, now: stale).isEmpty)
+
+        let many = (0..<25).map { FeedbackStatusQueryItem(id: "fb_\($0)", token: "tok-\($0)-1234567890") }
+        let req = try FeedbackSubmitter.buildStatusRequest(
+            many,
+            securityProfile: .privateCloud,
+            appVersion: "0.11.6",
+            endpoint: FeedbackSubmitter.productionEndpoint
+        )
+        let decoded = try JSONSerialization.jsonObject(with: try #require(req.httpBody)) as? [String: Any]
+        let items = try #require(decoded?["items"] as? [[String: String]])
+        #expect(items.count == FeedbackSubmitter.maxStatusQueryItems)
+    }
 }

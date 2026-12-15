@@ -22,9 +22,96 @@ public struct FeedbackSubmissionRequest: Sendable {
 }
 
 public struct FeedbackSubmissionReceipt: Sendable, Decodable, Equatable {
-    public let ok: Bool, id: String, riskLevel: String, attachmentCount: Int, secretsRedacted: Bool, message: String
+    public let ok: Bool
+    public let id: String
+    public let statusToken: String?
+    public let riskLevel: String
+    public let attachmentCount: Int
+    public let secretsRedacted: Bool
+    public let message: String
+
+    public init(
+        ok: Bool,
+        id: String,
+        statusToken: String? = nil,
+        riskLevel: String,
+        attachmentCount: Int,
+        secretsRedacted: Bool,
+        message: String
+    ) {
+        self.ok = ok
+        self.id = id
+        self.statusToken = statusToken
+        self.riskLevel = riskLevel
+        self.attachmentCount = attachmentCount
+        self.secretsRedacted = secretsRedacted
+        self.message = message
+    }
+
     enum CodingKeys: String, CodingKey {
-        case ok, id, message, riskLevel = "risk_level", attachmentCount = "attachment_count", secretsRedacted = "secrets_redacted"
+        case ok
+        case id
+        case statusToken = "status_token"
+        case message
+        case riskLevel = "risk_level"
+        case attachmentCount = "attachment_count"
+        case secretsRedacted = "secrets_redacted"
+    }
+}
+
+public struct FeedbackStatusQueryItem: Sendable, Codable, Equatable {
+    public let id: String
+    public let token: String
+
+    public init(id: String, token: String) {
+        self.id = id
+        self.token = token
+    }
+}
+
+public struct FeedbackStatusUpdate: Sendable, Decodable, Equatable {
+    public let id: String
+    public let acknowledged: Bool
+    public let acknowledgedAt: String?
+    public let acknowledgmentNote: String?
+    public let patchbayThreadURL: String?
+
+    public init(
+        id: String,
+        acknowledged: Bool,
+        acknowledgedAt: String? = nil,
+        acknowledgmentNote: String? = nil,
+        patchbayThreadURL: String? = nil
+    ) {
+        self.id = id
+        self.acknowledged = acknowledged
+        self.acknowledgedAt = acknowledgedAt
+        self.acknowledgmentNote = acknowledgmentNote
+        self.patchbayThreadURL = patchbayThreadURL
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case acknowledged
+        case acknowledgedAt = "acknowledged_at"
+        case acknowledgmentNote = "acknowledgment_note"
+        case patchbayThreadURL = "patchbay_thread_url"
+    }
+
+    public var validatedPatchbayURL: URL? {
+        Self.validatePatchbayURL(patchbayThreadURL)
+    }
+
+    public static func validatePatchbayURL(_ raw: String?) -> URL? {
+        guard let raw,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              url.host?.lowercased() == "regents.sh",
+              url.path.hasPrefix("/patchbay/")
+        else {
+            return nil
+        }
+        return url
     }
 }
 
@@ -57,6 +144,12 @@ public enum FeedbackSubmitter {
     public static let productionEndpoint = URL(string: "https://sentinel.regents.sh/api/feedback")!
     public static let maxDirectImages = 4, maxSingleImageBytes = 4 * 1024 * 1024
     public static let maxTotalImageBytes = 10 * 1024 * 1024, maxMessageCharacters = 8_000, maxImageEdgePixels = 4_096
+    public static let maxStatusQueryItems = 20
+    public static let maxStatusResponseBytes = 64 * 1024
+
+    public static func statusEndpoint(from endpoint: URL = resolvedEndpoint()) -> URL {
+        endpoint.appendingPathComponent("status", isDirectory: false)
+    }
 
     public static func resolvedEndpoint(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         #if DEBUG
@@ -146,6 +239,89 @@ public enum FeedbackSubmitter {
         struct ErrEnv: Decodable { struct Inner: Decodable { let message: String? }; let error: Inner? }
         let msg = (try? JSONDecoder().decode(ErrEnv.self, from: data).error?.message) ?? "Sentinel returned HTTP \(http.statusCode)."
         throw .serverRejected(status: http.statusCode, message: msg)
+    }
+
+    public static func buildStatusRequest(
+        _ items: [FeedbackStatusQueryItem],
+        securityProfile: SecurityProfile,
+        appVersion: String = "0.0.0",
+        endpoint: URL = resolvedEndpoint()
+    ) throws(FeedbackSubmitError) -> URLRequest {
+        if securityProfile != .privateCloud {
+            throw .blockedByLocalOnlyProfile
+        }
+        let filtered = Array(
+            items.filter { !$0.id.isEmpty && !$0.token.isEmpty }.prefix(maxStatusQueryItems)
+        )
+        if filtered.isEmpty {
+            throw .emptySubmission
+        }
+        struct Body: Encodable {
+            let items: [FeedbackStatusQueryItem]
+        }
+        let encoded: Data
+        do {
+            encoded = try JSONEncoder().encode(Body(items: filtered))
+        } catch {
+            throw .networkError("Could not encode feedback status request.")
+        }
+        var req = URLRequest(url: statusEndpoint(from: endpoint))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.httpBody = encoded
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("RegentsCloak/\(appVersion) (macOS)", forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
+    public static func checkStatuses(
+        _ items: [FeedbackStatusQueryItem],
+        securityProfile: SecurityProfile,
+        appVersion: String = "0.0.0",
+        endpoint: URL = resolvedEndpoint()
+    ) async throws(FeedbackSubmitError) -> [FeedbackStatusUpdate] {
+        if securityProfile != .privateCloud {
+            throw .blockedByLocalOnlyProfile
+        }
+        let filtered = Array(
+            items.filter { !$0.id.isEmpty && !$0.token.isEmpty }.prefix(maxStatusQueryItems)
+        )
+        if filtered.isEmpty {
+            return []
+        }
+        let request = try buildStatusRequest(
+            filtered,
+            securityProfile: securityProfile,
+            appVersion: appVersion,
+            endpoint: endpoint
+        )
+        let session = URLSession.cloakEphemeralNoRedirect(requestTimeout: 15, resourceTimeout: 20) {
+            $0.httpCookieAcceptPolicy = .never
+        }
+        defer { session.finishTasksAndInvalidate() }
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            (data, http) = try await session.cloakBoundedData(for: request, maxBytes: maxStatusResponseBytes)
+        } catch {
+            throw .networkError(error.localizedDescription)
+        }
+        if (200..<300).contains(http.statusCode) {
+            struct Envelope: Decodable {
+                let statuses: [FeedbackStatusUpdate]
+            }
+            do {
+                return try JSONDecoder().decode(Envelope.self, from: data).statuses
+            } catch {
+                throw .serverRejected(status: http.statusCode, message: "Invalid status response from Sentinel.")
+            }
+        }
+        if http.statusCode == 429 {
+            throw .rateLimited(retryAfterSeconds: http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init))
+        }
+        throw .serverRejected(status: http.statusCode, message: "Sentinel returned HTTP \(http.statusCode).")
     }
 
     private static func encodeImage(_ image: CGImage, type: CFString, quality: Double?) -> Data? {
