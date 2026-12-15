@@ -1,6 +1,6 @@
 //! Cloak Secrets & SSH Broker Tauri host controller for Windows & Linux.
 //! Built on `nearai/op-broker` (MIT License): https://github.com/nearai/op-broker.
-use std::{fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
+use std::{fs, path::{Path, PathBuf}, process::Stdio, sync::{Arc, Mutex, OnceLock, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use cloak_core::{secrets_broker::{self, AGENT_INSTRUCTIONS_SNIPPET, GIT_SSH_SIGN_SCRIPT, OP_REMOTE_SCRIPT, SecretsBroker, SecretsBrokerPolicy}, storage::write_owner_only_atomically};
 use serde::{Deserialize, Serialize};
@@ -23,8 +23,10 @@ pub struct SecretsBrokerManager {
     remote_host: Mutex<String>,
     // Only the current attempt has a receiver. Replacing or dropping it cancels the old task.
     tunnel: Mutex<Option<watch::Receiver<TunnelStateDto>>>,
+    // Monotonic generation ID preventing exiting old tunnel tasks from clobbering a restarted tunnel's job.
+    tunnel_job_gen: Arc<AtomicU64>,
     // Tracks the active ssh child PID so quit/stop/crash never orphans reverse tunnels on Windows or Linux.
-    tunnel_job: Arc<Mutex<Option<cloak_core::ProcessJobObject>>>,
+    tunnel_job: Arc<Mutex<Option<(u64, cloak_core::ProcessJobObject)>>>,
 }
 impl SecretsBrokerManager {
     pub fn new(data_dir: &Path, home_dir: &Path) -> Self {
@@ -37,7 +39,7 @@ impl SecretsBrokerManager {
         });
         let state_path = data_dir.join("secrets-broker.json");
         let saved = platform_io::read_json::<Value>(&state_path).and_then(|v| v.get("remoteHost").and_then(Value::as_str).map(String::from)).unwrap_or_default();
-        Self { broker: Arc::new(SecretsBroker::new(home_dir, approver, None)), home_dir: home_dir.into(), state_path, app_handle, remote_host: Mutex::new(saved), tunnel: Mutex::new(None), tunnel_job: Arc::new(Mutex::new(None)) }
+        Self { broker: Arc::new(SecretsBroker::new(home_dir, approver, None)), home_dir: home_dir.into(), state_path, app_handle, remote_host: Mutex::new(saved), tunnel: Mutex::new(None), tunnel_job_gen: Arc::new(AtomicU64::new(0)), tunnel_job: Arc::new(Mutex::new(None)) }
     }
     pub fn attach_app_handle(&self, app: AppHandle) { let _ = self.app_handle.set(app); }
     fn remote_host(&self) -> String { self.remote_host.lock().map(|g| g.clone()).unwrap_or_default() }
@@ -48,8 +50,9 @@ impl SecretsBrokerManager {
     pub fn on_profile_changed(&self, allows_cloud: bool) { if !allows_cloud { self.stop_tunnel(); self.broker.revoke_all_approvals(); } }
     pub fn shutdown(&self) { self.stop_tunnel(); self.broker.stop(); }
     pub fn stop_tunnel(&self) {
+        self.tunnel_job_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut tunnel) = self.tunnel.lock() { *tunnel = None; }
-        if let Ok(mut job) = self.tunnel_job.lock() && let Some(j) = job.take() { j.terminate_all(); }
+        if let Ok(mut job) = self.tunnel_job.lock() && let Some((_, j)) = job.take() { j.terminate_all(); }
     }
     fn local_bin_dir(&self) -> PathBuf { self.home_dir.join(".local").join("bin") }
     fn local_cli_installed(&self) -> bool { let b = self.local_bin_dir(); if cfg!(windows) { b.join("op-remote.cmd").is_file() && b.join("git-ssh-sign.cmd").is_file() } else { b.join("op-remote").is_file() && b.join("git-ssh-sign").is_file() } }
@@ -100,7 +103,8 @@ impl SecretsBrokerManager {
         let (tx, rx) = watch::channel(TunnelStateDto { state: "connecting".into(), host: Some(host.clone()), id: None, detail: None });
         *self.tunnel.lock().map_err(|_| AppError::Runtime("Tunnel status unavailable.".into()))? = Some(rx);
         let (s_sock, a_sock, up) = (self.broker.secrets_socket_path().to_string_lossy().into_owned(), self.broker.agent_socket_path().to_string_lossy().into_owned(), self.broker.upstream_agent_path.clone());
-        let tunnel_job = Arc::clone(&self.tunnel_job);
+        let my_gen = self.tunnel_job_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tunnel_job, tunnel_job_gen) = (Arc::clone(&self.tunnel_job), Arc::clone(&self.tunnel_job_gen));
         tauri::async_runtime::spawn(async move {
             let (mut backoff, mut rdir) = (5u64, None::<String>);
             while !tx.is_closed() {
@@ -109,15 +113,18 @@ impl SecretsBrokerManager {
                     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
                     let output = match cmd.spawn() {
                         Ok(mut child) => {
-                            attach_tunnel_job(&tunnel_job, child.id());
-                            if tx.is_closed() { let _ = child.kill().await; clear_tunnel_job(&tunnel_job); break; }
+                            if !attach_tunnel_job(&tunnel_job, &tunnel_job_gen, my_gen, child.id()) || tx.is_closed() {
+                                let _ = child.kill().await;
+                                clear_tunnel_job(&tunnel_job, my_gen);
+                                break;
+                            }
                             let mut out_pipe = child.stdout.take();
                             let waited = tokio::select! {
                                 _ = tx.closed() => { let _ = child.kill().await; None }
                                 r = tokio::time::timeout(Duration::from_secs(25), child.wait()) => Some(r),
                             };
                             if matches!(waited, Some(Err(_))) { let _ = child.kill().await; }
-                            clear_tunnel_job(&tunnel_job);
+                            clear_tunnel_job(&tunnel_job, my_gen);
                             match waited {
                                 Some(Ok(Ok(st))) if st.success() => {
                                     let mut buf = Vec::new();
@@ -154,12 +161,15 @@ impl SecretsBrokerManager {
                 let started = Instant::now();
                 match cmd.spawn() {
                     Ok(mut child) => {
-                        attach_tunnel_job(&tunnel_job, child.id());
-                        if tx.is_closed() { let _ = child.kill().await; clear_tunnel_job(&tunnel_job); break; }
+                        if !attach_tunnel_job(&tunnel_job, &tunnel_job_gen, my_gen, child.id()) || tx.is_closed() {
+                            let _ = child.kill().await;
+                            clear_tunnel_job(&tunnel_job, my_gen);
+                            break;
+                        }
                         let mut err_pipe = child.stderr.take();
                         tx.send_replace(TunnelStateDto { state: "running".into(), host: Some(host.clone()), id: Some(id), detail: None });
                         let waited = tokio::select! { st = child.wait() => Some(st), _ = tx.closed() => { let _ = child.kill().await; None } };
-                        clear_tunnel_job(&tunnel_job);
+                        clear_tunnel_job(&tunnel_job, my_gen);
                         let Some(res) = waited else { break }; if tx.is_closed() { break; }
                         backoff = if started.elapsed() > Duration::from_secs(120) { 5 } else { (backoff * 2).min(300) };
                         let mut err_buf = Vec::new(); if let Some(mut p) = err_pipe.take() { let _ = tokio::io::AsyncReadExt::read_to_end(&mut p, &mut err_buf).await; }
@@ -170,23 +180,54 @@ impl SecretsBrokerManager {
                     Err(e) => { tx.send_replace(TunnelStateDto { state: "error".into(), host: Some(host.clone()), id: None, detail: Some(format!("Failed to launch ssh: {e}")) }); break; }
                 }
             }
-            if let Ok(mut g) = tunnel_job.lock() && let Some(j) = g.take() { j.terminate_all(); }
+            terminate_tunnel_job(&tunnel_job, my_gen);
         }); Ok(())
     }
 }
-fn attach_tunnel_job(slot: &Mutex<Option<cloak_core::ProcessJobObject>>, pid: Option<u32>) {
+fn attach_tunnel_job(
+    slot: &Mutex<Option<(u64, cloak_core::ProcessJobObject)>>,
+    active_gen: &AtomicU64,
+    my_gen: u64,
+    pid: Option<u32>,
+) -> bool {
     let job = pid.and_then(|p| cloak_core::ProcessJobObject::attach_pid(p).ok());
-    if let Ok(mut g) = slot.lock() && let Some(prev) = std::mem::replace(&mut *g, job) { prev.terminate_all(); }
+    if let Ok(mut g) = slot.lock() {
+        if active_gen.load(Ordering::SeqCst) != my_gen {
+            if let Some(j) = job { j.terminate_all(); }
+            return false;
+        }
+        if let Some((prev_gen, prev)) = g.take() {
+            if prev_gen <= my_gen {
+                prev.terminate_all();
+            } else {
+                *g = Some((prev_gen, prev));
+                if let Some(j) = job { j.terminate_all(); }
+                return false;
+            }
+        }
+        *g = job.map(|j| (my_gen, j));
+        true
+    } else {
+        if let Some(j) = job { j.terminate_all(); }
+        false
+    }
 }
-fn clear_tunnel_job(slot: &Mutex<Option<cloak_core::ProcessJobObject>>) {
-    if let Ok(mut g) = slot.lock() && let Some(j) = g.take() { j.disarm(); }
+fn clear_tunnel_job(slot: &Mutex<Option<(u64, cloak_core::ProcessJobObject)>>, my_gen: u64) {
+    if let Ok(mut g) = slot.lock() && g.as_ref().is_some_and(|(job_gen, _)| *job_gen == my_gen) && let Some((_, j)) = g.take() {
+        j.disarm();
+    }
+}
+fn terminate_tunnel_job(slot: &Mutex<Option<(u64, cloak_core::ProcessJobObject)>>, my_gen: u64) {
+    if let Ok(mut g) = slot.lock() && g.as_ref().is_some_and(|(job_gen, _)| *job_gen == my_gen) && let Some((_, j)) = g.take() {
+        j.terminate_all();
+    }
 }
 
 fn require_remote_allowed(cfg: &cloak_core::CloakConfig, action: &str) -> Result<(), AppError> {
     if cfg.offline_session_enforced {
         return Err(AppError::SecurityProfileBlocked(format!("{action} is disabled while Offline Session is enabled.")));
     }
-    if !cfg.security_profile().allows_cloud_integrations() {
+    if !cfg.effective_security_profile().allows_cloud_integrations() {
         return Err(AppError::SecurityProfileBlocked(format!("{action} requires Cloud allowed in Settings → General.")));
     }
     Ok(())
@@ -270,4 +311,29 @@ pub async fn secrets_broker_action(action: String, params: Value, app: AppHandle
         .map_err(|e| AppError::Runtime(format!("secrets broker snapshot join error: {e}")))?;
     if let Some(m) = msg { snap["statusMessage"] = json!(m); }
     Ok(snap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tunnel_job_generation_prevents_old_task_from_disarming_or_killing_restarted_tunnel() {
+        let slot: Mutex<Option<(u64, cloak_core::ProcessJobObject)>> = Mutex::new(None);
+        let active_gen = AtomicU64::new(2);
+        let job2 = cloak_core::ProcessJobObject::new_kill_on_close().unwrap();
+        *slot.lock().unwrap() = Some((2, job2));
+
+        // Stale gen 1 cannot clear, terminate, or overwrite gen 2's job object.
+        clear_tunnel_job(&slot, 1);
+        assert_eq!(slot.lock().unwrap().as_ref().map(|(g, _)| *g), Some(2));
+        terminate_tunnel_job(&slot, 1);
+        assert_eq!(slot.lock().unwrap().as_ref().map(|(g, _)| *g), Some(2));
+        assert!(!attach_tunnel_job(&slot, &active_gen, 1, None));
+        assert_eq!(slot.lock().unwrap().as_ref().map(|(g, _)| *g), Some(2));
+
+        // Matching gen 2 clears cleanly.
+        clear_tunnel_job(&slot, 2);
+        assert!(slot.lock().unwrap().is_none());
+    }
 }

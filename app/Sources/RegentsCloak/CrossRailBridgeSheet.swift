@@ -395,7 +395,7 @@ struct CrossRailBridgeSheet: View {
             quoteState = .idle; errorMessage = blocked; return
         }
         do {
-            try await OwnerAuth.authenticateForSigning(reason: "Authenticate to sign and submit your \(params.origin.shortLabel) → \(params.destination.shortLabel) bridge transfer.")
+            try await OwnerAuth.authenticateForSigning(reason: "Authenticate to sign and submit your \(params.origin.shortLabel) → \(params.destination.shortLabel) bridge transfer.", bypassGrace: true)
         } catch {
             quoteState = .idle
             if error != .cancelled { errorMessage = error.localizedDescription }

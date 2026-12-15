@@ -50,7 +50,7 @@ export function CloudProviderPicker({ state, route, chatStarted, switchesHere, t
     if (metaSeq.isCurrent(seq)) setMeta((m) => ({ ...m, balances: balances ?? m.balances, veniceCredit: veniceCredit ?? m.veniceCredit }));
   }, [allowsCloud, isPrivateCloud, state.walletTermsAccepted, credentialsStatus?.hasVeniceKey, metaSeq]);
 
-  useEffect(() => { if (open) void refreshCloudMeta(showCredits); }, [open, showCredits, refreshCloudMeta]);
+  useEffect(() => { if (open) void refreshCloudMeta(showCredits); }, [open, showCredits, state.credentialsLocked, refreshCloudMeta]);
   useDismissOnOutsideOrEscape(open, containerRef, () => setOpen(false));
   const closeThen = (fn: () => void) => () => { setOpen(false); fn(); };
 

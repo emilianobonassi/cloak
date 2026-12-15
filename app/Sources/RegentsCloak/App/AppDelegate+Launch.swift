@@ -326,6 +326,7 @@ extension AppDelegate {
         Task { [unowned self, supervisor] in
             var wasNetworkBlocked = false
             for await (profile, offline) in Observations({ (AppSettings.standard.securityProfile, AppSettings.standard.offlineSessionEnforced) }) {
+                OwnerAuth.invalidateGraceWindow()
                 let effective: SecurityProfile = offline ? .localOnly : profile
                 if !effective.allowsAnyCloud,
                    supervisor.phase == .running || supervisor.phase.state == .preparing || supervisor.phase == .stopping(.restart) {
@@ -353,6 +354,7 @@ extension AppDelegate {
                     Task { await self.madeChat?.arcMode.refresh() }
                 }
                 if !effective.allowsCloudIntegrations {
+                    SecretsBrokerService.ifInitialized?.broker.revokeAllApprovals()
                     SecretsBrokerService.ifInitialized?.stopTunnel()
                 }
                 if let antseed = self.madeAntseedMode { Task { await antseed.enforce(allowsCloud: effective.allowsCloudIntegrations, allowsServing: effective.allowsNetworkServing) } }
@@ -412,6 +414,7 @@ extension AppDelegate {
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self, supervisor] _ in
             MainActor.assumeIsolated {
+                OwnerAuth.invalidateGraceWindow()
                 self?.madeChat?.voice.stopAll()
                 _ = supervisor.send(.sleep)
                 PrivateFundsLifecycle.shared.deactivateAll(reason: .systemSleep) {
@@ -421,6 +424,7 @@ extension AppDelegate {
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
+                OwnerAuth.invalidateGraceWindow()
                 PrivateFundsLifecycle.shared.deactivateAll(reason: .screenSleep) {
                     self?.mainSelection.privateRail = .defaultRail
                 }
@@ -436,6 +440,7 @@ extension AppDelegate {
     }
 
     func applicationDidHide(_ notification: Notification) {
+        OwnerAuth.invalidateGraceWindow()
         PrivateFundsLifecycle.shared.deactivateAll(reason: .windowHidden) {
             self.mainSelection.privateRail = .defaultRail
         }

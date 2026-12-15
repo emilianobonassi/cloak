@@ -160,6 +160,14 @@ function MainShell() {
 
   const onListenerReady = useWindowReady("main", 7, cloakIpc.windowReady);
   useTauriEvent(cloakIpc.onStateChanged, setState, onListenerReady);
+  const prevCredsLockedRef = useRef<boolean | undefined>(undefined);
+  useEffect(() => {
+    const locked = Boolean(state?.credentialsLocked);
+    if (prevCredsLockedRef.current === true && !locked) {
+      void cloakIpc.getProviderCredentialsStatus().then(setCredentialsStatus, () => {});
+    }
+    prevCredsLockedRef.current = locked;
+  }, [state?.credentialsLocked]);
   useTauriEvent(cloakIpc.onAppsChanged, () => { cloakIpc.listConnectedApps().then(setApps, () => {}); cloakIpc.listPermissionGrants().then(setGrants, () => {}); cloakIpc.detectCodingTools().then(setTools, () => {}); }, onListenerReady);
   useTauriEvent(cloakIpc.onActivityChanged, () => { cloakIpc.listRecentActivity().then(setActivity, () => {}); }, onListenerReady);
   useEffect(() => { if (sphere === "apps") void hydrateApps(); else if (sphere === "local") void refreshLocalServers().catch(() => {}); }, [sphere, hydrateApps, refreshLocalServers]);

@@ -155,7 +155,7 @@ final class ArcMode: EVMWalletMode {
         }
         guard networks.isEmpty || checkSpendNetworks(networks) else { return nil }
         if let authReason {
-            do { try await OwnerAuth.authenticateForSigning(reason: authReason) }
+            do { try await OwnerAuth.authenticateForSigning(reason: authReason, bypassGrace: true) }
             catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return nil }
             guard canUseNetwork, activeAction == nil, (!requireAddress || presence.address != nil) else { return nil }
             if requireCleanJournal, journalCorruption != nil {

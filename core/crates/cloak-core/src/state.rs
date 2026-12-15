@@ -634,6 +634,16 @@ impl CloakConfig {
         self.firewall_snapshot.security_profile
     }
 
+    /// Returns the runtime-enforced security profile, coercing to `LocalOnly` whenever
+    /// an Offline Session is active so network gates can never drift from offline mode.
+    pub fn effective_security_profile(&self) -> SecurityProfile {
+        if self.offline_session_enforced {
+            SecurityProfile::LocalOnly
+        } else {
+            self.security_profile()
+        }
+    }
+
     pub fn set_security_profile(&mut self, profile: SecurityProfile) {
         self.firewall_snapshot.security_profile = profile;
         if profile == SecurityProfile::AnonCloud {
@@ -791,5 +801,18 @@ mod tests {
         assert!(cfg.firewall_snapshot.token_tor);
         assert!(cfg.firewall_snapshot.cover);
         assert!(!cfg.firewall_snapshot.boundless_attribution);
+    }
+
+    #[test]
+    fn effective_security_profile_coerces_to_local_only_when_offline_enforced() {
+        let mut cfg = CloakConfig::default();
+        cfg.set_security_profile(SecurityProfile::PrivateCloud);
+        assert_eq!(cfg.effective_security_profile(), SecurityProfile::PrivateCloud);
+        cfg.offline_session_enforced = true;
+        assert_eq!(cfg.effective_security_profile(), SecurityProfile::LocalOnly);
+        cfg.set_security_profile(SecurityProfile::AnonCloud);
+        assert_eq!(cfg.effective_security_profile(), SecurityProfile::LocalOnly);
+        cfg.offline_session_enforced = false;
+        assert_eq!(cfg.effective_security_profile(), SecurityProfile::AnonCloud);
     }
 }

@@ -64,7 +64,7 @@ pub fn ensure_wallet_terms(cfg: &CloakConfig) -> Result<(), AppError> {
 }
 fn ensure_private_cloud(cfg: &CloakConfig, msg: &str) -> Result<(), AppError> {
     crate::require_clearnet_session(cfg, "Cloud wallets")?;
-    if cfg.security_profile() != SecurityProfile::PrivateCloud { return Err(AppError::SecurityProfileBlocked(msg.into())); }
+    if cfg.effective_security_profile() != SecurityProfile::PrivateCloud { return Err(AppError::SecurityProfileBlocked(msg.into())); }
     Ok(())
 }
 fn ensure_cloud_wallet(cfg: &CloakConfig) -> Result<(), AppError> { ensure_wallet_terms(cfg)?; ensure_private_cloud(cfg, "Set Allowed connections to Cloud allowed to use this wallet.") }
@@ -162,8 +162,15 @@ impl Drop for CancelHelloOnDrop {
         }
     }
 }
-#[cfg(windows)]
+static OWNER_AUTH_GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
 pub(crate) async fn confirm_owner_for(app: &AppHandle, prompt: &str) -> Result<bool, AppError> {
+    let _owner_auth_guard = OWNER_AUTH_GATE.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+    confirm_owner_for_platform(app, prompt).await
+}
+
+#[cfg(windows)]
+async fn confirm_owner_for_platform(app: &AppHandle, prompt: &str) -> Result<bool, AppError> {
     use tauri::Manager;
     use windows::{
         Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier},
@@ -223,7 +230,7 @@ fn classify_pkcheck_result(code: Option<i32>, stderr: &str, action_id: &str, con
     Err(AppError::Vault(if l.contains("no authentication agent") || l.contains("not authorized") { format!("Your Linux desktop couldn't show an authentication prompt, so {consequence}. Make sure a Polkit authentication agent is running and try again.") } else { format!("Linux couldn't confirm it's you, so {consequence}. Try again.") }))
 }
 #[cfg(target_os = "linux")]
-pub(crate) async fn confirm_owner_for(_app: &AppHandle, prompt: &str) -> Result<bool, AppError> {
+async fn confirm_owner_for_platform(_app: &AppHandle, prompt: &str) -> Result<bool, AppError> {
     let (action_id, consequence) = polkit_action_for_prompt(prompt);
     let pid = std::process::id();
     let subject = std::fs::read_to_string("/proc/self/stat").ok().and_then(|l| parse_proc_stat_start_time(&l).map(|st| format!("{pid},{st}"))).unwrap_or_else(|| pid.to_string());
@@ -249,12 +256,16 @@ pub(crate) async fn confirm_owner_for(_app: &AppHandle, prompt: &str) -> Result<
     classify_pkcheck_result(out.status.code(), &stderr, action_id, consequence)
 }
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) async fn confirm_owner_for(_app: &AppHandle, _prompt: &str) -> Result<bool, AppError> { Err(AppError::Vault("This sensitive wallet action requires OS owner re-authentication.".into())) }
+async fn confirm_owner_for_platform(_app: &AppHandle, _prompt: &str) -> Result<bool, AppError> { Err(AppError::Vault("This sensitive wallet action requires OS owner re-authentication.".into())) }
 
 #[tauri::command]
 pub async fn reveal_wallet_private_key(wallet_id: Uuid, app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Option<RevealedPrivateKeyDto>, AppError> {
     ensure_wallet_terms(&runtime.door_state.config())?;
+    if lock_state(&runtime.credentials)?.is_locked() {
+        return Err(AppError::Vault("Your saved wallets and API keys are currently locked by your OS keyring. Unlock your keyring and click Retry Unlock to continue.".into()));
+    }
     if !confirm_owner_for(&app, "Confirm it's you to show this wallet's private key.").await? { return Ok(None); }
+    ensure_wallet_terms(&runtime.door_state.config())?;
     let guard = lock_state(&runtime.credentials)?;
     let (address, key_hex) = guard.wallet_private_key_by_id(wallet_id).ok_or_else(|| AppError::NotFound("Wallet not found.".into()))?;
     let t = key_hex.trim();
@@ -265,7 +276,7 @@ pub async fn reveal_wallet_private_key(wallet_id: Uuid, app: AppHandle, runtime:
 pub(crate) fn ensure_zkapi_wallet(cfg: &CloakConfig) -> Result<(), AppError> {
     ensure_wallet_terms(cfg)?;
     if cfg.offline_session_enforced { return Err(AppError::SecurityProfileBlocked("zkAPI wallet is disabled while Offline Session is enabled.".into())); }
-    if !cfg.security_profile().allows_route(DoorRoute::Zkapi) { return Err(AppError::SecurityProfileBlocked("Set Allowed connections to Cloud allowed or zkAPI only to use this wallet.".into())); }
+    if !cfg.effective_security_profile().allows_route(DoorRoute::Zkapi) { return Err(AppError::SecurityProfileBlocked("Set Allowed connections to Cloud allowed or zkAPI only to use this wallet.".into())); }
     Ok(())
 }
 pub(crate) fn zkapi_client(runtime: &CloakRuntime) -> Result<Arc<ZkApiClient>, AppError> {

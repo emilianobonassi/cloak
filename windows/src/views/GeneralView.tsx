@@ -66,12 +66,12 @@ function LaunchAtLogin({ stamp }: { stamp: AppStateSnapshot }) {
 
 type BackupState = ["text-ok" | "text-warn" | "text-muted", string];
 
-function WalletBackupsCard({ platform, securityProfile, onOpenFunds, onOpenPrivateFunds }: { platform: CloakPlatform; securityProfile: SecurityProfile; onOpenFunds: () => void; onOpenPrivateFunds: (rail?: "evm" | "zcash") => void }) {
+function WalletBackupsCard({ platform, securityProfile, credentialsLocked, onOpenFunds, onOpenPrivateFunds }: { platform: CloakPlatform; securityProfile: SecurityProfile; credentialsLocked?: boolean; onOpenFunds: () => void; onOpenPrivateFunds: (rail?: "evm" | "zcash") => void }) {
   const [status, setStatus] = useState<{ operating: boolean | null; evm: ShieldedWalletStatusDto | null; zcash: { hasWallet: boolean; isOpen?: boolean } | null } | null>(null), [error, setError] = useState<string | null>(null);
   useEffect(() => {
     void settleAll([["Operating wallets", cloakIpc.listVaultWallets()], ["Private Funds EVM", shieldedWalletIpc.status()], ["Private Funds Zcash", rpc<{ hasWallet: boolean; isOpen?: boolean }>("zcash_wallet_call", { op: "status" })]] as const)
       .then(({ values: [w, e, z], errors }) => { setError(errors.length ? errors.join(" · ") : null); setStatus({ operating: w ? w.length > 0 : null, evm: e, zcash: z }); });
-  }, []);
+  }, [credentialsLocked]);
   const pending: BackupState = ["text-muted", "Checking…"], unknown: BackupState = ["text-muted", "Unknown"], device = deviceNoun(platform);
   const rows: Array<{ title: string; caption: string; state: BackupState; label: string; ariaLabel: string; onClick: () => void; blocked: string | null }> = [
     { title: "Operating Wallets", caption: "Venice, Boundless, Surplus, Arc, Taskmarket · exported via encrypted .cloakvault backup.", state: !status ? pending : status.operating === null ? unknown : (status.operating ? ["text-ok", "Active"] : ["text-muted", "Not set up"]), label: "Back Up…", ariaLabel: "Back Up Operating Wallets", onClick: onOpenFunds, blocked: securityProfile === "localOnly" ? "Turn on Anonymous Cloud (Tor) or Cloud allowed above to back up." : null },
@@ -195,7 +195,7 @@ export function GeneralView({
 
           <div id="settings-updates" className="scroll-mt-4 rounded-[10px]"><WindowsUpdates onStateUpdated={onStateUpdated} checkNow={checkUpdates} onCheckStarted={onUpdatesChecked} onOpenSecuritySettings={() => focusSection("settings-connections")} checksAutomatically={state.checkUpdatesAutomatically} updateAvailable={state.updateAvailable} securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} platform={state.platform} /></div>
           <div id="settings-regents-account" className="scroll-mt-4 rounded-[10px]"><RegentsAccountCard securityProfile={state.securityProfile} offlineSessionEnforced={state.offlineSessionEnforced} onOpenConnections={() => focusSection("settings-connections")} onAnnounce={onAnnounce} /></div>
-          <WalletBackupsCard platform={state.platform} securityProfile={state.securityProfile} onOpenFunds={onOpenFunds} onOpenPrivateFunds={onOpenPrivateFunds} />
+          <WalletBackupsCard platform={state.platform} securityProfile={state.securityProfile} credentialsLocked={state.credentialsLocked} onOpenFunds={onOpenFunds} onOpenPrivateFunds={onOpenPrivateFunds} />
           <div id="settings-phone-companion" className="scroll-mt-4 rounded-[10px]"><PhoneCompanionCard platform={state.platform} onAnnounce={onAnnounce} openPairModalSeq={phonePairRequestSeq} /></div>
 
           <section id="settings-quickbar" aria-labelledby="prefs-heading" className="cloak-card scroll-mt-4 divide-y divide-hairline">

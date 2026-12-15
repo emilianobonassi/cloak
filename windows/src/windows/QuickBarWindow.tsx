@@ -67,6 +67,10 @@ export function QuickBarWindow({ onCloseBrowserPreview }: { onCloseBrowserPrevie
     void cloakIpc.getAppState().then((s) => { if (active) setState(s); }, (e) => { if (active) fail(e); });
     return () => { active = false; presentSeq.invalidate(); };
   }, [presentSeq]);
+  useEffect(() => {
+    if (!state) return;
+    void readCloud().catch(() => {});
+  }, [state?.credentialsLocked]);
 
   const prompt = composedPrompt(input, attached?.text ?? null);
   const preview = useScrubPreview(prompt, state?.firewallSnapshot.maskEntities ?? true);

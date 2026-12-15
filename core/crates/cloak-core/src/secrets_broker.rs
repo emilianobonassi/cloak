@@ -185,19 +185,42 @@ impl SecretsBroker {
         if let Some(v) = d.get("ssh_keys") { match strict_string_list(v) { Some(a) => p.ssh_keys = a, None => { errs.push("ssh_keys must be a list of strings"); p.ssh_keys.clear(); } } }
         if let Some(v) = d.get("key_settings") {
             if let Some(o) = v.as_object() && o.values().all(Value::is_object) {
-                for (k, kv) in o { let ko = kv.as_object().unwrap(); p.key_settings.insert(k.clone(), KeySetting { cache_seconds: ko.get("cache_seconds").and_then(strict_nonneg_f64), git_signing_only: ko.get("git_signing_only").and_then(Value::as_bool).unwrap_or(false) }); }
+                for (k, kv) in o {
+                    let ko = kv.as_object().unwrap();
+                    let cache_seconds = match ko.get("cache_seconds") {
+                        None | Some(Value::Null) => None,
+                        Some(cv) => match strict_nonneg_f64(cv) {
+                            Some(n) => Some(n),
+                            None => { errs.push("key_settings.cache_seconds must be a non-negative number"); None }
+                        },
+                    };
+                    let git_signing_only = match ko.get("git_signing_only") {
+                        None | Some(Value::Null) => false,
+                        Some(gv) => match gv.as_bool() {
+                            Some(b) => b,
+                            None => { errs.push("key_settings.git_signing_only must be a boolean"); false }
+                        },
+                    };
+                    p.key_settings.insert(k.clone(), KeySetting { cache_seconds, git_signing_only });
+                }
             } else { errs.push("key_settings must be an object mapping key names to objects"); p.key_settings.clear(); }
         }
         if let Some(v) = d.get("approval_cache_seconds") { match strict_nonneg_f64(v) { Some(n) => p.approval_cache_seconds = n, None => { errs.push("approval_cache_seconds must be a non-negative number"); p.approval_cache_seconds = 0.0; } } }
         if let Some(v) = d.get("ssh_approval_max_minutes") { match strict_nonneg_usize(v) { Some(n) => p.ssh_approval_max_minutes = n, None => { errs.push("ssh_approval_max_minutes must be a non-negative integer"); p.ssh_approval_max_minutes = 0; } } }
         if let Some(v) = d.get("approval_timeout_seconds") { match strict_nonneg_usize(v).filter(|n| (5..=600).contains(n)) { Some(n) => p.approval_timeout_seconds = n, None => errs.push("approval_timeout_seconds must be an integer between 5 and 600") } }
-        if !errs.is_empty() { p.error = Some(errs.join("; ")); }
+        if !errs.is_empty() {
+            p.allowed_vaults.clear();
+            p.ssh_keys.clear();
+            p.key_settings.clear();
+            p.ssh_approval_max_minutes = 0;
+            p.error = Some(errs.join("; "));
+        }
         p
     }
     pub fn save_policy(&self, policy: &SecretsBrokerPolicy) -> io::Result<()> {
         make_owner_only_dir(&self.base_dir)?;
         let mut bytes = serde_json::to_vec_pretty(&policy.to_json_value()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        bytes.push(b'\n'); write_owner_only_atomically(&self.policy_path(), &bytes)?; self.notify(); Ok(())
+        bytes.push(b'\n'); write_owner_only_atomically(&self.policy_path(), &bytes)?; self.revoke_all_approvals(); self.notify(); Ok(())
     }
     pub fn list_known_hosts(&self) -> Vec<SecretsBrokerKnownHost> { parse_known_hosts(&self.known_hosts_path()) }
     pub fn remove_known_host(&self, alias: &str) -> io::Result<()> {
@@ -241,7 +264,7 @@ impl SecretsBroker {
             return if req.get("id").and_then(Value::as_str).is_some_and(|id| self.revoke_approval(id)) { json!({ "ok": true }) } else { json!({ "ok": false, "error": "no running approval with that ID (it may have ended)" }) };
         }
         if action != Some("read") { return json!({ "ok": false, "error": format!("unsupported action: {}", action.unwrap_or("nil")) }); }
-        if let Some(e) = &policy.error && policy.allowed_vaults.is_empty() { return json!({ "ok": false, "error": format!("broker policy error (failing closed): {e}") }); }
+        if let Some(e) = &policy.error { return json!({ "ok": false, "error": format!("broker policy error (requests blocked until fixed): {e}") }); }
         let Some(raw_refs) = req.get("refs").and_then(Value::as_array).filter(|a| !a.is_empty() && a.len() <= MAX_REFS) else { return json!({ "ok": false, "error": format!("refs must be a list of 1-{MAX_REFS} op:// references") }); };
         let (mut refs, mut seen) = (Vec::new(), HashSet::new());
         for item in raw_refs {
@@ -262,10 +285,24 @@ impl SecretsBroker {
         let requester = describe_requester(req.get("who"), req.get("why").and_then(Value::as_str));
         let reason = if refs.len() == 1 { format!("give {host} the secret {}{span} ({requester})", refs[0]) } else { format!("give {host} {} secrets{span}: {shown} ({requester})", refs.len()) };
         let mut sorted = refs.clone(); sorted.sort();
-        let (ok, detail) = self.approve(Some(ApprovalScope::Secret(sorted)), &reason, &policy, secs, is_gone);
+        let vaults_still_allowed = |fresh: &SecretsBrokerPolicy| -> Option<String> {
+            if let Some(e) = &fresh.error { return Some(format!("policy error: {e}")); }
+            for r in &refs {
+                let vault = r.strip_prefix("op://").and_then(|s| s.split('/').next()).unwrap_or("");
+                if !fresh.allowed_vaults.iter().any(|v| v == "*" || v == vault) {
+                    return Some(format!("vault '{vault}' no longer allowed by policy"));
+                }
+            }
+            None
+        };
+        let (ok, detail) = self.approve(Some(ApprovalScope::Secret(sorted)), &reason, &policy, secs, is_gone, &vaults_still_allowed);
         self.write_audit(json!({ "kind": "secret", "host": host, "refs": refs, "decision": if ok { "approved" } else { "denied" }, "detail": detail, "who": who, "why": req.get("why").and_then(Value::as_str).map(|s| clean(s, 120)) }));
         if !ok { return json!({ "ok": false, "error": format!("not approved on this device ({detail})") }); }
-        let op_bin = resolve_op_path(&policy.op_path).unwrap_or_else(|| if policy.op_path.is_empty() { default_op_bin_name().into() } else { expand_tilde(&policy.op_path) });
+        let live_policy = self.load_policy();
+        if let Some(reason) = vaults_still_allowed(&live_policy) {
+            return json!({ "ok": false, "error": format!("not approved on this device ({reason})") });
+        }
+        let op_bin = resolve_op_path(&live_policy.op_path).unwrap_or_else(|| if live_policy.op_path.is_empty() { default_op_bin_name().into() } else { expand_tilde(&live_policy.op_path) });
         let mut values = Map::new();
         for r in &refs {
             match (self.op_read)(&op_bin, r) {
@@ -277,7 +314,7 @@ impl SecretsBroker {
     }
     fn handle_ssh_request(&self, req: &Value, policy: &SecretsBrokerPolicy, is_gone: &dyn Fn() -> bool) -> Value {
         let host = &policy.host_label;
-        if let Some(e) = &policy.error && policy.ssh_keys.is_empty() { return json!({ "ok": false, "error": format!("broker policy error (failing closed): {e}") }); }
+        if let Some(e) = &policy.error { return json!({ "ok": false, "error": format!("broker policy error (requests blocked until fixed): {e}") }); }
         let longest = policy.ssh_approval_max_minutes;
         if longest == 0 { return json!({ "ok": false, "error": "timed SSH approvals are turned off in the broker policy" }); }
         let Some(minutes) = req.get("minutes").and_then(strict_nonneg_usize).filter(|m| (1..=longest).contains(m)) else { return json!({ "ok": false, "error": format!("minutes must be a whole number from 1 to {longest}") }); };
@@ -321,8 +358,29 @@ impl SecretsBroker {
         let (ok, detail, aid) = {
             let _g = self.prompt_lock.lock().unwrap_or_else(|e| e.into_inner());
             let (ok, detail) = self.ask(&clean(&prompt, MAX_PROMPT_LEN), policy, is_gone);
-            let id = ok.then(|| self.keep(scopes, (minutes * 60) as f64, Some(display_targets.clone()), Some(selected_keys.clone()), Some(why.clone())));
-            (ok, detail, id)
+            if !ok {
+                (false, detail, None)
+            } else {
+                let fresh = self.load_policy();
+                let blocked_reason = if let Some(e) = &fresh.error {
+                    Some(format!("policy error: {e}"))
+                } else if fresh.ssh_approval_max_minutes == 0 || minutes > fresh.ssh_approval_max_minutes {
+                    Some("timed SSH approvals no longer allowed by policy".into())
+                } else if !selected_keys.iter().all(|k| {
+                    fresh.ssh_keys.contains(k)
+                        && !fresh.key_settings.get(k).is_some_and(|ks| ks.git_signing_only)
+                }) {
+                    Some("SSH key no longer allowed for login by policy".into())
+                } else {
+                    None
+                };
+                if let Some(reason) = blocked_reason {
+                    (false, reason, None)
+                } else {
+                    let id = self.keep(scopes, (minutes * 60) as f64, Some(display_targets.clone()), Some(selected_keys.clone()), Some(why.clone()));
+                    (true, detail, Some(id))
+                }
+            }
         };
         self.write_audit(json!({ "kind": "ssh-approval", "host": host, "hosts": display_targets, "keys": selected_keys, "minutes": minutes, "decision": if ok { "approved" } else { "denied" }, "detail": detail, "approval": aid, "who": sanitize_who(req.get("who")), "why": why }));
         match aid { Some(id) => json!({ "ok": true, "id": id, "hosts": display_targets, "keys": selected_keys, "minutes": minutes }), None => json!({ "ok": false, "error": format!("not approved on this device ({detail})") }) }
@@ -362,8 +420,10 @@ impl SecretsBroker {
     pub fn handle_agent_message(&self, msg: &[u8], st: &mut AgentConnState, up: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>, is_gone: &dyn Fn() -> bool) -> Vec<u8> {
         let fail = || vec![SSH_AGENT_FAILURE]; let Some(&kind) = msg.first() else { return fail(); };
         let filter_ids = |st: &mut AgentConnState, up: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>| -> Option<Vec<u8>> {
+            let policy = self.load_policy();
+            if policy.error.is_some() { st.allowed.clear(); return None; }
             let resp = up(&[SSH_AGENT_REQ_IDENTITIES])?; if resp.len() < 5 || resp[0] != SSH_AGENT_IDENTITIES_ANSWER { return None; }
-            let wanted: HashSet<String> = self.load_policy().ssh_keys.into_iter().collect();
+            let wanted: HashSet<String> = policy.ssh_keys.into_iter().collect();
             let count = u32::from_be_bytes([resp[1], resp[2], resp[3], resp[4]]) as usize;
             let (mut off, mut kept) = (5usize, Vec::new()); st.allowed.clear();
             for _ in 0..count {
@@ -377,8 +437,12 @@ impl SecretsBroker {
         if kind == SSH_AGENT_REQ_IDENTITIES { return filter_ids(st, up).unwrap_or_else(fail); }
         if kind == SSH_AGENT_SIGN_REQUEST {
             let Some((blob, _)) = get_ssh_string(msg, 1) else { return fail(); };
-            if !st.allowed.contains_key(blob) { let _ = filter_ids(st, up); }
             let policy = self.load_policy(); let host = &policy.host_label;
+            if policy.error.is_some() {
+                self.write_audit(json!({ "kind": "ssh", "host": host, "key": fingerprint(blob), "decision": "blocked-policy-error" }));
+                return fail();
+            }
+            if !st.allowed.contains_key(blob) { let _ = filter_ids(st, up); }
             let Some(name) = st.allowed.get(blob).filter(|n| policy.ssh_keys.contains(n)).cloned() else { self.write_audit(json!({ "kind": "ssh", "host": host, "key": fingerprint(blob), "decision": "blocked-key" })); return fail(); };
             let (ks, ns) = (policy.key_settings.get(&name), sshsig_namespace(msg));
             if ks.is_some_and(|k| k.git_signing_only) && ns.as_deref() != Some("git") { self.write_audit(json!({ "kind": "ssh", "host": host, "key": name, "dest": st.bound_host, "namespace": ns, "decision": "blocked-not-git-signing" })); return fail(); }
@@ -390,7 +454,15 @@ impl SecretsBroker {
             if let Some(ref fwd) = st.forwarded { scope = None; note.push_str(&format!(", asked from {fwd}")); }
             let secs = ks.and_then(|k| k.cache_seconds).unwrap_or(policy.approval_cache_seconds);
             let span = if scope.is_some() && secs > 0.0 { format!("for {} min", format_min(secs)) } else { "once".into() };
-            let (ok, detail) = self.approve(scope, &format!("let {host} {what} {span}{note}"), &policy, secs, is_gone);
+            let sign_still_allowed = |fresh: &SecretsBrokerPolicy| -> Option<String> {
+                if let Some(e) = &fresh.error { return Some(format!("policy error: {e}")); }
+                if !fresh.ssh_keys.contains(&name) { return Some("SSH key no longer allowed by policy".into()); }
+                if fresh.key_settings.get(&name).is_some_and(|k| k.git_signing_only) && ns.as_deref() != Some("git") {
+                    return Some("key restricted to git signing only by policy".into());
+                }
+                None
+            };
+            let (ok, detail) = self.approve(scope, &format!("let {host} {what} {span}{note}"), &policy, secs, is_gone, &sign_still_allowed);
             self.write_audit(json!({ "kind": "ssh", "host": host, "key": name, "dest": dest, "user": user, "confirmed": ns.is_none().then_some(target.is_some()), "forwarded": st.forwarded, "namespace": ns, "decision": if ok { "approved" } else { "denied" }, "detail": detail }));
             return if ok { up(msg).unwrap_or_else(fail) } else { fail() };
         }
@@ -425,13 +497,42 @@ impl SecretsBroker {
         else if is_gone() { (false, "requester gone".into()) }
         else { (true, "approved".into()) }
     }
-    fn approve(&self, scope: Option<ApprovalScope>, text: &str, policy: &SecretsBrokerPolicy, secs: f64, is_gone: &dyn Fn() -> bool) -> (bool, String) {
-        if let Some(id) = self.covering(&scope, policy, secs) { return (true, format!("covered by approval {id}")); }
+    fn approve(
+        &self,
+        scope: Option<ApprovalScope>,
+        text: &str,
+        policy: &SecretsBrokerPolicy,
+        secs: f64,
+        is_gone: &dyn Fn() -> bool,
+        still_allowed: &dyn Fn(&SecretsBrokerPolicy) -> Option<String>,
+    ) -> (bool, String) {
+        if let Some(id) = self.covering(&scope, policy, secs) {
+            let fresh = self.load_policy();
+            if let Some(reason) = still_allowed(&fresh) { return (false, reason); }
+            return (true, format!("covered by approval {id}"));
+        }
         let _g = self.prompt_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(id) = self.covering(&scope, policy, secs) { return (true, format!("covered by approval {id}")); }
+        if let Some(id) = self.covering(&scope, policy, secs) {
+            let fresh = self.load_policy();
+            if let Some(reason) = still_allowed(&fresh) { return (false, reason); }
+            return (true, format!("covered by approval {id}"));
+        }
         let (ok, d) = self.ask(&clean(text, MAX_PROMPT_LEN), policy, is_gone);
-        if ok && let Some(sc) = scope && secs > 0.0 { self.keep(HashSet::from([sc]), secs, None, None, None); }
-        (ok, d)
+        if !ok { return (false, d); }
+        let fresh = self.load_policy();
+        if let Some(reason) = still_allowed(&fresh) { return (false, reason); }
+        if let Some(sc) = scope && secs > 0.0 {
+            let eff_secs = match &sc {
+                ApprovalScope::Secret(_) => fresh.approval_cache_seconds,
+                ApprovalScope::Sign { key, .. } | ApprovalScope::Login { key, .. } => {
+                    fresh.key_settings.get(key).and_then(|k| k.cache_seconds).unwrap_or(fresh.approval_cache_seconds)
+                }
+            };
+            if eff_secs > 0.0 {
+                self.keep(HashSet::from([sc]), eff_secs.min(secs), None, None, None);
+            }
+        }
+        (true, d)
     }
     fn host_name_for_fp(&self, fp: &str) -> String {
         let mut aliases = HashMap::new();
@@ -883,5 +984,101 @@ CMDS[sys.argv[1]](sys.argv[2:])
         let bf = calls.load(Ordering::SeqCst); assert_eq!(b.handle_agent_message(&sm, &mut st, &mut up, &|| false)[0], 14); assert_eq!(calls.load(Ordering::SeqCst), bf + 1);
         assert_eq!(b.handle_agent_message(&[17, 1, 2, 3], &mut st, &mut up, &|| false), vec![SSH_AGENT_FAILURE]);
         *wall.lock().unwrap() = 500.0; assert!(b.active_timed_approvals().is_empty()); *wall.lock().unwrap() = 1005.0; assert!(!b.revoke_approval(&aid));
+    }
+
+    #[test]
+    fn malformed_key_settings_clears_policy_blocks_signing_and_save_policy_revokes_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.json");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let b = SecretsBroker {
+            base_dir: dir.path().into(),
+            upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(),
+            user_ssh_config_path: dir.path().join("cfg"),
+            user_ssh_known_hosts_path: dir.path().join("kh"),
+            max_audit_bytes: 4096,
+            approver: Arc::new(move |_, _| { c.fetch_add(1, Ordering::SeqCst); (true, "approved".into()) }),
+            op_read: Arc::new(|_, r| Ok(format!("VAL({r})"))),
+            wall_clock: Arc::new(|| 1000.0),
+            mono_clock: Arc::new(|| 100.0),
+            on_state_change: None,
+            prompt_lock: Mutex::new(()),
+            approvals: Mutex::new(HashMap::new()),
+            audit_lock: Mutex::new(()),
+            lifecycle_lock: Mutex::new(()),
+            active_gen: Mutex::new(None),
+            stop_epoch: AtomicU64::new(0),
+            revoke_epoch: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+        };
+        let (hk, lk) = (b"ssh-ed25519-hostkey-bytes", b"login-key-blob");
+        b.add_known_host_line("web01", &format!("web01 ssh-ed25519 {}", B64.encode(hk)), false).unwrap();
+
+        // Malformed key_settings must fail closed: clear allowed_vaults, ssh_keys, key_settings, and max minutes.
+        fs::write(&policy_path, br#"{"allowed_vaults":["Agents"],"ssh_keys":["login-key"],"key_settings":"corrupt","ssh_approval_max_minutes":30}"#).unwrap();
+        let bad = b.load_policy();
+        assert!(bad.error.is_some());
+        assert!(bad.allowed_vaults.is_empty() && bad.ssh_keys.is_empty() && bad.key_settings.is_empty() && bad.ssh_approval_max_minutes == 0);
+        assert_eq!(b.process_secrets_request(&json!({"action":"read","refs":["op://Agents/A/k"]}), &|| false)["ok"], false);
+        assert_eq!(b.process_secrets_request(&json!({"action":"ssh-request","hosts":["alice@web01"],"minutes":5,"why":"deploy"}), &|| false)["ok"], false);
+        let mut up = |m: &[u8]| -> Option<Vec<u8>> {
+            if m == [SSH_AGENT_REQ_IDENTITIES] {
+                let mut o = vec![SSH_AGENT_IDENTITIES_ANSWER]; o.extend_from_slice(&1u32.to_be_bytes());
+                o.extend_from_slice(&put_ssh_string(lk)); o.extend_from_slice(&put_ssh_string(b"login-key")); Some(o)
+            } else { Some(vec![14, 0, 0, 0, 2, b'o', b'k']) }
+        };
+        let mut st = AgentConnState::default();
+        assert_eq!(b.handle_agent_message(&[SSH_AGENT_REQ_IDENTITIES], &mut st, &mut up, &|| false), vec![SSH_AGENT_FAILURE]);
+        assert_eq!(b.handle_agent_message(&hostbound(lk, hk, "alice"), &mut st, &mut up, &|| false), vec![SSH_AGENT_FAILURE]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // save_policy MUST revoke active approvals immediately.
+        let mut p = SecretsBrokerPolicy::starter("devbox");
+        p.ssh_keys = vec!["login-key".into()];
+        b.save_policy(&p).unwrap();
+        let rr = b.process_secrets_request(&json!({"action":"ssh-request","hosts":["alice@web01"],"minutes":10,"why":"deploy"}), &|| false);
+        assert_eq!(rr["ok"], true);
+        assert_eq!(b.active_timed_approvals().len(), 1);
+        b.save_policy(&p).unwrap();
+        assert!(b.active_timed_approvals().is_empty());
+
+        // Mid-prompt policy.json mutation must block release/signing after ask() returns approved.
+        let pp = policy_path.clone();
+        let b_race = SecretsBroker {
+            base_dir: dir.path().into(),
+            upstream_agent_path: dir.path().join("missing.sock").to_string_lossy().into(),
+            user_ssh_config_path: dir.path().join("cfg"),
+            user_ssh_known_hosts_path: dir.path().join("kh"),
+            max_audit_bytes: 4096,
+            approver: Arc::new(move |_, _| {
+                fs::write(&pp, br#"{"allowed_vaults":[],"ssh_keys":["login-key"],"key_settings":{"login-key":{"git_signing_only":true}},"ssh_approval_max_minutes":10}"#).unwrap();
+                (true, "approved".into())
+            }),
+            op_read: Arc::new(|_, r| Ok(format!("VAL({r})"))),
+            wall_clock: Arc::new(|| 1000.0),
+            mono_clock: Arc::new(|| 100.0),
+            on_state_change: None,
+            prompt_lock: Mutex::new(()),
+            approvals: Mutex::new(HashMap::new()),
+            audit_lock: Mutex::new(()),
+            lifecycle_lock: Mutex::new(()),
+            active_gen: Mutex::new(None),
+            stop_epoch: AtomicU64::new(0),
+            revoke_epoch: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+        };
+        let mut p2 = SecretsBrokerPolicy::starter("devbox");
+        p2.approval_cache_seconds = 60.0;
+        p2.ssh_keys = vec!["login-key".into()];
+        b_race.save_policy(&p2).unwrap();
+        assert_eq!(b_race.process_secrets_request(&json!({"action":"read","refs":["op://Agents/A/k"]}), &|| false)["ok"], false);
+        b_race.save_policy(&p2).unwrap();
+        let mut st2 = AgentConnState::default();
+        assert_eq!(b_race.handle_agent_message(&hostbound(lk, hk, "alice"), &mut st2, &mut up, &|| false), vec![SSH_AGENT_FAILURE]);
+        b_race.save_policy(&p2).unwrap();
+        let rr2 = b_race.process_secrets_request(&json!({"action":"ssh-request","hosts":["alice@web01"],"minutes":5,"why":"deploy"}), &|| false);
+        assert_eq!(rr2["ok"], false);
+        assert!(b_race.active_timed_approvals().is_empty());
     }
 }

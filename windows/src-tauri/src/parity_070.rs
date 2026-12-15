@@ -298,7 +298,7 @@ impl ContextBackend for TauriContextBackend {
     fn record_inference_spend(&self, app_id: Uuid, micro_usd: u64) { if let Ok(mut p) = self.parity.permissions.lock() { p.record_inference_spend(app_id, micro_usd, Utc::now()); } }
     fn taskmarket_data_dir(&self) -> PathBuf { self.parity.data_dir.clone() }
     fn taskmarket_runtime_context(&self) -> Option<(cloak_core::SecurityProfile, Option<u16>, Option<String>)> {
-        let profile = self.door_state.config().security_profile();
+        let profile = self.door_state.config().effective_security_profile();
         let (port, unix) = self.tor_manager.as_ref().map_or((None, None), |tm| (tm.socks_addr().map(|a| a.port()), tm.status().unix_socks_path));
         Some((profile, port, unix))
     }
@@ -324,7 +324,7 @@ blocking_rt_cmd!(pub set_surplus_api_key(api_key: Option<String>) -> ProviderCre
 
 async fn make_surplus_client(runtime: &CloakRuntime, tor_msg: &str) -> Result<(cloak_core::CloakConfig, SurplusClient), AppError> {
     let cfg = runtime.door_state.config();
-    if let Some(refusal) = cfg.security_profile().route_refusal(DoorRoute::Surplus) { return Err(AppError::SecurityProfileBlocked(refusal)); }
+    if let Some(refusal) = cfg.effective_security_profile().route_refusal(DoorRoute::Surplus) { return Err(AppError::SecurityProfileBlocked(refusal)); }
     let via_tor = cfg.firewall_snapshot.token_tor;
     if via_tor && runtime.vm_sender().is_none() { return Err(AppError::Runtime(tor_msg.into())); }
     Ok((cfg, SurplusClient::new(runtime.ensure_sender_client().await?, fresh_64_hex_identity(), via_tor)))

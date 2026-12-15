@@ -91,7 +91,7 @@ final class Wallet: EVMWalletMode {
 
     func close() async {
         guard canConnect, mutation == nil, deposits != nil else { return }
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to close your Boundless Tempo deposit channel.") }
+        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to close your Boundless Tempo deposit channel.", bypassGrace: true) }
         catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
         guard canConnect, mutation == nil, let liveDeposits = deposits else { return }
         mutation = .closing; defer { mutation = nil }; stop = nil
@@ -104,7 +104,7 @@ final class Wallet: EVMWalletMode {
 
     func withdraw() async {
         guard canConnect, mutation == nil, deposits != nil else { return }
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to withdraw your Boundless Tempo deposit.") }
+        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to withdraw your Boundless Tempo deposit.", bypassGrace: true) }
         catch { if error != .cancelled { stop = RemoteStop(code: .failed, detail: error.localizedDescription) }; return }
         guard canConnect, mutation == nil, let liveDeposits = deposits else { return }
         mutation = .withdrawing; defer { mutation = nil }; stop = nil

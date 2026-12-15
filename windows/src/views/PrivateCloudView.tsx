@@ -226,7 +226,7 @@ export function PrivateCloudView({
       if (isCurrent()) { setCompatTest({ ok, text }); onAnnounce(text); }
     } catch (err) { if (isCurrent()) setCompatTest({ ok: false, text: errText(err) }); }
   });
-  useEffect(() => { void refreshCloudState(); }, [refreshCloudState, profile, termsAccepted]);
+  useEffect(() => { void refreshCloudState(); }, [refreshCloudState, profile, termsAccepted, state.credentialsLocked]);
   useEffect(() => { void cloakIpc.listProviderDefinitions().then((list) => { if (Array.isArray(list)) setProviderDefs(list); }).catch(() => {}); }, []);
   useEffect(() => { void cloakIpc.getProviderPrivacyTaxonomy().then((t) => { if (t?.providers) setTaxonomy(t); }).catch(() => {}); }, [phase3Status?.torState, fw.tokenTor, fw.nearTor, state.orbioTor, state.primeTor, state.surplusRequireZdr, state.veniceAllTiers, state.openrouterRequireZdr, state.engyRequireZdr, state.primeShowGatewayModels, state.chutesE2eeEnabled]);
   useEffect(() => { if (activeTab === "wallets" && profile === "privateCloud") void brokerAct.run("status"); }, [activeTab, profile, brokerAct.run]);

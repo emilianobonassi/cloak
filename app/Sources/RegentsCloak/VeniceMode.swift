@@ -308,7 +308,7 @@ final class VeniceMode: EVMWalletMode {
         {
             topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Venice recipient \(liveTerms.payTo) is not in Allowed recipients."); return
         }
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to top up \(amount.dollars.formatted(.currency(code: "USD"))) Base USDC to Venice (\(liveTerms.payTo.prefix(10))…).") }
+        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to top up \(amount.dollars.formatted(.currency(code: "USD"))) Base USDC to Venice (\(liveTerms.payTo.prefix(10))…).", bypassGrace: true) }
         catch { if error != .cancelled { topUpStop = VeniceStop(.signing, sent: false, error.localizedDescription) }; return }
         guard running, !topUpUncertain, settings.walletTermsAccepted, presence.address == address else { return }
         let postPolicy = AppSettings.spendPolicy(in: .standard)

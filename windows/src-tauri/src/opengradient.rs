@@ -154,7 +154,7 @@ pub async fn opengradient_action(
     let (params, rt) = (params.unwrap_or_else(|| json!({})), Arc::clone(&runtime));
     let str_opt = |k: &str| params.get(k).and_then(Value::as_str);
     let cfg = rt.door_state.config();
-    let profile = cfg.security_profile();
+    let profile = cfg.effective_security_profile();
     let svc = opengradient_service(&rt);
     let wallet_addr = lock_state(&rt.credentials)?
         .wallet_address_for_kind(WalletKind::OpenGradient)
@@ -278,7 +278,7 @@ pub async fn opengradient_action(
                 funds::require_owner(&app, &prompt, cancel).await?;
             }
             let cfg = rt.door_state.config();
-            let profile = cfg.security_profile();
+            let profile = cfg.effective_security_profile();
             let via_tor = platform_io::resolve_via_tor(
                 cfg.firewall_snapshot.token_tor,
                 &params,

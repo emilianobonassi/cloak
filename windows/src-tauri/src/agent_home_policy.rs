@@ -74,11 +74,7 @@ pub(crate) fn build_live_policy_dimensions(
     cfg: &CloakConfig,
     ctx: &HostPolicyContext,
 ) -> PolicyDimensions {
-    let effective_profile = if cfg.offline_session_enforced {
-        SecurityProfile::LocalOnly
-    } else {
-        cfg.security_profile()
-    };
+    let effective_profile = cfg.effective_security_profile();
     let offline = cfg.offline_session_enforced;
     let require_tor =
         cfg.firewall_snapshot.token_tor || effective_profile == SecurityProfile::AnonCloud;

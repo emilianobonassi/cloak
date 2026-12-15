@@ -120,15 +120,28 @@ public enum KeychainStore {
         return apply(base)
     }
 
+    public static func resolveDeleteStatus(dpStatus: OSStatus, legacyStatus: OSStatus) -> OSStatus {
+        if dpStatus != errSecSuccess && dpStatus != errSecItemNotFound && dpStatus != errSecMissingEntitlement {
+            return dpStatus
+        }
+        if legacyStatus != errSecSuccess && legacyStatus != errSecItemNotFound && legacyStatus != errSecNoSuchKeychain {
+            return legacyStatus
+        }
+        if legacyStatus == errSecNoSuchKeychain {
+            return dpStatus == errSecSuccess ? errSecSuccess : errSecNoSuchKeychain
+        }
+        return errSecSuccess
+    }
+
     public static func delete(matching base: [String: Any], dataProtection: Bool = usesDataProtection) -> OSStatus {
         var dpStatus: OSStatus = errSecItemNotFound
         if dataProtection {
             dpStatus = SecItemDelete(dataProtectionQuery(base) as CFDictionary)
             if dpStatus != errSecSuccess && dpStatus != errSecItemNotFound && dpStatus != errSecMissingEntitlement { return dpStatus }
         }
-        if shouldSkipLegacyKeychain() { return dpStatus == errSecSuccess ? errSecSuccess : errSecNoSuchKeychain }
-        let legacyStatus = SecItemDelete(base as CFDictionary)
-        if legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound { return errSecSuccess }
-        return dpStatus == errSecSuccess ? errSecSuccess : legacyStatus
+        let legacyStatus: OSStatus = shouldSkipLegacyKeychain()
+            ? errSecNoSuchKeychain
+            : SecItemDelete(base as CFDictionary)
+        return resolveDeleteStatus(dpStatus: dpStatus, legacyStatus: legacyStatus)
     }
 }
