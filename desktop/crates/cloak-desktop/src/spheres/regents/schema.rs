@@ -100,25 +100,13 @@ impl RegentsSlug {
     }
     pub fn from_slug(raw: &str) -> Self {
         let norm = raw.trim().to_ascii_lowercase();
-        if let Some(p) = REGENTS_PRODUCTS
+        if matches!(norm.as_str(), "activity" | "overview") {
+            return Self::Today;
+        }
+        REGENTS_PRODUCTS
             .iter()
-            .find(|p| p.parity_id.eq_ignore_ascii_case(&norm))
-        {
-            return p.slug;
-        }
-        match norm.as_str() {
-            "today" | "activity" | "overview" => Self::Today,
-            "keyfleet" => Self::Keyfleet,
-            "patchbay" => Self::Patchbay,
-            "siwa" => Self::Siwa,
-            "autolaunch" => Self::Autolaunch,
-            "techtree" => Self::Techtree,
-            "chainagent" => Self::Chainagent,
-            "defend" => Self::Defend,
-            "protocol" => Self::Protocol,
-            "mobile" => Self::Mobile,
-            _ => Self::Gallery,
-        }
+            .find(|p| p.slug_str == norm || p.parity_id.eq_ignore_ascii_case(&norm))
+            .map_or(Self::Gallery, |p| p.slug)
     }
 }
 
@@ -640,6 +628,12 @@ impl AztecHandoffQRCodec {
     pub fn is_preview_network(network: &str) -> bool {
         matches!(network, "aztec-testnet" | "aztec-devnet" | "aztec-sandbox")
     }
+    fn is_valid_fields(session_id: &str, network: &str, fp: &str, expires_at: &str) -> bool {
+        uuid::Uuid::parse_str(session_id).is_ok()
+            && Self::is_preview_network(network)
+            && Self::is_valid_fingerprint(fp)
+            && chrono::DateTime::parse_from_rfc3339(expires_at).is_ok()
+    }
     pub fn encode_url(
         session_id: &str,
         action: AztecZkTlsAction,
@@ -647,11 +641,7 @@ impl AztecHandoffQRCodec {
         fp: &str,
         expires_at: &str,
     ) -> Option<String> {
-        uuid::Uuid::parse_str(session_id).ok()?;
-        if !Self::is_preview_network(network)
-            || !Self::is_valid_fingerprint(fp)
-            || chrono::DateTime::parse_from_rfc3339(expires_at).is_err()
-        {
+        if !Self::is_valid_fields(session_id, network, fp, expires_at) {
             return None;
         }
         let exp = expires_at.replace(':', "%3A").replace('+', "%2B");
@@ -681,12 +671,7 @@ impl AztecHandoffQRCodec {
         }
         let (v, session_id, action, network, fingerprint, expires_at) =
             (v?, sid?, act?, net?, fp?, exp?);
-        if v != 1
-            || uuid::Uuid::parse_str(&session_id).is_err()
-            || !Self::is_preview_network(&network)
-            || !Self::is_valid_fingerprint(&fingerprint)
-            || chrono::DateTime::parse_from_rfc3339(&expires_at).is_err()
-        {
+        if v != 1 || !Self::is_valid_fields(&session_id, &network, &fingerprint, &expires_at) {
             return None;
         }
         Some(AztecHandoffQRPointer {
@@ -711,26 +696,23 @@ fn preview_one_result(slug: RegentsSlug) -> RegentsResultItem {
         slug
     };
     let sp = target.spec();
+    let drill = matches!(
+        target,
+        RegentsSlug::Today | RegentsSlug::Techtree | RegentsSlug::Keyfleet | RegentsSlug::Patchbay
+    )
+    .then(|| sp.primary_op.into());
     RegentsResultItem {
         id: format!("{}-preview-1", sp.slug_str),
         kind: sp.display_title.into(),
         lane: if target == RegentsSlug::Techtree {
-            "Skills"
+            "Skills".into()
         } else {
-            ""
-        }
-        .into(),
+            String::new()
+        },
         title: format!("{} · Preview verified snapshot", sp.display_title),
         detail: sp.detail.into(),
         url: sp.web_url.into(),
-        drill_op: matches!(
-            target,
-            RegentsSlug::Today
-                | RegentsSlug::Techtree
-                | RegentsSlug::Keyfleet
-                | RegentsSlug::Patchbay
-        )
-        .then(|| sp.primary_op.into()),
+        drill_op: drill,
         updated_label: "Preview".into(),
     }
 }

@@ -16,7 +16,7 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::siwa_identity::{SiwaEndpointConfig, SiwaIdentityManager};
 use cloak_desktop_service::DesktopService;
-use cloak_ui_kit::{BreakUiMode, human_plural, mark_deep_link_consumed, parse_deep_link_sub_route};
+use cloak_ui_kit::{BreakUiMode, human_plural};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -35,7 +35,6 @@ pub struct RegentsWorkbenchView {
     pub(crate) workspace_entity_id: EntityId,
     pub(crate) service: DesktopService,
     pub(crate) session: Entity<AppSession>,
-    pub(crate) host_readonly: Entity<HostReadOnlyStore>,
     pub(crate) active_slug: RegentsSlug,
     pub(crate) is_visible: bool,
     pub(crate) filter_query: String,
@@ -104,12 +103,24 @@ fn load_readonly_siwa_agents(service: &DesktopService) -> Vec<SiwaAgentIdentity>
         .collect()
 }
 
+fn now_rfc3339(dt: chrono::DateTime<chrono::Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn preview_for_mode<T>(mode: BreakUiMode, build: fn() -> Vec<T>) -> Vec<T> {
+    match mode {
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => build().into_iter().take(1).collect(),
+        BreakUiMode::WorstCase | BreakUiMode::Huge => build(),
+    }
+}
+
 impl RegentsWorkbenchView {
     pub fn new(
         workspace: Entity<WorkspaceWindow>,
         service: DesktopService,
         session: Entity<AppSession>,
-        host_readonly: Entity<HostReadOnlyStore>,
+        _host_readonly: Entity<HostReadOnlyStore>,
         initial_sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -124,22 +135,17 @@ impl RegentsWorkbenchView {
             let snap = s.read(cx).clone();
             this.on_session_changed(&snap, cx);
         });
-        let host_sub = cx.observe(&host_readonly, |this, _, cx| {
-            this.sync_deep_link(cx);
-            cx.notify();
-        });
         let ws_sub = cx.observe(&workspace, |this, w, cx| {
             let ws = w.read(cx);
             let now_vis = ws.active_sphere == CloakSphere::Regents && !ws.help_open;
             let snap = this.session.read(cx).clone();
             this.on_visibility_changed(now_vis, &snap, cx);
         });
-        let mut view = Self {
+        Self {
             workspace: workspace.downgrade(),
             workspace_entity_id: ws_id,
             service,
             session,
-            host_readonly,
             active_slug: RegentsSlug::Gallery,
             is_visible: true,
             filter_query: String::new(),
@@ -187,10 +193,25 @@ impl RegentsWorkbenchView {
             siwa_code_input: None,
             guardian_pass_input: None,
             mounted_window_id: None,
-            _subscriptions: vec![sess_sub, host_sub, ws_sub],
-        };
-        view.sync_deep_link(cx);
-        view
+            _subscriptions: vec![sess_sub, ws_sub],
+        }
+    }
+
+    fn set_input(
+        slot: &Option<Entity<InputState>>,
+        val: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(inp) = slot {
+            inp.update(cx, |s, cx| s.set_value(val, window, cx));
+        }
+    }
+
+    fn read_input(slot: &Option<Entity<InputState>>, cx: &App) -> String {
+        slot.as_ref()
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_default()
     }
 
     fn fail(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -244,23 +265,6 @@ impl RegentsWorkbenchView {
         self.editing_draft = false;
         self.pending_external_url = None;
         self.staged_ask_prompt = None;
-    }
-
-    pub(crate) fn sync_deep_link(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(dl) = self.host_readonly.read(cx).last_deep_link.clone() else {
-            return false;
-        };
-        let Some((sub, item_id)) =
-            parse_deep_link_sub_route(&dl, &["Deep link routed to Regents ("])
-        else {
-            return false;
-        };
-        self.apply_sub_route(Some(sub), item_id);
-        let consumed = mark_deep_link_consumed(&dl);
-        self.host_readonly.update(cx, |h, _| {
-            h.last_deep_link = Some(consumed);
-        });
-        true
     }
 
     pub(crate) fn reset_scroll(&self) {
@@ -325,9 +329,7 @@ impl RegentsWorkbenchView {
         }
         if self.pending_clear_search {
             self.pending_clear_search = false;
-            if let Some(inp) = &self.search_input {
-                inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-            }
+            Self::set_input(&self.search_input, String::new(), window, cx);
         }
         if self.mounted_window_id.is_none() {
             let win_id = window.window_handle().window_id();
@@ -344,18 +346,12 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn clear_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_clear_secrets = false;
-        for inp in [&self.siwa_code_input, &self.guardian_pass_input]
-            .into_iter()
-            .flatten()
-        {
-            inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
+        Self::set_input(&self.siwa_code_input, String::new(), window, cx);
+        Self::set_input(&self.guardian_pass_input, String::new(), window, cx);
     }
 
     pub(crate) fn close_agents_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(inp) = &self.siwa_code_input {
-            inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
+        Self::set_input(&self.siwa_code_input, String::new(), window, cx);
         self.agents_modal_open = false;
     }
 
@@ -370,12 +366,8 @@ impl RegentsWorkbenchView {
                 body: "What I observed — next safe step".into(),
             })
             .clone();
-        if let Some(inp) = &self.draft_title_input {
-            inp.update(cx, |s, cx| s.set_value(draft.title, window, cx));
-        }
-        if let Some(inp) = &self.draft_body_input {
-            inp.update(cx, |s, cx| s.set_value(draft.body, window, cx));
-        }
+        Self::set_input(&self.draft_title_input, draft.title, window, cx);
+        Self::set_input(&self.draft_body_input, draft.body, window, cx);
         self.editing_draft = true;
         cx.notify();
     }
@@ -413,7 +405,6 @@ impl RegentsWorkbenchView {
             self.invalidate_in_flight();
             self.pending_external_url = None;
         } else {
-            self.sync_deep_link(cx);
             self.on_session_changed(sess, cx);
         }
         cx.notify();
@@ -474,9 +465,7 @@ impl RegentsWorkbenchView {
         self.status_notice = None;
         self.error_notice = None;
         self.pending_clear_search = false;
-        if let Some(inp) = &self.search_input {
-            inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
+        Self::set_input(&self.search_input, String::new(), window, cx);
         cx.notify();
     }
 
@@ -490,16 +479,8 @@ impl RegentsWorkbenchView {
             self.results_by_slug
                 .insert(slug, build_regents_results(slug, mode));
         }
-        self.techtree_orders = match mode {
-            BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => preview_techtree_orders().into_iter().take(1).collect(),
-            BreakUiMode::WorstCase | BreakUiMode::Huge => preview_techtree_orders(),
-        };
-        self.aztec_handoffs = match mode {
-            BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => preview_aztec_zktls_sessions().into_iter().take(1).collect(),
-            BreakUiMode::WorstCase | BreakUiMode::Huge => preview_aztec_zktls_sessions(),
-        };
+        self.techtree_orders = preview_for_mode(mode, preview_techtree_orders);
+        self.aztec_handoffs = preview_for_mode(mode, preview_aztec_zktls_sessions);
         self.siwa_agents = match mode {
             BreakUiMode::Normal => load_readonly_siwa_agents(&self.service),
             BreakUiMode::Empty => Vec::new(),
@@ -606,7 +587,7 @@ impl RegentsWorkbenchView {
                 "schema_version": "regents.repair-record.v1",
                 "recorded_check": {
                     "recipe_id": "ssh-known-hosts-pin",
-                    "observed_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "observed_at": now_rfc3339(chrono::Utc::now()),
                     "before_status": "fail", "after_status": "pass"
                 }
             });
@@ -693,11 +674,7 @@ impl RegentsWorkbenchView {
         if self.session.read(cx).locked {
             return self.fail("Unlock Cloak before creating a SIWA identity.", cx);
         }
-        let raw = self
-            .siwa_name_input
-            .as_ref()
-            .map(|i| i.read(cx).value().to_string())
-            .unwrap_or_default();
+        let raw = Self::read_input(&self.siwa_name_input, cx);
         let clean = cloak_core::PrivacyShield::strip_invisible_smuggling_chars(&raw)
             .trim()
             .to_owned();
@@ -721,9 +698,7 @@ impl RegentsWorkbenchView {
             active_grants_summary: "On this device · 0 remote grants".into(),
         });
         self.selected_siwa_id = Some(new_id);
-        if let Some(inp) = &self.siwa_name_input {
-            inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
+        Self::set_input(&self.siwa_name_input, String::new(), window, cx);
         self.ok_note(
             format!("Created local SIWA identity '{clean}' on this device."),
             cx,
@@ -747,17 +722,11 @@ impl RegentsWorkbenchView {
                 cx,
             );
         }
-        let code = self
-            .siwa_code_input
-            .as_ref()
-            .map(|i| i.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
-        if code.is_empty() {
+        let code = Self::read_input(&self.siwa_code_input, cx);
+        if code.trim().is_empty() {
             return self.fail("Enter a one-time pairing code from Regents Web.", cx);
         }
-        if let Some(inp) = &self.siwa_code_input {
-            inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
+        Self::set_input(&self.siwa_code_input, String::new(), window, cx);
         if let Some(sel) = self.selected_siwa_id.clone()
             && let Some(agent) = self.siwa_agents.iter().find(|a| a.agent_id == sel)
         {
@@ -833,9 +802,10 @@ impl RegentsWorkbenchView {
             return;
         }
         let now = chrono::Utc::now();
-        let ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let exp = (now + chrono::Duration::minutes(15))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let (ts, exp) = (
+            now_rfc3339(now),
+            now_rfc3339(now + chrono::Duration::minutes(15)),
+        );
         let sid = uuid::Uuid::new_v4().to_string();
         let (act, cur, minor, scheme, net) = (
             AztecZkTlsAction::Fund,
@@ -923,7 +893,7 @@ impl RegentsWorkbenchView {
                 &entry.session_id[..8.min(entry.session_id.len())]
             ));
             entry.revision = entry.revision.saturating_add(1);
-            entry.updated_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            entry.updated_at = now_rfc3339(now);
             self.ok_note(
                 format!(
                     "Preview proof staged for {fiat_currency} {fiat_amount_minor} minor units."
@@ -955,7 +925,7 @@ impl RegentsWorkbenchView {
         }
         let caps = self.service.platform_capabilities();
         let now = chrono::Utc::now();
-        let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_str = now_rfc3339(now);
         let Some(entry) = self
             .aztec_handoffs
             .iter_mut()
@@ -1034,17 +1004,11 @@ impl RegentsWorkbenchView {
             self.clear_secret_inputs(window, cx);
             return self.fail("Unlock Cloak before staging a Guardian Vault backup.", cx);
         }
-        let pass = self
-            .guardian_pass_input
-            .as_ref()
-            .map(|i| i.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
-        if pass.chars().count() < 12 {
+        let pass = Self::read_input(&self.guardian_pass_input, cx);
+        if pass.trim().chars().count() < 12 {
             return self.fail("Use a recovery passphrase of at least 12 characters.", cx);
         }
-        if let Some(inp) = &self.guardian_pass_input {
-            inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
+        Self::set_input(&self.guardian_pass_input, String::new(), window, cx);
         self.guardian_modal_open = false;
         self.ok_note("Recovery passphrase validated locally and cleared.", cx);
     }

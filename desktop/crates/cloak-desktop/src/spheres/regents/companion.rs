@@ -9,12 +9,11 @@ use super::state::RegentsWorkbenchView;
 use crate::state::{AppSession, CloakSphere};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, choice_btn, col, end_truncate,
-    grouped_rows, human_plural, kv_sub, middle_truncate, modal_frame, notice_banner, pick,
-    quiet_value, row_wrap, section_header,
+    Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, choice_btn, col, end_truncate,
+    grouped_rows, human_plural, input_bar, kv_sub, middle_truncate, modal_frame, muted_card_box,
+    pick, quiet_value, row_sub, row_wrap, section_heading_xs, section_sub,
 };
-use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{ActiveTheme as _, h_flex, input::Input, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -86,33 +85,25 @@ impl RegentsWorkbenchView {
             } else {
                 quiet_value(order.verdict.clone(), cx).into_any_element()
             };
-            order_rows.push(
-                adaptive_row(order.title.clone(), Some(sub.into()), right, cx).into_any_element(),
-            );
+            order_rows.push(row_sub(order.title.clone(), sub, right, cx));
         }
         col()
             .id("regents-account-card")
-            .child(section_header(
+            .child(section_sub(
                 "Regents Account & Techtree Deliveries",
-                Some(
-                    concat!(
-                        "OAuth PKCE device link across web and Regents Mobile. ",
-                        "Local AI, Library, Anonymous Cloud, and local wallets need no account."
-                    )
-                    .into(),
+                concat!(
+                    "OAuth PKCE device link across web and Regents Mobile. ",
+                    "Local AI, Library, Anonymous Cloud, and local wallets need no account."
                 ),
                 cx,
             ))
             .when(!allowed, |el| {
-                el.child(notice_banner(
+                el.child(banner(
                     NoticeTone::SecurityOrange,
                     "Regents Account network sync paused by global privacy mode",
-                    Some(
-                        concat!(
-                            "Switch global Settings to Cloud allowed (with Offline Session off) ",
-                            "to link an account or download Techtree packages."
-                        )
-                        .into(),
+                    concat!(
+                        "Switch global Settings to Cloud allowed (with Offline Session off) ",
+                        "to link an account or download Techtree packages."
                     ),
                     cx,
                 ))
@@ -199,16 +190,10 @@ impl RegentsWorkbenchView {
         ));
         if self.guardian_modal_open {
             comp_rows.push(
-                h_flex()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .when_some(self.guardian_pass_input.as_ref(), |el, inp| {
-                        el.child(Input::new(inp).id("guardian-pass-input").flex_1())
-                    })
-                    .child(btn(
+                input_bar(
+                    "guardian-pass-input",
+                    self.guardian_pass_input.as_ref(),
+                    btn(
                         "guardian-stage-confirm",
                         "Validate Passphrase",
                         Btn::Primary,
@@ -216,8 +201,11 @@ impl RegentsWorkbenchView {
                         cx.listener(|this, _, window, cx| {
                             this.stage_guardian_vault_backup(window, cx)
                         }),
-                    ))
-                    .into_any_element(),
+                    ),
+                )
+                .px_3()
+                .py_2()
+                .into_any_element(),
             );
         }
         comp_rows.push(kv_sub(
@@ -252,48 +240,42 @@ impl RegentsWorkbenchView {
             ));
         }
 
-        let mut aztec_rows: Vec<AnyElement> = vec![
-            adaptive_row(
-                format!(
-                    "aztec-zktls Revolut Handoff Queue ({}{})",
-                    aztec_summary.network,
-                    pick(aztec_summary.is_preview_network, " · Preview", "")
-                ),
-                Some(
-                    format!(
-                        "Status: {} · Tor: {} · PXE ready: {} · Revolut rail: {} · {}",
-                        aztec_summary.status,
-                        aztec_summary.tor_posture,
-                        aztec_summary.pxe_ready,
-                        aztec_summary.revolut_rail_enabled,
-                        aztec_summary
-                            .shielded_balance_text
-                            .as_deref()
-                            .unwrap_or("No active shielded balance")
-                    )
-                    .into(),
-                ),
-                h_flex()
-                    .gap_1()
-                    .child(quiet_value(
-                        human_plural(
-                            aztec_summary.pending_handoff_count,
-                            "active handoff",
-                            "active handoffs",
-                        ),
-                        cx,
-                    ))
-                    .child(btn(
-                        "aztec-create-handoff",
-                        "New Intent",
-                        Btn::Ghost,
-                        !can_aztec_net,
-                        cx.listener(|this, _, _, cx| this.create_aztec_zktls_handoff(cx)),
-                    )),
-                cx,
-            )
-            .into_any_element(),
-        ];
+        let mut aztec_rows: Vec<AnyElement> = vec![row_sub(
+            format!(
+                "aztec-zktls Revolut Handoff Queue ({}{})",
+                aztec_summary.network,
+                pick(aztec_summary.is_preview_network, " · Preview", "")
+            ),
+            format!(
+                "Status: {} · Tor: {} · PXE ready: {} · Revolut rail: {} · {}",
+                aztec_summary.status,
+                aztec_summary.tor_posture,
+                aztec_summary.pxe_ready,
+                aztec_summary.revolut_rail_enabled,
+                aztec_summary
+                    .shielded_balance_text
+                    .as_deref()
+                    .unwrap_or("No active shielded balance")
+            ),
+            h_flex()
+                .gap_1()
+                .child(quiet_value(
+                    human_plural(
+                        aztec_summary.pending_handoff_count,
+                        "active handoff",
+                        "active handoffs",
+                    ),
+                    cx,
+                ))
+                .child(btn(
+                    "aztec-create-handoff",
+                    "New Intent",
+                    Btn::Ghost,
+                    !can_aztec_net,
+                    cx.listener(|this, _, _, cx| this.create_aztec_zktls_handoff(cx)),
+                )),
+            cx,
+        )];
 
         for h in &self.aztec_handoffs {
             let eff = h.effective_status(now_unix);
@@ -351,53 +333,41 @@ impl RegentsWorkbenchView {
             } else {
                 quiet_value(eff.display_label(), cx).into_any_element()
             };
-            aztec_rows.push(
-                adaptive_row(
-                    format!(
-                        "{} ({})",
-                        h.expected_amount_display,
-                        h.revolut_revtag.as_deref().unwrap_or("Revolut")
-                    ),
-                    Some(
-                        format!(
-                            "{} · {} · rev {} · {} · {}",
-                            h.zk_tls_scheme.display_label(),
-                            pick(staged, "Preview Staged", eff.display_label()),
-                            h.revision,
-                            proof_note,
-                            h.aztec_recipient_short.as_deref().unwrap_or("no recipient")
-                        )
-                        .into(),
-                    ),
-                    actions,
-                    cx,
-                )
-                .into_any_element(),
-            );
+            aztec_rows.push(row_sub(
+                format!(
+                    "{} ({})",
+                    h.expected_amount_display,
+                    h.revolut_revtag.as_deref().unwrap_or("Revolut")
+                ),
+                format!(
+                    "{} · {} · rev {} · {} · {}",
+                    h.zk_tls_scheme.display_label(),
+                    pick(staged, "Preview Staged", eff.display_label()),
+                    h.revision,
+                    proof_note,
+                    h.aztec_recipient_short.as_deref().unwrap_or("no recipient")
+                ),
+                actions,
+                cx,
+            ));
         }
 
         col()
             .id("regents-phone-companion-card")
-            .child(section_header(
+            .child(section_sub(
                 "Phone Companion (cloak-handoff) & aztec-zktls Revolut Queue",
-                Some(
-                    format!(
-                        "Bonjour {CLOAK_HANDOFF_BONJOUR_SERVICE} (port {CLOAK_HANDOFF_DEFAULT_PORT}) · iOS (29229ad8) & Android (75f398ec)."
-                    )
-                    .into(),
+                format!(
+                    "Bonjour {CLOAK_HANDOFF_BONJOUR_SERVICE} (port {CLOAK_HANDOFF_DEFAULT_PORT}) · iOS (29229ad8) & Android (75f398ec)."
                 ),
                 cx,
             ))
             .when(caps.os != "macos", |el| {
-                el.child(notice_banner(
+                el.child(banner(
                     NoticeTone::Neutral,
                     "Aztec Revolut zkTLS handoffs are preview-only on Windows/Linux until the runtime pack ships",
-                    Some(
-                        format!(
-                            "Running on {}/{}. Phone Companion LAN/Tailscale pairing, Guardian Vault, and Mesh peers work cross-platform.",
-                            caps.os, caps.arch
-                        )
-                        .into(),
+                    format!(
+                        "Running on {}/{}. Phone Companion LAN/Tailscale pairing, Guardian Vault, and Mesh peers work cross-platform.",
+                        caps.os, caps.arch
                     ),
                     cx,
                 ))
@@ -459,14 +429,10 @@ impl RegentsWorkbenchView {
         })
         .when_some(selected, |el, agent| {
             el.child(
-                v_flex()
-                    .w_full()
+                muted_card_box("siwa-selected-agent-panel", cx)
                     .p_2p5()
                     .gap_1()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(div().text_xs().font_semibold().child(format!(
+                    .child(section_heading_xs(format!(
                         "{} · {} · {}",
                         agent.name,
                         agent.status,
@@ -482,60 +448,47 @@ impl RegentsWorkbenchView {
                     )),
             )
         })
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .when_some(self.siwa_name_input.as_ref(), |el, inp| {
-                    el.child(Input::new(inp).id("siwa-agent-name-input").flex_1())
-                })
-                .child(btn(
-                    "siwa-create-agent-btn",
-                    "Create Local Agent",
-                    Btn::Ghost,
-                    sess.locked,
-                    cx.listener(|this, _, window, cx| this.create_local_siwa_agent(window, cx)),
-                )),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .when_some(self.siwa_code_input.as_ref(), |el, inp| {
-                    el.child(Input::new(inp).id("siwa-pair-code-input").flex_1())
-                })
-                .child(btn(
-                    "siwa-pair-agent-btn",
-                    "Pair Agent",
-                    Btn::Primary,
-                    !online || sess.locked || !has_code || selected.is_none(),
-                    cx.listener(|this, _, window, cx| this.pair_selected_siwa_agent(window, cx)),
-                )),
-        )
-        .child(
-            row_wrap()
-                .w_full()
-                .gap_2()
-                .child(act_btn(
-                    "agents-open-incognito",
-                    "Open Cloak Incognito",
-                    Btn::Ghost,
-                    cx.listener(|this, _, window, cx| {
-                        this.close_agents_modal(window, cx);
-                        this.open_sphere(CloakSphere::Apps, window, cx);
-                    }),
-                ))
-                .child(act_btn(
-                    "agents-open-settings",
-                    "Global Connection Settings",
-                    Btn::Ghost,
-                    cx.listener(|this, _, window, cx| {
-                        this.close_agents_modal(window, cx);
-                        this.open_sphere(CloakSphere::Settings, window, cx);
-                    }),
-                )),
-        )
+        .child(input_bar(
+            "siwa-agent-name-input",
+            self.siwa_name_input.as_ref(),
+            btn(
+                "siwa-create-agent-btn",
+                "Create Local Agent",
+                Btn::Ghost,
+                sess.locked,
+                cx.listener(|this, _, window, cx| this.create_local_siwa_agent(window, cx)),
+            ),
+        ))
+        .child(input_bar(
+            "siwa-pair-code-input",
+            self.siwa_code_input.as_ref(),
+            btn(
+                "siwa-pair-agent-btn",
+                "Pair Agent",
+                Btn::Primary,
+                !online || sess.locked || !has_code || selected.is_none(),
+                cx.listener(|this, _, window, cx| this.pair_selected_siwa_agent(window, cx)),
+            ),
+        ))
+        .child(btn_pair(
+            act_btn(
+                "agents-open-incognito",
+                "Open Cloak Incognito",
+                Btn::Ghost,
+                cx.listener(|this, _, window, cx| {
+                    this.close_agents_modal(window, cx);
+                    this.open_sphere(CloakSphere::Apps, window, cx);
+                }),
+            ),
+            act_btn(
+                "agents-open-settings",
+                "Global Connection Settings",
+                Btn::Ghost,
+                cx.listener(|this, _, window, cx| {
+                    this.close_agents_modal(window, cx);
+                    this.open_sphere(CloakSphere::Settings, window, cx);
+                }),
+            ),
+        ))
     }
 }

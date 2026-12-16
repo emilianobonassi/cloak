@@ -9,17 +9,12 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     evaluate_safe_zodiac_policy,
 };
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, btn, col, end_truncate, grouped_rows, human_plural, kv_group, kv_sub,
-    middle_truncate, modal_frame, notice_banner, pick, section_header, status_pill,
-    virtual_list_frame, vlist_row,
+    Btn, NoticeTone, act_btn, action_group, banner, btn, col, end_truncate, grouped_rows,
+    human_plural, kv_sub, labeled_checkbox, list_or_notice, middle_truncate, modal_frame, pick,
+    section_kv, section_sub, status_pill, virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    checkbox::Checkbox,
-    h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -89,12 +84,10 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let body: AnyElement = match st.clear_sign_plan.as_ref() {
-            None => notice_banner(
+            None => banner(
                 NoticeTone::Neutral,
                 "No ERC-7730 clear-sign plan staged",
-                Some(
-                    "Stage a transfer, revoke, Safe batch, HOPR connect, or Monerium order.".into(),
-                ),
+                "Stage a transfer, revoke, Safe batch, HOPR connect, or Monerium order.",
                 cx,
             )
             .into_any_element(),
@@ -158,72 +151,52 @@ impl WorkspaceWindow {
                     all_acks && !stale && !offline_or_local && !st.clear_sign_dry_run_confirmed;
                 col()
                     .when_some(st.clear_sign_mutated_banner.clone(), |el, msg| {
-                        el.child(notice_banner(
-                            NoticeTone::ErrorRed,
-                            "Plan mutated — acks cleared",
-                            Some(msg.into()),
-                            cx,
-                        ))
+                        el.child(banner(NoticeTone::ErrorRed, "Plan mutated — acks cleared", msg, cx))
                     })
                     .when(plan.is_mainnet, |el| {
-                        el.child(notice_banner(
+                        el.child(banner(
                             NoticeTone::SecurityOrange,
                             "Mainnet live funds guard",
-                            Some(
-                                "Explicit opt-in required per tx; pressing Enter never confirms."
-                                    .into(),
-                            ),
+                            "Explicit opt-in required per tx; pressing Enter never confirms.",
                             cx,
                         ))
                     })
                     .child(grouped_rows("clear-sign-fields-group", rows, cx))
-                    .child(notice_banner(
+                    .child(banner(
                         NoticeTone::Neutral,
                         "Privacy & Execution Boundary",
-                        Some(
-                            format!("{} {}", plan.disclosure_note, plan.honest_execution_boundary)
-                                .into(),
-                        ),
+                        format!("{} {}", plan.disclosure_note, plan.honest_execution_boundary),
                         cx,
                     ))
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .children(plan.required_acks.iter().map(|(id, lbl)| {
-                                let aid = id.clone();
-                                Checkbox::new(format!("pf-cs-ack-{id}"))
-                                    .label(lbl.clone())
-                                    .checked(st.clear_sign_acks.contains(id))
-                                    .disabled(stale || st.clear_sign_dry_run_confirmed)
-                                    .on_change(cx.listener(move |this, checked, _, cx| {
-                                        let id_c = aid.clone();
-                                        let c = *checked;
-                                        this.pf_update(cx, |s| {
-                                            if c {
-                                                s.clear_sign_acks.insert(id_c);
-                                            } else {
-                                                s.clear_sign_acks.remove(&id_c);
-                                            }
-                                        });
-                                    }))
-                            })),
-                    )
+                    .child(v_flex().gap_1p5().children(plan.required_acks.iter().map(|(id, lbl)| {
+                        let aid = id.clone();
+                        labeled_checkbox(
+                            format!("pf-cs-ack-{id}"),
+                            lbl.clone(),
+                            st.clear_sign_acks.contains(id),
+                            stale || st.clear_sign_dry_run_confirmed,
+                            cx.listener(move |this, checked, _, cx| {
+                                let (id_c, c) = (aid.clone(), *checked);
+                                this.pf_update(cx, |s| {
+                                    if c {
+                                        s.clear_sign_acks.insert(id_c);
+                                    } else {
+                                        s.clear_sign_acks.remove(&id_c);
+                                    }
+                                });
+                            }),
+                        )
+                    })))
                     .when(st.clear_sign_dry_run_confirmed, |el| {
-                        el.child(notice_banner(
+                        el.child(banner(
                             NoticeTone::InfoBlue,
                             "Dry-run review recorded (not broadcast)",
-                            Some(
-                                "ApprovalBindingV3 verified locally; attach verified custody sidecar to execute."
-                                    .into(),
-                            ),
+                            "ApprovalBindingV3 verified locally; attach verified custody sidecar to execute.",
                             cx,
                         ))
                     })
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .flex_wrap()
+                        wrap_bar()
                             .justify_between()
                             .child(act_btn(
                                 "pf-cs-sim-mutation",
@@ -231,8 +204,7 @@ impl WorkspaceWindow {
                                 Btn::Ghost,
                                 cx.listener(|this, _, _, cx| {
                                     this.pf_update(cx, |s| {
-                                        s.clear_sign_revision =
-                                            s.clear_sign_revision.saturating_add(1);
+                                        s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
                                         let rev = s.clear_sign_revision;
                                         s.invalidate_clear_sign(&format!(
                                             "Mutated to rev {rev}; all checkboxes cleared."
@@ -241,18 +213,18 @@ impl WorkspaceWindow {
                                 }),
                             ))
                             .child(
-                                Button::new("pf-cs-confirm-plan")
-                                    .small()
-                                    .primary()
-                                    .label(pick(
+                                btn(
+                                    "pf-cs-confirm-plan",
+                                    pick(
                                         st.clear_sign_dry_run_confirmed,
                                         "Dry-Run Recorded",
                                         "Verify Plan & Record Dry-Run",
-                                    ))
-                                    .disabled(!can_confirm)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_staged_clear_sign(cx);
-                                    })),
+                                    ),
+                                    Btn::Primary,
+                                    !can_confirm,
+                                    cx.listener(|this, _, _, cx| this.confirm_staged_clear_sign(cx)),
+                                )
+                                .small(),
                             ),
                     )
                     .into_any_element()
@@ -404,24 +376,26 @@ impl WorkspaceWindow {
                 .collect()
         };
         let body = col()
-            .child(notice_banner(
+            .child(banner(
                 NoticeTone::SecurityOrange,
                 "Honest Hardware Protocol Boundary",
-                Some(HARDWARE_SIGNER_BOUNDARY_NOTICE.into()),
+                HARDWARE_SIGNER_BOUNDARY_NOTICE,
                 cx,
             ))
-            .child(section_header(
+            .child(action_group(
+                "private-hw-devices-group",
                 format!(
                     "Detected Devices ({})",
                     human_plural(devices.len(), "device", "devices")
                 ),
                 None,
+                dev_rows,
                 cx,
             ))
-            .child(grouped_rows("private-hw-devices-group", dev_rows, cx))
-            .child(section_header("Minimum Firmware Policy", None, cx))
-            .child(kv_group(
+            .child(section_kv(
                 "private-hw-min-fw",
+                "Minimum Firmware Policy",
+                None,
                 [
                     (
                         "Ledger Nano S",
@@ -462,15 +436,10 @@ impl WorkspaceWindow {
         let total = items.len();
         let rows = Arc::new(items);
         let weak_self = cx.weak_entity();
-        let list_el: AnyElement = if total == 0 {
-            notice_banner(
-                NoticeTone::Neutral,
-                "No ERC-20 spending approvals loaded",
-                Some("Attach a verified Tor RPC scanner to inspect live token approvals.".into()),
-                cx,
-            )
-            .into_any_element()
-        } else {
+        let list_el = list_or_notice(
+            total == 0,
+            "No ERC-20 spending approvals loaded",
+            "Attach a verified Tor RPC scanner to inspect live token approvals.",
             virtual_list_frame(
                 "private-modal-allowance-frame",
                 264.0,
@@ -538,20 +507,14 @@ impl WorkspaceWindow {
                 .track_scroll(&st.modal_allowance_scroll)
                 .size_full(),
                 cx,
-            )
-            .into_any_element()
-        };
+            ),
+            cx,
+        );
 
         let body = col()
-            .child(section_header(
-                format!(
-                    "Token Allowances ({})",
-                    human_plural(total, "approval", "approvals")
-                ),
-                Some(
-                    "Honest 4-state: Unlimited, Active · Bounded, Revoke pending, Revoked · Verified 0."
-                        .into(),
-                ),
+            .child(section_sub(
+                format!("Token Allowances ({})", human_plural(total, "approval", "approvals")),
+                "Honest 4-state: Unlimited, Active · Bounded, Revoke pending, Revoked · Verified 0.",
                 cx,
             ))
             .child(list_el)
@@ -591,13 +554,10 @@ impl WorkspaceWindow {
             });
         let body = col()
             .child(grouped_rows("private-audit-checklist", rows, cx))
-            .child(notice_banner(
+            .child(banner(
                 NoticeTone::Neutral,
                 "5-Layer Cryptographic Boundary",
-                Some(
-                    "Account auth (EIP-191/712) · Proofs (BN254/PQ SNARK) · ML-KEM-768/AES-GCM · 0600 Backups · Tor."
-                        .into(),
-                ),
+                "Account auth (EIP-191/712) · Proofs (BN254/PQ SNARK) · ML-KEM-768/AES-GCM · 0600 Backups · Tor.",
                 cx,
             ))
             .into_any_element();

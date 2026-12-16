@@ -7,9 +7,10 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::app_platform::{DomainMcpDescriptor, domain_mcp_registry};
 use cloak_core::permissions::{ContextPermissionScope, PermissionDuration};
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, choice_strip, empty_group,
-    end_truncate, grouped_rows, header_bar, human_plural, kv_sub, notice_banner, pick, quiet_value,
-    row_wrap, section_header, v_scroll, vlist_flex_frame, vlist_row,
+    BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, banner, btn_pair,
+    choice_strip, end_truncate, grouped_rows, header_bar, human_plural, kv_sub, list_or_notice,
+    maybe_group_rows, pick, quiet_value, row_wrap, section_sub, v_scroll, vlist_flex_frame,
+    vlist_row,
 };
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
@@ -134,9 +135,8 @@ impl WorkspaceWindow {
         let rows_ref = Rc::clone(&filtered);
 
         let (wid_cat, weak_cat) = (self.window_id.clone(), cx.weak_entity());
-        let filters = row_wrap()
-            .gap_1()
-            .child(choice_strip(
+        let filters = btn_pair(
+            choice_strip(
                 "act-cat",
                 &[
                     ("All", "All"),
@@ -153,8 +153,8 @@ impl WorkspaceWindow {
                         .activity_category_filter = cat;
                     let _ = weak_cat.update(cx, |_, cx| cx.notify());
                 },
-            ))
-            .child(act_btn(
+            ),
+            act_btn(
                 "act-open-search-btn",
                 pick(
                     ui.activity_search_input.is_some(),
@@ -194,8 +194,10 @@ impl WorkspaceWindow {
                     window.focus(&fh, cx);
                     cx.notify();
                 }),
-            ))
-            .into_any_element();
+            ),
+        )
+        .gap_1()
+        .into_any_element();
 
         v_flex()
             .id("apps-live-activity-surface")
@@ -211,16 +213,11 @@ impl WorkspaceWindow {
             .when_some(ui.activity_search_input.clone(), |el, inp| {
                 el.child(Input::new(&inp).id("apps-activity-search-input").w_full())
             })
-            .when(count == 0, |el| {
-                el.child(notice_banner(
-                    NoticeTone::Neutral,
-                    "No matching activity events",
-                    Some("Clear filters or trigger a Connected App or review action to record events.".into()),
-                    cx,
-                ))
-            })
-            .when(count > 0, |el| {
-                el.child(vlist_flex_frame(
+            .child(list_or_notice(
+                count == 0,
+                "No matching activity events",
+                "Clear filters or trigger a Connected App or review action to record events.",
+                vlist_flex_frame(
                     "apps-activity-virtual-frame",
                     260.0,
                     uniform_list(
@@ -258,8 +255,9 @@ impl WorkspaceWindow {
                     )
                     .size_full(),
                     cx,
-                ))
-            })
+                ),
+                cx,
+            ))
     }
 
     pub(super) fn render_permissions_tab(
@@ -276,42 +274,36 @@ impl WorkspaceWindow {
 
         v_scroll("apps-permissions-scroll")
             .gap_4()
-            .child(section_header(
+            .child(section_sub(
                 format!(
                     "Context Permission Grants ({})",
                     human_plural(display_grants.len(), "grant", "grants")
                 ),
-                Some(
-                    "Scoped, revocable context grants; hard-blocked scopes can never be granted."
-                        .into(),
-                ),
+                "Scoped, revocable context grants; hard-blocked scopes can never be granted.",
                 cx,
             ))
             .child(self.render_permission_grants_group(&display_grants, cx))
-            .child(notice_banner(
+            .child(banner(
                 NoticeTone::SecurityOrange,
                 format!(
                     "Permanently Hard-Blocked Scopes ({})",
                     matrix.hard_blocked_scopes.len()
                 ),
-                Some(
-                    ContextPermissionScope::ALL
-                        .iter()
-                        .filter(|s| s.is_hard_blocked())
-                        .map(|s| s.title())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
-                        .into(),
-                ),
+                ContextPermissionScope::ALL
+                    .iter()
+                    .filter(|s| s.is_hard_blocked())
+                    .map(|s| s.title())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
                 cx,
             ))
-            .child(section_header(
+            .child(section_sub(
                 format!(
                     "MCP Authorization Matrix ({} matrix rows · {} live domains)",
                     matrix.domains.len(),
                     registry.len()
                 ),
-                Some(matrix.policy_note.clone().into()),
+                matrix.policy_note.clone(),
                 cx,
             ))
             .child(self.render_mcp_authz_matrix_group(ui, matrix, registry, cx))
@@ -322,43 +314,44 @@ impl WorkspaceWindow {
         grants: &[PermissionGrantUiRow],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        if grants.is_empty() {
-            return empty_group(
-                "apps-permission-grants-group",
-                "No active Context Permission grants. Apps will prompt on next access.",
-                cx,
-            );
-        }
-        let rows = grants.iter().map(|grant| {
-            let gid = grant.id.clone();
-            let dur = match grant.duration {
-                PermissionDuration::Once => "Once",
-                PermissionDuration::OneHour => "1 hour",
-                PermissionDuration::UntilRevoked => "Until revoked",
-            };
-            let uses = grant
-                .remaining_uses
-                .map(|u| format!(" · {} left", human_plural(u as usize, "use", "uses")))
-                .unwrap_or_default();
-            action_row(
-                format!(
-                    "{} · {}",
-                    end_truncate(&grant.app_name, 34),
-                    grant.scope.title()
-                ),
-                format!("{dur}{uses} · {}", grant.budget_label),
-                (format!("revoke-perm-{gid}"), "Revoke", Btn::Danger, false),
-                cx.listener(move |this, _, _, cx| {
-                    let id_c = gid.clone();
-                    this.update_apps_ui(cx, |st| {
-                        st.perm_grants.retain(|g| g.id != id_c);
-                        st.dismissed_preview_ids.insert(id_c);
-                    });
-                }),
-                cx,
-            )
-        });
-        grouped_rows("apps-permission-grants-group", rows, cx)
+        let rows: Vec<AnyElement> = grants
+            .iter()
+            .map(|grant| {
+                let gid = grant.id.clone();
+                let dur = match grant.duration {
+                    PermissionDuration::Once => "Once",
+                    PermissionDuration::OneHour => "1 hour",
+                    PermissionDuration::UntilRevoked => "Until revoked",
+                };
+                let uses = grant
+                    .remaining_uses
+                    .map(|u| format!(" · {} left", human_plural(u as usize, "use", "uses")))
+                    .unwrap_or_default();
+                action_row(
+                    format!(
+                        "{} · {}",
+                        end_truncate(&grant.app_name, 34),
+                        grant.scope.title()
+                    ),
+                    format!("{dur}{uses} · {}", grant.budget_label),
+                    (format!("revoke-perm-{gid}"), "Revoke", Btn::Danger, false),
+                    cx.listener(move |this, _, _, cx| {
+                        let id_c = gid.clone();
+                        this.update_apps_ui(cx, |st| {
+                            st.perm_grants.retain(|g| g.id != id_c);
+                            st.dismissed_preview_ids.insert(id_c);
+                        });
+                    }),
+                    cx,
+                )
+            })
+            .collect();
+        maybe_group_rows(
+            "apps-permission-grants-group",
+            "No active Context Permission grants. Apps will prompt on next access.",
+            rows,
+            cx,
+        )
     }
 
     fn render_mcp_authz_matrix_group(
@@ -387,8 +380,8 @@ impl WorkspaceWindow {
                 let dom_id = entry.domain_id.clone();
                 let summary = format!(
                     "Read-only: {read_cnt} · Mutating/Propose: {propose_cnt} · Proposal required: {} · Remote default: {}",
-                    if entry.requires_proposal_for_mutations { "Yes" } else { "No" },
-                    if entry.remote_allowed_by_default { "true" } else { "false (explicit allowlist only)" },
+                    pick(entry.requires_proposal_for_mutations, "Yes", "No"),
+                    pick(entry.remote_allowed_by_default, "true", "false (explicit allowlist only)"),
                 );
                 v_flex()
                     .child(adaptive_row(

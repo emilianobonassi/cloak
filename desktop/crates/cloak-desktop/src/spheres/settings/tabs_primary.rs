@@ -1,7 +1,7 @@
 //! Primary Settings tabs (1–6): General, Remote Hosts, Interface, Themes, Shortcuts, Notifications.
 
 use super::schema::{
-    ColorSchemePref, ExternalConfirmOrigin, InterfaceStylePref, PaneDensityPref,
+    ColorSchemePref, ExternalConfirmOrigin, InterfaceStylePref, PaneDensityPref, RemoteHostEntry,
     RemoteHostProtocol, SettingsGlobal, SettingsInputField, SurfaceTheme, effective_remote_hosts,
     profile_wire_str,
 };
@@ -15,8 +15,8 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{LifecycleEvent, TrayMenuAction, build_redacted_notification};
 use cloak_platform::evaluate_signed_updater_gate;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, human_plural, middle_truncate, notice_banner, quiet_value,
-    section_header, settings_group,
+    BreakUiMode, NoticeTone, banner, btn_pair, col, human_plural, middle_truncate, pick,
+    quiet_value, row_wrap, section_header, section_sub, settings_group,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -108,16 +108,57 @@ const NOTIF_CATEGORIES: &[BoolPrefRow] = &[
     },
 ];
 
+pub(super) fn settings_section(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    sub: Option<SharedString>,
+    rows: impl IntoIterator<Item = AnyElement>,
+    cx: &App,
+) -> Div {
+    col()
+        .child(section_header(title, sub, cx))
+        .child(group_rows(id, rows, cx))
+}
+
 impl WorkspaceWindow {
+    pub(super) fn ext_link_row(
+        &self,
+        narrow: bool,
+        link: (&'static str, &'static str, &str, &'static str, &'static str),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id, title, subtitle, btn_label, url) = link;
+        row(
+            narrow,
+            title,
+            subtitle,
+            self.action_btn(
+                id,
+                btn_label,
+                BtnStyle::Ghost,
+                false,
+                move |this, window, cx| {
+                    let off = this.session.read(cx).offline_session_enforced;
+                    let _ = this.open_shared_external_browser_confirm(
+                        ExternalConfirmOrigin::Settings,
+                        url,
+                        off,
+                        window,
+                        cx,
+                    );
+                },
+                cx,
+            ),
+            cx,
+        )
+    }
+
     pub(super) fn render_tab_general(&self, narrow: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let sess = self.session.read(cx).clone();
         let store = self.host_readonly.read(cx).clone();
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let prefs = prefs.clone();
-        let break_mode = st.break_ui_mode;
-        let inputs = st.inputs.clone();
-
+        let (prefs, break_mode, inputs) = (prefs.clone(), st.break_ui_mode, st.inputs.clone());
         let eff = if sess.offline_session_enforced {
             SecurityProfile::LocalOnly
         } else {
@@ -187,14 +228,11 @@ impl WorkspaceWindow {
             },
         );
 
-        let update_sub = gate
-            .paused_reason
-            .as_deref()
-            .unwrap_or(if gate.auto_check_effective {
-                "Signed update checks enabled (automatic)."
-            } else {
-                "Signed update checks allowed on request."
-            });
+        let update_sub = gate.paused_reason.as_deref().unwrap_or(pick(
+            gate.auto_check_effective,
+            "Signed update checks enabled (automatic).",
+            "Signed update checks allowed on request.",
+        ));
         let mut host_rows = vec![
             row(
                 narrow,
@@ -220,9 +258,8 @@ impl WorkspaceWindow {
                     human_plural(store.tray.installed_model_count, "model", "models"),
                     human_plural(store.tray.installed_pack_count, "pack", "packs"),
                 ),
-                h_flex()
+                row_wrap()
                     .gap_1()
-                    .flex_wrap()
                     .child(self.action_btn(
                         "tray-action-toggle-pause",
                         "Tray: Toggle Pause",
@@ -304,7 +341,6 @@ impl WorkspaceWindow {
                 cx,
             )
         };
-
         let mut device_rows = vec![
             device_row,
             wide_row(
@@ -317,18 +353,11 @@ impl WorkspaceWindow {
         ];
         device_rows.extend(self.toggle_rows(GENERAL_TOGGLES, &prefs, narrow, false, cx));
 
-        let wallet_rows = kv_rows(narrow, WALLET_BOUNDARIES, cx);
-
         settings_pane("settings-pane-general")
-            .child(section_header(
-                "Connections & Global Security Profile",
-                Some(
-                    "One global control governs every workspace, download, and update check.".into(),
-                ),
-                cx,
-            ))
-            .child(group_rows(
+            .child(settings_section(
                 "settings-group-profile",
+                "Connections & Global Security Profile",
+                Some("One global control governs every workspace, download, and update check.".into()),
                 [
                     wide_row(
                         narrow,
@@ -343,11 +372,11 @@ impl WorkspaceWindow {
                         "Pauses all cloud routes, signed updates, and remote hosts immediately.",
                         self.action_btn(
                             "settings-toggle-offline",
-                            if sess.offline_session_enforced {
-                                "Disable Offline Session"
-                            } else {
-                                "Enforce Offline Session"
-                            },
+                            pick(
+                                sess.offline_session_enforced,
+                                "Disable Offline Session",
+                                "Enforce Offline Session",
+                            ),
                             BtnStyle::Default,
                             false,
                             |this, _, cx| {
@@ -375,22 +404,12 @@ impl WorkspaceWindow {
                         &format!(
                             "Cloak Incognito on localhost:{} · {}",
                             prefs.door_port,
-                            if sess.apps_paused {
-                                "Apps paused"
-                            } else {
-                                "Listening locally"
-                            }
+                            pick(sess.apps_paused, "Apps paused", "Listening locally")
                         ),
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .child(self.action_btn(
+                        btn_pair(
+                            self.action_btn(
                                 "settings-toggle-pause",
-                                if sess.apps_paused {
-                                    "Resume Connected Apps"
-                                } else {
-                                    "Pause Connected Apps"
-                                },
+                                pick(sess.apps_paused, "Resume Connected Apps", "Pause Connected Apps"),
                                 BtnStyle::Default,
                                 false,
                                 |this, _, cx| {
@@ -402,8 +421,8 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 },
                                 cx,
-                            ))
-                            .child(self.action_btn(
+                            ),
+                            self.action_btn(
                                 "settings-sim-sleep",
                                 "Simulate Sleep / Hard Lock",
                                 BtnStyle::Danger,
@@ -418,52 +437,47 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 },
                                 cx,
-                            )),
+                            ),
+                        )
+                        .gap_1(),
                         cx,
                     ),
                 ],
                 cx,
             ))
-            .child(section_header(
+            .child(settings_section(
+                "settings-host-os-section",
                 "Software Updates & Tray Controls",
                 Some(
                     "Signed updates verify post-quantum signatures and pause under Local only, Anonymous cloud, and Offline Session."
                         .into(),
                 ),
+                host_rows,
                 cx,
             ))
-            .child(group_rows("settings-host-os-section", host_rows, cx))
-            .child(section_header("Device, Launch & Locale", None, cx))
-            .child(group_rows("settings-group-device", device_rows, cx))
-            .child(section_header(
+            .child(settings_section("settings-group-device", "Device, Launch & Locale", None, device_rows, cx))
+            .child(settings_section(
+                "settings-group-wallet-boundaries",
                 "Wallet Backup Boundaries",
                 Some("Keys remain strictly on this device with zero cloud sync.".into()),
+                kv_rows(narrow, WALLET_BOUNDARIES, cx),
                 cx,
             ))
-            .child(group_rows("settings-group-wallet-boundaries", wallet_rows, cx))
     }
 
-    pub(super) fn render_tab_remote_hosts(
+    fn render_remote_hosts_panel(
         &self,
+        hosts: Vec<RemoteHostEntry>,
         narrow: bool,
+        offline: bool,
+        non_loopback_ok: bool,
+        live_removable: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let sess = self.session.read(cx).clone();
-        let db_path = self.service.db_path();
-        let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let break_mode = st.break_ui_mode;
-        let hosts = effective_remote_hosts(break_mode, &prefs.remote_hosts);
+    ) -> AnyElement {
         let host_count = hosts.len();
-        let proto = st.host_proto_draft;
-        let form_error = st.d.host_form_error.clone();
-        let inputs = st.inputs.clone();
-        let offline = sess.offline_session_enforced;
-        let non_loopback_ok = !offline && sess.security_profile == SecurityProfile::PrivateCloud;
-
-        let hosts_rc = Rc::new(hosts);
         let max_chars = if narrow { 24 } else { 52 };
-        let hosts_panel: AnyElement = if host_count == 0 {
-            settings_group("settings-group-remote-hosts", cx)
+        if host_count == 0 {
+            return settings_group("settings-group-remote-hosts", cx)
                 .flex_shrink_0()
                 .child(
                     v_flex()
@@ -471,18 +485,16 @@ impl WorkspaceWindow {
                         .gap_1()
                         .items_center()
                         .child(div().text_sm().font_medium().child("No Remote Hosts"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Add an HTTP, HTTPS, or SSH-tunneled host below to reuse models across machines."),
-                        ),
+                        .child(quiet_value(
+                            "Add an HTTP, HTTPS, or SSH-tunneled host below to reuse models across machines.",
+                            cx,
+                        )),
                 )
-                .into_any_element()
-        } else if host_count > 25 {
-            let list_data = Rc::clone(&hosts_rc);
-            let live_removable = break_mode == BreakUiMode::Normal;
-            settings_group("settings-group-remote-hosts", cx)
+                .into_any_element();
+        }
+        if host_count > 25 {
+            let list_data = Rc::new(hosts);
+            return settings_group("settings-group-remote-hosts", cx)
                 .flex_shrink_0()
                 .child(
                     uniform_list(
@@ -498,11 +510,11 @@ impl WorkspaceWindow {
                                         .map(|n| human_plural(n, "model", "models"))
                                         .unwrap_or_else(|| "Unchecked".into());
                                     let blocked_tag = if !h.is_loopback() && !non_loopback_ok {
-                                        if offline {
-                                            " · Blocked (Offline)"
-                                        } else {
-                                            " · Private cloud only"
-                                        }
+                                        pick(
+                                            offline,
+                                            " · Blocked (Offline)",
+                                            " · Private cloud only",
+                                        )
                                     } else {
                                         ""
                                     };
@@ -537,50 +549,75 @@ impl WorkspaceWindow {
                     )
                     .h(px(320.)),
                 )
-                .into_any_element()
-        } else {
-            let live_removable = break_mode == BreakUiMode::Normal;
-            let rows: Vec<AnyElement> = hosts_rc
-                .iter()
-                .map(|host| {
-                    let host_id = host.id.clone();
-                    let blocked = (!host.is_loopback() && !non_loopback_ok).then_some(if offline {
-                        "Blocked while Offline Session is active (tunnel via 127.0.0.1)."
-                    } else {
-                        "Non-loopback hosts require Private cloud in Settings -> General."
-                    });
-                    let base = format!(
-                        "{} · {}{}",
-                        host.protocol.label(),
-                        middle_truncate(&host.address, max_chars),
-                        host.detected_models
-                            .map(|n| format!(" · {}", human_plural(n, "model", "models")))
-                            .unwrap_or_default()
-                    );
-                    let subtitle = match blocked
-                        .map(str::to_owned)
-                        .or_else(|| host.status_note.clone())
-                    {
-                        Some(note) => format!("{base} — {note}"),
-                        None => base,
-                    };
-                    row(
-                        narrow,
-                        middle_truncate(&host.name, max_chars),
-                        &subtitle,
-                        self.remove_host_btn(
-                            format!("host-remove-{host_id}"),
-                            host_id,
-                            !live_removable,
-                            cx,
-                        ),
+                .into_any_element();
+        }
+        let rows: Vec<AnyElement> = hosts
+            .iter()
+            .map(|host| {
+                let host_id = host.id.clone();
+                let blocked = (!host.is_loopback() && !non_loopback_ok).then_some(pick(
+                    offline,
+                    "Blocked while Offline Session is active (tunnel via 127.0.0.1).",
+                    "Non-loopback hosts require Private cloud in Settings -> General.",
+                ));
+                let base = format!(
+                    "{} · {}{}",
+                    host.protocol.label(),
+                    middle_truncate(&host.address, max_chars),
+                    host.detected_models
+                        .map(|n| format!(" · {}", human_plural(n, "model", "models")))
+                        .unwrap_or_default()
+                );
+                let subtitle = match blocked
+                    .map(str::to_owned)
+                    .or_else(|| host.status_note.clone())
+                {
+                    Some(note) => format!("{base} — {note}"),
+                    None => base,
+                };
+                row(
+                    narrow,
+                    middle_truncate(&host.name, max_chars),
+                    &subtitle,
+                    self.remove_host_btn(
+                        format!("host-remove-{host_id}"),
+                        host_id,
+                        !live_removable,
                         cx,
-                    )
-                })
-                .collect();
-            group_rows("settings-group-remote-hosts", rows, cx).into_any_element()
-        };
+                    ),
+                    cx,
+                )
+            })
+            .collect();
+        group_rows("settings-group-remote-hosts", rows, cx).into_any_element()
+    }
 
+    pub(super) fn render_tab_remote_hosts(
+        &self,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let sess = self.session.read(cx).clone();
+        let db_path = self.service.db_path();
+        let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let (break_mode, proto, form_error, inputs) = (
+            st.break_ui_mode,
+            st.host_proto_draft,
+            st.d.host_form_error.clone(),
+            st.inputs.clone(),
+        );
+        let hosts = effective_remote_hosts(break_mode, &prefs.remote_hosts);
+        let host_count = hosts.len();
+        let offline = sess.offline_session_enforced;
+        let non_loopback_ok = !offline && sess.security_profile == SecurityProfile::PrivateCloud;
+        let hosts_panel = self.render_remote_hosts_panel(
+            hosts,
+            narrow,
+            offline,
+            non_loopback_ok,
+            break_mode == BreakUiMode::Normal,
+            cx,
+        );
         let proto_btns = enum_seg_btns(
             RemoteHostProtocol::ALL,
             "host-proto-",
@@ -596,33 +633,26 @@ impl WorkspaceWindow {
         );
 
         settings_pane("settings-pane-remote-hosts")
-            .child(section_header(
+            .child(section_sub(
                 format!(
                     "Configured Remote Hosts ({})",
                     human_plural(host_count, "host", "hosts")
                 ),
-                Some(
-                    "Loopback tunnels (127.0.0.1) work in every profile; external LAN/HTTPS hosts require Private cloud."
-                        .into(),
-                ),
+                "Loopback tunnels (127.0.0.1) work in every profile; external LAN/HTTPS hosts require Private cloud.",
                 cx,
             ))
             .child(hosts_panel)
-            .child(section_header("Add Remote Host", None, cx))
-            .child(group_rows(
+            .child(settings_section(
                 "settings-group-add-host",
+                "Add Remote Host",
+                None,
                 [
                     responsive_row(
                         narrow,
                         narrow,
                         "Label",
                         None,
-                        self.native_input(
-                            SettingsInputField::RemoteHostName,
-                            inputs.as_ref(),
-                            narrow,
-                            cx,
-                        ),
+                        self.native_input(SettingsInputField::RemoteHostName, inputs.as_ref(), narrow, cx),
                         cx,
                     ),
                     row(narrow, "Protocol", "", proto_btns, cx),
@@ -644,29 +674,18 @@ impl WorkspaceWindow {
                 ],
                 cx,
             ))
-            .child(section_header("Other Devices", None, cx))
-            .child(group_rows(
+            .child(settings_section(
                 "settings-group-other-devices",
-                [row(
+                "Other Devices",
+                None,
+                [self.ext_link_row(
                     narrow,
-                    "Install Cloak on Mac, Windows, or Linux",
-                    "Requires explicit external browser confirmation (copy-only in Offline Session).",
-                    self.action_btn(
+                    (
                         "settings-remote-install-guide",
+                        "Install Cloak on Mac, Windows, or Linux",
+                        "Requires explicit external browser confirmation (copy-only in Offline Session).",
                         "Installation Guide ↗",
-                        BtnStyle::Ghost,
-                        false,
-                        |this, window, cx| {
-                            let off = this.session.read(cx).offline_session_enforced;
-                            let _ = this.open_shared_external_browser_confirm(
-                                ExternalConfirmOrigin::Settings,
-                                "https://regents.sh/cloak/download",
-                                off,
-                                window,
-                                cx,
-                            );
-                        },
-                        cx,
+                        "https://regents.sh/cloak/download",
                     ),
                     cx,
                 )],
@@ -681,8 +700,7 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let prefs = prefs.clone();
-        let narrow_preview = st.d.narrow_preview_320;
+        let (prefs, narrow_preview) = (prefs.clone(), st.d.narrow_preview_320);
 
         let scheme_btns = enum_seg_btns(
             ColorSchemePref::ALL,
@@ -721,7 +739,6 @@ impl WorkspaceWindow {
                 this.update_settings_prefs(cx, |p| p.pane_density = d);
             },
         );
-
         let sphere_rows: Vec<AnyElement> = CloakSphere::ALL
             .iter()
             .copied()
@@ -755,9 +772,10 @@ impl WorkspaceWindow {
             .collect();
 
         settings_pane("settings-pane-interface")
-            .child(section_header("Appearance & Chrome", None, cx))
-            .child(group_rows(
+            .child(settings_section(
                 "settings-group-appearance",
+                "Appearance & Chrome",
+                None,
                 [
                     row(
                         narrow,
@@ -796,13 +814,10 @@ impl WorkspaceWindow {
                 ],
                 cx,
             ))
-            .child(section_header(
+            .child(settings_section(
+                "settings-group-sidebar-spheres",
                 "Customize Sidebar Workspaces",
                 Some("Chat and Settings stay visible; hide spheres you do not use.".into()),
-                cx,
-            ))
-            .child(group_rows(
-                "settings-group-sidebar-spheres",
                 sphere_rows,
                 cx,
             ))
@@ -817,22 +832,14 @@ impl WorkspaceWindow {
         let mut pane = settings_pane("settings-pane-themes");
         for (title, id, opts, selected, dark_target) in [
             (
-                if is_dark {
-                    "Light Mode Palette"
-                } else {
-                    "Light Mode Palette — Active"
-                },
+                pick(is_dark, "Light Mode Palette", "Light Mode Palette — Active"),
                 "settings-themes-light",
                 &SurfaceTheme::LIGHT_OPTIONS[..],
                 prefs.light_theme,
                 false,
             ),
             (
-                if is_dark {
-                    "Dark Mode Palette — Active"
-                } else {
-                    "Dark Mode Palette"
-                },
+                pick(is_dark, "Dark Mode Palette — Active", "Dark Mode Palette"),
                 "settings-themes-dark",
                 &SurfaceTheme::DARK_OPTIONS[..],
                 prefs.dark_theme,
@@ -871,7 +878,7 @@ impl WorkspaceWindow {
         dark_target: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let tag = if dark_target { "d" } else { "l" };
+        let tag = pick(dark_target, "d", "l");
         let text_col = if dark_target {
             rgb(0xF5F5F7)
         } else {
@@ -948,10 +955,12 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let shortcuts = prefs.shortcuts.clone();
-        let recording = st.d.recording_shortcut_id.clone();
-        let err = st.d.shortcut_error.clone();
-        let focus_handle = st.focus_handle.clone();
+        let (shortcuts, recording, err, focus_handle) = (
+            prefs.shortcuts.clone(),
+            st.d.recording_shortcut_id.clone(),
+            st.d.shortcut_error.clone(),
+            st.focus_handle.clone(),
+        );
 
         let global_rows: Vec<AnyElement> = shortcuts
             .iter()
@@ -978,78 +987,66 @@ impl WorkspaceWindow {
                     narrow,
                     title,
                     note,
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(6.))
-                                .bg(cx.theme().background)
-                                .border_1()
-                                .border_color(if is_rec {
-                                    cx.theme().primary
-                                } else {
-                                    cx.theme().border
-                                })
-                                .text_xs()
-                                .font_semibold()
-                                .child(if is_rec {
-                                    "Press chord… (Esc cancels)".to_owned()
-                                } else {
-                                    sc.display_keys.clone()
-                                }),
-                        )
-                        .child(self.action_btn(
+                    btn_pair(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(if is_rec { cx.theme().primary } else { cx.theme().border })
+                            .text_xs()
+                            .font_semibold()
+                            .child(if is_rec {
+                                "Press chord… (Esc cancels)".to_owned()
+                            } else {
+                                sc.display_keys.clone()
+                            }),
+                        self.action_btn(
                             format!("shortcut-rec-{action_id}"),
-                            if is_rec { "Cancel" } else { "Record…" },
+                            pick(is_rec, "Cancel", "Record…"),
                             BtnStyle::Default,
                             false,
                             move |this, window, cx| {
                                 let id = action_id.clone();
                                 this.update_settings_ui(cx, |s| {
                                     s.d.recording_shortcut_id =
-                                        if s.d.recording_shortcut_id.as_deref() == Some(id.as_str())
-                                        {
-                                            None
-                                        } else {
-                                            Some(id)
-                                        };
+                                        (s.d.recording_shortcut_id.as_deref() != Some(id.as_str()))
+                                            .then_some(id);
                                     s.d.shortcut_error = None;
                                 });
                                 window.focus(&fh, cx);
                             },
                             cx,
-                        )),
+                        ),
+                    )
+                    .gap_2(),
                     cx,
                 )
             })
             .collect();
 
-        let app_rows = kv_rows(narrow, APP_SHORTCUTS, cx);
-
         settings_pane("settings-pane-shortcuts")
             .when_some(err, |el, msg| {
-                el.child(notice_banner(
-                    NoticeTone::SecurityOrange,
-                    "Shortcut Refused",
-                    Some(msg.into()),
-                    cx,
-                ))
+                el.child(banner(NoticeTone::SecurityOrange, "Shortcut Refused", msg, cx))
             })
-            .child(section_header(
+            .child(settings_section(
+                "settings-group-global-shortcuts",
                 "Global Shortcuts",
                 Some(
                     "Global chords require at least one modifier key and reject reserved OS bindings."
                         .into(),
                 ),
+                global_rows,
                 cx,
             ))
-            .child(group_rows("settings-group-global-shortcuts", global_rows, cx))
-            .child(section_header("App & Navigation Shortcuts", None, cx))
-            .child(group_rows("settings-group-app-shortcuts", app_rows, cx))
+            .child(settings_section(
+                "settings-group-app-shortcuts",
+                "App & Navigation Shortcuts",
+                None,
+                kv_rows(narrow, APP_SHORTCUTS, cx),
+                cx,
+            ))
     }
 
     pub(super) fn render_tab_notifications(
@@ -1059,8 +1056,7 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let prefs = prefs.clone();
-        let last_test = st.d.last_notification_test.clone();
+        let (prefs, last_test) = (prefs.clone(), st.d.last_notification_test.clone());
         let enabled = prefs.allow_notifications;
 
         let mut cat_rows = self.toggle_rows(NOTIF_CATEGORIES, &prefs, narrow, !enabled, cx);
@@ -1101,16 +1097,13 @@ impl WorkspaceWindow {
         ));
 
         settings_pane("settings-pane-notifications")
-            .child(section_header(
+            .child(settings_section(
+                "settings-group-notif-master",
                 "General Notifications",
                 Some(
                     "All OS banners are redacted — secrets, addresses, and chat text never appear."
                         .into(),
                 ),
-                cx,
-            ))
-            .child(group_rows(
-                "settings-group-notif-master",
                 [
                     row(
                         narrow,
@@ -1143,8 +1136,13 @@ impl WorkspaceWindow {
                 ],
                 cx,
             ))
-            .child(section_header("Categories", None, cx))
-            .child(group_rows("settings-group-notif-cats", cat_rows, cx))
+            .child(settings_section(
+                "settings-group-notif-cats",
+                "Categories",
+                None,
+                cat_rows,
+                cx,
+            ))
     }
 
     fn remove_host_btn(
@@ -1161,9 +1159,7 @@ impl WorkspaceWindow {
             disabled,
             move |this, _, cx| {
                 let id = host_id.clone();
-                this.update_settings_prefs(cx, |p| {
-                    p.remote_hosts.retain(|h| h.id != id);
-                });
+                this.update_settings_prefs(cx, |p| p.remote_hosts.retain(|h| h.id != id));
             },
             cx,
         )

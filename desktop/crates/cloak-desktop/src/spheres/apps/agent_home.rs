@@ -14,12 +14,11 @@ use cloak_core::app_platform::{PendingProposalStatus, compute_posture_hash};
 use cloak_core::approval_contract::{APPROVAL_BINDING_SCHEMA_VERSION, V3_REQUIRED_OPERATION_IDS};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, btn, choice_btn, empty_group,
-    end_truncate, format_usd_micros, grouped_rows, header_bar, human_plural, kv_sub,
-    middle_truncate, notice_banner, pick, quiet_value, row_divider, section_header, settings_group,
-    v_scroll, virtual_list_frame, vlist_row,
+    BreakUiMode, Btn, act_btn, adaptive_row, btn, choice_btn, end_truncate, format_usd_micros,
+    header_bar, human_plural, kv_sub, list_or_notice, maybe_group_rows, middle_truncate, pick,
+    quiet_value, row_divider, section_heading_xs, section_sub, settings_group, v_scroll,
+    virtual_list_frame, vlist_row, wrap_bar,
 };
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -149,7 +148,7 @@ impl WorkspaceWindow {
                                 .px_3()
                                 .py_2()
                                 .gap_1()
-                                .child(div().text_xs().font_semibold().child(format!(
+                                .child(section_heading_xs(format!(
                                     "ApprovalBindingV3 (schema v{}) · Canonical RFC 8785 JCS Execution Revalidation",
                                     APPROVAL_BINDING_SCHEMA_VERSION
                                 )))
@@ -162,10 +161,8 @@ impl WorkspaceWindow {
                                     cx,
                                 ))
                                 .child(quiet_value(
-                                    concat!(
-                                        "Hard-blocked scopes: ReadFinancialInfo, ExternalPublication, ",
-                                        "ModifySecurityPosture. Any epoch drift invalidates pending approvals automatically."
-                                    ),
+                                    "Hard-blocked scopes: ReadFinancialInfo, ExternalPublication, \
+                                     ModifySecurityPosture. Any epoch drift invalidates pending approvals automatically.",
                                     cx,
                                 )),
                         )
@@ -192,12 +189,9 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(
-                h_flex()
+                wrap_bar()
                     .id("agent-home-domain-filter-chips")
-                    .w_full()
-                    .min_w_0()
                     .gap_1()
-                    .flex_wrap()
                     .children(ALL_MCP_DOMAINS.iter().map(|&(dom_id, dom_label)| {
                         let active = ui.selected_domain_filter.as_deref() == Some(dom_id);
                         let dom_owned = dom_id.to_owned();
@@ -216,16 +210,11 @@ impl WorkspaceWindow {
                         )
                     })),
             )
-            .when(filtered_len == 0, |el| {
-                el.child(notice_banner(
-                    NoticeTone::Neutral,
-                    "No proposals in this domain",
-                    Some("Staged agent proposals across all 19 MCP domains appear here for owner review.".into()),
-                    cx,
-                ))
-            })
-            .when(filtered_len > 0, |el| {
-                el.child(virtual_list_frame(
+            .child(list_or_notice(
+                filtered_len == 0,
+                "No proposals in this domain",
+                "Staged agent proposals across all 19 MCP domains appear here for owner review.",
+                virtual_list_frame(
                     "agent-home-proposals-virtual-box",
                     230.0,
                     uniform_list(
@@ -290,17 +279,24 @@ impl WorkspaceWindow {
                     )
                     .size_full(),
                     cx,
-                ))
-            })
-            .child(section_header(
-                format!("Project Context Packs ({})", human_plural(packs.len(), "pack", "packs")),
-                Some("Scoped project packs with non-overwriting 0600 handoff artifacts.".into()),
+                ),
+                cx,
+            ))
+            .child(section_sub(
+                format!(
+                    "Project Context Packs ({})",
+                    human_plural(packs.len(), "pack", "packs")
+                ),
+                "Scoped project packs with non-overwriting 0600 handoff artifacts.",
                 cx,
             ))
             .child(render_context_packs_group(&packs, cx))
-            .child(section_header(
-                format!("Job Journal & Handoff Recovery ({})", human_plural(jobs.len(), "job", "jobs")),
-                Some("Strictly read-only inspection — listing jobs never mutates live records into recovery states.".into()),
+            .child(section_sub(
+                format!(
+                    "Job Journal & Handoff Recovery ({})",
+                    human_plural(jobs.len(), "job", "jobs")
+                ),
+                "Strictly read-only inspection — listing jobs never mutates live records into recovery states.",
                 cx,
             ))
             .child(render_job_journal_group(&jobs, cx))
@@ -308,55 +304,57 @@ impl WorkspaceWindow {
 }
 
 fn render_context_packs_group(packs: &[ContextPackUiRow], cx: &App) -> impl IntoElement {
-    if packs.is_empty() {
-        return empty_group(
-            "agent-home-context-packs",
-            "No Project Context Packs loaded yet.",
-            cx,
-        );
-    }
-    let rows = packs.iter().map(|p| {
-        kv_sub(
-            format!("{} · {} · v{}", p.title, p.id, p.version),
-            format!("{} · {}", middle_truncate(&p.sha256, 36), p.scopes_summary),
-            human_plural(p.handoff_count, "handoff", "handoffs"),
-            cx,
-        )
-    });
-    grouped_rows("agent-home-context-packs", rows, cx)
+    let rows = packs
+        .iter()
+        .map(|p| {
+            kv_sub(
+                format!("{} · {} · v{}", p.title, p.id, p.version),
+                format!("{} · {}", middle_truncate(&p.sha256, 36), p.scopes_summary),
+                human_plural(p.handoff_count, "handoff", "handoffs"),
+                cx,
+            )
+        })
+        .collect();
+    maybe_group_rows(
+        "agent-home-context-packs",
+        "No Project Context Packs loaded yet.",
+        rows,
+        cx,
+    )
 }
 
 fn render_job_journal_group(jobs: &[JobJournalUiRow], cx: &App) -> impl IntoElement {
-    if jobs.is_empty() {
-        return empty_group(
-            "agent-home-job-journal",
-            "Job journal is empty (read-only inspection).",
-            cx,
-        );
-    }
-    let rows = jobs.iter().map(|j| {
-        let state = match j.state {
-            JobState::Drafted => "Drafted",
-            JobState::Rehearsing => "Rehearsing",
-            JobState::AwaitingApproval => "Awaiting approval",
-            JobState::Queued => "Queued",
-            JobState::Running => "Running",
-            JobState::StopRequested => "Stopping",
-            JobState::Stopped => "Stopped",
-            JobState::StopUnconfirmed => "Stop unconfirmed",
-            JobState::SuspendedOnSleep => "Suspended on sleep",
-            JobState::Reconciling => "Reconciling",
-            JobState::Completed => "Completed",
-            JobState::PartialCompleted => "Partial (recoverable)",
-            JobState::Failed => "Failed",
-            JobState::Cancelled => "Cancelled",
-        };
-        kv_sub(
-            format!("{} · {}", j.job_id, j.op_id),
-            j.summary.clone(),
-            format!("{state} · {}", j.updated_label),
-            cx,
-        )
-    });
-    grouped_rows("agent-home-job-journal", rows, cx)
+    let rows = jobs
+        .iter()
+        .map(|j| {
+            let state = match j.state {
+                JobState::Drafted => "Drafted",
+                JobState::Rehearsing => "Rehearsing",
+                JobState::AwaitingApproval => "Awaiting approval",
+                JobState::Queued => "Queued",
+                JobState::Running => "Running",
+                JobState::StopRequested => "Stopping",
+                JobState::Stopped => "Stopped",
+                JobState::StopUnconfirmed => "Stop unconfirmed",
+                JobState::SuspendedOnSleep => "Suspended on sleep",
+                JobState::Reconciling => "Reconciling",
+                JobState::Completed => "Completed",
+                JobState::PartialCompleted => "Partial (recoverable)",
+                JobState::Failed => "Failed",
+                JobState::Cancelled => "Cancelled",
+            };
+            kv_sub(
+                format!("{} · {}", j.job_id, j.op_id),
+                j.summary.clone(),
+                format!("{state} · {}", j.updated_label),
+                cx,
+            )
+        })
+        .collect();
+    maybe_group_rows(
+        "agent-home-job-journal",
+        "Job journal is empty (read-only inspection).",
+        rows,
+        cx,
+    )
 }

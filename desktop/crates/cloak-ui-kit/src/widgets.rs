@@ -10,6 +10,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
+    input::{Input, InputState},
     switch::Switch,
     v_flex,
 };
@@ -42,13 +43,24 @@ pub const fn pick<'a>(cond: bool, t: &'a str, f: &'a str) -> &'a str {
 }
 
 pub fn scroll_pane(id: impl Into<ElementId>) -> Stateful<Div> {
-    v_flex()
-        .id(id)
-        .size_full()
-        .min_w_0()
-        .p_4()
-        .gap_3()
-        .overflow_y_scroll()
+    v_scroll(id).p_4()
+}
+
+pub fn banner(
+    tone: NoticeTone,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    notice_banner(tone, title, Some(body.into()), cx)
+}
+
+pub fn section_sub(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
+    section_header(title, Some(subtitle.into()), cx)
 }
 
 pub fn empty_group(
@@ -66,13 +78,12 @@ pub fn check_row(
     on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    let label: SharedString = spec.1.into();
-    let cb = Checkbox::new(spec.0)
-        .label(label)
-        .checked(spec.2)
-        .disabled(spec.3)
-        .on_change(on_change);
-    adaptive_row(title, Some(subtitle.into()), cb, cx).into_any_element()
+    row_sub(
+        title,
+        subtitle,
+        labeled_checkbox(spec.0, spec.1, spec.2, spec.3, on_change),
+        cx,
+    )
 }
 
 pub fn switch_row(
@@ -86,7 +97,7 @@ pub fn switch_row(
         .checked(spec.1)
         .disabled(spec.2)
         .on_click(on_click);
-    adaptive_row(title, Some(subtitle.into()), sw, cx).into_any_element()
+    row_sub(title, subtitle, sw, cx)
 }
 
 pub fn metrics_rows<L, V, S>(rows: impl IntoIterator<Item = (L, V, S)>, cx: &App) -> Div
@@ -177,6 +188,20 @@ pub fn act_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     btn(id, label, kind, false, on_click)
+}
+
+pub fn labeled_checkbox(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    disabled: bool,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Checkbox {
+    Checkbox::new(id)
+        .label(label.into())
+        .checked(checked)
+        .disabled(disabled)
+        .on_change(on_change)
 }
 
 pub fn choice_btn(
@@ -285,6 +310,15 @@ pub fn adaptive_row(
         .child(row_wrap().flex_shrink_0().max_w_full().child(right))
 }
 
+pub fn row_sub(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    right: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    adaptive_row(title, Some(subtitle.into()), right, cx).into_any_element()
+}
+
 pub fn grouped_rows(
     id: impl Into<ElementId>,
     rows: impl IntoIterator<Item = AnyElement>,
@@ -342,13 +376,12 @@ pub fn action_row(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
-    adaptive_row(
+    row_sub(
         title,
-        Some(subtitle.into()),
+        subtitle,
         btn(action.0, action.1, action.2, action.3, on_click),
         cx,
     )
-    .into_any_element()
 }
 
 pub fn header_bar(
@@ -365,6 +398,135 @@ pub fn header_bar(
 
 pub fn card_box(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
     rounded_surface(id, cx).p_3().gap_2()
+}
+
+pub fn muted_card_box(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .p_3()
+        .gap_2()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+pub fn sub_surface(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .p_2()
+        .gap_1()
+        .rounded_sm()
+        .bg(cx.theme().secondary)
+}
+
+pub fn inset_text_box(text: impl Into<SharedString>, muted: bool, cx: &App) -> Div {
+    let fg = if muted {
+        cx.theme().muted_foreground
+    } else {
+        cx.theme().foreground
+    };
+    div()
+        .w_full()
+        .p_2()
+        .rounded(px(6.))
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(fg)
+        .child(text.into())
+}
+
+pub fn section_heading_xs(text: impl Into<SharedString>) -> Div {
+    div().text_xs().font_semibold().child(text.into())
+}
+
+pub fn section_heading_sm(text: impl Into<SharedString>) -> Div {
+    div().text_sm().font_semibold().child(text.into())
+}
+
+pub fn btn_pair(a: impl IntoElement, b: impl IntoElement) -> Div {
+    row_wrap().child(a).child(b)
+}
+
+pub fn input_bar(
+    id: impl Into<ElementId>,
+    input: Option<&Entity<InputState>>,
+    action: impl IntoElement,
+) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .items_center()
+        .when_some(input, |el, inp| {
+            el.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(inp).id(id).w_full()),
+            )
+        })
+        .child(action)
+}
+
+pub fn progress_bar(pct: u64, cx: &App) -> Div {
+    div()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .bg(cx.theme().border)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative((pct.min(100) as f32) / 100.0))
+                .rounded_full()
+                .bg(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark()))),
+        )
+}
+
+pub fn padded_notice(
+    tone: NoticeTone,
+    title: impl Into<SharedString>,
+    body: Option<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    div()
+        .px_3()
+        .py_2()
+        .child(notice_banner(tone, title, body, cx))
+        .into_any_element()
+}
+
+pub fn maybe_group_rows(
+    id: impl Into<ElementId>,
+    empty_msg: impl Into<SharedString>,
+    rows: Vec<AnyElement>,
+    cx: &App,
+) -> Stateful<Div> {
+    if rows.is_empty() {
+        empty_group(id, empty_msg, cx)
+    } else {
+        grouped_rows(id, rows, cx)
+    }
+}
+
+pub fn list_or_notice(
+    empty: bool,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    list: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    if empty {
+        banner(NoticeTone::Neutral, title, body, cx).into_any_element()
+    } else {
+        list.into_any_element()
+    }
 }
 
 pub fn break_ui_toolbar(
@@ -396,10 +558,10 @@ pub fn break_ui_toolbar(
 }
 
 pub fn dev_preview_banner(mode: BreakUiMode, detail: impl Into<SharedString>, cx: &App) -> Div {
-    notice_banner(
+    banner(
         NoticeTone::InfoBlue,
         format!("BreakUI Preview ({})", mode.label()),
-        Some(detail.into()),
+        detail,
         cx,
     )
 }
@@ -413,7 +575,7 @@ pub fn empty_state_card(
 ) -> Stateful<Div> {
     card_box(id, cx)
         .p_4()
-        .child(div().text_sm().font_semibold().child(title.into()))
+        .child(section_heading_sm(title))
         .child(quiet_value(body, cx))
         .when_some(action, |el, act| el.child(act))
 }
@@ -510,13 +672,9 @@ pub fn modal_frame(
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Stateful<Div> {
-    let head = labeled_stack(
-        div().text_sm().font_semibold().child(title.into()),
-        subtitle,
-        cx,
-    )
-    .flex_1()
-    .min_w_0();
+    let head = labeled_stack(section_heading_sm(title), subtitle, cx)
+        .flex_1()
+        .min_w_0();
     card_box(id, cx).bg(cx.theme().background).child(
         h_flex()
             .w_full()
@@ -656,18 +814,6 @@ pub fn sidebar_rail(id: impl Into<ElementId>, width_px: f32, cx: &App) -> Statef
 
 pub fn mark_deep_link_consumed(dl: &str) -> String {
     format!("{dl} · opened")
-}
-
-pub fn parse_deep_link_sub_route<'a>(
-    dl: &'a str,
-    prefixes: &[&str],
-) -> Option<(&'a str, Option<&'a str>)> {
-    let inner = prefixes
-        .iter()
-        .find_map(|p| dl.strip_prefix(p))
-        .and_then(|s| s.strip_suffix(')'))?;
-    let mut parts = inner.splitn(2, '/');
-    Some((parts.next()?, parts.next().filter(|s| !s.is_empty())))
 }
 
 pub struct WindowStateStore<T> {
