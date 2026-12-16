@@ -20,8 +20,7 @@ struct BioMoleculeAirlockView: View {
     @State private var newLabSummary = ""
     @State private var roleMemberID = ""
     @State private var roleTarget = "contributor"
-    @State private var labFilesLimit = 25
-    @State private var labRolesLimit = 12
+    @State private var labFilesQuery = ""
     @ScaledMetric(relativeTo: .caption) private var draftMinH: CGFloat = 88
     @ScaledMetric(relativeTo: .caption) private var draftMaxH: CGFloat = 168
 
@@ -238,7 +237,7 @@ struct BioMoleculeAirlockView: View {
                     Text("Local Confidential").tag("localConfidential")
                     Text("Private (Encrypted · Molecule Key Service)").tag("privateEncryptedLocally")
                     Text("Public").tag("public")
-                }.labelsHidden().controlSize(.small).frame(maxWidth: 240)
+                }.labelsHidden().controlSize(.small).frame(maxWidth: 220)
             } trailing: {
                 Button("Prepare for Lab") { Task { await store.proposeStagedUpload() } }
                     .buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
@@ -327,17 +326,18 @@ struct BioMoleculeAirlockView: View {
                     }
                     if !activeLabRoles.isEmpty {
                         AppleSettingsGroup {
-                            ForEach(Array(activeLabRoles.prefix(labRolesLimit).enumerated()), id: \.element.id) { idx, r in
-                                if idx > 0 { Divider().padding(.leading, 14) }
-                                AppleSettingsRow(ScienceUI.singleLine(r.memberId, "Member")) {
-                                    Text(verbatim: ScienceUI.roleLabel(r.role))
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize()
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(activeLabRoles.enumerated()), id: \.element.id) { idx, r in
+                                    if idx > 0 { Divider().padding(.leading, 14) }
+                                    AppleSettingsRow(ScienceUI.singleLine(r.memberId, "Member")) {
+                                        Text(verbatim: ScienceUI.roleLabel(r.role))
+                                            .font(.callout)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize()
+                                    }
                                 }
                             }
                         }
-                        BioPagedFooter(total: activeLabRoles.count, limit: $labRolesLimit, step: 12, noun: "members")
                     }
                     if !isLocalWritableLab {
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
@@ -429,11 +429,27 @@ struct BioMoleculeAirlockView: View {
             } else if activeLabFiles.isEmpty {
                 ScienceUI.wrappedNote("No files in this Molecule Lab yet.")
             } else {
-                ForEach(activeLabFiles.prefix(labFilesLimit)) { file in
-                    let prov = activeLabProvenance.first(where: { $0.fileId == file.fileId })
-                    MoleculeFileLineageCard(file: file, provenance: prov, settings: store.settings)
+                if activeLabFiles.count > 4 {
+                    TextField("Filter lab files…", text: $labFilesQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
                 }
-                BioPagedFooter(total: activeLabFiles.count, limit: $labFilesLimit, step: 25, noun: "files")
+                let filteredFiles = activeLabFiles.filter {
+                    ScienceUI.filterMatches(
+                        labFilesQuery,
+                        in: [$0.path, $0.encryptionLabel, $0.agentContributionBadge ?? ""]
+                    )
+                }
+                if filteredFiles.isEmpty {
+                    ScienceUI.wrappedNote("No lab files match '\(labFilesQuery)'.")
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(filteredFiles) { file in
+                            let prov = activeLabProvenance.first(where: { $0.fileId == file.fileId })
+                            MoleculeFileLineageCard(file: file, provenance: prov, settings: store.settings)
+                        }
+                    }
+                }
             }
         }.bioCard(pad: 14, radius: 10, fill: 0.035)
     }

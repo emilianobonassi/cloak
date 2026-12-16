@@ -133,10 +133,12 @@ final class NotebookStore {
     private let installProcGuard = NotebookProcessGuard()
     private var launchGeneration: UInt64 = 0
     private var loadGeneration: UInt64 = 0
+    private var committedLoadRevision: UInt64 = 0
     private var importGeneration: UInt64 = 0
     private var installGeneration: UInt64 = 0
     private var hubPreviewGeneration: UInt64 = 0
     private var wasmCheckGeneration: UInt64 = 0
+    private var airlockStageGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
 
@@ -145,9 +147,11 @@ final class NotebookStore {
         didSet {
             if oldValue != selectedNotebookID {
                 wasmCheckGeneration &+= 1
+                airlockStageGeneration &+= 1
                 invalidateHubPreview()
                 wasmReport = nil
                 lastExport = nil
+                lastAirlockStage = nil
                 errorText = nil
                 runtimeSetupSpec = nil
             }
@@ -172,6 +176,7 @@ final class NotebookStore {
     var runtimeInstallState: NotebookRuntimeInstallState = .idle
     var wasmReport: WasmCompatibilityReportDTO?
     var lastExport: NotebookExportOutcomeDTO?
+    var lastAirlockStage: StagedSciencePayloadDTO?
     var errorText: String? {
         didSet { if errorText != nil { noticeText = nil } }
     }
@@ -311,8 +316,11 @@ final class NotebookStore {
     func loadSnapshot(selecting preferredID: String? = nil) async {
         loadGeneration &+= 1
         let gen = loadGeneration
+        let targetRev = committedLoadRevision &+ 1
         guard let snap: NotebookLibrarySnapshotDTO = await call("notebooks.snapshot", [:], preserveError: true),
-              gen == loadGeneration else { return }
+              gen == loadGeneration,
+              targetRev > committedLoadRevision else { return }
+        committedLoadRevision = targetRev
         snapshot = snap
         hubKeychainTokenSaved = ProviderKeychain.marimoHub.hasSync()
         if let hub = snap.hubConfig, hub.configured {
@@ -986,12 +994,31 @@ final class NotebookStore {
         )
     }
 
+    func commitAllProposals(docID: String) async {
+        wasmCheckGeneration &+= 1
+        invalidateHubPreview()
+        if let doc: NotebookDocumentDTO = await call("notebooks.commit_all_edits", ["documentId": docID]) {
+            setNotice("Applied all suggested edits (rev \(doc.localDocumentRevision)).")
+            await loadSnapshot(selecting: docID)
+        }
+    }
+
+    func dismissAllProposals(docID: String) async {
+        let _: NotebookDocumentDTO? = await mutateAndReload(
+            "notebooks.dismiss_all_edits", ["documentId": docID],
+            selecting: docID, notice: "Dismissed all suggested edits."
+        )
+    }
+
     func stageNotebookToMoleculeAirlock(doc: NotebookDocumentDTO, labID: String = "mol-local-draft-lab") async {
         guard let sourcePath = doc.sourcePath, !sourcePath.isEmpty else {
             setError("Notebook durable .py path is unavailable in preview mode.")
             return
         }
+        airlockStageGeneration &+= 1
+        let gen = airlockStageGeneration
         let ctx = await buildHubDisclosureContext(docID: doc.documentId)
+        guard gen == airlockStageGeneration, selectedNotebookID == doc.documentId else { return }
         let fileName = URL(fileURLWithPath: sourcePath).lastPathComponent
         var args: [String: Any] = [
             "labId": labID,
@@ -1001,15 +1028,18 @@ final class NotebookStore {
         ]
         if !ctx.terms.isEmpty { args["privateTerms"] = ctx.terms }
         if !ctx.corpus.isEmpty { args["privateCorpus"] = ctx.corpus }
-        if let staged: StagedSciencePayloadDTO = await call("molecule.stage_upload", args) {
+        if let staged: StagedSciencePayloadDTO = await call("molecule.stage_upload", args),
+           gen == airlockStageGeneration,
+           selectedNotebookID == doc.documentId {
+            lastAirlockStage = staged
             let scan = staged.disclosure?.leakScan
             let secrets = scan?.secretCount ?? 0
             let pii = scan?.piiCount ?? 0
             let terms = scan?.privateTermHits.count ?? 0
             let corpus = scan?.corpusOverlapHits.count ?? 0
             setNotice(staged.readyForReview
-                ? "Ready for Molecule Lab: \(staged.fileName) passed privacy check. Open Work → Bio → Labs to review."
-                : "Held back \(staged.fileName): found \(secrets) secret(s), \(pii) personal info, \(terms) private-term, and \(corpus) local-file match(es).")
+                ? "Ready for Molecule Lab: \(staged.fileName) passed IP X-Ray. Open Work → Bio → Labs to approve."
+                : "Held back \(staged.fileName): \(secrets) secret(s), \(pii) PII, \(terms) private-term, \(corpus) corpus match(es).")
         }
     }
 

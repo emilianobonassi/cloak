@@ -8,9 +8,7 @@ struct BioFundingIPView: View {
     let activeSnap: ScienceWorkspaceSnapshotDTO?
     let onExternalURL: (URL) -> Void
     @State private var showContracts = false
-    @State private var launchesLimit = 20
-    @State private var inspectionsLimit = 20
-    @State private var contractsLimit = 20
+    @State private var fundingQuery = ""
 
     private var launches: [BioLaunchListingDTO] { activeSnap?.launches ?? [] }
     private var inspections: [MoleculeTokenizationInspectionDTO] { activeSnap?.tokenization ?? [] }
@@ -53,22 +51,35 @@ struct BioFundingIPView: View {
                 }
             }
 
-            if launches.isEmpty {
-                ScienceUI.wrappedNote("No Bio Launchpad listings loaded.")
+            if launches.count > 4 {
+                TextField("Filter Bio Launchpad listings…", text: $fundingQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+            }
+            let filteredLaunches = launches.filter {
+                ScienceUI.filterMatches(fundingQuery, in: [$0.name, $0.thesisSummary, $0.fundingStatus])
+            }
+            if filteredLaunches.isEmpty {
+                ScienceUI.wrappedNote(
+                    launches.isEmpty
+                        ? "No Bio Launchpad listings loaded."
+                        : "No Bio Launchpad listings match '\(fundingQuery)'."
+                )
             } else {
                 AppleSettingsGroup {
-                    ForEach(Array(launches.prefix(launchesLimit).enumerated()), id: \.element.id) { idx, item in
-                        if idx > 0 { Divider().padding(.leading, 14) }
-                        BioLaunchRow(
-                            listing: item,
-                            settings: store.settings,
-                            isBusy: store.isBusy,
-                            onToggleWatch: { Task { await store.toggleLaunchWatchlist(launchID: item.launchId) } },
-                            onExternalURL: onExternalURL
-                        )
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(filteredLaunches.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 { Divider().padding(.leading, 14) }
+                            BioLaunchRow(
+                                listing: item,
+                                settings: store.settings,
+                                isBusy: store.isBusy,
+                                onToggleWatch: { Task { await store.toggleLaunchWatchlist(launchID: item.launchId) } },
+                                onExternalURL: onExternalURL
+                            )
+                        }
                     }
                 }
-                BioPagedFooter(total: launches.count, limit: $launchesLimit, step: 20, noun: "listings")
             }
         }
     }
@@ -88,10 +99,11 @@ struct BioFundingIPView: View {
             if inspections.isEmpty {
                 ScienceUI.wrappedNote("No tokenization records loaded.")
             } else {
-                ForEach(inspections.prefix(inspectionsLimit)) { item in
-                    TokenizationSplitCard(inspection: item, settings: store.settings, onExternalURL: onExternalURL)
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(inspections) { item in
+                        TokenizationSplitCard(inspection: item, settings: store.settings, onExternalURL: onExternalURL)
+                    }
                 }
-                BioPagedFooter(total: inspections.count, limit: $inspectionsLimit, step: 20, noun: "targets")
             }
         }
     }
@@ -120,21 +132,19 @@ struct BioFundingIPView: View {
 
             if showContracts {
                 Divider()
-                ForEach(Array(contracts.prefix(contractsLimit).enumerated()), id: \.element.id) { idx, c in
-                    if idx > 0 { Divider().padding(.leading, 14) }
-                    let ev = ScienceUI.evidenceStatus(c.evidenceState)
-                    AppleSettingsRow(
-                        ScienceUI.singleLine(c.name, c.address),
-                        subtitle: c.address,
-                        monospacedSubtitle: true
-                    ) {
-                        Text(verbatim: "\(ev.title) · Chain \(c.chainId)")
-                            .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(contracts.enumerated()), id: \.element.id) { idx, c in
+                        if idx > 0 { Divider().padding(.leading, 14) }
+                        let ev = ScienceUI.evidenceStatus(c.evidenceState)
+                        AppleSettingsRow(
+                            ScienceUI.singleLine(c.name, c.address),
+                            subtitle: c.address,
+                            monospacedSubtitle: true
+                        ) {
+                            Text(verbatim: "\(ev.title) · Chain \(c.chainId)")
+                                .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                        }
                     }
-                }
-                if contracts.count > contractsLimit {
-                    BioPagedFooter(total: contracts.count, limit: $contractsLimit, step: 20, noun: "contracts")
-                        .padding(.horizontal, 14).padding(.vertical, 8)
                 }
             }
         }

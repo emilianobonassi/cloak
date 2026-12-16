@@ -3049,3 +3049,318 @@ pub fn dispatch_science_mcp_tool_with_context(
     };
     Ok(sanitize_mcp_json(out))
 }
+
+// --- Shared Cross-OS Action Dispatcher (macOS FFI + Windows/Linux Tauri) ---
+
+#[derive(Debug, Clone)]
+pub struct ScienceActionPolicy {
+    pub security_profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+    pub require_tor: Option<bool>,
+    pub allow_anon_public_reads: Option<bool>,
+    pub tor_socks_port: Option<u16>,
+    pub tor_socks_unix_path: Option<String>,
+    pub private_terms: Vec<String>,
+    pub private_corpus: Vec<(String, String)>,
+    pub allow_param_gate: bool,
+    pub allow_param_corpus: bool,
+    pub human_confirmed_override: Option<bool>,
+}
+
+impl Default for ScienceActionPolicy {
+    fn default() -> Self {
+        Self {
+            security_profile: SecurityProfile::LocalOnly,
+            offline_session_enforced: false,
+            require_tor: None,
+            allow_anon_public_reads: None,
+            tor_socks_port: None,
+            tor_socks_unix_path: None,
+            private_terms: Vec::new(),
+            private_corpus: Vec::new(),
+            allow_param_gate: false,
+            allow_param_corpus: false,
+            human_confirmed_override: None,
+        }
+    }
+}
+
+pub(crate) fn action_req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ScienceError> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ScienceError::InvalidState(format!("{key} is required")))
+}
+
+pub(crate) fn action_opt_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn action_str_vec(params: &Value, key: &str) -> Vec<String> {
+    params
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn action_private_corpus(
+    params: &Value,
+    policy: &ScienceActionPolicy,
+) -> Vec<(String, String)> {
+    if !policy.allow_param_corpus {
+        return policy.private_corpus.clone();
+    }
+    let mut out = policy.private_corpus.clone();
+    if let Some(arr) = params.get("privateCorpus").and_then(Value::as_array) {
+        for pair in arr {
+            let Some(items) = pair.as_array() else {
+                continue;
+            };
+            if let (Some(label), Some(text)) = (
+                items.first().and_then(Value::as_str),
+                items.get(1).and_then(Value::as_str),
+            ) {
+                out.push((label.to_string(), text.to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn action_json_val<T: Serialize>(value: T) -> Result<Value, ScienceError> {
+    serde_json::to_value(value).map_err(|e| ScienceError::JournalPersistence(e.to_string()))
+}
+
+pub fn dispatch_science_action(
+    data_dir: &Path,
+    op: &str,
+    params: &Value,
+    policy: &ScienceActionPolicy,
+) -> Result<Value, ScienceError> {
+    let _ = ScienceOpJournal::recover_once_per_boot(data_dir);
+    let open_ctrl = || ScienceController::open(data_dir);
+    let merge_terms = |ctrl: &mut ScienceController| {
+        extend_unique_terms(&mut ctrl.config.private_terms, &policy.private_terms);
+        extend_unique_terms(
+            &mut ctrl.config.private_terms,
+            action_str_vec(params, "privateTerms"),
+        );
+    };
+    let apply_gate = |cfg: &mut ScienceRuntimeConfig| {
+        cfg.security_profile = policy.security_profile;
+        cfg.offline_session_enforced = policy.offline_session_enforced;
+        if let Some(req_tor) = policy.require_tor {
+            cfg.require_tor = req_tor;
+        }
+        if let Some(anon) = policy.allow_anon_public_reads {
+            cfg.allow_anon_public_reads = anon;
+        }
+        cfg.tor_socks_port = policy.tor_socks_port;
+        cfg.tor_socks_unix_path = policy.tor_socks_unix_path.clone();
+        if policy.allow_param_gate {
+            if let Some(pp) = params
+                .get("privacyProfile")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            {
+                cfg.privacy_profile = pp;
+            }
+            if let Some(req_tor) = params.get("requireTor").and_then(Value::as_bool) {
+                cfg.require_tor = req_tor;
+            }
+            if let Some(anon) = params.get("allowAnonPublicReads").and_then(Value::as_bool) {
+                cfg.allow_anon_public_reads = anon;
+            }
+            if let Some(port) = params
+                .get("torSocksPort")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+            {
+                cfg.tor_socks_port = Some(port);
+            }
+            if let Some(unix) = action_opt_str(params, "torSocksUnixPath") {
+                cfg.tor_socks_unix_path = Some(unix.to_string());
+            }
+        } else {
+            cfg.privacy_profile = if cfg.offline_session_enforced
+                || cfg.security_profile == SecurityProfile::LocalOnly
+            {
+                SciencePrivacyProfile::LocalOnly
+            } else {
+                SciencePrivacyProfile::ResearchNetwork
+            };
+            cfg.allow_anon_public_reads =
+                !cfg.offline_session_enforced && cfg.security_profile != SecurityProfile::LocalOnly;
+        }
+    };
+    let parse_op_id = || {
+        Uuid::parse_str(action_req_str(params, "opId")?)
+            .map_err(|e| ScienceError::InvalidState(e.to_string()))
+    };
+    let bool_param = |k: &str, def: bool| params.get(k).and_then(Value::as_bool).unwrap_or(def);
+    match op {
+        "science.snapshot" | "science.update_config" => {
+            let mut ctrl = open_ctrl()?;
+            apply_gate(&mut ctrl.config);
+            if op == "science.update_config" {
+                ctrl.save_config()?;
+            }
+            action_json_val(ctrl.snapshot()?)
+        }
+        "bio.preview_research" => {
+            let mut ctrl = open_ctrl()?;
+            apply_gate(&mut ctrl.config);
+            merge_terms(&mut ctrl);
+            let req = BioResearchRequest {
+                question: action_req_str(params, "question")?.into(),
+                query_kind: action_opt_str(params, "queryKind")
+                    .unwrap_or("papers")
+                    .into(),
+                raw_capability_override: action_opt_str(params, "tool")
+                    .or_else(|| action_opt_str(params, "capability"))
+                    .map(str::to_string),
+            };
+            ctrl.preview_literature_research(&req)
+        }
+        "bio.save_research_note" => action_json_val(open_ctrl()?.save_research_note(
+            action_req_str(params, "question")?,
+            action_opt_str(params, "queryKind").unwrap_or("papers"),
+            action_opt_str(params, "synthesisMarkdown").unwrap_or(""),
+            action_str_vec(params, "citations"),
+            action_opt_str(params, "peerReviewStatus"),
+        )?),
+        "bio.delete_research_note" => Ok(json!({
+            "deleted": open_ctrl()?.delete_research_note(action_req_str(params, "researchId")?)?
+        })),
+        "bio.stage_openlabs_post" => {
+            let mut ctrl = open_ctrl()?;
+            merge_terms(&mut ctrl);
+            let corpus = action_private_corpus(params, policy);
+            action_json_val(ctrl.stage_openlabs_post(
+                action_req_str(params, "title")?,
+                action_req_str(params, "body")?,
+                action_str_vec(params, "citations"),
+                &corpus,
+            )?)
+        }
+        "bio.propose_openlabs_post" => action_json_val(
+            open_ctrl()?.propose_openlabs_post(action_req_str(params, "draftId")?, None)?,
+        ),
+        "bio.toggle_launch_watchlist" => Ok(json!({
+            "launches": open_ctrl()?.toggle_launch_watchlist(action_req_str(params, "launchId")?)?
+        })),
+        "molecule.create_local_lab" => action_json_val(open_ctrl()?.create_local_lab(
+            action_req_str(params, "name")?,
+            action_opt_str(params, "summary").unwrap_or(""),
+        )?),
+        "molecule.list_files" => {
+            let ctrl = open_ctrl()?;
+            let lab_id = action_req_str(params, "labId")?;
+            Ok(json!({
+                "files": ctrl.list_files(lab_id)?,
+                "roles": ctrl.list_roles(lab_id)?,
+                "provenance": ctrl.get_provenance(lab_id, None)?,
+            }))
+        }
+        "molecule.get_provenance" => {
+            let prov = open_ctrl()?.get_provenance(
+                action_req_str(params, "labId")?,
+                action_opt_str(params, "fileId"),
+            )?;
+            Ok(json!({ "provenance": prov }))
+        }
+        "molecule.get_tokenization" => Ok(json!({
+            "inspections": open_ctrl()?.inspect_tokenization(action_opt_str(params, "targetId"))?
+        })),
+        "molecule.stage_upload" => {
+            let mut ctrl = open_ctrl()?;
+            merge_terms(&mut ctrl);
+            let corpus = action_private_corpus(params, policy);
+            let is_remote = if policy.allow_param_gate {
+                bool_param("isRemote", false)
+            } else {
+                false
+            };
+            action_json_val(
+                ctrl.stage_upload(
+                    action_req_str(params, "labId")?,
+                    action_req_str(params, "fileName")?,
+                    action_opt_str(params, "mimeType").unwrap_or("text/plain"),
+                    action_opt_str(params, "sourcePath")
+                        .map(PathBuf::from)
+                        .as_deref(),
+                    params
+                        .get("inlineContent")
+                        .and_then(Value::as_str)
+                        .map(str::as_bytes),
+                    is_remote,
+                    &corpus,
+                )?,
+            )
+        }
+        "molecule.propose_upload" => action_json_val(open_ctrl()?.propose_upload(
+            action_req_str(params, "labId")?,
+            action_req_str(params, "stageId")?,
+            action_opt_str(params, "visibility").unwrap_or("localConfidential"),
+        )?),
+        "molecule.propose_role_change" => action_json_val(open_ctrl()?.propose_role_change(
+            action_req_str(params, "labId")?,
+            action_req_str(params, "memberId")?,
+            action_req_str(params, "role")?,
+        )?),
+        "science.configure_identity" => {
+            let kind = ScienceIdentityKind::parse(action_req_str(params, "kind")?)?;
+            action_json_val(
+                open_ctrl()?.configure_identity(kind, action_req_str(params, "secret")?)?,
+            )
+        }
+        "science.clear_identity" => {
+            let kind = ScienceIdentityKind::parse(action_req_str(params, "kind")?)?;
+            action_json_val(open_ctrl()?.clear_identity(kind)?)
+        }
+        "science.mcp_tools" => Ok(json!({ "tools": science_mcp_tool_definitions() })),
+        "science.approve_op" => {
+            let human_ok = policy
+                .human_confirmed_override
+                .unwrap_or_else(|| bool_param("humanConfirmed", false));
+            action_json_val(open_ctrl()?.approve_and_apply_op(
+                parse_op_id()?,
+                action_req_str(params, "expectedPayloadSha256")?,
+                human_ok,
+                false,
+            )?)
+        }
+        "science.cancel_op" => action_json_val(open_ctrl()?.cancel_op_with_ledger(parse_op_id()?)?),
+        "science.reconcile_op" => action_json_val(open_ctrl()?.reconcile_op_with_ledger(
+            parse_op_id()?,
+            params.get("remoteCompleted").and_then(Value::as_bool),
+            action_opt_str(params, "txHash").map(str::to_string),
+            false,
+        )?),
+        "science.verify_contract" => {
+            let chain_id = params
+                .get("chainId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| ScienceError::InvalidState("chainId is required".into()))?;
+            action_json_val(verify_manifest_contract(
+                chain_id,
+                action_req_str(params, "address")?,
+                bool_param("requireWrite", false),
+            )?)
+        }
+        _ => Err(ScienceError::InvalidState(format!(
+            "unsupported science op: {op}"
+        ))),
+    }
+}

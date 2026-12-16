@@ -64,7 +64,7 @@ mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod c
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
-mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_hw;
+mod recipes; mod regents_account; mod rewording; mod science; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
@@ -3600,7 +3600,7 @@ fn build_hf_inspect_config(rt: &CloakRuntime, bearer_token: Option<String>, with
 fn map_studio_err(e: cloak_core::StudioError) -> AppError {
     match e { cloak_core::StudioError::PolicyBlocked(m) => AppError::SecurityProfileBlocked(m), other => AppError::Runtime(other.to_string()) }
 }
-fn build_taskmarket_local_corpus(rt: &CloakRuntime, cfg: &CloakConfig) -> Vec<(String, String)> {
+pub(crate) fn build_taskmarket_local_corpus(rt: &CloakRuntime, cfg: &CloakConfig) -> Vec<(String, String)> {
     let mut corpus: Vec<(String, String)> = cfg.project_profiles.iter()
         .filter_map(|p| { let b = p.local_notes.trim(); (!b.is_empty()).then(|| (format!("Project: {}", p.name), b.to_string())) }).collect();
     if cfg.local_use_memory {
@@ -5777,6 +5777,8 @@ pub fn run() {
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
             phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
+            science::science_action,
+            science::notebooks_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

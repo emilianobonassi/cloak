@@ -3,8 +3,16 @@ import type { DoorRoute, SecurityProfile } from "../types/cloak";
 
 export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "regents" | "settings";
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
-export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl";
-export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = ["darkbloom", "antseed", "taskmarket", "arkhai", "yukon", "pearl"];
+export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "bio" | "yukon" | "pearl";
+export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = [
+  "darkbloom",
+  "antseed",
+  "taskmarket",
+  "arkhai",
+  "bio",
+  "yukon",
+  "pearl",
+];
 export type LocalPillar = "models" | "swarm" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
 export type LocalPage = "models" | "swarm" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
 export type CloudProviderTab =
@@ -158,6 +166,8 @@ const SCREEN_ROUTES = {
   apps: { sphere: "apps", appsTab: "apps" }, "agent-home": { sphere: "apps", appsTab: "agentHome" }, agentHome: { sphere: "apps", appsTab: "agentHome" }, proposals: { sphere: "apps", appsTab: "agentHome" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
   privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
   arkhai: { sphere: "localWork", localWorkTab: "arkhai" },
+  bio: { sphere: "localWork", localWorkTab: "bio" },
+  molecule: { sphere: "localWork", localWorkTab: "bio" },
   antseed: { sphere: "localWork", localWorkTab: "antseed" },
   "local-work": { sphere: "localWork" },
   darkbloom: { sphere: "localWork", localWorkTab: "darkbloom" },

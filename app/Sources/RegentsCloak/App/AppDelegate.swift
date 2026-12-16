@@ -759,7 +759,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 await UnifiedAgentProposalsStore.shared.refresh(settings: AppSettings.standard)
                             }
                         },
-                        onDomainProposal: { _ in
+                        onDomainProposal: { toolName in
+                            if toolName.hasPrefix("cloak_bio_")
+                                || toolName.hasPrefix("cloak_mol_")
+                                || toolName.hasPrefix("cloak_science_")
+                                || toolName.hasPrefix("cloak_notebook_") {
+                                NotificationCenter.default.post(
+                                    name: .cloakScienceDomainUpdated,
+                                    object: toolName
+                                )
+                            }
                             Task { @MainActor in
                                 await UnifiedAgentProposalsStore.shared.refresh(settings: AppSettings.standard)
                             }

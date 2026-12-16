@@ -8,6 +8,17 @@ import Foundation
 import Observation
 import SwiftUI
 
+extension Notification.Name {
+    static let cloakScienceDomainUpdated = Notification.Name("sh.regents.cloak.scienceDomainUpdated")
+}
+
+struct BioAgentWorkflowSpec: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let summary: String
+    let prompt: String
+}
+
 enum ScienceFFI {
     @MainActor
     static func call<R: Decodable & Sendable>(_ op: String, _ params: [String: Any]) async throws -> R {
@@ -154,6 +165,39 @@ enum ScienceUI {
         ),
     ]
 
+    static let agentWorkflows: [BioAgentWorkflowSpec] = [
+        BioAgentWorkflowSpec(
+            id: "literature-review",
+            title: "Literature & Evidence Synthesis",
+            summary: "Search OpenLabs and build a cited local marimo notebook.",
+            prompt: "Use Cloak MCP tools cloak_bio_search_research, cloak_notebook_create, and "
+                + "cloak_notebook_propose_cell_edit to build a cited local literature synthesis "
+                + "with BibTeX references. Stay strictly within published literature and benign analysis."
+        ),
+        BioAgentWorkflowSpec(
+            id: "bioemu2-pdb",
+            title: "BioEmu2 / PDB Conformation Analysis",
+            summary: "Analyze a local .pdb trajectory in an offline marimo notebook.",
+            prompt: "Use cloak_notebook_create and cloak_notebook_propose_cell_edit to scaffold a local "
+                + "offline marimo notebook computing C-alpha RMSD, radius of gyration, and Boltzmann "
+                + "cluster occupancy from a read-only granted .pdb trajectory file."
+        ),
+        BioAgentWorkflowSpec(
+            id: "molecule-airlock",
+            title: "Molecule Lab Airlock Submission",
+            summary: "Run IP X-Ray and queue a local confidential upload for Touch ID approval.",
+            prompt: "Use cloak_mol_list_labs to find a writable localDraft lab, scan my summary via "
+                + "cloak_mol_stage_upload, and queue a localConfidential upload via "
+                + "cloak_mol_propose_upload for my Touch ID approval."
+        ),
+    ]
+
+    static func filterMatches(_ query: String, in fields: [String]) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return true }
+        return fields.contains { $0.localizedCaseInsensitiveContains(q) }
+    }
+
     nonisolated static func marimoCandidatePaths(supportPath: String, homeDir: String) -> [String] {
         [
             URL(fileURLWithPath: supportPath).appendingPathComponent("runtime-packs/python-notebook/bin/marimo").path,
@@ -260,8 +304,10 @@ final class BioStore {
     let settings: AppSettings
     let supervisor: Supervisor
     private var syncGeneration: UInt64 = 0
+    private var committedSyncRevision: UInt64 = 0
     private var envCheckGeneration: UInt64 = 0
     private var stageGeneration: UInt64 = 0
+    private var openLabsDraftGeneration: UInt64 = 0
     private var researchPreviewGeneration: UInt64 = 0
     private var inFlightCount = 0
     var isBusy: Bool { inFlightCount > 0 }
@@ -305,18 +351,38 @@ final class BioStore {
     var noteSynthesisDraft = ""
     var noteCitationsDraft = ""
     var openLabsDraftTitle = "" {
-        didSet { if oldValue != openLabsDraftTitle { stagedOpenLabsDraft = nil } }
+        didSet {
+            if oldValue != openLabsDraftTitle {
+                openLabsDraftGeneration &+= 1
+                stagedOpenLabsDraft = nil
+            }
+        }
     }
     var openLabsDraftBody = "" {
-        didSet { if oldValue != openLabsDraftBody { stagedOpenLabsDraft = nil } }
+        didSet {
+            if oldValue != openLabsDraftBody {
+                openLabsDraftGeneration &+= 1
+                stagedOpenLabsDraft = nil
+            }
+        }
     }
     var openLabsDraftCitations = "" {
-        didSet { if oldValue != openLabsDraftCitations { stagedOpenLabsDraft = nil } }
+        didSet {
+            if oldValue != openLabsDraftCitations {
+                openLabsDraftGeneration &+= 1
+                stagedOpenLabsDraft = nil
+            }
+        }
     }
     var stagedOpenLabsDraft: OpenLabsPostDraftDTO?
     var stagedPayload: StagedSciencePayloadDTO?
     var customPrivateTerms = "" {
-        didSet { if oldValue != customPrivateTerms { stagedOpenLabsDraft = nil } }
+        didSet {
+            if oldValue != customPrivateTerms {
+                openLabsDraftGeneration &+= 1
+                stagedOpenLabsDraft = nil
+            }
+        }
     }
     var inlineDraftName = "assay-note.md"
     var inlineDraftText = ""
@@ -406,16 +472,26 @@ final class BioStore {
         return params
     }
 
-    private func tracked<T>(preserveError: Bool = false, _ op: () async throws -> T) async -> T? {
+    private func tracked<T>(
+        preserveError: Bool = false,
+        stillCurrent: (() -> Bool)? = nil,
+        _ op: () async throws -> T
+    ) async -> T? {
         inFlightCount += 1
         if !preserveError { errorText = nil }
         defer { inFlightCount = max(0, inFlightCount - 1) }
-        do { return try await op() } catch { setError(error.localizedDescription); return nil }
+        do {
+            return try await op()
+        } catch {
+            if stillCurrent?() ?? true { setError(error.localizedDescription) }
+            return nil
+        }
     }
 
     func syncAndLoad(clearError: Bool = false) async {
         syncGeneration &+= 1
         let gen = syncGeneration
+        let targetRevision = committedSyncRevision &+ 1
         let cfg = gateParams()
         let labID = selectedLabID
         struct LabBundleRes: Decodable, Sendable {
@@ -423,14 +499,20 @@ final class BioStore {
             let roles: [LabRoleAssignmentDTO]?
             let provenance: [LabProvenanceRecordDTO]?
         }
-        let res: (ScienceWorkspaceSnapshotDTO, LabBundleRes)? = await tracked(preserveError: !clearError) {
+        let res: (ScienceWorkspaceSnapshotDTO, LabBundleRes)? = await tracked(
+            preserveError: !clearError,
+            stillCurrent: { [weak self] in self?.syncGeneration == gen }
+        ) {
             let workspace: ScienceWorkspaceSnapshotDTO = try await ScienceFFI.call("science.update_config", cfg)
             let resolved = workspace.labs.first(where: { $0.labId == labID })?.labId
                 ?? workspace.labs.first?.labId ?? labID
             let bundle: LabBundleRes = try await ScienceFFI.call("molecule.list_files", ["dataDir": dataDir, "labId": resolved])
             return (workspace, bundle)
         }
-        guard gen == syncGeneration, let (workspace, bundle) = res else { return }
+        guard gen == syncGeneration,
+              targetRevision > committedSyncRevision,
+              let (workspace, bundle) = res else { return }
+        committedSyncRevision = targetRevision
         snap = workspace
         labFiles = bundle.files
         labRoles = bundle.roles ?? []
@@ -460,9 +542,10 @@ final class BioStore {
         var args = gateParams()
         args["question"] = q
         args["queryKind"] = kind
-        if let preview: BioResearchPreviewResponseDTO = await tracked({
-            try await ScienceFFI.call("bio.preview_research", args)
-        }), gen == researchPreviewGeneration,
+        if let preview: BioResearchPreviewResponseDTO = await tracked(
+            stillCurrent: { [weak self] in self?.researchPreviewGeneration == gen },
+            { try await ScienceFFI.call("bio.preview_research", args) }
+        ), gen == researchPreviewGeneration,
            researchQuestion.trimmingCharacters(in: .whitespacesAndNewlines) == q,
            researchQueryKind == kind {
             researchPreview = preview
@@ -495,9 +578,10 @@ final class BioStore {
         var args = baseArgs
         if !ctx.terms.isEmpty { args["privateTerms"] = ctx.terms }
         if !ctx.corpus.isEmpty { args["privateCorpus"] = ctx.corpus }
-        if let staged: StagedSciencePayloadDTO = await tracked({
-            try await ScienceFFI.call("molecule.stage_upload", args)
-        }), gen == stageGeneration, selectedLabID == targetLab {
+        if let staged: StagedSciencePayloadDTO = await tracked(
+            stillCurrent: { [weak self] in self?.stageGeneration == gen },
+            { try await ScienceFFI.call("molecule.stage_upload", args) }
+        ), gen == stageGeneration, selectedLabID == targetLab {
             stagedPayload = staged
             let size = ScienceUI.fileSize(UInt64(max(0, staged.sizeBytes)))
             if staged.readyForReview {
@@ -627,16 +711,16 @@ final class BioStore {
         let title = openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty, !body.isEmpty else { return }
+        openLabsDraftGeneration &+= 1
+        let gen = openLabsDraftGeneration
         let cites = splitCommaOrNewline(openLabsDraftCitations)
         let ctx = await buildDisclosureContext(probeText: "\(title)\n\(body)")
-        guard openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines) == title,
-              openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return }
+        guard gen == openLabsDraftGeneration else { return }
         var args: [String: Any] = ["title": title, "body": body, "citations": cites]
         if !ctx.terms.isEmpty { args["privateTerms"] = ctx.terms }
         if !ctx.corpus.isEmpty { args["privateCorpus"] = ctx.corpus }
-        if let draft: OpenLabsPostDraftDTO = await callFFI("bio.stage_openlabs_post", args) {
-            guard openLabsDraftTitle.trimmingCharacters(in: .whitespacesAndNewlines) == title,
-                  openLabsDraftBody.trimmingCharacters(in: .whitespacesAndNewlines) == body else { return }
+        if let draft: OpenLabsPostDraftDTO = await callFFI("bio.stage_openlabs_post", args),
+           gen == openLabsDraftGeneration {
             stagedOpenLabsDraft = draft
             setNotice(draft.readyForReview
                 ? "OpenLabs draft passed privacy check."

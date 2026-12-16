@@ -410,9 +410,11 @@ function MainShell() {
                 const workTab = tabReqs.localWork?.tab;
                 const returnTo: ReturnLink | undefined = workTab === "arkhai"
                   ? { sphere: "localWork", localWorkTab: "arkhai", label: "Arkhai SCM" }
-                  : workTab === "yukon"
-                    ? { sphere: "localWork", localWorkTab: "yukon", label: "Yukon" }
-                    : undefined;
+                  : workTab === "bio"
+                    ? { sphere: "localWork", localWorkTab: "bio", label: "Bio & Molecule" }
+                    : workTab === "yukon"
+                      ? { sphere: "localWork", localWorkTab: "yukon", label: "Yukon" }
+                      : undefined;
                 openCompose(text, "local", returnTo, source);
               }} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
             {visitedRegents && <Activity mode={inRegents ? "visible" : "hidden"}>

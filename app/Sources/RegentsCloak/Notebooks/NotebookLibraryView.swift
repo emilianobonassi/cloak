@@ -6,6 +6,7 @@ import SwiftUI
 struct NotebookLibraryView: View {
     @Bindable var settings: AppSettings
     @Bindable var selection: LocalWorkspaceView.Selection
+    let isVisible: Bool
     let store: NotebookStore
     @State private var showAllWarnings = false
     @State private var copiedInstallCommand = false
@@ -15,9 +16,10 @@ struct NotebookLibraryView: View {
     @State private var hubTokenDraft = ""
     @State private var showSourceCode = false
 
-    init(settings: AppSettings, selection: LocalWorkspaceView.Selection) {
+    init(settings: AppSettings, selection: LocalWorkspaceView.Selection, isVisible: Bool = true) {
         self.settings = settings
         self.selection = selection
+        self.isVisible = isVisible
         self.store = selection.notebookStore(settings: settings)
     }
 
@@ -69,6 +71,13 @@ struct NotebookLibraryView: View {
         }
         .onChange(of: settings.offlineSessionEnforced) { _, _ in store.handlePolicyChange() }
         .onChange(of: settings.securityProfile) { _, _ in store.handlePolicyChange() }
+        .onReceive(NotificationCenter.default.publisher(for: .cloakScienceDomainUpdated)) { _ in
+            guard isVisible else { return }
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if BreakUIStore.shared.notebookBreakSnapshot != nil { return }
+            #endif
+            Task { await store.loadSnapshot(selecting: store.selectedNotebookID) }
+        }
         .alert(
             "Run imported notebook?",
             isPresented: Binding(
@@ -177,24 +186,26 @@ struct NotebookLibraryView: View {
                         onDismiss: { store.runtimeInstallState = .idle }
                     ).padding(.horizontal, 12).padding(.top, 8)
                 }
+                if let staged = store.lastAirlockStage {
+                    notebookAirlockResultBar(staged)
+                        .padding(.horizontal, 12).padding(.top, 8)
+                }
                 let pendingDiffs = doc.proposedEdits.filter { !$0.committed }
                 if let url = store.activeEditorURL, let spec = store.activeLaunchSpec, spec.documentId == doc.documentId {
                     runningLocalBar(spec: spec)
                     Divider()
                     if !pendingDiffs.isEmpty {
                         ScrollView {
-                            VStack(spacing: 8) {
-                                ForEach(pendingDiffs.prefix(3)) { prop in
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                if pendingDiffs.count > 1 {
+                                    batchDiffBar(doc: doc, count: pendingDiffs.count)
+                                }
+                                ForEach(pendingDiffs) { prop in
                                     let oldCode = doc.cells.first(where: { $0.cellId == prop.cellId })?.code ?? ""
                                     diffCard(doc, prop, existingCode: oldCode)
                                 }
-                                if pendingDiffs.count > 3 {
-                                    Text(verbatim: "+ \((pendingDiffs.count - 3).formatted()) more suggested edits")
-                                        .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
                             }.padding(10)
-                        }.frame(maxHeight: 220)
+                        }.frame(maxHeight: 240)
                         Divider()
                     }
                     MarimoWebView(url: url, allowedPort: spec.port) { target in
@@ -430,11 +441,67 @@ struct NotebookLibraryView: View {
                         .help("Run on this Mac with network proxy off by default. Adjust runtime policy in Inspector → Runtime.")
                         .accessibilityIdentifier("cloak.notebooks.runButton")
                 }
+                Button {
+                    Task { await store.stageNotebookToMoleculeAirlock(doc: doc) }
+                } label: {
+                    Label("Airlock", systemImage: "shield.lefthalf.filled")
+                }
+                .buttonStyle(.cloakPush).controlSize(.small).fixedSize()
+                .disabled(store.isBusy || (doc.sourcePath ?? "").isEmpty)
+                .help("Scan this notebook with Molecule IP X-Ray before sharing.")
                 Button { store.showInspector.toggle() } label: { Image(systemName: "sidebar.right") }
                     .buttonStyle(.cloakPush).controlSize(.small)
                     .accessibilityLabel(store.showInspector ? "Hide Inspector" : "Show Inspector")
             }.fixedSize()
         }.padding(.horizontal, 14).padding(.vertical, 8).background(.bar.opacity(0.65))
+    }
+
+    private func batchDiffBar(doc: NotebookDocumentDTO, count: Int) -> some View {
+        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+            Text(verbatim: "\(ScienceUI.plural(count, "suggested edit", "suggested edits")) awaiting review")
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+        } trailing: {
+            HStack(spacing: 6) {
+                Button("Dismiss All") {
+                    Task { await store.dismissAllProposals(docID: doc.documentId) }
+                }
+                .buttonStyle(.cloakPush).controlSize(.mini).fixedSize().disabled(store.isBusy)
+                Button("Approve All") {
+                    Task { await store.commitAllProposals(docID: doc.documentId) }
+                }
+                .buttonStyle(.cloakProminent).controlSize(.mini).fixedSize().disabled(store.isBusy)
+            }
+        }
+    }
+
+    private func notebookAirlockResultBar(_ staged: StagedSciencePayloadDTO) -> some View {
+        let passed = staged.readyForReview
+        let scan = staged.disclosure?.leakScan
+        let summary = passed
+            ? "IP X-Ray Clear: \(staged.fileName) ready for Molecule Lab."
+            : "IP X-Ray Held Back: \(scan?.secretCount ?? 0) secret(s), \(scan?.piiCount ?? 0) PII, "
+                + "\(scan?.privateTermHits.count ?? 0) private term(s)."
+        return AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: passed ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                    .font(.caption).foregroundStyle(passed ? Color.green : Color.red)
+                Text(verbatim: summary).font(.caption.weight(.medium)).lineLimit(2)
+            }
+        } trailing: {
+            HStack(spacing: 8) {
+                AppleBlueLink(title: "Open Molecule Labs") {
+                    AppDelegate.current?.showMain(sphere: .localWork)
+                    AppDelegate.current?.mainSelection.localWorkTab = .bio
+                }
+                .font(.caption)
+                Button("Dismiss") { store.lastAirlockStage = nil }
+                    .buttonStyle(.cloakPush).controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background((passed ? Color.green : Color.red).opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder((passed ? Color.green : Color.red).opacity(0.28), lineWidth: 0.75))
     }
 
     private func diffCard(_ doc: NotebookDocumentDTO, _ prop: ProposedCellEditDTO, existingCode: String) -> some View {
@@ -489,6 +556,9 @@ struct NotebookLibraryView: View {
                         }
                         .padding(14)
                     }
+                }
+                if pending.count > 1 {
+                    batchDiffBar(doc: doc, count: pending.count)
                 }
                 ForEach(newCellProposals) { prop in
                     diffCard(doc, prop, existingCode: "")

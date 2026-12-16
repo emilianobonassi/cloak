@@ -35,8 +35,9 @@ pub use templates::{
 
 use crate::app_platform::OwnerOnlyJournal;
 use crate::science::{
-    ScienceError, build_string_props, extend_unique_terms, mcp_req_str, mcp_tool_def,
-    reject_any_symlink_in_path, sanitize_mcp_json,
+    ScienceActionPolicy, ScienceError, action_json_val, action_opt_str, action_private_corpus,
+    action_req_str, action_str_vec, build_string_props, extend_unique_terms, mcp_req_str,
+    mcp_tool_def, reject_any_symlink_in_path, sanitize_mcp_json,
 };
 use crate::security_profile::SecurityProfile;
 use crate::storage;
@@ -1727,6 +1728,52 @@ impl NotebookService {
         })
     }
 
+    pub fn commit_all_cell_edits(&mut self, doc_id: &str) -> Result<NotebookDocument, ScienceError> {
+        self.mutate_doc(doc_id, |doc| {
+            let mut applied = 0usize;
+            for prop in doc.proposed_edits.iter_mut() {
+                if prop.committed {
+                    continue;
+                }
+                let cid = prop.cell_id.clone();
+                let new_code = prop.proposed_code.clone();
+                prop.committed = true;
+                if let Some(cell) = doc.cells.iter_mut().find(|c| c.cell_id == cid) {
+                    cell.code = new_code;
+                } else {
+                    let safe_name = sanitize_python_ident(&cid, doc.cells.len() + 1);
+                    doc.cells.push(NotebookCell::new(
+                        &cid,
+                        &safe_name,
+                        NotebookCellType::Python,
+                        new_code,
+                    ));
+                }
+                applied += 1;
+            }
+            if applied == 0 {
+                return Err(ScienceError::InvalidState(
+                    "no pending cell edit proposals to apply".into(),
+                ));
+            }
+            doc.rewrite_source(true)?;
+            Ok(doc.clone())
+        })
+    }
+
+    pub fn dismiss_all_cell_edits(&mut self, doc_id: &str) -> Result<NotebookDocument, ScienceError> {
+        self.mutate_doc(doc_id, |doc| {
+            let before = doc.proposed_edits.len();
+            doc.proposed_edits.retain(|p| p.committed);
+            if doc.proposed_edits.len() == before {
+                return Err(ScienceError::InvalidState(
+                    "no pending cell edit proposals to dismiss".into(),
+                ));
+            }
+            Ok(doc.clone())
+        })
+    }
+
     pub fn add_dependency(
         &mut self,
         doc_id: &str,
@@ -2195,4 +2242,252 @@ pub fn dispatch_notebook_mcp_tool_with_context(
         }
     };
     Ok(sanitize_mcp_json(out))
+}
+
+pub fn dispatch_notebooks_action(
+    data_dir: &Path,
+    op: &str,
+    params: &Value,
+    policy: &ScienceActionPolicy,
+) -> Result<Value, ScienceError> {
+    let profile = policy.security_profile;
+    let offline = policy.offline_session_enforced;
+    let _ = NotebookService::recover_once_per_boot(data_dir);
+    let svc = || NotebookService::open_live(data_dir);
+    let doc_id = || action_req_str(params, "documentId");
+    let bool_param = |k: &str, def: bool| params.get(k).and_then(Value::as_bool).unwrap_or(def);
+    let merged_terms = || {
+        let mut out = policy.private_terms.clone();
+        extend_unique_terms(&mut out, action_str_vec(params, "privateTerms"));
+        out
+    };
+    match op {
+        "notebooks.snapshot" => action_json_val(svc()?.snapshot()),
+        "notebooks.templates" => Ok(json!({ "templates": notebook_template_catalog() })),
+        "notebooks.create_from_template" => {
+            let kind = NotebookTemplateKind::parse(action_req_str(params, "templateId")?)
+                .ok_or_else(|| {
+                    ScienceError::InvalidState("unsupported notebook templateId".into())
+                })?;
+            action_json_val(svc()?.create_from_template(kind, action_opt_str(params, "title"))?)
+        }
+        "notebooks.create" => action_json_val(
+            svc()?.create(
+                action_req_str(params, "title")?,
+                params
+                    .get("origin")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                action_str_vec(params, "dependencies"),
+                None,
+            )?,
+        ),
+        "notebooks.create_bio_analysis" => action_json_val(svc()?.create_bio_analysis(
+            action_req_str(params, "title")?,
+            action_opt_str(params, "contextSummary").unwrap_or("Bio/Molecule synthesis."),
+            action_str_vec(params, "citations"),
+        )?),
+        "notebooks.create_bioemu2_analysis" => {
+            let mut s = svc()?;
+            let pdb_opt = action_opt_str(params, "pdbPath").map(PathBuf::from);
+            if let Some(ref pdb) = pdb_opt {
+                reject_any_symlink_in_path(pdb)?;
+                if is_safe_mcp_staging_path(data_dir, pdb).is_none() {
+                    return Err(ScienceError::UnsafePath(format!(
+                        "sensitive path refused: {}",
+                        pdb.display()
+                    )));
+                }
+            }
+            let doc = s.create_bioemu2_analysis(action_opt_str(params, "title"))?;
+            if let Some(ref pdb) = pdb_opt {
+                s.attach_file(
+                    &doc.document_id,
+                    pdb,
+                    action_opt_str(params, "pdbLabel").unwrap_or("BioEmu2 PDB"),
+                    true,
+                    false,
+                    false,
+                )?;
+                action_json_val(s.get(&doc.document_id)?.clone())
+            } else {
+                action_json_val(doc)
+            }
+        }
+        "notebooks.import_ipynb" => action_json_val(svc()?.import_ipynb(
+            action_req_str(params, "title")?,
+            action_req_str(params, "ipynbJson")?.as_bytes(),
+        )?),
+        "notebooks.import_py" => action_json_val(svc()?.import_python_script(
+            action_req_str(params, "title")?,
+            action_req_str(params, "pythonSource")?.as_bytes(),
+        )?),
+        "notebooks.safe_source_probe" => {
+            let cap = params
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(16_384) as usize;
+            Ok(json!({ "text": svc()?.read_source_for_probe(doc_id()?, cap)? }))
+        }
+        "notebooks.hub_configure" => {
+            let ttl = params
+                .get("tokenTtlSecs")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(MAX_HUB_EXTERNAL_JWT_TTL_SECS);
+            action_json_val(svc()?.configure_hub(
+                action_req_str(params, "hubUrl")?,
+                action_opt_str(params, "defaultProject").unwrap_or("default"),
+                ttl,
+                action_opt_str(params, "token"),
+            )?)
+        }
+        "notebooks.hub_clear_token" => action_json_val(svc()?.clear_hub_token()?),
+        "notebooks.hub_preview_publish" => {
+            let terms = merged_terms();
+            let corpus = action_private_corpus(params, policy);
+            action_json_val(svc()?.preview_hub_publish(
+                doc_id()?,
+                action_opt_str(params, "hubUrl"),
+                action_opt_str(params, "remoteProject"),
+                &terms,
+                &corpus,
+                profile,
+                offline,
+            )?)
+        }
+        "notebooks.hub_check_conflict" => {
+            let lock: Option<HubExclusiveEditorLock> = params
+                .get("exclusiveLock")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            action_json_val(svc()?.check_hub_sync_conflict(
+                doc_id()?,
+                action_opt_str(params, "liveRemoteEtag"),
+                bool_param("localDirty", true),
+                lock.as_ref(),
+            )?)
+        }
+        "notebooks.hub_propose_publish" => {
+            let terms = merged_terms();
+            let corpus = action_private_corpus(params, policy);
+            action_json_val(svc()?.propose_publish_with_expected_sha(
+                doc_id()?,
+                action_opt_str(params, "hubUrl"),
+                action_opt_str(params, "remoteProject"),
+                action_opt_str(params, "proposedBy").unwrap_or("Cloak User"),
+                &terms,
+                &corpus,
+                profile,
+                offline,
+                false,
+                action_opt_str(params, "expectedPayloadSha256"),
+            )?)
+        }
+        "notebooks.hub_approve_publish" => {
+            let lock: Option<HubExclusiveEditorLock> = params
+                .get("exclusiveLock")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let terms = merged_terms();
+            let corpus = action_private_corpus(params, policy);
+            action_json_val(svc()?.approve_publish_proposal(
+                doc_id()?,
+                action_req_str(params, "proposalId")?,
+                action_req_str(params, "expectedPayloadSha256")?,
+                action_opt_str(params, "liveRemoteEtag"),
+                lock.as_ref(),
+                &terms,
+                &corpus,
+                profile,
+                offline,
+            )?)
+        }
+        "notebooks.hub_dismiss_publish" => action_json_val(
+            svc()?.dismiss_publish_proposal(doc_id()?, action_req_str(params, "proposalId")?)?,
+        ),
+        "notebooks.set_trust_and_runtime" => action_json_val(
+            svc()?.set_trust_and_runtime(
+                doc_id()?,
+                params
+                    .get("trustState")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                params
+                    .get("runtimeKind")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                params
+                    .get("networkPolicy")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                profile,
+                offline,
+            )?,
+        ),
+        "notebooks.set_agent_permission" => {
+            let perm: NotebookPermission = params
+                .get("permission")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .ok_or_else(|| ScienceError::InvalidState("permission is required".into()))?;
+            action_json_val(svc()?.set_agent_permission(doc_id()?, perm)?)
+        }
+        "notebooks.prepare_launch" => {
+            let port = params.get("port").and_then(Value::as_u64).unwrap_or(27180) as u16;
+            action_json_val(svc()?.prepare_launch_spec(
+                doc_id()?,
+                profile,
+                offline,
+                port,
+                bool_param("readOnlyApp", false),
+            )?)
+        }
+        "notebooks.record_session_start" => {
+            action_json_val(svc()?.record_local_session_started(doc_id()?, profile, offline)?)
+        }
+        "notebooks.add_dependency" => action_json_val(svc()?.add_dependency(
+            doc_id()?,
+            action_req_str(params, "packageSpec")?,
+            false,
+        )?),
+        "notebooks.propose_edit" => action_json_val(svc()?.propose_cell_edit(
+            doc_id()?,
+            action_req_str(params, "cellId")?,
+            action_req_str(params, "code")?,
+            action_opt_str(params, "rationale").unwrap_or("Proposed cell update"),
+            action_opt_str(params, "proposedBy").unwrap_or("claude-code"),
+            false,
+        )?),
+        "notebooks.commit_edit" => action_json_val(svc()?.commit_cell_edits(
+            doc_id()?,
+            action_req_str(params, "proposalId")?,
+            false,
+        )?),
+        "notebooks.commit_all_edits" => action_json_val(svc()?.commit_all_cell_edits(doc_id()?)?),
+        "notebooks.dismiss_edit" => action_json_val(
+            svc()?.dismiss_cell_edit(doc_id()?, action_req_str(params, "proposalId")?)?,
+        ),
+        "notebooks.dismiss_all_edits" => action_json_val(svc()?.dismiss_all_cell_edits(doc_id()?)?),
+        "notebooks.attach_file" => action_json_val(svc()?.attach_file(
+            doc_id()?,
+            Path::new(action_req_str(params, "sourcePath")?),
+            action_opt_str(params, "label").unwrap_or(""),
+            bool_param("readOnly", true),
+            false,
+            false,
+        )?),
+        "notebooks.interrupt" => action_json_val(svc()?.interrupt(doc_id()?)?),
+        "notebooks.export" => {
+            let fmt = MarimoExportFormat::parse(action_req_str(params, "format")?)?;
+            action_json_val(svc()?.export(doc_id()?, fmt)?)
+        }
+        "notebooks.check_wasm" => {
+            let s = svc()?;
+            let doc = s.get(doc_id()?)?;
+            let src = fs::read_to_string(&doc.source_path).unwrap_or_default();
+            action_json_val(check_wasm_compatibility(&doc.dependencies, &src))
+        }
+        "notebooks.mcp_tools" => Ok(json!({ "tools": notebook_mcp_tool_definitions() })),
+        _ => Err(ScienceError::InvalidState(format!(
+            "unsupported notebooks op: {op}"
+        ))),
+    }
 }

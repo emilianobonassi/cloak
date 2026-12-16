@@ -82,6 +82,12 @@
         { "url": "https://engy.ai" },
         { "url": "https://get.malibu.tech/skill.md" },
         { "url": "https://platform.pearlresearch.ai" },
+        { "url": "https://app.bio.xyz" },
+        { "url": "https://app.bio.xyz/*" },
+        { "url": "https://openlabs.bio" },
+        { "url": "https://openlabs.bio/*" },
+        { "url": "https://app.molecule.xyz" },
+        { "url": "https://app.molecule.xyz/*" },
         { "url": "mailto:build@regents.sh?subject=*" }
       ]
     },

@@ -305,6 +305,7 @@ struct LocalWorkWorkspaceView: View {
             BioWorkspaceView(
                 settings: settings,
                 supervisor: supervisor,
+                isVisible: isVisible,
                 openNotebook: openNotebook,
                 openDraft: chatAvailable ? { brief in openDraft(brief, from: LocalWorkTab.bio.rawValue, tab: .bio) } : nil,
                 onExternalURL: { confirmExternalURL = $0 }

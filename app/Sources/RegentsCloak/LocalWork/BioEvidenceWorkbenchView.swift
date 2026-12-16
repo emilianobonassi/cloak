@@ -24,9 +24,8 @@ struct BioEvidenceWorkbenchView: View {
     @State private var showUnverifiedSynthesis = true
     @State private var showNoteComposer = false
     @State private var evidenceFilter = "all"
+    @State private var evidenceQuery = ""
     @State private var selectedNodeID: String?
-    @State private var researchLimit = 20
-    @State private var studiesLimit = 20
     @ScaledMetric(relativeTo: .body) private var graphHeight: CGFloat = 230
 
     private var graphNodes: [EvidenceGraphNode] {
@@ -213,8 +212,14 @@ struct BioEvidenceWorkbenchView: View {
     }
 
     private var evidenceCardsPane: some View {
-        let items = activeSnap?.cachedResearch ?? []
-        let projects = activeSnap?.openlabs ?? []
+        let allItems = activeSnap?.cachedResearch ?? []
+        let allProjects = activeSnap?.openlabs ?? []
+        let items = allItems.filter {
+            ScienceUI.filterMatches(evidenceQuery, in: [$0.question, $0.synthesisMarkdown, $0.authorIdentity])
+        }
+        let projects = allProjects.filter {
+            ScienceUI.filterMatches(evidenceQuery, in: [$0.title, $0.hypothesisSummary, $0.projectId])
+        }
         return VStack(alignment: .leading, spacing: 10) {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
                 Text("Saved Research").font(.subheadline.weight(.semibold))
@@ -222,62 +227,75 @@ struct BioEvidenceWorkbenchView: View {
                 Text(verbatim: "\(ScienceUI.plural(items.count, "note", "notes")) · \(ScienceUI.plural(projects.count, "study", "studies"))")
                     .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
             }
+            if allItems.count + allProjects.count > 4 {
+                TextField("Filter research notes & studies…", text: $evidenceQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+            }
             if items.isEmpty && projects.isEmpty {
-                ScienceUI.wrappedNote("No cached syntheses or OpenLabs studies loaded yet.")
+                ScienceUI.wrappedNote(
+                    allItems.isEmpty && allProjects.isEmpty
+                        ? "No cached syntheses or OpenLabs studies loaded yet."
+                        : "No research notes or studies match '\(evidenceQuery)'."
+                )
             } else {
-                ForEach(items.prefix(researchLimit)) { item in
-                    let isUserAuthored = item.authorIdentity.localizedCaseInsensitiveContains("Cloak User")
-                    let canDelete = !item.researchId.hasPrefix("bio-res-sample-")
-                    EvidenceClaimCard(
-                        title: ScienceUI.nonEmpty(item.question, "Untitled Query"),
-                        synthesis: (showUnverifiedSynthesis || isUserAuthored) ? item.synthesisMarkdown : nil,
-                        provenance: item.authorIdentity,
-                        peerReview: item.peerReviewStatus,
-                        correctness: item.correctnessAssessment,
-                        citations: item.citations,
-                        isSelected: selectedNode?.id == "res:\(item.researchId)",
-                        onSelect: { selectedNodeID = "res:\(item.researchId)" },
-                        onOpenNotebook: {
-                            Task {
-                                await store.analyzeInNotebook(
-                                    title: "Research: \(item.researchId)",
-                                    summary: "\(item.question)\n\n\(item.synthesisMarkdown)",
-                                    citations: item.citations,
-                                    onOpenNotebook: openNotebook
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    ForEach(items) { item in
+                        let isUserAuthored = item.authorIdentity.localizedCaseInsensitiveContains("Cloak User")
+                        let canDelete = !item.researchId.hasPrefix("bio-res-sample-")
+                        EvidenceClaimCard(
+                            title: ScienceUI.nonEmpty(item.question, "Untitled Query"),
+                            synthesis: (showUnverifiedSynthesis || isUserAuthored) ? item.synthesisMarkdown : nil,
+                            provenance: item.authorIdentity,
+                            peerReview: item.peerReviewStatus,
+                            correctness: item.correctnessAssessment,
+                            citations: item.citations,
+                            isSelected: selectedNode?.id == "res:\(item.researchId)",
+                            onSelect: { selectedNodeID = "res:\(item.researchId)" },
+                            onOpenNotebook: {
+                                Task {
+                                    await store.analyzeInNotebook(
+                                        title: "Research: \(item.researchId)",
+                                        summary: "\(item.question)\n\n\(item.synthesisMarkdown)",
+                                        citations: item.citations,
+                                        onOpenNotebook: openNotebook
+                                    )
+                                }
+                            },
+                            onCopyBibTeX: {
+                                let bib = ScienceUI.bibtexEntry(
+                                    id: item.researchId, title: item.question,
+                                    author: item.authorIdentity, citations: item.citations
                                 )
-                            }
-                        },
-                        onCopyBibTeX: {
-                            let bib = ScienceUI.bibtexEntry(
-                                id: item.researchId, title: item.question,
-                                author: item.authorIdentity, citations: item.citations
-                            )
-                            Clipboard.copy(bib)
-                            store.noticeText = "Copied BibTeX citation for \(item.researchId)."
-                        },
-                        onSendToChat: openDraft.map { send in
-                            {
-                                let cites = item.citations.isEmpty ? "" : "\n\nSources:\n- " + item.citations.joined(separator: "\n- ")
-                                send("Literature Synthesis (\(item.peerReviewStatus) · Correctness: \(item.correctnessAssessment))\nQuestion: \(item.question)\n\n\(item.synthesisMarkdown)\(cites)")
-                            }
-                        },
-                        onDelete: canDelete ? { Task { await store.deleteLocalResearchNote(id: item.researchId) } } : nil
-                    )
+                                Clipboard.copy(bib)
+                                store.noticeText = "Copied BibTeX citation for \(item.researchId)."
+                            },
+                            onSendToChat: openDraft.map { send in
+                                {
+                                    let cites = item.citations.isEmpty
+                                        ? ""
+                                        : "\n\nSources:\n- " + item.citations.joined(separator: "\n- ")
+                                    let hdr = "Literature Synthesis (\(item.peerReviewStatus) · "
+                                        + "Correctness: \(item.correctnessAssessment))"
+                                    send("\(hdr)\nQuestion: \(item.question)\n\n\(item.synthesisMarkdown)\(cites)")
+                                }
+                            },
+                            onDelete: canDelete ? { Task { await store.deleteLocalResearchNote(id: item.researchId) } } : nil
+                        )
+                    }
+                    ForEach(projects) { proj in
+                        EvidenceStudyCard(
+                            project: proj,
+                            settings: store.settings,
+                            isSelected: selectedNode?.id == "ol:\(proj.projectId)",
+                            onSelect: { selectedNodeID = "ol:\(proj.projectId)" },
+                            onOpenNotebook: {
+                                Task { await store.analyzeOpenLabsProject(proj, onOpenNotebook: openNotebook) }
+                            },
+                            onExternalURL: onExternalURL
+                        )
+                    }
                 }
-                BioPagedFooter(total: items.count, limit: $researchLimit, step: 20, noun: "syntheses")
-                ForEach(projects.prefix(studiesLimit)) { proj in
-                    EvidenceStudyCard(
-                        project: proj,
-                        settings: store.settings,
-                        isSelected: selectedNode?.id == "ol:\(proj.projectId)",
-                        onSelect: { selectedNodeID = "ol:\(proj.projectId)" },
-                        onOpenNotebook: {
-                            Task { await store.analyzeOpenLabsProject(proj, onOpenNotebook: openNotebook) }
-                        },
-                        onExternalURL: onExternalURL
-                    )
-                }
-                BioPagedFooter(total: projects.count, limit: $studiesLimit, step: 20, noun: "studies")
             }
         }
     }
@@ -360,7 +378,7 @@ struct BioEvidenceWorkbenchView: View {
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4))
                                 .lineLimit(1).truncationMode(.middle)
-                                .frame(maxWidth: 280, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .environment(\.layoutDirection, .leftToRight).help(cleanCite)
                         }
                         if node.citations.count > 4 {
