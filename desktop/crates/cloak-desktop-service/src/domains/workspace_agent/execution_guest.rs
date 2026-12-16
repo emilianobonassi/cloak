@@ -88,82 +88,58 @@ pub struct ExecutionBackendDescriptor {
 }
 
 impl ExecutionBackendDescriptor {
-    const fn isolated(
-        kind: ExecutionHostBackendKind,
-        host_os: &'static str,
-        display_name: &'static str,
-        helper_binary: &'static str,
-        transport: &'static str,
-        assets: (&'static str, &'static str, &'static str, &'static str),
-        prerequisite_note: &'static str,
-    ) -> Self {
+    pub const ALL: &'static [Self] = &[
         Self {
-            kind,
-            host_os,
-            display_name,
-            helper_binary,
-            transport,
-            initramfs_asset: assets.0,
-            kernel_asset: assets.1,
-            immutable_base_image: assets.2,
-            writable_layer_mode: assets.3,
+            kind: ExecutionHostBackendKind::MacOsVirtualizationFramework,
+            host_os: "macos",
+            display_name: "Apple Virtualization.framework (arm64 Linux guest)",
+            helper_binary: "cloak-check-host",
+            transport: "virtio-vsock",
+            initramfs_asset: "initrd.gz",
+            kernel_asset: "Image",
+            immutable_base_image: "cloak-check-linux-arm64",
+            writable_layer_mode: "disposable tmpfs /work (destroyed on exit)",
             nic_attached: false,
             runs_offline_in_local_only: true,
             separate_from_sealed_guest: true,
             host_shell_fallback_allowed: false,
-            prerequisite_note,
-        }
-    }
-
-    pub const ALL: &'static [Self] = &[
-        Self::isolated(
-            ExecutionHostBackendKind::MacOsVirtualizationFramework,
-            "macos",
-            "Apple Virtualization.framework (arm64 Linux guest)",
-            "cloak-check-host",
-            "virtio-vsock",
-            (
-                "initrd.gz",
-                "Image",
-                "cloak-check-linux-arm64",
-                "disposable tmpfs /work (destroyed on exit)",
-            ),
-            concat!(
+            prerequisite_note: concat!(
                 "Requires Apple Silicon macOS with signed Virtualization entitlement ",
                 "and verified arm64 Linux execution pack."
             ),
-        ),
-        Self::isolated(
-            ExecutionHostBackendKind::WindowsHyperVHcs,
-            "windows",
-            "Windows 11 Hyper-V HCS + AF_HYPERV (x64 Linux guest)",
-            "cloak-hcs-exec.exe",
-            "AF_HYPERV socket",
-            (
-                "cloak-exec-amd64-hyperv-initrd.cpio.zst",
-                "cloak-exec-amd64-vmlinuz",
-                "cloak-exec-amd64-rootfs.squashfs",
-                "disposable ephemeral VHDX diff (destroyed on exit)",
-            ),
-            concat!(
-                "Requires Windows 11 x64 Pro/Enterprise with Hyper-V HCS enabled ",
-                "(offline setup guide in Cloak Guide)."
-            ),
-        ),
-        Self::isolated(
-            ExecutionHostBackendKind::LinuxKvmFirecracker,
-            "linux",
-            "Linux KVM + pinned Firecracker (virtio Linux guest)",
-            "cloak-firecracker-pinned",
-            "virtio-vsock",
-            (
-                "cloak-exec-linux-virtio-initrd.cpio.zst",
-                "cloak-exec-linux-vmlinux",
-                "cloak-exec-linux-rootfs.squashfs",
-                "disposable virtio-blk overlay (destroyed on exit)",
-            ),
-            "Requires /dev/kvm read/write access and verified Linux virtio execution pack.",
-        ),
+        },
+        Self {
+            kind: ExecutionHostBackendKind::WindowsHyperVHcs,
+            host_os: "windows",
+            display_name: "Windows 11 Hyper-V HCS + AF_HYPERV (x64 Linux guest)",
+            helper_binary: "cloak-hcs-exec.exe",
+            transport: "AF_HYPERV socket",
+            initramfs_asset: "cloak-exec-amd64-hyperv-initrd.cpio.zst",
+            kernel_asset: "cloak-exec-amd64-vmlinuz",
+            immutable_base_image: "cloak-exec-amd64-rootfs.squashfs",
+            writable_layer_mode: "disposable ephemeral VHDX diff (destroyed on exit)",
+            nic_attached: false,
+            runs_offline_in_local_only: true,
+            separate_from_sealed_guest: true,
+            host_shell_fallback_allowed: false,
+            prerequisite_note: "Requires Windows 11 x64 Pro/Enterprise with Hyper-V HCS enabled (offline setup guide in Cloak Guide).",
+        },
+        Self {
+            kind: ExecutionHostBackendKind::LinuxKvmFirecracker,
+            host_os: "linux",
+            display_name: "Linux KVM + pinned Firecracker (virtio Linux guest)",
+            helper_binary: "cloak-firecracker-pinned",
+            transport: "virtio-vsock",
+            initramfs_asset: "cloak-exec-linux-virtio-initrd.cpio.zst",
+            kernel_asset: "cloak-exec-linux-vmlinux",
+            immutable_base_image: "cloak-exec-linux-rootfs.squashfs",
+            writable_layer_mode: "disposable virtio-blk overlay (destroyed on exit)",
+            nic_attached: false,
+            runs_offline_in_local_only: true,
+            separate_from_sealed_guest: true,
+            host_shell_fallback_allowed: false,
+            prerequisite_note: "Requires /dev/kvm read/write access and verified Linux virtio execution pack.",
+        },
     ];
 
     pub fn current() -> &'static Self {
@@ -796,6 +772,16 @@ pub struct GuestJob {
     files: Vec<GuestJobFile>,
 }
 
+const SESSION_PY: &str = include_str!("../../../../../helpers/macos-check-host/session.py");
+
+fn make_job_file(path: String, text: String) -> GuestJobFile {
+    GuestJobFile {
+        hash: sha256_hex(text.as_bytes()),
+        path,
+        text,
+    }
+}
+
 impl GuestJob {
     fn from_files(argv: Vec<String>, files: Vec<GuestJobFile>) -> Result<Self, String> {
         let snapshot_bytes =
@@ -810,18 +796,13 @@ impl GuestJob {
     }
 
     pub fn notebook(source: String, inputs: Vec<(String, String)>) -> Result<Self, String> {
-        let session_py = include_str!("../../../../../helpers/macos-check-host/session.py");
         let files = [
-            ("session.py".to_owned(), session_py.to_owned()),
+            ("session.py".to_owned(), SESSION_PY.to_owned()),
             ("notebook.py".to_owned(), source),
         ]
         .into_iter()
         .chain(inputs)
-        .map(|(path, text)| GuestJobFile {
-            hash: sha256_hex(text.as_bytes()),
-            path,
-            text,
-        })
+        .map(|(p, t)| make_job_file(p, t))
         .collect();
         Self::from_files(CheckRecipe::Notebook.command("", &[]), files)
     }
@@ -842,35 +823,20 @@ impl GuestJob {
     ) -> Result<Self, String> {
         let mut files: Vec<GuestJobFile> = changes
             .iter()
-            .filter_map(|change| {
+            .filter_map(|c| {
                 let (name, content) = if before {
-                    (&change.path, change.before.as_ref()?)
+                    (&c.path, c.before.as_ref()?)
                 } else {
-                    (
-                        change.destination.as_ref().unwrap_or(&change.path),
-                        change.after.as_ref()?,
-                    )
+                    (c.destination.as_ref().unwrap_or(&c.path), c.after.as_ref()?)
                 };
-                Some(GuestJobFile {
-                    path: name.clone(),
-                    hash: sha256_hex(content.text.as_bytes()),
-                    text: content.text.clone(),
-                })
+                Some(make_job_file(name.clone(), content.text.clone()))
             })
             .collect();
         if files.is_empty() {
             return Err("Select at least one file to copy into the isolated guest.".into());
         }
         if recipe == CheckRecipe::Notebook && !files.iter().any(|f| f.path == "session.py") {
-            let session_py = include_str!("../../../../../helpers/macos-check-host/session.py");
-            files.insert(
-                0,
-                GuestJobFile {
-                    path: "session.py".to_owned(),
-                    hash: sha256_hex(session_py.as_bytes()),
-                    text: session_py.to_owned(),
-                },
-            );
+            files.insert(0, make_job_file("session.py".into(), SESSION_PY.into()));
         }
         Self::from_files(argv, files)
     }
@@ -1381,19 +1347,36 @@ impl GuestRuntimeProbe {
     pub(crate) const fn is_ready(self) -> bool {
         self.has_pack && self.has_host && self.has_service
     }
+
+    /// True only when the current host's signed check helpers are bundled, so installing or
+    /// reinstalling the `linux_vm` pack can genuinely unblock isolated checks.
+    pub(crate) const fn can_unblock_via_pack_install(self) -> bool {
+        current_host_supports_isolated_checks() && self.has_host && self.has_service
+    }
+
+    pub(crate) fn setup_link(self) -> String {
+        if self.can_unblock_via_pack_install() {
+            "cloak://local/offline".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
+struct ActiveGuestSession {
+    id: String,
+    thread_id: String,
+    command: String,
+    candidate_digest: String,
+    operation_id: String,
+    requested_paths: BTreeSet<String>,
 }
 
 pub(crate) struct ExecutionGuestController {
     backend: &'static ExecutionBackendDescriptor,
     pack: ExecutionPackManifest,
-    active_session_id: Option<String>,
-    active_thread_id: Option<String>,
-    active_command: Option<String>,
-    active_candidate_digest: Option<String>,
-    active_operation_id: Option<String>,
-    active_requested_paths: BTreeSet<String>,
+    active: Option<ActiveGuestSession>,
     last_frames: Vec<String>,
-    reserved_ram_mib: u64,
     destroyed_sessions_count: u64,
 }
 
@@ -1402,14 +1385,8 @@ impl ExecutionGuestController {
         Self {
             backend: ExecutionBackendDescriptor::current(),
             pack: ExecutionPackManifest::current_uninstalled(),
-            active_session_id: None,
-            active_thread_id: None,
-            active_command: None,
-            active_candidate_digest: None,
-            active_operation_id: None,
-            active_requested_paths: BTreeSet::new(),
+            active: None,
             last_frames: Vec::new(),
-            reserved_ram_mib: 0,
             destroyed_sessions_count: 0,
         }
     }
@@ -1435,17 +1412,21 @@ impl ExecutionGuestController {
         self.pack.installed = probe.is_ready();
         if !self.pack.installed {
             self.pack.signature_verified = false;
-            let lead = if probe.has_pack {
-                format!(
+            let lead = match (probe.has_pack, probe.has_host && probe.has_service) {
+                (true, false) => format!(
                     "The Linux guest pack is installed, but the signed check helpers \
                      ({} / cloak-check-linux-arm64) are missing from this build.",
                     self.backend.helper_binary
-                )
-            } else {
-                format!(
+                ),
+                (false, false) => format!(
+                    "The signed check helpers ({} / cloak-check-linux-arm64) and execution-only \
+                     Linux guest pack are missing from this build.",
+                    self.backend.helper_binary
+                ),
+                _ => format!(
                     "No verified execution-only Linux guest pack ({}) is installed yet.",
                     self.backend.display_name
-                )
+                ),
             };
             return Err(format!(
                 "{lead} No Linux check ran — original files remain untouched. \
@@ -1461,15 +1442,20 @@ impl ExecutionGuestController {
     }
 
     pub(crate) fn status(&self) -> ExecutionGuestStatus {
+        let a = self.active.as_ref();
         ExecutionGuestStatus {
             backend: self.backend.clone(),
             all_backends_count: ExecutionBackendDescriptor::ALL.len(),
             pack: self.pack.clone(),
-            active_session_id: self.active_session_id.clone(),
-            active_candidate_digest: self.active_candidate_digest.clone(),
-            active_operation_id: self.active_operation_id.clone(),
+            active_session_id: a.map(|s| s.id.clone()),
+            active_candidate_digest: a.map(|s| s.candidate_digest.clone()),
+            active_operation_id: a.map(|s| s.operation_id.clone()),
             last_protocol_frames: self.last_frames.clone(),
-            reserved_ram_mib: self.reserved_ram_mib,
+            reserved_ram_mib: if a.is_some() {
+                EXECUTION_GUEST_RAM_MIB
+            } else {
+                0
+            },
             sealed_vm_boot_floor_mib: SEALED_VM_BOOT_FLOOR_MIB,
             sealed_vm_idle_floor_mib: SEALED_VM_IDLE_FLOOR_MIB,
             windows_min_dynamic_mib: WINDOWS_MIN_DYNAMIC_MIB,
@@ -1507,15 +1493,14 @@ impl ExecutionGuestController {
 
     pub(crate) fn stage_and_launch(
         &mut self,
-        data_dir: &Path,
+        probe: GuestRuntimeProbe,
         thread_id: &str,
         candidate_digest: &str,
         operation_id: &str,
         display_command: &str,
         staged_files: &BTreeMap<String, String>,
     ) -> Result<GuestLaunchOutcome, String> {
-        let mut total_bytes = 0usize;
-        let mut hasher = Sha256::new();
+        let (mut total_bytes, mut hasher) = (0usize, Sha256::new());
         for (rel, body) in staged_files {
             Self::validate_guest_rel_path(rel)?;
             total_bytes = total_bytes.saturating_add(body.len());
@@ -1526,30 +1511,26 @@ impl ExecutionGuestController {
             hasher.update(b"\0");
             hasher.update(body.as_bytes());
         }
-        if let Err(reason) = self.refresh_runtime_availability(data_dir) {
-            let setup_link = if current_host_supports_isolated_checks() {
-                "cloak://local/offline".into()
-            } else {
-                String::new()
-            };
+        if let Err(reason) = self.apply_probe(probe) {
             return Ok(GuestLaunchOutcome::Unavailable {
                 host_os: self.backend.host_os.to_owned(),
                 reason,
-                setup_link,
+                setup_link: probe.setup_link(),
             });
         }
-        if self.active_session_id.is_some() {
+        if self.active.is_some() {
             self.destroy_active_session("swept_before_reuse");
         }
         let session_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let manifest_sha = hex::encode(hasher.finalize());
-        self.active_session_id = Some(session_id.clone());
-        self.active_thread_id = Some(thread_id.to_owned());
-        self.active_command = Some(display_command.to_owned());
-        self.active_candidate_digest = Some(candidate_digest.to_owned());
-        self.active_operation_id = Some(operation_id.to_owned());
-        self.active_requested_paths = staged_files.keys().cloned().collect();
-        self.reserved_ram_mib = EXECUTION_GUEST_RAM_MIB;
+        self.active = Some(ActiveGuestSession {
+            id: session_id.clone(),
+            thread_id: thread_id.to_owned(),
+            command: display_command.to_owned(),
+            candidate_digest: candidate_digest.to_owned(),
+            operation_id: operation_id.to_owned(),
+            requested_paths: staged_files.keys().cloned().collect(),
+        });
         self.last_frames.clear();
         for tag in [
             "ready (v1, nic=off, vsock=41370)",
@@ -1565,7 +1546,7 @@ impl ExecutionGuestController {
     }
 
     pub(crate) fn finish_async_run(&mut self, session_id: &str, outcome: &CheckOutcome) {
-        if self.active_session_id.as_deref() != Some(session_id) {
+        if self.active.as_ref().map(|s| s.id.as_str()) != Some(session_id) {
             return;
         }
         match outcome {
@@ -1574,9 +1555,7 @@ impl ExecutionGuestController {
                 self.push_frame_tag("exit (receipt recorded)");
                 self.destroy_active_session("completed");
             }
-            CheckOutcome::Stopped => {
-                self.destroy_active_session("stopped");
-            }
+            CheckOutcome::Stopped => self.destroy_active_session("stopped"),
             CheckOutcome::Unavailable(_) => {
                 self.pack.signature_verified = false;
                 self.destroy_active_session("unavailable");
@@ -1591,20 +1570,20 @@ impl ExecutionGuestController {
         if !self.is_pack_ready() {
             return Err("Cannot accept guest exit without a verified installed pack.".into());
         }
-        let Some(owner_thread_id) = self.active_thread_id.clone() else {
+        let Some(sess) = &self.active else {
             return Err("No active execution-only guest session.".into());
         };
-        if self.active_session_id.as_deref() != Some(obs.session_id.as_str())
-            || self.active_candidate_digest.as_deref() != Some(obs.candidate_digest.as_str())
-            || self.active_operation_id.as_deref() != Some(obs.operation_id.as_str())
-            || self.active_command.as_deref() != Some(obs.command.as_str())
+        if sess.id != obs.session_id
+            || sess.candidate_digest != obs.candidate_digest
+            || sess.operation_id != obs.operation_id
+            || sess.command != obs.command
         {
             return Err("Stale or mismatched guest exit frame rejected.".into());
         }
         let mut collected_total = 0usize;
         for art in &obs.collected {
             Self::validate_guest_rel_path(&art.rel_path)?;
-            if !self.active_requested_paths.contains(&art.rel_path) {
+            if !sess.requested_paths.contains(&art.rel_path) {
                 return Err(format!(
                     "Unrequested guest artifact '{}' rejected.",
                     art.rel_path
@@ -1616,6 +1595,7 @@ impl ExecutionGuestController {
                 return Err("Collected guest artifacts exceed 4 MiB ceiling.".into());
             }
         }
+        let owner_thread_id = sess.thread_id.clone();
         let sanitized: String = obs
             .stdout
             .chars()
@@ -1625,28 +1605,29 @@ impl ExecutionGuestController {
             self.push_frame_tag(tag);
         }
         self.destroy_active_session("completed");
-        let passed = obs.exit_code == 0 && !obs.timed_out && obs.signal.is_none();
-        Ok((owner_thread_id, passed, sanitized))
+        Ok((
+            owner_thread_id,
+            obs.exit_code == 0 && !obs.timed_out && obs.signal.is_none(),
+            sanitized,
+        ))
     }
 
     pub(crate) fn destroy_session_for_thread(&mut self, thread_id: &str, reason: &str) {
-        if self.active_thread_id.as_deref() == Some(thread_id) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.thread_id == thread_id)
+        {
             self.destroy_active_session(reason);
         }
     }
 
     pub(crate) fn destroy_active_session(&mut self, reason: &str) {
-        if self.active_session_id.take().is_some() {
+        if self.active.take().is_some() {
             if reason != "completed" {
                 self.push_frame_tag("cancel");
             }
             self.push_frame_tag("destroy (writable layer wiped)");
-            self.active_thread_id = None;
-            self.active_command = None;
-            self.active_candidate_digest = None;
-            self.active_operation_id = None;
-            self.active_requested_paths.clear();
-            self.reserved_ram_mib = 0;
             self.destroyed_sessions_count = self.destroyed_sessions_count.saturating_add(1);
         }
     }

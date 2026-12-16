@@ -48,27 +48,22 @@ const fn map_pack_group(group: RuntimePackGroup) -> SharedPackGroup {
     }
 }
 
-const PACK_CATALOG_LEN: usize = RUNTIME_PACK_CATALOG.len();
-const SHARED_RUNTIME_PACK_CATALOG: [SharedPackSpec; PACK_CATALOG_LEN] = {
-    let mut out = [SharedPackSpec {
-        id: "",
-        title: "",
-        group: SharedPackGroup::LocalAi,
-        size_bytes: 0,
-        requires_tor: false,
-        note: "",
-    }; PACK_CATALOG_LEN];
-    let mut i = 0;
-    while i < PACK_CATALOG_LEN {
-        let s = RUNTIME_PACK_CATALOG[i];
-        out[i] = SharedPackSpec {
-            id: s.id,
-            title: s.title,
-            group: map_pack_group(s.group),
-            size_bytes: s.size_bytes,
-            requires_tor: s.requires_tor,
-            note: s.note,
-        };
+const fn map_pack_spec(s: super::schema::RuntimePackSpec) -> SharedPackSpec {
+    SharedPackSpec {
+        id: s.id,
+        title: s.title,
+        group: map_pack_group(s.group),
+        size_bytes: s.size_bytes,
+        requires_tor: s.requires_tor,
+        note: s.note,
+    }
+}
+
+const SHARED_RUNTIME_PACK_CATALOG: [SharedPackSpec; RUNTIME_PACK_CATALOG.len()] = {
+    let mut out = [map_pack_spec(RUNTIME_PACK_CATALOG[0]); RUNTIME_PACK_CATALOG.len()];
+    let mut i = 1;
+    while i < RUNTIME_PACK_CATALOG.len() {
+        out[i] = map_pack_spec(RUNTIME_PACK_CATALOG[i]);
         i += 1;
     }
     out
@@ -273,8 +268,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let data_dir = self.service.data_dir();
-        let (statuses, _) =
-            RuntimePacksGlobal::sync_and_snapshot(&self.window_id, &data_dir, policy, cx);
+        let snap = RuntimePacksGlobal::sync_and_snapshot(&self.window_id, &data_dir, policy, cx);
         let mut packs_col = col()
             .gap_3()
             .child(self.mount_runtime_packs_lifecycle_hook(cx));
@@ -299,7 +293,7 @@ impl WorkspaceWindow {
                     "Rescan Disk",
                     BtnStyle::Ghost,
                     false,
-                    |this, _, cx| this.rescan_runtime_packs_on_disk(false, cx),
+                    |this, _, cx| this.rescan_runtime_packs_on_disk(cx),
                     cx,
                 )),
         );
@@ -321,7 +315,8 @@ impl WorkspaceWindow {
                 .take(max_packs - emitted)
                 .map(|&pack| {
                     emitted += 1;
-                    let st = statuses
+                    let st = snap
+                        .statuses
                         .get(pack.id)
                         .cloned()
                         .unwrap_or(RuntimePackStatus::NotInstalled);
@@ -331,7 +326,6 @@ impl WorkspaceWindow {
                         &view,
                         "pack-btn",
                         Btn::Ghost,
-                        false,
                         cx,
                     );
                     row(narrow, pack.title, &view.detail, control, cx)
@@ -558,7 +552,11 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(pack_notice, |el, msg| {
-                el.child(banner(NoticeTone::InfoBlue, "Runtime Pack Check", msg, cx))
+                el.child(self.render_runtime_pack_notice_banner(
+                    "settings-pack-notice-dismiss",
+                    msg,
+                    cx,
+                ))
             })
             .child(self.render_runtime_packs_col(narrow, break_mode, policy, cx))
             .child(settings_section(

@@ -2,8 +2,8 @@
 //! categorized Offline Packs, loopback server probing, and offline-first Local PQC Audit.
 
 use crate::runtime_packs::{
-    RELEASES_FALLBACK_URL, RuntimePackGroup, RuntimePackStatus, catalog as runtime_pack_catalog,
-    pack_cards_meta_readonly,
+    PackCardMeta, RELEASES_FALLBACK_URL, RuntimePackGroup, RuntimePackStatus,
+    catalog as runtime_pack_catalog,
 };
 use cloak_core::models::{
     DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, OFFLINE_DATASETS_JSON,
@@ -195,17 +195,27 @@ fn resolve_disk_flags(
     (installed, has_partials, if installed { 0 } else { saved })
 }
 
+fn catalog_download_url(
+    curated: Option<&cloak_core::models::CatalogModelSpec>,
+    repo: &str,
+    revision: &str,
+) -> String {
+    curated
+        .and_then(|spec| spec.files.first())
+        .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
+        .unwrap_or_else(|| hf_tree_url(repo, revision))
+}
+
 pub(crate) fn build_local_model_catalog(
     host_installed: &[ModelInventoryEntry],
     observed_statuses: &BTreeMap<String, InstalledModelStatus>,
     hw: &HostHardwareSummary,
 ) -> Vec<LocalModelEntry> {
-    let mut entries = Vec::new();
-    let mut seen_keys = BTreeSet::new();
+    let (mut entries, mut seen_keys) = (Vec::new(), BTreeSet::new());
     let curated_list = load_curated_catalog(None).unwrap_or_default();
-    let curated_by_manifest: BTreeMap<String, &cloak_core::models::CatalogModelSpec> = curated_list
+    let curated_by_manifest: BTreeMap<&str, &cloak_core::models::CatalogModelSpec> = curated_list
         .iter()
-        .map(|s| (s.manifest_name.clone(), s))
+        .map(|s| (s.manifest_name.as_str(), s))
         .collect();
     let find_observed = |id: &str, manifest: Option<&str>, curated_id: Option<&str>| {
         curated_id
@@ -226,7 +236,7 @@ pub(crate) fn build_local_model_catalog(
         for raw in raw_list {
             let bn = raw.built_in_model_name.as_deref();
             let curated_match = curated_by_manifest
-                .get(&raw.id)
+                .get(raw.id.as_str())
                 .copied()
                 .or_else(|| bn.and_then(|b| curated_by_manifest.get(b).copied()));
             let cid = curated_match.map(|c| c.id.as_str());
@@ -235,10 +245,7 @@ pub(crate) fn build_local_model_catalog(
             });
             let (installed, has_partials, partial_bytes) =
                 resolve_disk_flags(match_inv, find_observed(&raw.id, bn, cid));
-            let download_url = curated_match
-                .and_then(|spec| spec.files.first())
-                .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
-                .unwrap_or_else(|| hf_tree_url(&raw.repo, &raw.revision));
+            let download_url = catalog_download_url(curated_match, &raw.repo, &raw.revision);
             seen_keys.insert(raw.id.clone());
             seen_keys.extend(raw.built_in_model_name);
             if let Some(c) = curated_match {
@@ -271,7 +278,7 @@ pub(crate) fn build_local_model_catalog(
         }
     }
 
-    for spec in curated_list {
+    for spec in &curated_list {
         if seen_keys.contains(&spec.id) || seen_keys.contains(&spec.manifest_name) {
             continue;
         }
@@ -283,11 +290,6 @@ pub(crate) fn build_local_model_catalog(
             match_inv,
             find_observed(&spec.id, Some(&spec.manifest_name), Some(&spec.id)),
         );
-        let download_url = spec
-            .files
-            .first()
-            .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
-            .unwrap_or_else(|| hf_tree_url(&spec.repo, &spec.revision));
         let min_ram = spec.memory_gib.ceil().max(4.0) as u32;
         let category = match spec.role {
             cloak_core::models::ModelRole::FastSmall => ModelCategoryTab::FastDecisions,
@@ -296,17 +298,16 @@ pub(crate) fn build_local_model_catalog(
             | cloak_core::models::ModelRole::MoreModels => ModelCategoryTab::SmarterSlower,
         };
         let opt_in_large = spec.requires_engram_ssd_streaming() || min_ram >= 48;
-        let pinned_id = spec.id.clone();
         entries.push(LocalModelEntry {
-            id: spec.id,
-            display_name: spec.display_name,
+            id: spec.id.clone(),
+            display_name: spec.display_name.clone(),
             category,
-            engine: spec.engine,
-            repo: spec.repo,
-            revision: spec.revision,
-            download_url,
-            license: spec.license,
-            summary: spec.summary,
+            engine: spec.engine.clone(),
+            repo: spec.repo.clone(),
+            revision: spec.revision.clone(),
+            download_url: catalog_download_url(Some(spec), &spec.repo, &spec.revision),
+            license: spec.license.clone(),
+            summary: spec.summary.clone(),
             download_gb: (spec.total_bytes as f64) / 1_000_000_000.0,
             working_memory_gb: spec.memory_gib,
             min_ram_gib: min_ram,
@@ -314,7 +315,7 @@ pub(crate) fn build_local_model_catalog(
             installed,
             has_partials,
             partial_bytes,
-            pinned_catalog_id: Some(pinned_id),
+            pinned_catalog_id: Some(spec.id.clone()),
             opt_in_large,
             supports_vision: spec.has_mmproj,
             supports_tools: true,
@@ -323,14 +324,11 @@ pub(crate) fn build_local_model_catalog(
         });
     }
 
-    let best_id = if hw.ram_gib >= 32 {
-        "qwen4-35b-a3b-ud-q3"
-    } else if hw.ram_gib >= 16 {
-        "inkling-mini-ora-2.6bpw"
-    } else if hw.ram_gib >= 12 {
-        "nvidia-nemotron-3.5-decision-8b-nvfp4"
-    } else {
-        "qwen35-4b-vmlx"
+    let best_id = match hw.ram_gib {
+        32.. => "qwen4-35b-a3b-ud-q3",
+        16..32 => "inkling-mini-ora-2.6bpw",
+        12..16 => "nvidia-nemotron-3.5-decision-8b-nvfp4",
+        _ => "qwen35-4b-vmlx",
     };
     if let Some(e) = entries.iter_mut().find(|e| e.id == best_id) {
         e.recommended_for_host = true;
@@ -500,8 +498,6 @@ struct RawOfflineDataset {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawOfflineFile {
-    #[serde(default)]
-    installed_name: String,
     bytes: u64,
 }
 
@@ -513,13 +509,15 @@ fn map_runtime_pack_group(group: RuntimePackGroup) -> OfflinePackGroup {
     }
 }
 
+/// Builds categorized Offline Packs purely from cached `RuntimePacksGlobal` metadata +
+/// `host_packs` (zero per-frame disk I/O on the UI thread).
 pub(crate) fn build_categorized_offline_packs(
     host_packs: &[OfflinePackStatus],
-    data_dir: &Path,
+    card_meta: &BTreeMap<&'static str, PackCardMeta>,
+    dataset_installed: &BTreeMap<String, usize>,
     runtime_statuses: &BTreeMap<&'static str, RuntimePackStatus>,
 ) -> Vec<CategorizedOfflinePack> {
     let mut out = Vec::new();
-    let card_meta = pack_cards_meta_readonly(data_dir);
     for &spec in runtime_pack_catalog() {
         let meta = card_meta.get(spec.id);
         let size_bytes = runtime_statuses
@@ -542,21 +540,11 @@ pub(crate) fn build_categorized_offline_packs(
             searchable: false,
         });
     }
-    let offline_root = data_dir.join("offline-data");
     if let Ok(datasets) = serde_json::from_str::<Vec<RawOfflineDataset>>(OFFLINE_DATASETS_JSON) {
         for ds in datasets {
             let live = host_packs.iter().find(|p| p.id == ds.id);
             let total_bytes: u64 = ds.files.iter().map(|f| f.bytes).sum();
-            let local_installed = ds
-                .files
-                .iter()
-                .filter(|f| {
-                    !f.installed_name.is_empty()
-                        && !f.installed_name.contains("..")
-                        && fs::symlink_metadata(offline_root.join(&ds.id).join(&f.installed_name))
-                            .is_ok_and(|m| !m.file_type().is_symlink())
-                })
-                .count();
+            let local_installed = dataset_installed.get(&ds.id).copied().unwrap_or(0);
             out.push(CategorizedOfflinePack {
                 id: ds.id,
                 group: OfflinePackGroup::LocalAi,

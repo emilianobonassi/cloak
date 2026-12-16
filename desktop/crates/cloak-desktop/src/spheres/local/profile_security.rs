@@ -15,9 +15,9 @@ use crate::spheres::local::catalog::{
     build_local_model_catalog, detect_host_hardware, friendly_os_name, run_offline_local_pqc_audit,
 };
 use crate::spheres::local::registry::{
-    LocalPage, adaptive_row, direct_downloads_allowed, local_boundary_pill, local_page_shell,
-    render_empty_state, render_inline_mode_switch_bar, render_virtual_or_empty,
-    render_virtual_rows, render_wrapped_url_row, vrow_line,
+    LocalPage, adaptive_row, local_boundary_pill, local_page_shell, render_empty_state,
+    render_inline_mode_switch_bar, render_virtual_or_empty, render_virtual_rows,
+    render_wrapped_url_row, vrow_line,
 };
 use crate::spheres::local::state::local_ui_entity;
 use crate::workspace::WorkspaceWindow;
@@ -44,7 +44,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -750,8 +750,9 @@ impl WorkspaceWindow {
         let policy = PackPolicy::from_session(&sess);
         let host = self.host_readonly.read(cx).host.clone();
         let data_dir = self.service.data_dir();
-        let (runtime_statuses, _) =
+        let pack_snap =
             RuntimePacksGlobal::sync_and_snapshot(&self.window_id, &data_dir, policy, cx);
+        let pack_notice = RuntimePacksGlobal::notice(&self.window_id, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let (break_mode, narrow_320, pack_levels, packs_scroll, return_link) = {
             let u = ui_ent.read(cx);
@@ -763,19 +764,16 @@ impl WorkspaceWindow {
                 u.return_deep_link,
             )
         };
-        let online_ok =
-            direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
         let tor_ready = policy.tor_available && !policy.offline;
         let packs = apply_packs_break_ui(
-            build_categorized_offline_packs(&host.offline_packs, &data_dir, &runtime_statuses),
+            build_categorized_offline_packs(
+                &host.offline_packs,
+                &pack_snap.card_meta,
+                &pack_snap.dataset_installed,
+                &pack_snap.statuses,
+            ),
             break_mode,
         );
-        let mode_bar_label = pick(
-            sess.security_profile == SecurityProfile::AnonCloud && tor_ready,
-            "Direct clearnet packs (Local AI / Sandbox; Tor packs remain available)",
-            "Offline Pack installation",
-        );
-
         let header_actions = h_flex()
             .gap_1p5()
             .items_center()
@@ -783,7 +781,7 @@ impl WorkspaceWindow {
                 "local-pack-rescan-disk",
                 "Rescan Disk",
                 Btn::Ghost,
-                cx.listener(|this, _, _, cx| this.rescan_runtime_packs_on_disk(true, cx)),
+                cx.listener(|this, _, _, cx| this.rescan_runtime_packs_on_disk(cx)),
             ))
             .child(local_boundary_pill(
                 pick(tor_ready, "Tor available for Private Money", "Tor offline"),
@@ -799,6 +797,11 @@ impl WorkspaceWindow {
         local_page_shell("local-offline-packs-page")
             .child(self.mount_runtime_packs_lifecycle_hook(cx))
             .when_some(return_link, |el, (ret_label, ret_url)| {
+                let ret_note = if ret_url == "cloak://chat" {
+                    format!("Opened from {ret_label} · Pending review stays preserved")
+                } else {
+                    format!("Opened from {ret_label} · Return route: {ret_url}")
+                };
                 el.child(
                     h_flex()
                         .id("local-packs-return-bar")
@@ -813,10 +816,7 @@ impl WorkspaceWindow {
                         .bg(cx.theme().secondary)
                         .border_1()
                         .border_color(cx.theme().border)
-                        .child(quiet_value(
-                            format!("Opened from {ret_label} · Pending review stays preserved"),
-                            cx,
-                        ))
+                        .child(quiet_value(ret_note, cx))
                         .child(act_btn(
                             "local-packs-return-btn",
                             format!("← Return to {ret_label}"),
@@ -841,15 +841,41 @@ impl WorkspaceWindow {
                 Some(header_actions),
                 cx,
             ))
-            .when(!online_ok, |el| {
+            .when_some(pack_notice, |el, msg| {
+                el.child(self.render_runtime_pack_notice_banner(
+                    "local-pack-notice-dismiss",
+                    msg,
+                    cx,
+                ))
+            })
+            .when(!policy.downloads_allowed(), |el| {
                 el.child(render_inline_mode_switch_bar(
                     "offline-packs-mode-switch",
-                    mode_bar_label,
+                    "Offline Pack installation",
                     sess.security_profile,
                     sess.offline_session_enforced,
                     cx,
                 ))
             })
+            .when(
+                sess.security_profile == SecurityProfile::AnonCloud && !policy.offline,
+                |el| {
+                    let (tone, title, body) = if tor_ready {
+                        (
+                            NoticeTone::InfoBlue,
+                            "Anonymous Cloud Active · Runtime Packs Route Over Tor",
+                            "All runtime pack downloads route strictly over Tor while Anonymous Cloud is active.",
+                        )
+                    } else {
+                        (
+                            NoticeTone::SecurityOrange,
+                            "Start Tor to Install Runtime Packs in Anonymous Cloud",
+                            "Clearnet downloads are blocked in Anonymous Cloud. Start Tor to install, or verify on-disk packs offline.",
+                        )
+                    };
+                    el.child(banner(tone, title, body, cx))
+                },
+            )
             .when(packs.is_empty(), |el| {
                 el.child(render_empty_state(
                     "offline-packs-empty",
@@ -896,7 +922,7 @@ impl WorkspaceWindow {
                             group,
                             group_packs,
                             &pack_levels,
-                            &runtime_statuses,
+                            &pack_snap.statuses,
                             policy,
                             &data_dir,
                             cx,
@@ -904,6 +930,25 @@ impl WorkspaceWindow {
                     })
                 }))
             })
+    }
+
+    fn spawn_local_bg_task<T: Send + 'static>(
+        &mut self,
+        ent: Entity<crate::spheres::local::state::LocalUiState>,
+        work: impl FnOnce() -> T + Send + 'static,
+        apply: impl FnOnce(&mut crate::spheres::local::state::LocalUiState, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                apply(s, result);
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn trigger_legacy_chat_import(
@@ -942,15 +987,11 @@ impl WorkspaceWindow {
             s.legacy_import_gen
         });
         cx.notify();
-
         let service = self.service.clone();
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { service.import_legacy_chat_history(&source) })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
+        self.spawn_local_bg_task(
+            ent,
+            move || service.import_legacy_chat_history(&source),
+            move |s, res| {
                 if s.legacy_import_gen != captured_gen {
                     return;
                 }
@@ -989,11 +1030,9 @@ impl WorkspaceWindow {
                         s.status_notice = Some(format!("Legacy chat import stopped: {err}"));
                     }
                 }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn render_local_archive_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1205,7 +1244,7 @@ impl WorkspaceWindow {
         }
         let policy = PackPolicy::from_session(self.session.read(cx));
         let data_dir = self.service.data_dir();
-        let (runtime_statuses, _) =
+        let pack_snap =
             RuntimePacksGlobal::sync_and_snapshot(&self.window_id, &data_dir, policy, cx);
         let ui = ui_ent.read(cx);
         let catalog = build_local_model_catalog(
@@ -1213,17 +1252,29 @@ impl WorkspaceWindow {
             &ui.observed_model_statuses,
             &detect_host_hardware(),
         );
+        let mut active_datasets: BTreeSet<&str> = host
+            .offline_packs
+            .iter()
+            .filter(|p| p.installed_files > 0)
+            .map(|p| p.id.as_str())
+            .collect();
+        for (id, &cnt) in &pack_snap.dataset_installed {
+            if cnt > 0 {
+                active_datasets.insert(id.as_str());
+            }
+        }
         let (inst_m, inst_p, inbox_n, snap_n, pref_n, guide_n) = match ui.break_ui_mode {
             BreakUiMode::Empty => (0, 0, 0, 0, 0, 0),
             BreakUiMode::One => (1, 1, 1, 1, 1, 1),
             BreakUiMode::Huge => (42, 12, 1_284, 1_024, 1_024, 64),
             _ => (
                 catalog.iter().filter(|m| m.installed).count(),
-                host.offline_packs
-                    .iter()
-                    .filter(|p| p.installed_files > 0)
-                    .count()
-                    + runtime_statuses.values().filter(|s| s.is_on_disk()).count(),
+                active_datasets.len()
+                    + pack_snap
+                        .statuses
+                        .values()
+                        .filter(|s| s.is_on_disk())
+                        .count(),
                 ui.inbox_items
                     .iter()
                     .filter(|i| i.status == "Inbox")
@@ -1299,13 +1350,10 @@ impl WorkspaceWindow {
             cx.notify();
             s.pqc_audit_gen
         });
-        let weak_ent = ent.downgrade();
-        cx.spawn(async move |weak_self, cx| {
-            let report = cx
-                .background_executor()
-                .spawn(async move { run_offline_local_pqc_audit() })
-                .await;
-            let _ = weak_ent.update(cx, |s, cx| {
+        self.spawn_local_bg_task(
+            ent,
+            run_offline_local_pqc_audit,
+            move |s, report| {
                 if s.pqc_audit_gen != captured_gen {
                     return;
                 }
@@ -1313,11 +1361,9 @@ impl WorkspaceWindow {
                 s.pqc_audit_report = Some(report);
                 s.status_notice =
                     Some("Offline Local PQC Audit complete (0 outbound network requests).".into());
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 }
 
@@ -1599,7 +1645,6 @@ fn render_offline_pack_group(
                     &view,
                     "pack-install",
                     Btn::Primary,
-                    true,
                     cx,
                 );
                 return render_pack_card_shell(
@@ -1608,7 +1653,7 @@ fn render_offline_pack_group(
                         "{} · {}/{} files · {}",
                         spec.title, pack.installed_files, pack.total_files, view.status_label
                     ),
-                    view.detail,
+                    view.summary_note,
                     pick(
                         spec.requires_tor,
                         "Transport: Over Tor only (opt-in · SHA-256 verified)",
