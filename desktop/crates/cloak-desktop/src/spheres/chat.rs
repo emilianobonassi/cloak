@@ -18,6 +18,7 @@ use self::state::{ChatUiState, ChatViewCtx};
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::domains::voice::{DictationState, PlaybackState, VoicePackState};
 use cloak_desktop_service::{
     AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant,
     TurnSubmissionOutcome, WorkspaceMessage,
@@ -28,7 +29,7 @@ use cloak_ui_kit::{
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
@@ -91,6 +92,7 @@ impl RenderOnce for ChatSphereSurface {
             ChatUiState::new(window, cx)
         });
         let ws = self.service.workspace_agent_snapshot();
+        let voice_snap = self.service.voice_snapshot();
         let sess = self.session.read(cx).clone();
         let break_mode = ui.read(cx).break_ui_mode;
         let narrow_320 = ui.read(cx).narrow_preview_320;
@@ -144,6 +146,13 @@ impl RenderOnce for ChatSphereSurface {
             let live_draft = self.chat_input.read(cx).value().to_string();
             let active_srv = ws.active_thread.as_deref();
             if prev_draft_tid != ws.active_thread_id {
+                if ui.read(cx).dictation_generation.is_some() {
+                    let _ = self.service.voice_stop_dictation();
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = None;
+                        u.last_synced_dictated_draft.clear();
+                    });
+                }
                 let next_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
                 if !prev_draft_tid.is_empty() {
                     self.service
@@ -189,6 +198,38 @@ impl RenderOnce for ChatSphereSurface {
                 });
             }
         }
+        if let Some(active_gen) = ui.read(cx).dictation_generation {
+            match &voice_snap.dictation_state {
+                DictationState::Listening {
+                    composed_draft,
+                    generation,
+                    ..
+                } if *generation == active_gen => {
+                    if composed_draft != &ui.read(cx).last_synced_dictated_draft {
+                        let next_draft = composed_draft.clone();
+                        self.chat_input.update(cx, |inp, cx| {
+                            inp.set_value(next_draft.clone(), window, cx);
+                        });
+                        ui.update(cx, |u, _| {
+                            u.last_synced_dictated_draft = next_draft;
+                        });
+                    }
+                }
+                DictationState::Error { reason } => {
+                    let msg = reason.clone();
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = None;
+                        u.bump_gen_and_toast(msg);
+                    });
+                }
+                DictationState::Idle => {
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = None;
+                    });
+                }
+                _ => {}
+            }
+        }
         ui.update(cx, |u, cx| {
             u.sync_scroller(&scroller_key, scroller_count, cx);
             if let Some((pid, dig, diff_txt)) = diff_sync_args {
@@ -207,6 +248,7 @@ impl RenderOnce for ChatSphereSurface {
         let live_announcement = build_live_announcement(active_thread);
         let view_ctx = ChatViewCtx {
             ws: &ws,
+            voice: &voice_snap,
             sess: &sess,
             ui: &ui,
             chat_input: &self.chat_input,
@@ -1191,6 +1233,9 @@ fn render_virtualized_transcript(
     let thread_id = thread.map(|t| t.id.clone()).unwrap_or_default();
     let svc_row = view_ctx.service.clone();
     let par_row = view_ctx.parent.clone();
+    let ui_row = view_ctx.ui.clone();
+    let pack_state = view_ctx.voice.pack_state.clone();
+    let playback_state = view_ctx.voice.playback_state.clone();
 
     v_flex()
         .id("chat-virtual-transcript-wrap")
@@ -1227,6 +1272,22 @@ fn render_virtualized_transcript(
                     let par_f = par_row.clone();
                     let tid_f = thread_id.clone();
                     let mid = msg.id;
+                    let turn_id = format!("{tid_f}:{mid}");
+                    let is_synth = matches!(
+                        &playback_state,
+                        PlaybackState::Synthesizing { turn_id: t } if t == &turn_id
+                    );
+                    let is_playing = matches!(
+                        &playback_state,
+                        PlaybackState::Playing { turn_id: t } if t == &turn_id
+                    );
+                    let pack_ready = matches!(pack_state, VoicePackState::Ready { .. });
+                    let pack_downloading =
+                        matches!(pack_state, VoicePackState::Downloading { .. });
+                    let msg_for_tts = msg.content.clone();
+                    let svc_tts = svc_row.clone();
+                    let par_tts = par_row.clone();
+                    let ui_tts = ui_row.clone();
 
                     v_flex()
                         .id(format!("chat-msg-{}", msg.id))
@@ -1261,19 +1322,74 @@ fn render_virtualized_transcript(
                                             msg.created_at
                                         )),
                                 )
-                                .when(!is_huge && !tid_f.is_empty(), |hdr| {
-                                    hdr.child(
-                                        Button::new(format!("chat-fork-msg-{mid}"))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Fork from here")
-                                            .on_click(move |_, _, cx| {
-                                                let _ =
-                                                    svc_f.workspace_fork_thread(&tid_f, Some(mid));
-                                                par_f.update(cx, |_, cx| cx.notify());
-                                            }),
-                                    )
-                                }),
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(
+                                            !is_user && !is_huge && !msg_for_tts.trim().is_empty(),
+                                            |hdr| {
+                                                let lbl = if is_synth {
+                                                    "Synthesizing..."
+                                                } else if is_playing {
+                                                    "Stop"
+                                                } else if pack_downloading {
+                                                    "Voice installing..."
+                                                } else {
+                                                    "Read Aloud"
+                                                };
+                                                let mut b = Button::new(format!(
+                                                    "chat-read-aloud-{mid}"
+                                                ))
+                                                .xsmall()
+                                                .disabled(pack_downloading)
+                                                .label(lbl)
+                                                .on_click(move |_, _, cx| {
+                                                    if is_synth || is_playing {
+                                                        let _ = svc_tts.voice_stop_playback();
+                                                    } else if !pack_ready {
+                                                        ui_tts.update(cx, |u, cx| {
+                                                            u.bump_gen_and_toast(
+                                                                "Install Supertonic 3 in Local -> Voice to read replies aloud offline.",
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    } else if let Err(err) =
+                                                        svc_tts.voice_toggle_speak(
+                                                            &turn_id,
+                                                            &msg_for_tts,
+                                                        )
+                                                    {
+                                                        ui_tts.update(cx, |u, cx| {
+                                                            u.bump_gen_and_toast(err);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                    par_tts.update(cx, |_, cx| cx.notify());
+                                                });
+                                                b = if is_synth || is_playing {
+                                                    b.primary()
+                                                } else {
+                                                    b.ghost()
+                                                };
+                                                hdr.child(b)
+                                            },
+                                        )
+                                        .when(!is_huge && !tid_f.is_empty(), |hdr| {
+                                            hdr.child(
+                                                Button::new(format!("chat-fork-msg-{mid}"))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Fork from here")
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = svc_f
+                                                            .workspace_fork_thread(&tid_f, Some(mid));
+                                                        par_f.update(cx, |_, cx| cx.notify());
+                                                    }),
+                                            )
+                                        }),
+                                ),
                         )
                         .child(if is_huge {
                             div()
@@ -1326,6 +1442,13 @@ fn render_unified_composer(
     let is_running = thread.is_some_and(|t| t.run_state.is_active());
     let attachments = thread.map(|t| t.attachments.clone()).unwrap_or_default();
     let folder_inp = ui.read(cx).folder_input.clone();
+    let dict_cap = &view_ctx.voice.dictation_capability;
+    let is_dictating = matches!(
+        view_ctx.voice.dictation_state,
+        DictationState::Listening { .. }
+    );
+    let dict_avail = dict_cap.available;
+    let dict_unavailable_msg = dict_cap.unavailable_reason.clone();
 
     v_flex()
         .id("chat-unified-composer")
@@ -1409,6 +1532,74 @@ fn render_unified_composer(
                                     let _ = svc.workspace_attach_file("notes.md", 1420);
                                     par.update(cx, |_, cx| cx.notify());
                                 })
+                        })
+                        .child({
+                            let svc = service.clone();
+                            let par = parent.clone();
+                            let ui_d = ui.clone();
+                            let inp_d = chat_input.clone();
+                            let unavail_msg = dict_unavailable_msg.clone();
+                            let lbl = if is_dictating {
+                                "Stop Dictation"
+                            } else if !dict_avail {
+                                "Dictate (Linux N/A)"
+                            } else {
+                                "Dictate"
+                            };
+                            let mut b = Button::new("chat-composer-dictate-btn")
+                                .xsmall()
+                                .label(lbl)
+                                .on_click(move |_, _, cx| {
+                                    if is_dictating {
+                                        let _ = svc.voice_stop_dictation();
+                                        ui_d.update(cx, |u, cx| {
+                                            u.dictation_generation = None;
+                                            u.bump_gen_and_toast(
+                                                "Stopped on-device dictation. Draft preserved.",
+                                            );
+                                            cx.notify();
+                                        });
+                                    } else if !dict_avail {
+                                        let msg = unavail_msg.clone().unwrap_or_else(|| {
+                                            "On-device dictation is not available on this OS."
+                                                .to_owned()
+                                        });
+                                        ui_d.update(cx, |u, cx| {
+                                            u.bump_gen_and_toast(msg);
+                                            cx.notify();
+                                        });
+                                    } else {
+                                        let initial_prefix =
+                                            inp_d.read(cx).value().to_string();
+                                        match svc.voice_start_dictation(&initial_prefix) {
+                                            Ok(DictationState::Listening {
+                                                generation,
+                                                composed_draft,
+                                                ..
+                                            }) => {
+                                                ui_d.update(cx, |u, cx| {
+                                                    u.dictation_generation = Some(generation);
+                                                    u.last_synced_dictated_draft = composed_draft;
+                                                    u.bump_gen_and_toast(
+                                                        "Listening on this device (existing draft preserved)...",
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }
+                                            Ok(_) => {}
+                                            Err(err) => {
+                                                ui_d.update(cx, |u, cx| {
+                                                    u.dictation_generation = None;
+                                                    u.bump_gen_and_toast(err);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }
+                                    }
+                                    par.update(cx, |_, cx| cx.notify());
+                                });
+                            b = if is_dictating { b.primary() } else { b.ghost() };
+                            b
                         })
                         .when_some(grant.filter(|g| !g.revoked), |row, g| {
                             let gid = g.id.clone();
@@ -1522,6 +1713,82 @@ fn render_unified_composer(
                         b = if att.supported { b.ghost() } else { b.danger() };
                         b
                     })),
+            )
+        })
+        // Active on-device dictation bar (preserves initial_prefix; Stop commits, Cancel restores)
+        .when(is_dictating, |el| {
+            let svc_stop = service.clone();
+            let par_stop = parent.clone();
+            let ui_stop = ui.clone();
+            let svc_cancel = service.clone();
+            let par_cancel = parent.clone();
+            let ui_cancel = ui.clone();
+            let inp_cancel = chat_input.clone();
+            el.child(
+                h_flex()
+                    .id("chat-dictation-active-bar")
+                    .w_full()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded_sm()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child("Listening on this device — appending to your current draft."),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .child(
+                                Button::new("chat-dictation-stop-btn")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Stop")
+                                    .on_click(move |_, _, cx| {
+                                        let _ = svc_stop.voice_stop_dictation();
+                                        ui_stop.update(cx, |u, cx| {
+                                            u.dictation_generation = None;
+                                            u.bump_gen_and_toast(
+                                                "Dictation stopped; draft preserved.",
+                                            );
+                                            cx.notify();
+                                        });
+                                        par_stop.update(cx, |_, cx| cx.notify());
+                                    }),
+                            )
+                            .child(
+                                Button::new("chat-dictation-cancel-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(move |_, window, cx| {
+                                        let restored = svc_cancel.voice_cancel_dictation();
+                                        inp_cancel.update(cx, |inp, cx| {
+                                            inp.set_value(restored, window, cx);
+                                        });
+                                        ui_cancel.update(cx, |u, cx| {
+                                            u.dictation_generation = None;
+                                            u.last_synced_dictated_draft.clear();
+                                            u.bump_gen_and_toast(
+                                                "Dictation cancelled; original draft restored.",
+                                            );
+                                            cx.notify();
+                                        });
+                                        par_cancel.update(cx, |_, cx| cx.notify());
+                                    }),
+                            ),
+                    ),
             )
         })
         // Main Input + Send / Stop row (preserves `chat-draft-input` and `chat-send-btn` IDs!)

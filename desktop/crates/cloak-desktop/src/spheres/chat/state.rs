@@ -4,6 +4,7 @@
 
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
+use cloak_desktop_service::domains::voice::VoiceDomainSnapshot;
 use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot};
 use cloak_ui_kit::BreakUiMode;
 use gpui_kit::component::{
@@ -37,6 +38,7 @@ pub(crate) fn toggle_xsmall_btn(
 /// Shared immutable rendering context passed across Chat submodules (avoids long argument lists).
 pub(crate) struct ChatViewCtx<'a> {
     pub ws: &'a WorkspaceAgentSnapshot,
+    pub voice: &'a VoiceDomainSnapshot,
     pub sess: &'a AppSession,
     pub ui: &'a Entity<ChatUiState>,
     pub chat_input: &'a Entity<InputState>,
@@ -120,6 +122,8 @@ pub(crate) struct ChatUiState {
     pub status_toast: Option<(u64, String)>,
     pub active_draft_thread_id: String,
     pub restored_draft_run_gen: u64,
+    pub dictation_generation: Option<u64>,
+    pub last_synced_dictated_draft: String,
 }
 
 impl ChatUiState {
@@ -172,6 +176,8 @@ impl ChatUiState {
             status_toast: None,
             active_draft_thread_id: String::new(),
             restored_draft_run_gen: 0,
+            dictation_generation: None,
+            last_synced_dictated_draft: String::new(),
         }
     }
 
