@@ -6,7 +6,9 @@ import { useAsyncAction, useCopyText, useKeyedAsync, usePolling, useSeqGuard, us
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
 import { PearlView } from "./PearlView";
+import { VisaView } from "./VisaView";
 import { YukonView } from "./YukonView";
+import type { VisaBriefDto } from "../lib/visa";
 import { moveTabFocus, type LocalWorkTab } from "../lib/navigation";
 import {
   formatCompactCount, formatCount, formatMicroUsd, formatSignedUsd, parseUsdToMicro,
@@ -271,6 +273,7 @@ export function LocalWorkView({
   const [recoveryCodeModal, setRecoveryCodeModal] = useState<{ chainId: number; code: string; address: string } | null>(null), [recoverySavedAck, setRecoverySavedAck] = useState(false);
   const [actionQueue, setActionQueue] = useState<TaskmarketActionQueueDto | null>(null), [lastExport, setLastExport] = useState<{ outputPath: string; exportedCount: number } | null>(null);
   const [showAllInterrupted, setShowAllInterrupted] = useState(false);
+  const [visaBrief, setVisaBrief] = useState<VisaBriefDto | null>(null);
   const [taskLimit, setTaskLimit] = useState(50), [artLimit, setArtLimit] = useState(50), [lbLimit, setLbLimit] = useState(50), [opLimit, setOpLimit] = useState(50), [aqLimit, setAqLimit] = useState(50), [evLimit, setEvLimit] = useState(50), [subLimit, setSubLimit] = useState(50);
 
   const dirtyRef = useRef(new Set<FormKey | "grantPreset" | "maxCommit">()), lastChainRef = useRef<number | null>(null);
@@ -744,6 +747,32 @@ export function LocalWorkView({
           }}>Prepare Claim</Btn>
         ))}
         {sameNetwork && <Btn id={id("submissions")} sm disabled={busy} onClick={() => { if (drawer) closeBrief(); void openSubmissions(t.id, t.rewardMicroUsd, t.mode); }}>Review Submissions</Btn>}
+        {t.chainId === 4217 && (
+          <Btn
+            id={id("visa-preview")}
+            sm
+            disabled={busy}
+            onClick={() => {
+              if (drawer) closeBrief();
+              setVisaBrief({
+                id: t.id,
+                title: t.title,
+                description: t.descriptionPreview || "",
+                flagged: Boolean(t.briefSafety?.flagged),
+                reward: t.rewardMicroUsd ?? null,
+                source: "Taskmarket",
+                due:
+                  typeof t.expiryRemainingSecs === "number" && t.expiryRemainingSecs > 0
+                    ? Math.floor(Date.now() / 1000) + Math.floor(t.expiryRemainingSecs)
+                    : null,
+                reviewSeconds: t.settlement?.reviewWindowSecs ?? null,
+              });
+              setTab("visa");
+            }}
+          >
+            Preview in Visa
+          </Btn>
+        )}
         {webHref && <OutsideLink href={webHref} label={new URL(webHref).hostname} />}
         <Btn id={id("copy-json")} sm cls="inline-flex items-center gap-1" onClick={() => void copy(JSON.stringify(t, null, 2), "task JSON")}><Copy className="h-3 w-3" />Copy JSON</Btn>
       </div>
@@ -782,6 +811,7 @@ export function LocalWorkView({
         <div role="tablist" onKeyDown={moveTabFocus} aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
           {tabBtn("darkbloom", "Darkbloom")}{tabBtn("antseed", "Antseed")}{tabBtn("taskmarket", "Taskmarket")}
           {tabBtn("arkhai", "Arkhai SCM")}{tabBtn("yukon", "Yukon")}{tabBtn("pearl", "Pearl")}
+          {tabBtn("visa", "Visa")}
         </div>
       </Row>
 
@@ -888,6 +918,27 @@ export function LocalWorkView({
 
       {tab === "pearl" && (
         <PearlView state={state} phase3Status={phase3Status} onOpenGeneral={onOpenGeneral} onStartTor={onStartTor} onAnnounce={onAnnounce} />
+      )}
+
+      {tab === "visa" && (
+        <VisaView
+          state={state}
+          isVisible={tab === "visa"}
+          chatAvailable={chatAvailable}
+          tempoPreviews={[
+            ...tasks,
+            ...(highlights?.tasks ?? []),
+          ].filter(
+            (item, index, arr) =>
+              item.chainId === 4217 && arr.findIndex((other) => other.id === item.id) === index,
+          )}
+          incomingBrief={visaBrief}
+          onClearIncomingBrief={() => setVisaBrief(null)}
+          onOpenGeneral={onOpenGeneral}
+          onOpenTaskmarket={() => setTab("taskmarket")}
+          onOpenInChat={(draft) => onOpenInChat(draft)}
+          onAnnounce={onAnnounce}
+        />
       )}
 
       {tab === "darkbloom" && (

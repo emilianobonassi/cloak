@@ -332,7 +332,19 @@ impl TaskmarketConfig {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct DeviceGrantPatch { pub allowed_categories: Option<BTreeSet<String>>, pub rolling_fee_allowance_micro_usd: Option<u64>, pub expires_at: Option<Option<DateTime<Utc>>>, pub max_active_commitments: Option<usize>, #[serde(default)] pub ask_claim: Option<bool>, #[serde(default)] pub ask_submit: Option<bool>, #[serde(default)] pub auto_publish_artifacts: Option<bool>, }
 // ---- Durable Operation Journal & Crash-Safe Paid-Write Recovery ----
-fn load_json_or_default<T: serde::de::DeserializeOwned + Default>(path: &Path,) -> Result<T, TaskmarketError> { if !path.exists() { return Ok(T::default()); } let b = std::fs::read(path).map_err(|e| { TaskmarketError::JournalPersistenceFailed(format!("read {}: {e}", path.display())) })?; serde_json::from_slice(&b).map_err(|e| { TaskmarketError::JournalPersistenceFailed(format!("parse {}: {e}", path.display())) }) }
+pub(crate) fn load_json_or_default<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<T, TaskmarketError> {
+    if !path.exists() {
+        return Ok(T::default());
+    }
+    let b = std::fs::read(path).map_err(|e| {
+        TaskmarketError::JournalPersistenceFailed(format!("read {}: {e}", path.display()))
+    })?;
+    serde_json::from_slice(&b).map_err(|e| {
+        TaskmarketError::JournalPersistenceFailed(format!("parse {}: {e}", path.display()))
+    })
+}
 fn write_json<T: Serialize + ?Sized>(path: &Path, val: &T) -> Result<(), TaskmarketError> { let b = serde_json::to_vec_pretty(val).map_err(|e| TaskmarketError::JournalPersistenceFailed(e.to_string()))?; storage::write_owner_only_atomically(path, &b).map_err(|e| { TaskmarketError::JournalPersistenceFailed(format!("write {}: {e}", path.display())) }) }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub enum OpKind { CreateTask, ClaimTask, SubmitWork, AcceptSubmission, AcceptSubmissions, ReleaseTask, RejectDelivery, RejectSubmission, RequestRevision, SettleTask, RefundExpired, RequesterTimeout, ForfeitClaim, CancelTask, RateTask, DeclineHire, StartReview, SetWithdrawalAddress, Withdraw, } impl OpKind { pub const fn action_kind(self) -> ActionKind { match self {
             Self::CreateTask => ActionKind::Fund, Self::ClaimTask => ActionKind::Claim, Self::SubmitWork => ActionKind::Submit, Self::AcceptSubmission | Self::AcceptSubmissions | Self::SettleTask | Self::RateTask | Self::StartReview => ActionKind::Accept, Self::ReleaseTask | Self::CancelTask | Self::RefundExpired | Self::RequesterTimeout | Self::ForfeitClaim | Self::DeclineHire => ActionKind::Release,
@@ -2096,6 +2108,12 @@ impl TaskmarketController {
     pub fn prepare_op(
         &mut self, req: PrepareOpRequest,
     ) -> Result<TaskmarketOperation, TaskmarketError> {
+        crate::visa::tasks::native_route(
+            &self.dir,
+            req.kind,
+            self.config.chain_id,
+            req.task_id.as_deref(),
+        )?;
         if self.config.grant.policy_for(req.kind.action_kind()) == ActionPolicy::Unsupported { return Err(TaskmarketError::AuthorizationDenied(format!( "{:?} is unsupported", req.kind ))); }
         let now = Utc::now();
         if req.kind.is_new_commitment() {
@@ -2357,6 +2375,12 @@ impl TaskmarketController {
         self.check_network_gate()?;
         if let Some(err) = self.effective_spend_persistence_error() { return Err(TaskmarketError::SpendGuardRejected(format!( "prior spend ledger persistence failure ({err})" ))); }
         let mut op = self.journal.get(op_id).cloned().ok_or_else(|| TaskmarketError::InvalidState(format!("op {op_id} not found")))?;
+        crate::visa::tasks::native_route(
+            &self.dir,
+            op.kind,
+            op.chain_id,
+            op.task_id.as_deref(),
+        )?;
         // Bug 19 & Formal invariant `NoTerminalReentry`: strictly require `OpPhase::Approved`!
         if op.phase != OpPhase::Approved { return Err(TaskmarketError::InvalidState(format!( "cannot execute op {op_id} in phase {:?} (expected Approved)", op.phase ))); }
         if !op.approved_by_human { return Err(TaskmarketError::ApprovalRequired(op.approval_summary.clone())); }

@@ -391,7 +391,55 @@ function MainShell() {
           {(sphere === "settings" || sphere === "chat") && history.error && <p role="alert" className="mb-3 text-sm">{history.error}</p>}
           <Suspense fallback={<p role="status">Loading…</p>}>
             {sphere === "settings" && <GeneralView state={state} phase3Status={phase3Status} requestedTab={tabReqs.settings} saveChatHistory={history.saving} historyBusy={history.busy} onStateUpdated={setState} onPhase3StatusUpdated={setPhase3Status} onUpdateSettings={handleUpdateSettings} onUpdateRule={handleUpdateRule} onChangeSaveChatHistory={async (v: boolean) => { if (await history.change(v)) announce(v ? "New chat messages will be saved" : "Saved chat history deleted"); }} onSelectProfile={handleSelectProfile} onToggleParanoidMode={handleToggleParanoidMode} onOpenLocalModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "settings", label: "Settings" } })} onSelectPreset={(preset: FirewallPreset) => runState(() => cloakIpc.applyFirewallPreset(preset), `Cloak Firewall set to ${preset}`)} onOpenAppsFirewall={() => navigateTo("apps", { appsTab: "apps", returnTo: { sphere: "settings", label: "Settings" } })} onOpenQuickBar={handleOpenQuickBar} onPreviewTripwire={handlePreviewTripwire} onRestoreDefaults={async () => { await runState(() => cloakIpc.restoreDefaults(), "Settings restored"); await refreshRagFolders(); }} onOpenTour={() => setActiveOverlay({ kind: "tour" })} onOpenFunds={() => navigateTo("cloud", { cloudTab: "wallets", returnTo: { sphere: "settings", label: "Settings" } })} onOpenPrivateFunds={(rail?: "evm" | "zcash") => { selectPrivateFundsRail(rail); navigateTo("privateFunds", { returnTo: { sphere: "settings", label: "Settings" } }); }} onAnnounce={announce} checkUpdates={checkUpdates} onUpdatesChecked={() => setCheckUpdates(false)} trustProofsRequestSeq={trustProofsRequestSeq} phonePairRequestSeq={phonePairRequestSeq} />}
-            {sphere === "apps" && <AppsFirewallView state={state} tools={tools} apps={apps} activity={activity} grants={grants} requestedTab={tabReqs.apps} onRefreshAll={refreshAll} onGrantsChanged={refreshGrants} onApplyPreset={(preset: FirewallPreset) => runState(() => cloakIpc.applyFirewallPreset(preset), `Cloak Firewall set to ${preset}`)} onUpdateRule={handleUpdateRule} onUpdateSpend={(patch: SpendPolicyPatch) => runState(() => cloakIpc.updateSpendPolicy(patch))} onSetPaused={(doorPaused: boolean) => handleUpdateSettings({ doorPaused }, doorPaused ? "Connected apps paused" : "Connected apps resumed")} onSetDefaultRoute={(route: DoorRoute, smartAutoFailover?: boolean) => runState(() => cloakIpc.setDefaultRoute(route, smartAutoFailover))} onPreviewTripwire={handlePreviewTripwire} onPreviewPermissionHud={handlePreviewPermissionHud} onOpenFunds={() => navigateTo("cloud", { cloudTab: "wallets", returnTo: { sphere: "apps", label: "Connected Apps" } })} onOpenTaskmarket={() => navigateTo("localWork", { localWorkTab: "taskmarket", returnTo: { sphere: "apps", label: "Agent Home" } })} phase3Status={phase3Status} onStartCloak={handleStartCloak} onAnnounce={announce} />}
+            {sphere === "apps" && (
+              <AppsFirewallView
+                state={state}
+                tools={tools}
+                apps={apps}
+                activity={activity}
+                grants={grants}
+                requestedTab={tabReqs.apps}
+                onRefreshAll={refreshAll}
+                onGrantsChanged={refreshGrants}
+                onApplyPreset={(preset: FirewallPreset) =>
+                  runState(() => cloakIpc.applyFirewallPreset(preset), `Cloak Firewall set to ${preset}`)
+                }
+                onUpdateRule={handleUpdateRule}
+                onUpdateSpend={(patch: SpendPolicyPatch) => runState(() => cloakIpc.updateSpendPolicy(patch))}
+                onSetPaused={(doorPaused: boolean) =>
+                  handleUpdateSettings(
+                    { doorPaused },
+                    doorPaused ? "Connected apps paused" : "Connected apps resumed",
+                  )
+                }
+                onSetDefaultRoute={(route: DoorRoute, smartAutoFailover?: boolean) =>
+                  runState(() => cloakIpc.setDefaultRoute(route, smartAutoFailover))
+                }
+                onPreviewTripwire={handlePreviewTripwire}
+                onPreviewPermissionHud={handlePreviewPermissionHud}
+                onOpenFunds={() =>
+                  navigateTo("cloud", {
+                    cloudTab: "wallets",
+                    returnTo: { sphere: "apps", label: "Connected Apps" },
+                  })
+                }
+                onOpenTaskmarket={() =>
+                  navigateTo("localWork", {
+                    localWorkTab: "taskmarket",
+                    returnTo: { sphere: "apps", label: "Agent Home" },
+                  })
+                }
+                onOpenVisa={() =>
+                  navigateTo("localWork", {
+                    localWorkTab: "visa",
+                    returnTo: { sphere: "apps", label: "Agent Home" },
+                  })
+                }
+                phase3Status={phase3Status}
+                onStartCloak={handleStartCloak}
+                onAnnounce={announce}
+              />
+            )}
             {sphere === "local" && <LocalWorkspaceView state={state} localServers={localServers} folders={ragFolders} liveGrantCount={liveGrantCount} refreshServers={refreshLocalServers} refreshFolders={refreshRagFolders} requestedPage={tabReqs.local} onStateUpdated={setState} onUpdateSettings={handleUpdateSettings} onOpenInChat={openCompose} onOpenAppsTab={(tab: AppsViewTab) => navigateTo("apps", { appsTab: tab, returnTo: { sphere: "local", localPage: "overview", label: "Local" } })} onOpenLocalChat={() => openChat("local")} onAnnounce={announce} />}
             {sphere === "chat" && <ChatView history={history} state={state} localServers={localServers} ragFolders={ragFolders} credentialsStatus={credentialsStatus} phase3Status={phase3Status} drawerOpen={chatDrawerOpen} drawerOverlay={isNarrowViewport} onToggleDrawer={toggleChatDrawer} onRefreshState={refreshAll} onStateUpdated={setState} onRefreshLocalServers={refreshLocalServers} onUpdateRule={handleUpdateRule} onUpdateSettings={handleUpdateSettings} onToggleParanoidMode={handleToggleParanoidMode} onOpenGeneral={() => goSettings("chat", "Chat")} onOpenConnectedApps={() => navigateTo("apps", { appsTab: "apps", returnTo: { sphere: "chat", label: "Chat" } })} onOpenLiveTraffic={() => navigateTo("apps", { appsTab: "activity", returnTo: { sphere: "chat", label: "Chat" } })} onOpenLocalModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "chat", label: "Chat" } })} onOpenPrivateCloud={(tab?: CloudProviderTab) => navigateTo("cloud", { cloudTab: tab ?? "wallets", returnTo: { sphere: "chat", label: "Chat" } })} onOpenPhonePairing={openPhonePairing} onStartAgain={handleStartAgain} onStartCloak={handleStartCloak} onAnnounce={announce} openRequest={chatRequest} onOpenRequestHandled={() => setChatRequest(null)} />}
             {sphere === "privateFunds" && <ShieldedWalletView platform={state.platform} secretBacking={state.secretBacking} termsAccepted={Boolean(state.anonFundsTermsAccepted)} termsAcceptedAt={state.anonFundsTermsAcceptedAt ?? null} rail={privateFundsRail} onSelectRail={selectPrivateFundsRail} onStateUpdated={setState} onOpenPrivateCloud={() => navigateTo("cloud", { cloudTab: "zkapi", returnTo: { sphere: "privateFunds", label: "Private Funds" } })} onStartTor={() => void handleStartAgain("tor")} onOpenGeneral={() => goSettings("privateFunds", "Private Funds")} onAnnounce={announce} />}
@@ -412,7 +460,9 @@ function MainShell() {
                   ? { sphere: "localWork", localWorkTab: "arkhai", label: "Arkhai SCM" }
                   : workTab === "yukon"
                     ? { sphere: "localWork", localWorkTab: "yukon", label: "Yukon" }
-                    : undefined;
+                    : workTab === "visa"
+                      ? { sphere: "localWork", localWorkTab: "visa", label: "Visa" }
+                      : undefined;
                 openCompose(text, "local", returnTo, source);
               }} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
             {visitedRegents && <Activity mode={inRegents ? "visible" : "hidden"}>

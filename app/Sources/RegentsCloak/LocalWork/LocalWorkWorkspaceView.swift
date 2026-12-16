@@ -12,6 +12,7 @@ import SwiftUI
 /// Top-level Work sphere: collapsible enabled-integrations sidebar + Catalog Gallery overview.
 struct LocalWorkWorkspaceView: View {
     let settings: AppSettings, supervisor: Supervisor, door: Door; @Bindable var selection: MainWindowSelection
+    @State private var visa = VisaWorkspace()
     @State private var imd = IMDStore()
     @State private var poidh: PoidhStore
     @State private var yukon = YukonStore()
@@ -205,7 +206,28 @@ struct LocalWorkWorkspaceView: View {
             ContentUnavailableView("Darkbloom Unavailable", systemImage: "bolt.slash", description: Text("This build does not include the Darkbloom Earn runtime."))
             #endif
         case .taskmarket:
-            TaskmarketView(settings: settings, supervisor: supervisor, store: taskmarket, onExternalURL: { confirmExternalURL = $0 })
+            TaskmarketView(
+                settings: settings,
+                supervisor: supervisor,
+                store: taskmarket,
+                onExternalURL: { confirmExternalURL = $0 },
+                openVisa: { task in
+                    visa.show(task, project: settings.activeProjectProfileID)
+                    selection.localWorkTab = .visa
+                }
+            )
+        case .visa:
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if BreakUIStore.shared.isActive {
+                VisaBreakPreview(settings: settings, mode: BreakUIStore.shared.mode)
+                    .id(BreakUIStore.shared.mode)
+                    .id(settings.activeProjectProfileID)
+            } else {
+                visaTab(isVisible: isVisible)
+            }
+            #else
+            visaTab(isVisible: isVisible)
+            #endif
         case .poidh:
             let liveSettings = settings
             let liveSupervisor = supervisor
@@ -328,6 +350,20 @@ struct LocalWorkWorkspaceView: View {
         case .pearl:
             PearlWorkspaceView(settings: settings, supervisor: supervisor)
         }
+    }
+
+    private func visaTab(isVisible: Bool) -> some View {
+        VisaTab(
+            settings: settings,
+            workspace: visa,
+            isVisible: isVisible,
+            compose: chatAvailable ? { text in
+                openDraft(text, from: LocalWorkTab.visa.rawValue, tab: .visa)
+            } : nil,
+            previews: (taskmarket.browseResult?.tasks ?? []) + taskmarket.highlightedTasks,
+            openTaskmarket: { selection.localWorkTab = .taskmarket },
+            onExternalURL: { confirmExternalURL = $0 }
+        )
     }
 
     private var chatAvailable: Bool { AppDelegate.current?.conversations.isOpen == true }
@@ -692,6 +728,7 @@ struct TaskmarketView: View {
     let supervisor: Supervisor
     @Bindable var store: TaskmarketStore
     var onExternalURL: (URL) -> Void = { _ in }
+    var openVisa: ((TMRichTaskSummary?) -> Void)?
     @State private var showAdvanced = false; @State private var showFullApprovalDesc = false; @State private var overlapConfirmedOpID: String?
     @State private var inspectorExternalURL: URL?
     @State private var pageLimits: [String: Int] = [:]
@@ -753,7 +790,13 @@ struct TaskmarketView: View {
                     }
                 }
                 switch store.selectedSubTab {
-                case .earn: earnTabSections
+                case .earn:
+                    if let openVisa {
+                        Section {
+                            Button("Visa tasks and drafts") { openVisa(nil) }
+                        }
+                    }
+                    earnTabSections
                 case .request: requestTabSections
                 case .agents: agentsAndActivityTabSections
                 case .settings: walletAndSettingsTabSections
@@ -1438,6 +1481,11 @@ struct TaskmarketView: View {
                 }
             }
             TMFlowLayout(spacing: 6) {
+                if t.network == .tempo, let openVisa {
+                    Button("Preview in Visa") { openVisa(t) }
+                        .buttonStyle(.cloakPush)
+                        .controlSize(.small)
+                }
                 if t.network == nil {
                     Text("Task network unavailable").font(.caption).foregroundStyle(.secondary)
                     Button("Inspect Brief") { Task { await store.inspectTaskLink(t.settlement.webUrl) } }.buttonStyle(.cloakPush).controlSize(.small).fixedSize()

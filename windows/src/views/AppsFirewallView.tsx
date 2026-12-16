@@ -47,16 +47,49 @@ const healthLine = (c: DoorConnectionCheck, fwOn: boolean) =>
 const useSummary = (app: ConnectedAppDto) => !app.requests ? "No requests yet" : `${plural(app.requests, "request", "requests")}${app.lastUsed ? ` · ${formatRelativeTime(app.lastUsed)}` : ""}`;
 
 export function AppsFirewallView({
-  state, tools, apps, activity, grants = [], requestedTab, onRefreshAll, onGrantsChanged, onApplyPreset, onUpdateRule, onUpdateSpend,
-  onSetPaused, onSetDefaultRoute, onPreviewTripwire, onPreviewPermissionHud, onOpenFunds, onOpenTaskmarket, phase3Status, onStartCloak, onAnnounce,
+  state,
+  tools,
+  apps,
+  activity,
+  grants = [],
+  requestedTab,
+  onRefreshAll,
+  onGrantsChanged,
+  onApplyPreset,
+  onUpdateRule,
+  onUpdateSpend,
+  onSetPaused,
+  onSetDefaultRoute,
+  onPreviewTripwire,
+  onPreviewPermissionHud,
+  onOpenFunds,
+  onOpenTaskmarket,
+  onOpenVisa,
+  phase3Status,
+  onStartCloak,
+  onAnnounce,
 }: {
-  state: AppStateSnapshot; tools: DetectedCodingTool[]; apps: ConnectedAppDto[]; activity: ActivityEntryDto[]; grants?: PermissionGrant[];
+  state: AppStateSnapshot;
+  tools: DetectedCodingTool[];
+  apps: ConnectedAppDto[];
+  activity: ActivityEntryDto[];
+  grants?: PermissionGrant[];
   requestedTab?: { tab: AppsViewTab; seq: number } | null;
-  onRefreshAll: () => Promise<void>; onGrantsChanged?: () => void; onApplyPreset: (p: FirewallPreset) => Promise<void>;
-  onUpdateRule: (p: FirewallRulePatch) => Promise<void>; onUpdateSpend: (p: SpendPolicyPatch) => Promise<void>;
-  onSetPaused: (paused: boolean) => Promise<void>; onSetDefaultRoute: (r: DoorRoute, failover?: boolean) => Promise<void>;
-  onPreviewTripwire: () => Promise<void>; onPreviewPermissionHud?: () => Promise<void>;
-  onOpenFunds: () => void; onOpenTaskmarket?: () => void; phase3Status: Phase3RuntimeStatusDto | null; onStartCloak: () => Promise<void>; onAnnounce: (msg: string) => void;
+  onRefreshAll: () => Promise<void>;
+  onGrantsChanged?: () => void;
+  onApplyPreset: (p: FirewallPreset) => Promise<void>;
+  onUpdateRule: (p: FirewallRulePatch) => Promise<void>;
+  onUpdateSpend: (p: SpendPolicyPatch) => Promise<void>;
+  onSetPaused: (paused: boolean) => Promise<void>;
+  onSetDefaultRoute: (r: DoorRoute, failover?: boolean) => Promise<void>;
+  onPreviewTripwire: () => Promise<void>;
+  onPreviewPermissionHud?: () => Promise<void>;
+  onOpenFunds: () => void;
+  onOpenTaskmarket?: () => void;
+  onOpenVisa?: () => void;
+  phase3Status: Phase3RuntimeStatusDto | null;
+  onStartCloak: () => Promise<void>;
+  onAnnounce: (msg: string) => void;
 }) {
   const [activeTab, setActiveTab] = useState<AppsViewTab>(requestedTab?.tab ?? "apps");
   const [wslOnly, setWslOnly] = useState(false);
@@ -200,7 +233,14 @@ export function AppsFirewallView({
         <div className="max-w-[560px]"><SegmentedControl<AppsViewTab> ariaLabel="Connected Apps section" value={activeTab} onChange={setActiveTab} options={[{ value: "apps", label: "Apps & Rules" }, { value: "agentHome", label: "Agent Home" }, { value: "activity", label: "Live Activity" }, { value: "permissions", label: "Permissions" }]} /></div>
       </header>
       <Suspense fallback={null}>
-        {activeTab === "agentHome" && <AgentHomeView state={state} onOpenTaskmarket={onOpenTaskmarket} onAnnounce={onAnnounce} />}
+        {activeTab === "agentHome" && (
+          <AgentHomeView
+            state={state}
+            onOpenTaskmarket={onOpenTaskmarket}
+            onOpenVisa={onOpenVisa}
+            onAnnounce={onAnnounce}
+          />
+        )}
         {activeTab === "activity" && <UnifiedActivityPanel />}
         {activeTab === "permissions" && <PermissionsCenterPanel doorPort={state.doorPort} apps={apps} doorPaused={state.doorPaused} onPreviewHud={onPreviewPermissionHud ?? (async () => {})} onGrantsChanged={onGrantsChanged} onAnnounce={onAnnounce} />}
       </Suspense>

@@ -245,11 +245,11 @@
           "core/crates/cloak-core/src/agent_home.rs",
           "core/crates/cloak-core/src/approval_contract.rs"
         ],
-        "liveFilesSha256": "sha256:36c0c9b9fd5e67ff1233091c5ca1fcf1e99664e4da5dafca2e425acfa10eea3d",
+        "liveFilesSha256": "sha256:b3fe453ae9e25df58970f68865e9b501d9876e8158042ab6ca86bdb5d52f5492",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:36c0c9b9fd5e67ff1233091c5ca1fcf1e99664e4da5dafca2e425acfa10eea3d",
+            "expectedFilesSha256": "sha256:b3fe453ae9e25df58970f68865e9b501d9876e8158042ab6ca86bdb5d52f5492",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -257,7 +257,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:36c0c9b9fd5e67ff1233091c5ca1fcf1e99664e4da5dafca2e425acfa10eea3d",
+            "expectedFilesSha256": "sha256:b3fe453ae9e25df58970f68865e9b501d9876e8158042ab6ca86bdb5d52f5492",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -614,6 +614,94 @@
       ],
       "statusTier": "implemented",
       "releaseDeltaNote": "Shared local-first Paranoid Mode status, single abstract question consultation, quasi-identifier disclosure review with interactive fact removal, single-worker bounded cover traffic, ApprovalBindingV3 spend lifecycle, and ObservationReceiptV2 local receipts wired across Rust, macOS, Windows 11, and Linux. Anonymous zkAPI payments remain macOS-only with no weaker substitute on Windows or Linux."
+    },
+    {
+      "id": "visa_local_workspace",
+      "pillar": "Local Work & Agent Approvals",
+      "platform": "cross_platform_desktop",
+      "release": "source",
+      "featureGate": "none",
+      "runtimePackDependency": null,
+      "defaultState": "local_drafting_and_v3_zero_fee_approval_wired",
+      "enforcementSite": "core/crates/cloak-core/src/visa/tasks.rs:revalidate_free_submission_v3",
+      "sourceImplementation": "absent",
+      "callerWiring": {
+        "rustCore": "absent",
+        "macos": "wired",
+        "windows": "wired",
+        "linux": "wired",
+        "ios": "pending",
+        "android": "pending"
+      },
+      "behavioralVerification": {
+        "overallStatus": "awaiting_behavioral_verification",
+        "requiredPlatforms": [
+          "rust_core",
+          "macos",
+          "windows",
+          "linux"
+        ],
+        "trackedFiles": [
+          "app/Sources/RegentsCloak/LocalWork/VisaTab.swift",
+          "app/Sources/RegentsCloak/LocalWork/VisaWorkspace.swift",
+          "core/crates/cloak-core/src/visa/files.rs",
+          "core/crates/cloak-core/src/visa/mcp.rs",
+          "core/crates/cloak-core/src/visa/mod.rs",
+          "core/crates/cloak-core/src/visa/runtime.rs",
+          "core/crates/cloak-core/src/visa/tasks.rs",
+          "core/crates/cloak-ffi/src/dispatch/visa.rs",
+          "windows/src-tauri/src/visa.rs",
+          "windows/src/views/VisaView.tsx"
+        ],
+        "liveFilesSha256": "sha256:66aaa1ce31524bbb94b41b7a029ad12cf0e1ff237d58ceeae9131e2cfc061688",
+        "platforms": {
+          "rust_core": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:66aaa1ce31524bbb94b41b7a029ad12cf0e1ff237d58ceeae9131e2cfc061688",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          },
+          "macos": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:66aaa1ce31524bbb94b41b7a029ad12cf0e1ff237d58ceeae9131e2cfc061688",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          },
+          "windows": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:66aaa1ce31524bbb94b41b7a029ad12cf0e1ff237d58ceeae9131e2cfc061688",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          },
+          "linux": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:66aaa1ce31524bbb94b41b7a029ad12cf0e1ff237d58ceeae9131e2cfc061688",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          }
+        }
+      },
+      "releasedArtifactAvailability": {
+        "released": false,
+        "artifact": null,
+        "note": "Not yet bound to a signed shipped release artifact; source-tree version strings do not establish release availability."
+      },
+      "verificationEvidence": [
+        "core/crates/cloak-core/src/visa/mod.rs#tests",
+        "core/crates/cloak-core/src/visa/mcp.rs#tests",
+        "windows/src-tauri/src/visa.rs#tests",
+        "windows/tests/visa.test.ts"
+      ],
+      "statusTier": "documented",
+      "releaseDeltaNote": "Confined Visa CLI Local Work workspace with local drafting, secret/PII scanning, ApprovalBindingV3 live PolicyEpoch zero-fee submission revalidation, local-only cloak_visa_* MCP tools, and macOS/Windows/Linux UI parity with native virtualized lists and explicit isVisible lifecycle."
     }
   ],
   "routes": [

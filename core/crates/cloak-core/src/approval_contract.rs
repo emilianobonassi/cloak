@@ -29,6 +29,8 @@ pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &[
     "cloak_antseed_propose_action",
     "antseed.payout_link",
     "antseed.value_action",
+    "cloak_visa_propose_submission",
+    "visa.submit_free",
 ];
 
 /// Authoritative check for whether an operation requires `ApprovalBindingV3`.

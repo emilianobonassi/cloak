@@ -225,6 +225,23 @@ def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> d
     )
     paranoid_wired = paranoid_impl and "paranoidStatusPill" in paranoid_mac_swift and "paranoidAction" in paranoid_win_tsx
 
+    visa_core_rs = _read("core/crates/cloak-core/src/visa/mod.rs")
+    visa_tasks_rs = _read("core/crates/cloak-core/src/visa/tasks.rs")
+    visa_mcp_rs = _read("core/crates/cloak-core/src/visa/mcp.rs")
+    visa_ffi_rs = _read("core/crates/cloak-ffi/src/dispatch/visa.rs")
+    visa_mac_swift = _read("app/Sources/RegentsCloak/LocalWork/VisaTab.swift")
+    visa_win_rs = _read("windows/src-tauri/src/visa.rs")
+    visa_win_tsx = _read("windows/src/views/VisaView.tsx")
+    visa_impl = (
+        "pub fn run(" in visa_core_rs
+        and "verify_approval_binding_for_execution" in visa_tasks_rs
+        and "cloak_visa_propose_submission" in visa_mcp_rs
+        and "pub fn dispatch(" in visa_ffi_rs
+    )
+    visa_mac_wired = "VisaWorkspace" in visa_mac_swift and "isVisible" in visa_mac_swift
+    visa_win_wired = "visa_action" in visa_win_rs and "VirtualList" in visa_win_tsx and "isVisible" in visa_win_tsx
+    visa_wired = visa_impl and visa_mac_wired and visa_win_wired
+
     notable_routes = []
     for p in providers:
         pm = p.get("privacyMatrix", {})
@@ -313,6 +330,23 @@ def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> d
             "core/crates/cloak-door/src/server.rs",
             "app/Sources/RegentsCloak/Chat/ChatComposer.swift",
             "windows/src/views/ChatView.tsx",
+        ],
+        records,
+    )
+    visa_ok, visa_behav = evaluate_behavioral_verification(
+        "visa_local_workspace",
+        ["rust_core", "macos", "windows", "linux"],
+        [
+            "core/crates/cloak-core/src/visa/mod.rs",
+            "core/crates/cloak-core/src/visa/files.rs",
+            "core/crates/cloak-core/src/visa/runtime.rs",
+            "core/crates/cloak-core/src/visa/tasks.rs",
+            "core/crates/cloak-core/src/visa/mcp.rs",
+            "core/crates/cloak-ffi/src/dispatch/visa.rs",
+            "app/Sources/RegentsCloak/LocalWork/VisaTab.swift",
+            "app/Sources/RegentsCloak/LocalWork/VisaWorkspace.swift",
+            "windows/src-tauri/src/visa.rs",
+            "windows/src/views/VisaView.tsx",
         ],
         records,
     )
@@ -578,6 +612,35 @@ def build_manifest(evidence_records: list[dict[str, object]] | None = None) -> d
             ],
             "statusTier": status_tier(paranoid_impl, paranoid_wired, paranoid_ok),
             "releaseDeltaNote": "Shared local-first Paranoid Mode status, single abstract question consultation, quasi-identifier disclosure review with interactive fact removal, single-worker bounded cover traffic, ApprovalBindingV3 spend lifecycle, and ObservationReceiptV2 local receipts wired across Rust, macOS, Windows 11, and Linux. Anonymous zkAPI payments remain macOS-only with no weaker substitute on Windows or Linux.",
+        },
+        {
+            "id": "visa_local_workspace",
+            "pillar": "Local Work & Agent Approvals",
+            "platform": "cross_platform_desktop",
+            "release": "source",
+            "featureGate": "none",
+            "runtimePackDependency": None,
+            "defaultState": "local_drafting_and_v3_zero_fee_approval_wired",
+            "enforcementSite": "core/crates/cloak-core/src/visa/tasks.rs:revalidate_free_submission_v3",
+            "sourceImplementation": "present" if visa_impl else "absent",
+            "callerWiring": {
+                "rustCore": "wired" if visa_impl else "absent",
+                "macos": "wired" if visa_mac_wired else "pending",
+                "windows": "wired" if visa_win_wired else "pending",
+                "linux": "wired" if visa_win_wired else "pending",
+                "ios": "pending",
+                "android": "pending",
+            },
+            "behavioralVerification": visa_behav,
+            "releasedArtifactAvailability": _unreleased_artifact_note(),
+            "verificationEvidence": [
+                "core/crates/cloak-core/src/visa/mod.rs#tests",
+                "core/crates/cloak-core/src/visa/mcp.rs#tests",
+                "windows/src-tauri/src/visa.rs#tests",
+                "windows/tests/visa.test.ts",
+            ],
+            "statusTier": status_tier(visa_impl, visa_wired, visa_ok),
+            "releaseDeltaNote": "Confined Visa CLI Local Work workspace with local drafting, secret/PII scanning, ApprovalBindingV3 live PolicyEpoch zero-fee submission revalidation, local-only cloak_visa_* MCP tools, and macOS/Windows/Linux UI parity with native virtualized lists and explicit isVisible lifecycle.",
         },
     ]
 
