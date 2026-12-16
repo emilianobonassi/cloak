@@ -55,6 +55,8 @@ impl MacOsKeychainVault {
 
 impl SecretVault for MacOsKeychainVault {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
+        validate_keychain_field(service, false)?;
+        validate_keychain_field(account, true)?;
         #[cfg(target_os = "macos")]
         {
             if self.should_skip_legacy_keychain() {
@@ -63,8 +65,13 @@ impl SecretVault for MacOsKeychainVault {
                 ));
             }
             let svc = self.service_name(service);
-            let out = std::process::Command::new("/usr/bin/security")
-                .args(["find-generic-password", "-s", &svc, "-a", account, "-w"])
+            let mut cmd = std::process::Command::new("/usr/bin/security");
+            cmd.args(["find-generic-password", "-s", &svc]);
+            if !account.is_empty() {
+                cmd.args(["-a", account]);
+            }
+            cmd.arg("-w");
+            let out = cmd
                 .output()
                 .map_err(|e| PlatformError::Storage(format!("security lookup failed: {e}")))?;
             if out.status.success() {
@@ -72,22 +79,50 @@ impl SecretVault for MacOsKeychainVault {
                     .map_err(|e| PlatformError::Storage(format!("non-UTF-8 secret: {e}")))?;
                 return Ok(Some(val.trim_end_matches(['\r', '\n']).to_owned()));
             }
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("could not be found") || out.status.code() == Some(44) {
-                return Ok(None);
-            }
-            if stderr.contains("User interaction is not allowed")
-                || stderr.contains("locked")
-                || out.status.code() == Some(36)
-            {
+            classify_macos_keychain_error(out.status.code(), &String::from_utf8_lossy(&out.stderr))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (service, account);
+            Err(PlatformError::Unsupported("non-macOS host"))
+        }
+    }
+
+    fn has_secret_non_interactive(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<bool, PlatformError> {
+        validate_keychain_field(service, false)?;
+        validate_keychain_field(account, true)?;
+        #[cfg(target_os = "macos")]
+        {
+            if self.should_skip_legacy_keychain() {
                 return Err(PlatformError::StoreLocked(
-                    "macOS Keychain is locked or denied".into(),
+                    "macOS dev keychain skipped".into(),
                 ));
             }
-            Err(PlatformError::Storage(format!(
-                "macOS Keychain read refused (status {:?})",
-                out.status.code()
-            )))
+            // Omit `-w` so macOS checks item metadata only without prompting to decrypt secret bytes.
+            let svc = self.service_name(service);
+            let mut cmd = std::process::Command::new("/usr/bin/security");
+            cmd.args(["find-generic-password", "-s", &svc]);
+            if !account.is_empty() {
+                cmd.args(["-a", account]);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| PlatformError::Storage(format!("security metadata lookup: {e}")))?;
+            if out.status.success() {
+                return Ok(true);
+            }
+            match classify_macos_keychain_error(
+                out.status.code(),
+                &String::from_utf8_lossy(&out.stderr),
+            ) {
+                Ok(None) => Ok(false),
+                Ok(Some(_)) => Ok(true),
+                Err(e) => Err(e),
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -102,6 +137,8 @@ impl SecretVault for MacOsKeychainVault {
                 "refusing write on read-only macOS Keychain migration handle".into(),
             ));
         }
+        validate_keychain_field(service, false)?;
+        validate_keychain_field(account, false)?;
         #[cfg(target_os = "macos")]
         {
             use std::fmt::Write as _;
@@ -113,17 +150,18 @@ impl SecretVault for MacOsKeychainVault {
                 ));
             }
             let svc = self.service_name(service);
-            if svc.contains('\n') || account.contains('\n') || value.contains('\n') {
-                return Err(PlatformError::InvalidInput(
-                    "keychain fields cannot contain newlines".into(),
-                ));
-            }
             // Deliver secret via stdin to `/usr/bin/security -i` so secret never enters argv.
-            let mut hex_val = String::with_capacity(value.len() * 2);
-            for b in value.as_bytes() {
-                let _ = write!(hex_val, "{b:02x}");
-            }
+            // Hex `-X` preserves arbitrary UTF-8 (including newlines) safely.
             let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let secret_arg = if value.is_empty() {
+                "-w \"\"".to_owned()
+            } else {
+                let mut hex_val = String::with_capacity(value.len() * 2);
+                for b in value.as_bytes() {
+                    let _ = write!(hex_val, "{b:02x}");
+                }
+                format!("-X {hex_val}")
+            };
             let mut child = std::process::Command::new("/usr/bin/security")
                 .arg("-i")
                 .stdin(Stdio::piped())
@@ -133,7 +171,7 @@ impl SecretVault for MacOsKeychainVault {
                 .map_err(|e| PlatformError::Storage(format!("security spawn: {e}")))?;
             if let Some(mut stdin) = child.stdin.take() {
                 let cmd = format!(
-                    "add-generic-password -U -s \"{}\" -a \"{}\" -X {hex_val}\n",
+                    "add-generic-password -U -s \"{}\" -a \"{}\" {secret_arg}\n",
                     esc(&svc),
                     esc(account)
                 );
@@ -166,6 +204,8 @@ impl SecretVault for MacOsKeychainVault {
                 "refusing delete on read-only macOS Keychain migration handle".into(),
             ));
         }
+        validate_keychain_field(service, false)?;
+        validate_keychain_field(account, false)?;
         #[cfg(target_os = "macos")]
         {
             let svc = self.service_name(service);
@@ -190,6 +230,41 @@ impl SecretVault for MacOsKeychainVault {
             Err(PlatformError::Unsupported("non-macOS host"))
         }
     }
+}
+
+fn validate_keychain_field(raw: &str, allow_empty: bool) -> Result<(), PlatformError> {
+    if (!allow_empty && raw.trim().is_empty()) || raw.chars().any(|c| c.is_control()) {
+        return Err(PlatformError::InvalidInput(
+            "keychain identifier is empty or contains control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn classify_macos_keychain_error(
+    code: Option<i32>,
+    stderr: &str,
+) -> Result<Option<String>, PlatformError> {
+    if stderr.contains("could not be found") || code == Some(44) {
+        return Ok(None);
+    }
+    if stderr.contains("User interaction is not allowed")
+        || stderr.contains("locked")
+        || code == Some(36)
+    {
+        return Err(PlatformError::StoreLocked(
+            "macOS Keychain is locked or denied".into(),
+        ));
+    }
+    if stderr.contains("User canceled") || code == Some(128) {
+        return Err(PlatformError::AuthDenied(
+            "macOS Keychain authorization was cancelled".into(),
+        ));
+    }
+    Err(PlatformError::Storage(format!(
+        "macOS Keychain read refused (status {code:?})"
+    )))
 }
 
 #[derive(Debug, Default, Clone)]
@@ -270,37 +345,43 @@ impl MacOsTrayAdapter {
 
 #[derive(Default)]
 pub struct MacOsClipboardGuard {
-    owned_hash: Mutex<Option<u64>>,
+    owned_sha256: Mutex<Option<[u8; 32]>>,
 }
 
 impl MacOsClipboardGuard {
     pub fn safety_posture(&self) -> ClipboardSafetyPosture {
         ClipboardSafetyPosture {
-            backend: "NSPasteboard (changeCount ownership)".into(),
+            backend: "NSPasteboard (changeCount + SHA-256 ownership)".into(),
             tracks_ownership_sequence: true,
             excludes_os_history: true,
             wayland_data_control_restricted: false,
             summary: "Marks secrets transient and clears only Cloak-owned pasteboard items.".into(),
         }
     }
+
+    pub fn matches_owned_secret(&self, candidate: &str) -> bool {
+        let digest = crate::sha256_bytes(candidate.as_bytes());
+        self.owned_sha256
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|saved| saved == digest)
+    }
 }
 
 impl ClipboardGuard for MacOsClipboardGuard {
     fn write_owned_secret(&self, secret: &str) -> Result<(), PlatformError> {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in secret.as_bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
+        let digest = crate::sha256_bytes(secret.as_bytes());
         *self
-            .owned_hash
+            .owned_sha256
             .lock()
-            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))? = Some(hash);
+            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))? = Some(digest);
         Ok(())
     }
 
     fn clear_owned_secret(&self) -> Result<bool, PlatformError> {
         Ok(self
-            .owned_hash
+            .owned_sha256
             .lock()
             .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))?
             .take()
@@ -310,6 +391,21 @@ impl ClipboardGuard for MacOsClipboardGuard {
 
 #[derive(Debug, Default, Clone)]
 pub struct MacOsConfinementAdapter;
+
+fn validate_seatbelt_path(path: &str) -> Result<&str, PlatformError> {
+    if path.is_empty()
+        || !path.starts_with('/')
+        || path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\' | '(' | ')' | ';'))
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(PlatformError::InvalidInput(
+            "invalid or unsafe path in Seatbelt confinement plan".into(),
+        ));
+    }
+    Ok(path)
+}
 
 impl MacOsConfinementAdapter {
     pub fn build_seatbelt_profile(plan: &ConfinementPlan) -> Result<String, PlatformError> {
@@ -322,10 +418,14 @@ impl MacOsConfinementAdapter {
             "(allow process-exec)".to_owned(),
         ];
         for ro in &plan.read_only_paths {
-            lines.push(format!("(allow file-read* (subpath \"{ro}\"))"));
+            let safe = validate_seatbelt_path(ro)?;
+            lines.push(format!("(allow file-read* (subpath \"{safe}\"))"));
         }
         for rw in &plan.scratch_rw_paths {
-            lines.push(format!("(allow file-read* file-write* (subpath \"{rw}\"))"));
+            let safe = validate_seatbelt_path(rw)?;
+            lines.push(format!(
+                "(allow file-read* file-write* (subpath \"{safe}\"))"
+            ));
         }
         if plan.allow_loopback_only && !plan.unshare_network {
             lines.push("(allow network* (local ip \"localhost:*\"))".to_owned());

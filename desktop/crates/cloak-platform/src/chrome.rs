@@ -162,14 +162,28 @@ impl CloakDestination {
             .next()
             .unwrap_or("")
             .trim_matches('/');
-        let mut parts = route.split('/').filter(|s| !s.is_empty());
-        let host = parts.next().unwrap_or("").to_ascii_lowercase();
-        let sub = parts.next().map(|s| s.to_ascii_lowercase());
-        let third = parts.next().map(|s| s.to_ascii_lowercase());
+        let raw_parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+        let host = raw_parts
+            .first()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let sub = raw_parts.get(1).map(|s| s.to_ascii_lowercase());
+        let third = raw_parts.get(2).map(|s| s.to_ascii_lowercase());
 
         match host.as_str() {
-            "" | "chat" => Ok(Self::Chat { thread_id: sub }),
-            "help" | "guide" => Ok(Self::Help { page_key: sub }),
+            "" | "chat" => Ok(Self::Chat {
+                thread_id: raw_parts.get(1).map(|s| (*s).to_owned()),
+            }),
+            "help" | "guide" => {
+                let page_key = (raw_parts.len() > 1).then(|| {
+                    raw_parts[1..]
+                        .iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                });
+                Ok(Self::Help { page_key })
+            }
             "local" | "local-models" | "library" | "profile" | "offline" | "projects"
             | "memory" | "secrets-broker" | "voice" | "websites" | "inbox" => {
                 let slug = if host == "local" {
@@ -306,7 +320,8 @@ impl CloakDestination {
                     "themes" => SettingsSubRoute::Themes,
                     "shortcuts" => SettingsSubRoute::Shortcuts,
                     "notifications" => SettingsSubRoute::Notifications,
-                    "status" | "trust-proofs" | "proofs" => SettingsSubRoute::StatusAndProofs,
+                    "status" | "status-proofs" | "status-and-proofs" | "trust-proofs"
+                    | "proofs" => SettingsSubRoute::StatusAndProofs,
                     "advanced" => SettingsSubRoute::Advanced,
                     "developer" => SettingsSubRoute::Developer,
                     "feedback" => SettingsSubRoute::Feedback,
@@ -315,14 +330,15 @@ impl CloakDestination {
                 Ok(Self::Settings { sub: parsed })
             }
             "oauth"
-                if matches!(sub.as_deref(), Some("orbio" | "monerium" | "openrouter"))
+                if raw_parts.len() == 3
+                    && matches!(sub.as_deref(), Some("orbio" | "monerium" | "openrouter"))
                     && third.as_deref() == Some("callback") =>
             {
                 Ok(Self::OAuthCallbackRedacted {
                     provider: sub.unwrap_or_default(),
                 })
             }
-            other => Err(format!("Unsupported deep link route '{other}'.")),
+            _ => Err("Unsupported deep link route.".into()),
         }
     }
 }
@@ -337,6 +353,20 @@ pub enum TransientSurfaceKind {
     PermissionHud,
     ExternalBrowserConfirm,
     PopOutChat,
+}
+
+impl TransientSurfaceKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TrayPanel => "Tray Panel",
+            Self::QuickBar => "Quick Bar",
+            Self::CommandWheel => "Command Wheel",
+            Self::TripwireHud => "Tripwire HUD",
+            Self::PermissionHud => "Permission HUD",
+            Self::ExternalBrowserConfirm => "External Browser Confirm",
+            Self::PopOutChat => "Pop-Out Chat",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,10 +437,10 @@ impl TransientWindowManager {
         for slot in self.slots.values_mut() {
             if slot.visible || slot.has_sensitive_state {
                 purged += 1;
+                slot.hide_purge_count = slot.hide_purge_count.saturating_add(1);
             }
             slot.visible = false;
             slot.has_sensitive_state = false;
-            slot.hide_purge_count = slot.hide_purge_count.saturating_add(1);
             slot.visibility_generation = slot.visibility_generation.saturating_add(1);
         }
         purged
@@ -552,12 +582,18 @@ impl Default for QuickBarModel {
 
 impl QuickBarModel {
     pub fn clamp_route(&mut self, profile_wire: &str, offline: bool) {
-        if offline
-            || profile_wire == "localOnly"
-            || (profile_wire == "anonCloud"
-                && !matches!(self.selected_route.as_str(), "local" | "zkapi"))
-        {
+        if offline {
             self.selected_route = "local".into();
+            return;
+        }
+        match profile_wire {
+            "privateCloud" => {}
+            "anonCloud" => {
+                if !matches!(self.selected_route.as_str(), "local" | "zkapi") {
+                    self.selected_route = "local".into();
+                }
+            }
+            _ => self.selected_route = "local".into(),
         }
     }
 
@@ -651,8 +687,15 @@ impl RadialCommandWheelSnapshot {
         connected_apps_count: usize,
         apps_paused: bool,
     ) -> Self {
-        let effective = if offline { "localOnly" } else { profile_wire };
-        let any_cloud = effective != "localOnly";
+        let effective = if offline {
+            "localOnly"
+        } else {
+            match profile_wire {
+                "localOnly" | "anonCloud" | "privateCloud" => profile_wire,
+                _ => "localOnly",
+            }
+        };
+        let any_cloud = matches!(effective, "anonCloud" | "privateCloud");
         let full_cloud = effective == "privateCloud";
         let reason_cloud = if offline {
             "Paused while Offline Session is active"
@@ -841,9 +884,9 @@ impl RadialCommandWheelSnapshot {
                 "Offline Session"
             } else {
                 match effective {
-                    "localOnly" => "Local only",
+                    "privateCloud" => "Private cloud",
                     "anonCloud" => "Anonymous cloud",
-                    _ => "Private cloud",
+                    _ => "Local only",
                 }
             }
             .into(),
@@ -879,6 +922,9 @@ impl RadialCommandWheelGeometry {
     pub const RING1_OUTER_RADIUS: f64 = 128.0;
 
     pub fn hit_test(dx: f64, dy: f64, locked: Option<WheelSector>) -> WheelHit {
+        if !dx.is_finite() || !dy.is_finite() {
+            return WheelHit::Center;
+        }
         let dist = dx.hypot(dy);
         if dist < Self::HUB_RADIUS {
             return WheelHit::Center;
@@ -981,6 +1027,10 @@ impl TripwireHudController {
         self.generation
     }
 
+    pub fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
     /// Advances countdown timer; reaching 0 ms automatically resolves to `Block`.
     pub fn tick(
         &mut self,
@@ -1080,6 +1130,18 @@ impl PermissionHudController {
         }
     }
 
+    pub fn active(&self) -> Option<&PermissionPrompt> {
+        self.active.as_ref()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
     pub fn resolve(
         &mut self,
         expected_gen: u64,
@@ -1130,25 +1192,42 @@ pub struct ExternalBrowserConfirmState {
 impl ExternalBrowserConfirmState {
     pub fn prepare(raw_url: &str, offline: bool) -> Result<Self, String> {
         let trimmed = raw_url.trim();
-        if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        let has_bidi = trimmed
+            .chars()
+            .any(|c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'));
+        if trimmed.is_empty()
+            || trimmed.len() > 2048
+            || trimmed.chars().any(|c| c.is_control())
+            || has_bidi
+        {
             return Err("Invalid or empty URL.".into());
         }
-        let rest = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .ok_or_else(|| "Only http:// and https:// web links can be opened.".to_owned())?;
-        let host = rest
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        if host.is_empty() || host.contains(char::is_whitespace) {
+        let lower = trimmed.to_ascii_lowercase();
+        let rest = if lower.starts_with("https://") {
+            &trimmed[8..]
+        } else if lower.starts_with("http://") {
+            &trimmed[7..]
+        } else {
+            return Err("Only http:// and https:// web links can be opened.".into());
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        if authority.is_empty() || authority.contains(char::is_whitespace) {
+            return Err("URL is missing a valid hostname.".into());
+        }
+        if authority.contains('@') {
+            return Err("Embedded credentials in URLs are blocked.".into());
+        }
+        let host_only = if let Some(inner) = authority.strip_prefix('[') {
+            inner.split(']').next().unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if host_only.is_empty() || host_only == "." {
             return Err("URL is missing a valid hostname.".into());
         }
         Ok(Self {
             url: trimmed.to_owned(),
-            host,
+            host: authority.to_owned(),
             open_allowed: !offline,
             copy_only_reason: offline.then(|| {
                 "Offline Session is active — copy the link instead of opening a browser.".into()
@@ -1182,13 +1261,17 @@ impl PopOutChatState {
         unsaved_thread: bool,
         mgr: &mut TransientWindowManager,
     ) -> bool {
-        if self.popped_out_thread_id.as_deref() == Some(thread_id) {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if self.popped_out_thread_id.as_deref() == Some(trimmed) {
             self.dock(mgr);
             false
         } else {
-            self.popped_out_thread_id = Some(thread_id.to_owned());
+            self.popped_out_thread_id = Some(trimmed.to_owned());
             self.unsaved_thread = unsaved_thread;
-            self.active_stream_owner = Some(format!("popout:{thread_id}"));
+            self.active_stream_owner = Some(format!("popout:{trimmed}"));
             self.visibility_generation = mgr.show(TransientSurfaceKind::PopOutChat, true);
             true
         }
@@ -1207,6 +1290,7 @@ impl PopOutChatState {
     pub fn close_on_lock(&mut self, mgr: &mut TransientWindowManager) {
         self.active_stream_owner = None;
         self.popped_out_thread_id = None;
+        self.unsaved_thread = false;
         mgr.hide(
             TransientSurfaceKind::PopOutChat,
             Some(self.visibility_generation),

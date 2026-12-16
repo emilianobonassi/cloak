@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub const LINUX_POLKIT_ACTION_ID: &str = "sh.regents.cloak.owner-action";
+pub const LINUX_POLKIT_ACTION_AUTHORIZE_TX: &str = "sh.regents.cloak.authorize-tx";
+pub const LINUX_POLKIT_ACTION_REVEAL_KEY: &str = "sh.regents.cloak.reveal-key";
+pub const LINUX_POLKIT_ACTION_SECRETS_BROKER: &str = "sh.regents.cloak.secrets-broker";
+pub const LINUX_POLKIT_ACTION_ID: &str = LINUX_POLKIT_ACTION_AUTHORIZE_TX;
 pub const LINUX_POLKIT_POLICY_PATH: &str = "/usr/share/polkit-1/actions/sh.regents.cloak.policy";
 pub const LINUX_KSNI_INTERFACE: &str = "org.kde.StatusNotifierItem";
 
@@ -41,7 +44,38 @@ impl LinuxOo7SecretVault {
                     "D-Bus session bus unavailable".into(),
                 ));
             }
-            Ok(false)
+            if !Path::new("/usr/bin/gdbus").is_file() {
+                return Err(PlatformError::Unavailable(
+                    "gdbus unavailable to probe Freedesktop Secret Service lock state".into(),
+                ));
+            }
+            let obj_path = format!("/org/freedesktop/secrets/aliases/{}", self.collection_label);
+            let out = std::process::Command::new("/usr/bin/gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.secrets",
+                    "--object-path",
+                    &obj_path,
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "org.freedesktop.Secret.Collection",
+                    "Locked",
+                ])
+                .output()
+                .map_err(|e| PlatformError::Unavailable(format!("gdbus probe failed: {e}")))?;
+            if !out.status.success() {
+                return Err(PlatformError::Unavailable(
+                    "Freedesktop Secret Service collection not reachable".into(),
+                ));
+            }
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if text.contains("false") {
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -67,7 +101,7 @@ impl LinuxOo7SecretVault {
 
 impl SecretVault for LinuxOo7SecretVault {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
-        self.require_unlocked("key rotation", service, account)?;
+        self.require_unlocked("read", service, account)?;
         Ok(None)
     }
 
@@ -234,7 +268,7 @@ impl LinuxKsniTrayModel {
 
 #[derive(Default)]
 pub struct LinuxClipboardGuard {
-    owned_token_len: Mutex<Option<usize>>,
+    owned_sha256: Mutex<Option<[u8; 32]>>,
 }
 
 impl LinuxClipboardGuard {
@@ -244,22 +278,31 @@ impl LinuxClipboardGuard {
             .unwrap_or(false)
     }
 
+    pub fn matches_owned_secret(&self, candidate: &str) -> bool {
+        let digest = crate::sha256_bytes(candidate.as_bytes());
+        self.owned_sha256
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|saved| saved == digest)
+    }
+
     pub fn safety_posture(&self) -> ClipboardSafetyPosture {
         let wayland = Self::is_wayland_session();
         ClipboardSafetyPosture {
             backend: if wayland {
-                "Wayland selection (explicit data-control guard)"
+                "Wayland selection (SHA-256 ownership guard)"
             } else {
-                "X11 clipboard selection"
+                "X11 clipboard selection (SHA-256 ownership guard)"
             }
             .into(),
             tracks_ownership_sequence: true,
             excludes_os_history: false,
             wayland_data_control_restricted: wayland,
             summary: if wayland {
-                "Wayland restricts background clipboard reads; Cloak clears only its own copied secrets."
+                "Wayland restricts background clipboard reads; Cloak clears only when clipboard SHA-256 matches."
             } else {
-                "Tracks Cloak-owned clipboard selection and scrubs on lock or sleep."
+                "Tracks Cloak-owned clipboard SHA-256 and scrubs on lock or sleep."
             }
             .into(),
         }
@@ -269,16 +312,16 @@ impl LinuxClipboardGuard {
 impl ClipboardGuard for LinuxClipboardGuard {
     fn write_owned_secret(&self, secret: &str) -> Result<(), PlatformError> {
         *self
-            .owned_token_len
+            .owned_sha256
             .lock()
             .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))? =
-            Some(secret.len());
+            Some(crate::sha256_bytes(secret.as_bytes()));
         Ok(())
     }
 
     fn clear_owned_secret(&self) -> Result<bool, PlatformError> {
         Ok(self
-            .owned_token_len
+            .owned_sha256
             .lock()
             .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))?
             .take()
@@ -297,6 +340,12 @@ impl LinuxConfinementAdapter {
             .unwrap_or(false)
     }
 
+    pub fn detect_bwrap_available() -> bool {
+        ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"]
+            .into_iter()
+            .any(|p| Path::new(p).is_file())
+    }
+
     pub fn detect_kvm_available() -> bool {
         Path::new("/dev/kvm").exists()
     }
@@ -305,13 +354,15 @@ impl LinuxConfinementAdapter {
 impl ConfinementAdapter for LinuxConfinementAdapter {
     fn probe_status(&self) -> ConfinementStatus {
         let is_linux = cfg!(target_os = "linux");
+        let bwrap = is_linux && Self::detect_bwrap_available();
         let apparmor_restricted = is_linux && Self::detect_ubuntu_apparmor_userns_restriction();
         let kvm = is_linux && Self::detect_kvm_available();
+        let active = is_linux && bwrap && !apparmor_restricted;
         ConfinementStatus {
             backend: SandboxBackend::LinuxBwrapLandlockAppArmor,
-            available: is_linux && !apparmor_restricted,
+            available: active,
             enforces_child_death_signal: is_linux,
-            network_isolation_supported: is_linux && !apparmor_restricted,
+            network_isolation_supported: active,
             vm_hypervisor_label: if kvm {
                 "KVM (/dev/kvm) + pinned Firecracker (virtio initramfs)"
             } else {
@@ -320,6 +371,8 @@ impl ConfinementAdapter for LinuxConfinementAdapter {
             .into(),
             summary: if !is_linux {
                 "Linux confinement inactive on this host OS."
+            } else if !bwrap {
+                "bubblewrap (bwrap) not installed; install bubblewrap for full worker isolation."
             } else if apparmor_restricted {
                 "AppArmor restricts unprivileged userns; install Cloak AppArmor profile for bwrap."
             } else {

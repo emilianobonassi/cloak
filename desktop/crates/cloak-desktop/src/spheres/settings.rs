@@ -206,80 +206,100 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
-            .when_some(pending_ext, |el, ext| {
-                // Re-evaluate live Offline Session posture so a stale banner never bypasses Offline.
-                let open_allowed = ext.open_allowed && !sess.offline_session_enforced;
-                let detail = if !open_allowed {
-                    ext.copy_only_reason
-                        .clone()
-                        .unwrap_or_else(|| "Offline Session active — copy link only.".into())
-                } else {
-                    ext.url.clone()
-                };
-                let url_copy = ext.url.clone();
-                el.child(
-                    settings_group("settings-external-browser-confirm", cx).child(responsive_row(
-                        narrow,
-                        true,
-                        format!("External Link: {}", ext.host),
-                        Some(detail.into()),
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .child(self.action_btn(
-                                "ext-browser-copy",
-                                "Copy Link",
-                                BtnStyle::Default,
-                                false,
-                                move |this, _, cx| {
-                                    let db = this.service.db_path();
-                                    let u = url_copy.clone();
-                                    SettingsGlobal::mutate_ui(&this.window_id, &db, cx, |s| {
-                                        s.d.status_banner =
-                                            Some(format!("Link ready to paste: {u}"));
-                                        s.d.pending_external_browser = None;
-                                    });
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .when(open_allowed, |row| {
-                                row.child(self.action_btn(
-                                    "ext-browser-open",
-                                    "Confirm Open",
-                                    BtnStyle::Primary,
-                                    false,
-                                    |this, _, cx| {
-                                        let db = this.service.db_path();
-                                        SettingsGlobal::mutate_ui(&this.window_id, &db, cx, |s| {
-                                            s.d.status_banner = Some(
+            .when_some(
+                (!sess.locked).then_some(pending_ext).flatten(),
+                |el, ext| {
+                    // Re-evaluate live Offline Session posture so a stale banner never bypasses Offline.
+                    let open_allowed = ext.open_allowed && !sess.offline_session_enforced;
+                    let detail = if !open_allowed {
+                        ext.copy_only_reason
+                            .clone()
+                            .unwrap_or_else(|| "Offline Session active — copy link only.".into())
+                    } else {
+                        ext.url.clone()
+                    };
+                    let url_copy = ext.url.clone();
+                    el.child(
+                        settings_group("settings-external-browser-confirm", cx).child(
+                            responsive_row(
+                                narrow,
+                                true,
+                                format!("External Link: {}", ext.host),
+                                Some(detail.into()),
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .child(self.action_btn(
+                                        "ext-browser-copy",
+                                        "Copy Link",
+                                        BtnStyle::Default,
+                                        false,
+                                        move |this, _, cx| {
+                                            let db = this.service.db_path();
+                                            let u = url_copy.clone();
+                                            SettingsGlobal::mutate_ui(
+                                                &this.window_id,
+                                                &db,
+                                                cx,
+                                                |s| {
+                                                    s.d.status_banner =
+                                                        Some(format!("Link ready to paste: {u}"));
+                                                    s.d.pending_external_browser = None;
+                                                },
+                                            );
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    ))
+                                    .when(open_allowed, |row| {
+                                        row.child(self.action_btn(
+                                            "ext-browser-open",
+                                            "Confirm Open",
+                                            BtnStyle::Primary,
+                                            false,
+                                            |this, _, cx| {
+                                                let db = this.service.db_path();
+                                                SettingsGlobal::mutate_ui(
+                                                    &this.window_id,
+                                                    &db,
+                                                    cx,
+                                                    |s| {
+                                                        s.d.status_banner = Some(
                                                 "External browser open confirmed by user.".into(),
                                             );
-                                            s.d.pending_external_browser = None;
-                                        });
-                                        cx.notify();
-                                    },
-                                    cx,
-                                ))
-                            })
-                            .child(self.action_btn(
-                                "ext-browser-dismiss",
-                                "Cancel",
-                                BtnStyle::Ghost,
-                                false,
-                                |this, _, cx| {
-                                    let db = this.service.db_path();
-                                    SettingsGlobal::mutate_ui(&this.window_id, &db, cx, |s| {
-                                        s.d.pending_external_browser = None;
-                                    });
-                                    cx.notify();
-                                },
+                                                        s.d.pending_external_browser = None;
+                                                    },
+                                                );
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ))
+                                    })
+                                    .child(self.action_btn(
+                                        "ext-browser-dismiss",
+                                        "Cancel",
+                                        BtnStyle::Ghost,
+                                        false,
+                                        |this, _, cx| {
+                                            let db = this.service.db_path();
+                                            SettingsGlobal::mutate_ui(
+                                                &this.window_id,
+                                                &db,
+                                                cx,
+                                                |s| {
+                                                    s.d.pending_external_browser = None;
+                                                },
+                                            );
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
                                 cx,
-                            )),
-                        cx,
-                    )),
-                )
-            })
+                            ),
+                        ),
+                    )
+                },
+            )
             .child(detail_body);
 
         let nav_items = self.render_tab_nav(active_tab, &search_query, narrow, cx);
@@ -292,6 +312,7 @@ impl WorkspaceWindow {
                 if SettingsGlobal::mutate_both(&this.window_id, &db, cx, |ui, prefs| {
                     ui.handle_key_down(ev, prefs)
                 }) {
+                    cx.stop_propagation();
                     cx.notify();
                 }
             }));
@@ -361,6 +382,36 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let focused = active_input == Some(SettingsInputField::Search);
+        let label = if query.is_empty() {
+            if focused {
+                "Search Settings…▏".to_owned()
+            } else {
+                "Search Settings".to_owned()
+            }
+        } else if focused {
+            format!("{query}▏")
+        } else {
+            query.to_owned()
+        };
+        let search_btn = Button::new("settings-search-input")
+            .xsmall()
+            .flex_1()
+            .min_w_0()
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let db = this.service.db_path();
+                SettingsGlobal::mutate_both(&this.window_id, &db, cx, |ui, prefs| {
+                    ui.focus_field(SettingsInputField::Search, prefs);
+                    ((), false)
+                });
+                window.focus(&focus_handle, cx);
+                cx.notify();
+            }));
+        let search_btn = if focused {
+            search_btn.outline()
+        } else {
+            search_btn.ghost()
+        };
         h_flex()
             .w_full()
             .min_w_0()
@@ -368,11 +419,8 @@ impl WorkspaceWindow {
             .items_center()
             .child(
                 div()
-                    .id("settings-search-input")
                     .flex_1()
                     .min_w_0()
-                    .px_2p5()
-                    .py_1()
                     .rounded(px(8.))
                     .bg(cx.theme().background)
                     .border_1()
@@ -381,33 +429,7 @@ impl WorkspaceWindow {
                     } else {
                         cx.theme().border
                     })
-                    .text_xs()
-                    .text_color(if query.is_empty() {
-                        cx.theme().muted_foreground
-                    } else {
-                        cx.theme().foreground
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let db = this.service.db_path();
-                        SettingsGlobal::mutate_both(&this.window_id, &db, cx, |ui, prefs| {
-                            ui.focus_field(SettingsInputField::Search, prefs);
-                            ((), false)
-                        });
-                        window.focus(&focus_handle, cx);
-                        cx.notify();
-                    }))
-                    .child(if query.is_empty() {
-                        if focused {
-                            "Search Settings…▏"
-                        } else {
-                            "Search Settings"
-                        }
-                        .to_owned()
-                    } else if focused {
-                        format!("{query}▏")
-                    } else {
-                        query.to_owned()
-                    }),
+                    .child(search_btn),
             )
             .when(!query.is_empty(), |el| {
                 el.child(self.action_btn(
@@ -579,38 +601,24 @@ impl WorkspaceWindow {
             }))
     }
 
-    pub(super) fn editable_chip(
-        &self,
-        spec: EditableChipSpec<'_>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn editable_chip(&self, spec: EditableChipSpec<'_>, cx: &mut Context<Self>) -> Div {
         let cap = if spec.narrow { 22 } else { 36 };
         let display = if spec.value.is_empty() {
             spec.placeholder.to_owned()
         } else {
             middle_truncate(spec.value, cap)
         };
-        let is_placeholder = spec.value.is_empty();
+        let label = if spec.focused {
+            format!("{display}▏")
+        } else {
+            display
+        };
         let field = spec.field;
         let focus_handle = spec.focus_handle;
-        let mut el = div()
-            .id(spec.id)
-            .px_2()
-            .py_1()
-            .rounded(px(6.))
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(if spec.focused {
-                cx.theme().primary
-            } else {
-                cx.theme().border
-            })
-            .text_xs()
-            .text_color(if is_placeholder {
-                cx.theme().muted_foreground
-            } else {
-                cx.theme().foreground
-            })
+        let btn = Button::new(spec.id)
+            .xsmall()
+            .w_full()
+            .label(label)
             .on_click(cx.listener(move |this, _, window, cx| {
                 let db = this.service.db_path();
                 SettingsGlobal::mutate_both(&this.window_id, &db, cx, |ui, prefs| {
@@ -619,18 +627,27 @@ impl WorkspaceWindow {
                 });
                 window.focus(&focus_handle, cx);
                 cx.notify();
-            }))
-            .child(if spec.focused {
-                format!("{display}▏")
+            }));
+        let btn = if spec.focused {
+            btn.outline()
+        } else {
+            btn.ghost()
+        };
+        let el = div()
+            .rounded(px(6.))
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(if spec.focused {
+                cx.theme().primary
             } else {
-                display
-            });
-        el = if spec.narrow {
+                cx.theme().border
+            })
+            .child(btn);
+        if spec.narrow {
             el.min_w(px(120.)).flex_1().max_w_full()
         } else {
             el.min_w(px(140.)).max_w(px(260.))
-        };
-        el
+        }
     }
 }
 

@@ -2,7 +2,8 @@
 
 use super::schema::{
     RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal, SettingsInputField,
-    effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
+    effective_formal_spec_rows, format_micros_input, profile_wire_str,
+    receipt_schema_version_label,
 };
 use super::{BtnStyle, EditableChipSpec, group_rows, responsive_row, seg_btns};
 use crate::workspace::WorkspaceWindow;
@@ -95,8 +96,9 @@ impl WorkspaceWindow {
                                     .id(("formal-spec-row", ix))
                                     .w_full()
                                     .min_w_0()
-                                    .h(px(50.))
+                                    .h(px(58.))
                                     .px_3()
+                                    .py_1()
                                     .gap_2()
                                     .items_center()
                                     .justify_between()
@@ -120,10 +122,10 @@ impl WorkspaceWindow {
                                                     .child(middle_truncate(&row.summary, sum_cap)),
                                             ),
                                     )
-                                    .child(quiet_value(
+                                    .child(div().flex_shrink_0().child(quiet_value(
                                         format!("{} · {}", row.engine, row.scope),
                                         cx,
-                                    ))
+                                    )))
                             })
                             .collect()
                     },
@@ -181,6 +183,9 @@ impl WorkspaceWindow {
             ));
             bundle_rows.push(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p_3()
                     .child(
                         TextView::markdown(
@@ -265,7 +270,7 @@ impl WorkspaceWindow {
         let spend_draft = if active_input == Some(SettingsInputField::DailySpendUsd) {
             st.d.daily_spend_draft.clone()
         } else {
-            format!("{:.2}", prefs.daily_cap_micro_usd as f64 / 1_000_000.0)
+            format_micros_input(prefs.daily_cap_micro_usd)
         };
         let port_err = st.d.door_port_error.clone();
         let spend_err = st.d.spend_error.clone();
@@ -284,14 +289,26 @@ impl WorkspaceWindow {
 
         let mut packs_col = v_flex().w_full().min_w_0().gap_3();
         if break_mode != BreakUiMode::Empty {
+            let max_packs = if break_mode == BreakUiMode::One {
+                1
+            } else {
+                usize::MAX
+            };
+            let mut emitted_packs = 0usize;
             for group in RuntimePackGroup::ALL {
+                if emitted_packs >= max_packs {
+                    break;
+                }
                 let (title, subtitle) = group.meta();
                 let rows: Vec<AnyElement> = RUNTIME_PACK_CATALOG
                     .iter()
                     .filter(|p| p.group == group)
+                    .take(max_packs - emitted_packs)
                     .map(|pack| {
+                        emitted_packs += 1;
                         let pack_title = pack.title;
-                        let can_install = downloads_allowed && (!pack.requires_tor || sess.tor_available);
+                        let can_install =
+                            downloads_allowed && (!pack.requires_tor || sess.tor_available);
                         let lbl = if offline {
                             "Paused (Offline)"
                         } else if !downloads_allowed {
@@ -305,7 +322,9 @@ impl WorkspaceWindow {
                             narrow,
                             false,
                             pack.title,
-                            Some(format!("{} · {}", format_bytes(pack.size_bytes), pack.note).into()),
+                            Some(
+                                format!("{} · {}", format_bytes(pack.size_bytes), pack.note).into(),
+                            ),
                             self.action_btn(
                                 format!("pack-btn-{}", pack.id),
                                 lbl,
@@ -326,9 +345,11 @@ impl WorkspaceWindow {
                         )
                     })
                     .collect();
-                packs_col = packs_col
-                    .child(section_header(title, Some(subtitle.into()), cx))
-                    .child(group_rows(format!("pack-group-{title}"), rows, cx));
+                if !rows.is_empty() {
+                    packs_col = packs_col
+                        .child(section_header(title, Some(subtitle.into()), cx))
+                        .child(group_rows(format!("pack-group-{title}"), rows, cx));
+                }
             }
         } else {
             packs_col = packs_col.child(notice_banner(
@@ -360,10 +381,10 @@ impl WorkspaceWindow {
                     let snap = this.host_readonly.read(cx).host.clone();
                     let caps = PlatformCapabilities::current();
                     let text = redact_diagnostic_text(&format!(
-                        "os={}/{} profile={:?} offline={} door_port={} providers={} models={} packs={}",
+                        "os={}/{} profile={} offline={} door_port={} providers={} models={} packs={}",
                         caps.os,
                         caps.arch,
-                        snap.effective_profile,
+                        profile_wire_str(snap.effective_profile),
                         snap.offline_session_enforced,
                         snap.door_port,
                         snap.provider_count,
@@ -383,6 +404,9 @@ impl WorkspaceWindow {
         if let Some(txt) = diag_snap {
             diag_rows.push(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .child(
@@ -588,17 +612,21 @@ impl WorkspaceWindow {
                         narrow,
                         false,
                         "Tor Cover Traffic",
-                        Some(if sess.security_profile == SecurityProfile::AnonCloud {
+                        Some(if offline {
+                            "Off while Offline Session is active.".into()
+                        } else if sess.security_profile == SecurityProfile::LocalOnly {
+                            "Off while Local only is active.".into()
+                        } else if sess.security_profile == SecurityProfile::AnonCloud {
                             "Locked on under Anonymous cloud.".into()
-                        } else if sess.security_profile == SecurityProfile::LocalOnly || offline {
-                            "Off while Local only or Offline Session is active.".into()
                         } else {
                             "Periodically fetches public pages over isolated Tor circuits.".into()
                         }),
                         self.pref_switch(
                             "settings-cover-traffic",
-                            sess.security_profile == SecurityProfile::AnonCloud
-                                || (prefs.cover_traffic && sess.security_profile == SecurityProfile::PrivateCloud && !offline),
+                            !offline
+                                && (sess.security_profile == SecurityProfile::AnonCloud
+                                    || (prefs.cover_traffic
+                                        && sess.security_profile == SecurityProfile::PrivateCloud)),
                             sess.security_profile != SecurityProfile::PrivateCloud || offline,
                             "Tor cover traffic",
                             |p, v| p.cover_traffic = v,
@@ -641,10 +669,13 @@ impl WorkspaceWindow {
         let mig_platform = st.migration_platform;
         let mig_dev_ns = st.migration_dev_namespace;
         let mig_locked = st.d.migration_sim_locked;
+        let mig_simulated = st.d.migration_report_is_simulated;
         let mig_report = st.d.migration_report.clone();
         let door_port = prefs.door_port;
         let chrome_slots = st.d.chrome_manager.all_slots();
-        let tripwire_active = st.d.tripwire_hud.active().cloned();
+        let tripwire_active = (!sess.locked)
+            .then(|| st.d.tripwire_hud.active().cloned())
+            .flatten();
         let tripwire_gen = st.d.tripwire_hud.generation();
         let chrome_notice = st.d.chrome_preview_notice.clone();
 
@@ -747,11 +778,14 @@ impl WorkspaceWindow {
             ),
             responsive_row(
                 narrow,
-                false,
-                "Run Read-Only Dry-Run Inventory",
+                true,
+                "Migration Dry-Run & Preview",
                 Some(
                     format!(
-                        "Namespace: {} · writes zero bytes to source",
+                        concat!(
+                            "Namespace: {} · Simulated preview uses an isolated synthetic vault; ",
+                            "Live OS check probes real OS secrets read-only."
+                        ),
                         if mig_dev_ns {
                             "dev-isolated"
                         } else {
@@ -760,32 +794,62 @@ impl WorkspaceWindow {
                     )
                     .into(),
                 ),
-                self.action_btn(
-                    "mig-run-dry-run",
-                    "Inspect Legacy Store",
-                    BtnStyle::Primary,
-                    false,
-                    |this, _, cx| {
-                        let db = this.service.db_path();
-                        let base = db
-                            .parent()
-                            .unwrap_or_else(|| std::path::Path::new("."))
-                            .to_path_buf();
-                        SettingsGlobal::mutate_ui(&this.window_id, &db, cx, |s| {
-                            s.run_migration_dry_run(&base);
-                        });
-                        cx.notify();
-                    },
-                    cx,
-                ),
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(self.action_btn(
+                        "mig-run-dry-run",
+                        "Simulated Preview (Synthetic Vault)",
+                        BtnStyle::Primary,
+                        false,
+                        |this, _, cx| {
+                            let db = this.service.db_path();
+                            let base = db
+                                .parent()
+                                .unwrap_or_else(|| std::path::Path::new("."))
+                                .to_path_buf();
+                            SettingsGlobal::mutate_ui(&this.window_id, &db, cx, |s| {
+                                s.run_simulated_migration_preview(&base);
+                            });
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.action_btn(
+                        "mig-run-host-dry-run",
+                        "Read-Only Host Vault Check",
+                        BtnStyle::Ghost,
+                        false,
+                        |this, _, cx| {
+                            let db = this.service.db_path();
+                            let base = db
+                                .parent()
+                                .unwrap_or_else(|| std::path::Path::new("."))
+                                .to_path_buf();
+                            SettingsGlobal::mutate_ui(&this.window_id, &db, cx, |s| {
+                                s.run_real_host_dry_run(&base);
+                            });
+                            cx.notify();
+                        },
+                        cx,
+                    )),
                 cx,
             ),
         ];
         if let Some(rep) = mig_report {
+            let mode_badge = if mig_simulated {
+                "Simulated migration preview (synthetic vault — no host files touched)"
+            } else {
+                "Read-only host vault dry-run (live OS store — zero bytes written)"
+            };
             mig_rows.push(responsive_row(
                 narrow,
                 false,
-                format!("Dry-Run Phase: {:?} ({})", rep.phase, rep.inventory.platform.label()),
+                format!(
+                    "{mode_badge} · {} ({})",
+                    rep.phase.label(),
+                    rep.inventory.platform.label()
+                ),
                 Some(
                     format!(
                         "{} · {} provider keys · {} vault refs · {} unreadable · source untouched={}",
@@ -797,7 +861,14 @@ impl WorkspaceWindow {
                     )
                     .into(),
                 ),
-                quiet_value(if rep.inventory.safe_to_proceed { "Safe" } else { "Halted safely" }, cx),
+                quiet_value(
+                    if rep.inventory.safe_to_proceed {
+                        "Safe"
+                    } else {
+                        "Halted safely"
+                    },
+                    cx,
+                ),
                 cx,
             ));
         }
@@ -850,10 +921,17 @@ impl WorkspaceWindow {
                 ))
                 .child(self.action_btn(
                     "chrome-preview-tripwire",
-                    "Preview Tripwire HUD",
+                    if sess.locked {
+                        "Tripwire HUD (Locked)"
+                    } else {
+                        "Preview Tripwire HUD"
+                    },
                     BtnStyle::Ghost,
-                    false,
+                    sess.locked,
                     |this, _, cx| {
+                        if this.session.read(cx).locked {
+                            return;
+                        }
                         let db = this.service.db_path();
                         SettingsGlobal::mutate_ui(&this.window_id, &db, cx, |s| {
                             s.d.tripwire_hud.enqueue(
@@ -981,13 +1059,19 @@ impl WorkspaceWindow {
                 .iter()
                 .map(|s| {
                     format!(
-                        "{:?}(alloc={},reuse={},purge={})",
-                        s.kind, s.alloc_count, s.reuse_count, s.hide_purge_count
+                        "{} (alloc={}, reuse={}, purge={})",
+                        s.kind.label(),
+                        s.alloc_count,
+                        s.reuse_count,
+                        s.hide_purge_count
                     )
                 })
                 .collect();
             chrome_rows.push(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .text_xs()
@@ -1078,6 +1162,7 @@ impl WorkspaceWindow {
         let draft = match st.break_ui_mode {
             BreakUiMode::WorstCase => WORST_CASE_FEEDBACK.to_owned(),
             BreakUiMode::Empty => String::new(),
+            BreakUiMode::One => "Single-line feedback check.".to_owned(),
             _ => st.d.feedback_draft.clone(),
         };
         let scrubbed = st.d.feedback_scrubbed.clone();
@@ -1141,6 +1226,9 @@ impl WorkspaceWindow {
             ));
             form_rows.push(
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p_3()
                     .child(TextView::markdown("feedback-scrubbed-preview", clean).selectable(true))
                     .into_any_element(),

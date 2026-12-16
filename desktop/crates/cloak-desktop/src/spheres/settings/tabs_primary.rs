@@ -302,6 +302,9 @@ impl WorkspaceWindow {
             host_rows.push(
                 div()
                     .id("settings-last-deeplink")
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .text_xs()
@@ -314,6 +317,9 @@ impl WorkspaceWindow {
             host_rows.push(
                 div()
                     .id("settings-last-notification")
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_3()
                     .py_2()
                     .text_xs()
@@ -530,7 +536,8 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let hosts = effective_remote_hosts(st.break_ui_mode, &prefs.remote_hosts);
+        let break_mode = st.break_ui_mode;
+        let hosts = effective_remote_hosts(break_mode, &prefs.remote_hosts);
         let host_count = hosts.len();
         let name_draft = st.d.host_name_draft.clone();
         let addr_draft = st.d.host_addr_draft.clone();
@@ -562,15 +569,17 @@ impl WorkspaceWindow {
                 .into_any_element()
         } else if host_count > 25 {
             let list_data = Rc::clone(&hosts_rc);
+            let live_removable = break_mode == BreakUiMode::Normal;
             settings_group("settings-group-remote-hosts", cx)
                 .child(
                     uniform_list(
                         "settings-remote-hosts-virtual",
                         host_count,
-                        move |range, _, cx| {
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                             range
                                 .map(|ix| {
                                     let h = &list_data[ix];
+                                    let host_id = h.id.clone();
                                     let models_txt = h
                                         .detected_models
                                         .map(|n| human_plural(n, "model", "models"))
@@ -579,8 +588,9 @@ impl WorkspaceWindow {
                                         .id(("remote-host-vrow", ix))
                                         .w_full()
                                         .min_w_0()
-                                        .h(px(46.))
+                                        .h(px(54.))
                                         .px_3()
+                                        .py_1()
                                         .gap_2()
                                         .items_center()
                                         .justify_between()
@@ -606,13 +616,45 @@ impl WorkspaceWindow {
                                                         )),
                                                 ),
                                         )
-                                        .child(quiet_value(
-                                            format!("{} · {models_txt}", h.protocol.label()),
-                                            cx,
-                                        ))
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(quiet_value(
+                                                    format!(
+                                                        "{} · {models_txt}",
+                                                        h.protocol.label()
+                                                    ),
+                                                    cx,
+                                                ))
+                                                .when(live_removable, |el| {
+                                                    el.child(this.action_btn(
+                                                        format!("host-vremove-{host_id}"),
+                                                        "Remove",
+                                                        BtnStyle::Ghost,
+                                                        false,
+                                                        move |this, _, cx| {
+                                                            let db = this.service.db_path();
+                                                            let id = host_id.clone();
+                                                            SettingsGlobal::mutate_prefs(
+                                                                &this.window_id,
+                                                                &db,
+                                                                cx,
+                                                                |p| {
+                                                                    p.remote_hosts
+                                                                        .retain(|h| h.id != id);
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                        cx,
+                                                    ))
+                                                }),
+                                        )
                                 })
                                 .collect()
-                        },
+                        }),
                     )
                     .h(px(320.)),
                 )

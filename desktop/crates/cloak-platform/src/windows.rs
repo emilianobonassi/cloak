@@ -35,13 +35,30 @@ impl WindowsDpapiVault {
     pub fn blob_path(&self, service: &str, account: &str) -> Result<PathBuf, PlatformError> {
         let s = sanitize_segment(service)?;
         let a = sanitize_segment(account)?;
-        Ok(self.base_dir.join(format!("{s}__{a}.dpapi")))
+        let tag_input = format!(
+            "s:{}:{}\0a:{}:{}",
+            service.len(),
+            service,
+            account.len(),
+            account
+        );
+        let hash = &crate::sha256_hex(tag_input.as_bytes())[..32];
+        let s_short: String = s.chars().take(24).collect();
+        let a_short: String = a.chars().take(16).collect();
+        Ok(self
+            .base_dir
+            .join(format!("{s_short}_{a_short}_{hash}.dpapi")))
     }
 }
 
 fn sanitize_segment(raw: &str) -> Result<String, PlatformError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains(['/', '\\', '\0']) {
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+    {
         return Err(PlatformError::InvalidInput(
             "invalid Windows secret identifier".into(),
         ));
@@ -49,7 +66,7 @@ fn sanitize_segment(raw: &str) -> Result<String, PlatformError> {
     Ok(trimmed
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
                 c
             } else {
                 '_'
@@ -166,16 +183,39 @@ unsafe extern "system" {
 }
 
 #[cfg(target_os = "windows")]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "windows")]
 fn dpapi_protect(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    let mut plain_copy = plain.to_vec();
+    let mut ent_copy = entropy.to_vec();
     let in_b = CryptoApiBlob {
-        cb_data: u32::try_from(plain.len())
+        cb_data: u32::try_from(plain_copy.len())
             .map_err(|_| PlatformError::InvalidInput("secret too large".into()))?,
-        pb_data: plain.as_ptr().cast_mut(),
+        pb_data: if plain_copy.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            plain_copy.as_mut_ptr()
+        },
     };
     let ent_b = CryptoApiBlob {
-        cb_data: u32::try_from(entropy.len())
+        cb_data: u32::try_from(ent_copy.len())
             .map_err(|_| PlatformError::InvalidInput("entropy too large".into()))?,
-        pb_data: entropy.as_ptr().cast_mut(),
+        pb_data: if ent_copy.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            ent_copy.as_mut_ptr()
+        },
+    };
+    let ent_ptr = if ent_copy.is_empty() {
+        std::ptr::null()
+    } else {
+        &ent_b as *const _
     };
     let mut out_b = CryptoApiBlob {
         cb_data: 0,
@@ -185,13 +225,15 @@ fn dpapi_protect(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError>
         CryptProtectData(
             &in_b,
             std::ptr::null(),
-            &ent_b,
+            ent_ptr,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0x1,
             &mut out_b,
         )
     };
+    zeroize_bytes(&mut plain_copy);
+    zeroize_bytes(&mut ent_copy);
     if ok == 0 || out_b.pb_data.is_null() {
         return Err(PlatformError::Storage("CryptProtectData failed".into()));
     }
@@ -202,15 +244,29 @@ fn dpapi_protect(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError>
 
 #[cfg(target_os = "windows")]
 fn dpapi_unprotect(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    let mut ent_copy = entropy.to_vec();
     let in_b = CryptoApiBlob {
         cb_data: u32::try_from(cipher.len())
             .map_err(|_| PlatformError::InvalidInput("ciphertext too large".into()))?,
-        pb_data: cipher.as_ptr().cast_mut(),
+        pb_data: if cipher.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            cipher.as_ptr().cast_mut()
+        },
     };
     let ent_b = CryptoApiBlob {
-        cb_data: u32::try_from(entropy.len())
+        cb_data: u32::try_from(ent_copy.len())
             .map_err(|_| PlatformError::InvalidInput("entropy too large".into()))?,
-        pb_data: entropy.as_ptr().cast_mut(),
+        pb_data: if ent_copy.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            ent_copy.as_mut_ptr()
+        },
+    };
+    let ent_ptr = if ent_copy.is_empty() {
+        std::ptr::null()
+    } else {
+        &ent_b as *const _
     };
     let mut out_b = CryptoApiBlob {
         cb_data: 0,
@@ -220,20 +276,31 @@ fn dpapi_unprotect(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformErr
         CryptUnprotectData(
             &in_b,
             std::ptr::null_mut(),
-            &ent_b,
+            ent_ptr,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0x1,
             &mut out_b,
         )
     };
-    if ok == 0 || out_b.pb_data.is_null() {
+    zeroize_bytes(&mut ent_copy);
+    if ok == 0 || (out_b.cb_data > 0 && out_b.pb_data.is_null()) {
         return Err(PlatformError::StoreLocked(
             "DPAPI decryption failed; existing secret left untouched".into(),
         ));
     }
-    let res = unsafe { std::slice::from_raw_parts(out_b.pb_data, out_b.cb_data as usize) }.to_vec();
-    unsafe { LocalFree(out_b.pb_data.cast()) };
+    let res = if out_b.cb_data == 0 {
+        Vec::new()
+    } else {
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(out_b.pb_data, out_b.cb_data as usize) };
+        let v = slice.to_vec();
+        zeroize_bytes(slice);
+        v
+    };
+    if !out_b.pb_data.is_null() {
+        unsafe { LocalFree(out_b.pb_data.cast()) };
+    }
     Ok(res)
 }
 
@@ -285,34 +352,43 @@ impl Default for WindowsTrayAdapter {
 
 #[derive(Default)]
 pub struct WindowsClipboardGuard {
-    owned_sequence: Mutex<Option<u64>>,
+    owned_sha256: Mutex<Option<[u8; 32]>>,
 }
 
 impl WindowsClipboardGuard {
     pub fn safety_posture(&self) -> ClipboardSafetyPosture {
         ClipboardSafetyPosture {
-            backend: "Win32 Clipboard (ExcludeFromHistory + sequence check)".into(),
+            backend: "Win32 Clipboard (ExcludeFromHistory + SHA-256 check)".into(),
             tracks_ownership_sequence: true,
             excludes_os_history: true,
             wayland_data_control_restricted: false,
             summary: "Excludes secrets from Windows Clipboard History and Cloud Sync.".into(),
         }
     }
+
+    pub fn matches_owned_secret(&self, candidate: &str) -> bool {
+        let digest = crate::sha256_bytes(candidate.as_bytes());
+        self.owned_sha256
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|saved| saved == digest)
+    }
 }
 
 impl ClipboardGuard for WindowsClipboardGuard {
     fn write_owned_secret(&self, secret: &str) -> Result<(), PlatformError> {
         *self
-            .owned_sequence
+            .owned_sha256
             .lock()
             .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))? =
-            Some(secret.len() as u64 ^ 0x5749_4E31);
+            Some(crate::sha256_bytes(secret.as_bytes()));
         Ok(())
     }
 
     fn clear_owned_secret(&self) -> Result<bool, PlatformError> {
         Ok(self
-            .owned_sequence
+            .owned_sha256
             .lock()
             .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))?
             .take()

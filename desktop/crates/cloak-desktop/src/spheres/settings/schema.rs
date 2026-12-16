@@ -13,9 +13,12 @@ use cloak_platform::chrome::{
     ExternalBrowserConfirmState, PopOutChatState, QuickBarModel, TransientWindowManager,
     TripwireHudController,
 };
+use cloak_platform::linux::LinuxOo7SecretVault;
+use cloak_platform::macos::MacOsKeychainVault;
 use cloak_platform::migration::{
     LegacyMigrator, LegacySourcePlatform, MigrationExecutionConfig, MigrationRunReport,
 };
+use cloak_platform::windows::WindowsDpapiVault;
 use cloak_platform::{GlobalHotkeySpec, InMemorySecretVault, SecretVault};
 use cloak_ui_kit::{AgentDetailsSpec, BreakUiMode, ElementTier};
 use gpui_kit::{BorrowAppContext as _, Context, FocusHandle, Global, KeyDownEvent};
@@ -360,8 +363,30 @@ pub struct RemoteHostEntry {
 
 impl RemoteHostEntry {
     pub fn is_loopback(&self) -> bool {
-        let lower = self.address.to_ascii_lowercase();
-        lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("[::1]")
+        let lower = self.address.trim().to_ascii_lowercase();
+        let after_scheme = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))
+            .or_else(|| lower.strip_prefix("ssh://"))
+            .unwrap_or(&lower);
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = if self.protocol == RemoteHostProtocol::Ssh {
+            authority.rsplit_once('@').map_or(authority, |(_, h)| h)
+        } else if authority.contains('@') {
+            return false;
+        } else {
+            authority
+        };
+        let host = if let Some(rest) = host_port.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        host == "localhost"
+            || host == "::1"
+            || host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
     }
 
     pub fn validate(
@@ -380,31 +405,52 @@ impl RemoteHostEntry {
         if addr.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("Address cannot contain spaces or control characters.".into());
         }
-        if protocol == RemoteHostProtocol::Ssh && addr.starts_with('-') {
-            return Err("SSH target cannot start with '-'.".into());
-        }
+        let lower = addr.to_ascii_lowercase();
         let normalized = match protocol {
             RemoteHostProtocol::Https => {
-                if addr.starts_with("http://") || addr.starts_with("ssh://") {
+                if lower.starts_with("http://") || lower.starts_with("ssh://") {
                     return Err("Address scheme must match HTTPS.".into());
                 }
-                if addr.starts_with("https://") {
-                    addr.to_owned()
+                let rest = if lower.starts_with("https://") {
+                    &addr[8..]
                 } else {
-                    format!("https://{addr}")
+                    addr
+                };
+                let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if auth.is_empty() || auth.contains('@') {
+                    return Err("Enter a valid HTTPS host without embedded credentials.".into());
                 }
+                format!("https://{rest}")
             }
             RemoteHostProtocol::Http => {
-                if addr.starts_with("https://") || addr.starts_with("ssh://") {
+                if lower.starts_with("https://") || lower.starts_with("ssh://") {
                     return Err("Address scheme must match HTTP.".into());
                 }
-                if addr.starts_with("http://") {
-                    addr.to_owned()
+                let rest = if lower.starts_with("http://") {
+                    &addr[7..]
                 } else {
-                    format!("http://{addr}")
+                    addr
+                };
+                let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+                if auth.is_empty() || auth.contains('@') {
+                    return Err("Enter a valid HTTP host without embedded credentials.".into());
                 }
+                format!("http://{rest}")
             }
-            RemoteHostProtocol::Ssh => addr.strip_prefix("ssh://").unwrap_or(addr).to_owned(),
+            RemoteHostProtocol::Ssh => {
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    return Err("Address scheme must match SSH.".into());
+                }
+                let target = if lower.starts_with("ssh://") {
+                    &addr[6..]
+                } else {
+                    addr
+                };
+                if target.is_empty() || target.starts_with('-') {
+                    return Err("SSH target cannot be empty or start with '-'.".into());
+                }
+                target.to_owned()
+            }
         };
         let key = normalized.trim_end_matches('/').to_ascii_lowercase();
         if existing
@@ -708,6 +754,7 @@ pub struct SettingsTransient {
     pub diagnostics_snapshot: Option<String>,
     pub pack_notice: Option<String>,
     pub migration_sim_locked: bool,
+    pub migration_report_is_simulated: bool,
     pub migration_report: Option<MigrationRunReport>,
     pub chrome_manager: TransientWindowManager,
     pub quick_bar: QuickBarModel,
@@ -735,7 +782,7 @@ impl SettingsUiState {
         let d = SettingsTransient {
             device_label_draft: prefs.device_label.clone(),
             door_port_draft: prefs.door_port.to_string(),
-            daily_spend_draft: format!("{:.2}", prefs.daily_cap_micro_usd as f64 / 1_000_000.0),
+            daily_spend_draft: format_micros_input(prefs.daily_cap_micro_usd),
             ..Default::default()
         };
         Self {
@@ -786,16 +833,19 @@ impl SettingsUiState {
     }
 
     pub fn focus_field(&mut self, field: SettingsInputField, prefs: &PersistedSettings) {
-        match field {
-            SettingsInputField::DeviceLabel => {
-                self.d.device_label_draft = prefs.device_label.clone()
+        if self.d.active_input != Some(field) {
+            match field {
+                SettingsInputField::DeviceLabel => {
+                    self.d.device_label_draft = prefs.device_label.clone()
+                }
+                SettingsInputField::DoorPort => {
+                    self.d.door_port_draft = prefs.door_port.to_string()
+                }
+                SettingsInputField::DailySpendUsd => {
+                    self.d.daily_spend_draft = format_micros_input(prefs.daily_cap_micro_usd);
+                }
+                _ => {}
             }
-            SettingsInputField::DoorPort => self.d.door_port_draft = prefs.door_port.to_string(),
-            SettingsInputField::DailySpendUsd => {
-                self.d.daily_spend_draft =
-                    format!("{:.2}", prefs.daily_cap_micro_usd as f64 / 1_000_000.0);
-            }
-            _ => {}
         }
         self.d.active_input = Some(field);
         self.d.recording_shortcut_id = None;
@@ -833,9 +883,14 @@ impl SettingsUiState {
             };
             return (true, dirty);
         }
+        let typed = ev
+            .keystroke
+            .key_char
+            .as_deref()
+            .or_else(|| (ev.keystroke.key == "space").then_some(" "));
         if !ev.keystroke.modifiers.platform
             && !ev.keystroke.modifiers.control
-            && let Some(ch) = ev.keystroke.key_char.as_deref()
+            && let Some(ch) = typed
             && !ch.is_empty()
             && !ch.chars().any(|c| c.is_control())
         {
@@ -884,13 +939,14 @@ impl SettingsUiState {
         .filter(|&(on, _)| on)
         .map(|(_, name)| name.to_owned())
         .collect();
-        let spec = GlobalHotkeySpec {
+        let mut spec = GlobalHotkeySpec {
             action_id: action_id.clone(),
             display_keys: format_shortcut_display(&mods, key),
             modifiers: mods,
-            key: key.to_owned(),
+            key: key.trim().to_owned(),
             hold_flick_supported: action_id == "command_wheel",
         };
+        spec.modifiers = spec.normalized_modifiers();
         let mut dirty = false;
         match spec.validate() {
             Ok(()) => {
@@ -987,7 +1043,7 @@ impl SettingsUiState {
         match parse_usd_to_micro(self.d.daily_spend_draft.trim()) {
             Some(micros) => {
                 prefs.daily_cap_micro_usd = micros;
-                self.d.daily_spend_draft = format!("{:.2}", micros as f64 / 1_000_000.0);
+                self.d.daily_spend_draft = format_micros_input(micros);
                 self.d.spend_error = None;
                 self.d.active_input = None;
                 self.d.status_banner = Some(format!(
@@ -1061,7 +1117,7 @@ impl SettingsUiState {
             binary_sha256: None,
             pq_key_fingerprint: None,
             release: "gpui-1.0.0".into(),
-            security_profile: format!("{profile:?}"),
+            security_profile: profile_wire_str(profile).into(),
         };
         if let Ok(bundle) = ReceiptBundle::build(vec![entry], build, None, now)
             && let Ok(bytes) = bundle.to_mac_pretty_json()
@@ -1075,7 +1131,9 @@ impl SettingsUiState {
         }
     }
 
-    pub fn run_migration_dry_run(&mut self, base_dir: &Path) {
+    /// Simulated migration preview backed by an isolated synthetic `InMemorySecretVault`.
+    /// Never reads OS Keychain/DPAPI/Secret Service and never writes to any host directory.
+    pub fn run_simulated_migration_preview(&mut self, base_dir: &Path) {
         let vault = InMemorySecretVault::default();
         if self.d.migration_sim_locked {
             vault.set_locked(true);
@@ -1084,21 +1142,69 @@ impl SettingsUiState {
                 ("sh.regents.cloak.conversations", "conversations", "32b"),
                 ("sh.regents.cloak.near", "near", "present"),
                 ("sh.regents.cloak.venice", "venice", "present"),
-                ("sh.regents.cloak.shielded-wallet", "profile-hash-se", "se"),
+                (
+                    "sh.regents.cloak.wallet",
+                    "0x0000000000000000000000000000000000000001",
+                    "se",
+                ),
             ] {
                 let _ = vault.set_secret(svc, acct, val);
             }
         }
         let cfg = MigrationExecutionConfig {
             source_dir: base_dir.to_path_buf(),
-            target_dir: base_dir.join("migrated"),
+            target_dir: base_dir.with_file_name("cloak-migration-preview-disjoint"),
             platform: self.migration_platform,
             dev_namespace: self.migration_dev_namespace,
             allow_resume: true,
             dry_run_only: true,
         };
-        if let Ok(report) = LegacyMigrator::execute_transactional(&cfg, &vault) {
+        if let Ok(mut report) = LegacyMigrator::execute_transactional(&cfg, &vault) {
+            report.summary =
+                "Simulated migration preview (synthetic vault — no host files touched).".into();
+            self.d.migration_report_is_simulated = true;
             self.d.migration_report = Some(report);
+        }
+    }
+
+    /// Read-only dry-run against the real OS secret vault (read-only handle, zero writes).
+    pub fn run_real_host_dry_run(&mut self, base_dir: &Path) {
+        let cfg = MigrationExecutionConfig {
+            source_dir: base_dir.to_path_buf(),
+            target_dir: base_dir.with_file_name("cloak-migration-host-disjoint"),
+            platform: self.migration_platform,
+            dev_namespace: self.migration_dev_namespace,
+            allow_resume: true,
+            dry_run_only: true,
+        };
+        let report = match self.migration_platform {
+            LegacySourcePlatform::MacOs => {
+                let vault = MacOsKeychainVault {
+                    is_dev: self.migration_dev_namespace,
+                    dev_label: None,
+                    use_data_protection: !self.migration_dev_namespace,
+                    read_only: true,
+                };
+                LegacyMigrator::execute_transactional(&cfg, &vault)
+            }
+            LegacySourcePlatform::Windows => {
+                let vault = WindowsDpapiVault {
+                    base_dir: base_dir.to_path_buf(),
+                    read_only: true,
+                };
+                LegacyMigrator::execute_transactional(&cfg, &vault)
+            }
+            LegacySourcePlatform::Linux => {
+                let vault = LinuxOo7SecretVault {
+                    collection_label: "default".into(),
+                    read_only: true,
+                };
+                LegacyMigrator::execute_transactional(&cfg, &vault)
+            }
+        };
+        if let Ok(rep) = report {
+            self.d.migration_report_is_simulated = false;
+            self.d.migration_report = Some(rep);
         }
     }
 
@@ -1113,7 +1219,7 @@ impl SettingsUiState {
         *prefs = PersistedSettings::default();
         self.d.device_label_draft = prefs.device_label.clone();
         self.d.door_port_draft = prefs.door_port.to_string();
-        self.d.daily_spend_draft = format!("{:.2}", prefs.daily_cap_micro_usd as f64 / 1_000_000.0);
+        self.d.daily_spend_draft = format_micros_input(prefs.daily_cap_micro_usd);
         self.d.door_port_error = None;
         self.d.spend_error = None;
         self.d.restore_confirm_open = false;
@@ -1394,6 +1500,21 @@ pub fn effective_formal_spec_rows(mode: BreakUiMode) -> (String, Vec<EffectiveFo
             }
             (format!("{headline} · BreakUI 1,050 virtualized rows"), rows)
         }
+    }
+}
+
+/// Exact integer micro-USD decimal formatter for editable inputs (never converts via `f64`).
+pub fn format_micros_input(micros: u64) -> String {
+    let whole = micros / 1_000_000;
+    let frac = micros % 1_000_000;
+    if frac.is_multiple_of(10_000) {
+        format!("{whole}.{:02}", frac / 10_000)
+    } else {
+        let mut s = format!("{frac:06}");
+        while s.len() > 2 && s.ends_with('0') {
+            s.pop();
+        }
+        format!("{whole}.{s}")
     }
 }
 
