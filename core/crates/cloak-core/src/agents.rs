@@ -1045,8 +1045,13 @@ mod tests { use super::*;
         AgentAutoWirer::wire_context_mcp("continue", "Continue", mcp_url, &api_key, home, None)
             .unwrap();
         let wired = fs::read_to_string(&cfg_path).unwrap();
+        let expected_prefix = format!(
+            "mcpServers:\n{}\n- name: {}\n  command:",
+            AgentAutoWirer::MCP_MANAGED_START,
+            AgentAutoWirer::CONTEXT_MCP_SERVER_NAME,
+        );
         assert!(
-            wired.contains("mcpServers:\n# >>> cloak-managed:context-mcp >>>\n- name: cloak_context\n  command:"),
+            wired.contains(&expected_prefix),
             "expected 0-indented sequence entry to match sibling '- name: existing', got:\n{wired}"
         );
         assert!(wired.contains("\n- name: existing\n  command: /usr/bin/foo\n"));
