@@ -141,13 +141,27 @@ impl SubtaskDelegationSpec {
                 "Subtask budget cannot exceed parent remaining budget.".into(),
             ));
         }
-        if !parent_allowed_paths.is_empty() {
-            for rel in &self.narrowed_rel_paths {
-                if !parent_allowed_paths.contains(rel) {
-                    return Err(ProtocolError::InvalidDelegation(format!(
-                        "Subtask path '{rel}' widens parent folder grant."
-                    )));
-                }
+        for rel in &self.narrowed_rel_paths {
+            let p = std::path::Path::new(rel);
+            if rel.trim().is_empty()
+                || p.is_absolute()
+                || p.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(ProtocolError::InvalidDelegation(format!(
+                    "Subtask path '{rel}' is invalid or escapes project scope."
+                )));
+            }
+            if !parent_allowed_paths.contains(rel) {
+                return Err(ProtocolError::InvalidDelegation(format!(
+                    "Subtask path '{rel}' widens parent folder grant."
+                )));
             }
         }
         Ok(())
@@ -242,6 +256,11 @@ impl WorkerLaunchContract {
             || !self.disable_host_computer_use
             || self.inherited_provider_creds
             || self.direct_network
+            || !self.memory_only_external_store
+            || self.model_alias.session_alias != WORKER_NEUTRAL_MODEL_ALIAS
+            || self.code_mode.allow_writes
+            || self.code_mode.allow_external_calls
+            || self.max_subtask_depth > MAX_SUBTASK_DELEGATION_DEPTH
         {
             return Err(ProtocolError::UnsafeLaunchContract);
         }
@@ -584,7 +603,8 @@ pub struct WireFrameValidator {
     active_run_id: Option<String>,
     last_host_seq: u64,
     last_worker_seq: u64,
-    seen_correlations: BTreeSet<String>,
+    seen_host_correlations: BTreeSet<String>,
+    seen_worker_correlations: BTreeSet<String>,
     seen_operations: BTreeSet<String>,
 }
 
@@ -595,7 +615,8 @@ impl WireFrameValidator {
             active_run_id: None,
             last_host_seq: 0,
             last_worker_seq: 0,
-            seen_correlations: BTreeSet::new(),
+            seen_host_correlations: BTreeSet::new(),
+            seen_worker_correlations: BTreeSet::new(),
             seen_operations: BTreeSet::new(),
         }
     }
@@ -605,10 +626,19 @@ impl WireFrameValidator {
     }
 
     pub fn validate_host(&mut self, env: &HostWireEnvelope) -> Result<(), ProtocolError> {
+        let requires_run = matches!(
+            env.body,
+            HostWireMessage::StartTurn { .. }
+                | HostWireMessage::Steer { .. }
+                | HostWireMessage::ModelDelta { .. }
+                | HostWireMessage::ModelEnd { .. }
+                | HostWireMessage::ToolResult { .. }
+        );
         self.check_common(FrameHeaderRef {
             version: env.version,
             session_id: &env.session_id,
             run_id: env.run_id.as_deref(),
+            requires_run,
             seq: env.seq,
             correlation_id: &env.correlation_id,
             operation_id: env.operation_id.as_deref(),
@@ -617,10 +647,20 @@ impl WireFrameValidator {
     }
 
     pub fn validate_worker(&mut self, env: &WorkerWireEnvelope) -> Result<(), ProtocolError> {
+        let requires_run = matches!(
+            env.body,
+            WorkerWireMessage::ModelRequest { .. }
+                | WorkerWireMessage::ToolRequest { .. }
+                | WorkerWireMessage::AssistantDelta { .. }
+                | WorkerWireMessage::Activity { .. }
+                | WorkerWireMessage::Usage { .. }
+                | WorkerWireMessage::TurnEnded { .. }
+        );
         self.check_common(FrameHeaderRef {
             version: env.version,
             session_id: &env.session_id,
             run_id: env.run_id.as_deref(),
+            requires_run,
             seq: env.seq,
             correlation_id: &env.correlation_id,
             operation_id: env.operation_id.as_deref(),
@@ -638,7 +678,14 @@ impl WireFrameValidator {
                 got: hdr.session_id.to_owned(),
             });
         }
-        if let Some(expected_run) = self.active_run_id.as_deref()
+        if hdr.requires_run {
+            if self.active_run_id.is_none() || hdr.run_id != self.active_run_id.as_deref() {
+                return Err(ProtocolError::RunMismatch {
+                    expected: self.active_run_id.clone(),
+                    got: hdr.run_id.map(str::to_owned),
+                });
+            }
+        } else if let Some(expected_run) = self.active_run_id.as_deref()
             && let Some(got_run) = hdr.run_id
             && got_run != expected_run
         {
@@ -648,30 +695,52 @@ impl WireFrameValidator {
             });
         }
         let last_seq = if hdr.is_host {
-            &mut self.last_host_seq
+            self.last_host_seq
         } else {
-            &mut self.last_worker_seq
+            self.last_worker_seq
         };
-        if hdr.seq <= *last_seq {
+        if hdr.seq <= last_seq {
             return Err(ProtocolError::NonMonotonicSeq {
-                last: *last_seq,
+                last: last_seq,
                 got: hdr.seq,
             });
         }
-        if !hdr.correlation_id.is_empty()
-            && !self.seen_correlations.insert(hdr.correlation_id.to_owned())
-        {
+        let seen_corrs = if hdr.is_host {
+            &self.seen_host_correlations
+        } else {
+            &self.seen_worker_correlations
+        };
+        if !hdr.correlation_id.is_empty() && seen_corrs.contains(hdr.correlation_id) {
             return Err(ProtocolError::DuplicateCorrelationId(
                 hdr.correlation_id.to_owned(),
             ));
         }
         if let Some(op) = hdr.operation_id
             && !op.is_empty()
-            && !self.seen_operations.insert(op.to_owned())
+            && self.seen_operations.contains(op)
         {
             return Err(ProtocolError::DuplicateOperationId(op.to_owned()));
         }
-        *last_seq = hdr.seq;
+        // Commit validator state atomically only after ALL checks pass!
+        if !hdr.correlation_id.is_empty() {
+            if hdr.is_host {
+                self.seen_host_correlations
+                    .insert(hdr.correlation_id.to_owned());
+            } else {
+                self.seen_worker_correlations
+                    .insert(hdr.correlation_id.to_owned());
+            }
+        }
+        if let Some(op) = hdr.operation_id
+            && !op.is_empty()
+        {
+            self.seen_operations.insert(op.to_owned());
+        }
+        if hdr.is_host {
+            self.last_host_seq = hdr.seq;
+        } else {
+            self.last_worker_seq = hdr.seq;
+        }
         Ok(())
     }
 }
@@ -680,6 +749,7 @@ struct FrameHeaderRef<'a> {
     version: u32,
     session_id: &'a str,
     run_id: Option<&'a str>,
+    requires_run: bool,
     seq: u64,
     correlation_id: &'a str,
     operation_id: Option<&'a str>,
@@ -719,6 +789,11 @@ impl ChunkedDocAssembler {
                 "Single chunk exceeds 256 KiB limit.".into(),
             ));
         }
+        if !self.in_flight.contains_key(doc_id) && self.in_flight.len() >= 16 {
+            return Err(ProtocolError::ChunkIntegrity(
+                "Too many concurrent in-flight chunked documents.".into(),
+            ));
+        }
         let entry = self
             .in_flight
             .entry(doc_id.to_owned())
@@ -729,6 +804,7 @@ impl ChunkedDocAssembler {
                 total_bytes: 0,
             });
         if entry.total_chunks != total_chunks || entry.expected_sha256 != expected_sha256 {
+            self.in_flight.remove(doc_id);
             return Err(ProtocolError::ChunkIntegrity(
                 "Chunk metadata mismatch mid-transfer.".into(),
             ));

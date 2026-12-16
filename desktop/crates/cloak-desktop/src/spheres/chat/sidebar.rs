@@ -188,7 +188,6 @@ pub(crate) fn render_thread_sidebar(
                     let tid_ren = t.id.clone();
                     let tid_fork = t.id.clone();
                     let tid_del = t.id.clone();
-                    let next_draft = t.draft.clone();
                     let prev_id = active_id.to_owned();
                     let is_renaming = renaming_id.as_deref() == Some(t.id.as_str());
                     let title_display = end_truncate(&t.title, 28);
@@ -238,11 +237,20 @@ pub(crate) fn render_thread_sidebar(
                                         .min_w_0()
                                         .label(format!("{pin_mark}{title_display}"))
                                         .on_click(move |_, window, cx| {
+                                            if tid == prev_id {
+                                                return;
+                                            }
                                             let cur_draft = inp.read(cx).value().to_string();
                                             svc.workspace_save_thread_draft(&prev_id, &cur_draft);
                                             let next = svc.workspace_select_thread(&tid);
+                                            let fresh_draft = next
+                                                .threads
+                                                .iter()
+                                                .find(|t| t.id == next.active_thread_id)
+                                                .map(|t| t.draft.clone())
+                                                .unwrap_or_default();
                                             inp.update(cx, |s, cx| {
-                                                s.set_value(next_draft.clone(), window, cx)
+                                                s.set_value(fresh_draft, window, cx)
                                             });
                                             ui_c.update(cx, |u, cx| {
                                                 u.renaming_thread_id = None;
@@ -415,19 +423,39 @@ pub(crate) fn render_thread_sidebar(
                                             .label("Delete")
                                             .on_click(move |_, window, cx| {
                                                 let next = svc_d.workspace_delete_thread(&tid_del);
-                                                let next_draft = next
+                                                if let Some(failed) = next
                                                     .threads
                                                     .iter()
-                                                    .find(|t| t.id == next.active_thread_id)
-                                                    .map(|t| t.draft.clone())
-                                                    .unwrap_or_default();
-                                                inp_d.update(cx, |s, cx| {
-                                                    s.set_value(next_draft, window, cx)
-                                                });
-                                                ui_d.update(cx, |u, _| {
-                                                    u.active_draft_thread_id =
-                                                        next.active_thread_id;
-                                                });
+                                                    .find(|t| t.id == tid_del)
+                                                {
+                                                    let msg = failed
+                                                        .persistence_error
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            "Could not remove encrypted chat file."
+                                                                .into()
+                                                        });
+                                                    ui_d.update(cx, |u, cx| {
+                                                        u.bump_gen_and_toast(format!(
+                                                            "Delete failed: {msg}"
+                                                        ));
+                                                        cx.notify();
+                                                    });
+                                                } else {
+                                                    let next_draft = next
+                                                        .threads
+                                                        .iter()
+                                                        .find(|t| t.id == next.active_thread_id)
+                                                        .map(|t| t.draft.clone())
+                                                        .unwrap_or_default();
+                                                    inp_d.update(cx, |s, cx| {
+                                                        s.set_value(next_draft, window, cx)
+                                                    });
+                                                    ui_d.update(cx, |u, _| {
+                                                        u.active_draft_thread_id =
+                                                            next.active_thread_id;
+                                                    });
+                                                }
                                                 par_d.update(cx, |_, cx| cx.notify());
                                             })
                                     }),

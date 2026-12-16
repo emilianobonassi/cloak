@@ -304,6 +304,8 @@ pub(crate) struct ExecutionGuestController {
     backend: &'static ExecutionBackendDescriptor,
     pack: ExecutionPackManifest,
     active_session_id: Option<String>,
+    active_thread_id: Option<String>,
+    active_command: Option<String>,
     active_candidate_digest: Option<String>,
     active_operation_id: Option<String>,
     active_requested_paths: BTreeSet<String>,
@@ -318,6 +320,8 @@ impl ExecutionGuestController {
             backend: ExecutionBackendDescriptor::current(),
             pack: ExecutionPackManifest::current_uninstalled(),
             active_session_id: None,
+            active_thread_id: None,
+            active_command: None,
             active_candidate_digest: None,
             active_operation_id: None,
             active_requested_paths: BTreeSet::new(),
@@ -356,8 +360,8 @@ impl ExecutionGuestController {
     /// Validates a staged guest relative path (never interpreted as a host path).
     pub(crate) fn validate_guest_rel_path(rel: &str) -> Result<(), String> {
         let p = Path::new(rel);
-        if rel.trim().is_empty() || p.is_absolute() {
-            return Err("Guest path must be non-empty and relative.".into());
+        if rel.trim().is_empty() || p.is_absolute() || rel.chars().any(char::is_control) {
+            return Err("Guest path must be non-empty, printable, and relative.".into());
         }
         for comp in p.components() {
             match comp {
@@ -369,6 +373,7 @@ impl ExecutionGuestController {
                         || lower.ends_with(".key")
                         || lower == "id_rsa"
                         || lower == "id_ed25519"
+                        || lower == ".git"
                     {
                         return Err(format!("Secret path '{rel}' excluded from guest staging."));
                     }
@@ -386,8 +391,10 @@ impl ExecutionGuestController {
     /// verified signed pack is installed. NEVER runs a host shell and NEVER fakes a green pass.
     pub(crate) fn stage_and_launch(
         &mut self,
+        thread_id: &str,
         candidate_digest: &str,
         operation_id: &str,
+        display_command: &str,
         staged_files: &BTreeMap<String, String>,
         argv: Vec<String>,
     ) -> Result<GuestLaunchOutcome, String> {
@@ -430,6 +437,8 @@ impl ExecutionGuestController {
         }
         let session_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..10]);
         self.active_session_id = Some(session_id.clone());
+        self.active_thread_id = Some(thread_id.to_owned());
+        self.active_command = Some(display_command.to_owned());
         self.active_candidate_digest = Some(candidate_digest.to_owned());
         self.active_operation_id = Some(operation_id.to_owned());
         self.active_requested_paths = staged_files.keys().cloned().collect();
@@ -449,6 +458,15 @@ impl ExecutionGuestController {
             files: metas,
             total_bytes,
         });
+        for (rel, body) in staged_files {
+            self.record_frame(&GuestStageFrame::Chunk {
+                session_id: session_id.clone(),
+                rel_path: rel.clone(),
+                offset: 0,
+                data_utf8: body.clone(),
+                chunk_sha256: sha256_hex(body.as_bytes()),
+            });
+        }
         self.record_frame(&GuestStageFrame::StageComplete {
             session_id: session_id.clone(),
             candidate_digest: candidate_digest.to_owned(),
@@ -470,17 +488,22 @@ impl ExecutionGuestController {
     }
 
     /// Records an actual observed `Exit` frame from a live execution-only Linux guest, rejecting
-    /// stale session/digest/operation mismatches and unrequested or oversized collected artifacts.
+    /// stale session/digest/operation/command mismatches and unrequested or oversized artifacts.
+    /// Returns `(owning_thread_id, passed, sanitized_stdout)` so callers never misroute results.
     pub(crate) fn complete_observed_exit(
         &mut self,
         obs: &ObservedGuestExit,
-    ) -> Result<(bool, String), String> {
+    ) -> Result<(String, bool, String), String> {
         if !self.is_pack_ready() {
             return Err("Cannot accept guest exit without a verified installed pack.".into());
         }
+        let Some(owner_thread_id) = self.active_thread_id.clone() else {
+            return Err("No active execution-only guest session.".into());
+        };
         if self.active_session_id.as_deref() != Some(obs.session_id.as_str())
             || self.active_candidate_digest.as_deref() != Some(obs.candidate_digest.as_str())
             || self.active_operation_id.as_deref() != Some(obs.operation_id.as_str())
+            || self.active_command.as_deref() != Some(obs.command.as_str())
         {
             return Err("Stale or mismatched guest exit frame rejected.".into());
         }
@@ -493,7 +516,8 @@ impl ExecutionGuestController {
                     art.rel_path
                 ));
             }
-            collected_total = collected_total.saturating_add(art.byte_len);
+            let effective_len = art.byte_len.max(art.preview_text.len());
+            collected_total = collected_total.saturating_add(effective_len);
             if collected_total > EXECUTION_GUEST_MAX_COLLECT_BYTES {
                 return Err("Collected guest artifacts exceed 4 MiB ceiling.".into());
             }
@@ -521,7 +545,14 @@ impl ExecutionGuestController {
         });
         self.destroy_active_session("completed");
         let passed = obs.exit_code == 0 && !obs.timed_out && obs.signal.is_none();
-        Ok((passed, sanitized))
+        Ok((owner_thread_id, passed, sanitized))
+    }
+
+    /// Destroys the active guest session ONLY if it is owned by `thread_id`.
+    pub(crate) fn destroy_session_for_thread(&mut self, thread_id: &str, reason: &str) {
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            self.destroy_active_session(reason);
+        }
     }
 
     /// Cancels any active guest session, closes its channel, and destroys the disposable layer.
@@ -537,6 +568,8 @@ impl ExecutionGuestController {
                 session_id: sid,
                 wipe_writable_layer: true,
             });
+            self.active_thread_id = None;
+            self.active_command = None;
             self.active_candidate_digest = None;
             self.active_operation_id = None;
             self.active_requested_paths.clear();

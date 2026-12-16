@@ -447,10 +447,17 @@ fn build_posture_summary(
     paranoid: bool,
     narrow_320: bool,
 ) -> (String, PrivacyBadgeTone) {
+    let effective_route = thread
+        .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
+        .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
+        .unwrap_or("local");
     let base = if paranoid {
         ("Paranoid · Offline · RAM only", PrivacyBadgeTone::LocalOnly)
     } else if sess.offline_session_enforced {
         ("Strict Offline", PrivacyBadgeTone::LocalOnly)
+    } else if effective_route == "external_local" {
+        // PRD §7.3.5: Distinguish built-in on-device engine from an external loopback server.
+        ("Loopback server", PrivacyBadgeTone::PrivateCloud)
     } else if let Some(lock) = thread.and_then(|t| t.locked_route.as_ref()) {
         if lock.is_cloud {
             (lock.privacy_label.as_str(), PrivacyBadgeTone::PrivateCloud)
@@ -570,20 +577,27 @@ fn render_center_column(
             thread.and_then(|t| render_route_lock_banner(t, view_ctx, cx)),
             |el, banner| el.child(banner),
         )
-        // Explicit persistence/reload error banner (NEVER hide save errors behind "Encrypted")
+        // Per-thread persistence/delete error banner (NEVER hide save errors behind "Encrypted")
         .when_some(
-            thread
-                .and_then(|t| t.persistence_error.clone())
-                .or_else(|| ws.storage_load_error.clone()),
+            thread.and_then(|t| t.persistence_error.clone()),
             |el, err_msg| {
                 el.child(notice_banner(
                     NoticeTone::ErrorRed,
-                    "Encrypted chat history error — kept in RAM only",
+                    "Encrypted chat history error — check storage permissions",
                     Some(err_msg.into()),
                     cx,
                 ))
             },
         )
+        // Store-level cold-restart load error banner (kept distinct from healthy active threads)
+        .when_some(ws.storage_load_error.clone(), |el, load_err| {
+            el.child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Could not load one or more earlier saved chats from disk",
+                Some(load_err.into()),
+                cx,
+            ))
+        })
         // Isolated Work thread notice + deep-link Return to Work (`Work -> Chat` handoff)
         .when_some(
             thread.filter(|t| t.exclude_personal_context || t.return_destination.is_some()),
@@ -717,20 +731,38 @@ fn render_center_column(
                                             par_ex.update(cx, |_, cx| cx.notify());
                                         }),
                                 )
-                                .child(
+                                .child({
+                                    let ui_loc = ui.clone();
+                                    let inp_loc = view_ctx.chat_input.clone();
+                                    let pending_txt =
+                                        thread.and_then(|t| t.pending_cloud_prompt.clone());
                                     Button::new("chat-cloud-continue-local")
                                         .xsmall()
                                         .ghost()
                                         .label("Continue locally in new chat")
-                                        .on_click(move |_, _, cx| {
-                                            let _ = svc_loc.workspace_start_new_chat_for_route(
+                                        .on_click(move |_, window, cx| {
+                                            let _ =
+                                                svc_loc.workspace_resolve_cloud_disclosure(false, false);
+                                            let next = svc_loc.workspace_start_new_chat_for_route(
                                                 "local",
                                                 "Qwen3 8B (Local)",
-                                                None,
+                                                pending_txt.as_deref(),
                                             );
+                                            let next_draft = next
+                                                .threads
+                                                .iter()
+                                                .find(|t| t.id == next.active_thread_id)
+                                                .map(|t| t.draft.clone())
+                                                .unwrap_or_default();
+                                            inp_loc.update(cx, |s, cx| {
+                                                s.set_value(next_draft, window, cx)
+                                            });
+                                            ui_loc.update(cx, |u, _| {
+                                                u.active_draft_thread_id = next.active_thread_id;
+                                            });
                                             par_loc.update(cx, |_, cx| cx.notify());
-                                        }),
-                                ),
+                                        })
+                                }),
                         ),
                 )
             },
@@ -773,15 +805,7 @@ fn render_center_column(
                 })
                 .when_some(active_patch, |area, patch| {
                     if let Some(t) = thread {
-                        area.child(
-                            div()
-                                .id("chat-review-card-scroll")
-                                .w_full()
-                                .min_w_0()
-                                .max_h(px(360.))
-                                .overflow_y_scroll()
-                                .child(render_review_card(t, patch, grant, view_ctx, cx)),
-                        )
+                        area.child(render_review_card(t, patch, grant, view_ctx, cx))
                     } else {
                         area
                     }
@@ -1255,18 +1279,24 @@ fn render_unified_composer(
                             )
                         }),
                 )
-                .child({
-                    let svc = service.clone();
-                    let par = parent.clone();
-                    Button::new("chat-composer-demo-run")
-                        .xsmall()
-                        .ghost()
-                        .label("Test Stop")
-                        .on_click(move |_, _, cx| {
-                            let _ = svc.workspace_begin_running_activity("Reading event notes");
-                            par.update(cx, |_, cx| cx.notify());
-                        })
-                }),
+                .when(
+                    cfg!(any(debug_assertions, feature = "fixture-pilot")),
+                    |row| {
+                        let svc = service.clone();
+                        let par = parent.clone();
+                        row.child(
+                            Button::new("chat-composer-demo-run")
+                                .xsmall()
+                                .ghost()
+                                .label("Test Stop")
+                                .on_click(move |_, _, cx| {
+                                    let _ =
+                                        svc.workspace_begin_running_activity("Reading event notes");
+                                    par.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                    },
+                ),
         )
         // Optional Folder Grant Input row
         .when(folder_picker_open, |el| {

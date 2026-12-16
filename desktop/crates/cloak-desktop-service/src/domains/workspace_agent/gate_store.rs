@@ -274,7 +274,8 @@ impl HostGateStore {
         Ok((bucket.writer_token.clone(), bucket.epoch))
     }
 
-    /// Switches retention cleanly; turning OFF saving removes any sealed file and wipes disk bytes.
+    /// Switches retention cleanly; turning OFF saving removes any sealed file BEFORE mutating
+    /// retention so a failed unlink never falsely labels on-disk ciphertext as RAM-only.
     pub(crate) fn set_session_retention(
         &mut self,
         session_id: &str,
@@ -285,23 +286,31 @@ impl HostGateStore {
         }
         let _ = self.ensure_session(session_id, retention)?;
         let path = self.sealed_path(session_id);
-        let mut should_flush = false;
-        if let Some(bucket) = self.sessions.get_mut(session_id) {
-            bucket.retention = retention;
-            if retention == GateSessionRetention::UnsavedRamOnly {
-                if path.exists()
-                    && let Err(e) = fs::remove_file(&path)
-                {
+        if retention == GateSessionRetention::UnsavedRamOnly {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
                     let msg = format!("Could not remove encrypted history file: {e}");
-                    bucket.last_error = Some(msg.clone());
+                    if let Some(bucket) = self.sessions.get_mut(session_id) {
+                        bucket.last_error = Some(msg.clone());
+                    }
                     return Err(GateStoreError::Storage(msg));
                 }
+            }
+            if let Some(bucket) = self.sessions.get_mut(session_id) {
+                bucket.retention = GateSessionRetention::UnsavedRamOnly;
                 bucket.disk_bytes = 0;
                 bucket.last_error = None;
-            } else {
-                should_flush = !bucket.records.is_empty();
             }
+            return Ok(());
         }
+        let should_flush = if let Some(bucket) = self.sessions.get_mut(session_id) {
+            bucket.retention = GateSessionRetention::SavedEncrypted;
+            !bucket.records.is_empty()
+        } else {
+            false
+        };
         if should_flush {
             self.flush_encrypted_session(session_id)?;
         }
@@ -379,13 +388,14 @@ impl HostGateStore {
         Ok((next_seq, next_epoch))
     }
 
-    /// Convenience host helper for appending a turn/event with automatic writer token & live epoch.
-    pub(crate) fn append_host_event(
+    /// Appends one host event carrying content-addressed shared blob references for refcounting.
+    pub(crate) fn append_host_event_with_blobs(
         &mut self,
         session_id: &str,
         saved: bool,
         kind: GateRecordKind,
         payload_json: String,
+        blob_refs: Vec<String>,
     ) -> Result<(u64, u64), GateStoreError> {
         let retention = if saved {
             GateSessionRetention::SavedEncrypted
@@ -393,12 +403,36 @@ impl HostGateStore {
             GateSessionRetention::UnsavedRamOnly
         };
         let (token, epoch) = self.ensure_session(session_id, retention)?;
-        self.append_record(session_id, &token, epoch, kind, payload_json, Vec::new())
+        // Never allow an unsaved call to silently spill to disk if bucket retention diverged.
+        if !saved
+            && let Some(bucket) = self.sessions.get_mut(session_id)
+            && bucket.retention == GateSessionRetention::SavedEncrypted
+        {
+            bucket.retention = GateSessionRetention::UnsavedRamOnly;
+        }
+        self.append_record(session_id, &token, epoch, kind, payload_json, blob_refs)
     }
 
-    /// Tombstones a deleted session: wipes records, templates, indexes, disk ciphertext,
-    /// decrements shared blob refcounts, and rejects all late events for this session ID.
-    pub(crate) fn tombstone_delete_session(&mut self, session_id: &str) {
+    /// Tombstones a deleted session ONLY after disk removal succeeds (treating `NotFound` as
+    /// already deleted). On any other I/O error, retains the session bucket with `last_error`
+    /// set and returns `Err` so the caller keeps the thread visible for retry instead of
+    /// silently dropping it and resurrecting on restart.
+    pub(crate) fn tombstone_delete_session(
+        &mut self,
+        session_id: &str,
+    ) -> Result<(), GateStoreError> {
+        let path = self.sealed_path(session_id);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let msg = format!("Could not delete encrypted chat file: {e}");
+                if let Some(bucket) = self.sessions.get_mut(session_id) {
+                    bucket.last_error = Some(msg.clone());
+                }
+                return Err(GateStoreError::Storage(msg));
+            }
+        }
         self.tombstoned_sessions.insert(session_id.to_owned());
         if let Some(removed) = self.sessions.remove(session_id) {
             for rec in removed.records {
@@ -412,10 +446,7 @@ impl HostGateStore {
                 }
             }
         }
-        let path = self.sealed_path(session_id);
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
+        Ok(())
     }
 
     pub(crate) fn is_tombstoned(&self, session_id: &str) -> bool {
@@ -427,10 +458,9 @@ impl HostGateStore {
         if let Some(b) = self.sessions.get(session_id) {
             let near_ram = b.retention == GateSessionRetention::UnsavedRamOnly
                 && b.ram_bytes >= (MAX_UNSAVED_SESSION_RAM_BYTES * 8 / 10);
-            let last_error = b
-                .last_error
-                .clone()
-                .or_else(|| self.load_errors.first().cloned());
+            // Report ONLY this session's own persistence error; store-level startup load errors
+            // are surfaced separately via `storage_load_error` without poisoning healthy chats!
+            let last_error = b.last_error.clone();
             let backing_label = if last_error.is_some() {
                 "Save error · kept in RAM only".into()
             } else {
@@ -457,16 +487,10 @@ impl HostGateStore {
             } else {
                 GateSessionRetention::UnsavedRamOnly
             };
-            let last_error = self.load_errors.first().cloned();
-            let backing_label = if last_error.is_some() {
-                "Save error · kept in RAM only".into()
-            } else {
-                self.backing_label(ret)
-            };
             GateStoreStatus {
                 session_id: session_id.to_owned(),
                 retention: ret,
-                backing_label,
+                backing_label: self.backing_label(ret),
                 record_count: 0,
                 last_seq: 0,
                 epoch: 0,
@@ -476,7 +500,7 @@ impl HostGateStore {
                 tombstoned,
                 writer_locked: false,
                 near_ram_limit: false,
-                last_error,
+                last_error: None,
             }
         }
     }
@@ -511,6 +535,9 @@ impl HostGateStore {
             records: bucket.records.clone(),
         };
         let safe_id = Self::sanitize_session_id(session_id);
+        if safe_id.is_empty() {
+            return Err(GateStoreError::Storage("Invalid empty session ID.".into()));
+        }
         let aad = Self::session_aad(&safe_id);
         let path = self.sealed_path(session_id);
         let write_result = fs::create_dir_all(&self.root_dir)

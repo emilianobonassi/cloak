@@ -266,13 +266,21 @@ pub(crate) fn render_route_lock_banner(
                                         &next_model,
                                         Some(&excerpt),
                                     );
-                                    c_inp.update(cx, |inp, cx| {
-                                        inp.set_value(excerpt.clone(), window, cx);
-                                    });
-                                    e_inp.update(cx, |inp, cx| inp.set_value("", window, cx));
-                                    ui_c.update(cx, |u, _| {
-                                        u.active_draft_thread_id = next.active_thread_id;
-                                    });
+                                    if next.active_thread_id != prev_id {
+                                        let fresh_draft = next
+                                            .threads
+                                            .iter()
+                                            .find(|t| t.id == next.active_thread_id)
+                                            .map(|t| t.draft.clone())
+                                            .unwrap_or_default();
+                                        c_inp.update(cx, |inp, cx| {
+                                            inp.set_value(fresh_draft, window, cx);
+                                        });
+                                        e_inp.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                        ui_c.update(cx, |u, _| {
+                                            u.active_draft_thread_id = next.active_thread_id;
+                                        });
+                                    }
                                     par.update(cx, |_, cx| cx.notify());
                                 }),
                         ),

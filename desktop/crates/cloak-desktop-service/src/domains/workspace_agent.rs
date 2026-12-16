@@ -666,6 +666,16 @@ impl WorkspaceAgentState {
         kind: GateRecordKind,
         payload_json: String,
     ) {
+        self.record_gate_event_with_blobs(thread_id, kind, payload_json, Vec::new());
+    }
+
+    pub(crate) fn record_gate_event_with_blobs(
+        &mut self,
+        thread_id: &str,
+        kind: GateRecordKind,
+        payload_json: String,
+        blob_refs: Vec<String>,
+    ) {
         let Some(saved) = self
             .threads
             .iter()
@@ -674,10 +684,15 @@ impl WorkspaceAgentState {
         else {
             return;
         };
-        match self
-            .gate_store
-            .append_host_event(thread_id, saved, kind, payload_json)
-        {
+        // Paranoid Mode enforces strictly zero disk writes across ALL threads while active.
+        let effective_saved = saved && !self.paranoid_mode;
+        match self.gate_store.append_host_event_with_blobs(
+            thread_id,
+            effective_saved,
+            kind,
+            payload_json,
+            blob_refs,
+        ) {
             Ok((seq, epoch)) => {
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.gate_store_seq = seq;
@@ -815,12 +830,13 @@ impl WorkspaceAgentState {
             self.paranoid_mode = false;
         }
         for thread in &mut self.threads {
-            let is_cloud_locked = thread
+            let effective_route_id = thread
                 .locked_route
                 .as_ref()
-                .map(|r| r.is_cloud)
-                .unwrap_or_else(|| route_by_id(&thread.selected_route_id).is_cloud);
-            if hard_lock || (cloud_forbidden && is_cloud_locked) {
+                .map(|r| r.route_id.as_str())
+                .unwrap_or(thread.selected_route_id.as_str());
+            let route_disallowed = !route_by_id(effective_route_id).is_allowed(profile, offline);
+            if hard_lock || route_disallowed {
                 thread.active_run_generation = thread.active_run_generation.saturating_add(1);
                 thread.pending_cloud_prompt = None;
                 thread.cloud_inspector = None;
@@ -977,11 +993,14 @@ fn is_supported_attachment(filename: &str) -> (bool, Option<String>) {
     }
 }
 
-/// Validates a relative path strictly stays inside `root` and refuses secret/env/escape paths.
+/// Validates a relative path strictly stays inside `root` and refuses secret/env/escape paths,
+/// including dangling symlinks and intermediate symlink directories.
 pub fn validate_scoped_rel_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
-    if rel.trim().is_empty() || p.is_absolute() {
-        return Err("Absolute or empty paths are refused outside the granted folder.".into());
+    if rel.trim().is_empty() || p.is_absolute() || rel.chars().any(char::is_control) {
+        return Err(
+            "Absolute, control, or empty paths are refused outside the granted folder.".into(),
+        );
     }
     for comp in p.components() {
         match comp {
@@ -1006,20 +1025,36 @@ pub fn validate_scoped_rel_path(root: &Path, rel: &str) -> Result<PathBuf, Strin
             }
         }
     }
-    let joined = root.join(p);
     let canon_root = fs::canonicalize(root).map_err(|e| format!("Root unreadable: {e}"))?;
-    if joined.exists() {
-        let meta = fs::symlink_metadata(&joined).map_err(|e| format!("Metadata error: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("Symlink '{rel}' is refused inside scoped folder."));
+    let mut cur = canon_root.clone();
+    let mut deepest_existing = canon_root.clone();
+    for comp in p.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("Symlink '{rel}' is refused inside scoped folder."));
+                    }
+                    let canon =
+                        fs::canonicalize(&cur).map_err(|e| format!("Target unreadable: {e}"))?;
+                    if !canon.starts_with(&canon_root) {
+                        return Err(format!("Symlink escape '{rel}' is refused."));
+                    }
+                    deepest_existing = canon;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Metadata error: {e}")),
+            }
         }
-        let canon = fs::canonicalize(&joined).map_err(|e| format!("Target unreadable: {e}"))?;
-        if !canon.starts_with(&canon_root) {
-            return Err(format!("Symlink escape '{rel}' is refused."));
-        }
-        Ok(canon)
-    } else {
-        Ok(joined)
+    }
+    if !deepest_existing.starts_with(&canon_root) {
+        return Err(format!("Path escape '{rel}' is refused."));
+    }
+    match fs::symlink_metadata(&cur) {
+        Ok(_) => fs::canonicalize(&cur).map_err(|e| format!("Target unreadable: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(cur),
+        Err(e) => Err(format!("Metadata error: {e}")),
     }
 }
 
@@ -1031,11 +1066,17 @@ pub fn build_unified_diff(rel_path: &str, original: &str, proposed: &str) -> Str
     out.push_str(&format!("diff --git a/{rel_path} b/{rel_path}\n"));
     out.push_str(&format!("--- a/{rel_path}\n"));
     out.push_str(&format!("+++ b/{rel_path}\n"));
-    out.push_str(&format!(
-        "@@ -1,{} +1,{} @@\n",
-        old_lines.len().max(1),
-        new_lines.len().max(1)
-    ));
+    let old_hdr = if old_lines.is_empty() {
+        "0,0".to_owned()
+    } else {
+        format!("1,{}", old_lines.len())
+    };
+    let new_hdr = if new_lines.is_empty() {
+        "0,0".to_owned()
+    } else {
+        format!("1,{}", new_lines.len())
+    };
+    out.push_str(&format!("@@ -{old_hdr} +{new_hdr} @@\n"));
     let max_len = old_lines.len().max(new_lines.len());
     for i in 0..max_len {
         match (old_lines.get(i), new_lines.get(i)) {
@@ -1274,7 +1315,12 @@ fn stage_juniper_or_project_edits(
 impl DesktopService {
     pub fn workspace_agent_snapshot(&self) -> WorkspaceAgentSnapshot {
         let g = self.inner.lock().expect("service lock");
-        g.workspace_agent.snapshot(g.meta.policy_epoch)
+        let mut snap = g.workspace_agent.snapshot(g.meta.policy_epoch);
+        let profile = wire_to_profile(&g.meta.security_profile);
+        snap.paranoid_mode = snap.paranoid_mode
+            && g.meta.offline_session_enforced
+            && profile == SecurityProfile::LocalOnly;
+        snap
     }
 
     pub fn workspace_new_thread(
@@ -1437,6 +1483,7 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         let trimmed = new_title.trim();
         let mut updated_title: Option<PersistedTitleEvent> = None;
+        let mut persist_full_meta = false;
         if !trimmed.is_empty()
             && let Some(t) = g
                 .workspace_agent
@@ -1446,12 +1493,19 @@ impl DesktopService {
         {
             t.title = trimmed.chars().take(120).collect();
             t.updated_at = short_now();
+            persist_full_meta = t.gate_store_seq == 0
+                && (t.exclude_personal_context
+                    || t.return_destination.is_some()
+                    || t.locked_route.is_some()
+                    || t.pinned);
             updated_title = Some(PersistedTitleEvent {
                 title: t.title.clone(),
                 updated_at: t.updated_at.clone(),
             });
         }
-        if let Some(ev) = updated_title
+        if persist_full_meta {
+            g.workspace_agent.persist_thread_meta(thread_id);
+        } else if let Some(ev) = updated_title
             && let Ok(title_json) = serde_json::to_string(&ev)
         {
             g.workspace_agent
@@ -1571,8 +1625,10 @@ impl DesktopService {
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
-    /// Deletes a conversation: stops active runs, destroys guest layer, tombstones `GateStore`
-    /// (rejecting late events), clears drafts/indexes, and preserves committed files & spend ledger.
+    /// Deletes a conversation: stops active runs & owned guest immediately, then removes sealed
+    /// ciphertext from disk BEFORE dropping the thread from memory. If disk removal fails,
+    /// surfaces the error clearly and keeps the thread (including `draft` and `staged_patch` /
+    /// `undo_records`) intact for retry (preventing silent resurrection on restart).
     pub fn workspace_delete_thread(&self, thread_id: &str) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         if let Some(t) = g
@@ -1582,20 +1638,57 @@ impl DesktopService {
             .find(|t| t.id == thread_id)
         {
             t.active_run_generation = t.active_run_generation.saturating_add(1);
-            t.thread_generation = t.thread_generation.saturating_add(1);
             t.run_state = AgentRunState::Stopped;
-            t.staged_patch = None;
-            t.draft.clear();
             t.queued_followup = None;
             t.pending_cloud_prompt = None;
             t.cloud_inspector = None;
+            for m in &mut t.messages {
+                m.streaming = false;
+            }
+            if let Some(patch) = t.staged_patch.as_mut()
+                && matches!(
+                    patch.guest_check,
+                    GuestCheckState::Running { .. } | GuestCheckState::AwaitingApproval { .. }
+                )
+            {
+                patch.guest_check = GuestCheckState::Cancelled;
+            }
         }
         g.workspace_agent
             .execution_guest
-            .destroy_active_session("thread_deleted");
-        g.workspace_agent
+            .destroy_session_for_thread(thread_id, "thread_deleted");
+        if let Err(err) = g
+            .workspace_agent
             .gate_store
-            .tombstone_delete_session(thread_id);
+            .tombstone_delete_session(thread_id)
+        {
+            let msg = err.to_string();
+            if let Some(t) = g
+                .workspace_agent
+                .threads
+                .iter_mut()
+                .find(|t| t.id == thread_id)
+            {
+                t.persistence_error = Some(msg.clone());
+                t.tool_chronology.push(ToolChronologyItem {
+                    timestamp: short_now(),
+                    kind: "storage_error".into(),
+                    detail: format!("Delete failed (file still on disk — retry Delete): {msg}"),
+                });
+                t.updated_at = short_now();
+            }
+            return g.workspace_agent.snapshot(g.meta.policy_epoch);
+        }
+        if let Some(t) = g
+            .workspace_agent
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id)
+        {
+            t.thread_generation = t.thread_generation.saturating_add(1);
+            t.staged_patch = None;
+            t.draft.clear();
+        }
         g.workspace_agent
             .deleted_thread_ids
             .insert(thread_id.to_owned());
@@ -1638,12 +1731,11 @@ impl DesktopService {
     }
 
     fn apply_thread_saved_locked(ws: &mut WorkspaceAgentState, thread_id: &str, saved: bool) {
-        let mut has_content = false;
-        if let Some(t) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
-            t.saved = saved;
-            t.updated_at = short_now();
-            has_content = !t.messages.is_empty() || t.title != "New conversation";
-        }
+        let has_content = ws
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| !t.messages.is_empty() || t.title != "New conversation");
         let ret = if saved {
             GateSessionRetention::SavedEncrypted
         } else {
@@ -1651,21 +1743,30 @@ impl DesktopService {
         };
         match ws.gate_store.set_session_retention(thread_id, ret) {
             Ok(()) => {
+                if let Some(t) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.saved = saved;
+                    t.updated_at = short_now();
+                    t.persistence_error = None;
+                }
                 if saved && has_content {
                     ws.persist_thread_snapshot(thread_id);
-                } else if let Some(t) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
-                    t.persistence_error = None;
                 }
             }
             Err(err) => {
                 let msg = err.to_string();
                 if let Some(t) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
+                    // Only flip `saved` on enable failure (so user sees Save error on a chat they
+                    // asked to save); NEVER flip `saved = false` when turning OFF failed to unlink!
+                    if saved {
+                        t.saved = true;
+                    }
                     t.persistence_error = Some(msg.clone());
                     t.tool_chronology.push(ToolChronologyItem {
                         timestamp: short_now(),
                         kind: "storage_error".into(),
                         detail: format!("History retention update failed: {msg}"),
                     });
+                    t.updated_at = short_now();
                 }
             }
         }
@@ -1687,31 +1788,32 @@ impl DesktopService {
             g.workspace_agent.paranoid_mode = true;
             g.workspace_agent.save_history_enabled = false;
             let active_id = g.workspace_agent.active_thread_id.clone();
+            let retention_res = g
+                .workspace_agent
+                .gate_store
+                .set_session_retention(&active_id, GateSessionRetention::UnsavedRamOnly);
             if let Some(t) = g.workspace_agent.active_thread_mut() {
-                t.saved = false;
                 t.pending_cloud_prompt = None;
                 t.cloud_inspector = None;
                 if t.locked_route.is_none() {
                     t.selected_route_id = "local".into();
                     t.selected_model = "Qwen3 8B (Local)".into();
                 }
+                match retention_res {
+                    Ok(()) => {
+                        t.saved = false;
+                        t.persistence_error = None;
+                    }
+                    Err(err) => {
+                        t.persistence_error = Some(err.to_string());
+                    }
+                }
                 t.tool_chronology.push(ToolChronologyItem {
                     timestamp: short_now(),
                     kind: "paranoid".into(),
-                    detail: "1-Click Paranoid Mode ON: Local only, Strict Offline, RAM-only chat (0 disk spill)."
+                    detail: "1-Click Paranoid Mode ON: Local only, Strict Offline, zero new disk writes."
                         .into(),
                 });
-            }
-            if let Err(err) = g
-                .workspace_agent
-                .gate_store
-                .set_session_retention(&active_id, GateSessionRetention::UnsavedRamOnly)
-            {
-                if let Some(t) = g.workspace_agent.active_thread_mut() {
-                    t.persistence_error = Some(err.to_string());
-                }
-            } else if let Some(t) = g.workspace_agent.active_thread_mut() {
-                t.persistence_error = None;
             }
             g.workspace_agent.snapshot(g.meta.policy_epoch)
         } else {
@@ -1769,10 +1871,11 @@ impl DesktopService {
             }
             t.updated_at = short_now();
         }
+        let active_id = g.workspace_agent.active_thread_id.clone();
         if mode == ChatMode::Ask {
             g.workspace_agent
                 .execution_guest
-                .destroy_active_session("switched_to_ask");
+                .destroy_session_for_thread(&active_id, "switched_to_ask");
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -1910,10 +2013,11 @@ impl DesktopService {
                 });
                 t.updated_at = short_now();
             }
-            g.workspace_agent.record_gate_event(
+            g.workspace_agent.record_gate_event_with_blobs(
                 &active_id,
                 GateRecordKind::Attachment,
                 serde_json::json!({ "filename": trimmed, "blob_ref": blob_ref }).to_string(),
+                vec![blob_ref],
             );
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
@@ -2083,11 +2187,10 @@ impl DesktopService {
             grant.revoked = true;
             grant.generation = grant.generation.saturating_add(1);
         }
-        g.workspace_agent
-            .execution_guest
-            .destroy_active_session("grant_revoked");
+        let mut affected_tids = Vec::new();
         for t in &mut g.workspace_agent.threads {
             if t.project_grant_id.as_deref() == Some(grant_id) {
+                affected_tids.push(t.id.clone());
                 t.active_run_generation = t.active_run_generation.saturating_add(1);
                 t.run_state = AgentRunState::Stopped;
                 t.staged_patch = None;
@@ -2100,6 +2203,11 @@ impl DesktopService {
                         .into(),
                 });
             }
+        }
+        for tid in affected_tids {
+            g.workspace_agent
+                .execution_guest
+                .destroy_session_for_thread(&tid, "grant_revoked");
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -2187,13 +2295,11 @@ impl DesktopService {
     ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
         let (pending_prompt, active_id) = {
             let mut g = self.inner.lock().expect("service lock");
+            let policy_epoch = g.meta.policy_epoch;
             let active_id = g.workspace_agent.active_thread_id.clone();
-            let prompt = g
-                .workspace_agent
-                .active_thread_mut()
-                .and_then(|t| t.pending_cloud_prompt.take());
             if !approve {
                 if let Some(t) = g.workspace_agent.active_thread_mut() {
+                    t.pending_cloud_prompt = None;
                     t.cloud_inspector = None;
                     if exclude_folder {
                         t.project_grant_id = None;
@@ -2211,8 +2317,40 @@ impl DesktopService {
                         },
                     });
                 }
-                return Ok(g.workspace_agent.snapshot(g.meta.policy_epoch));
+                return Ok(g.workspace_agent.snapshot(policy_epoch));
             }
+            // Revalidate `ApprovalBindingV3` epoch & active grant before approving dispatch!
+            let binding_ok = g.workspace_agent.active_thread().is_some_and(|t| {
+                let epoch_ok = t
+                    .cloud_inspector
+                    .as_ref()
+                    .and_then(|c| c.approval_binding.as_ref())
+                    .is_some_and(|b| b.policy_epoch == policy_epoch);
+                let grant_ok = t
+                    .project_grant_id
+                    .as_deref()
+                    .and_then(|gid| g.workspace_agent.grants.get(gid))
+                    .is_some_and(|gr| !gr.revoked);
+                epoch_ok && grant_ok
+            });
+            if !binding_ok {
+                if let Some(t) = g.workspace_agent.active_thread_mut() {
+                    t.pending_cloud_prompt = None;
+                    t.cloud_inspector = None;
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: concat!(
+                            "Security policy or folder access changed since cloud disclosure ",
+                            "opened. Nothing was sent — submit again to review."
+                        )
+                        .into(),
+                    };
+                }
+                return Ok(g.workspace_agent.snapshot(policy_epoch));
+            }
+            let prompt = g
+                .workspace_agent
+                .active_thread_mut()
+                .and_then(|t| t.pending_cloud_prompt.take());
             (prompt, active_id)
         };
         if let Some(prompt) = pending_prompt {
@@ -2843,9 +2981,10 @@ impl DesktopService {
 
     pub fn workspace_stop_active_run(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
+        let active_id = g.workspace_agent.active_thread_id.clone();
         g.workspace_agent
             .execution_guest
-            .destroy_active_session("user_stop");
+            .destroy_session_for_thread(&active_id, "user_stop");
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             t.active_run_generation = t.active_run_generation.saturating_add(1);
             t.run_state = AgentRunState::Stopped;
@@ -2876,31 +3015,80 @@ impl DesktopService {
     }
 
     /// Toggles selection of one staged file and invalidates any prior guest check or approval!
+    /// Re-binds `ApprovalBindingV3` for the new `candidate_digest` ONLY when the prior binding
+    /// was still live at the current policy epoch and grant generation.
     pub fn workspace_toggle_staged_file(&self, rel_path: &str) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
-        if let Some(t) = g.workspace_agent.active_thread_mut()
+        let policy_epoch = g.meta.policy_epoch;
+        let policy_snap = build_policy_snapshot(&g.meta).ok();
+        let active_id = g.workspace_agent.active_thread_id.clone();
+        let grant_opt = g
+            .workspace_agent
+            .threads
+            .iter()
+            .find(|t| t.id == active_id)
+            .and_then(|t| t.staged_patch.as_ref())
+            .and_then(|p| g.workspace_agent.grants.get(&p.grant_id).cloned());
+        if let Some(t) = g
+            .workspace_agent
+            .threads
+            .iter_mut()
+            .find(|t| t.id == active_id)
             && let Some(patch) = t.staged_patch.as_mut()
         {
+            let had_valid_binding = patch
+                .approval_binding
+                .as_ref()
+                .is_some_and(|b| b.policy_epoch == policy_epoch);
             for edit in &mut patch.edits {
                 if edit.rel_path == rel_path && edit.status == StagedFileStatus::Pending {
                     edit.selected = !edit.selected;
                 }
             }
             patch.recompute_digest();
+            if had_valid_binding
+                && let (Some(grant), Some(ps)) = (grant_opt.as_ref(), policy_snap.as_ref())
+                && !grant.revoked
+                && grant.generation == patch.grant_generation
+            {
+                patch.approval_binding = Some(build_workspace_approval_binding(
+                    "cloak_project_apply_changes",
+                    &grant.root_path.display().to_string(),
+                    &patch.candidate_digest,
+                    0,
+                    ps,
+                ));
+            }
         }
-        g.workspace_agent.snapshot(g.meta.policy_epoch)
+        g.workspace_agent.snapshot(policy_epoch)
     }
 
     /// Requests approval to run isolated Linux checks against the exact candidate digest.
     pub fn workspace_request_guest_check(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
+        let policy_epoch = g.meta.policy_epoch;
         let backend_label = g
             .workspace_agent
             .execution_guest
             .backend()
             .display_name
             .to_owned();
-        if let Some(t) = g.workspace_agent.active_thread_mut()
+        let active_id = g.workspace_agent.active_thread_id.clone();
+        let grant_valid = g
+            .workspace_agent
+            .threads
+            .iter()
+            .find(|t| t.id == active_id)
+            .and_then(|t| t.staged_patch.as_ref())
+            .and_then(|p| g.workspace_agent.grants.get(&p.grant_id))
+            .is_some_and(|gr| !gr.revoked);
+        if let Some(t) = g
+            .workspace_agent
+            .threads
+            .iter_mut()
+            .find(|t| t.id == active_id)
+            && t.mode == ChatMode::Agent
+            && grant_valid
             && let Some(patch) = t.staged_patch.as_mut()
         {
             let files_copied = patch
@@ -2909,6 +3097,9 @@ impl DesktopService {
                 .filter(|e| e.selected)
                 .map(|e| e.rel_path.clone())
                 .collect::<Vec<_>>();
+            if files_copied.is_empty() {
+                return g.workspace_agent.snapshot(policy_epoch);
+            }
             patch.guest_check = GuestCheckState::AwaitingApproval {
                 command: "sh check.sh".into(),
                 files_copied,
@@ -2919,7 +3110,7 @@ impl DesktopService {
                 reason: "Approve isolated Linux check before execution.".into(),
             };
         }
-        g.workspace_agent.snapshot(g.meta.policy_epoch)
+        g.workspace_agent.snapshot(policy_epoch)
     }
 
     /// Launches the approved isolated Linux guest check strictly through `ExecutionGuestController`.
@@ -2934,11 +3125,11 @@ impl DesktopService {
         let policy_epoch = g.meta.policy_epoch;
         let active_id = g.workspace_agent.active_thread_id.clone();
 
-        let Some((approved_cmd, approved_digest, current_digest, staged_files)) = g
+        let Some((approved_cmd, approved_digest, current_digest, mut staged_files, grant_opt)) = g
             .workspace_agent
             .threads
             .iter()
-            .find(|t| t.id == active_id)
+            .find(|t| t.id == active_id && t.mode == ChatMode::Agent)
             .and_then(|t| t.staged_patch.as_ref())
             .and_then(|patch| match &patch.guest_check {
                 GuestCheckState::AwaitingApproval {
@@ -2952,11 +3143,13 @@ impl DesktopService {
                             map.insert(e.rel_path.clone(), e.proposed_text.clone());
                         }
                     }
+                    let grant = g.workspace_agent.grants.get(&patch.grant_id).cloned();
                     Some((
                         command.clone(),
                         candidate_digest.clone(),
                         patch.candidate_digest.clone(),
                         map,
+                        grant,
                     ))
                 }
                 _ => None,
@@ -2964,6 +3157,18 @@ impl DesktopService {
         else {
             return g.workspace_agent.snapshot(policy_epoch);
         };
+
+        if grant_opt.as_ref().is_none_or(|gr| gr.revoked) {
+            return g.workspace_agent.snapshot(policy_epoch);
+        }
+        // Include read-only `check.sh` inside staged snapshot if present in the granted folder.
+        if !staged_files.contains_key("check.sh")
+            && let Some(gr) = grant_opt.as_ref()
+            && let Ok(check_path) = validate_scoped_rel_path(&gr.root_path, "check.sh")
+            && let Ok(check_src) = fs::read_to_string(&check_path)
+        {
+            staged_files.insert("check.sh".into(), check_src);
+        }
 
         // Reject stale approval if patch selection changed after approval prompt opened!
         if approved_digest != current_digest {
@@ -2986,8 +3191,10 @@ impl DesktopService {
         let op_id = format!("op-guest-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let argv = vec!["/bin/sh".into(), "check.sh".into()];
         let outcome = g.workspace_agent.execution_guest.stage_and_launch(
+            &active_id,
             &current_digest,
             &op_id,
+            &approved_cmd,
             &staged_files,
             argv,
         );
@@ -3052,7 +3259,8 @@ impl DesktopService {
         g.workspace_agent.snapshot(policy_epoch)
     }
 
-    /// Exclusively records an observed exit frame from a live execution-only Linux guest.
+    /// Exclusively records an observed exit frame from a live execution-only Linux guest,
+    /// routing strictly to the exact owning thread that launched the session.
     /// This is the ONLY transition permitted to produce `GuestCheckState::Passed`.
     pub fn workspace_record_observed_guest_exit(
         &self,
@@ -3060,8 +3268,7 @@ impl DesktopService {
     ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
         let policy_epoch = g.meta.policy_epoch;
-        let active_id = g.workspace_agent.active_thread_id.clone();
-        let (passed, stdout) = g
+        let (owner_thread_id, passed, stdout) = g
             .workspace_agent
             .execution_guest
             .complete_observed_exit(&obs)
@@ -3071,7 +3278,7 @@ impl DesktopService {
             .workspace_agent
             .threads
             .iter_mut()
-            .find(|t| t.id == active_id)
+            .find(|t| t.id == owner_thread_id)
             && let Some(patch) = t.staged_patch.as_mut()
         {
             if patch.candidate_digest != obs.candidate_digest {
@@ -3102,9 +3309,10 @@ impl DesktopService {
 
     pub fn workspace_cancel_guest_check(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
+        let active_id = g.workspace_agent.active_thread_id.clone();
         g.workspace_agent
             .execution_guest
-            .destroy_active_session("user_cancelled_check");
+            .destroy_session_for_thread(&active_id, "user_cancelled_check");
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             if let Some(patch) = t.staged_patch.as_mut() {
                 patch.guest_check = GuestCheckState::Cancelled;
@@ -3128,7 +3336,7 @@ impl DesktopService {
             let policy_epoch = g.meta.policy_epoch;
             let active_id = g.workspace_agent.active_thread_id.clone();
 
-            let (grant, patch_clone) = {
+            let (grant, patch_clone, is_active) = {
                 let t = g
                     .workspace_agent
                     .threads
@@ -3145,8 +3353,13 @@ impl DesktopService {
                     .get(&patch.grant_id)
                     .cloned()
                     .ok_or_else(|| ServiceError::NotFound("project grant".into()))?;
-                (grant, patch)
+                (grant, patch, t.run_state.is_active())
             };
+
+            // Prevent concurrent Apply/Undo overlapping writes on the same thread.
+            if is_active {
+                return Ok(g.workspace_agent.snapshot(policy_epoch));
+            }
 
             // Replay guard: return recorded outcome without rewriting disk (`PRD §8.2.3`).
             if let Some(prior_op) = &patch_clone.applied_operation_id
@@ -3185,9 +3398,27 @@ impl DesktopService {
                 return Ok(g.workspace_agent.snapshot(policy_epoch));
             }
 
-            if let Some(binding) = &patch_clone.approval_binding
-                && binding.policy_epoch != policy_epoch
-            {
+            // Require an intact, unexpired `ApprovalBindingV3` bound to live epoch & digest!
+            let expected_sha = format!("sha256:{}", patch_clone.candidate_digest);
+            let binding_invalid_reason = match &patch_clone.approval_binding {
+                None => Some(
+                    "Review approval was invalidated (preferences or mode changed). Click Review again before saving.",
+                ),
+                Some(b) if b.policy_epoch != policy_epoch => {
+                    Some("Security policy changed during review. Click Review again before saving.")
+                }
+                Some(b) if b.artifact_or_args_sha256 != expected_sha => Some(
+                    "Selected patch contents changed after approval. Click Review again before saving.",
+                ),
+                Some(b)
+                    if chrono::DateTime::parse_from_rfc3339(&b.expires_at_rfc3339)
+                        .is_ok_and(|exp| exp < Utc::now()) =>
+                {
+                    Some("Review approval expired. Click Review again before saving.")
+                }
+                Some(_) => None,
+            };
+            if let Some(reason) = binding_invalid_reason {
                 if let Some(t) = g
                     .workspace_agent
                     .threads
@@ -3195,8 +3426,7 @@ impl DesktopService {
                     .find(|t| t.id == active_id)
                 {
                     t.run_state = AgentRunState::NeedsReview {
-                        reason: "Security policy changed during review. Click Review again before saving."
-                            .into(),
+                        reason: reason.into(),
                     };
                 }
                 return Ok(g.workspace_agent.snapshot(policy_epoch));
@@ -3243,14 +3473,51 @@ impl DesktopService {
         };
 
         // Step 2 (UNLOCKED): Re-hash EVERY selected file on disk BEFORE touching a single byte!
+        // Any validation/read error resets `Applying` -> `NeedsReview` cleanly (never wedges!).
         let mut stale_files = Vec::new();
+        let mut precheck_error: Option<String> = None;
         for edit in &pending_edits {
-            let target = validate_scoped_rel_path(&grant.root_path, &edit.rel_path)
-                .map_err(ServiceError::Runtime)?;
-            let current_bytes = fs::read(&target).unwrap_or_default();
+            let target = match validate_scoped_rel_path(&grant.root_path, &edit.rel_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    precheck_error = Some(e);
+                    break;
+                }
+            };
+            let current_bytes = match fs::read(&target) {
+                Ok(b) => b,
+                Err(e) => {
+                    precheck_error = Some(format!("Cannot read {}: {e}", edit.rel_path));
+                    break;
+                }
+            };
             if sha256_hex(&current_bytes) != edit.base_sha256 {
                 stale_files.push(edit.rel_path.clone());
             }
+        }
+
+        if let Some(err_msg) = precheck_error {
+            let mut g = self.inner.lock().expect("service lock");
+            if let Some(t) = g
+                .workspace_agent
+                .threads
+                .iter_mut()
+                .find(|t| t.id == active_id)
+            {
+                if t.run_state == AgentRunState::Applying {
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: format!(
+                            "Apply refused before first write: {err_msg}. Nothing was saved."
+                        ),
+                    };
+                }
+                t.tool_chronology.push(ToolChronologyItem {
+                    timestamp: short_now(),
+                    kind: "apply-refused".into(),
+                    detail: format!("Pre-apply check refused: {err_msg}."),
+                });
+            }
+            return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
         if !stale_files.is_empty() {
@@ -3293,12 +3560,14 @@ impl DesktopService {
         for edit in &pending_edits {
             {
                 let mut g = self.inner.lock().expect("service lock");
+                let grant_still_ok = g
+                    .workspace_agent
+                    .grants
+                    .get(&grant.id)
+                    .is_some_and(|lg| !lg.revoked && lg.generation == grant.generation);
                 let still_valid = !g.workspace_agent.gate_store.is_tombstoned(&active_id)
                     && g.meta.policy_epoch == policy_epoch
-                    && g.workspace_agent
-                        .grants
-                        .get(&grant.id)
-                        .is_some_and(|lg| !lg.revoked && lg.generation == grant.generation)
+                    && grant_still_ok
                     && g.workspace_agent.threads.iter().any(|t| {
                         t.id == active_id
                             && t.run_state == AgentRunState::Applying
@@ -3314,9 +3583,18 @@ impl DesktopService {
                         .find(|t| t.id == active_id)
                         && !applied_names.is_empty()
                     {
+                        let undo_note = if grant_still_ok
+                            && t.staged_patch
+                                .as_ref()
+                                .is_some_and(|p| !p.undo_records.is_empty())
+                        {
+                            " (Undo available)"
+                        } else {
+                            ""
+                        };
                         t.run_state = AgentRunState::NeedsReview {
                             reason: format!(
-                                "Apply halted before {}. Already saved & verified (Undo available): {}.",
+                                "Apply halted before {}. Already saved & verified{undo_note}: {}.",
                                 edit.rel_path,
                                 applied_names.join(", ")
                             ),
@@ -3327,6 +3605,15 @@ impl DesktopService {
             }
             let file_result: Result<String, String> = (|| {
                 let target = validate_scoped_rel_path(&grant.root_path, &edit.rel_path)?;
+                // Re-verify base SHA-256 right before rename to close mid-apply external edit window.
+                let live_bytes = fs::read(&target)
+                    .map_err(|e| format!("Pre-replace read failed on {}: {e}", edit.rel_path))?;
+                if sha256_hex(&live_bytes) != edit.base_sha256 {
+                    return Err(format!(
+                        "{} changed externally before replacement",
+                        edit.rel_path
+                    ));
+                }
                 let tmp_name = format!(".cloak-tmp-{}", &Uuid::new_v4().simple().to_string()[..8]);
                 let tmp_path = target.with_file_name(tmp_name);
                 if let Err(e) = fs::write(&tmp_path, edit.proposed_text.as_bytes()) {
@@ -3365,6 +3652,7 @@ impl DesktopService {
                         .iter_mut()
                         .find(|t| t.id == active_id)
                         && let Some(patch) = t.staged_patch.as_mut()
+                        && patch.patch_id == patch_id
                     {
                         for e in &mut patch.edits {
                             if e.rel_path == edit.rel_path {
@@ -3422,33 +3710,40 @@ impl DesktopService {
             },
             applied_names.join(", ")
         );
-        g.workspace_agent
-            .applied_patch_outcomes
-            .insert(op_id.clone(), summary.clone());
-
         if let Some(t) = g
             .workspace_agent
             .threads
             .iter_mut()
             .find(|t| t.id == active_id)
         {
-            if let Some(patch) = t.staged_patch.as_mut() {
+            let mut matched_patch = false;
+            if let Some(patch) = t.staged_patch.as_mut()
+                && patch.patch_id == patch_id
+            {
+                matched_patch = true;
                 for edit in &mut patch.edits {
                     if !edit.selected && edit.status == StagedFileStatus::Pending {
                         edit.status = StagedFileStatus::Skipped;
                     }
                 }
-                patch.applied_operation_id = Some(op_id);
+                patch.applied_operation_id = Some(op_id.clone());
             }
-            t.run_state = AgentRunState::Verified {
-                summary: summary.clone(),
-            };
+            if matched_patch {
+                t.run_state = AgentRunState::Verified {
+                    summary: summary.clone(),
+                };
+            }
             t.tool_chronology.push(ToolChronologyItem {
                 timestamp: short_now(),
                 kind: "apply".into(),
-                detail: summary,
+                detail: summary.clone(),
             });
             t.updated_at = short_now();
+            if matched_patch {
+                g.workspace_agent
+                    .applied_patch_outcomes
+                    .insert(op_id, summary);
+            }
         }
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
@@ -3457,11 +3752,11 @@ impl DesktopService {
     /// verifying every file matches `applied_sha256` before touching disk and persisting each
     /// reverted file incrementally so partial undo retains exact truth.
     pub fn workspace_undo_last_apply(&self) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let (policy_epoch, active_id, grant, records) = {
+        let (policy_epoch, active_id, patch_id, grant, records) = {
             let mut g = self.inner.lock().expect("service lock");
             let policy_epoch = g.meta.policy_epoch;
             let active_id = g.workspace_agent.active_thread_id.clone();
-            let (grant, records) = {
+            let (grant, patch_id, records, is_active) = {
                 let t = g
                     .workspace_agent
                     .threads
@@ -3478,8 +3773,16 @@ impl DesktopService {
                     .get(&patch.grant_id)
                     .cloned()
                     .ok_or_else(|| ServiceError::NotFound("project grant".into()))?;
-                (grant, patch.undo_records.clone())
+                (
+                    grant,
+                    patch.patch_id.clone(),
+                    patch.undo_records.clone(),
+                    t.run_state.is_active(),
+                )
             };
+            if is_active {
+                return Ok(g.workspace_agent.snapshot(policy_epoch));
+            }
             if grant.revoked {
                 return Err(ServiceError::GrantRevoked);
             }
@@ -3494,15 +3797,26 @@ impl DesktopService {
             {
                 t.run_state = AgentRunState::Applying;
             }
-            (policy_epoch, active_id, grant, records)
+            (policy_epoch, active_id, patch_id, grant, records)
         };
 
         // Unlocked Phase 1: verify EVERY file's disk bytes still match what Cloak wrote!
+        // Reset `Applying` -> `NeedsReview` on any validation/read error (never wedges!).
         for rec in &records {
-            let target = validate_scoped_rel_path(&grant.root_path, &rec.rel_path)
-                .map_err(ServiceError::Runtime)?;
-            let current = fs::read(&target).unwrap_or_default();
-            if sha256_hex(&current) != rec.applied_sha256 {
+            let check_err: Option<String> = (|| {
+                let target = validate_scoped_rel_path(&grant.root_path, &rec.rel_path)?;
+                let current =
+                    fs::read(&target).map_err(|e| format!("Cannot read {}: {e}", rec.rel_path))?;
+                if sha256_hex(&current) != rec.applied_sha256 {
+                    return Err(format!(
+                        "Cannot undo {}: file was modified after Cloak saved it.",
+                        rec.rel_path
+                    ));
+                }
+                Ok(())
+            })()
+            .err();
+            if let Some(reason) = check_err {
                 let mut g = self.inner.lock().expect("service lock");
                 if let Some(t) = g
                     .workspace_agent
@@ -3510,12 +3824,7 @@ impl DesktopService {
                     .iter_mut()
                     .find(|t| t.id == active_id)
                 {
-                    t.run_state = AgentRunState::NeedsReview {
-                        reason: format!(
-                            "Cannot undo {}: file was modified after Cloak saved it.",
-                            rec.rel_path
-                        ),
-                    };
+                    t.run_state = AgentRunState::NeedsReview { reason };
                 }
                 return Ok(g.workspace_agent.snapshot(policy_epoch));
             }
@@ -3525,22 +3834,49 @@ impl DesktopService {
         let mut reverted_names = Vec::new();
         for rec in &records {
             {
-                let g = self.inner.lock().expect("service lock");
+                let mut g = self.inner.lock().expect("service lock");
                 let still_valid = !g.workspace_agent.gate_store.is_tombstoned(&active_id)
+                    && g.meta.policy_epoch == policy_epoch
                     && g.workspace_agent
                         .grants
                         .get(&grant.id)
                         .is_some_and(|lg| !lg.revoked && lg.generation == grant.generation)
-                    && g.workspace_agent
-                        .threads
-                        .iter()
-                        .any(|t| t.id == active_id && t.run_state == AgentRunState::Applying);
+                    && g.workspace_agent.threads.iter().any(|t| {
+                        t.id == active_id
+                            && t.run_state == AgentRunState::Applying
+                            && t.staged_patch
+                                .as_ref()
+                                .is_some_and(|p| p.patch_id == patch_id)
+                    });
                 if !still_valid {
+                    if let Some(t) = g
+                        .workspace_agent
+                        .threads
+                        .iter_mut()
+                        .find(|t| t.id == active_id)
+                        && !reverted_names.is_empty()
+                    {
+                        t.run_state = AgentRunState::NeedsReview {
+                            reason: format!(
+                                "Undo halted before {}. Already reverted: {}.",
+                                rec.rel_path,
+                                reverted_names.join(", ")
+                            ),
+                        };
+                    }
                     return Ok(g.workspace_agent.snapshot(g.meta.policy_epoch));
                 }
             }
             let revert_res: Result<(), String> = (|| {
                 let target = validate_scoped_rel_path(&grant.root_path, &rec.rel_path)?;
+                let live_bytes = fs::read(&target)
+                    .map_err(|e| format!("Pre-undo read failed on {}: {e}", rec.rel_path))?;
+                if sha256_hex(&live_bytes) != rec.applied_sha256 {
+                    return Err(format!(
+                        "{} changed externally before undo replacement",
+                        rec.rel_path
+                    ));
+                }
                 let expected_orig_sha = sha256_hex(rec.original_text.as_bytes());
                 let tmp_name = format!(".cloak-undo-{}", &Uuid::new_v4().simple().to_string()[..8]);
                 let tmp_path = target.with_file_name(tmp_name);
@@ -3570,6 +3906,7 @@ impl DesktopService {
                         .iter_mut()
                         .find(|t| t.id == active_id)
                         && let Some(patch) = t.staged_patch.as_mut()
+                        && patch.patch_id == patch_id
                     {
                         for edit in &mut patch.edits {
                             if edit.rel_path == rec.rel_path
@@ -3579,6 +3916,11 @@ impl DesktopService {
                             }
                         }
                         patch.undo_records.retain(|u| u.rel_path != rec.rel_path);
+                        if patch.undo_records.is_empty() {
+                            // Clear prior apply operation ID so replay Apply never falsely
+                            // reports "(already applied)" after Undo reverted all files!
+                            patch.applied_operation_id = None;
+                        }
                     }
                 }
                 Err(err_msg) => {
@@ -3629,9 +3971,10 @@ impl DesktopService {
 
     pub fn workspace_discard_staged_patch(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
+        let active_id = g.workspace_agent.active_thread_id.clone();
         g.workspace_agent
             .execution_guest
-            .destroy_active_session("patch_discarded");
+            .destroy_session_for_thread(&active_id, "patch_discarded");
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             t.staged_patch = None;
             t.run_state = AgentRunState::Ready;
@@ -3645,18 +3988,21 @@ impl DesktopService {
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
-    /// Simulates an external editor touching `index.md` on the disposable sample so stale-edit
-    /// conflict refusal is verifiable live.
+    /// Simulates an external editor touching `index.md` on the disposable sample without holding
+    /// `self.inner.lock()` across disk I/O so stale-edit conflict refusal is verifiable live.
     pub fn workspace_simulate_external_edit(&self) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let g = self.inner.lock().expect("service lock");
-        let policy_epoch = g.meta.policy_epoch;
-        if let Some(t) = g.workspace_agent.active_thread()
-            && let Some(gid) = t.project_grant_id.as_deref()
-            && let Some(grant) = g.workspace_agent.grants.get(gid)
-            && grant.disposable_sample
-        {
-            let target = validate_scoped_rel_path(&grant.root_path, "index.md")
-                .map_err(ServiceError::Runtime)?;
+        let sample_root = {
+            let g = self.inner.lock().expect("service lock");
+            g.workspace_agent
+                .active_thread()
+                .and_then(|t| t.project_grant_id.as_deref())
+                .and_then(|gid| g.workspace_agent.grants.get(gid))
+                .filter(|gr| gr.disposable_sample && !gr.revoked)
+                .map(|gr| gr.root_path.clone())
+        };
+        if let Some(root) = sample_root {
+            let target =
+                validate_scoped_rel_path(&root, "index.md").map_err(ServiceError::Runtime)?;
             let current = fs::read_to_string(&target).unwrap_or_default();
             fs::write(
                 &target,
@@ -3664,7 +4010,7 @@ impl DesktopService {
             )
             .map_err(|e| ServiceError::Runtime(e.to_string()))?;
         }
-        Ok(g.workspace_agent.snapshot(policy_epoch))
+        Ok(self.workspace_agent_snapshot())
     }
 
     /// Exports the active conversation to clean Markdown for clipboard/save.

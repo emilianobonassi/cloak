@@ -51,7 +51,8 @@ pub(crate) fn render_review_card(
         .edits
         .iter()
         .any(|e| e.status == StagedFileStatus::Pending && e.selected);
-    let can_apply = has_pending && !has_conflict && selected_count > 0;
+    let can_apply =
+        has_pending && !has_conflict && selected_count > 0 && patch.approval_binding.is_some();
     let can_undo = !patch.undo_records.is_empty();
     let is_sample = grant.is_some_and(|g| g.disposable_sample);
 
@@ -93,13 +94,15 @@ pub(crate) fn render_review_card(
         .id("chat-review-card")
         .w_full()
         .min_w_0()
+        .max_h(px(380.))
         .p_3()
-        .gap_2p5()
+        .gap_2()
         .rounded(px(10.))
         .bg(cx.theme().secondary)
         .border_1()
         .border_color(cx.theme().border)
-        // Plain-language headline + honest disk-state summary
+        .overflow_hidden()
+        // Plain-language headline + honest disk-state summary (pinned at top)
         .child(
             h_flex()
                 .w_full()
@@ -156,254 +159,287 @@ pub(crate) fn render_review_card(
                         })
                 }),
         )
-        .child(notice_banner(
-            status_tone,
-            status_title,
-            status_detail.map(Into::into),
-            cx,
-        ))
-        // Impacted files with per-file selection checkboxes + selectable before/after toggle
+        // Scrollable middle review body: status, files, before/after, exact diff, guest check
         .child(
             v_flex()
+                .id("chat-review-card-scroll")
+                .flex_1()
+                .min_h_0()
                 .w_full()
                 .min_w_0()
-                .gap_1()
-                .children(patch.edits.iter().enumerate().map(|(idx, edit)| {
-                    let rel = edit.rel_path.clone();
-                    let rel_ba = edit.rel_path.clone();
-                    let svc = service.clone();
-                    let par = parent.clone();
-                    let ui_c = ui.clone();
-                    let is_ba_open = before_after_path.as_deref() == Some(edit.rel_path.as_str());
-                    let can_toggle = edit.status == StagedFileStatus::Pending;
-
-                    h_flex()
-                        .id(format!("chat-staged-file-{idx}"))
+                .gap_2()
+                .overflow_y_scroll()
+                .child(notice_banner(
+                    status_tone,
+                    status_title,
+                    status_detail.map(Into::into),
+                    cx,
+                ))
+                // Impacted files with per-file selection checkboxes + selectable before/after toggle
+                .child(
+                    v_flex()
                         .w_full()
                         .min_w_0()
-                        .px_2()
-                        .py_1p5()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .flex_wrap()
-                        .rounded_sm()
-                        .bg(cx.theme().background)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(
+                        .gap_1()
+                        .children(patch.edits.iter().enumerate().map(|(idx, edit)| {
+                            let rel = edit.rel_path.clone();
+                            let rel_ba = edit.rel_path.clone();
+                            let svc = service.clone();
+                            let par = parent.clone();
+                            let ui_c = ui.clone();
+                            let is_ba_open =
+                                before_after_path.as_deref() == Some(edit.rel_path.as_str());
+                            let can_toggle = edit.status == StagedFileStatus::Pending;
+
                             h_flex()
-                                .flex_1()
+                                .id(format!("chat-staged-file-{idx}"))
+                                .w_full()
                                 .min_w_0()
+                                .px_2()
+                                .py_1p5()
                                 .gap_2()
                                 .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .rounded_sm()
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().border)
                                 .child(
-                                    Checkbox::new(format!("chat-staged-chk-{idx}"))
-                                        .checked(edit.selected)
-                                        .disabled(!can_toggle)
-                                        .on_change(move |_, _, cx| {
-                                            let _ = svc.workspace_toggle_staged_file(&rel);
-                                            par.update(cx, |_, cx| cx.notify());
-                                        }),
-                                )
-                                .child(
-                                    v_flex()
+                                    h_flex()
                                         .flex_1()
                                         .min_w_0()
+                                        .gap_2()
+                                        .items_center()
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .child(middle_truncate(&edit.rel_path, 34)),
+                                            Checkbox::new(format!("chat-staged-chk-{idx}"))
+                                                .checked(edit.selected)
+                                                .disabled(!can_toggle)
+                                                .on_change(move |_, _, cx| {
+                                                    let _ = svc.workspace_toggle_staged_file(&rel);
+                                                    par.update(cx, |_, cx| cx.notify());
+                                                }),
                                         )
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(format!(
-                                                    "{} · {}",
-                                                    middle_truncate(&edit.summary, 42),
-                                                    edit.status.label()
-                                                )),
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .child(middle_truncate(&edit.rel_path, 34)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!(
+                                                            "{} · {}",
+                                                            middle_truncate(&edit.summary, 42),
+                                                            edit.status.label()
+                                                        )),
+                                                ),
                                         ),
-                                ),
-                        )
-                        .child(
-                            Button::new(format!("chat-staged-ba-{idx}"))
-                                .xsmall()
-                                .ghost()
-                                .label(if is_ba_open {
-                                    "Hide before/after"
-                                } else {
-                                    "Before / After"
-                                })
-                                .on_click(move |_, _, cx| {
-                                    ui_c.update(cx, |u, cx| {
-                                        if u.before_after_path.as_deref() == Some(rel_ba.as_str()) {
-                                            u.before_after_path = None;
+                                )
+                                .child(
+                                    Button::new(format!("chat-staged-ba-{idx}"))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(if is_ba_open {
+                                            "Hide before/after"
                                         } else {
-                                            u.before_after_path = Some(rel_ba.clone());
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                })),
-        )
-        // Selectable Before / After text view (PRD §4.1)
-        .when_some(selected_before_after, |el, edit| {
-            let md_before = format!("```text\n{}\n```", edit.original_text);
-            let md_after = format!("```text\n{}\n```", edit.proposed_text);
-            el.child(
-                h_flex()
-                    .id("chat-before-after-panel")
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .p_2()
-                            .gap_1()
-                            .rounded_sm()
-                            .bg(cx.theme().background)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(format!("Before · {}", middle_truncate(&edit.rel_path, 32))),
-                            )
-                            .child(TextView::markdown("chat-ba-before", md_before).selectable(true)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .p_2()
-                            .gap_1()
-                            .rounded_sm()
-                            .bg(cx.theme().background)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(format!("After · {}", middle_truncate(&edit.rel_path, 32))),
-                            )
-                            .child(TextView::markdown("chat-ba-after", md_after).selectable(true)),
-                    ),
-            )
-        })
-        // Real `gpui-component` Diff view (`Show exact changes`)
-        .when(show_exact, |el| {
-            let ui_u = ui.clone();
-            let ui_s = ui.clone();
-            let ui_w = ui.clone();
-            let ds_u = diff_state.clone();
-            let ds_s = diff_state.clone();
-            el.child(
-                v_flex()
-                    .id("chat-exact-diff-container")
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(
+                                            "Before / After"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            ui_c.update(cx, |u, cx| {
+                                                if u.before_after_path.as_deref()
+                                                    == Some(rel_ba.as_str())
+                                                {
+                                                    u.before_after_path = None;
+                                                } else {
+                                                    u.before_after_path = Some(rel_ba.clone());
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                        })),
+                )
+                // Selectable Before / After text view (PRD §4.1, fence-safe against backticks)
+                .when_some(selected_before_after, |el, edit| {
+                    let md_before = fenced_text_markdown(&edit.original_text);
+                    let md_after = fenced_text_markdown(&edit.proposed_text);
+                    el.child(
                         h_flex()
+                            .id("chat-before-after-panel")
                             .w_full()
-                            .items_center()
-                            .justify_between()
+                            .min_w_0()
                             .gap_2()
                             .flex_wrap()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child("Exact host-generated diff (gpui-component Diff)"),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .p_2()
+                                    .gap_1()
+                                    .rounded_sm()
+                                    .bg(cx.theme().background)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child(format!(
+                                                "Before · {}",
+                                                middle_truncate(&edit.rel_path, 32)
+                                            )),
+                                    )
+                                    .child(
+                                        TextView::markdown("chat-ba-before", md_before)
+                                            .selectable(true),
+                                    ),
                             )
                             .child(
-                                h_flex()
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .p_2()
                                     .gap_1()
-                                    .child({
-                                        let mut b = Button::new("chat-diff-unified")
-                                            .xsmall()
-                                            .label("Unified")
-                                            .on_click(move |_, _, cx| {
-                                                ds_u.update(cx, |d, cx| {
-                                                    d.set_mode(DiffMode::Unified, cx)
-                                                });
-                                                ui_u.update(cx, |u, cx| {
-                                                    u.diff_mode = DiffMode::Unified;
-                                                    cx.notify();
-                                                });
-                                            });
-                                        b = if diff_mode == DiffMode::Unified {
-                                            b.primary()
-                                        } else {
-                                            b.ghost()
-                                        };
-                                        b
-                                    })
-                                    .child({
-                                        let mut b = Button::new("chat-diff-split")
-                                            .xsmall()
-                                            .label("Split")
-                                            .on_click(move |_, _, cx| {
-                                                ds_s.update(cx, |d, cx| {
-                                                    d.set_mode(DiffMode::Split, cx)
-                                                });
-                                                ui_s.update(cx, |u, cx| {
-                                                    u.diff_mode = DiffMode::Split;
-                                                    cx.notify();
-                                                });
-                                            });
-                                        b = if diff_mode == DiffMode::Split {
-                                            b.primary()
-                                        } else {
-                                            b.ghost()
-                                        };
-                                        b
-                                    })
+                                    .rounded_sm()
+                                    .bg(cx.theme().background)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
                                     .child(
-                                        Button::new("chat-diff-wrap")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(if soft_wrap { "Wrap: On" } else { "Wrap: Off" })
-                                            .on_click(move |_, _, cx| {
-                                                ui_w.update(cx, |u, cx| {
-                                                    u.diff_soft_wrap = !u.diff_soft_wrap;
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child(format!(
+                                                "After · {}",
+                                                middle_truncate(&edit.rel_path, 32)
+                                            )),
+                                    )
+                                    .child(
+                                        TextView::markdown("chat-ba-after", md_after)
+                                            .selectable(true),
                                     ),
                             ),
                     )
-                    .child(
-                        div()
+                })
+                // Real `gpui-component` Diff view (`Show exact changes`)
+                .when(show_exact, |el| {
+                    let ui_u = ui.clone();
+                    let ui_s = ui.clone();
+                    let ui_w = ui.clone();
+                    let ds_u = diff_state.clone();
+                    let ds_s = diff_state.clone();
+                    el.child(
+                        v_flex()
+                            .id("chat-exact-diff-container")
                             .w_full()
-                            .h(px(240.))
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .overflow_hidden()
+                            .min_w_0()
+                            .gap_1p5()
                             .child(
-                                Diff::new(&diff_state)
-                                    .line_number(true)
-                                    .soft_wrap(soft_wrap),
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child("Exact host-generated diff (gpui-component Diff)"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child({
+                                                let mut b = Button::new("chat-diff-unified")
+                                                    .xsmall()
+                                                    .label("Unified")
+                                                    .on_click(move |_, _, cx| {
+                                                        ds_u.update(cx, |d, cx| {
+                                                            d.set_mode(DiffMode::Unified, cx)
+                                                        });
+                                                        ui_u.update(cx, |u, cx| {
+                                                            u.diff_mode = DiffMode::Unified;
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                b = if diff_mode == DiffMode::Unified {
+                                                    b.primary()
+                                                } else {
+                                                    b.ghost()
+                                                };
+                                                b
+                                            })
+                                            .child({
+                                                let mut b = Button::new("chat-diff-split")
+                                                    .xsmall()
+                                                    .label("Split")
+                                                    .on_click(move |_, _, cx| {
+                                                        ds_s.update(cx, |d, cx| {
+                                                            d.set_mode(DiffMode::Split, cx)
+                                                        });
+                                                        ui_s.update(cx, |u, cx| {
+                                                            u.diff_mode = DiffMode::Split;
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                b = if diff_mode == DiffMode::Split {
+                                                    b.primary()
+                                                } else {
+                                                    b.ghost()
+                                                };
+                                                b
+                                            })
+                                            .child(
+                                                Button::new("chat-diff-wrap")
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label(if soft_wrap {
+                                                        "Wrap: On"
+                                                    } else {
+                                                        "Wrap: Off"
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        ui_w.update(cx, |u, cx| {
+                                                            u.diff_soft_wrap = !u.diff_soft_wrap;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(200.))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .overflow_hidden()
+                                    .child(
+                                        Diff::new(&diff_state)
+                                            .line_number(true)
+                                            .soft_wrap(soft_wrap),
+                                    ),
                             ),
-                    ),
-            )
-        })
-        // Isolated Linux Guest Check Panel (STRICT truthfulness: NEVER green unless real exit-0!)
+                    )
+                }),
+        )
+        // Isolated Linux Guest Check Panel (pinned above actions so approval/unavailable stay visible)
         .child(render_guest_check_section(patch, service, parent, cx))
-        // Primary Action Bar (always visible, NEVER times out into consent!)
+        // Primary Action Bar (ALWAYS pinned visible at bottom — PRD §4.1: Apply/Discard stay visible!)
         .child(
             h_flex()
                 .w_full()
+                .pt_1()
+                .border_t_1()
+                .border_color(cx.theme().border)
                 .gap_2()
                 .items_center()
                 .flex_wrap()
@@ -418,9 +454,10 @@ pub(crate) fn render_review_card(
                         .label("Apply changes")
                         .on_click(move |_, _, cx| {
                             match svc.workspace_apply_staged_patch() {
-                                Ok(_) => {
+                                Ok(snap) => {
+                                    let toast = toast_from_apply_outcome(&snap);
                                     ui_c.update(cx, |u, cx| {
-                                        u.bump_gen_and_toast("Verified file commit complete.");
+                                        u.bump_gen_and_toast(toast);
                                         cx.notify();
                                     });
                                 }
@@ -470,9 +507,10 @@ pub(crate) fn render_review_card(
                             .label("Undo")
                             .on_click(move |_, _, cx| {
                                 match svc.workspace_undo_last_apply() {
-                                    Ok(_) => {
+                                    Ok(snap) => {
+                                        let toast = toast_from_apply_outcome(&snap);
                                         ui_c.update(cx, |u, cx| {
-                                            u.bump_gen_and_toast("Undo verified on disk.");
+                                            u.bump_gen_and_toast(toast);
                                             cx.notify();
                                         });
                                     }
@@ -744,4 +782,33 @@ fn render_guest_check_section(
         }
     }
     box_el
+}
+
+fn fenced_text_markdown(body: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in body.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    format!("{fence}text\n{body}\n{fence}")
+}
+
+fn toast_from_apply_outcome(snap: &cloak_desktop_service::WorkspaceAgentSnapshot) -> String {
+    match snap
+        .threads
+        .iter()
+        .find(|t| t.id == snap.active_thread_id)
+        .map(|t| &t.run_state)
+    {
+        Some(AgentRunState::Verified { summary }) => summary.clone(),
+        Some(AgentRunState::NeedsReview { reason }) => reason.clone(),
+        Some(AgentRunState::Stopped) => "Operation stopped.".into(),
+        _ => "Review updated.".into(),
+    }
 }

@@ -68,7 +68,10 @@ impl MissingModelRecommendation {
             available_disk_bytes,
             download_url: "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
             sha256_prefix: "sha256:9c4a7b1e...verified",
-            offline_blocked_reason: "Offline mode is active — downloads are blocked. Import a local GGUF or MLX folder from disk instead.",
+            offline_blocked_reason: concat!(
+                "Offline mode is active — downloads are blocked. ",
+                "Import a local GGUF or MLX folder from disk instead."
+            ),
         }
     }
 }
