@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod execution_guest;
 pub mod gate_store;
+pub mod project_commit;
 pub mod protocol;
 pub mod runtime;
 
@@ -18,17 +19,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use uuid::Uuid;
 
 use self::catalog::{LocalPickerModel, MissingModelRecommendation, ROUTE_CATALOG, route_by_id};
 use self::execution_guest::{
-    ExecutionGuestController, ExecutionGuestStatus, GuestLaunchOutcome, ObservedGuestExit,
-    build_workspace_approval_binding,
+    CheckOutcome, CheckPlan, CheckPlanSummary, CheckRecipe, CheckReport, ExecutionGuestController,
+    ExecutionGuestStatus, GuestLaunchOutcome, ObservedGuestExit, build_workspace_approval_binding,
+    format_command_line,
 };
 use self::gate_store::{
     GateRecordEntry, GateRecordKind, GateSessionRetention, GateStoreStatus, HostGateStore,
+};
+use self::project_commit::{
+    CommitIntentStore, FileChange, FileContent, FileDiskState, ProjectCommit, ProjectRoot,
+    ReviewState, package_commands, unread_named_files,
 };
 use self::protocol::WorkerLaunchContract;
 use self::runtime::{
@@ -163,6 +170,7 @@ pub struct ProjectGrant {
     pub id: String,
     pub name: String,
     pub root_path: PathBuf,
+    pub dir_identity: String,
     pub disposable_sample: bool,
     pub generation: u64,
     pub revoked: bool,
@@ -458,6 +466,11 @@ pub struct ConversationThread {
     pub run_state: AgentRunState,
     pub last_submission_rejected: Option<String>,
     pub staged_patch: Option<StagedPatch>,
+    pub review_state: Option<ReviewState>,
+    pub check_recipe: CheckRecipe,
+    pub check_compare_original: bool,
+    pub check_plan_preview: Option<CheckPlanSummary>,
+    pub check_report: Option<CheckReport>,
     pub preference_audit: TurnPreferenceAudit,
     pub tool_chronology: Vec<ToolChronologyItem>,
     pub cloud_inspector: Option<CloudRequestPreview>,
@@ -937,10 +950,13 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) missing_local_model_override: Option<bool>,
     pub(crate) fixture_mode: bool,
     pub(crate) gate_store: HostGateStore,
+    pub(crate) commit_intents: CommitIntentStore,
+    pub(crate) reconciled_intent_ops: BTreeMap<String, Vec<String>>,
     pub(crate) execution_guest: ExecutionGuestController,
     pub(crate) worker_contract: WorkerLaunchContract,
     pub(crate) applied_patch_outcomes: BTreeMap<String, String>,
     pub(crate) active_cancels: BTreeMap<String, ActiveRunCancel>,
+    pub(crate) active_guest_cancels: BTreeMap<String, (Arc<AtomicBool>, smol::channel::Sender<()>)>,
     pub(crate) managed_llama: Arc<ManagedLlamaRuntime>,
     pub(crate) imported_local_models: BTreeMap<String, PathBuf>,
     pub(crate) cached_local_models: Arc<[LocalPickerModel]>,
@@ -1177,6 +1193,37 @@ impl WorkspaceAgentState {
         let initial_disk_bytes = probe_available_disk_bytes(&workspace_root);
         let cached_missing_model_guidance =
             MissingModelRecommendation::tested_default(initial_disk_bytes);
+        let commit_intents = CommitIntentStore::new(&workspace_root);
+        let mut reconciled_intent_ops: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if let Ok(unresolved) = commit_intents.list_unresolved_intents() {
+            for intent in unresolved {
+                let reconciled = intent.reconcile_interrupted();
+                let target_tid = if threads.iter().any(|t| t.id == intent.thread_id) {
+                    intent.thread_id.clone()
+                } else {
+                    active_id.clone()
+                };
+                reconciled_intent_ops
+                    .entry(target_tid.clone())
+                    .or_default()
+                    .push(intent.operation.clone());
+                if let Some(arc_t) = threads.iter_mut().find(|t| t.id == target_tid) {
+                    let t = Arc::make_mut(arc_t);
+                    if let Some(summary) = reconciled.uncertain_summary() {
+                        t.run_state = AgentRunState::NeedsReview {
+                            reason: format!(
+                                "Interrupted save requires verification before writing:\n{summary}"
+                            ),
+                        };
+                    }
+                    t.review_state = Some(reconciled);
+                    t.log_event(
+                        "commit-recovery",
+                        "Found interrupted file commit on startup; inspected disk read-only.",
+                    );
+                }
+            }
+        }
         Self {
             save_history_enabled: initial_save,
             active_thread_id: active_id,
@@ -1191,10 +1238,13 @@ impl WorkspaceAgentState {
             missing_local_model_override: None,
             fixture_mode,
             gate_store,
+            commit_intents,
+            reconciled_intent_ops,
             execution_guest: ExecutionGuestController::new(),
             worker_contract,
             applied_patch_outcomes: BTreeMap::new(),
             active_cancels: BTreeMap::new(),
+            active_guest_cancels: BTreeMap::new(),
             managed_llama,
             imported_local_models,
             cached_local_models: initial_locals,
@@ -1394,14 +1444,40 @@ impl WorkspaceAgentState {
         id
     }
 
+    pub(crate) fn clear_thread_commit_intents(&mut self, thread_id: &str) {
+        let _ = self.commit_intents.clear_intents_for_thread(thread_id);
+        if let Some(ops) = self.reconciled_intent_ops.remove(thread_id) {
+            for op in ops {
+                let _ = self.commit_intents.clear_intent(&op);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_guest_check_for_thread(&mut self, thread_id: &str, reason: &str) {
+        if let Some((flag, tx)) = self.active_guest_cancels.remove(thread_id) {
+            flag.store(true, Ordering::Relaxed);
+            let _ = tx.try_send(());
+        }
+        self.execution_guest
+            .destroy_session_for_thread(thread_id, reason);
+    }
+
+    pub(crate) fn cancel_all_guest_checks(&mut self, reason: &str) {
+        let cancels = std::mem::take(&mut self.active_guest_cancels);
+        for (_, (flag, tx)) in cancels {
+            flag.store(true, Ordering::Relaxed);
+            let _ = tx.try_send(());
+        }
+        self.execution_guest.destroy_active_session(reason);
+    }
+
     pub(crate) fn halt_thread_run(
         &mut self,
         thread_id: &str,
         guest_reason: &str,
         clear_queued: bool,
     ) -> bool {
-        self.execution_guest
-            .destroy_session_for_thread(thread_id, guest_reason);
+        self.cancel_guest_check_for_thread(thread_id, guest_reason);
         let has_live_task = self.active_cancels.contains_key(thread_id);
         let mut stop_ack_gen = 0u64;
         if let Some(t) = self.thread_mut_by_id(thread_id) {
@@ -1711,7 +1787,7 @@ impl WorkspaceAgentState {
             shutdown_near_helper();
         }
         if hard_lock {
-            self.execution_guest.destroy_active_session("hard_lock");
+            self.cancel_all_guest_checks("hard_lock");
             let _ = self.managed_llama.stop();
             self.clear_cached_running_flags();
         }
@@ -1781,8 +1857,7 @@ impl WorkspaceAgentState {
 
     /// Invalidates active runs and unapplied patches when Onefold preferences are revoked (`PRD §10.6`).
     pub(crate) fn enforce_preference_revocation(&mut self, new_rev: u64) {
-        self.execution_guest
-            .destroy_active_session("preference_revoked");
+        self.cancel_all_guest_checks("preference_revoked");
         let mut to_cancel: Vec<(String, u64)> = Vec::new();
         for arc_thread in &mut self.threads {
             let tid = arc_thread.id.clone();
@@ -1858,6 +1933,11 @@ fn new_empty_thread(
         run_state: AgentRunState::Ready,
         last_submission_rejected: None,
         staged_patch: None,
+        review_state: None,
+        check_recipe: CheckRecipe::Words,
+        check_compare_original: true,
+        check_plan_preview: None,
+        check_report: None,
         preference_audit: TurnPreferenceAudit::default(),
         tool_chronology: Vec::new(),
         cloud_inspector: None,
@@ -1928,117 +2008,14 @@ fn is_supported_attachment(filename: &str) -> (bool, Option<String>) {
     }
 }
 
-/// Validates a relative path strictly stays inside `root` and refuses secret/env/escape paths,
-/// including dangling symlinks and intermediate symlink directories.
+/// Validates a relative path strictly stays inside `root` and refuses secret/env/escape/symlink paths.
 pub fn validate_scoped_rel_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let p = Path::new(rel);
-    if rel.trim().is_empty() || p.is_absolute() || rel.chars().any(char::is_control) {
-        return Err(
-            "Absolute, control, or empty paths are refused outside the granted folder.".into(),
-        );
-    }
-    for comp in p.components() {
-        match comp {
-            Component::Normal(seg) => {
-                let lower = seg.to_string_lossy().to_ascii_lowercase();
-                if lower == ".env"
-                    || lower.starts_with(".env.")
-                    || lower.ends_with(".pem")
-                    || lower.ends_with(".key")
-                    || lower == "id_rsa"
-                    || lower == "id_ed25519"
-                    || lower == ".git"
-                {
-                    return Err(format!(
-                        "Secret or protected path '{rel}' is excluded from agent access."
-                    ));
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("Path escape '{rel}' is refused."));
-            }
-        }
-    }
-    let canon_root = fs::canonicalize(root).map_err(|e| format!("Root unreadable: {e}"))?;
-    let mut cur = canon_root.clone();
-    let mut deepest_existing = canon_root.clone();
-    for comp in p.components() {
-        if let Component::Normal(seg) = comp {
-            cur.push(seg);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!("Symlink '{rel}' is refused inside scoped folder."));
-                    }
-                    let canon =
-                        fs::canonicalize(&cur).map_err(|e| format!("Target unreadable: {e}"))?;
-                    if !canon.starts_with(&canon_root) {
-                        return Err(format!("Symlink escape '{rel}' is refused."));
-                    }
-                    deepest_existing = canon;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("Metadata error: {e}")),
-            }
-        }
-    }
-    if !deepest_existing.starts_with(&canon_root) {
-        return Err(format!("Path escape '{rel}' is refused."));
-    }
-    match fs::symlink_metadata(&cur) {
-        Ok(_) => fs::canonicalize(&cur).map_err(|e| format!("Target unreadable: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(cur),
-        Err(e) => Err(format!("Metadata error: {e}")),
-    }
+    project_commit::validate_scoped_rel_path(root, rel)
 }
 
-/// Builds a clean standard unified diff accepted directly by GPUI Kit 1.0 `DiffFile::parse`.
+/// Builds a crisp unified diff using `similar::TextDiff` (accepted directly by GPUI Kit `Diff`).
 pub fn build_unified_diff(rel_path: &str, original: &str, proposed: &str) -> String {
-    let old_lines: Vec<&str> = original.lines().collect();
-    let new_lines: Vec<&str> = proposed.lines().collect();
-    let mut out = format!(
-        "diff --git a/{rel_path} b/{rel_path}\n--- a/{rel_path}\n+++ b/{rel_path}\n@@ -{} +{} @@\n",
-        if old_lines.is_empty() {
-            "0,0".into()
-        } else {
-            format!("1,{}", old_lines.len())
-        },
-        if new_lines.is_empty() {
-            "0,0".into()
-        } else {
-            format!("1,{}", new_lines.len())
-        },
-    );
-    for i in 0..old_lines.len().max(new_lines.len()) {
-        match (old_lines.get(i), new_lines.get(i)) {
-            (Some(o), Some(n)) if o == n => {
-                out.push(' ');
-                out.push_str(o);
-                out.push('\n');
-            }
-            (Some(o), Some(n)) => {
-                out.push('-');
-                out.push_str(o);
-                out.push('\n');
-                out.push('+');
-                out.push_str(n);
-                out.push('\n');
-            }
-            (Some(o), None) => {
-                out.push('-');
-                out.push_str(o);
-                out.push('\n');
-            }
-            (None, Some(n)) => {
-                out.push('+');
-                out.push_str(n);
-                out.push('\n');
-            }
-            (None, None) => {}
-        }
-    }
-    out
+    project_commit::unified_diff(rel_path, original, proposed)
 }
 
 fn resolve_turn_preferences(
@@ -2219,42 +2196,13 @@ fn sanitize_work_return_link(work_domain: &str, task_id: &str) -> String {
     }
 }
 
-/// Shared atomic verified file replacement (verifies live base SHA-256 -> temp write -> rename ->
-/// readback SHA-256 verify). Never touches disk if base hash drifted!
-fn atomic_verified_replace(
-    root: &Path,
-    rel_path: &str,
-    expected_base_sha: &str,
-    new_bytes: &[u8],
-    expected_new_sha: &str,
-    tmp_prefix: &str,
-) -> Result<String, String> {
-    let target = validate_scoped_rel_path(root, rel_path)?;
-    let live_bytes =
-        fs::read(&target).map_err(|e| format!("Pre-replace read failed on {rel_path}: {e}"))?;
-    if sha256_hex(&live_bytes) != expected_base_sha {
-        return Err(format!("{rel_path} changed externally before replacement"));
-    }
-    let tmp_name = format!(
-        ".{tmp_prefix}-{}",
-        &Uuid::new_v4().simple().to_string()[..8]
-    );
-    let tmp_path = target.with_file_name(tmp_name);
-    if let Err(e) = fs::write(&tmp_path, new_bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Temp write failed on {rel_path}: {e}"));
-    }
-    if let Err(e) = fs::rename(&tmp_path, &target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Atomic replace failed on {rel_path}: {e}"));
-    }
-    let verify_bytes =
-        fs::read(&target).map_err(|e| format!("Readback verify failed on {rel_path}: {e}"))?;
-    let actual_sha = sha256_hex(&verify_bytes);
-    if actual_sha != expected_new_sha {
-        return Err(format!("Post-write verification mismatch on {rel_path}"));
-    }
-    Ok(actual_sha)
+fn open_grant_root(grant: &ProjectGrant) -> Result<ProjectRoot, String> {
+    ProjectRoot::open_verified(
+        grant.root_path.clone(),
+        &grant.dir_identity,
+        false,
+        BTreeSet::new(),
+    )
 }
 
 fn verify_mutation_fence(
@@ -2263,13 +2211,13 @@ fn verify_mutation_fence(
     policy_epoch: u64,
     grant: &ProjectGrant,
     patch_id: &str,
-) -> (bool, bool) {
+) -> bool {
     let grant_ok = g
         .workspace_agent
         .grants
         .get(&grant.id)
         .is_some_and(|lg| !lg.revoked && lg.generation == grant.generation);
-    let still_valid = !g.workspace_agent.gate_store.is_tombstoned(thread_id)
+    !g.workspace_agent.gate_store.is_tombstoned(thread_id)
         && g.meta.policy_epoch == policy_epoch
         && grant_ok
         && g.workspace_agent.thread_by_id(thread_id).is_some_and(|t| {
@@ -2277,8 +2225,84 @@ fn verify_mutation_fence(
                 && t.staged_patch
                     .as_ref()
                     .is_some_and(|p| p.patch_id == patch_id)
+        })
+}
+
+fn build_file_changes_for_edits(
+    project: &ProjectRoot,
+    edits: &[StagedFileEdit],
+) -> Result<(Vec<FileChange>, Vec<String>), String> {
+    let mut changes = Vec::with_capacity(edits.len());
+    let mut stale = Vec::new();
+    for edit in edits {
+        let live = project.read(&edit.rel_path)?;
+        let expected_before = match live {
+            Some(cur) => {
+                if sha256_hex(cur.text.as_bytes()) != edit.base_sha256 {
+                    stale.push(edit.rel_path.clone());
+                    continue;
+                }
+                Some(FileContent {
+                    text: edit.original_text.clone(),
+                    mode: cur.mode,
+                })
+            }
+            None => {
+                if !edit.original_text.is_empty() {
+                    stale.push(edit.rel_path.clone());
+                    continue;
+                }
+                None
+            }
+        };
+        let mode = expected_before.as_ref().map_or(0o600, |b| b.mode);
+        changes.push(FileChange {
+            path: edit.rel_path.clone(),
+            destination: None,
+            before: expected_before,
+            after: Some(FileContent {
+                text: edit.proposed_text.clone(),
+                mode,
+            }),
+            selected: edit.selected,
         });
-    (still_valid, grant_ok)
+    }
+    Ok((changes, stale))
+}
+
+fn build_file_changes_for_undo(
+    project: &ProjectRoot,
+    records: &[AppliedUndoRecord],
+) -> Result<Vec<FileChange>, String> {
+    let mut changes = Vec::with_capacity(records.len());
+    for rec in records {
+        let Some(live) = project.read(&rec.rel_path)? else {
+            return Err(format!(
+                "Cannot undo {}: file no longer exists on disk.",
+                rec.rel_path
+            ));
+        };
+        if sha256_hex(live.text.as_bytes()) != rec.applied_sha256 {
+            return Err(format!(
+                "Cannot undo {}: file was modified after Cloak saved it.",
+                rec.rel_path
+            ));
+        }
+        changes.push(FileChange {
+            path: rec.rel_path.clone(),
+            destination: None,
+            before: Some(FileContent {
+                text: live.text,
+                mode: live.mode,
+            }),
+            after: Some(FileContent {
+                text: rec.original_text.clone(),
+                mode: live.mode,
+            }),
+            selected: true,
+        });
+    }
+    Ok(changes)
 }
 
 fn retention_for(saved: bool) -> GateSessionRetention {
@@ -2883,8 +2907,7 @@ impl DesktopService {
         }
         if mode == ChatMode::Ask {
             g.workspace_agent
-                .execution_guest
-                .destroy_session_for_thread(&active_id, "switched_to_ask");
+                .cancel_guest_check_for_thread(&active_id, "switched_to_ask");
         }
         broadcast_workspace_update(&mut g, Some(active_id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
@@ -3176,17 +3199,14 @@ impl DesktopService {
                 "Folder '{trimmed}' does not exist or is not a directory."
             )));
         }
-        let canon = fs::canonicalize(&path)
-            .map_err(|e| ServiceError::Runtime(format!("Folder unreadable: {e}")))?;
+        let opened = ProjectRoot::open(path).map_err(ServiceError::Runtime)?;
+        let canon = opened.path;
         if canon.parent().is_none() {
             return Err(ServiceError::Runtime(
                 "Granting the filesystem root is refused. Choose a specific project folder.".into(),
             ));
         }
-        let name = canon
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Selected Project".into());
+        let name = opened.name;
 
         let mut g = self.inner.lock().expect("service lock");
         let grant_id = format!("grant-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -3194,6 +3214,7 @@ impl DesktopService {
             id: grant_id.clone(),
             name: name.clone(),
             root_path: canon,
+            dir_identity: opened.identity,
             disposable_sample: false,
             generation: 1,
             revoked: false,
@@ -3272,12 +3293,14 @@ impl DesktopService {
         )
         .map_err(|e| ServiceError::Runtime(e.to_string()))?;
 
+        let opened = ProjectRoot::open(sample_dir).map_err(ServiceError::Runtime)?;
         let mut g = self.inner.lock().expect("service lock");
         let grant_id = format!("grant-juniper-{short_id}");
         let grant = ProjectGrant {
             id: grant_id.clone(),
             name: "Juniper Pottery".into(),
-            root_path: sample_dir,
+            root_path: opened.path,
+            dir_identity: opened.identity,
             disposable_sample: true,
             generation: 1,
             revoked: false,
@@ -3341,8 +3364,7 @@ impl DesktopService {
         }
         for (tid, ack_gen) in &affected {
             wa.cancel_thread_run(tid, *ack_gen);
-            wa.execution_guest
-                .destroy_session_for_thread(tid, "grant_revoked");
+            wa.cancel_guest_check_for_thread(tid, "grant_revoked");
         }
         broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(policy_epoch)
@@ -4584,6 +4606,13 @@ impl DesktopService {
                     applied_operation_id: live_op_id,
                     approval_binding,
                 });
+                t.review_state = Some(if has_pending {
+                    ReviewState::Proposed
+                } else {
+                    ReviewState::Saved
+                });
+                t.check_plan_preview = None;
+                t.check_report = None;
                 t.run_state = if has_pending {
                     AgentRunState::ReviewReady
                 } else {
@@ -4601,6 +4630,7 @@ impl DesktopService {
             );
             t.updated_at = short_now();
         }
+        g.workspace_agent.clear_thread_commit_intents(&active_id);
         broadcast_workspace_update(&mut g, Some(active_id));
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
@@ -4703,6 +4733,8 @@ impl DesktopService {
                 }
             }
             patch.recompute_digest();
+            t.check_plan_preview = None;
+            t.check_report = None;
             if had_valid_binding
                 && let (Some(grant), Some(ps)) = (grant_opt.as_ref(), policy_snap.as_ref())
                 && !grant.revoked
@@ -4720,7 +4752,92 @@ impl DesktopService {
         g.workspace_agent.snapshot(policy_epoch)
     }
 
+    pub fn workspace_set_guest_check_options(
+        &self,
+        recipe: CheckRecipe,
+        compare_original: bool,
+    ) -> WorkspaceAgentSnapshot {
+        let mut g = self.inner.lock().expect("service lock");
+        let policy_epoch = g.meta.policy_epoch;
+        let active_id = g.workspace_agent.active_thread_id.clone();
+        let grant_opt = g
+            .workspace_agent
+            .thread_by_id(&active_id)
+            .and_then(|t| t.staged_patch.as_ref())
+            .and_then(|p| g.workspace_agent.grants.get(&p.grant_id).cloned());
+        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+            t.check_recipe = recipe;
+            t.check_compare_original = compare_original;
+            if let (Some(patch), Some(grant)) = (t.staged_patch.as_mut(), grant_opt.as_ref())
+                && !grant.revoked
+                && let Ok(project) = open_grant_root(grant)
+            {
+                let pending: Vec<StagedFileEdit> = patch
+                    .edits
+                    .iter()
+                    .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
+                    .cloned()
+                    .collect();
+                if let Ok((changes, _)) = build_file_changes_for_edits(&project, &pending)
+                    && !changes.is_empty()
+                {
+                    let plan = CheckPlan::new(
+                        patch.candidate_digest.clone(),
+                        &project,
+                        changes,
+                        recipe,
+                        "",
+                        compare_original,
+                    );
+                    let summary = plan.summary();
+                    if let GuestCheckState::AwaitingApproval { command, .. } =
+                        &mut patch.guest_check
+                    {
+                        *command = summary.proposed_command.clone();
+                    }
+                    t.check_plan_preview = Some(summary);
+                }
+            }
+        }
+        broadcast_workspace_update(&mut g, Some(active_id));
+        g.workspace_agent.snapshot(policy_epoch)
+    }
+
     pub fn workspace_request_guest_check(&self) -> WorkspaceAgentSnapshot {
+        let (recipe, compare_original) = {
+            let g = self.inner.lock().expect("service lock");
+            let active = g.workspace_agent.active_thread();
+            let pending_paths: Vec<String> = active
+                .and_then(|t| t.staged_patch.as_ref())
+                .map(|p| {
+                    p.edits
+                        .iter()
+                        .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
+                        .map(|e| e.rel_path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let recipe = active
+                .map(|t| {
+                    if t.check_plan_preview.is_some() {
+                        t.check_recipe
+                    } else {
+                        CheckRecipe::default_for_paths(&pending_paths)
+                    }
+                })
+                .unwrap_or(CheckRecipe::Words);
+            let compare = active.is_none_or(|t| t.check_compare_original);
+            (recipe, compare)
+        };
+        self.workspace_request_guest_check_with_options(recipe, "", compare_original)
+    }
+
+    pub fn workspace_request_guest_check_with_options(
+        &self,
+        recipe: CheckRecipe,
+        term: &str,
+        compare_original: bool,
+    ) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let policy_epoch = g.meta.policy_epoch;
         let backend_label = g
@@ -4730,28 +4847,51 @@ impl DesktopService {
             .display_name
             .to_owned();
         let active_id = g.workspace_agent.active_thread_id.clone();
-        let grant_valid = g
+        let grant_opt = g
             .workspace_agent
             .thread_by_id(&active_id)
             .and_then(|t| t.staged_patch.as_ref())
-            .and_then(|p| g.workspace_agent.grants.get(&p.grant_id))
-            .is_some_and(|gr| !gr.revoked);
-        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
-            && t.mode == ChatMode::Agent
-            && grant_valid
+            .and_then(|p| g.workspace_agent.grants.get(&p.grant_id).cloned())
+            .filter(|gr| !gr.revoked);
+        if let (Some(grant), Some(t)) = (
+            grant_opt.as_ref(),
+            g.workspace_agent.thread_mut_by_id(&active_id),
+        ) && t.mode == ChatMode::Agent
             && let Some(patch) = t.staged_patch.as_mut()
         {
-            let files_copied: Vec<String> = patch
+            let pending: Vec<StagedFileEdit> = patch
                 .edits
                 .iter()
                 .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
-                .map(|e| e.rel_path.clone())
+                .cloned()
                 .collect();
-            if files_copied.is_empty() {
+            if pending.is_empty() {
                 return g.workspace_agent.snapshot(policy_epoch);
             }
+            let files_copied: Vec<String> = pending.iter().map(|e| e.rel_path.clone()).collect();
+            let (command_str, preview) = if let Ok(project) = open_grant_root(grant)
+                && let Ok((changes, _)) = build_file_changes_for_edits(&project, &pending)
+                && !changes.is_empty()
+            {
+                let plan = CheckPlan::new(
+                    patch.candidate_digest.clone(),
+                    &project,
+                    changes,
+                    recipe,
+                    term,
+                    compare_original,
+                );
+                let summary = plan.summary();
+                (summary.proposed_command.clone(), Some(summary))
+            } else {
+                let argv = recipe.command(term, &files_copied);
+                (format_command_line(&argv), None)
+            };
+            t.check_recipe = recipe;
+            t.check_compare_original = compare_original;
+            t.check_plan_preview = preview;
             patch.guest_check = GuestCheckState::AwaitingApproval {
-                command: "sh check.sh".into(),
+                command: command_str,
                 files_copied,
                 candidate_digest: patch.candidate_digest.clone(),
                 host_backend: backend_label,
@@ -4760,129 +4900,318 @@ impl DesktopService {
                 reason: "Approve isolated Linux check before execution.".into(),
             };
         }
+        broadcast_workspace_update(&mut g, Some(active_id));
         g.workspace_agent.snapshot(policy_epoch)
     }
 
-    /// Launches the approved isolated Linux guest check strictly through `ExecutionGuestController`.
+    /// Launches the approved isolated Linux guest check strictly through `ExecutionGuestController`
+    /// without blocking the service lock, supporting cancellation and generation/digest fencing.
     pub fn workspace_approve_and_run_guest_check(&self) -> WorkspaceAgentSnapshot {
-        let mut g = self.inner.lock().expect("service lock");
-        let policy_epoch = g.meta.policy_epoch;
-        let active_id = g.workspace_agent.active_thread_id.clone();
+        struct PendingGuestRun {
+            thread_id: String,
+            patch_id: String,
+            session_id: String,
+            candidate_digest: String,
+            command: String,
+            run_gen: u64,
+            grant_id: String,
+            grant_gen: u64,
+            plan: CheckPlan,
+            cancel_flag: Arc<AtomicBool>,
+            cancel_rx: smol::channel::Receiver<()>,
+        }
 
-        let Some((approved_cmd, approved_digest, current_digest, mut staged_files, grant_opt)) = g
-            .workspace_agent
-            .thread_by_id(&active_id)
-            .filter(|t| t.mode == ChatMode::Agent)
-            .and_then(|t| t.staged_patch.as_ref())
-            .and_then(|patch| match &patch.guest_check {
-                GuestCheckState::AwaitingApproval {
-                    command,
-                    candidate_digest,
-                    ..
-                } => {
-                    let map = patch
-                        .edits
-                        .iter()
-                        .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
-                        .map(|e| (e.rel_path.clone(), e.proposed_text.clone()))
-                        .collect::<BTreeMap<_, _>>();
-                    Some((
-                        command.clone(),
-                        candidate_digest.clone(),
-                        patch.candidate_digest.clone(),
-                        map,
-                        g.workspace_agent.grants.get(&patch.grant_id).cloned(),
-                    ))
+        let (snapshot, async_run) = {
+            let mut g = self.inner.lock().expect("service lock");
+            let policy_epoch = g.meta.policy_epoch;
+            let active_id = g.workspace_agent.active_thread_id.clone();
+
+            let Some((
+                approved_cmd,
+                approved_digest,
+                current_digest,
+                patch_id,
+                run_gen,
+                recipe,
+                compare_original,
+                pending_edits,
+                grant_opt,
+            )) = g
+                .workspace_agent
+                .thread_by_id(&active_id)
+                .filter(|t| t.mode == ChatMode::Agent)
+                .and_then(|t| {
+                    let patch = t.staged_patch.as_ref()?;
+                    match &patch.guest_check {
+                        GuestCheckState::AwaitingApproval {
+                            command,
+                            candidate_digest,
+                            ..
+                        } => {
+                            let pending: Vec<StagedFileEdit> = patch
+                                .edits
+                                .iter()
+                                .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
+                                .cloned()
+                                .collect();
+                            Some((
+                                command.clone(),
+                                candidate_digest.clone(),
+                                patch.candidate_digest.clone(),
+                                patch.patch_id.clone(),
+                                t.active_run_generation,
+                                t.check_recipe,
+                                t.check_compare_original,
+                                pending,
+                                g.workspace_agent.grants.get(&patch.grant_id).cloned(),
+                            ))
+                        }
+                        _ => None,
+                    }
+                })
+            else {
+                return g.workspace_agent.snapshot(policy_epoch);
+            };
+
+            let Some(grant) = grant_opt.filter(|gr| !gr.revoked) else {
+                return g.workspace_agent.snapshot(policy_epoch);
+            };
+            if approved_digest != current_digest {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    if let Some(patch) = t.staged_patch.as_mut() {
+                        patch.guest_check = GuestCheckState::Stale {
+                            prior_digest: approved_digest,
+                        };
+                    }
+                    t.run_state = AgentRunState::ReviewReady;
                 }
-                _ => None,
-            })
-        else {
-            return g.workspace_agent.snapshot(policy_epoch);
+                return g.workspace_agent.snapshot(policy_epoch);
+            }
+
+            let staged_files: BTreeMap<String, String> = pending_edits
+                .iter()
+                .map(|e| (e.rel_path.clone(), e.proposed_text.clone()))
+                .collect();
+            let plan_res = open_grant_root(&grant).and_then(|project| {
+                let (changes, stale) = build_file_changes_for_edits(&project, &pending_edits)?;
+                if !stale.is_empty() {
+                    return Err(format!(
+                        "Project files changed externally before guest check: {}",
+                        stale.join(", ")
+                    ));
+                }
+                Ok(CheckPlan::new(
+                    current_digest.clone(),
+                    &project,
+                    changes,
+                    recipe,
+                    "",
+                    compare_original,
+                ))
+            });
+            let plan = match plan_res {
+                Ok(p) => p,
+                Err(err) => {
+                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                        if let Some(patch) = t.staged_patch.as_mut() {
+                            patch.guest_check = GuestCheckState::Failed {
+                                candidate_digest: current_digest,
+                                command: approved_cmd,
+                                exit_code: -1,
+                                stdout: err,
+                            };
+                        }
+                        t.run_state = AgentRunState::ReviewReady;
+                    }
+                    return g.workspace_agent.snapshot(policy_epoch);
+                }
+            };
+
+            let op_id = format!("op-guest-{}", &Uuid::new_v4().simple().to_string()[..8]);
+            let outcome = g.workspace_agent.execution_guest.stage_and_launch(
+                &active_id,
+                &current_digest,
+                &op_id,
+                &approved_cmd,
+                &staged_files,
+            );
+            let mut spawned = None;
+            if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                t.check_plan_preview = Some(plan.summary());
+                if let Some(patch) = t.staged_patch.as_mut() {
+                    match outcome {
+                        Ok(GuestLaunchOutcome::Started { session_id, .. }) => {
+                            let cancel_flag = Arc::new(AtomicBool::new(false));
+                            let (cancel_tx, cancel_rx) = smol::channel::bounded(1);
+                            patch.guest_check = GuestCheckState::Running {
+                                command: approved_cmd.clone(),
+                                candidate_digest: current_digest.clone(),
+                            };
+                            t.run_state = AgentRunState::Running {
+                                activity: format!("Preparing isolated Linux check ({session_id})"),
+                                step: 2,
+                            };
+                            t.log_event(
+                                "guest-check",
+                                format!(
+                                    "Staged candidate {} into networkless Linux guest ({session_id}).",
+                                    &current_digest[..12.min(current_digest.len())]
+                                ),
+                            );
+                            spawned = Some((
+                                PendingGuestRun {
+                                    thread_id: active_id.clone(),
+                                    patch_id,
+                                    session_id,
+                                    candidate_digest: current_digest,
+                                    command: approved_cmd,
+                                    run_gen,
+                                    grant_id: grant.id.clone(),
+                                    grant_gen: grant.generation,
+                                    plan,
+                                    cancel_flag: Arc::clone(&cancel_flag),
+                                    cancel_rx,
+                                },
+                                cancel_flag,
+                                cancel_tx,
+                            ));
+                        }
+                        Ok(GuestLaunchOutcome::Unavailable {
+                            host_os,
+                            reason,
+                            setup_link,
+                        }) => {
+                            patch.guest_check = GuestCheckState::Unavailable {
+                                host_os,
+                                reason: reason.clone(),
+                                setup_link,
+                            };
+                            t.check_report = Some(plan.unavailable_report(reason.clone()));
+                            t.run_state = AgentRunState::ReviewReady;
+                            t.log_event(
+                                "guest-unavailable",
+                                format!(
+                                    "Linux guest pack unavailable ({reason}); zero host-shell fallback used."
+                                ),
+                            );
+                        }
+                        Err(err) => {
+                            patch.guest_check = GuestCheckState::Failed {
+                                candidate_digest: current_digest,
+                                command: approved_cmd,
+                                exit_code: -1,
+                                stdout: err,
+                            };
+                            t.run_state = AgentRunState::ReviewReady;
+                        }
+                    }
+                }
+                t.updated_at = short_now();
+            }
+            let pending_run = spawned.map(|(run, flag, tx)| {
+                g.workspace_agent
+                    .active_guest_cancels
+                    .insert(active_id.clone(), (flag, tx));
+                run
+            });
+            broadcast_workspace_update(&mut g, Some(active_id));
+            (g.workspace_agent.snapshot(policy_epoch), pending_run)
         };
 
-        if grant_opt.as_ref().is_none_or(|gr| gr.revoked) {
-            return g.workspace_agent.snapshot(policy_epoch);
-        }
-        if !staged_files.contains_key("check.sh")
-            && let Some(gr) = grant_opt.as_ref()
-            && let Ok(check_path) = validate_scoped_rel_path(&gr.root_path, "check.sh")
-            && let Ok(check_src) = fs::read_to_string(&check_path)
-        {
-            staged_files.insert("check.sh".into(), check_src);
-        }
-        if approved_digest != current_digest {
-            if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                if let Some(patch) = t.staged_patch.as_mut() {
-                    patch.guest_check = GuestCheckState::Stale {
-                        prior_digest: approved_digest,
-                    };
+        if let Some(run) = async_run {
+            let weak_inner = Arc::downgrade(&self.inner);
+            let step_weak = Weak::clone(&weak_inner);
+            let step_tid = run.thread_id.clone();
+            let step_gen = run.run_gen;
+            let step_flag = Arc::clone(&run.cancel_flag);
+            let on_step: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |activity| {
+                if step_flag.load(Ordering::Relaxed) {
+                    return;
                 }
-                t.run_state = AgentRunState::ReviewReady;
-            }
-            return g.workspace_agent.snapshot(policy_epoch);
-        }
-
-        let op_id = format!("op-guest-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let outcome = g.workspace_agent.execution_guest.stage_and_launch(
-            &active_id,
-            &current_digest,
-            &op_id,
-            &approved_cmd,
-            &staged_files,
-            vec!["/bin/sh".into(), "check.sh".into()],
-        );
-        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
-            && let Some(patch) = t.staged_patch.as_mut()
-        {
-            match outcome {
-                Ok(GuestLaunchOutcome::Started { session_id, .. }) => {
-                    patch.guest_check = GuestCheckState::Running {
-                        command: approved_cmd,
-                        candidate_digest: current_digest.clone(),
-                    };
-                    t.run_state = AgentRunState::Running {
-                        activity: format!("Running isolated Linux check ({session_id})"),
-                        step: 2,
-                    };
-                    t.log_event(
-                        "guest-check",
-                        format!(
-                            "Staged candidate {} into networkless Linux guest ({session_id}).",
-                            &current_digest[..12.min(current_digest.len())]
-                        ),
-                    );
+                if let Some(arc) = step_weak.upgrade()
+                    && let Ok(mut g) = arc.lock()
+                {
+                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&step_tid)
+                        && t.active_run_generation == step_gen
+                    {
+                        t.run_state = AgentRunState::Running { activity, step: 2 };
+                    }
+                    broadcast_workspace_update(&mut g, Some(step_tid.clone()));
                 }
-                Ok(GuestLaunchOutcome::Unavailable {
-                    host_os,
-                    reason,
-                    setup_link,
-                }) => {
-                    patch.guest_check = GuestCheckState::Unavailable {
-                        host_os,
-                        reason: reason.clone(),
-                        setup_link,
-                    };
+            });
+            self.runtime_bridge().spawn(async move {
+                let report = run
+                    .plan
+                    .execute_with_progress(Arc::clone(&run.cancel_flag), run.cancel_rx, on_step)
+                    .await;
+                let Some(arc) = weak_inner.upgrade() else {
+                    return;
+                };
+                let Ok(mut g) = arc.lock() else {
+                    return;
+                };
+                g.workspace_agent
+                    .active_guest_cancels
+                    .remove(&run.thread_id);
+                g.workspace_agent
+                    .execution_guest
+                    .finish_async_run(&run.session_id, &report.outcome);
+                let host_os = g
+                    .workspace_agent
+                    .execution_guest
+                    .backend()
+                    .host_os
+                    .to_owned();
+                let grant_ok = g
+                    .workspace_agent
+                    .grants
+                    .get(&run.grant_id)
+                    .is_some_and(|gr| !gr.revoked && gr.generation == run.grant_gen);
+                let fenced = !run.cancel_flag.load(Ordering::Relaxed)
+                    && !g.workspace_agent.gate_store.is_tombstoned(&run.thread_id)
+                    && grant_ok;
+                if fenced
+                    && let Some(t) = g.workspace_agent.thread_mut_by_id(&run.thread_id)
+                    && t.active_run_generation == run.run_gen
+                    && let Some(patch) = t.staged_patch.as_mut()
+                    && patch.patch_id == run.patch_id
+                {
+                    if patch.candidate_digest != run.candidate_digest {
+                        patch.guest_check = GuestCheckState::Stale {
+                            prior_digest: run.candidate_digest,
+                        };
+                    } else {
+                        patch.guest_check = match &report.outcome {
+                            CheckOutcome::Complete(receipt) if receipt.passed() => {
+                                GuestCheckState::Passed {
+                                    candidate_digest: run.candidate_digest,
+                                    command: run.command,
+                                    summary: report.label(),
+                                    stdout: receipt.output.clone(),
+                                }
+                            }
+                            CheckOutcome::Complete(receipt) => GuestCheckState::Failed {
+                                candidate_digest: run.candidate_digest,
+                                command: run.command,
+                                exit_code: receipt.exit_code,
+                                stdout: receipt.output.clone(),
+                            },
+                            CheckOutcome::Stopped => GuestCheckState::Cancelled,
+                            CheckOutcome::Unavailable(reason) => GuestCheckState::Unavailable {
+                                host_os,
+                                reason: reason.clone(),
+                                setup_link: "cloak://local/offline".into(),
+                            },
+                        };
+                        t.check_report = Some(report);
+                    }
                     t.run_state = AgentRunState::ReviewReady;
-                    t.log_event(
-                        "guest-unavailable",
-                        format!(
-                            "Linux guest pack unavailable ({reason}); zero host-shell fallback used."
-                        ),
-                    );
+                    t.updated_at = short_now();
                 }
-                Err(err) => {
-                    patch.guest_check = GuestCheckState::Failed {
-                        candidate_digest: current_digest,
-                        command: approved_cmd,
-                        exit_code: -1,
-                        stdout: err,
-                    };
-                    t.run_state = AgentRunState::ReviewReady;
-                }
-            }
-            t.updated_at = short_now();
+                broadcast_workspace_update(&mut g, Some(run.thread_id));
+            });
         }
-        g.workspace_agent.snapshot(policy_epoch)
+        snapshot
     }
 
     /// Exclusively records an observed exit frame from a live execution-only Linux guest.
@@ -4931,8 +5260,7 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         let active_id = g.workspace_agent.active_thread_id.clone();
         g.workspace_agent
-            .execution_guest
-            .destroy_session_for_thread(&active_id, "user_cancelled_check");
+            .cancel_guest_check_for_thread(&active_id, "user_cancelled_check");
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             if let Some(patch) = t.staged_patch.as_mut() {
                 patch.guest_check = GuestCheckState::Cancelled;
@@ -4940,12 +5268,15 @@ impl DesktopService {
             t.run_state = AgentRunState::ReviewReady;
             t.updated_at = short_now();
         }
+        broadcast_workspace_update(&mut g, Some(active_id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
-    /// Atomically applies selected staged edits without holding `self.inner.lock()` across disk I/O.
+    /// Atomically applies selected staged edits via capability-scoped `ProjectCommit`
+    /// (`cap_std` + `RenameFlags::EXCHANGE` + durable SQLite intent + `ReviewState::Uncertain`)
+    /// without holding `self.inner.lock()` across disk I/O.
     pub fn workspace_apply_staged_patch(&self) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let (policy_epoch, active_id, patch_id, grant, pending_edits) = {
+        let (policy_epoch, active_id, patch_id, grant, pending_edits, intent_store) = {
             let mut g = self.inner.lock().expect("service lock");
             let policy_epoch = g.meta.policy_epoch;
             let active_id = g.workspace_agent.active_thread_id.clone();
@@ -5042,243 +5373,227 @@ impl DesktopService {
             }
             if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
                 t.run_state = AgentRunState::Applying;
+                t.review_state = Some(ReviewState::Applying);
             }
+            let intent_store = g.workspace_agent.commit_intents.clone();
             (
                 policy_epoch,
                 active_id,
                 patch_clone.patch_id,
                 grant,
                 pending_edits,
+                intent_store,
             )
         };
 
-        // Unlocked Phase 1: re-hash EVERY selected file BEFORE touching a single byte!
-        let mut stale_files = Vec::new();
-        for edit in &pending_edits {
-            let check = validate_scoped_rel_path(&grant.root_path, &edit.rel_path).and_then(|p| {
-                fs::read(&p).map_err(|e| format!("Cannot read {}: {e}", edit.rel_path))
-            });
-            match check {
-                Ok(bytes) if sha256_hex(&bytes) != edit.base_sha256 => {
-                    stale_files.push(edit.rel_path.clone());
-                }
-                Ok(_) => {}
-                Err(err_msg) => {
-                    let mut g = self.inner.lock().expect("service lock");
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                        let prior_undo = t
-                            .staged_patch
-                            .as_ref()
-                            .is_some_and(|p| !p.undo_records.is_empty());
-                        let tail = if prior_undo {
-                            "No additional files were saved (earlier saved files still have Undo)."
-                        } else {
-                            "Nothing was saved."
-                        };
-                        if t.run_state == AgentRunState::Applying {
-                            t.run_state = AgentRunState::NeedsReview {
-                                reason: format!(
-                                    "Apply refused before first write: {err_msg}. {tail}"
-                                ),
-                            };
-                        }
-                        t.log_event(
-                            "apply-refused",
-                            format!("Pre-apply check refused: {err_msg}."),
-                        );
-                    }
-                    return Ok(g.workspace_agent.snapshot(policy_epoch));
-                }
-            }
-        }
-        if !stale_files.is_empty() {
-            let mut g = self.inner.lock().expect("service lock");
-            if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                let mut prior_undo = false;
-                if let Some(patch) = t.staged_patch.as_mut() {
-                    prior_undo = !patch.undo_records.is_empty();
-                    for edit in &mut patch.edits {
-                        if stale_files.contains(&edit.rel_path) {
-                            edit.status = StagedFileStatus::ConflictStale;
-                        }
-                    }
-                }
-                let save_note = if prior_undo {
-                    "No additional files were saved (earlier saved files still have Undo)"
-                } else {
-                    "Nothing was saved"
-                };
-                t.run_state = AgentRunState::NeedsReview {
-                    reason: format!(
-                        "Another editor changed {} during review. {save_note} — click Review again to refresh.",
-                        stale_files.join(", ")
-                    ),
-                };
-                t.log_event(
-                    "conflict",
+        // Unlocked Phase: capability-open root -> preflight every file -> atomic ProjectCommit.
+        let op_id = format!("apply-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let commit_result: Result<ReviewState, (String, Vec<String>)> = (|| {
+            let project = open_grant_root(&grant).map_err(|e| (e, Vec::new()))?;
+            let (changes, stale_files) = build_file_changes_for_edits(&project, &pending_edits)
+                .map_err(|e| (e, Vec::new()))?;
+            if !stale_files.is_empty() {
+                return Err((
                     format!(
-                        "Stopped apply before first write: stale disk bytes in {}.",
+                        "Another editor changed {} during review.",
                         stale_files.join(", ")
                     ),
-                );
+                    stale_files,
+                ));
             }
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
-        }
-
-        // Unlocked Phase 2: per-file fence + atomic verified replace + incremental commit.
-        let mut applied_names = Vec::new();
-        for edit in &pending_edits {
             {
-                let mut g = self.inner.lock().expect("service lock");
-                let (valid, grant_ok) =
-                    verify_mutation_fence(&g, &active_id, policy_epoch, &grant, &patch_id);
-                if !valid {
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
-                        && !applied_names.is_empty()
-                    {
-                        let undo_note = if grant_ok
-                            && t.staged_patch
-                                .as_ref()
-                                .is_some_and(|p| !p.undo_records.is_empty())
-                        {
-                            " (Undo available)"
-                        } else {
-                            ""
-                        };
-                        t.run_state = AgentRunState::NeedsReview {
-                            reason: format!(
-                                "Apply halted before {}. Already saved & verified{undo_note}: {}.",
-                                edit.rel_path,
-                                applied_names.join(", ")
-                            ),
-                        };
-                    }
-                    return Ok(g.workspace_agent.snapshot(g.meta.policy_epoch));
+                let g = self.inner.lock().expect("service lock");
+                if !verify_mutation_fence(&g, &active_id, policy_epoch, &grant, &patch_id) {
+                    return Err((
+                        "Folder grant or security posture changed before writing.".into(),
+                        Vec::new(),
+                    ));
                 }
             }
-            match atomic_verified_replace(
-                &grant.root_path,
-                &edit.rel_path,
-                &edit.base_sha256,
-                edit.proposed_text.as_bytes(),
-                &edit.proposed_sha256,
-                "cloak-tmp",
-            ) {
-                Ok(actual_sha) => {
-                    applied_names.push(edit.rel_path.clone());
-                    let undo_rec = AppliedUndoRecord {
-                        rel_path: edit.rel_path.clone(),
-                        applied_sha256: actual_sha,
-                        original_text: edit.original_text.clone(),
-                        applied_at: short_now(),
-                    };
-                    let mut g = self.inner.lock().expect("service lock");
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
-                        && let Some(patch) = t.staged_patch.as_mut()
-                        && patch.patch_id == patch_id
-                    {
-                        for e in &mut patch.edits {
-                            if e.rel_path == edit.rel_path {
-                                e.status = StagedFileStatus::Applied;
-                            }
-                        }
-                        patch.undo_records.push(undo_rec);
-                    }
-                }
-                Err(err_msg) => {
-                    let mut g = self.inner.lock().expect("service lock");
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                        if let Some(patch) = t.staged_patch.as_mut()
-                            && patch.patch_id == patch_id
-                        {
-                            patch.approval_binding = None;
-                            if err_msg.contains("changed externally") {
-                                for e in &mut patch.edits {
-                                    if e.rel_path == edit.rel_path
-                                        && e.status == StagedFileStatus::Pending
-                                    {
-                                        e.status = StagedFileStatus::ConflictStale;
-                                    }
-                                }
-                            }
-                        }
-                        let has_prior_undo = t
-                            .staged_patch
-                            .as_ref()
-                            .is_some_and(|p| !p.undo_records.is_empty());
-                        let saved_prefix = if applied_names.is_empty() {
-                            if has_prior_undo {
-                                "No additional files were saved; earlier saved files still have Undo available."
-                                    .to_owned()
-                            } else {
-                                "Nothing was saved.".to_owned()
-                            }
-                        } else {
-                            format!(
-                                "Saved & verified {} (Undo available): {}.",
-                                applied_names.len(),
-                                applied_names.join(", ")
-                            )
-                        };
-                        let partial_msg = format!(
-                            "Partial apply stopped on {}: {err_msg}. {saved_prefix}",
-                            edit.rel_path
-                        );
-                        t.run_state = AgentRunState::NeedsReview {
-                            reason: partial_msg.clone(),
-                        };
-                        t.log_event("apply-partial", partial_msg);
-                        t.updated_at = short_now();
-                    }
-                    return Ok(g.workspace_agent.snapshot(policy_epoch));
-                }
-            }
-        }
+            let commit = ProjectCommit {
+                operation: op_id.clone(),
+                thread_id: active_id.clone(),
+                patch_id: patch_id.clone(),
+                project,
+                changes,
+                undo: false,
+            };
+            Ok(commit.commit(&intent_store))
+        })();
 
         let mut g = self.inner.lock().expect("service lock");
-        let op_id = format!("apply-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let summary = format!(
-            "Saved & verified {}: {}",
-            if applied_names.len() == 1 {
-                "1 file".into()
-            } else {
-                format!("{} files", applied_names.len())
-            },
-            applied_names.join(", ")
-        );
-        let mut matched_patch = false;
-        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-            if let Some(patch) = t.staged_patch.as_mut()
-                && patch.patch_id == patch_id
-            {
-                matched_patch = true;
-                for edit in &mut patch.edits {
-                    if !edit.selected && edit.status == StagedFileStatus::Pending {
-                        edit.status = StagedFileStatus::Skipped;
+        match commit_result {
+            Ok(ReviewState::Saved) => {
+                let applied_names: Vec<String> =
+                    pending_edits.iter().map(|e| e.rel_path.clone()).collect();
+                let summary = format!(
+                    "Saved & verified {}: {}",
+                    if applied_names.len() == 1 {
+                        "1 file".into()
+                    } else {
+                        format!("{} files", applied_names.len())
+                    },
+                    applied_names.join(", ")
+                );
+                let mut matched_patch = false;
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    if let Some(patch) = t.staged_patch.as_mut()
+                        && patch.patch_id == patch_id
+                    {
+                        matched_patch = true;
+                        for pe in &pending_edits {
+                            for edit in &mut patch.edits {
+                                if edit.rel_path == pe.rel_path {
+                                    edit.status = StagedFileStatus::Applied;
+                                }
+                            }
+                            patch.undo_records.push(AppliedUndoRecord {
+                                rel_path: pe.rel_path.clone(),
+                                applied_sha256: pe.proposed_sha256.clone(),
+                                original_text: pe.original_text.clone(),
+                                applied_at: short_now(),
+                            });
+                        }
+                        for edit in &mut patch.edits {
+                            if !edit.selected && edit.status == StagedFileStatus::Pending {
+                                edit.status = StagedFileStatus::Skipped;
+                            }
+                        }
+                        patch.applied_operation_id = Some(op_id.clone());
                     }
+                    t.review_state = Some(ReviewState::Saved);
+                    if matched_patch {
+                        t.run_state = AgentRunState::Verified {
+                            summary: summary.clone(),
+                        };
+                    }
+                    t.log_event("apply", summary.clone());
+                    t.updated_at = short_now();
                 }
-                patch.applied_operation_id = Some(op_id.clone());
+                if matched_patch {
+                    g.workspace_agent
+                        .applied_patch_outcomes
+                        .insert(op_id, summary);
+                }
             }
-            if matched_patch {
-                t.run_state = AgentRunState::Verified {
-                    summary: summary.clone(),
-                };
+            Ok(ReviewState::Conflict(reason)) => {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    if let Some(patch) = t.staged_patch.as_mut()
+                        && patch.patch_id == patch_id
+                    {
+                        patch.approval_binding = None;
+                        for edit in &mut patch.edits {
+                            if edit.status == StagedFileStatus::Pending
+                                && reason.contains(&edit.rel_path)
+                            {
+                                edit.status = StagedFileStatus::ConflictStale;
+                            }
+                        }
+                    }
+                    t.review_state = Some(ReviewState::Conflict(reason.clone()));
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: reason.clone(),
+                    };
+                    t.log_event("conflict", reason);
+                    t.updated_at = short_now();
+                }
             }
-            t.log_event("apply", summary.clone());
-            t.updated_at = short_now();
-        }
-        if matched_patch {
-            g.workspace_agent
-                .applied_patch_outcomes
-                .insert(op_id, summary);
+            Ok(ReviewState::Uncertain(statuses)) => {
+                let summary_lines = statuses
+                    .iter()
+                    .map(|s| format!("{} · {}", s.path, s.state.label()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    if let Some(patch) = t.staged_patch.as_mut()
+                        && patch.patch_id == patch_id
+                    {
+                        patch.approval_binding = None;
+                        for st in &statuses {
+                            if st.state == FileDiskState::NeedsReview {
+                                for edit in &mut patch.edits {
+                                    if edit.rel_path == st.path {
+                                        edit.status = StagedFileStatus::ConflictStale;
+                                    }
+                                }
+                            } else if st.state == FileDiskState::MatchesRequested
+                                && let Some(pe) =
+                                    pending_edits.iter().find(|e| e.rel_path == st.path)
+                                && !patch.undo_records.iter().any(|u| u.rel_path == st.path)
+                            {
+                                patch.undo_records.push(AppliedUndoRecord {
+                                    rel_path: pe.rel_path.clone(),
+                                    applied_sha256: pe.proposed_sha256.clone(),
+                                    original_text: pe.original_text.clone(),
+                                    applied_at: short_now(),
+                                });
+                            }
+                        }
+                    }
+                    t.review_state = Some(ReviewState::Uncertain(statuses));
+                    let msg = format!(
+                        "Uncertain disk state after interrupted save — verify files before writing ({summary_lines})."
+                    );
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: msg.clone(),
+                    };
+                    t.log_event("apply-uncertain", msg);
+                    t.updated_at = short_now();
+                }
+            }
+            Ok(other) => {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    t.review_state = Some(other);
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: "Apply did not complete; review files before retrying.".into(),
+                    };
+                    t.updated_at = short_now();
+                }
+            }
+            Err((err_msg, stale_files)) => {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    let prior_undo = t
+                        .staged_patch
+                        .as_ref()
+                        .is_some_and(|p| !p.undo_records.is_empty());
+                    if let Some(patch) = t.staged_patch.as_mut() {
+                        for edit in &mut patch.edits {
+                            if stale_files.contains(&edit.rel_path) {
+                                edit.status = StagedFileStatus::ConflictStale;
+                            }
+                        }
+                    }
+                    let tail = if prior_undo {
+                        "No additional files were saved (earlier saved files still have Undo)."
+                    } else {
+                        "Nothing was saved."
+                    };
+                    let reason = if stale_files.is_empty() {
+                        format!("Apply refused before first write: {err_msg}. {tail}")
+                    } else {
+                        format!("{err_msg} {tail} — click Review again to refresh.")
+                    };
+                    t.review_state = Some(ReviewState::Conflict(reason.clone()));
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: reason.clone(),
+                    };
+                    t.log_event("conflict", reason);
+                    t.updated_at = short_now();
+                }
+            }
         }
         broadcast_workspace_update(&mut g, Some(active_id));
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
 
-    /// Atomically reverts applied files without holding `self.inner.lock()` across disk I/O.
+    /// Alias for `workspace_undo_last_apply` using capability-scoped atomic `ProjectCommit`.
+    pub fn workspace_undo_applied_patch(&self) -> Result<WorkspaceAgentSnapshot, ServiceError> {
+        self.workspace_undo_last_apply()
+    }
+
+    /// Atomically reverts applied files via `ProjectCommit` without holding `self.inner.lock()` across disk I/O.
     pub fn workspace_undo_last_apply(&self) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let (policy_epoch, active_id, patch_id, grant, records) = {
+        let (policy_epoch, active_id, patch_id, grant, records, intent_store) = {
             let mut g = self.inner.lock().expect("service lock");
             let policy_epoch = g.meta.policy_epoch;
             let active_id = g.workspace_agent.active_thread_id.clone();
@@ -5315,113 +5630,141 @@ impl DesktopService {
             }
             if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
                 t.run_state = AgentRunState::Applying;
+                t.review_state = Some(ReviewState::Undoing);
             }
-            (policy_epoch, active_id, patch_id, grant, records)
+            let intent_store = g.workspace_agent.commit_intents.clone();
+            (
+                policy_epoch,
+                active_id,
+                patch_id,
+                grant,
+                records,
+                intent_store,
+            )
         };
 
-        for rec in &records {
-            let check = validate_scoped_rel_path(&grant.root_path, &rec.rel_path)
-                .and_then(|p| {
-                    fs::read(&p).map_err(|e| format!("Cannot read {}: {e}", rec.rel_path))
-                })
-                .and_then(|bytes| {
-                    if sha256_hex(&bytes) != rec.applied_sha256 {
-                        Err(format!(
-                            "Cannot undo {}: file was modified after Cloak saved it.",
-                            rec.rel_path
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                });
-            if let Err(reason) = check {
-                let mut g = self.inner.lock().expect("service lock");
-                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                    t.run_state = AgentRunState::NeedsReview { reason };
-                }
-                return Ok(g.workspace_agent.snapshot(policy_epoch));
-            }
-        }
-
-        let mut reverted_names = Vec::new();
-        for rec in &records {
+        let op_id = format!("undo-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let undo_result: Result<ReviewState, String> = (|| {
+            let project = open_grant_root(&grant)?;
+            let changes = build_file_changes_for_undo(&project, &records)?;
             {
-                let mut g = self.inner.lock().expect("service lock");
-                let (valid, _) =
-                    verify_mutation_fence(&g, &active_id, policy_epoch, &grant, &patch_id);
-                if !valid {
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
-                        && !reverted_names.is_empty()
-                    {
-                        t.run_state = AgentRunState::NeedsReview {
-                            reason: format!(
-                                "Undo halted before {}. Already reverted: {}.",
-                                rec.rel_path,
-                                reverted_names.join(", ")
-                            ),
-                        };
-                    }
-                    return Ok(g.workspace_agent.snapshot(g.meta.policy_epoch));
+                let g = self.inner.lock().expect("service lock");
+                if !verify_mutation_fence(&g, &active_id, policy_epoch, &grant, &patch_id) {
+                    return Err(
+                        "Folder grant or security posture changed before reverting files.".into(),
+                    );
                 }
             }
-            let expected_orig_sha = sha256_hex(rec.original_text.as_bytes());
-            match atomic_verified_replace(
-                &grant.root_path,
-                &rec.rel_path,
-                &rec.applied_sha256,
-                rec.original_text.as_bytes(),
-                &expected_orig_sha,
-                "cloak-undo",
-            ) {
-                Ok(_) => {
-                    reverted_names.push(rec.rel_path.clone());
-                    let mut g = self.inner.lock().expect("service lock");
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
-                        && let Some(patch) = t.staged_patch.as_mut()
-                        && patch.patch_id == patch_id
-                    {
-                        for edit in &mut patch.edits {
-                            if edit.rel_path == rec.rel_path
-                                && edit.status == StagedFileStatus::Applied
-                            {
-                                edit.status = StagedFileStatus::Reverted;
-                            }
-                        }
-                        patch.undo_records.retain(|u| u.rel_path != rec.rel_path);
-                        if patch.undo_records.is_empty() {
-                            patch.applied_operation_id = None;
-                        }
-                    }
-                }
-                Err(err_msg) => {
-                    let mut g = self.inner.lock().expect("service lock");
-                    if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                        t.run_state = AgentRunState::NeedsReview {
-                            reason: format!(
-                                "Partial undo stopped on {}: {err_msg}. Reverted so far: {}.",
-                                rec.rel_path,
-                                if reverted_names.is_empty() {
-                                    "none".to_owned()
-                                } else {
-                                    reverted_names.join(", ")
-                                }
-                            ),
-                        };
-                    }
-                    return Ok(g.workspace_agent.snapshot(policy_epoch));
-                }
-            }
-        }
+            let commit = ProjectCommit {
+                operation: op_id,
+                thread_id: active_id.clone(),
+                patch_id: patch_id.clone(),
+                project,
+                changes,
+                undo: true,
+            };
+            Ok(commit.commit(&intent_store))
+        })();
 
         let mut g = self.inner.lock().expect("service lock");
+        match undo_result {
+            Ok(ReviewState::Undone) => {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    if let Some(patch) = t.staged_patch.as_mut()
+                        && patch.patch_id == patch_id
+                    {
+                        for rec in &records {
+                            for edit in &mut patch.edits {
+                                if edit.rel_path == rec.rel_path
+                                    && edit.status == StagedFileStatus::Applied
+                                {
+                                    edit.status = StagedFileStatus::Reverted;
+                                }
+                            }
+                        }
+                        patch.undo_records.clear();
+                        patch.applied_operation_id = None;
+                    }
+                    t.review_state = Some(ReviewState::Undone);
+                    t.run_state = AgentRunState::Verified {
+                        summary:
+                            "Undo complete — restored original file bytes and verified disk state."
+                                .into(),
+                    };
+                    t.log_event(
+                        "undo",
+                        "Verified disk match and atomically reverted applied files.",
+                    );
+                    t.updated_at = short_now();
+                }
+            }
+            Ok(ReviewState::Uncertain(statuses)) => {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    if let Some(patch) = t.staged_patch.as_mut()
+                        && patch.patch_id == patch_id
+                    {
+                        patch.undo_records.retain(|u| {
+                            statuses
+                                .iter()
+                                .find(|s| s.path == u.rel_path)
+                                .is_some_and(|s| s.state == FileDiskState::Unchanged)
+                        });
+                    }
+                    t.review_state = Some(ReviewState::Uncertain(statuses));
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: "Undo left uncertain disk state — compare files before writing."
+                            .into(),
+                    };
+                    t.updated_at = short_now();
+                }
+            }
+            Ok(ReviewState::Conflict(reason)) | Err(reason) => {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    t.review_state = Some(ReviewState::Conflict(reason.clone()));
+                    t.run_state = AgentRunState::NeedsReview { reason };
+                    t.updated_at = short_now();
+                }
+            }
+            Ok(other) => {
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                    t.review_state = Some(other);
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: "Undo did not complete; compare files on disk.".into(),
+                    };
+                    t.updated_at = short_now();
+                }
+            }
+        }
+        broadcast_workspace_update(&mut g, Some(active_id));
+        Ok(g.workspace_agent.snapshot(policy_epoch))
+    }
+
+    /// Reconciles any `ReviewState::Uncertain` commit state read-only against disk and clears
+    /// stale startup recovery intents once the user inspects/refreshes.
+    pub fn workspace_reconcile_uncertain_review(
+        &self,
+    ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
+        let has_patch = {
+            let g = self.inner.lock().expect("service lock");
+            g.workspace_agent
+                .active_thread()
+                .is_some_and(|t| t.staged_patch.is_some())
+        };
+        if has_patch {
+            return self.workspace_review_again();
+        }
+        let mut g = self.inner.lock().expect("service lock");
+        let policy_epoch = g.meta.policy_epoch;
+        let active_id = g.workspace_agent.active_thread_id.clone();
+        g.workspace_agent.clear_thread_commit_intents(&active_id);
         if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-            t.run_state = AgentRunState::Verified {
-                summary: "Undo complete — restored original file bytes and verified disk state."
-                    .into(),
-            };
+            t.review_state = None;
+            if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
+                t.run_state = AgentRunState::Ready;
+            }
             t.log_event(
-                "undo",
-                "Verified disk match and atomically reverted applied files.",
+                "commit-recovery",
+                "Cleared resolved uncertain commit notice after user review.",
             );
             t.updated_at = short_now();
         }
@@ -5429,14 +5772,46 @@ impl DesktopService {
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
 
+    /// Returns project files explicitly named in `question` that are absent from `read_paths`.
+    pub fn workspace_check_unread_named_files(
+        &self,
+        question: &str,
+        read_paths: &BTreeSet<String>,
+    ) -> Vec<String> {
+        let grant_opt = {
+            let g = self.inner.lock().expect("service lock");
+            g.workspace_agent
+                .active_thread()
+                .and_then(|t| t.project_grant_id.as_deref())
+                .and_then(|gid| g.workspace_agent.grants.get(gid))
+                .filter(|gr| !gr.revoked)
+                .cloned()
+        };
+        let Some(grant) = grant_opt else {
+            return Vec::new();
+        };
+        let Ok(project) = open_grant_root(&grant) else {
+            return Vec::new();
+        };
+        unread_named_files(&project, question, read_paths)
+    }
+
+    /// Inspects `package.json` read-only to distinguish user-facing package manager commands.
+    pub fn workspace_inspect_package_commands(name: &str, text: &str) -> Vec<String> {
+        package_commands(name, text)
+    }
+
     pub fn workspace_discard_staged_patch(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let active_id = g.workspace_agent.active_thread_id.clone();
         g.workspace_agent
-            .execution_guest
-            .destroy_session_for_thread(&active_id, "patch_discarded");
+            .cancel_guest_check_for_thread(&active_id, "patch_discarded");
+        g.workspace_agent.clear_thread_commit_intents(&active_id);
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             t.staged_patch = None;
+            t.review_state = Some(ReviewState::Discarded);
+            t.check_plan_preview = None;
+            t.check_report = None;
             t.run_state = AgentRunState::Ready;
             t.log_event(
                 "discard",
