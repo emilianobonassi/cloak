@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Regents Cloak Dev
+GenericName=Private AI Firewall (Dev)
+Comment=Isolated development build of Regents Cloak GPUI desktop shell
+Exec=env CLOAK_CHANNEL=dev cloak-desktop %u
+Icon=sh.regents.cloak-dev
+Terminal=false
+Categories=Development;System;Security;Utility;
+Keywords=AI;Privacy;Firewall;Local;LLM;Agent;Cloak;Dev;
+MimeType=x-scheme-handler/cloak-dev;
+StartupNotify=true
+StartupWMClass=sh.regents.cloak-dev
+X-GNOME-SingleWindow=true

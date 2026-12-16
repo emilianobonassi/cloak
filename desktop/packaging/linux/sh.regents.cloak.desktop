@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Regents Cloak
+GenericName=Private AI Firewall
+Comment=Local-first privacy firewall and workspace for AI chat, agents, and custody reviews
+Exec=cloak-desktop %u
+Icon=sh.regents.cloak
+Terminal=false
+Categories=Development;System;Security;Utility;
+Keywords=AI;Privacy;Firewall;Local;LLM;Agent;Cloak;
+MimeType=x-scheme-handler/cloak;
+StartupNotify=true
+StartupWMClass=sh.regents.cloak
+X-GNOME-SingleWindow=true

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>__BUNDLE_DISPLAY_NAME__</string>
+	<key>CFBundleExecutable</key>
+	<string>cloak-desktop</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>__BUNDLE_IDENTIFIER__</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>__BUNDLE_NAME__</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__BUNDLE_SHORT_VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUNDLE_VERSION__</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>__URL_SCHEME_NAME__</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>__URL_SCHEME__</string>
+			</array>
+		</dict>
+	</array>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Cloak reads upcoming Calendar events strictly on this Mac when you enable Calendar in Local Access settings. Nothing is sent over the network.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Cloak looks up Contacts mentioned in your prompt strictly on this Mac when you enable Contacts in Local Access settings. Nothing is sent over the network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Cloak uses your microphone for Local Voice dictation strictly on this Mac. Audio never leaves this Mac.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Cloak transcribes speech strictly on-device using macOS offline speech recognition. Audio is never sent to Apple or any server.</string>
+</dict>
+</plist>
