@@ -8,7 +8,8 @@
 //! - Read-only snapshot access (zero mutation during listing/rendering)
 
 use crate::spheres::local::break_ui::{LocalInboxEntry, SnapshotRow};
-use crate::spheres::local::catalog::{LocalPqcAuditReport, LoopbackServerEntry, ModelCategoryTab};
+use crate::spheres::local::catalog::{LocalPqcAuditReport, ModelCategoryTab};
+use crate::spheres::local::engines::{LocalEnginesInputs, LocalEnginesState};
 use crate::spheres::local::model_download::ActiveModelDownload;
 use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
 use crate::state::LocalSubTab;
@@ -87,7 +88,7 @@ impl StudioToolTab {
             Self::KvCache => "KV Cache",
             Self::PowerTools => "Power Tools",
             Self::StagedDecision => "Staged Decision",
-            Self::LocalServers => "Local Servers",
+            Self::LocalServers => "Local Servers & MLX",
         }
     }
 }
@@ -302,6 +303,7 @@ pub(crate) struct RecipePreviewResult {
 pub(crate) struct LocalUiState {
     pub bound_window_id: Option<WindowId>,
     pub _window_close_sub: Option<Subscription>,
+    pub _app_quit_sub: Option<Subscription>,
     pub _session_policy_sub: Option<Subscription>,
     pub active_page: LocalPage,
     pub last_synced_sub_tab: LocalSubTab,
@@ -317,7 +319,6 @@ pub(crate) struct LocalUiState {
     // Monotonic generation tokens (Invariant #2)
     pub download_gen: u64,
     pub model_disk_scan_gen: u64,
-    pub scan_gen: u64,
     pub import_gen: u64,
     pub benchmark_gen: u64,
     pub bench_submit_gen: u64,
@@ -383,9 +384,7 @@ pub(crate) struct LocalUiState {
     pub repetition_guard_enabled: bool,
     pub speculative_mode: &'static str,
     pub lora_unfiltered_enabled: bool,
-    pub scanning_servers: bool,
-    pub discovered_servers: Vec<LoopbackServerEntry>,
-    pub last_server_scan: Option<String>,
+    pub engines: LocalEnginesState,
     pub bench_suite: &'static str,
     pub bench_running: bool,
     pub bench_receipts_loaded: bool,
@@ -528,6 +527,7 @@ impl Default for LocalUiState {
         Self {
             bound_window_id: None,
             _window_close_sub: None,
+            _app_quit_sub: None,
             _session_policy_sub: None,
             active_page: LocalPage::AiProfile,
             last_synced_sub_tab: LocalSubTab::AiProfile,
@@ -539,7 +539,6 @@ impl Default for LocalUiState {
             show_agent_details: false,
             download_gen: 1,
             model_disk_scan_gen: 1,
-            scan_gen: 1,
             import_gen: 1,
             benchmark_gen: 1,
             bench_submit_gen: 1,
@@ -601,9 +600,7 @@ impl Default for LocalUiState {
             repetition_guard_enabled: true,
             speculative_mode: "DFlash 2 / MTP",
             lora_unfiltered_enabled: false,
-            scanning_servers: false,
-            discovered_servers: Vec::new(),
-            last_server_scan: None,
+            engines: LocalEnginesState::default(),
             bench_suite: "speed-mem-v1",
             bench_running: false,
             bench_receipts_loaded: false,
@@ -758,6 +755,7 @@ impl LocalUiState {
         self.studio_searching = false;
         self.recipes_cloud_preview = None;
         self.recipes_cloud_error = None;
+        self.engines.cancel_online_lora();
     }
 
     /// Immediately invalidates all collection- and recipe-scoped match, comparison, citation,
@@ -801,6 +799,7 @@ impl LocalUiState {
         self.website_searching = false;
         self.website_search_hits.clear();
         self.notebook_launch_notice = None;
+        self.engines.cancel_all(true);
     }
 
     fn cancel_all_jobs(&mut self) {
@@ -839,6 +838,7 @@ impl LocalUiState {
         self.studio_importing = false;
         self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
         self.secrets_broker_busy = false;
+        self.engines.cancel_all(false);
     }
 
     pub fn enforce_policy_teardown(
@@ -850,6 +850,7 @@ impl LocalUiState {
         if self.last_policy_epoch != policy_epoch {
             self.recipes_cloud_preview = None;
             self.recipes_cloud_error = None;
+            self.engines.cancel_online_lora();
         }
         if profile == SecurityProfile::LocalOnly || offline_enforced {
             self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
@@ -913,6 +914,7 @@ impl LocalUiState {
             }
             self.recipes_cloud_preview = None;
             self.recipes_cloud_error = None;
+            self.engines.cancel_online_lora();
             self.status_notice = match (had_dl, had_swarm, had_submit, has_website) {
                 (true, true, _, _) => Some(
                     "Privacy mode tightened: cancelled model download and stopped P2P seeding."
@@ -1209,6 +1211,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         cx,
     );
 
+    let engines_inputs = LocalEnginesInputs::init(window, cx);
     let win_key = window_id.to_owned();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
         if closed_id == live_win_id
@@ -1226,11 +1229,26 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
             ent.update(cx, |st, _| st.cancel_all_jobs());
         }
     });
+    let quit_key = window_id.to_owned();
+    let quit_sub = cx.on_app_quit(move |cx| {
+        if cx.has_global::<LocalWorkspaceGlobal>()
+            && let Some(ent) = cx
+                .global::<LocalWorkspaceGlobal>()
+                .windows
+                .get(&quit_key)
+                .cloned()
+        {
+            ent.update(cx, |st, _| st.cancel_all_jobs());
+        }
+        async {}
+    });
 
     entity.update(cx, |st, cx| {
         if st.capture_input.is_none() {
             st.bound_window_id = Some(live_win_id);
             st._window_close_sub = Some(close_sub);
+            st._app_quit_sub = Some(quit_sub);
+            st.engines.inputs = engines_inputs;
             st.capture_input = Some(capture_input);
             st.pending_guide_edit_input = Some(pending_guide_edit_input);
             st.onefold_path_input = Some(onefold_path_input);
