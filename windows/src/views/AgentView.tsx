@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2, ChevronDown, ChevronUp, CircleStop, Cpu, FileText, FolderOpen,
   LoaderCircle, Play, TriangleAlert,
@@ -16,7 +16,8 @@ import { deviceNoun } from "../lib/platform";
 import {
   agentPrimaryActionLabel, agentSavedConfirmation, agentStageLabel,
   agentStaleConflictMessage, installedBuiltInAgentModels, isAgentActivePhase,
-  isStaleProposalError, recommendedBuiltInDownload, selectBuiltInAgentModel,
+  isNewerAgentSnapshot, isStaleProposalError, recommendedBuiltInDownload,
+  selectBuiltInAgentModel,
 } from "../lib/agentUi";
 import { AlertBanner, ModelProgressStrip, SubtlePanel } from "../components/primitives";
 
@@ -53,6 +54,13 @@ export function AgentView({
   const [localError, setLocalError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<{ fileName: string; isSample: boolean } | null>(null);
   const opSeq = useSeqGuard();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const { downloads: dlProgress } = useModelDownloads(catalog, () => {
     void onRefreshState();
   });
@@ -70,8 +78,13 @@ export function AgentView({
   const noun = deviceNoun(state.platform);
 
   const applySnapshot = useCallback((next: AgentSessionSnapshotDto) => {
-    setSnapshot((prev) => (prev && next.generation < prev.generation ? prev : next));
-    if (next.phase === "applied" && next.lastApply?.status === "applied") {
+    let accepted = false;
+    setSnapshot((prev) => {
+      if (!isNewerAgentSnapshot(prev, next)) return prev;
+      accepted = true;
+      return next;
+    });
+    if (accepted && next.phase === "applied" && next.lastApply?.status === "applied") {
       const parts = next.lastApply.relativePath.split(/[\\/]/);
       const fileName = parts[parts.length - 1] || next.lastApply.relativePath;
       setSavedNotice({ fileName, isSample: next.isSampleProject });
@@ -85,11 +98,11 @@ export function AgentView({
         cloakIpc.projectAgentAction("capabilities") as Promise<AgentCapabilitiesDto>,
         cloakIpc.projectAgentAction("observe") as Promise<AgentSessionSnapshotDto>,
       ]);
-      if (!opSeq.isCurrent(seq)) return;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
       setCapabilities(caps);
       applySnapshot(snap);
     } catch (err) {
-      if (opSeq.isCurrent(seq)) setLocalError(errText(err));
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
     }
   }, [applySnapshot, opSeq]);
 
@@ -103,7 +116,7 @@ export function AgentView({
     const id = window.setInterval(() => {
       void (cloakIpc.projectAgentAction("observe") as Promise<AgentSessionSnapshotDto>)
         .then((next) => {
-          if (!cancelled) applySnapshot(next);
+          if (!cancelled && mountedRef.current) applySnapshot(next);
         })
         .catch(() => {});
     }, 350);
@@ -123,7 +136,7 @@ export function AgentView({
         pinnedModel: selectedBuiltIn.name,
         modelLabel: selectedBuiltIn.name,
       })) as AgentSessionSnapshotDto;
-      if (!opSeq.isCurrent(seq)) return;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
       setPendingFolder(null);
       setShowExactEdit(false);
       setExpandedSource(null);
@@ -131,21 +144,23 @@ export function AgentView({
       applySnapshot(snap);
       if (snap.suggestedPrompt) setDraftPrompt(snap.suggestedPrompt);
     } catch (err) {
-      if (opSeq.isCurrent(seq)) setLocalError(errText(err));
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
     } finally {
-      if (opSeq.isCurrent(seq)) setBusy(false);
+      if (opSeq.isCurrent(seq) && mountedRef.current) setBusy(false);
     }
   };
 
   const handlePickFolder = async () => {
+    const seq = opSeq.next();
     setLocalError(null);
     try {
       const picked = (await cloakIpc.projectAgentAction(
         "pick_folder",
       )) as AgentPickedFolderDto | null;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
       if (picked && picked.path) setPendingFolder(picked);
     } catch (err) {
-      setLocalError(errText(err));
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
     }
   };
 
@@ -160,26 +175,28 @@ export function AgentView({
         pinnedModel: selectedBuiltIn.name,
         modelLabel: selectedBuiltIn.name,
       })) as AgentSessionSnapshotDto;
-      if (!opSeq.isCurrent(seq)) return;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
       setPendingFolder(null);
       setShowExactEdit(false);
       setExpandedSource(null);
       setSavedNotice(null);
       applySnapshot(snap);
     } catch (err) {
-      if (opSeq.isCurrent(seq)) setLocalError(errText(err));
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
     } finally {
-      if (opSeq.isCurrent(seq)) setBusy(false);
+      if (opSeq.isCurrent(seq) && mountedRef.current) setBusy(false);
     }
   };
 
-  const ensurePinnedModelRunning = async (): Promise<boolean> => {
+  const ensurePinnedModelRunning = async (seq: number): Promise<boolean> => {
     const pinnedName = snapshot?.pinnedModel ?? selectedBuiltIn?.name;
     const target =
       installedBuiltIns.find((m) => m.name === pinnedName || m.id === pinnedName) ??
       selectedBuiltIn;
     if (!target) {
-      setLocalError("Install a built-in local model in Local Models first.");
+      if (opSeq.isCurrent(seq) && mountedRef.current) {
+        setLocalError("Install a built-in local model in Local Models first.");
+      }
       return false;
     }
     if (managed?.running && (managed.modelId === target.id || managed.modelName === target.name)) {
@@ -187,6 +204,7 @@ export function AgentView({
     }
     setStartingModel(true);
     const { status, error } = await startManagedLlamaChecked(target.id);
+    if (!opSeq.isCurrent(seq) || !mountedRef.current) return false;
     setStartingModel(false);
     onManagedUpdated(status);
     if (error || !status?.running) {
@@ -213,24 +231,27 @@ export function AgentView({
     setShowExactEdit(false);
     setExpandedSource(null);
     try {
-      const ready = await ensurePinnedModelRunning();
-      if (!opSeq.isCurrent(seq) || !ready) return;
+      const ready = await ensurePinnedModelRunning(seq);
+      if (!opSeq.isCurrent(seq) || !mountedRef.current || !ready) return;
       const snap = (await cloakIpc.projectAgentAction("start_turn", {
         prompt,
       })) as AgentSessionSnapshotDto;
-      if (!opSeq.isCurrent(seq)) return;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
       if (overridePrompt === undefined) setDraftPrompt("");
       applySnapshot(snap);
     } catch (err) {
-      if (opSeq.isCurrent(seq)) {
+      if (opSeq.isCurrent(seq) && mountedRef.current) {
         setLocalError(errText(err));
         const observed = (await cloakIpc
           .projectAgentAction("observe")
           .catch(() => null)) as AgentSessionSnapshotDto | null;
-        if (observed && opSeq.isCurrent(seq)) applySnapshot(observed);
+        if (observed && opSeq.isCurrent(seq) && mountedRef.current) applySnapshot(observed);
       }
     } finally {
-      if (opSeq.isCurrent(seq)) setBusy(false);
+      if (opSeq.isCurrent(seq) && mountedRef.current) {
+        setStartingModel(false);
+        setBusy(false);
+      }
     }
   };
 
@@ -238,12 +259,12 @@ export function AgentView({
     const seq = opSeq.next();
     try {
       const snap = (await cloakIpc.projectAgentAction("stop")) as AgentSessionSnapshotDto;
-      if (opSeq.isCurrent(seq)) {
+      if (opSeq.isCurrent(seq) && mountedRef.current) {
         applySnapshot(snap);
         onAnnounce("Stopping Cloak Agent");
       }
     } catch (err) {
-      if (opSeq.isCurrent(seq)) setLocalError(errText(err));
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
     }
   };
 
@@ -256,7 +277,7 @@ export function AgentView({
         operationId: proposal.operationId,
       })) as AgentApplyOutcomeDto;
       const snap = (await cloakIpc.projectAgentAction("observe")) as AgentSessionSnapshotDto;
-      if (!opSeq.isCurrent(seq)) return;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
       if (outcome.status === "applied") {
         setSavedNotice({ fileName: proposal.fileName, isSample: snap.isSampleProject });
         setShowExactEdit(false);
@@ -267,42 +288,68 @@ export function AgentView({
       }
       applySnapshot(snap);
     } catch (err) {
-      if (opSeq.isCurrent(seq)) {
+      if (opSeq.isCurrent(seq) && mountedRef.current) {
         setLocalError(errText(err));
         const observed = (await cloakIpc
           .projectAgentAction("observe")
           .catch(() => null)) as AgentSessionSnapshotDto | null;
-        if (observed && opSeq.isCurrent(seq)) applySnapshot(observed);
+        if (observed && opSeq.isCurrent(seq) && mountedRef.current) applySnapshot(observed);
       }
     } finally {
-      if (opSeq.isCurrent(seq)) setBusy(false);
+      if (opSeq.isCurrent(seq) && mountedRef.current) setBusy(false);
     }
   };
 
-  const handleDiscard = async (proposal: AgentStagedProposalDto) => {
+  const handleDiscard = async (proposal: AgentStagedProposalDto): Promise<boolean> => {
     const seq = opSeq.next();
     setBusy(true);
     setLocalError(null);
+    let discarded = false;
     try {
       const snap = (await cloakIpc.projectAgentAction("discard", {
         operationId: proposal.operationId,
       })) as AgentSessionSnapshotDto;
-      if (!opSeq.isCurrent(seq)) return;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return false;
       setShowExactEdit(false);
       setExpandedSource(null);
       applySnapshot(snap);
+      discarded = true;
     } catch (err) {
-      if (opSeq.isCurrent(seq)) setLocalError(errText(err));
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
     } finally {
-      if (opSeq.isCurrent(seq)) setBusy(false);
+      if (opSeq.isCurrent(seq) && mountedRef.current) setBusy(false);
     }
+    return discarded;
   };
 
   const handleRecheck = async (proposal: AgentStagedProposalDto) => {
-    await handleDiscard(proposal);
+    const discarded = await handleDiscard(proposal);
+    if (!discarded || !mountedRef.current) return;
     await handleStartTurn(
       `Read ${proposal.relativePath} again and propose an updated edit if still needed.`,
     );
+  };
+
+  const handleUseBuiltInEngine = async () => {
+    const seq = opSeq.next();
+    setLocalError(null);
+    try {
+      await cloakIpc.setLocalServer(null);
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
+      await onRefreshState();
+    } catch (err) {
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
+    }
+  };
+
+  const handleDownloadRecommended = async (modelId: string) => {
+    const seq = opSeq.next();
+    setLocalError(null);
+    try {
+      await cloakIpc.downloadGgufModel(modelId);
+    } catch (err) {
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
+    }
   };
 
   const handleClear = async () => {
@@ -311,7 +358,7 @@ export function AgentView({
     setLocalError(null);
     try {
       const snap = (await cloakIpc.projectAgentAction("clear")) as AgentSessionSnapshotDto;
-      if (!opSeq.isCurrent(seq)) return;
+      if (!opSeq.isCurrent(seq) || !mountedRef.current) return;
       setPendingFolder(null);
       setDraftPrompt("");
       setShowExactEdit(false);
@@ -319,9 +366,9 @@ export function AgentView({
       setSavedNotice(null);
       applySnapshot(snap);
     } catch (err) {
-      if (opSeq.isCurrent(seq)) setLocalError(errText(err));
+      if (opSeq.isCurrent(seq) && mountedRef.current) setLocalError(errText(err));
     } finally {
-      if (opSeq.isCurrent(seq)) setBusy(false);
+      if (opSeq.isCurrent(seq) && mountedRef.current) setBusy(false);
     }
   };
 
@@ -345,7 +392,10 @@ export function AgentView({
                 disabled={!excerpt}
                 aria-expanded={open}
                 onClick={() => setExpandedSource(open ? null : rel)}
-                className="inline-flex items-center gap-1 font-medium text-info hover:underline cursor-pointer disabled:cursor-default disabled:text-sec disabled:no-underline"
+                className={[
+                  "inline-flex items-center gap-1 font-medium text-info hover:underline",
+                  "cursor-pointer disabled:cursor-default disabled:text-sec disabled:no-underline",
+                ].join(" ")}
               >
                 <FileText aria-hidden="true" className="h-3 w-3" />
                 <span>Read {fileName}</span>
@@ -378,7 +428,7 @@ export function AgentView({
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => void cloakIpc.setLocalServer(null).then(() => onRefreshState())}
+                onClick={() => void handleUseBuiltInEngine()}
                 className="cloak-btn-primary text-[12px]"
               >
                 Use built-in engine
@@ -402,7 +452,12 @@ export function AgentView({
 
     if (selectedBuiltIn) {
       return (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-hairline bg-subtle px-3 py-2 text-[12px]">
+        <div
+          className={[
+            "flex flex-wrap items-center justify-between gap-2 rounded-[9px]",
+            "border border-hairline bg-subtle px-3 py-2 text-[12px]",
+          ].join(" ")}
+        >
           <div className="flex min-w-0 items-center gap-2 text-sec">
             <Cpu aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted" />
             <span className="truncate font-medium">
@@ -474,11 +529,7 @@ export function AgentView({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() =>
-                  void cloakIpc.downloadGgufModel(recommendedDownload.id).catch((err) => {
-                    setLocalError(errText(err));
-                  })
-                }
+                onClick={() => void handleDownloadRecommended(recommendedDownload.id)}
                 className="cloak-btn-primary text-[12px]"
               >
                 {hasPartial ? "Continue download" : `Download ${recommendedDownload.name}`}
@@ -575,7 +626,11 @@ export function AgentView({
             data-testid="agent.project.sample"
             disabled={!canStartProject}
             onClick={() => void handleChooseSample()}
-            className="flex w-full items-center justify-between gap-3 rounded-[10px] border border-hairline bg-card px-4 py-3.5 text-left cursor-pointer transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+            className={[
+              "flex w-full items-center justify-between gap-3 rounded-[10px]",
+              "border border-hairline bg-card px-4 py-3.5 text-left cursor-pointer",
+              "transition-colors hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50",
+            ].join(" ")}
           >
             <div className="min-w-0 space-y-0.5">
               <p className="text-[13.5px] font-semibold text-ink">Juniper Pottery</p>
@@ -668,7 +723,12 @@ export function AgentView({
         )}
 
         {(showExactEdit || proposal.changeRows.length === 0) && (
-          <pre className="select-text overflow-x-auto rounded-[8px] border border-hairline bg-subtle p-3 font-mono-cloak text-[11.5px] leading-relaxed text-ink">
+          <pre
+            className={[
+              "select-text overflow-x-auto rounded-[8px] border border-hairline",
+              "bg-subtle p-3 font-mono-cloak text-[11.5px] leading-relaxed text-ink",
+            ].join(" ")}
+          >
             {proposal.previewDiff}
           </pre>
         )}
@@ -836,7 +896,10 @@ export function AgentView({
                 {snap.sampleFiles.map((file) => (
                   <span
                     key={file}
-                    className="inline-flex items-center gap-1 rounded-[6px] border border-hairline bg-subtle px-2 py-0.5 font-mono-cloak text-[11.5px] text-sec"
+                    className={[
+                      "inline-flex items-center gap-1 rounded-[6px] border border-hairline",
+                      "bg-subtle px-2 py-0.5 font-mono-cloak text-[11.5px] text-sec",
+                    ].join(" ")}
                   >
                     <FileText aria-hidden="true" className="h-3 w-3 text-muted" />
                     {file}

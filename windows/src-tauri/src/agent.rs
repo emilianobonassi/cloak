@@ -68,14 +68,10 @@ pub async fn project_agent_action(
 
     match action.as_str() {
         "capabilities" => {
-            let mut caps = svc.capabilities();
-            if !caps.worker_found
-                && let Some(bin) = resolve_bundled_worker(&app)
-            {
-                caps.worker_found = true;
-                caps.available = true;
-                caps.worker_path = Some(bin.to_string_lossy().into_owned());
+            if let Some(bin) = resolve_bundled_worker(&app) {
+                svc.set_worker_binary(bin);
             }
+            let caps = svc.capabilities();
             serde_json::to_value(caps).map_err(|e| AppError::Storage(e.to_string()))
         }
         "observe" => {
@@ -157,15 +153,16 @@ pub async fn project_agent_action(
                     "Start your selected built-in local model in Local Models before running Cloak Agent.".into(),
                 ));
             }
-            if let Some(worker_path) = resolve_bundled_worker(&app)
-                && crate::pins::is_pinned(crate::pins::PINS, crate::pins::AGENT_WORKER)
-            {
-                crate::pins::check(
-                    crate::pins::PINS,
-                    crate::pins::AGENT_WORKER,
-                    Some(&worker_path),
-                )
-                .map_err(|(_, detail)| AppError::Storage(detail))?;
+            if let Some(worker_path) = resolve_bundled_worker(&app) {
+                if crate::pins::is_pinned(crate::pins::PINS, crate::pins::AGENT_WORKER) {
+                    crate::pins::check(
+                        crate::pins::PINS,
+                        crate::pins::AGENT_WORKER,
+                        Some(&worker_path),
+                    )
+                    .map_err(|(_, detail)| AppError::Storage(detail))?;
+                }
+                svc.set_worker_binary(worker_path);
             }
             let _ = runtime.turn_door(true).await;
             let door_port = runtime.door_port();

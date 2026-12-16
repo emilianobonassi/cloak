@@ -233,7 +233,8 @@ export function ChatView({
 }: ChatViewProps) {
   const zkapiReady = Boolean(phase3Status?.zkapiReady), cloakRunning = phase3Status?.torState === "running" && phase3Status?.vmState === "running";
   const cloudStop = phase3Status ? firstStop(phase3Status) : null, tempoAvailable = Boolean(credentialsStatus?.senderSidecarAvailable), isLocalProfile = state.securityProfile === "localOnly";
-  const [startingAgain, setStartingAgain] = useState(false), [workspaceTab, setWorkspaceTab] = useState<"chat" | "agent">("chat"), [pickedRoute, setPickedRoute] = useState<DoorRoute>(() => (!routeAllowedInProfile(state.defaultRoute, state.securityProfile) || (state.defaultRoute === "tempo" && !tempoAvailable) ? "local" : state.defaultRoute));
+  const [workspaceTab, setWorkspaceTab] = useState<"chat" | "agent">("chat");
+  const [startingAgain, setStartingAgain] = useState(false), [pickedRoute, setPickedRoute] = useState<DoorRoute>(() => (!routeAllowedInProfile(state.defaultRoute, state.securityProfile) || (state.defaultRoute === "tempo" && !tempoAvailable) ? "local" : state.defaultRoute));
   const chat = history.openChat, { messages } = chat, [visibleLimit, setVisibleLimit] = useState(WINDOW_STEP);
   const [readingModels, setReadingModels] = useState(false), sending = chat.pending !== null || readingModels, [starting, setStarting] = useState<string | null>(null);
   const modelStart = useRef<Promise<{ status: ManagedLlamaStatusDto | null; error: unknown | null }> | null>(null), [cloakStarts, setCloakStarts] = useState<Record<string, { started: number; stop: AbortController }>>({});
@@ -728,14 +729,74 @@ export function ChatView({
       <div className="@container flex min-w-0 flex-1 flex-col gap-4">
         <header className="space-y-2 pb-2 border-b border-hairline">
           <div className="flex flex-wrap items-center gap-2">
-            {onToggleDrawer && workspaceTab === "chat" && <button type="button" aria-label={drawerOpen ? "Hide chats sidebar" : "Show chats sidebar"} aria-expanded={drawerOpen} title={`${drawerOpen ? "Hide" : "Show"} chats sidebar (Ctrl+Alt+S)`} onClick={onToggleDrawer} className={`inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[7px] border cursor-pointer transition-colors ${drawerOpen ? "border-strong bg-active text-ink" : "border-hairline bg-card text-sec hover:bg-hover hover:text-ink"}`}><PanelLeft aria-hidden="true" className="h-4 w-4" /></button>}
-            <div role="tablist" aria-label="Chat workspace mode" className="inline-flex shrink-0 items-center rounded-[8px] border border-hairline bg-subtle p-0.5">
-              <button type="button" role="tab" aria-selected={workspaceTab === "chat"} data-testid="chat.tab.chat" onClick={() => setWorkspaceTab("chat")} className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium cursor-pointer transition-colors ${workspaceTab === "chat" ? "bg-card text-ink shadow-xs" : "text-sec hover:text-ink"}`}>Chat</button>
-              <button type="button" role="tab" aria-selected={workspaceTab === "agent"} data-testid="chat.tab.agent" onClick={() => setWorkspaceTab("agent")} className={`rounded-[6px] px-2.5 py-1 text-[12px] font-medium cursor-pointer transition-colors ${workspaceTab === "agent" ? "bg-card text-ink shadow-xs" : "text-sec hover:text-ink"}`}>Agent</button>
+            {onToggleDrawer && workspaceTab === "chat" && (
+              <button
+                type="button"
+                aria-label={drawerOpen ? "Hide chats sidebar" : "Show chats sidebar"}
+                aria-expanded={drawerOpen}
+                title={`${drawerOpen ? "Hide" : "Show"} chats sidebar (Ctrl+Alt+S)`}
+                onClick={onToggleDrawer}
+                className={[
+                  "inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center",
+                  "rounded-[7px] border cursor-pointer transition-colors",
+                  drawerOpen
+                    ? "border-strong bg-active text-ink"
+                    : "border-hairline bg-card text-sec hover:bg-hover hover:text-ink",
+                ].join(" ")}
+              >
+                <PanelLeft aria-hidden="true" className="h-4 w-4" />
+              </button>
+            )}
+            <div
+              role="tablist"
+              aria-label="Chat workspace mode"
+              className="inline-flex shrink-0 items-center rounded-[8px] border border-hairline bg-subtle p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={workspaceTab === "chat"}
+                data-testid="chat.tab.chat"
+                onClick={() => setWorkspaceTab("chat")}
+                className={[
+                  "rounded-[6px] px-2.5 py-1 text-[12px] font-medium cursor-pointer transition-colors",
+                  workspaceTab === "chat"
+                    ? "bg-card text-ink shadow-xs"
+                    : "text-sec hover:text-ink",
+                ].join(" ")}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={workspaceTab === "agent"}
+                data-testid="chat.tab.agent"
+                onClick={() => setWorkspaceTab("agent")}
+                className={[
+                  "rounded-[6px] px-2.5 py-1 text-[12px] font-medium cursor-pointer transition-colors",
+                  workspaceTab === "agent"
+                    ? "bg-card text-ink shadow-xs"
+                    : "text-sec hover:text-ink",
+                ].join(" ")}
+              >
+                Agent
+              </button>
             </div>
             {workspaceTab === "chat" && (
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                <CloudProviderPicker state={state} route={route} chatStarted={chatStarted} switchesHere={switchesHere} tempoAvailable={tempoAvailable} credentialsStatus={credentialsStatus} phase3Status={phase3Status} onSelectRoute={chooseRoute} onConfigureProvider={(tab) => onOpenPrivateCloud(tab)} onOpenLocalModels={onOpenLocalModels} />
+                <CloudProviderPicker
+                  state={state}
+                  route={route}
+                  chatStarted={chatStarted}
+                  switchesHere={switchesHere}
+                  tempoAvailable={tempoAvailable}
+                  credentialsStatus={credentialsStatus}
+                  phase3Status={phase3Status}
+                  onSelectRoute={chooseRoute}
+                  onConfigureProvider={(tab) => onOpenPrivateCloud(tab)}
+                  onOpenLocalModels={onOpenLocalModels}
+                />
               </div>
             )}
             <div className="flex flex-wrap shrink-0 items-center gap-1.5">
@@ -777,7 +838,13 @@ export function ChatView({
           />
         </div>
 
-        <div className={`${workspaceTab === "chat" ? "grid" : "hidden"} min-h-0 flex-1 grid-rows-[1fr_auto] gap-4 overflow-y-auto overscroll-contain @3xl:grid-cols-[1fr_256px] @3xl:grid-rows-1`}>
+        <div
+          className={[
+            workspaceTab === "chat" ? "grid" : "hidden",
+            "min-h-0 flex-1 grid-rows-[1fr_auto] gap-4 overflow-y-auto overscroll-contain",
+            "@3xl:grid-cols-[1fr_256px] @3xl:grid-rows-1",
+          ].join(" ")}
+        >
           <div className="flex min-w-0 flex-col gap-3 @3xl:min-h-0">
             <div ref={transcriptRef} onScroll={(e) => { const el = e.currentTarget; nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 64; }} className={`cloak-card flex-1 overflow-y-auto overscroll-contain p-4 @max-3xl:[contain:size] ${preview ? "@max-3xl:min-h-16" : "@max-3xl:min-h-32"}`} aria-label="Conversation transcript">
               <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3">

@@ -10,6 +10,7 @@ import {
   agentStaleConflictMessage,
   installedBuiltInAgentModels,
   isAgentActivePhase,
+  isNewerAgentSnapshot,
   isStaleProposalError,
   recommendedBuiltInDownload,
   selectBuiltInAgentModel,
@@ -90,6 +91,30 @@ test("Juniper Pottery sample UX copy and stale conflict wording match spec", () 
   );
   assert.equal(isStaleProposalError({ lastErrorCode: "stale_file" }), true);
   assert.equal(isStaleProposalError({ lastErrorCode: "limit_exceeded" }), false);
+});
+
+test("isNewerAgentSnapshot enforces monotonic (generation, revision) ordering", () => {
+  assert.equal(isNewerAgentSnapshot(null, { generation: 1, revision: 0 }), true);
+  assert.equal(
+    isNewerAgentSnapshot({ generation: 2, revision: 5 }, { generation: 2, revision: 4 }),
+    false,
+  );
+  assert.equal(
+    isNewerAgentSnapshot({ generation: 2, revision: 5 }, { generation: 2, revision: 5 }),
+    true,
+  );
+  assert.equal(
+    isNewerAgentSnapshot({ generation: 2, revision: 5 }, { generation: 2, revision: 6 }),
+    true,
+  );
+  assert.equal(
+    isNewerAgentSnapshot({ generation: 3, revision: 1 }, { generation: 2, revision: 99 }),
+    false,
+  );
+  assert.equal(
+    isNewerAgentSnapshot({ generation: 2, revision: 99 }, { generation: 3, revision: 0 }),
+    true,
+  );
 });
 
 test("Cloak Agent built-in local model selection ignores uninstalled and non-runnable models", () => {

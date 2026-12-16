@@ -82,7 +82,11 @@ fn sse_answer(text: &str) -> String {
         "usage": {"input_tokens": 24, "output_tokens": 12, "total_tokens": 36}
     });
     format!(
-        "event: response.output_text.delta\ndata: {}\n\nevent: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+        concat!(
+            "event: response.output_text.delta\ndata: {}\n\n",
+            "event: response.output_item.done\ndata: {}\n\n",
+            "event: response.completed\ndata: {}\n\n",
+        ),
         json!({"type": "response.output_text.delta", "delta": text}),
         json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
         json!({"type": "response.completed", "response": resp})
@@ -213,7 +217,11 @@ async fn end_to_end_turn1_turn2_discard_apply_replay_and_yarn_fixture() {
             ),
             4 | 5 => {
                 let (fref, sha) = saved_ref_clone.lock().unwrap().clone();
-                let diff = "--- a/README.md\n+++ b/README.md\n@@ -1,1 +1,1 @@\n-Run the tests with npm test.\n+Run the tests with pnpm test.\n";
+                let diff = concat!(
+                    "--- a/README.md\n+++ b/README.md\n@@ -1,1 +1,1 @@\n",
+                    "-Run the tests with npm test.\n",
+                    "+Run the tests with pnpm test.\n",
+                );
                 (
                     200,
                     sse_function_call(

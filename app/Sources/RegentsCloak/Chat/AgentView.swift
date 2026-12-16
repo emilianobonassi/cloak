@@ -71,6 +71,7 @@ struct AgentApplyOutcomeDTO: Decodable, Sendable, Equatable {
 struct AgentSessionSnapshotDTO: Decodable, Sendable, Equatable {
     let sessionId: String
     let generation: UInt64
+    let revision: UInt64
     let phase: String
     let projectRoot: String?
     let projectName: String?
@@ -109,20 +110,14 @@ private struct AgentStartTurnParams: Encodable, Sendable {
     let prompt: String
     let doorBaseUrl: String
     let doorToken: String
-    let policyEpoch: UInt64
-    let securityProfile: String
-    let offlineSessionEnforced: Bool
-    let appsPaused: Bool
-    let postureHash: String?
+    let dataDir: String
+    let dimensions: PolicyDimensions
 }
 
 private struct AgentApplyParams: Encodable, Sendable {
     let operationId: String
-    let policyEpoch: UInt64
-    let securityProfile: String
-    let offlineSessionEnforced: Bool
-    let appsPaused: Bool
-    let postureHash: String?
+    let dataDir: String
+    let dimensions: PolicyDimensions
 }
 
 private struct AgentOperationParams: Encodable, Sendable {
@@ -195,9 +190,10 @@ final class CloakAgentStore {
     }
 
     private func pollOnce() async {
+        let gen = opGeneration
         do {
             let snap: AgentSessionSnapshotDTO = try await CloakFFI.invokeDetached("agent.observe")
-            if let current = snapshot, snap.generation < current.generation { return }
+            guard opGeneration == gen else { return }
             applySnapshot(snap)
         } catch {
             // Keep polling quiet on transient observe races.
@@ -305,16 +301,16 @@ final class CloakAgentStore {
             return
         }
         let token = door.registerInternalProjectAgentToken()
-        let livePolicy = AgentHomeStore.shared.livePolicy
+        let dimensions = AgentHomeStore.liveDimensions(
+            settings: chat.settings,
+            supervisor: chat.supervisor
+        )
         let params = AgentStartTurnParams(
             prompt: prompt,
             doorBaseUrl: door.baseURL,
             doorToken: token,
-            policyEpoch: livePolicy?.policyEpoch ?? 1,
-            securityProfile: chat.settings.effectiveSecurityProfile.rawValue,
-            offlineSessionEnforced: chat.settings.offlineSessionEnforced,
-            appsPaused: door.isPaused,
-            postureHash: livePolicy?.postureHash
+            dataDir: Launch.layout.support.path,
+            dimensions: dimensions
         )
         do {
             let snap: AgentSessionSnapshotDTO = try await CloakFFI.invokeDetached(
@@ -348,14 +344,14 @@ final class CloakAgentStore {
         let gen = nextGen()
         busy = true
         localError = nil
-        let livePolicy = AgentHomeStore.shared.livePolicy
+        let dimensions = AgentHomeStore.liveDimensions(
+            settings: chat.settings,
+            supervisor: chat.supervisor
+        )
         let params = AgentApplyParams(
             operationId: proposal.operationId,
-            policyEpoch: livePolicy?.policyEpoch ?? 1,
-            securityProfile: chat.settings.effectiveSecurityProfile.rawValue,
-            offlineSessionEnforced: chat.settings.offlineSessionEnforced,
-            appsPaused: AppDelegate.current?.door.isPaused ?? false,
-            postureHash: livePolicy?.postureHash
+            dataDir: Launch.layout.support.path,
+            dimensions: dimensions
         )
         do {
             let outcome: AgentApplyOutcomeDTO = try await CloakFFI.invokeDetached(
@@ -381,28 +377,32 @@ final class CloakAgentStore {
         if opGeneration == gen { busy = false }
     }
 
-    func discardProposal(_ proposal: AgentStagedProposalDTO) async {
+    @discardableResult
+    func discardProposal(_ proposal: AgentStagedProposalDTO) async -> Bool {
         let gen = nextGen()
         busy = true
         localError = nil
+        var discarded = false
         do {
             let snap: AgentSessionSnapshotDTO = try await CloakFFI.invokeDetached(
                 "agent.discard",
                 params: AgentOperationParams(operationId: proposal.operationId)
             )
-            guard opGeneration == gen else { return }
+            guard opGeneration == gen else { return false }
             showExactEdit = false
             expandedSourcePath = nil
             applySnapshot(snap)
+            discarded = true
         } catch {
-            guard opGeneration == gen else { return }
+            guard opGeneration == gen else { return false }
             localError = error.localizedDescription
         }
         if opGeneration == gen { busy = false }
+        return discarded
     }
 
     func recheckProposal(_ proposal: AgentStagedProposalDTO, chat: Chat) async {
-        await discardProposal(proposal)
+        guard await discardProposal(proposal) else { return }
         let prompt = "Read \(proposal.relativePath) again and propose an updated edit if still needed."
         await startTurn(chat: chat, overridePrompt: prompt)
     }
@@ -429,6 +429,12 @@ final class CloakAgentStore {
     }
 
     private func applySnapshot(_ snap: AgentSessionSnapshotDTO) {
+        if let current = snapshot {
+            if snap.generation < current.generation { return }
+            if snap.generation == current.generation && snap.revision < current.revision {
+                return
+            }
+        }
         snapshot = snap
         if snap.phase == "applied", let apply = snap.lastApply, apply.status == "applied" {
             let fileName = (apply.relativePath as NSString).lastPathComponent
@@ -737,7 +743,9 @@ struct AgentView: View {
                 let hostLabel = recommended.hosts.isEmpty
                     ? "verified source"
                     : recommended.hosts.joined(separator: ", ")
-                Text("Recommended for this Mac: \(recommended.model.label) (\(sizeLabel) from \(hostLabel)). Nothing downloads until you confirm.")
+                let recommendedSummary = "Recommended for this Mac: \(recommended.model.label) "
+                    + "(\(sizeLabel) from \(hostLabel)). Nothing downloads until you confirm."
+                Text(recommendedSummary)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if recommended.isUnderWay {

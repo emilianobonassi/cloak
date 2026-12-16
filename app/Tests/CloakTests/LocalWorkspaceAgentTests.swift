@@ -66,6 +66,8 @@ struct LocalWorkspaceAgentTests {
             let modelLabel: String
         }
         struct Snap: Decodable {
+            let generation: UInt64
+            let revision: UInt64
             let phase: String
             let projectRoot: String?
             let projectName: String?
@@ -84,6 +86,7 @@ struct LocalWorkspaceAgentTests {
             params: ChooseSample(pinnedModel: "qwen4-local", modelLabel: "Qwen4 Local")
         )
         #expect(chosen.phase == "ready")
+        #expect(chosen.revision >= 1)
         #expect(chosen.isSampleProject)
         #expect(chosen.projectName == "Juniper Pottery")
         #expect(chosen.sampleFiles == ["index.md", "workshop.md"])
@@ -93,11 +96,87 @@ struct LocalWorkspaceAgentTests {
 
         let observed: Snap = try CloakFFI.invoke("agent.observe")
         #expect(observed.projectName == "Juniper Pottery")
+        #expect(observed.generation == chosen.generation)
+        #expect(observed.revision == chosen.revision)
 
         let cleared: Snap = try CloakFFI.invoke("agent.clear")
         #expect(cleared.phase == "empty")
+        #expect(cleared.generation > chosen.generation)
         #expect(cleared.projectRoot == nil)
         #expect(!FileManager.default.fileExists(atPath: root))
+    }
+
+    @Test("Built-in LocalLlama wire contract preserves tools_json, tool_calls, and tool_call_id")
+    func localLlamaStructuredToolsRoundTrip() throws {
+        let reqBody = try JSONSerialization.data(withJSONObject: [
+            "model": "qwen3.5-9b",
+            "tools": [[
+                "type": "function",
+                "function": [
+                    "name": "read_file",
+                    "description": "Read a project file",
+                    "parameters": [
+                        "type": "object",
+                        "properties": ["path": ["type": "string"]],
+                        "required": ["path"],
+                    ],
+                ],
+            ]],
+            "messages": [
+                ["role": "system", "content": "Use tools to inspect files."],
+                ["role": "user", "content": "Read README.md"],
+                [
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [[
+                        "id": "call_read_1",
+                        "type": "function",
+                        "function": [
+                            "name": "read_file",
+                            "arguments": #"{"path":"README.md"}"#,
+                        ],
+                    ]],
+                ],
+                [
+                    "role": "tool",
+                    "tool_call_id": "call_read_1",
+                    "content": #"{"path":"README.md","content":"Run npm test."}"#,
+                ],
+            ],
+        ])
+
+        let parsed = LocalOpenAIRequest.parse(
+            from: reqBody,
+            supportsVision: false,
+            supportsTools: true
+        )
+        let toolsJSON = try #require(parsed.toolsJSON)
+        #expect(toolsJSON.contains("read_file"))
+        #expect(parsed.messages.count == 4)
+        #expect(parsed.messages[0].role == "system")
+        #expect(parsed.messages[2].toolCalls.count == 1)
+        #expect(parsed.messages[2].toolCalls[0].id == "call_read_1")
+        #expect(parsed.messages[3].role == "tool")
+        #expect(parsed.messages[3].toolCallID == "call_read_1")
+
+        let wire = try #require(
+            LocalLlama.request(parsed.messages, reasoningEffort: nil, toolsJSON: toolsJSON)
+        )
+        let wireObj = try #require(
+            try JSONSerialization.jsonObject(with: wire) as? [String: Any]
+        )
+        #expect((wireObj["tools_json"] as? String)?.contains("read_file") == true)
+
+        let replyJSON = try Self.completionJSON(
+            content: "",
+            toolCalls: [(id: "call_read_2", name: "read_file", args: #"{"path":"package.json"}"#)]
+        )
+        let answer = try #require(LocalLlama.answer(replyJSON))
+        #expect(answer.finishReason == "tool_calls")
+        #expect(answer.toolCalls.count == 1)
+        #expect(answer.toolCalls[0].id == "call_read_2")
+        #expect(answer.toolCalls[0].name == "read_file")
+        #expect(answer.toolCalls[0].argumentsJSON.contains("package.json"))
     }
 
     @Test("Door internal project-agent token enforces POST /v1/responses + project_agent policy even when apps paused")

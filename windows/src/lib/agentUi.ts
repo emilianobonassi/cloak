@@ -7,6 +7,15 @@ export function isAgentActivePhase(
   return phase === "running" || phase === "stopping" || phase === "finishing_save";
 }
 
+export function isNewerAgentSnapshot(
+  prev: Pick<AgentSessionSnapshotDto, "generation" | "revision"> | null,
+  next: Pick<AgentSessionSnapshotDto, "generation" | "revision">,
+): boolean {
+  if (!prev) return true;
+  if (next.generation !== prev.generation) return next.generation > prev.generation;
+  return next.revision >= prev.revision;
+}
+
 export function agentStageLabel(
   snapshot: Pick<
     AgentSessionSnapshotDto,

@@ -113,6 +113,8 @@ pub struct TurnTimings {
 pub struct AgentSessionSnapshot {
     pub session_id: String,
     pub generation: u64,
+    #[serde(default)]
+    pub revision: u64,
     pub phase: SessionPhase,
     pub project_root: Option<String>,
     pub project_name: Option<String>,
@@ -296,6 +298,7 @@ async fn read_worker_frame<R: AsyncRead + Unpin>(
 struct SessionState {
     session_id: String,
     generation: u64,
+    revision: u64,
     phase: SessionPhase,
     grant: Option<ProjectGrant>,
     is_sample_project: bool,
@@ -325,6 +328,7 @@ impl SessionState {
         Self {
             session_id: format!("sess_{}", Uuid::new_v4().simple()),
             generation,
+            revision: 0,
             phase: SessionPhase::Empty,
             grant: None,
             is_sample_project: false,
@@ -350,10 +354,15 @@ impl SessionState {
         }
     }
 
+    fn bump(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
     fn snapshot(&self) -> AgentSessionSnapshot {
         AgentSessionSnapshot {
             session_id: self.session_id.clone(),
             generation: self.generation,
+            revision: self.revision,
             phase: self.phase,
             project_root: self
                 .grant
@@ -382,6 +391,7 @@ impl SessionState {
 /// Host-owned Cloak Agent service shared across CLI, Swift FFI, Tauri, and future GPUI.
 pub struct AgentService {
     config: AgentServiceConfig,
+    worker_binary_override: Mutex<Option<PathBuf>>,
     state: Mutex<SessionState>,
     worker: AsyncMutex<Option<LiveWorker>>,
     ledger: OperationLedger,
@@ -392,8 +402,10 @@ pub struct AgentService {
 
 impl AgentService {
     pub fn new(config: AgentServiceConfig) -> Self {
+        let initial_worker = config.worker_binary.clone();
         Self {
             config,
+            worker_binary_override: Mutex::new(initial_worker),
             state: Mutex::new(SessionState::empty(1)),
             worker: AsyncMutex::new(None),
             ledger: OperationLedger::default(),
@@ -403,9 +415,19 @@ impl AgentService {
         }
     }
 
+    /// Pins the verified worker binary path resolved by the host shell so `capabilities`
+    /// and `start_turn` always use the same binary.
+    pub fn set_worker_binary(&self, path: PathBuf) {
+        *self
+            .worker_binary_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
     fn resolve_worker_bin(&self) -> Option<PathBuf> {
-        self.config
-            .worker_binary
+        self.worker_binary_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
             .or_else(locate_agent_worker_binary)
     }
@@ -487,6 +509,7 @@ impl AgentService {
             label
         });
         st.phase = SessionPhase::Ready;
+        st.bump();
         Ok(st.snapshot())
     }
 
@@ -550,6 +573,7 @@ impl AgentService {
             label
         });
         st.phase = SessionPhase::Ready;
+        st.bump();
         Ok(st.snapshot())
     }
 
@@ -561,6 +585,7 @@ impl AgentService {
         }
         st.staged_proposal = None;
         st.file_refs.clear();
+        st.bump();
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_waiters();
     }
@@ -599,6 +624,7 @@ impl AgentService {
         st.pending_context_notes.push(format!(
             "User discarded the proposed edit to {path}. The file was not modified."
         ));
+        st.bump();
         Ok(st.snapshot())
     }
 
@@ -642,6 +668,7 @@ impl AgentService {
             };
             st.phase = SessionPhase::Applying;
             st.in_atomic_commit = true;
+            st.bump();
             (grant, st.generation, prop)
         };
 
@@ -684,6 +711,7 @@ impl AgentService {
                 st.last_error_code = Some(err.code().to_owned());
             }
         }
+        st.bump();
         result
     }
 
@@ -694,12 +722,14 @@ impl AgentService {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.in_atomic_commit {
                 st.phase = SessionPhase::FinishingSave;
+                st.bump();
                 return Ok(st.snapshot());
             }
             st.staged_proposal = None;
             if st.phase == SessionPhase::Running {
                 st.phase = SessionPhase::Stopping;
             }
+            st.bump();
             st.generation
         };
         self.cancel_requested.store(true, Ordering::Release);
@@ -762,6 +792,7 @@ impl AgentService {
                     };
                     st.progress_stage = None;
                     st.progress_detail = None;
+                    st.bump();
                 }
                 Ok(st.snapshot())
             }
@@ -772,6 +803,7 @@ impl AgentService {
                     st.last_error =
                         Some("Stop could not be confirmed yet. Clear the session to reset.".into());
                     st.last_error_code = Some("stop_unconfirmed".into());
+                    st.bump();
                 }
                 Ok(st.snapshot())
             }
@@ -788,6 +820,7 @@ impl AgentService {
                     .into(),
             );
             st.last_error_code = Some("worker_killed_on_stop".into());
+            st.bump();
         }
     }
 
@@ -941,6 +974,7 @@ impl AgentService {
                 created_at: Utc::now(),
             });
             let notes = std::mem::take(&mut st.pending_context_notes);
+            st.bump();
             (
                 st.session_id.clone(),
                 st.generation,
@@ -1442,6 +1476,7 @@ impl AgentService {
                     *st = SessionState::empty(next_gen);
                     st.last_error = Some(err.to_string());
                     st.last_error_code = Some(err.code().to_owned());
+                    st.bump();
                 }
             } else {
                 self.finish_failed(session_gen, &err);
@@ -1483,6 +1518,7 @@ impl AgentService {
                 });
             }
         }
+        st.bump();
         Ok(st.snapshot())
     }
 
@@ -1521,6 +1557,7 @@ impl AgentService {
         if st.generation == expected_gen && st.phase == SessionPhase::Running {
             st.progress_stage = Some(stage);
             st.progress_detail = detail;
+            st.bump();
         }
     }
 
@@ -1559,6 +1596,7 @@ impl AgentService {
                 st.source_excerpts.push(excerpt);
             }
             st.file_refs.insert(rec.file_ref.clone(), rec);
+            st.bump();
         }
     }
 
@@ -1602,6 +1640,7 @@ impl AgentService {
             return Err(AgentClientError::GrantRevoked);
         }
         st.staged_proposal = Some(prop.clone());
+        st.bump();
         Ok(prop)
     }
 
@@ -1625,6 +1664,7 @@ impl AgentService {
             st.last_error = Some(err.to_string());
             st.last_error_code = Some(err.code().to_owned());
         }
+        st.bump();
     }
 }
 

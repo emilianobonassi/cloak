@@ -867,6 +867,7 @@ export interface AgentApplyOutcomeDto {
 export interface AgentSessionSnapshotDto {
   sessionId: string;
   generation: number;
+  revision: number;
   phase:
     | "empty"
     | "ready"

@@ -947,7 +947,10 @@ mod tests {
             Err(AgentClientError::InvalidPatch(_))
         ));
 
-        let multi = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,1 +1,1 @@\n-line1\n+x\n--- a/other.txt\n+++ b/other.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n";
+        let multi = concat!(
+            "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,1 +1,1 @@\n-line1\n+x\n",
+            "--- a/other.txt\n+++ b/other.txt\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        );
         assert!(matches!(
             stage_patch_proposal(
                 "sess_crlf",
