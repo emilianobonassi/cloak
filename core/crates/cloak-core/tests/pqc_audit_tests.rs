@@ -1,6 +1,7 @@
 //! Integration and security-invariant tests for `cloak_core::pqc_audit`.
 
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
 
 use cloak_core::pqc_audit::{
