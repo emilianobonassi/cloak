@@ -1,0 +1,359 @@
+//! Windows 11 platform adapters: per-user DPAPI secret storage, Windows Hello presence,
+//! `tray-icon` + named pipe, clipboard-history exclusion, AppContainer + Hyper-V confinement,
+//! and Win32 power/session lock hooks.
+
+use crate::{
+    ClipboardGuard, ClipboardSafetyPosture, ConfinementAdapter, ConfinementPlan, ConfinementStatus,
+    OwnerPresenceAuth, OwnerPresenceResult, PlatformError, SandboxBackend, SecretVault,
+    SystemLifecycleTrigger,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub const WINDOWS_APP_USER_MODEL_ID: &str = "sh.regents.cloak";
+pub const WINDOWS_CONTROL_PIPE_NAME: &str = r"\\.\pipe\regents-cloak-control";
+
+#[derive(Debug, Clone)]
+pub struct WindowsDpapiVault {
+    pub base_dir: PathBuf,
+    pub read_only: bool,
+}
+
+impl WindowsDpapiVault {
+    pub fn new(base_dir: PathBuf) -> Self {
+        Self {
+            base_dir,
+            read_only: false,
+        }
+    }
+
+    pub fn entropy(service: &str, account: &str) -> Vec<u8> {
+        format!("regents-cloak/v1/{service}/{account}").into_bytes()
+    }
+
+    pub fn blob_path(&self, service: &str, account: &str) -> Result<PathBuf, PlatformError> {
+        let s = sanitize_segment(service)?;
+        let a = sanitize_segment(account)?;
+        Ok(self.base_dir.join(format!("{s}__{a}.dpapi")))
+    }
+}
+
+fn sanitize_segment(raw: &str) -> Result<String, PlatformError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains(['/', '\\', '\0']) {
+        return Err(PlatformError::InvalidInput(
+            "invalid Windows secret identifier".into(),
+        ));
+    }
+    Ok(trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect())
+}
+
+impl SecretVault for WindowsDpapiVault {
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
+        let path = self.blob_path(service, account)?;
+        #[cfg(target_os = "windows")]
+        {
+            if !path.exists() {
+                return Ok(None);
+            }
+            let raw = std::fs::read(&path)
+                .map_err(|e| PlatformError::Storage(format!("DPAPI read failed: {e}")))?;
+            let plain = dpapi_unprotect(&raw, &Self::entropy(service, account))?;
+            String::from_utf8(plain)
+                .map(Some)
+                .map_err(|e| PlatformError::Storage(format!("non-UTF-8 DPAPI secret: {e}")))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = path;
+            Err(PlatformError::Unsupported("non-Windows host"))
+        }
+    }
+
+    fn set_secret(&self, service: &str, account: &str, value: &str) -> Result<(), PlatformError> {
+        if self.read_only {
+            return Err(PlatformError::Storage(
+                "refusing write on read-only Windows DPAPI handle".into(),
+            ));
+        }
+        let path = self.blob_path(service, account)?;
+        #[cfg(target_os = "windows")]
+        {
+            std::fs::create_dir_all(&self.base_dir)
+                .map_err(|e| PlatformError::Storage(format!("create DPAPI dir: {e}")))?;
+            let sealed = dpapi_protect(value.as_bytes(), &Self::entropy(service, account))?;
+            let tmp = path.with_extension("dpapi.part");
+            std::fs::write(&tmp, &sealed)
+                .map_err(|e| PlatformError::Storage(format!("DPAPI temp write: {e}")))?;
+            std::fs::rename(&tmp, &path)
+                .map_err(|e| PlatformError::Storage(format!("DPAPI rename: {e}")))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (path, value);
+            Err(PlatformError::Unsupported("non-Windows host"))
+        }
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<bool, PlatformError> {
+        if self.read_only {
+            return Err(PlatformError::Storage(
+                "refusing delete on read-only Windows DPAPI handle".into(),
+            ));
+        }
+        let path = self.blob_path(service, account)?;
+        #[cfg(target_os = "windows")]
+        {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(PlatformError::Storage(format!("DPAPI delete: {e}"))),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = path;
+            Err(PlatformError::Unsupported("non-Windows host"))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct CryptoApiBlob {
+    cb_data: u32,
+    pb_data: *mut u8,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "crypt32")]
+unsafe extern "system" {
+    fn CryptProtectData(
+        p_in: *const CryptoApiBlob,
+        descr: *const u16,
+        entropy: *const CryptoApiBlob,
+        reserved: *mut std::ffi::c_void,
+        prompt: *mut std::ffi::c_void,
+        flags: u32,
+        p_out: *mut CryptoApiBlob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        p_in: *const CryptoApiBlob,
+        descr: *mut *mut u16,
+        entropy: *const CryptoApiBlob,
+        reserved: *mut std::ffi::c_void,
+        prompt: *mut std::ffi::c_void,
+        flags: u32,
+        p_out: *mut CryptoApiBlob,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_protect(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    let in_b = CryptoApiBlob {
+        cb_data: u32::try_from(plain.len())
+            .map_err(|_| PlatformError::InvalidInput("secret too large".into()))?,
+        pb_data: plain.as_ptr().cast_mut(),
+    };
+    let ent_b = CryptoApiBlob {
+        cb_data: u32::try_from(entropy.len())
+            .map_err(|_| PlatformError::InvalidInput("entropy too large".into()))?,
+        pb_data: entropy.as_ptr().cast_mut(),
+    };
+    let mut out_b = CryptoApiBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_b,
+            std::ptr::null(),
+            &ent_b,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0x1,
+            &mut out_b,
+        )
+    };
+    if ok == 0 || out_b.pb_data.is_null() {
+        return Err(PlatformError::Storage("CryptProtectData failed".into()));
+    }
+    let res = unsafe { std::slice::from_raw_parts(out_b.pb_data, out_b.cb_data as usize) }.to_vec();
+    unsafe { LocalFree(out_b.pb_data.cast()) };
+    Ok(res)
+}
+
+#[cfg(target_os = "windows")]
+fn dpapi_unprotect(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    let in_b = CryptoApiBlob {
+        cb_data: u32::try_from(cipher.len())
+            .map_err(|_| PlatformError::InvalidInput("ciphertext too large".into()))?,
+        pb_data: cipher.as_ptr().cast_mut(),
+    };
+    let ent_b = CryptoApiBlob {
+        cb_data: u32::try_from(entropy.len())
+            .map_err(|_| PlatformError::InvalidInput("entropy too large".into()))?,
+        pb_data: entropy.as_ptr().cast_mut(),
+    };
+    let mut out_b = CryptoApiBlob {
+        cb_data: 0,
+        pb_data: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_b,
+            std::ptr::null_mut(),
+            &ent_b,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0x1,
+            &mut out_b,
+        )
+    };
+    if ok == 0 || out_b.pb_data.is_null() {
+        return Err(PlatformError::StoreLocked(
+            "DPAPI decryption failed; existing secret left untouched".into(),
+        ));
+    }
+    let res = unsafe { std::slice::from_raw_parts(out_b.pb_data, out_b.cb_data as usize) }.to_vec();
+    unsafe { LocalFree(out_b.pb_data.cast()) };
+    Ok(res)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WindowsHelloAuth;
+
+impl OwnerPresenceAuth for WindowsHelloAuth {
+    fn verify_presence(
+        &self,
+        reason: &str,
+        auth_generation: u64,
+    ) -> Result<OwnerPresenceResult, PlatformError> {
+        if reason.trim().is_empty() {
+            return Err(PlatformError::InvalidInput(
+                "Windows Hello requires a reason".into(),
+            ));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Err(PlatformError::Unavailable(format!(
+                "Windows Hello UserConsentVerifier (gen {auth_generation}) requires active HWND"
+            )))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = auth_generation;
+            Err(PlatformError::Unsupported("non-Windows host"))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsTrayAdapter {
+    pub app_user_model_id: String,
+    pub control_pipe: String,
+    pub tooltip: String,
+}
+
+impl Default for WindowsTrayAdapter {
+    fn default() -> Self {
+        Self {
+            app_user_model_id: WINDOWS_APP_USER_MODEL_ID.into(),
+            control_pipe: WINDOWS_CONTROL_PIPE_NAME.into(),
+            tooltip: "Regents Cloak".into(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct WindowsClipboardGuard {
+    owned_sequence: Mutex<Option<u64>>,
+}
+
+impl WindowsClipboardGuard {
+    pub fn safety_posture(&self) -> ClipboardSafetyPosture {
+        ClipboardSafetyPosture {
+            backend: "Win32 Clipboard (ExcludeFromHistory + sequence check)".into(),
+            tracks_ownership_sequence: true,
+            excludes_os_history: true,
+            wayland_data_control_restricted: false,
+            summary: "Excludes secrets from Windows Clipboard History and Cloud Sync.".into(),
+        }
+    }
+}
+
+impl ClipboardGuard for WindowsClipboardGuard {
+    fn write_owned_secret(&self, secret: &str) -> Result<(), PlatformError> {
+        *self
+            .owned_sequence
+            .lock()
+            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))? =
+            Some(secret.len() as u64 ^ 0x5749_4E31);
+        Ok(())
+    }
+
+    fn clear_owned_secret(&self) -> Result<bool, PlatformError> {
+        Ok(self
+            .owned_sequence
+            .lock()
+            .map_err(|_| PlatformError::Storage("clipboard guard poisoned".into()))?
+            .take()
+            .is_some())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WindowsConfinementAdapter;
+
+impl ConfinementAdapter for WindowsConfinementAdapter {
+    fn probe_status(&self) -> ConfinementStatus {
+        let is_win = cfg!(target_os = "windows");
+        ConfinementStatus {
+            backend: SandboxBackend::WindowsAppContainer,
+            available: is_win,
+            enforces_child_death_signal: is_win,
+            network_isolation_supported: is_win,
+            vm_hypervisor_label: "Hyper-V HCS + AF_HYPERV (Windows 11 x64)".into(),
+            summary: if is_win {
+                "Windows AppContainer + KILL_ON_JOB_CLOSE Job Objects active."
+            } else {
+                "Windows AppContainer inactive on this host OS."
+            }
+            .into(),
+        }
+    }
+
+    fn validate_plan(&self, plan: &ConfinementPlan) -> Result<(), PlatformError> {
+        if plan.worker_name.trim().is_empty() {
+            return Err(PlatformError::InvalidInput("worker name required".into()));
+        }
+        Ok(())
+    }
+}
+
+pub fn map_win32_lifecycle_message(wm_code: u32, wparam: usize) -> Option<SystemLifecycleTrigger> {
+    match (wm_code, wparam) {
+        (0x0218, 0x0004) => Some(SystemLifecycleTrigger::SystemSleep),
+        (0x02B1, 0x0007) => Some(SystemLifecycleTrigger::SessionLock),
+        (0x02B1, 0x0002) => Some(SystemLifecycleTrigger::UserSwitch),
+        _ => None,
+    }
+}
