@@ -179,13 +179,16 @@ async function qualifyRecipePolicy(page, record) {
     if (!(await details.evaluate((el) => el.open))) await page.getByText("Draft a recipe with NEAR", { exact: true }).click();
     await page.getByLabel("Recipe brief", { exact: true }).fill(brief);
   }
-  for (const mode of ["Local PC only", "zkAPI only"]) {
+  for (const [radioLabel, blockedTitle] of [
+    ["Local PC only", "Local PC only"],
+    ["Anonymous Cloud (Tor)", "zkAPI only"],
+  ]) {
     await openSettings();
-    await page.getByRole("radio", {name:mode, exact:true}).click();
+    await page.getByRole("radio", { name: radioLabel, exact: true }).click();
     await openBrief();
     await review();
-    await page.getByText(mode + " blocks cloud recipe drafting through NEAR.",{exact:true}).waitFor();
-    assert.equal(await button("Send reviewed message").count(),0);
+    await page.getByText(blockedTitle + " blocks cloud recipe drafting through NEAR.", { exact: true }).waitFor();
+    assert.equal(await button("Send reviewed message").count(), 0);
   }
   record("Both restricted privacy modes blocked cloud recipe drafting before send");
   await openSettings();
