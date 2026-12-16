@@ -9,6 +9,7 @@ mod panels;
 mod schema;
 mod shell;
 mod state;
+mod yukon;
 
 use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::CloakDestination;

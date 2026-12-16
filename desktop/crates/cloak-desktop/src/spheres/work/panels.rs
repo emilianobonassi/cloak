@@ -20,9 +20,9 @@ use cloak_core::science::{
 };
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, action_group, action_row, adaptive_row, btn,
-    choice_strip, col, end_truncate, format_usd_micros, grouped_rows, human_plural, kv_sub,
-    metrics_rows, notice_banner, pick, section_header, section_kv,
+    Btn, NoticeTone, act_btn, action_group, action_row, adaptive_row, btn, choice_strip, col,
+    end_truncate, format_usd_micros, grouped_rows, human_plural, kv_sub, metrics_rows,
+    notice_banner, pick, section_header, section_kv,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -900,35 +900,6 @@ impl WorkWorkbenchView {
             ],
             cx,
         )
-    }
-
-    fn render_yukon_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview = matches!(
-            self.break_ui_mode,
-            BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge
-        );
-        let (f_val, f_sub, p_val) = if preview {
-            ("1.82 ms", "arm-matmul-q4 (preview)", "6 / 19")
-        } else {
-            ("Not loaded", "No local Yukon runs recorded", "0 / 0")
-        };
-        col()
-            .child(section_header(
-                "Yukon Research Workbench · Frontier, Pareto & O_NOFOLLOW Inspector",
-                Some(
-                    "Checkout refuses symlinks; Privacy Shield preflight scans diffs locally."
-                        .into(),
-                ),
-                cx,
-            ))
-            .child(metrics_rows(
-                [
-                    ("Frontier", f_val, f_sub),
-                    ("Pareto Frontier", p_val, "Accuracy vs memory"),
-                    ("Checkout Guard", "O_NOFOLLOW", "0 symlink escapes"),
-                ],
-                cx,
-            ))
     }
 
     fn render_bio_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {

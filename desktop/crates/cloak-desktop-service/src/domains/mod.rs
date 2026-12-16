@@ -11,3 +11,4 @@ pub mod types;
 pub mod voice;
 pub mod wallet_review;
 pub mod workspace_agent;
+pub mod yukon;
