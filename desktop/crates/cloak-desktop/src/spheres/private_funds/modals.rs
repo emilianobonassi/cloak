@@ -214,7 +214,7 @@ impl WorkspaceWindow {
                 .small();
                 let mut actions = wrap_bar();
                 #[cfg(any(test, feature = "fixture-pilot"))]
-                {
+                if self.service.is_fixture_mode() {
                     actions = actions.justify_between().child(act_btn(
                         "pf-cs-sim-mutation",
                         "Simulate Revision Mutation",
@@ -229,6 +229,8 @@ impl WorkspaceWindow {
                             });
                         }),
                     ));
+                } else {
+                    actions = actions.justify_end();
                 }
                 #[cfg(not(any(test, feature = "fixture-pilot")))]
                 {

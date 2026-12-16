@@ -2584,57 +2584,61 @@ impl DesktopService {
                 let effective_start = t
                     .context_window_start_msg_id
                     .map_or(candidate_start, |prev| prev.max(candidate_start));
-                let omitted: Vec<&WorkspaceMessage> = completed
-                    .iter()
-                    .filter(|m| m.id < effective_start)
-                    .collect();
-                let kept_count = completed.len().saturating_sub(omitted.len());
-                let topic_bits: Vec<String> = omitted
-                    .iter()
-                    .filter(|m| m.role == "user")
-                    .take(4)
-                    .map(|m| {
-                        let clean: String =
-                            m.content.split_whitespace().collect::<Vec<_>>().join(" ");
-                        let clipped: String = clean.chars().take(72).collect();
-                        if clean.chars().count() > 72 {
-                            format!("{clipped}...")
-                        } else {
-                            clipped
-                        }
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let topic_clause = if topic_bits.is_empty() {
-                    String::new()
+                if t.context_window_start_msg_id == Some(effective_start) {
+                    // Already compacted at this exact boundary; skip redundant Summary append.
                 } else {
-                    format!(" Earlier topics: {}.", topic_bits.join(" | "))
-                };
-                let summary = format!(
-                    concat!(
-                        "Model context compacted before message #{} ({} earlier messages omitted ",
-                        "from prompt; latest {} completed messages kept in context).{} ",
-                        "Full transcript remains visible, searchable, and exportable."
-                    ),
-                    effective_start,
-                    omitted.len(),
-                    kept_count,
-                    topic_clause
-                );
-                t.context_window_start_msg_id = Some(effective_start);
-                t.compacted_summary = Some(summary.clone());
-                t.log_event("compact", summary.clone());
-                t.updated_at = short_now();
-                changed_tid = Some(t.id.clone());
-                summary_to_log = Some((
-                    t.id.clone(),
-                    PersistedSummaryEvent {
-                        compacted_summary: summary,
-                        retained_messages: Vec::new(),
-                        context_start_msg_id: Some(effective_start),
-                        updated_at: t.updated_at.clone(),
-                    },
-                ));
+                    let omitted: Vec<&WorkspaceMessage> = completed
+                        .iter()
+                        .filter(|m| m.id < effective_start)
+                        .collect();
+                    let kept_count = completed.len().saturating_sub(omitted.len());
+                    let topic_bits: Vec<String> = omitted
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .take(4)
+                        .map(|m| {
+                            let clean: String =
+                                m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+                            let clipped: String = clean.chars().take(72).collect();
+                            if clean.chars().count() > 72 {
+                                format!("{clipped}...")
+                            } else {
+                                clipped
+                            }
+                        })
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let topic_clause = if topic_bits.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Earlier topics: {}.", topic_bits.join(" | "))
+                    };
+                    let summary = format!(
+                        concat!(
+                            "Model context compacted before message #{} ({} earlier messages omitted ",
+                            "from prompt; latest {} completed messages kept in context).{} ",
+                            "Full transcript remains visible, searchable, and exportable."
+                        ),
+                        effective_start,
+                        omitted.len(),
+                        kept_count,
+                        topic_clause
+                    );
+                    t.context_window_start_msg_id = Some(effective_start);
+                    t.compacted_summary = Some(summary.clone());
+                    t.log_event("compact", summary.clone());
+                    t.updated_at = short_now();
+                    changed_tid = Some(t.id.clone());
+                    summary_to_log = Some((
+                        t.id.clone(),
+                        PersistedSummaryEvent {
+                            compacted_summary: summary,
+                            retained_messages: Vec::new(),
+                            context_start_msg_id: Some(effective_start),
+                            updated_at: t.updated_at.clone(),
+                        },
+                    ));
+                }
             }
             t.updated_at = short_now();
         }
