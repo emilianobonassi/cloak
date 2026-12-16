@@ -20,6 +20,7 @@ dev-private-funds = ["cloak-core/dev-private-funds", "cloak-door/dev-private-fun
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+cloak-agent-client = { path = "../cloak-agent-client" }
 cloak-core = { path = "../cloak-core" }
 cloak-door = { path = "../cloak-door" }
 cloak-model-share = { path = "../cloak-model-share" }

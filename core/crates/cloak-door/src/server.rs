@@ -247,6 +247,7 @@ struct DoorInner {
     boxes: HashMap<Uuid, AgentBox>,
     memories: SessionLruMap<Arc<tokio::sync::Mutex<Memory>>>,
     live_paranoid_readiness: LiveParanoidReadiness,
+    internal_agent_fingerprints: Vec<[u8; 32]>,
 }
 
 impl DoorInner {
@@ -280,6 +281,7 @@ impl DoorState {
                 activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES), models_cache: HashMap::new(),
                 provider_health: ProviderHealth::default(), boxes: HashMap::new(), memories: SessionLruMap::default(),
                 live_paranoid_readiness: LiveParanoidReadiness::default(),
+                internal_agent_fingerprints: Vec::new(),
             })),
             upstream, reworder: Arc::default(), context_backend: Arc::default(), neural_pii: Arc::default(),
             decision_engine: Arc::new(DecisionEngine::default()),
@@ -327,6 +329,19 @@ impl DoorState {
     }
     pub fn live_paranoid_readiness(&self) -> LiveParanoidReadiness {
         self.lock_inner().live_paranoid_readiness
+    }
+    /// Registers an ephemeral in-memory bearer token usable exclusively for
+    /// local `POST /v1/responses` calls carrying `x-cloak-agent-policy: project_agent`.
+    pub fn register_internal_project_agent_token(&self) -> String {
+        let token = format!("cloak-agent-{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let fp = hash_api_key(&token);
+        let mut g = self.lock_inner();
+        g.internal_agent_fingerprints.push(fp);
+        if g.internal_agent_fingerprints.len() > 8 {
+            let excess = g.internal_agent_fingerprints.len() - 8;
+            g.internal_agent_fingerprints.drain(0..excess);
+        }
+        token
     }
     pub fn config(&self) -> CloakConfig { self.lock_inner().config.clone() }
     pub fn update_config(&self, f: impl FnOnce(&mut CloakConfig)) -> CloakConfig {
@@ -920,10 +935,20 @@ impl AdmittedApp {
 }
 
 fn admit_request(state: &DoorState, headers: &HeaderMap, side: Side) -> Result<AdmittedApp, DoorFailure> {
-    admit_request_with_usage(state, headers, side, true)
+    admit_request_scoped(state, headers, side, true, false)
 }
 
 fn admit_request_with_usage(state: &DoorState, headers: &HeaderMap, side: Side, count_usage: bool) -> Result<AdmittedApp, DoorFailure> {
+    admit_request_scoped(state, headers, side, count_usage, false)
+}
+
+fn admit_request_scoped(
+    state: &DoorState,
+    headers: &HeaderMap,
+    side: Side,
+    count_usage: bool,
+    allow_internal_project_agent: bool,
+) -> Result<AdmittedApp, DoorFailure> {
     check_browser_origin(headers)?;
     let presented = extract_bearer_or_api_key(headers)?;
     if side == Side::Host && presented.starts_with(cloak_core::HERMES_REMOTE_MCP_TOKEN_PREFIX) {
@@ -934,6 +959,33 @@ fn admit_request_with_usage(state: &DoorState, headers: &HeaderMap, side: Side, 
         ));
     }
     let mut g = state.try_lock_inner()?;
+    if side == Side::Host && presented.starts_with("cloak-agent-") {
+        let fp = hash_api_key(&presented);
+        let matches_internal = g
+            .internal_agent_fingerprints
+            .iter()
+            .any(|expected| constant_time_eq(expected, &fp));
+        let wants_project_agent = header_str(headers, "x-cloak-agent-policy")
+            .is_some_and(|v| v.eq_ignore_ascii_case("project_agent"));
+        if matches_internal && allow_internal_project_agent && wants_project_agent {
+            return Ok(AdmittedApp {
+                id: Uuid::nil(),
+                name: "Cloak Agent".into(),
+                agent: true,
+                primary: DoorRoute::Local,
+                candidates: vec![DoorRoute::Local],
+                model_override: None,
+                project_id: None,
+                app_daily_limit: None,
+                app_monthly_limit: None,
+                app_per_call_limit: None,
+                lean_local_mode: false,
+                thinking_budget_tokens: None,
+                repetition_guard_enabled: true,
+            });
+        }
+        return Err(DoorFailure::unauthorized());
+    }
     if side == Side::Guest {
         let fp = hash_api_key(&presented);
         let mut found = None;
@@ -1350,7 +1402,16 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let started = Instant::now();
     let anthropic = wire.is_anthropic();
     let endpoint = wire.endpoint();
-    let admitted = match admit_request(&state, &headers, side) { Ok(a) => a, Err(e) => return e.into_http_response(anthropic) };
+    let admitted = match admit_request_scoped(
+        &state,
+        &headers,
+        side,
+        true,
+        wire == WireFormat::Responses,
+    ) {
+        Ok(a) => a,
+        Err(e) => return e.into_http_response(anthropic),
+    };
     if let Err(e) = check_json_content_type(&headers) { return e.into_http_response(anthropic); }
     let raw_bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,

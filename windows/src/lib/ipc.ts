@@ -233,6 +233,7 @@ export const cloakIpc = {
   taskmarketAction: actionRpc("taskmarket_action"),
   arkhaiAction: actionRpc("arkhai_action"),
   agentHomeAction: actionRpc("agent_home_action"),
+  projectAgentAction: actionRpc<unknown>("project_agent_action"),
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),
   pearlAction: actionRpc("pearl_action"),

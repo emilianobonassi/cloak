@@ -40,7 +40,7 @@ pub fn macos_seatbelt_profile() -> &'static str {
         "(version 1)\n",
         "(deny default)\n",
         "(import \"dyld-support.sb\")\n",
-        "(allow syscall* mach-bootstrap)\n",
+        "(allow syscall*)\n",
         "(allow process-exec (literal (param \"HELPER\")))\n",
         "(allow signal (target self))\n",
         "(allow sysctl-read)\n",
@@ -151,9 +151,14 @@ pub fn spawn_confined_worker(
             "--profile",
             profile.as_str(),
         ]);
+        // SAFETY: `geteuid()` is a thread-safe POSIX syscall returning the process's effective UID.
+        let euid = unsafe { libc::geteuid() };
         cmd.current_dir(parent)
             .env_clear()
             .env("LANG", "en_US.UTF-8")
+            // Bypass CoreFoundation's `__CFInitialize -> getpwuid_r -> notifyd` XPC lookup
+            // under our strict `(deny default)` Seatbelt profile (pure UTF-8 locale constant).
+            .env("__CF_USER_TEXT_ENCODING", format!("{euid:#x}:0x08000100:0x0"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -60,7 +60,7 @@ macro_rules! rt_cmds {
     (emit $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$app:ident, $rt:ident| $b:expr;)*) => { $(tauri_emit_cmd!($n($($a: $t),*) -> $r, |$app, $rt| $b);)* };
 }
 
-mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
+mod agent; mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
@@ -265,6 +265,7 @@ pub struct CloakRuntime {
     active_tripwire_reply: Mutex<Option<(String, oneshot::Sender<TripwireDecision>)>>,
     tripwire_gate: tokio::sync::Mutex<()>,
     workspace_runs: recipes::WorkspaceRuns, agent_tasks: agent_tasks::AgentTasks, guest_tor: agent_tasks::GuestTor,
+    pub(crate) project_agent: Arc<cloak_agent_client::AgentService>,
     chat_turns: Mutex<HashMap<Uuid, (DoorRoute, watch::Sender<bool>)>>, chat_identities: Mutex<HashMap<String, (DoorRoute, String, Instant)>>,
     downloads: Mutex<HashMap<String, Option<oneshot::Sender<DownloadStop>>>>, model_stop: Mutex<Option<ModelStopDto>>,
     quick_bar_refusal: Mutex<Option<String>>, update_found: Mutex<Option<String>>, trust_state: trust_proofs::TrustState,
@@ -528,6 +529,7 @@ impl CloakRuntime {
             managed_llama: Arc::new(ManagedLlamaRuntime::new()), tor_manager, helper, zkapi_client: Default::default(), door: Mutex::new(DoorStateDto::Closed),
             door_server: Default::default(), door_nudge: Default::default(), persisted_apps: Mutex::new(loaded_apps), tool_app_links: Default::default(),
             ui_activity: Default::default(), active_tripwire: Default::default(), active_tripwire_reply: Default::default(), tripwire_gate: Default::default(), workspace_runs: Default::default(), agent_tasks: Default::default(),
+            project_agent: agent::new_agent_service(cloak_agent_client::locate_agent_worker_binary()),
             guest_tor: Default::default(), chat_turns: Default::default(), chat_identities: Default::default(), downloads: Default::default(),
             model_stop: Default::default(), quick_bar_refusal: Default::default(), update_found: Default::default(), trust_state: Default::default(),
             expiry_nudge: Default::default(), parity, neural_pii, memory_governor, expiry_schedule: Default::default(), tempo_gate, surplus_gate,
@@ -5543,7 +5545,9 @@ fn shutdown_app_resources(app: &AppHandle, cancel_imports: bool) {
     if cancel_imports && let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
     if let Some(rt) = app.try_state::<Arc<CloakRuntime>>() {
         let dir = rt.data_dir.clone();
+        let project_agent = Arc::clone(&rt.project_agent);
         tauri::async_runtime::block_on(async move {
+            let _ = project_agent.clear().await;
             let _ = cloak_model_share::runtime::global_share_runtime().stop_transfers(&dir, None).await;
         });
         rt.shutdown_subprocesses();
@@ -5772,7 +5776,11 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer,
+            regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan,
+            yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
+            agent::project_agent_action, fetch_antscan_marketplace, orbio::orbio_action,
+            opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

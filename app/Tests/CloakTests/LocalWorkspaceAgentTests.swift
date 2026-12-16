@@ -1,5 +1,7 @@
+import CloakChat
 import CloakControl
 import CloakDoor
+import CloakFFI
 @testable import CloakSupervisor
 import CryptoKit
 import Foundation
@@ -13,6 +15,7 @@ struct LocalWorkspaceAgentTests {
         #expect(profile.contains("(deny default)"))
         #expect(!profile.contains("network-outbound"))
         #expect(!profile.contains("network-inbound"))
+        #expect(!profile.contains("mach-bootstrap"))
         #expect(!profile.contains("SCRATCH"))
         #expect(profile.contains(#"(allow file-write* (literal "/dev/null"))"#))
     }
@@ -49,6 +52,120 @@ struct LocalWorkspaceAgentTests {
         let (badFinding, badFailure) = await Checks.pinCheck(pin, at: layout.url(pin))
         #expect(!badFinding.passed)
         #expect(badFailure?.reason == .partChanged)
+    }
+
+    @Test("CloakFFI agent.capabilities, choose_sample, observe, and clear manage Juniper Pottery cleanly")
+    func ffiAgentSampleLifecycleRoundTrip() throws {
+        struct Caps: Decodable {
+            let memoryOnly: Bool
+            let conversationSaved: Bool
+            let maxToolCalls: UInt32
+        }
+        struct ChooseSample: Encodable {
+            let pinnedModel: String
+            let modelLabel: String
+        }
+        struct Snap: Decodable {
+            let phase: String
+            let projectRoot: String?
+            let projectName: String?
+            let isSampleProject: Bool
+            let sampleFiles: [String]
+            let suggestedPrompt: String?
+        }
+
+        let caps: Caps = try CloakFFI.invoke("agent.capabilities")
+        #expect(caps.memoryOnly)
+        #expect(!caps.conversationSaved)
+        #expect(caps.maxToolCalls == 8)
+
+        let chosen: Snap = try CloakFFI.invoke(
+            "agent.choose_sample",
+            params: ChooseSample(pinnedModel: "qwen4-local", modelLabel: "Qwen4 Local")
+        )
+        #expect(chosen.phase == "ready")
+        #expect(chosen.isSampleProject)
+        #expect(chosen.projectName == "Juniper Pottery")
+        #expect(chosen.sampleFiles == ["index.md", "workshop.md"])
+        #expect(chosen.suggestedPrompt?.contains("workshop time") == true)
+        let root = try #require(chosen.projectRoot)
+        #expect(FileManager.default.fileExists(atPath: root))
+
+        let observed: Snap = try CloakFFI.invoke("agent.observe")
+        #expect(observed.projectName == "Juniper Pottery")
+
+        let cleared: Snap = try CloakFFI.invoke("agent.clear")
+        #expect(cleared.phase == "empty")
+        #expect(cleared.projectRoot == nil)
+        #expect(!FileManager.default.fileExists(atPath: root))
+    }
+
+    @Test("Door internal project-agent token enforces POST /v1/responses + project_agent policy even when apps paused")
+    @MainActor
+    func internalProjectAgentTokenStrictlyScoped() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appending(path: "cloak-agent-token-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let key = SymmetricKey(size: .bits256)
+        let localModels = Data(#"{"object":"list","data":[{"id":"qwen4-local","object":"model"}]}"#.utf8)
+        let localReply = Data(
+            #"{"id":"cmpl_1","object":"chat.completion","model":"qwen4-local","choices":[{"index":0,"message":{"role":"assistant","content":"pnpm test"},"finish_reason":"stop"}]}"#
+                .utf8
+        )
+        let standIn = PayTests.StandIn(answers: [:])
+        let door = Door(
+            file: folder.appending(path: "apps"),
+            wallet: folder.appending(path: "wallet"),
+            parts: Door.Parts(
+                reword: { texts throws(RewriteStop) in texts },
+                queue: PayQueue(line: standIn.line),
+                exchange: { _, _ in throw POSIXError(.EIO) },
+                wallet: { nil },
+                key: { Data() },
+                sealing: { key },
+                macRoute: { .local },
+                localModels: { localModels },
+                localComplete: { _ in localReply }
+            ),
+            port: { 0 }
+        )
+        await door.open()
+        defer { Task { await door.close() } }
+        try #require(door.state == Door.State.open)
+
+        door.setPaused(true)
+        let token = door.registerInternalProjectAgentToken()
+        let auth = "Authorization: Bearer \(token)"
+
+        let wrongPath = try await cloakTestHTTPPost(
+            port: door.port,
+            path: "/v1/chat/completions",
+            apiKeyHeader: auth,
+            extraHeaders: ["X-Cloak-Agent-Policy": "project_agent"],
+            body: #"{"model":"qwen4-local","messages":[{"role":"user","content":"hi"}]}"#
+        )
+        #expect(wrongPath.status == 401)
+
+        let missingPolicy = try await cloakTestHTTPPost(
+            port: door.port,
+            path: "/v1/responses",
+            apiKeyHeader: auth,
+            body: #"{"model":"qwen4-local","input":"hi"}"#
+        )
+        #expect(missingPolicy.status == 401)
+
+        let allowed = try await cloakTestHTTPPost(
+            port: door.port,
+            path: "/v1/responses",
+            apiKeyHeader: auth,
+            extraHeaders: ["X-Cloak-Agent-Policy": "project_agent"],
+            body: #"{"model":"qwen4-local","input":"hi"}"#
+        )
+        #expect(allowed.status == 200)
+        #expect(allowed.body.contains("pnpm test"))
+        await door.close()
     }
 
     @Test("Confined cloak-agent handles corpus evidence, missing evidence, invalid IDs, and revocation")

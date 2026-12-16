@@ -774,6 +774,7 @@ version = "0.9.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "cloak-agent-client",
  "cloak-core",
  "cloak-door",
  "cloak-model-share",

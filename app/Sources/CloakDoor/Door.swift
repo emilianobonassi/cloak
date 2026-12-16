@@ -338,11 +338,17 @@ public final class Door {
     @ObservationIgnored private let file: URL; @ObservationIgnored private let walletFolder: URL; @ObservationIgnored private let parts: Parts; @ObservationIgnored private let chosen: () -> UInt16; @ObservationIgnored private let logger = Logger(subsystem: "sh.regents.cloak.app", category: "door")
     @ObservationIgnored private var preparingCancels: [UUID: (app: UUID, isMacUserApp: Bool, cancel: (Bool) -> Void, blockCloud: () -> Void)] = [:]
     @ObservationIgnored private var memories: [SessionKey: Memory] = [:]; @ObservationIgnored private var memorySessionOrder: [SessionKey] = []
-    @ObservationIgnored private var redactionMaps: [SessionKey: RedactionMap] = [:]; @ObservationIgnored private var redactionSessionOrder: [SessionKey] = []; @ObservationIgnored private var probeFingerprints: Set<Data> = []
+    @ObservationIgnored private var redactionMaps: [SessionKey: RedactionMap] = [:]
+    @ObservationIgnored private var redactionSessionOrder: [SessionKey] = []
+    @ObservationIgnored private var probeFingerprints: Set<Data> = []
+    @ObservationIgnored private var internalAgentFingerprints: [Data] = []
     @ObservationIgnored private var memoryTurns: [SessionKey: Task<Void, Never>] = [:]; @ObservationIgnored private var appFlush: Task<Void, Never>?; @ObservationIgnored private var modelsCache: [MacRoute: (data: Data, at: Date)] = [:]
     @ObservationIgnored private var boxes: [UUID: (pass: String, fingerprint: Data, payment: Payment)] = [:]
 
-    private static let probeAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, modelsCacheTTL: TimeInterval = 60, maxSessionScopes = 64
+    private static let probeAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    private static let internalAgentAppID = UUID(uuidString: "00000000-0000-0000-0000-000000000002")!
+    private static let modelsCacheTTL: TimeInterval = 60
+    private static let maxSessionScopes = 64
     private static let cloudSwitchedOff = Failure(403, "private_cloud_off", "Private cloud was switched off for this app before sending. Try the request again.")
     private nonisolated static let unreadable = Failure(502, "invalid_upstream_response", "The provider's answer did not read.")
     private nonisolated static let fallbackInputPerMillionUSD = 5.0, fallbackOutputPerMillionUSD = 15.0, defaultUnboundedOutputTokens = 4_096, minAllowedOutputTokens = 64
@@ -364,6 +370,18 @@ public final class Door {
         guard !isPaused else { return [] }
         let activeAppIDs = Set(apps.filter { !$0.policy.isPaused }.map(\.id))
         return permissionCenter.activeGrants.filter { activeAppIDs.contains($0.appID) }
+    }
+
+    /// Registers an ephemeral in-memory bearer token usable exclusively for
+    /// local `POST /v1/responses` calls with `X-Cloak-Agent-Policy: project_agent`.
+    public func registerInternalProjectAgentToken() -> String {
+        let token = "cloak-agent-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        let fp = Pass.fingerprint(Substring(token))
+        internalAgentFingerprints.append(fp)
+        if internalAgentFingerprints.count > 8 {
+            internalAgentFingerprints.removeFirst(internalAgentFingerprints.count - 8)
+        }
+        return token
     }
 
     public func setPaused(_ paused: Bool) {
@@ -518,7 +536,11 @@ public final class Door {
             memories = memories.filter { $0.key.app != c }; memorySessionOrder.removeAll { $0.app == c }
             memoryTurns = memoryTurns.filter { $0.key.app != c }
         }
-        redactionMaps = [:]; redactionSessionOrder = []; probeFingerprints.removeAll(); boxes = [:]
+        redactionMaps = [:]
+        redactionSessionOrder = []
+        probeFingerprints.removeAll()
+        internalAgentFingerprints.removeAll()
+        boxes = [:]
         if let pending = appFlush { pending.cancel(); appFlush = nil; if case .read(let key?) = access { try? AgentStore(file: file, key: key).save(apps) } }
     }
 
@@ -651,8 +673,18 @@ public final class Door {
         await withTaskGroup(of: Routed.self) { group in
             group.addTask { await connection.ended(); return .ended }
             let routeTask = Task { await self.route(request, body: body, for: app, route: route, from: side) }
-            if app != Self.probeAppID {
-                preparingCancels[preparingID] = (app: app, isMacUserApp: side == .mac, cancel: { closing in if closing { stoppedWhilePreparing = true } else { pausedWhilePreparing = true }; routeTask.cancel(); connection.cancel() }, blockCloud: { cloudBlockedWhilePreparing = true })
+            let isInternalApp = app == Self.probeAppID || app == Self.internalAgentAppID
+            if !isInternalApp {
+                preparingCancels[preparingID] = (
+                    app: app,
+                    isMacUserApp: side == .mac,
+                    cancel: { closing in
+                        if closing { stoppedWhilePreparing = true } else { pausedWhilePreparing = true }
+                        routeTask.cancel()
+                        connection.cancel()
+                    },
+                    blockCloud: { cloudBlockedWhilePreparing = true }
+                )
             }
             group.addTask {
                 await withTaskCancellationHandler { await routeTask.value } onCancel: { routeTask.cancel() }
@@ -682,10 +714,13 @@ public final class Door {
                     }
                 case .ready(let ready):
                     preparingCancels.removeValue(forKey: preparingID)
-                    let appPaused = side == .mac && app != Self.probeAppID && (apps.first(where: { $0.id == app })?.policy.isPaused == true)
+                    let isInternal = app == Self.probeAppID || app == Self.internalAgentAppID
+                    let appPaused = side == .mac
+                        && !isInternal
+                        && (apps.first(where: { $0.id == app })?.policy.isPaused == true)
                     let refusal: Failure? = if stoppedWhilePreparing || state != .open || Task.isCancelled {
                         Failure.stopped
-                    } else if side == .mac && app != Self.probeAppID && (isPaused || appPaused || pausedWhilePreparing) {
+                    } else if side == .mac && !isInternal && (isPaused || appPaused || pausedWhilePreparing) {
                         appPaused && !isPaused ? Failure(503, "app_paused", "This app is paused in Cloak. Resume it in Connected Apps to send new requests.") : Failure(503, "connected_apps_paused", "Connected apps are paused in Cloak. Resume connected apps to send new requests.")
                     } else if let r = parts.routeAllowed(ready.way.route) { Failure(403, "security_profile_blocked", r) }
                     else if cloudBlockedWhilePreparing, ready.way.route.isCloud { Self.cloudSwitchedOff } else { nil }
@@ -762,7 +797,15 @@ public final class Door {
             guard let found else { throw .pass }; return found
         }
         if probeFingerprints.contains(where: { Pass.same($0, presented) }) {
-            guard request.method == "GET", request.path == "/v1/models" else { throw .pass }; return (Self.probeAppID, parts.macRoute())
+            guard request.method == "GET", request.path == "/v1/models" else { throw .pass }
+            return (Self.probeAppID, parts.macRoute())
+        }
+        if internalAgentFingerprints.contains(where: { Pass.same($0, presented) }) {
+            guard request.method == "POST",
+                  request.path == "/v1/responses",
+                  Self.requestsProjectAgentPolicy(headers: request.headers)
+            else { throw .pass }
+            return (Self.internalAgentAppID, .local)
         }
         if isPaused { throw Failure(503, "connected_apps_paused", "Connected apps are paused in Cloak. Resume connected apps to allow new requests.") }
         var found: Int?; for (i, a) in apps.enumerated() where Pass.same(a.fingerprint, presented) { found = i }
@@ -774,7 +817,11 @@ public final class Door {
     }
 
     private func candidateRoutes(primary: MacRoute, for app: UUID, from side: Side) -> [MacRoute] {
-        guard side == .mac, app != Self.probeAppID, let rec = apps.first(where: { $0.id == app }) else { return [primary] }
+        guard side == .mac,
+              app != Self.probeAppID,
+              app != Self.internalAgentAppID,
+              let rec = apps.first(where: { $0.id == app })
+        else { return [primary] }
         return rec.policy.localOnly ? [.local] : configuredRoutes(primary: primary, policy: rec.policy)
     }
     private func configuredRoutes(primary: MacRoute, policy: AgentAppPolicy) -> [MacRoute] {
@@ -895,7 +942,15 @@ public final class Door {
                 do { return .answer(HTTPResponse(status: 200, body: try await parts.localEmbeddings(Data(body)))) }
                 catch let f as Failure { throw f } catch { throw Failure(503, "local_embeddings_unavailable", error.localizedDescription) }
             case ("POST", "/v1/chat/completions"), ("POST", "/v1/completions"), ("POST", "/v1/messages"), ("POST", "/v1/responses"):
-                let name = side == .mac ? (app == Self.probeAppID ? "Connection test" : (apps.first { $0.id == app }?.name ?? "Connected app")) : "Cloak agent"
+                let name: String = if side != .mac {
+                    "Cloak agent"
+                } else if app == Self.probeAppID {
+                    "Connection test"
+                } else if app == Self.internalAgentAppID {
+                    "Cloak Agent"
+                } else {
+                    apps.first { $0.id == app }?.name ?? "Connected app"
+                }
                 var listed = AgentRequest(sender: side == .mac ? .app(app) : .agent, senderName: name); listed.route = route
                 requests.insert(listed, at: 0); if requests.count > 200 { requests.removeLast() }; if requests.count > Self.latest { requests[Self.latest].messages = [] }
                 let wire: RequestWire = switch path {

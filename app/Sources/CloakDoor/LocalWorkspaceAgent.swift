@@ -117,7 +117,7 @@ public final class LocalWorkspaceAgent {
         (version 1)
         (deny default)
         (import "dyld-support.sb")
-        (allow syscall* mach-bootstrap)
+        (allow syscall*)
         (allow process-exec (literal (param "HELPER")))
         (allow signal (target self))
         (allow sysctl-read)
@@ -216,7 +216,10 @@ public final class LocalWorkspaceAgent {
             binPath,
             "--profile", "select_passages",
         ]
-        process.environment = ["LANG": "en_US.UTF-8"]
+        process.environment = [
+            "LANG": "en_US.UTF-8",
+            "__CF_USER_TEXT_ENCODING": String(format: "0x%x:0x08000100:0x0", geteuid()),
+        ]
         process.standardInput = inPipe
         process.standardOutput = outPipe
         process.standardError = FileHandle.nullDevice
