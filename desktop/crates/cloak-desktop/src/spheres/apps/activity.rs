@@ -1,16 +1,21 @@
 //! Connected Apps -> Live Activity (virtualized SQLite ledger, zero pagination footers)
-//! and Permissions (Personal Permission Center + Independently Authoritative MCP Authz Matrix).
+//! and Permissions (Personal Permission Center backed by `permissions/grants.json` +
+//! Independently Authoritative MCP Authz Matrix).
 
 use super::break_ui::{LiveActivityRow, build_extra_activity_rows, preview_perm_grants};
-use super::state::{AppsSphereGlobal, AppsUiState, PermissionGrantUiRow};
+use super::state::{
+    AppsPostureStamp, AppsSphereGlobal, AppsUiState, PermissionGrantUiRow,
+    load_permission_grants_readonly, stamp_from_session,
+};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::app_platform::{DomainMcpDescriptor, domain_mcp_registry};
-use cloak_core::permissions::{ContextPermissionScope, PermissionDuration};
+use cloak_core::permissions::{ContextPermissionScope, PermissionCenter, PermissionDuration};
+use cloak_core::storage;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, banner, btn_pair,
     choice_strip, end_truncate, grouped_rows, header_bar, human_plural, kv_sub, list_or_notice,
-    maybe_group_rows, pick, quiet_value, row_wrap, section_sub, v_scroll, vlist_flex_frame,
-    vlist_row,
+    maybe_group_rows, notice_banner, pick, quiet_value, row_wrap, section_sub, v_scroll,
+    vlist_flex_frame, vlist_row,
 };
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
@@ -22,6 +27,7 @@ use gpui_kit::*;
 use serde::Deserialize;
 use std::rc::Rc;
 use std::sync::OnceLock;
+use uuid::Uuid;
 
 const BUNDLED_MCP_AUTHZ_MATRIX_JSON: &str =
     include_str!("../../../../../../reference/mcp-authz-matrix.v1.json");
@@ -61,9 +67,133 @@ fn matches_registry_domain(matrix_id: &str, reg: &DomainMcpDescriptor) -> bool {
 }
 
 impl WorkspaceWindow {
+    pub(super) fn trigger_permissions_refresh(&self, cx: &mut Context<Self>) {
+        let my_gen = cx
+            .default_global::<AppsSphereGlobal>()
+            .0
+            .entry_mut(&self.window_id)
+            .next_perm_gen();
+        let data_dir = self.service.data_dir();
+        cx.spawn(async move |weak, cx| {
+            let (grants, err) = cx
+                .background_executor()
+                .spawn(async move { load_permission_grants_readonly(&data_dir) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_apps_ui(cx, |st| {
+                    if st.perm_gen == my_gen {
+                        st.perm_grants = grants;
+                        st.perm_grants_error = err;
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_revoke_permission_grant(&self, grant_id: String, cx: &mut Context<Self>) {
+        let mode = cx
+            .default_global::<AppsSphereGlobal>()
+            .0
+            .entry_mut(&self.window_id)
+            .break_ui_mode;
+        if mode != BreakUiMode::Normal {
+            self.update_apps_ui(cx, |st| {
+                st.dismissed_preview_ids.insert(grant_id);
+            });
+            return;
+        }
+        let stamp = stamp_from_session(self.session.read(cx));
+        if stamp.locked {
+            self.update_apps_ui(cx, |st| {
+                st.set_notice(
+                    NoticeTone::SecurityOrange,
+                    "Unlock Cloak before revoking a permission grant.",
+                );
+            });
+            return;
+        }
+        let Ok(uuid) = Uuid::parse_str(&grant_id) else {
+            self.update_apps_ui(cx, |st| {
+                st.set_notice(NoticeTone::SecurityOrange, "Invalid permission grant ID.");
+            });
+            return;
+        };
+        let (my_gen, busy) = {
+            let st = cx
+                .default_global::<AppsSphereGlobal>()
+                .0
+                .entry_mut(&self.window_id);
+            if st.perm_busy {
+                (0, true)
+            } else {
+                st.perm_busy = true;
+                (st.next_perm_gen(), false)
+            }
+        };
+        if busy {
+            return;
+        }
+        cx.notify();
+        let data_dir = self.service.data_dir();
+        cx.spawn(async move |weak, cx| {
+            let (res, (grants, err)) = cx
+                .background_executor()
+                .spawn(async move {
+                    let grants_path = data_dir.join("permissions").join("grants.json");
+                    let res = (|| -> Result<bool, String> {
+                        storage::reject_symlink_path(&grants_path)
+                            .map_err(|e| format!("Refused symlink permission store: {e}"))?;
+                        let mut center = PermissionCenter::open(&data_dir);
+                        if center.is_grants_corrupted() {
+                            return Err(
+                                "Permission grant store is corrupted; fix permissions/grants.json \
+                                 before modifying grants."
+                                    .into(),
+                            );
+                        }
+                        let revoked = center.revoke(uuid);
+                        if let Some(err) = center.last_persistence_error() {
+                            return Err(format!("Could not persist grant revocation: {err}"));
+                        }
+                        Ok(revoked)
+                    })();
+                    let reloaded = load_permission_grants_readonly(&data_dir);
+                    (res, reloaded)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let live_stamp = stamp_from_session(this.session.read(cx));
+                this.update_apps_ui(cx, |st| {
+                    if st.perm_gen != my_gen
+                        || live_stamp.service_generation != stamp.service_generation
+                    {
+                        return;
+                    }
+                    st.perm_busy = false;
+                    st.perm_grants = grants;
+                    st.perm_grants_error = err;
+                    match res {
+                        Ok(true) => st.set_notice(
+                            NoticeTone::InfoBlue,
+                            "Revoked permission grant in permissions/grants.json.",
+                        ),
+                        Ok(false) => st.set_notice(
+                            NoticeTone::InfoBlue,
+                            "Permission grant was already revoked or expired.",
+                        ),
+                        Err(msg) => st.set_notice(NoticeTone::SecurityOrange, msg),
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_live_activity_tab(
         &self,
         ui: &AppsUiState,
+        door_port: u16,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let cursor_seq = self.session.read(cx).cursor_seq;
@@ -206,7 +336,13 @@ impl WorkspaceWindow {
             .gap_3()
             .child(header_bar(
                 format!("Live Activity ({})", human_plural(count, "event", "events")),
-                Some("SQLite WAL redacted audit + localhost:8742 events · virtualized (0 pagination footers).".into()),
+                Some(
+                    format!(
+                        "SQLite WAL redacted audit + localhost:{door_port} events · virtualized \
+                         (0 pagination footers)."
+                    )
+                    .into(),
+                ),
                 Some(filters),
                 cx,
             ))
@@ -269,26 +405,49 @@ impl WorkspaceWindow {
     pub(super) fn render_permissions_tab(
         &self,
         ui: &AppsUiState,
+        stamp: AppsPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let matrix = bundled_mcp_matrix();
         let registry = domain_mcp_registry();
-        let mut display_grants = preview_perm_grants(ui.break_ui_mode, &ui.dismissed_preview_ids);
-        if ui.break_ui_mode != BreakUiMode::Empty {
-            display_grants.extend(ui.perm_grants.iter().cloned());
-        }
+        let display_grants = if ui.break_ui_mode == BreakUiMode::Normal {
+            ui.perm_grants.clone()
+        } else {
+            preview_perm_grants(ui.break_ui_mode, &ui.dismissed_preview_ids)
+        };
+        let disable_revoke =
+            ui.break_ui_mode == BreakUiMode::Normal && (stamp.locked || ui.perm_busy);
 
         v_scroll("apps-permissions-scroll")
             .gap_4()
-            .child(section_sub(
+            .child(header_bar(
                 format!(
                     "Context Permission Grants ({})",
                     human_plural(display_grants.len(), "grant", "grants")
                 ),
-                "Scoped, revocable context grants; hard-blocked scopes can never be granted.",
+                Some(
+                    "Scoped, revocable context grants persisted in permissions/grants.json; \
+                     hard-blocked scopes can never be granted."
+                        .into(),
+                ),
+                Some(
+                    act_btn(
+                        "apps-perm-refresh-btn",
+                        "Refresh",
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| this.trigger_permissions_refresh(cx)),
+                    )
+                    .into_any_element(),
+                ),
                 cx,
             ))
-            .child(self.render_permission_grants_group(&display_grants, cx))
+            .when_some(
+                (ui.break_ui_mode == BreakUiMode::Normal)
+                    .then(|| ui.perm_grants_error.clone())
+                    .flatten(),
+                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
+            )
+            .child(self.render_permission_grants_group(&display_grants, disable_revoke, cx))
             .child(banner(
                 NoticeTone::SecurityOrange,
                 format!(
@@ -318,6 +477,7 @@ impl WorkspaceWindow {
     fn render_permission_grants_group(
         &self,
         grants: &[PermissionGrantUiRow],
+        disable_revoke: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let rows: Vec<AnyElement> = grants
@@ -340,13 +500,14 @@ impl WorkspaceWindow {
                         grant.scope.title()
                     ),
                     format!("{dur}{uses} · {}", grant.budget_label),
-                    (format!("revoke-perm-{gid}"), "Revoke", Btn::Danger, false),
+                    (
+                        format!("revoke-perm-{gid}"),
+                        "Revoke",
+                        Btn::Danger,
+                        disable_revoke,
+                    ),
                     cx.listener(move |this, _, _, cx| {
-                        let id_c = gid.clone();
-                        this.update_apps_ui(cx, |st| {
-                            st.perm_grants.retain(|g| g.id != id_c);
-                            st.dismissed_preview_ids.insert(id_c);
-                        });
+                        this.trigger_revoke_permission_grant(gid.clone(), cx);
                     }),
                     cx,
                 )
@@ -371,7 +532,9 @@ impl WorkspaceWindow {
             .domains
             .iter()
             .map(|entry| {
-                let reg_match = registry.iter().find(|d| matches_registry_domain(&entry.domain_id, d));
+                let reg_match = registry
+                    .iter()
+                    .find(|d| matches_registry_domain(&entry.domain_id, d));
                 let (read_cnt, propose_cnt) = if let Some(d) = reg_match {
                     (d.read_tools.len(), d.propose_tools.len())
                 } else {
@@ -385,9 +548,14 @@ impl WorkspaceWindow {
                 let expanded = ui.expanded_mcp_domain.as_deref() == Some(entry.domain_id.as_str());
                 let dom_id = entry.domain_id.clone();
                 let summary = format!(
-                    "Read-only: {read_cnt} · Mutating/Propose: {propose_cnt} · Proposal required: {} · Remote default: {}",
+                    "Read-only: {read_cnt} · Mutating/Propose: {propose_cnt} · Proposal required: \
+                     {} · Remote default: {}",
                     pick(entry.requires_proposal_for_mutations, "Yes", "No"),
-                    pick(entry.remote_allowed_by_default, "true", "false (explicit allowlist only)"),
+                    pick(
+                        entry.remote_allowed_by_default,
+                        "true",
+                        "false (explicit allowlist only)"
+                    ),
                 );
                 v_flex()
                     .child(adaptive_row(
@@ -420,7 +588,10 @@ impl WorkspaceWindow {
                             entry.explicit_remote_allowlist.join(", ")
                         };
                         el.child(div().px_3().pb_2().child(quiet_value(
-                            format!("Reviewed by: {} · Explicit remote allowlist: {allow}", entry.reviewed_by),
+                            format!(
+                                "Reviewed by: {} · Explicit remote allowlist: {allow}",
+                                entry.reviewed_by
+                            ),
                             cx,
                         )))
                     })
@@ -437,7 +608,8 @@ impl WorkspaceWindow {
             rows.push(kv_sub(
                 format!("{} (live registry)", extra.domain_id),
                 format!(
-                    "Read-only: {} · Mutating/Propose: {} · Remote default: false (local localhost only)",
+                    "Read-only: {} · Mutating/Propose: {} · Remote default: false (local \
+                     localhost only)",
                     extra.read_tools.len(),
                     extra.propose_tools.len()
                 ),

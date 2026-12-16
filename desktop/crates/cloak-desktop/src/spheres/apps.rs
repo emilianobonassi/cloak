@@ -12,16 +12,20 @@ mod break_ui;
 mod rules;
 mod state;
 
-use self::state::{AppsPostureStamp, AppsSphereGlobal, AppsSubTab, AppsUiState};
+use self::agent_home::load_agent_home_disk_snapshot;
+use self::state::{
+    AppsSphereGlobal, AppsSubTab, AppsUiState, effective_door_port, inspect_neural_pii_readonly,
+    load_firewall_policy_readonly, load_permission_grants_readonly, load_remote_leases_readonly,
+    scan_installed_tools_blocking, stamp_from_session,
+};
 use crate::state::{CloakSphere, ReviewSession};
 use crate::workspace::WorkspaceWindow;
-use cloak_core::security_profile::SecurityProfile;
+use cloak_core::storage;
 use cloak_desktop_service::{DispatchFaultInjector, PresenceEvidence};
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, LucideIcon, NoticeTone, act_btn, break_ui_toolbar, btn, card_box,
-    dev_preview_banner, end_truncate, icon_choice_btn, middle_truncate, notice_banner, quiet_value,
-    window_mount_hook,
+    BreakUiMode, Btn, LucideIcon, act_btn, break_ui_toolbar, btn, card_box, dev_preview_banner,
+    end_truncate, icon_choice_btn, middle_truncate, notice_banner, quiet_value, window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -267,11 +271,12 @@ impl WorkspaceWindow {
     }
 
     pub fn confirm_active_review(&mut self, cx: &mut Context<Self>) {
-        self.submit_review_choice(
-            OwnerChoice::Confirm,
-            "Simulated test transfer confirmed and recorded in local SQLite ledger.",
-            cx,
-        );
+        let notice = if self.service.is_fixture_mode() {
+            "Simulated test transfer confirmed and recorded in local SQLite ledger."
+        } else {
+            "Transfer confirmed and recorded in local SQLite ledger."
+        };
+        self.submit_review_choice(OwnerChoice::Confirm, notice, cx);
     }
 
     #[cfg(any(test, feature = "fixture-pilot"))]
@@ -381,6 +386,13 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.update_apps_ui(cx, |st| st.apply_sub_route(sub, item_id));
+        if cx
+            .try_global::<AppsSphereGlobal>()
+            .and_then(|g| g.0.windows.get(&self.window_id))
+            .is_some_and(|st| st.initial_disk_load_started)
+        {
+            self.refresh_apps_disk_state(false, cx);
+        }
     }
 
     pub(crate) fn sync_apps_from_router(&self, cx: &mut Context<Self>) -> bool {
@@ -394,25 +406,161 @@ impl WorkspaceWindow {
         self.update_apps_ui(cx, |st| {
             st.apply_sub_route(Some(sub.canonical_slug()), None)
         });
+        if cx
+            .try_global::<AppsSphereGlobal>()
+            .and_then(|g| g.0.windows.get(&self.window_id))
+            .is_some_and(|st| st.initial_disk_load_started)
+        {
+            self.refresh_apps_disk_state(false, cx);
+        }
         true
+    }
+
+    pub(super) fn refresh_apps_disk_state(&self, show_tool_notice: bool, cx: &mut Context<Self>) {
+        let sess = self.session.read(cx).clone();
+        let stamp = stamp_from_session(&sess);
+        let apps_paused = sess.apps_paused;
+        let door_port = effective_door_port(self.host_readonly.read(cx).host.door_port);
+        let data_dir = self.service.data_dir();
+        let (scan_gen, lease_gen, fw_gen, neural_gen, perm_gen, ah_gen, profile) = {
+            let st = cx
+                .default_global::<AppsSphereGlobal>()
+                .0
+                .entry_mut(&self.window_id);
+            st.initial_disk_load_started = true;
+            let scan_g = if !st.scan_in_flight && st.wire_in_flight.is_none() {
+                st.scan_in_flight = true;
+                Some(st.next_scan_gen())
+            } else {
+                None
+            };
+            let lease_g = (!st.lease_busy).then(|| st.next_lease_gen());
+            let fw_g = (!st.firewall_busy).then(|| st.next_firewall_gen());
+            let neural_g = (!st.neural_pii_busy).then(|| st.next_neural_pii_gen());
+            let perm_g = (!st.perm_busy).then(|| st.next_perm_gen());
+            let ah_g = st
+                .agent_home_busy
+                .is_none()
+                .then(|| st.next_agent_home_gen());
+            (
+                scan_g,
+                lease_g,
+                fw_g,
+                neural_g,
+                perm_g,
+                ah_g,
+                st.hermes_profile.clone(),
+            )
+        };
+        if scan_gen.is_none()
+            && lease_gen.is_none()
+            && fw_gen.is_none()
+            && neural_gen.is_none()
+            && perm_gen.is_none()
+            && ah_gen.is_none()
+        {
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            let (tool_scan, policy, neural, leases, perms, ah) = cx
+                .background_executor()
+                .spawn(async move {
+                    let tool_scan = scan_gen.and_then(|_| {
+                        storage::user_home_dir().map(|home| {
+                            scan_installed_tools_blocking(
+                                &home,
+                                &data_dir,
+                                door_port,
+                                Some(&profile),
+                            )
+                        })
+                    });
+                    let policy = fw_gen.map(|_| load_firewall_policy_readonly(&data_dir));
+                    let neural = neural_gen.map(|_| inspect_neural_pii_readonly(&data_dir));
+                    let leases = lease_gen.map(|_| {
+                        load_remote_leases_readonly(
+                            &data_dir,
+                            stamp.effective_profile,
+                            stamp.offline,
+                        )
+                    });
+                    let perms = perm_gen.map(|_| load_permission_grants_readonly(&data_dir));
+                    let ah = ah_gen
+                        .map(|_| load_agent_home_disk_snapshot(&data_dir, stamp, apps_paused));
+                    (tool_scan, policy, neural, leases, perms, ah)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.update_apps_ui(cx, |st| {
+                    if let Some(g) = scan_gen
+                        && st.scan_gen == g
+                    {
+                        if let Some(scan) = tool_scan {
+                            st.apply_tool_scan(scan, show_tool_notice);
+                        } else {
+                            st.scan_in_flight = false;
+                        }
+                    }
+                    let mut neural_err: Option<String> = None;
+                    if let (Some(g), Some(n_res)) = (neural_gen, neural)
+                        && st.neural_pii_gen == g
+                        && !st.neural_pii_busy
+                    {
+                        match n_res {
+                            Ok(n) => st.apply_firewall_policy(None, Some(n)),
+                            Err(e) => {
+                                st.neural_pii_installed = false;
+                                st.neural_pii_enabled = false;
+                                neural_err = Some(e);
+                            }
+                        }
+                    }
+                    if let (Some(g), Some(p_res)) = (fw_gen, policy)
+                        && st.firewall_gen == g
+                        && !st.firewall_busy
+                    {
+                        match p_res {
+                            Ok(p) => {
+                                st.firewall_policy_error = neural_err.take();
+                                st.apply_firewall_policy(p, None);
+                            }
+                            Err(e) => st.firewall_policy_error = Some(e),
+                        }
+                    } else if let Some(e) = neural_err {
+                        st.firewall_policy_error = Some(e);
+                    }
+                    if let (Some(g), Some(l_res)) = (lease_gen, leases)
+                        && st.lease_gen == g
+                        && !st.lease_busy
+                    {
+                        st.remote_leases = l_res.0;
+                        st.lease_meta = l_res.1;
+                        st.remote_leases_error = l_res.2;
+                    }
+                    if let (Some(g), Some(pm_res)) = (perm_gen, perms)
+                        && st.perm_gen == g
+                        && !st.perm_busy
+                    {
+                        st.perm_grants = pm_res.0;
+                        st.perm_grants_error = pm_res.1;
+                    }
+                    if let (Some(g), Some(ah_snap)) = (ah_gen, ah)
+                        && st.agent_home_gen == g
+                    {
+                        st.agent_home = ah_snap;
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn render_apps_and_review(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let host = self.host_readonly.read(cx).host.clone();
+        let door_port = effective_door_port(host.door_port);
         let items = self.inbox.read(cx).items.clone();
-        let offline = sess.offline_session_enforced;
-        let effective_profile = if offline {
-            SecurityProfile::LocalOnly
-        } else {
-            sess.security_profile
-        };
-        let stamp = AppsPostureStamp {
-            policy_epoch: sess.policy_epoch,
-            service_generation: sess.service_generation,
-            effective_profile,
-            offline,
-        };
+        let stamp = stamp_from_session(&sess);
 
         let pending_sub = crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
             matches!(d, CloakDestination::Apps { .. })
@@ -427,31 +575,65 @@ impl WorkspaceWindow {
                 .and_then(|g| g.0.windows.get(&self.window_id))
                 .is_some_and(|st| st.needs_reconcile(stamp));
         let ui = if needs_write {
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            if let Some(sub) = pending_sub {
-                st.apply_sub_route(Some(sub), None);
+            let should_probe_clip = cx
+                .try_global::<AppsSphereGlobal>()
+                .and_then(|g| g.0.windows.get(&self.window_id))
+                .is_some_and(|st| st.one_time_lease_copied && st.one_time_lease.is_some());
+            let clip_now = if should_probe_clip {
+                cx.read_from_clipboard().and_then(|item| item.text())
+            } else {
+                None
+            };
+            let (snapshot, clear_clip, clear_owned) = {
+                let st = cx
+                    .default_global::<AppsSphereGlobal>()
+                    .0
+                    .entry_mut(&self.window_id);
+                if let Some(sub) = pending_sub {
+                    st.apply_sub_route(Some(sub), None);
+                }
+                let clip_matched = st.one_time_lease_copied
+                    && clip_now.as_deref().is_some_and(|c| {
+                        st.one_time_lease
+                            .as_ref()
+                            .is_some_and(|b| b.matches_clipboard(c))
+                    });
+                let wiped_copied = st.reconcile_posture_persistent(stamp);
+                (st.clone(), wiped_copied && clip_matched, wiped_copied)
+            };
+            if clear_clip {
+                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
             }
-            st.reconcile_posture_persistent(stamp);
-            st.clone()
+            if clear_owned {
+                let _ = self.service.set_owned_clipboard_secret(None);
+            }
+            snapshot
         } else {
             cx.try_global::<AppsSphereGlobal>()
                 .and_then(|g| g.0.windows.get(&self.window_id))
                 .cloned()
                 .unwrap_or_default()
         };
-        let win_id_hook = self.window_id.clone();
+        let ws_weak = cx.weak_entity();
 
         v_flex()
             .id("apps-agent-home-surface")
             .size_full()
             .min_w_0()
             .child(window_mount_hook(move |window, cx| {
-                AppsSphereGlobal::ensure_window_eviction(&win_id_hook, window, cx);
+                let _ = ws_weak.update(cx, |this, cx| {
+                    let (wid, sess_ent) = (this.window_id.clone(), this.session.clone());
+                    AppsSphereGlobal::bind_window_lifecycle(&wid, &sess_ent, window, cx);
+                    let started = cx
+                        .try_global::<AppsSphereGlobal>()
+                        .and_then(|g| g.0.windows.get(&wid))
+                        .is_some_and(|st| st.initial_disk_load_started);
+                    if !started {
+                        this.refresh_apps_disk_state(false, cx);
+                    }
+                });
             }))
-            .child(self.render_apps_subtab_bar(&ui, items.len(), host.door_port, cx))
+            .child(self.render_apps_subtab_bar(&ui, items.len(), door_port, cx))
             .when(ui.break_ui_mode != BreakUiMode::Normal, |el| {
                 el.child(div().px_3().pt_2().child(dev_preview_banner(
                     ui.break_ui_mode,
@@ -460,7 +642,12 @@ impl WorkspaceWindow {
                 )))
             })
             .when_some(ui.status_notice.clone(), |el, msg| {
-                el.child(div().px_3().pt_2().child(notice_banner(NoticeTone::InfoBlue, msg, None, cx)))
+                el.child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .child(notice_banner(ui.status_notice_tone, msg, None, cx)),
+                )
             })
             .child(
                 h_flex()
@@ -495,17 +682,22 @@ impl WorkspaceWindow {
                                         &ui,
                                         stamp,
                                         sess.apps_paused,
-                                        host.door_port,
+                                        door_port,
                                         cx,
                                     )),
                                     AppsSubTab::AgentHome => {
-                                        el.child(self.render_agent_home_tab(&ui, stamp, cx))
+                                        el.child(self.render_agent_home_tab(
+                                            &ui,
+                                            stamp,
+                                            sess.os_auth_in_progress,
+                                            cx,
+                                        ))
                                     }
                                     AppsSubTab::LiveActivity => {
-                                        el.child(self.render_live_activity_tab(&ui, cx))
+                                        el.child(self.render_live_activity_tab(&ui, door_port, cx))
                                     }
                                     AppsSubTab::Permissions => {
-                                        el.child(self.render_permissions_tab(&ui, cx))
+                                        el.child(self.render_permissions_tab(&ui, stamp, cx))
                                     }
                                 },
                             }),
@@ -566,8 +758,20 @@ impl WorkspaceWindow {
                                         }
                                         this.update_apps_ui(cx, |st| {
                                             st.active_tab = tab;
-                                            st.status_notice = None;
+                                            st.clear_notice();
                                         });
+                                        match tab {
+                                            AppsSubTab::AppsAndRules => {
+                                                this.refresh_apps_disk_state(false, cx);
+                                            }
+                                            AppsSubTab::AgentHome => {
+                                                this.trigger_agent_home_refresh(cx);
+                                            }
+                                            AppsSubTab::Permissions => {
+                                                this.trigger_permissions_refresh(cx);
+                                            }
+                                            AppsSubTab::LiveActivity => {}
+                                        }
                                     }),
                                 )
                             })),
@@ -600,7 +804,37 @@ impl WorkspaceWindow {
                                 "apps",
                                 ui.break_ui_mode,
                                 cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                                    this.update_apps_ui(cx, |st| st.break_ui_mode = *mode);
+                                    let next_mode = *mode;
+                                    this.cancel_pending_presence_task(Some(cx));
+                                    let clip_now = cx.read_from_clipboard().and_then(|i| i.text());
+                                    let mut clear_clip = false;
+                                    let mut clear_owned = false;
+                                    this.update_apps_ui(cx, |st| {
+                                        if st.break_ui_mode != next_mode {
+                                            clear_owned = st.one_time_lease_copied
+                                                && st.one_time_lease.is_some();
+                                            clear_clip = clear_owned
+                                                && clip_now.as_deref().is_some_and(|c| {
+                                                    st.one_time_lease
+                                                        .as_ref()
+                                                        .is_some_and(|b| b.matches_clipboard(c))
+                                                });
+                                            st.break_ui_mode = next_mode;
+                                            st.wipe_sensitive_state();
+                                            st.clear_notice();
+                                        }
+                                    });
+                                    if clear_clip {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            String::new(),
+                                        ));
+                                    }
+                                    if clear_owned {
+                                        let _ = this.service.set_owned_clipboard_secret(None);
+                                    }
+                                    if next_mode == BreakUiMode::Normal {
+                                        this.refresh_apps_disk_state(false, cx);
+                                    }
                                 }),
                                 cx,
                             ))
