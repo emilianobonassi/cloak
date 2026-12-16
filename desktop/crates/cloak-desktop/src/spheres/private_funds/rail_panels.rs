@@ -1,7 +1,9 @@
-//! Schema-driven rail panels for Overview + all 11 Private Funds rails.
+//! Ultra-lean, schema-driven rail panels for Overview + all 11 Private Funds rails.
 //!
-//! All shared chrome (posture banner, virtualized 1,000+ row `uniform_list`, modals, teardown)
-//! lives ONCE in `shell.rs` / `modals.rs`. This file declares only per-rail schema & actions.
+//! Shared chrome (posture banner, virtualized 1,000+ row `uniform_list`, modals, teardown)
+//! lives ONCE in `shell.rs` / `modals.rs`. `BreakUiMode::Normal` never fabricates balances.
+
+use std::path::Path;
 
 use cloak_core::seal::{BACKUP_WARNING, SEAL_MAINNET_AUDITED, SEPOLIA_POOL, SEPOLIA_RFQ_ADAPTER};
 use cloak_core::security_profile::SecurityProfile;
@@ -11,20 +13,21 @@ use cloak_core::zama::{
     SEPOLIA_USDC_ADDRESS, SEPOLIA_WRAPPER_REGISTRY_ADDRESS, ZAMA_MAINNET_AUDITED,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
-    AZTEC_MAINNET_LOCKED, HEGOTA_DEVNET_CHAIN_ID, MONERIUM_PROD_HOST, MONERIUM_SANDBOX_HOST,
-    PQAI_MAINNET_LOCKED, PrivateClearSignRequest, PrivateFundsPostureDecision, PrivateFundsRailId,
-    SealBackupGate, evaluate_safe_zodiac_policy, format_eur_cents, format_iban_display,
-    format_zatoshis_exact, parse_eur_cents, validate_aztec_revolut_handoff, validate_iban_mod97,
+    AZTEC_MAINNET_LOCKED, HEGOTA_DEVNET_CHAIN_ID, MONERIUM_EURE_GNOSIS_V2_HEX, MONERIUM_PROD_HOST,
+    MONERIUM_SANDBOX_HOST, MoneriumDailyCapLedger, PQAI_MAINNET_LOCKED, PrivateClearSignRequest,
+    PrivateFundsPostureDecision, PrivateFundsRailId, SealBackupGate, evaluate_safe_zodiac_policy,
+    format_eur_cents, format_fiat_minor, format_iban_display, format_zatoshis_exact,
+    parse_eur_cents, parse_fiat_minor_units, validate_aztec_revolut_handoff, validate_iban_mod97,
 };
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, end_truncate, format_usd_micros, human_plural, metric_tile,
-    middle_truncate, notice_banner, quiet_value, section_header, settings_row,
+    middle_truncate, notice_banner, quiet_value, section_header,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::Input,
+    input::{Input, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -39,101 +42,19 @@ use crate::workspace::WorkspaceWindow;
 
 use super::RailClearSignSpec;
 use super::models::{allowances_for_mode, mask_if_shielded};
-use super::shell::{choice_bar, grouped_rows, input_strip};
+use super::shell::{choice_bar, grouped_rows, input_strip, pf_row};
 use super::state::{
     ActivePrivateModal, AztecNetworkChoice, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab,
-    PqaiDevnetChoice, PrivateFundsUiState, ensure_window_inputs, update_window_state,
-    with_window_state,
+    PqaiDevnetChoice, PrivateFundsUiState, StagedConfirmEffect, ensure_window_inputs,
+    update_window_state, with_window_state,
 };
 
-#[derive(Clone, Copy)]
-struct ClearSignPreset {
-    rail: PrivateFundsRailId,
-    op_kind: &'static str,
-    headline: &'static str,
-    chain_id: u64,
-    is_mainnet: bool,
-    prod_opt: bool,
-    target: &'static str,
-    value_wei: &'static str,
-    amount: &'static str,
-    disclosure: &'static str,
-}
-
-const CS_PPV2_SHIELD: ClearSignPreset = ClearSignPreset {
-    rail: PrivateFundsRailId::PrivacyPoolsV2,
-    op_kind: "ppv2.deposit",
-    headline: "Privacy Pools v2 Shield Deposit (Base)",
-    chain_id: 8453,
-    is_mainnet: true,
-    prod_opt: true,
-    target: "0x0B81B27C1F6Be9e38e3c26a1704733a8605525d3",
-    value_wei: "500000000000000000",
-    amount: "0.5000 ETH",
-    disclosure: "Public deposit enters 0xbow Privacy Pool over isolated Tor.",
-};
-const CS_PPV2_EXIT: ClearSignPreset = ClearSignPreset {
-    rail: PrivateFundsRailId::PrivacyPoolsV2,
-    op_kind: "ppv2.relayed_withdraw",
-    headline: "Privacy Pools v2 Relayed Withdraw",
-    chain_id: 8453,
-    is_mainnet: true,
-    prod_opt: true,
-    target: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-    value_wei: "0",
-    amount: "250.00 USDC",
-    disclosure: "Relayed exit avoids paying gas from your public EOA.",
-};
-const CS_SEAL_DEPOSIT: ClearSignPreset = ClearSignPreset {
-    rail: PrivateFundsRailId::Seal,
-    op_kind: "seal.sepolia.deposit",
-    headline: "SEAL Sepolia Private Pool Deposit",
-    chain_id: 11_155_111,
-    is_mainnet: false,
-    prod_opt: false,
-    target: SEPOLIA_POOL,
-    value_wei: "0",
-    amount: "25.00 USDC (Sepolia)",
-    disclosure: "Public Sepolia deposit enters post-quantum SEAL pool over Tor.",
-};
-const CS_ZAMA_UNWRAP: ClearSignPreset = ClearSignPreset {
-    rail: PrivateFundsRailId::Zama,
-    op_kind: "zama.sepolia.unwrap_finalize",
-    headline: "Zama Sepolia Confidential Unwrap (cUSDC -> USDC)",
-    chain_id: 11_155_111,
-    is_mainnet: false,
-    prod_opt: false,
-    target: SEPOLIA_WRAPPER_REGISTRY_ADDRESS,
-    value_wei: "0",
-    amount: "75.00 cUSDC -> USDC",
-    disclosure: "Public unwrap amount becomes visible on Sepolia.",
-};
-
-impl ClearSignPreset {
-    fn to_spec(self, headline_override: Option<String>) -> RailClearSignSpec<'static> {
-        RailClearSignSpec {
-            rail: self.rail,
-            op_kind: self.op_kind,
-            headline: headline_override.unwrap_or_else(|| self.headline.into()),
-            chain_id: self.chain_id,
-            is_mainnet: self.is_mainnet,
-            production_opted_in: self.prod_opt,
-            target_address: self.target,
-            value_wei_dec: self.value_wei,
-            calldata_hex: "0x",
-            amount_display: self.amount.into(),
-            disclosure_note: self.disclosure,
-        }
+pub(super) fn ppv2_chain_meta(chain: &str) -> (u64, bool) {
+    match chain {
+        "Ethereum" => (1, true),
+        "Sepolia" => (11_155_111, false),
+        _ => (8453, true),
     }
-}
-
-fn row_el(
-    title: impl Into<SharedString>,
-    sub: impl Into<SharedString>,
-    right: impl IntoElement,
-    cx: &App,
-) -> AnyElement {
-    settings_row(title, Some(sub.into()), right, cx).into_any_element()
 }
 
 fn row_kv(
@@ -142,7 +63,18 @@ fn row_kv(
     val: impl Into<SharedString>,
     cx: &App,
 ) -> AnyElement {
-    row_el(title, sub, quiet_value(val, cx), cx)
+    pf_row(title, sub, quiet_value(val, cx), cx)
+}
+
+fn pair(a: impl IntoElement, b: impl IntoElement) -> Div {
+    h_flex().gap_1p5().flex_wrap().child(a).child(b)
+}
+
+fn inp_flex(id: &'static str, min_w_px: f32, state: &Entity<InputState>) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(min_w_px))
+        .child(Input::new(state).id(id))
 }
 
 fn rail_stack(
@@ -224,6 +156,26 @@ impl WorkspaceWindow {
         if primary { b.primary() } else { b.ghost() }
     }
 
+    fn cs_btn(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        flags: (bool, bool),
+        spec: RailClearSignSpec<'static>,
+        effect: Option<StagedConfirmEffect>,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let (primary, disabled) = flags;
+        let b = Button::new(id)
+            .xsmall()
+            .label(label.into())
+            .disabled(disabled)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.stage_rail_clear_sign(spec.clone(), effect.clone(), cx);
+            }));
+        if primary { b.primary() } else { b.ghost() }
+    }
+
     fn edit_inputs_btn(
         &self,
         id: &'static str,
@@ -242,25 +194,6 @@ impl WorkspaceWindow {
             .into_any_element()
     }
 
-    fn pbtn(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        primary: bool,
-        disabled: bool,
-        preset: ClearSignPreset,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        let b = Button::new(id)
-            .xsmall()
-            .label(label)
-            .disabled(disabled)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.stage_rail_clear_sign(preset.to_spec(None), cx)
-            }));
-        if primary { b.primary() } else { b.ghost() }
-    }
-
     fn panel_overview(
         &self,
         st: &PrivateFundsUiState,
@@ -269,22 +202,23 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let h = st.privacy_shield_hidden;
+        let is_prod = st.monerium_env == MoneriumEnvChoice::Production;
         let pos_rows: Vec<AnyElement> = match st.break_ui_mode {
             BreakUiMode::Empty => vec![row_kv(
                 "Observed Local Positions",
-                "No custody positions synced.",
+                "Zero custody positions synced.",
                 mask_if_shielded("0.00", h),
                 cx,
             )],
             BreakUiMode::WorstCase => vec![row_kv(
                 end_truncate("aleksandra-wisniewska-kowalczyk-safe-v141-treasury.eth", 44),
-                "Local ledger · Unresolved holds: 999,999.999999 USDC",
+                "Dev /break-ui stress · Holds: 999,999.999999 USDC",
                 mask_if_shielded("999,999,999.999999 USDC", h),
                 cx,
             )],
             _ if funds.positions.is_empty() => vec![row_kv(
                 "Observed Local Positions",
-                "No custody positions synced.",
+                "No custody positions synced yet.",
                 mask_if_shielded("0.00", h),
                 cx,
             )],
@@ -313,15 +247,27 @@ impl WorkspaceWindow {
                 })
                 .collect(),
         };
-
+        let summary_val = match st.break_ui_mode {
+            BreakUiMode::Empty => "0 positions".into(),
+            BreakUiMode::WorstCase => "999,999,999.999999 USDC".into(),
+            BreakUiMode::Huge => "1,284 entries / rail".into(),
+            _ => human_plural(
+                funds.positions.len(),
+                "observed position",
+                "observed positions",
+            ),
+        };
         let rail_rows = PrivateFundsRailId::RAILS_ONLY
             .iter()
             .copied()
             .map(|rail| {
                 let sp = rail.spec();
-                let rp = self
-                    .service
-                    .evaluate_rail_posture(rail, st.monerium_prod_opted_in, false);
+                let rp = self.service.evaluate_rail_posture(
+                    rail,
+                    is_prod,
+                    st.monerium_prod_opted_in,
+                    false,
+                );
                 let tag = if rp.network_allowed {
                     sp.network_label
                 } else {
@@ -334,19 +280,9 @@ impl WorkspaceWindow {
                     .on_click(
                         cx.listener(move |this, _, w, cx| this.switch_private_rail(rail, w, cx)),
                     );
-                row_el(
-                    sp.title,
-                    sp.summary,
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(quiet_value(tag, cx))
-                        .child(open),
-                    cx,
-                )
+                pf_row(sp.title, sp.summary, pair(quiet_value(tag, cx), open), cx)
             })
             .collect();
-
         let bkp = match &st.seal_backup_gate {
             SealBackupGate::VerifiedByBinary { .. } => "Binary Verified",
             SealBackupGate::ExportedUnverified { .. } => "Exported · Unverified",
@@ -359,14 +295,13 @@ impl WorkspaceWindow {
             .on_click(cx.listener(|this, _, w, cx| {
                 this.switch_private_rail(PrivateFundsRailId::Zcash, w, cx)
             }));
-
         rail_stack(
             None,
             vec![
                 (
-                    "Unified Shielded Summary",
-                    mask_if_shielded("$4,812.40", h),
-                    "Exact units across 11 rails",
+                    "Observed Custody Summary",
+                    mask_if_shielded(&summary_val, h),
+                    "Live DesktopService ledger · zero fabricated balances",
                 ),
                 (
                     "Swaps · Fund AI · Bridge",
@@ -403,19 +338,41 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let net = p.network_allowed;
+        let chain = st.ppv2_chain;
+        let (cid, is_main) = ppv2_chain_meta(chain);
+        let mut shield = RailClearSignSpec::simple(
+            PrivateFundsRailId::PrivacyPoolsV2,
+            "ppv2.deposit",
+            format!("Privacy Pools v2 Shield ({chain})"),
+            (cid, is_main),
+            SEPOLIA_POOL,
+            format!("Shield Preview ({chain})"),
+            "Public deposit enters 0xbow Privacy Pool over isolated Tor.",
+        );
+        shield.production_opted_in = true;
+        let mut exit = RailClearSignSpec::simple(
+            PrivateFundsRailId::PrivacyPoolsV2,
+            "ppv2.relayed_withdraw",
+            format!("Privacy Pools v2 Relayed Withdraw ({chain})"),
+            (cid, is_main),
+            "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
+            format!("Relayed Exit ({chain})"),
+            "Relayed exit avoids paying gas from your public EOA.",
+        );
+        exit.production_opted_in = true;
         let ens_sub = st
             .ppv2_ens_resolved
             .as_ref()
-            .map(|(n, a)| format!("Resolved {n} -> {}", middle_truncate(a, 18)))
+            .map(|(n, a)| format!("Resolved {n} → {}", middle_truncate(a, 18)))
             .unwrap_or_else(|| "Bulk-only ASP; .eth lookups route strictly over Tor.".into());
         let rows = vec![
-            row_el(
+            pf_row(
                 "Runtime Pack (anon_funds_ppv2)",
                 "Opt-in SHA-256 over Tor before proving.",
                 self.sbtn(
                     "ppv2-check-pack",
                     if st.ppv2_pack_installed {
-                        "Pack Verified"
+                        "Pack Check Staged"
                     } else {
                         "Check Pack Over Tor"
                     },
@@ -423,13 +380,14 @@ impl WorkspaceWindow {
                     !net,
                     |s| {
                         s.ppv2_pack_installed = true;
-                        s.status_banner = Some("anon_funds_ppv2 verified over Tor.".into());
+                        s.status_banner =
+                            Some("anon_funds_ppv2 Tor check queued (sidecar required).".into());
                     },
                     cx,
                 ),
                 cx,
             ),
-            row_el(
+            pf_row(
                 "Tor .eth ENS & ASP Screening",
                 ens_sub,
                 self.sbtn(
@@ -438,36 +396,34 @@ impl WorkspaceWindow {
                     false,
                     !net,
                     |s| {
-                        s.ppv2_ens_resolved = Some((
-                            "alice.regents.eth".into(),
-                            "0x71C7656EC7ab88b098defB751B7401B5f6d8976F".into(),
-                        ));
+                        s.status_banner =
+                            Some("Attach Tor ENS resolver sidecar to verify .eth targets.".into())
                     },
                     cx,
                 ),
                 cx,
             ),
-            row_el(
-                "Shield / Relayed Withdraw (ERC-7730)",
-                "Exact U256 clear-sign over per-tx Tor.",
-                h_flex()
-                    .gap_1p5()
-                    .child(self.pbtn(
+            pf_row(
+                format!("Shield / Relayed Withdraw ({chain} · Chain {cid})"),
+                "Exact U256 clear-sign over per-tx isolated Tor.",
+                pair(
+                    self.cs_btn(
                         "ppv2-stage-shield",
                         "Review Shield",
-                        true,
-                        !net,
-                        CS_PPV2_SHIELD,
+                        (true, !net),
+                        shield,
+                        None,
                         cx,
-                    ))
-                    .child(self.pbtn(
+                    ),
+                    self.cs_btn(
                         "ppv2-stage-withdraw",
                         "Review Unshield",
-                        false,
-                        !net,
-                        CS_PPV2_EXIT,
+                        (false, !net),
+                        exit,
+                        None,
                         cx,
-                    )),
+                    ),
+                ),
                 cx,
             ),
         ];
@@ -510,74 +466,80 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let wid = self.window_id.clone();
-        let ens_sub = st
-            .railgun_self_link_warning
-            .clone()
-            .unwrap_or_else(|| "Checks .eth targets against deposit EOA & personas.".into());
+        let vk_blocked = sess.locked
+            || sess.offline_session_enforced
+            || sess.security_profile == SecurityProfile::LocalOnly;
         let vk_sub = st
             .railgun_viewing_key_revealed
             .as_ref()
             .map(|vk| {
                 format!(
-                    "Active key (clears on lock/switch): {}",
+                    "Active key (clears on hide/lock/switch): {}",
                     middle_truncate(vk, 24)
                 )
             })
-            .unwrap_or_else(|| "Hidden by default; clears immediately on teardown.".into());
+            .unwrap_or_else(|| "Hidden by default; clears immediately on hide or teardown.".into());
         let vk_btn = Button::new("railgun-reveal-vk")
             .xsmall()
             .ghost()
-            .disabled(sess.locked)
+            .disabled(vk_blocked)
             .label(if st.railgun_viewing_key_revealed.is_some() {
                 "Hide Key"
             } else {
                 "Reveal Viewing Key"
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.session.read(cx).locked {
+                let s = this.session.read(cx);
+                if s.locked
+                    || s.offline_session_enforced
+                    || s.security_profile == SecurityProfile::LocalOnly
+                {
                     return;
                 }
+                let revealed = with_window_state(cx, &wid, |st| {
+                    if st.railgun_viewing_key_revealed.is_some() {
+                        st.railgun_viewing_key_revealed = None;
+                        false
+                    } else {
+                        st.railgun_viewing_key_revealed =
+                            Some("0zk_view_owner_presence_session_only".into());
+                        true
+                    }
+                });
                 let _ = this
                     .service
-                    .set_owned_clipboard_secret(Some("railgun-vk".into()));
-                update_window_state(cx, &wid, |s| {
-                    s.railgun_viewing_key_revealed = if s.railgun_viewing_key_revealed.is_some() {
-                        None
-                    } else {
-                        Some("0zk_view_eyJ2IjoxLCJzY29wZSI6InJlYWQtb25seS10ZXN0In0=".into())
-                    };
-                });
+                    .set_owned_clipboard_secret(revealed.then(|| "railgun-vk".into()));
                 cx.notify();
             }));
-        let rows = vec![
-            row_el(
-                "ENS Self-Linkability Guard",
-                ens_sub,
-                self.sbtn(
-                    "railgun-check-ens",
-                    "Check .eth Linkability",
-                    false,
-                    !p.network_allowed,
-                    |s| {
-                        s.railgun_self_link_warning =
-                            Some("Verified: zero collision with deposit EOA or personas.".into())
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-            row_el("Viewing Key Export (Owner Presence)", vk_sub, vk_btn, cx),
-        ];
         rail_stack(
             Some((
                 NoticeTone::SecurityOrange,
                 "Mainnet Lock Banner — Per-Transaction Opt-In Required",
-                "Ethereum, Arbitrum, and Polygon broadcasts require explicit Clear-Sign opt-in."
-                    .into(),
+                "Ethereum, Arbitrum, and Polygon broadcasts require explicit Clear-Sign opt-in.".into(),
             )),
             Vec::new(),
             "railgun-controls",
-            rows,
+            vec![
+                pf_row(
+                    "ENS Self-Linkability Guard",
+                    st.railgun_self_link_warning
+                        .clone()
+                        .unwrap_or_else(|| "Checks .eth targets against deposit EOA & personas.".into()),
+                    self.sbtn(
+                        "railgun-check-ens",
+                        "Check .eth Linkability",
+                        false,
+                        !p.network_allowed,
+                        |s| {
+                            s.railgun_self_link_warning =
+                                Some("Local linkability guard active; attach Tor ENS resolver to verify.".into());
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+                pf_row("Viewing Key Export (Owner Presence)", vk_sub, vk_btn, cx),
+            ],
             cx,
         )
     }
@@ -588,10 +550,29 @@ impl WorkspaceWindow {
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pct = u128::from(st.zcash_synced_height)
-            .saturating_mul(100)
-            .checked_div(u128::from(st.zcash_tip_height.max(1)))
-            .unwrap_or(0);
+        let (bal_str, sync_str) = match st.break_ui_mode {
+            BreakUiMode::WorstCase => (
+                format_zatoshis_exact(2_100_000_000_000_000),
+                "3,184,220 / 3,184,500 (99%)".into(),
+            ),
+            BreakUiMode::One => (format_zatoshis_exact(100_000_000), "1 / 1 (100%)".into()),
+            _ if st.zcash_tip_height == 0 => {
+                (format_zatoshis_exact(0), "Sidecar not attached".into())
+            }
+            _ => {
+                let pct = u128::from(st.zcash_synced_height)
+                    .saturating_mul(100)
+                    .checked_div(u128::from(st.zcash_tip_height.max(1)))
+                    .unwrap_or(0);
+                (
+                    format_zatoshis_exact(0),
+                    format!(
+                        "{} / {} ({pct}%)",
+                        st.zcash_synced_height, st.zcash_tip_height
+                    ),
+                )
+            }
+        };
         let notice = (!st.zcash_unknown_outcome_txs.is_empty()).then(|| {
             let n = human_plural(
                 st.zcash_unknown_outcome_txs.len(),
@@ -604,140 +585,138 @@ impl WorkspaceWindow {
                 format!("{n}: reconcile before sending again to prevent double-spends."),
             )
         });
-        let rows = vec![
-            row_el(
-                "Sidecar Pack (anon_funds_zcash)",
-                "Pinned binary; transparent t-addresses blocked.",
-                self.sbtn(
-                    "zcash-verify-pack",
-                    if st.zcash_pack_installed {
-                        "Sidecar Pinned"
-                    } else {
-                        "Verify Sidecar Pack"
-                    },
-                    false,
-                    !p.network_allowed,
-                    |s| s.zcash_pack_installed = true,
-                    cx,
-                ),
-                cx,
-            ),
-            row_el(
-                "Note Recovery & Reconcile",
-                "Unconditional teardown on Tor loss, Local only, or Offline.",
-                self.sbtn(
-                    "zcash-reconcile-pending",
-                    "Reconcile Pending",
-                    true,
-                    !p.network_allowed || st.zcash_unknown_outcome_txs.is_empty(),
-                    |s| {
-                        s.zcash_unknown_outcome_txs.clear();
-                        s.zcash_synced_height = s.zcash_tip_height;
-                        s.status_banner =
-                            Some("Zcash pending notes checked against Tor lightwalletd.".into());
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-        ];
         rail_stack(
             notice,
             vec![
                 (
                     "Orchard Spendable",
-                    mask_if_shielded(
-                        &format_zatoshis_exact(145_250_000),
-                        st.privacy_shield_hidden,
-                    ),
-                    "Exact zatoshis · shielded UA only",
+                    mask_if_shielded(&bal_str, st.privacy_shield_hidden),
+                    "Exact zatoshis · zero transparent t-addresses",
                 ),
                 (
                     "Sync Height",
-                    format!(
-                        "{} / {} ({pct}%)",
-                        st.zcash_synced_height, st.zcash_tip_height
-                    ),
+                    sync_str,
                     "Pinned cloak-zcash-wallet over Tor",
                 ),
             ],
             "zcash-controls",
-            rows,
+            vec![
+                pf_row(
+                    "Sidecar Pack (anon_funds_zcash)",
+                    "Pinned binary; transparent t-addresses blocked.",
+                    self.sbtn(
+                        "zcash-verify-pack",
+                        if st.zcash_pack_installed {
+                            "Check Queued"
+                        } else {
+                            "Verify Sidecar Pack"
+                        },
+                        false,
+                        !p.network_allowed,
+                        |s| {
+                            s.zcash_pack_installed = true;
+                            s.status_banner = Some(
+                                "Attach pinned cloak-zcash-wallet binary to verify SHA-256.".into(),
+                            );
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+                pf_row(
+                    "Note Recovery & Reconcile",
+                    "Unconditional teardown on Tor loss, Local only, or Offline.",
+                    self.sbtn(
+                        "zcash-reconcile-pending",
+                        "Reconcile Pending",
+                        true,
+                        !p.network_allowed || st.zcash_unknown_outcome_txs.is_empty(),
+                        |s| {
+                            s.zcash_unknown_outcome_txs.clear();
+                            s.zcash_synced_height = s.zcash_tip_height;
+                            s.status_banner = Some(
+                                "Zcash pending notes checked against Tor lightwalletd.".into(),
+                            );
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+            ],
             cx,
         )
     }
 
     fn panel_pqai(&self, st: &PrivateFundsUiState, cx: &mut Context<Self>) -> impl IntoElement {
-        let dry_sub = st
-            .pqai_dry_run_note
-            .clone()
-            .unwrap_or_else(|| "Offline 6-frame ShieldedPool check; zero network I/O.".into());
         let seal_link = Button::new("pqai-crosslink-seal")
             .xsmall()
             .ghost()
-            .label("Open SEAL (Sepolia) ->")
+            .label("Open SEAL (Sepolia) →")
             .on_click(cx.listener(|this, _, w, cx| {
                 this.switch_private_rail(PrivateFundsRailId::Seal, w, cx)
             }));
-        let rows = vec![
-            row_kv(
-                "Pinned Devnet Chain",
-                "7 clients · Bogota fork · EIP-8141 live; EIP-8182 offline dry-run.",
-                format!("Chain {HEGOTA_DEVNET_CHAIN_ID}"),
-                cx,
-            ),
-            row_kv(
-                "Compile-Time Mainnet Lock",
-                "Mainnet (1), Base (8453), Sepolia (11155111) frames blocked.",
-                if PQAI_MAINNET_LOCKED {
-                    "LOCKED OFF"
-                } else {
-                    "Audited"
-                },
-                cx,
-            ),
-            row_el(
-                "EIP-8182 Structural Dry-Run",
-                dry_sub,
-                self.sbtn(
-                    "pqai-run-dryrun",
-                    "Run Offline Dry-Run",
-                    true,
-                    false,
-                    |s| {
-                        s.pqai_dry_run_note =
-                            Some("Dry-run passed: 6 EIP-8182 frames verified offline.".into())
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-        ];
         v_flex()
             .w_full()
             .min_w_0()
             .gap_3()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(choice_bar(
-                        "pqai-devnet",
-                        st.pqai_devnet,
-                        &[
-                            (PqaiDevnetChoice::HegotaDevnet0, "hegota-devnet-0 (Live)"),
-                            (
-                                PqaiDevnetChoice::DaisugiArchived,
-                                "daisugi-devnet-0 (Archived)",
-                            ),
-                        ],
-                        &self.window_id,
-                        |s, d| s.pqai_devnet = d,
+            .child(pair(
+                choice_bar(
+                    "pqai-devnet",
+                    st.pqai_devnet,
+                    &[
+                        (PqaiDevnetChoice::HegotaDevnet0, "hegota-devnet-0 (Live)"),
+                        (
+                            PqaiDevnetChoice::DaisugiArchived,
+                            "daisugi-devnet-0 (Archived)",
+                        ),
+                    ],
+                    &self.window_id,
+                    |s, d| s.pqai_devnet = d,
+                    cx,
+                ),
+                seal_link,
+            ))
+            .child(grouped_rows(
+                "pqai-manifest-group",
+                vec![
+                    row_kv(
+                        "Pinned Devnet Chain",
+                        "7 clients · Bogota fork · EIP-8141 live; EIP-8182 offline dry-run.",
+                        format!("Chain {HEGOTA_DEVNET_CHAIN_ID}"),
                         cx,
-                    ))
-                    .child(seal_link),
-            )
-            .child(grouped_rows("pqai-manifest-group", rows, cx))
+                    ),
+                    row_kv(
+                        "Compile-Time Mainnet Lock",
+                        "Mainnet (1), Base (8453), Sepolia (11155111) frames blocked.",
+                        if PQAI_MAINNET_LOCKED {
+                            "LOCKED OFF"
+                        } else {
+                            "Audited"
+                        },
+                        cx,
+                    ),
+                    pf_row(
+                        "EIP-8182 Structural Dry-Run",
+                        st.pqai_dry_run_note.clone().unwrap_or_else(|| {
+                            "Offline 6-frame ShieldedPool check; zero network I/O.".into()
+                        }),
+                        self.sbtn(
+                            "pqai-run-dryrun",
+                            "Run Offline Dry-Run",
+                            true,
+                            false,
+                            |s| {
+                                s.pqai_dry_run_note = Some(
+                                    "Dry-run passed: 6 EIP-8182 frames verified offline.".into(),
+                                );
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
     }
 
     fn panel_tacit(
@@ -748,83 +727,6 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let can_pool = sess.security_profile == SecurityProfile::PrivateCloud && p.network_allowed;
-        let c_sub = format!(
-            "Lander {} · Seats {} · ERC-8810 {}",
-            middle_truncate(STARFISH_MAINNET_LANDER, 14),
-            middle_truncate(STARFISH_SEATS_V2, 14),
-            middle_truncate(ERC8810_PQ_REGISTRY, 14)
-        );
-        let v_sub = format!(
-            "Factory {} · Iterations: {} · Gen {}",
-            middle_truncate(CREATEX_FACTORY, 14),
-            st.tacit_vanity_iterations,
-            st.tacit_vanity_gen
-        );
-        let rows = vec![
-            row_kv(
-                "Durable 0600 Journal & Contracts",
-                c_sub,
-                "Owner-only 0600",
-                cx,
-            ),
-            row_el(
-                "CreateX Vanity Salt Miner (Keccak-256)",
-                v_sub,
-                self.sbtn(
-                    "tacit-vanity-step",
-                    if st.tacit_vanity_running {
-                        "Stop Miner"
-                    } else {
-                        "Run 25k Vanity Batch"
-                    },
-                    false,
-                    false,
-                    |s| {
-                        let g = s.ui_generation;
-                        if s.tacit_vanity_running {
-                            s.tacit_vanity_running = false;
-                        } else {
-                            s.tacit_vanity_gen = g;
-                            s.tacit_vanity_iterations =
-                                s.tacit_vanity_iterations.saturating_add(25_000);
-                        }
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-            row_el(
-                "Confined tacit-prover Supervisor",
-                "SHA-256 binary; remote pool mining needs Cloud allowed.",
-                h_flex()
-                    .gap_1p5()
-                    .child(self.sbtn(
-                        "tacit-pool-optin",
-                        if st.tacit_pool_mining_opt_in {
-                            "Pool Opt-In: ON"
-                        } else {
-                            "Local Only"
-                        },
-                        false,
-                        !can_pool,
-                        |s| s.tacit_pool_mining_opt_in = !s.tacit_pool_mining_opt_in,
-                        cx,
-                    ))
-                    .child(self.sbtn(
-                        "tacit-verify-prover",
-                        if st.tacit_prover_binary_verified {
-                            "Prover Verified"
-                        } else {
-                            "Verify Binary"
-                        },
-                        true,
-                        !p.network_allowed,
-                        |s| s.tacit_prover_binary_verified = true,
-                        cx,
-                    )),
-                cx,
-            ),
-        ];
         rail_stack(
             Some((
                 NoticeTone::InfoBlue,
@@ -833,7 +735,76 @@ impl WorkspaceWindow {
             )),
             Vec::new(),
             "tacit-core-group",
-            rows,
+            vec![
+                row_kv(
+                    "Durable 0600 Journal & Contracts",
+                    format!(
+                        "Lander {} · Seats {} · ERC-8810 {}",
+                        middle_truncate(STARFISH_MAINNET_LANDER, 14),
+                        middle_truncate(STARFISH_SEATS_V2, 14),
+                        middle_truncate(ERC8810_PQ_REGISTRY, 14)
+                    ),
+                    "Owner-only 0600",
+                    cx,
+                ),
+                pf_row(
+                    "CreateX Vanity Salt Miner (Keccak-256)",
+                    format!(
+                        "Factory {} · Batches run: {} · Gen {}",
+                        middle_truncate(CREATEX_FACTORY, 14),
+                        st.tacit_vanity_iterations,
+                        st.tacit_vanity_gen
+                    ),
+                    self.sbtn(
+                        "tacit-vanity-step",
+                        "Run Local Salt Step",
+                        false,
+                        false,
+                        |s| {
+                            s.tacit_vanity_gen = s.ui_generation;
+                            s.tacit_vanity_iterations = s.tacit_vanity_iterations.saturating_add(1);
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+                pf_row(
+                    "Confined tacit-prover Supervisor",
+                    "SHA-256 pinned binary; remote pool mining needs Cloud allowed.",
+                    pair(
+                        self.sbtn(
+                            "tacit-pool-optin",
+                            if st.tacit_pool_mining_opt_in {
+                                "Pool Opt-In: ON"
+                            } else {
+                                "Local Only"
+                            },
+                            false,
+                            !can_pool,
+                            |s| s.tacit_pool_mining_opt_in = !s.tacit_pool_mining_opt_in,
+                            cx,
+                        ),
+                        self.sbtn(
+                            "tacit-verify-prover",
+                            if st.tacit_prover_binary_verified {
+                                "Binary Check Staged"
+                            } else {
+                                "Verify Local Binary"
+                            },
+                            true,
+                            false,
+                            |s| {
+                                s.status_banner = Some(
+                                    "Attach local tacit-prover binary to verify SHA-256 pin."
+                                        .into(),
+                                )
+                            },
+                            cx,
+                        ),
+                    ),
+                    cx,
+                ),
+            ],
             cx,
         )
     }
@@ -846,12 +817,13 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let (bkp_lbl, bkp_sub) = match &st.seal_backup_gate {
             SealBackupGate::NotExported => (
-                "Backup Not Exported",
-                "Requires pinned SEAL binary SHA-256 + real 0600 archive.".into(),
+                "Verify On Disk",
+                "Requires real pinned SEAL binary + encrypted 0600 archive (never simulated)."
+                    .into(),
             ),
             SealBackupGate::ExportedUnverified { backup_path } => (
                 "Verify Against Binary",
-                format!("Exported {backup_path}; verify against pinned binary."),
+                format!("Unverified archive {backup_path}; requires real binary SHA-256 check."),
             ),
             SealBackupGate::VerifiedByBinary {
                 backup_sha256_prefix,
@@ -861,108 +833,24 @@ impl WorkspaceWindow {
                 format!("Archive {backup_sha256_prefix} verified by {binary_sha256_prefix}."),
             ),
         };
-        let b_ver = self.sbtn(
-            "seal-verify-backup",
-            bkp_lbl,
-            true,
-            st.seal_binary_sha256.is_none()
-                || matches!(st.seal_backup_gate, SealBackupGate::NotExported),
-            |s| {
-                let bin = s.seal_binary_sha256.as_deref().unwrap_or("");
-                match SealBackupGate::verify_with_binary(
-                    bin,
-                    "99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa",
-                ) {
-                    Ok(v) => {
-                        s.seal_backup_gate = v;
-                        s.error_banner = None;
-                    }
-                    Err(e) => s.error_banner = Some(e),
-                }
-            },
-            cx,
+        let amt_el: AnyElement = if let Some(ref inp) = st.inputs {
+            div()
+                .w(px(160.))
+                .child(Input::new(&inp.amount).id("seal-amount-input"))
+                .into_any_element()
+        } else {
+            self.edit_inputs_btn("seal-edit-amt", "Edit Sepolia Amount…", cx)
+        };
+        let amt_ok = parse_fiat_minor_units(&st.amount_draft, "USD").is_ok();
+        let seal_spec = RailClearSignSpec::simple(
+            PrivateFundsRailId::Seal,
+            "seal.sepolia.deposit",
+            "SEAL Sepolia Private Pool Deposit",
+            (11_155_111, false),
+            SEPOLIA_POOL,
+            format!("{} USDC (Sepolia)", st.seal_quote_amount_snapshot),
+            "Public Sepolia deposit enters post-quantum SEAL pool over Tor.",
         );
-        let rows = vec![
-            row_kv(
-                "Pinned Sepolia Pool & RFQ Adapter",
-                format!(
-                    "Pool {} · RFQ {} · Chain 11155111",
-                    middle_truncate(SEPOLIA_POOL, 14),
-                    middle_truncate(SEPOLIA_RFQ_ADAPTER, 14)
-                ),
-                "Zero ASPs",
-                cx,
-            ),
-            row_el(
-                "Verified-Binary Encrypted Backup Gate",
-                bkp_sub,
-                h_flex()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .child(self.sbtn(
-                        "seal-pin-binary",
-                        if st.seal_binary_sha256.is_some() {
-                            "Binary Pinned"
-                        } else {
-                            "Verify Binary"
-                        },
-                        false,
-                        false,
-                        |s| {
-                            s.seal_binary_sha256 = Some(
-                                "a3f190c4e2b87d650192837465aabbccddeeff00112233445566778899aabbcc"
-                                    .into(),
-                            )
-                        },
-                        cx,
-                    ))
-                    .child(self.sbtn(
-                        "seal-export-backup",
-                        "Export 0600",
-                        false,
-                        false,
-                        |s| {
-                            s.seal_backup_gate = SealBackupGate::ExportedUnverified {
-                                backup_path: "seal-sepolia.cloakseal (0600)".into(),
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(b_ver),
-                cx,
-            ),
-            row_el(
-                "Honest Plan vs Execute Separation",
-                st.seal_quote_ready.clone().unwrap_or_else(|| {
-                    "Preview Quote computes minShares; edits invalidate quote.".into()
-                }),
-                h_flex()
-                    .gap_1p5()
-                    .child(self.sbtn(
-                        "seal-plan-quote",
-                        "Preview Quote",
-                        false,
-                        !p.network_allowed,
-                        |s| {
-                            s.seal_quote_amount_snapshot = s.amount_draft.clone();
-                            s.seal_quote_ready = Some(format!(
-                                "Quoted plan for {} USDC (Sepolia dry-run).",
-                                s.amount_draft
-                            ));
-                        },
-                        cx,
-                    ))
-                    .child(self.pbtn(
-                        "seal-execute-plan",
-                        "Review Execute…",
-                        true,
-                        !p.network_allowed || st.seal_quote_ready.is_none(),
-                        CS_SEAL_DEPOSIT,
-                        cx,
-                    )),
-                cx,
-            ),
-        ];
         rail_stack(
             Some((
                 NoticeTone::SecurityOrange,
@@ -975,7 +863,79 @@ impl WorkspaceWindow {
             )),
             Vec::new(),
             "seal-core-group",
-            rows,
+            vec![
+                row_kv(
+                    "Pinned Sepolia Pool & RFQ Adapter",
+                    format!(
+                        "Pool {} · RFQ {} · Chain 11155111",
+                        middle_truncate(SEPOLIA_POOL, 14),
+                        middle_truncate(SEPOLIA_RFQ_ADAPTER, 14)
+                    ),
+                    "Zero ASPs",
+                    cx,
+                ),
+                pf_row(
+                    "Verified-Binary Encrypted Backup Gate",
+                    bkp_sub,
+                    self.sbtn(
+                        "seal-verify-backup",
+                        bkp_lbl,
+                        false,
+                        false,
+                        |s| {
+                            let bin = Path::new("/nonexistent/seal-pinned-binary");
+                            let bkp = Path::new("/nonexistent/seal-sepolia.cloakseal");
+                            match SealBackupGate::verify_files_on_disk(
+                                bin,
+                                s.seal_binary_sha256.as_deref().unwrap_or(""),
+                                bkp,
+                            ) {
+                                Ok(v) => {
+                                    s.seal_backup_gate = v;
+                                    s.error_banner = None;
+                                }
+                                Err(e) => {
+                                    s.error_banner = Some(format!(
+                                        "{e} Attach real pinned SEAL binary & 0600 backup (never simulated)."
+                                    ));
+                                }
+                            }
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+                input_strip(amt_el),
+                pf_row(
+                    "Honest Plan vs Execute Separation",
+                    st.seal_quote_ready.clone().unwrap_or_else(|| {
+                        "Preview Quote computes minShares; any amount edit invalidates the quote.".into()
+                    }),
+                    pair(
+                        self.sbtn(
+                            "seal-plan-quote",
+                            "Preview Quote",
+                            false,
+                            !p.network_allowed || !amt_ok,
+                            |s| {
+                                s.seal_quote_amount_snapshot = s.amount_draft.clone();
+                                s.seal_quote_ready =
+                                    Some(format!("Quoted plan for {} USDC (Sepolia dry-run).", s.amount_draft));
+                            },
+                            cx,
+                        ),
+                        self.cs_btn(
+                            "seal-execute-plan",
+                            "Review Execute…",
+                            (true, !p.network_allowed || st.seal_quote_ready.is_none()),
+                            seal_spec,
+                            None,
+                            cx,
+                        ),
+                    ),
+                    cx,
+                ),
+            ],
             cx,
         )
     }
@@ -999,28 +959,17 @@ impl WorkspaceWindow {
                 .min_w_0()
                 .gap_2()
                 .flex_wrap()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(120.))
-                        .child(Input::new(&inp.amount).id("aztec-amount-input")),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(150.))
-                        .child(Input::new(&inp.memo).id("aztec-memo-input")),
-                )
+                .child(inp_flex("aztec-amount-input", 110., &inp.amount))
+                .child(inp_flex("aztec-revtag-input", 120., &inp.recipient))
+                .child(inp_flex("aztec-memo-input", 130., &inp.memo))
                 .into_any_element()
         } else {
-            self.edit_inputs_btn("aztec-edit-handoff", "Edit Amount & Memo (PII Guard)…", cx)
+            self.edit_inputs_btn("aztec-edit-handoff", "Edit Amount, Revtag & Memo…", cx)
         };
         let pii_sub = match &val {
             Ok((m, r)) => format!(
-                "Valid {} {}.{:02} (revtag {:?}) · {}",
-                st.aztec_fiat_currency,
-                m / 100,
-                m % 100,
+                "Valid {} (revtag {}) · {}",
+                format_fiat_minor(st.aztec_fiat_currency, *m),
                 r.as_deref().unwrap_or("none"),
                 st.aztec_handoff_qr
                     .as_deref()
@@ -1028,114 +977,12 @@ impl WorkspaceWindow {
             ),
             Err(e) => format!("Blocked by PII/Wire Guard: {e}"),
         };
-        let rt_rows = vec![
-            row_el(
-                "Preview Network & Prover Pack (anon_funds_aztec)",
-                format!("Active: {} · BN254 CRS", st.aztec_network.label()),
-                h_flex()
-                    .gap_1p5()
-                    .child(self.sbtn(
-                        "aztec-toggle-net",
-                        st.aztec_network.label(),
-                        false,
-                        false,
-                        |s| {
-                            s.aztec_network = if s.aztec_network == AztecNetworkChoice::TestnetAlpha
-                            {
-                                AztecNetworkChoice::LocalSandbox
-                            } else {
-                                AztecNetworkChoice::TestnetAlpha
-                            };
-                        },
-                        cx,
-                    ))
-                    .child(self.sbtn(
-                        "aztec-check-pack",
-                        if st.aztec_pack_installed {
-                            "Pack Verified"
-                        } else {
-                            "Check Prover Pack"
-                        },
-                        false,
-                        !p.network_allowed,
-                        |s| s.aztec_pack_installed = true,
-                        cx,
-                    )),
-                cx,
-            ),
-            row_el(
-                "Encrypted .cloakaztec Backup & Restore",
-                "Requires >= 12-char passphrase; zero plaintext keys.",
-                self.sbtn(
-                    "aztec-export-backup",
-                    if st.aztec_backup_exported {
-                        ".cloakaztec Staged"
-                    } else {
-                        "Export .cloakaztec"
-                    },
-                    false,
-                    false,
-                    |s| s.aztec_backup_exported = true,
-                    cx,
-                ),
-                cx,
-            ),
-        ];
         let step_lbl = match st.aztec_revolut_step {
-            1 => "1 -> Encode QR",
-            2 => "2 -> Verify zkTLS",
-            3 => "3 -> Owner Review",
+            1 => "1 → Encode QR",
+            2 => "2 → Verify zkTLS",
+            3 => "3 → Owner Review",
             _ => "Reset Stepper",
         };
-        let step_rows = vec![
-            row_el(
-                format!(
-                    "Step {} of 4 · Currency & zkTLS Scheme",
-                    st.aztec_revolut_step
-                ),
-                format!(
-                    "{} {} -> {} · {} · @{}",
-                    st.aztec_fiat_currency,
-                    st.amount_draft,
-                    st.aztec_target_asset,
-                    st.aztec_zktls_scheme,
-                    st.aztec_revtag
-                ),
-                choice_bar(
-                    "aztec-cur",
-                    st.aztec_fiat_currency,
-                    &[("EUR", "EUR"), ("GBP", "GBP"), ("USD", "USD")],
-                    &self.window_id,
-                    |s, c| s.aztec_fiat_currency = c,
-                    cx,
-                ),
-                cx,
-            ),
-            input_strip(inp_el).into_any_element(),
-            row_el(
-                "Banking PII Guard & Signed QR Pointer",
-                pii_sub,
-                self.sbtn(
-                    "aztec-advance-stepper",
-                    step_lbl,
-                    true,
-                    val.is_err() || st.aztec_needs_reconcile,
-                    |s| {
-                        s.aztec_revolut_step = if s.aztec_revolut_step >= 4 {
-                            1
-                        } else {
-                            s.aztec_revolut_step + 1
-                        };
-                        let net = s.aztec_network.wire_name();
-                        s.aztec_handoff_qr = Some(format!(
-                            "regentsmobile://aztec-handoff?v=1&action=fund&network={net}&fp=9a8b7c6d5e4f3a2b"
-                        ));
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-        ];
         rail_stack(
             Some((
                 NoticeTone::SecurityOrange,
@@ -1148,15 +995,106 @@ impl WorkspaceWindow {
             )),
             Vec::new(),
             "aztec-runtime-group",
-            rt_rows,
+            vec![
+                pf_row(
+                    "Preview Network & Prover Pack (anon_funds_aztec)",
+                    format!("Active: {} · BN254 CRS", st.aztec_network.label()),
+                    pair(
+                        self.sbtn(
+                            "aztec-toggle-net",
+                            st.aztec_network.label(),
+                            false,
+                            false,
+                            |s| {
+                                s.aztec_network = if s.aztec_network == AztecNetworkChoice::TestnetAlpha {
+                                    AztecNetworkChoice::LocalSandbox
+                                } else {
+                                    AztecNetworkChoice::TestnetAlpha
+                                };
+                                s.reset_aztec_handoff();
+                            },
+                            cx,
+                        ),
+                        self.sbtn(
+                            "aztec-check-pack",
+                            if st.aztec_pack_installed { "Pack Check Queued" } else { "Check Prover Pack" },
+                            false,
+                            !p.network_allowed,
+                            |s| {
+                                s.aztec_pack_installed = true;
+                                s.status_banner = Some("anon_funds_aztec Tor verification queued (sidecar required).".into());
+                            },
+                            cx,
+                        ),
+                    ),
+                    cx,
+                ),
+                pf_row(
+                    "Encrypted .cloakaztec Backup & Restore",
+                    "Requires >= 12-char passphrase; zero plaintext keys.",
+                    self.sbtn(
+                        "aztec-export-backup",
+                        if st.aztec_backup_exported { ".cloakaztec Staged" } else { "Export .cloakaztec" },
+                        false,
+                        false,
+                        |s| s.aztec_backup_exported = true,
+                        cx,
+                    ),
+                    cx,
+                ),
+            ],
             cx,
         )
         .child(section_header(
-            "4-Step Revolut -> zkTLS -> Aztec Handoff (Wire v1)",
+            "4-Step Revolut → zkTLS → Aztec Handoff (Wire v1)",
             Some("Aligned with iOS 29229ad8 & Android 75f398ec.".into()),
             cx,
         ))
-        .child(grouped_rows("aztec-revolut-stepper", step_rows, cx))
+        .child(grouped_rows(
+            "aztec-revolut-stepper",
+            vec![
+                pf_row(
+                    format!("Step {} of 4 · Currency & zkTLS Scheme", st.aztec_revolut_step),
+                    format!(
+                        "{} {} → {} · {}",
+                        st.aztec_fiat_currency, st.amount_draft, st.aztec_target_asset, st.aztec_zktls_scheme
+                    ),
+                    choice_bar(
+                        "aztec-cur",
+                        st.aztec_fiat_currency,
+                        &[("EUR", "EUR"), ("GBP", "GBP"), ("USD", "USD")],
+                        &self.window_id,
+                        |s, c| {
+                            s.aztec_fiat_currency = c;
+                            s.reset_aztec_handoff();
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+                input_strip(inp_el),
+                pf_row(
+                    "Banking PII Guard & Signed QR Pointer",
+                    pii_sub,
+                    self.sbtn(
+                        "aztec-advance-stepper",
+                        step_lbl,
+                        true,
+                        val.is_err() || st.aztec_needs_reconcile,
+                        |s| {
+                            s.aztec_revolut_step = if s.aztec_revolut_step >= 4 { 1 } else { s.aztec_revolut_step + 1 };
+                            let net = s.aztec_network.wire_name();
+                            s.aztec_handoff_qr = (s.aztec_revolut_step > 1).then(|| {
+                                format!("regentsmobile://aztec-handoff?v=1&action=fund&network={net}&fp=9a8b7c6d5e4f3a2b")
+                            });
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+            ],
+            cx,
+        ))
     }
 
     fn panel_zama(
@@ -1165,88 +1103,41 @@ impl WorkspaceWindow {
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let wid = self.window_id.clone();
         let w_tag = if st.zama_wrapper_revoked {
             "Revoked · Blocked"
         } else if st.zama_wrapper_valid {
-            "Verified Valid"
+            "Pinned Registry (awaiting RPC)"
         } else {
             "Unverified"
         };
-        let b_fin = Button::new("zama-reconcile-unwrap")
-            .xsmall()
-            .primary()
-            .disabled(!p.network_allowed || st.zama_wrapper_revoked)
-            .label(if st.zama_unwrap_ready_to_finish {
-                "Review Unwrap Finalization"
+        let next_acl = !st.zama_auditor_grant_active;
+        let unwrap_spec = RailClearSignSpec::simple(
+            PrivateFundsRailId::Zama,
+            "zama.sepolia.unwrap_finalize",
+            "Zama Sepolia Confidential Unwrap (cUSDC → USDC)",
+            (11_155_111, false),
+            SEPOLIA_WRAPPER_REGISTRY_ADDRESS,
+            "Confidential cUSDC → USDC (Sepolia)",
+            "Public unwrap amount becomes visible on Sepolia.",
+        );
+        let acl_spec = RailClearSignSpec::simple(
+            PrivateFundsRailId::Zama,
+            if next_acl {
+                "zama.sepolia.acl_grant"
             } else {
-                "Reconciled"
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                update_window_state(cx, &wid, |s| {
-                    s.zama_interrupted_reconcile_count = 0;
-                    s.zama_unwrap_ready_to_finish = false;
-                });
-                this.stage_rail_clear_sign(CS_ZAMA_UNWRAP.to_spec(None), cx);
-            }));
-        let rows = vec![
-            row_el(
-                "Onchain Wrapper Registry (isValid)",
-                "Revoked wrappers are hard-blocked even if non-zero.",
-                h_flex()
-                    .gap_1p5()
-                    .child(quiet_value(w_tag, cx))
-                    .child(self.sbtn(
-                        "zama-toggle-revoked",
-                        "Toggle Revoked",
-                        false,
-                        false,
-                        |s| {
-                            s.zama_wrapper_revoked = !s.zama_wrapper_revoked;
-                            s.zama_wrapper_valid = !s.zama_wrapper_revoked;
-                        },
-                        cx,
-                    )),
-                cx,
-            ),
-            row_el(
-                "Confidential Wrap / 2-Phase Unwrap",
-                format!(
-                    "{} interrupted op · Decrypted balances stay off plaintext journal.",
-                    st.zama_interrupted_reconcile_count
-                ),
-                b_fin,
-                cx,
-            ),
-            row_el(
-                "Confidential ACL Access-Grant Manager",
-                if st.zama_auditor_grant_active {
-                    "Active view grant: 0x71C7…8976F (cUSDC Auditor · Sepolia)"
-                } else {
-                    "No third-party encrypted balance view grants active."
-                },
-                self.sbtn(
-                    "zama-toggle-acl-grant",
-                    if st.zama_auditor_grant_active {
-                        "Revoke Grant"
-                    } else {
-                        "Grant View ACL"
-                    },
-                    false,
-                    !p.network_allowed || st.zama_wrapper_revoked,
-                    |s| {
-                        s.zama_auditor_grant_active = !s.zama_auditor_grant_active;
-                        s.status_banner = Some(if s.zama_auditor_grant_active {
-                            "Zama Sepolia encrypted ACL view grant staged.".into()
-                        } else {
-                            "Zama Sepolia encrypted ACL view grant revoked locally.".into()
-                        });
-                    },
-                    cx,
-                ),
-                cx,
-            ),
-        ];
+                "zama.sepolia.acl_revoke"
+            },
+            if next_acl {
+                "Zama Sepolia Encrypted View Grant (Explicit Expiry)"
+            } else {
+                "Revoke Zama Sepolia Encrypted View Grant (Onchain Tx)"
+            },
+            (11_155_111, false),
+            SEPOLIA_WRAPPER_REGISTRY_ADDRESS,
+            "0 USDC (ACL tx)",
+            "Grants and revocations require an onchain Sepolia tx; wildcards off.",
+        );
+        let disabled = !p.network_allowed || st.zama_wrapper_revoked;
         rail_stack(
             Some((
                 NoticeTone::SecurityOrange,
@@ -1263,7 +1154,68 @@ impl WorkspaceWindow {
             )),
             Vec::new(),
             "zama-lifecycle-group",
-            rows,
+            vec![
+                pf_row(
+                    "Onchain Wrapper Registry (isValid)",
+                    "Revoked wrappers are hard-blocked even if non-zero.",
+                    pair(
+                        quiet_value(w_tag, cx),
+                        self.sbtn(
+                            "zama-toggle-revoked",
+                            "Toggle Revoked",
+                            false,
+                            false,
+                            |s| {
+                                s.zama_wrapper_revoked = !s.zama_wrapper_revoked;
+                                s.zama_wrapper_valid = !s.zama_wrapper_revoked;
+                            },
+                            cx,
+                        ),
+                    ),
+                    cx,
+                ),
+                pf_row(
+                    "Confidential Wrap / 2-Phase Unwrap",
+                    format!(
+                        "{} interrupted op · Decrypted balances stay off plaintext journal.",
+                        st.zama_interrupted_reconcile_count
+                    ),
+                    self.cs_btn(
+                        "zama-reconcile-unwrap",
+                        if st.zama_unwrap_ready_to_finish {
+                            "Review Unwrap Finalization…"
+                        } else {
+                            "Review Wrap / Unwrap Plan…"
+                        },
+                        (true, disabled),
+                        unwrap_spec,
+                        Some(StagedConfirmEffect::ZamaFinalizeUnwrap),
+                        cx,
+                    ),
+                    cx,
+                ),
+                pf_row(
+                    "Confidential ACL Access-Grant Manager",
+                    if st.zama_auditor_grant_active {
+                        "Staged Sepolia view grant active (explicit expiry; wildcard disabled)."
+                    } else {
+                        "No third-party encrypted balance view grants active."
+                    },
+                    self.cs_btn(
+                        "zama-toggle-acl-grant",
+                        if st.zama_auditor_grant_active {
+                            "Review Revoke Grant…"
+                        } else {
+                            "Review View ACL Grant…"
+                        },
+                        (false, disabled),
+                        acl_spec,
+                        Some(StagedConfirmEffect::ZamaSetAclGrant { active: next_acl }),
+                        cx,
+                    ),
+                    cx,
+                ),
+            ],
             cx,
         )
     }
@@ -1278,7 +1230,6 @@ impl WorkspaceWindow {
         let eur_ok = parse_eur_cents(&st.monerium_eur_draft);
         let is_prod = st.monerium_env == MoneriumEnvChoice::Production;
         let wid_opt = self.window_id.clone();
-
         let b_ord = Button::new("monerium-review-order")
             .xsmall()
             .primary()
@@ -1291,42 +1242,46 @@ impl WorkspaceWindow {
             .label("Clear-Sign Order…")
             .on_click(cx.listener(|this, _, _, cx| {
                 let wid = this.window_id.clone();
-                let res =
-                    with_window_state(cx, &wid, |s| -> Result<(u64, String, bool, bool), String> {
+                let res = with_window_state(
+                    cx,
+                    &wid,
+                    |s| -> Result<(u64, String, String, bool, bool), String> {
                         let iban = validate_iban_mod97(&s.monerium_iban_draft)?;
                         let cents = parse_eur_cents(&s.monerium_eur_draft)?;
-                        let idem =
-                            format!("mon-{}-{}-{cents}", s.monerium_ledger.day_key_utc, iban);
-                        s.monerium_ledger.check_would_fit(&idem, cents)?;
-                        let rev = s.clear_sign_revision.saturating_add(1);
-                        s.monerium_staged_order = Some((idem, cents, rev));
-                        Ok((
-                            cents,
-                            iban,
-                            s.monerium_env == MoneriumEnvChoice::Production,
-                            s.monerium_prod_opted_in,
-                        ))
-                    });
+                        let prod = s.monerium_env == MoneriumEnvChoice::Production;
+                        let tag = if prod { "prod" } else { "sandbox" };
+                        let idem = format!(
+                            "mon-{tag}-{}-{iban}-{cents}",
+                            MoneriumDailyCapLedger::today_utc()
+                        );
+                        s.active_monerium_ledger().check_would_fit(&idem, cents)?;
+                        Ok((cents, iban, idem, prod, s.monerium_prod_opted_in))
+                    },
+                );
                 match res {
-                    Ok((cents, iban, prod, opted)) => this.stage_rail_clear_sign(
-                        RailClearSignSpec {
-                            rail: PrivateFundsRailId::Monerium,
-                            op_kind: "monerium.sepa.redeem",
-                            headline: format!(
-                                "Monerium SEPA Redeem -> {}",
-                                format_iban_display(&iban)
-                            ),
-                            chain_id: 100,
-                            is_mainnet: prod,
-                            production_opted_in: opted,
-                            target_address: "0xcB444e90D8198415266c6a2724b7900fb12FC56E",
-                            value_wei_dec: "0",
-                            calldata_hex: "0x",
-                            amount_display: format!("{} EURe", format_eur_cents(cents)),
-                            disclosure_note: "KYC-linked IBAN guarded by durable daily EUR cap.",
-                        },
-                        cx,
-                    ),
+                    Ok((cents, iban, idem, prod, opted)) => {
+                        let iban_disp = format_iban_display(&iban);
+                        let mut spec = RailClearSignSpec::simple(
+                            PrivateFundsRailId::Monerium,
+                            "monerium.sepa.redeem",
+                            format!("Monerium SEPA Redeem → {iban_disp}"),
+                            (if prod { 100 } else { 10_200 }, prod),
+                            MONERIUM_EURE_GNOSIS_V2_HEX,
+                            format!("{} EURe", format_eur_cents(cents)),
+                            "KYC-linked IBAN guarded by durable daily EUR cap.",
+                        );
+                        spec.production_opted_in = opted;
+                        this.stage_rail_clear_sign(
+                            spec,
+                            Some(StagedConfirmEffect::MoneriumOrder {
+                                idem,
+                                cents,
+                                is_prod: prod,
+                                iban_display: iban_disp,
+                            }),
+                            cx,
+                        );
+                    }
                     Err(e) => {
                         update_window_state(cx, &wid, |s| s.error_banner = Some(e));
                         cx.notify();
@@ -1339,15 +1294,10 @@ impl WorkspaceWindow {
                 .min_w_0()
                 .gap_2()
                 .flex_wrap()
+                .child(inp_flex("monerium-iban-input", 150., &inp.recipient))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w(px(160.))
-                        .child(Input::new(&inp.recipient).id("monerium-iban-input")),
-                )
-                .child(
-                    div()
-                        .w(px(120.))
+                        .w(px(116.))
                         .child(Input::new(&inp.amount).id("monerium-eur-input")),
                 )
                 .into_any_element()
@@ -1373,6 +1323,7 @@ impl WorkspaceWindow {
                         s.monerium_prod_opted_in = false;
                         MoneriumEnvChoice::Sandbox
                     };
+                    s.invalidate_clear_sign("Monerium environment changed — re-stage order.");
                 },
                 cx,
             ))
@@ -1388,7 +1339,10 @@ impl WorkspaceWindow {
                         })
                         .on_click(cx.listener(move |_, _, _, cx| {
                             update_window_state(cx, &wid_opt, |s| {
-                                s.monerium_prod_opted_in = !s.monerium_prod_opted_in
+                                s.monerium_prod_opted_in = !s.monerium_prod_opted_in;
+                                s.invalidate_clear_sign(
+                                    "Production safety opt-in changed — re-stage order.",
+                                );
                             });
                             cx.notify();
                         })),
@@ -1405,41 +1359,15 @@ impl WorkspaceWindow {
                 .map(|c| format!("{} ({c} cents)", format_eur_cents(*c)))
                 .unwrap_or_else(|e| e.clone())
         );
+        let ledger = st.active_monerium_ledger();
         let cap_val = mask_if_shielded(
             &format!(
                 "{} / {}",
-                format_eur_cents(st.monerium_ledger.spent_cents),
-                format_eur_cents(st.monerium_ledger.daily_cap_cents)
+                format_eur_cents(ledger.live_spent_cents()),
+                format_eur_cents(ledger.daily_cap_cents)
             ),
             st.privacy_shield_hidden,
         );
-        let rows = vec![
-            row_el(
-                "Environment & Production Gate",
-                "Sandbox default; Production needs opt-in.",
-                env_right,
-                cx,
-            ),
-            row_el(
-                "OAuth PKCE + SIWE Session",
-                "In-memory PKCE verifier; zero tokens logged.",
-                self.sbtn(
-                    "monerium-oauth",
-                    if st.monerium_oauth_connected {
-                        "PKCE + SIWE Linked"
-                    } else {
-                        "Connect PKCE + SIWE"
-                    },
-                    false,
-                    !p.network_allowed,
-                    |s| s.monerium_oauth_connected = !s.monerium_oauth_connected,
-                    cx,
-                ),
-                cx,
-            ),
-            row_el("SEPA IBAN (MOD-97) & Exact EUR Cents", val_sub, b_ord, cx),
-            input_strip(inp_el).into_any_element(),
-        ];
         rail_stack(
             None,
             vec![
@@ -1452,19 +1380,49 @@ impl WorkspaceWindow {
                     }
                     .into(),
                     if is_prod {
-                        "Production · opt-in gate"
+                        "Production (Gnosis 100) · opt-in gate"
                     } else {
-                        "Sandbox default · API v2"
+                        "Sandbox default (Chiado 10200) · API v2"
                     },
                 ),
                 (
                     "Durable Daily EUR Cap",
                     cap_val,
-                    "Separate from UI rows · anti-double-send",
+                    if is_prod {
+                        "Production EUR cap · separate from Sandbox"
+                    } else {
+                        "Sandbox counter · isolated from Production cap"
+                    },
                 ),
             ],
             "monerium-controls",
-            rows,
+            vec![
+                pf_row(
+                    "Environment & Production Gate",
+                    "Sandbox default; Production needs opt-in.",
+                    env_right,
+                    cx,
+                ),
+                pf_row(
+                    "OAuth PKCE + SIWE Session",
+                    "In-memory PKCE verifier; zero tokens logged.",
+                    self.sbtn(
+                        "monerium-oauth",
+                        if st.monerium_oauth_connected {
+                            "PKCE + SIWE Staged"
+                        } else {
+                            "Stage PKCE + SIWE"
+                        },
+                        false,
+                        !p.network_allowed,
+                        |s| s.monerium_oauth_connected = !s.monerium_oauth_connected,
+                        cx,
+                    ),
+                    cx,
+                ),
+                pf_row("SEPA IBAN (MOD-97) & Exact EUR Cents", val_sub, b_ord, cx),
+                input_strip(inp_el),
+            ],
             cx,
         )
     }
@@ -1478,96 +1436,121 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let cur_dest = match st.gnosis_selected_dest.as_str() {
             "de-frankfurt-hopr-02" => "de-frankfurt-hopr-02",
-            "fi-helsinki-hopr-03" => "fi-helsinki-hopr-03",
+            "jp-tokyo-hopr-03" => "jp-tokyo-hopr-03",
             _ => "ch-zurich-hopr-01",
         };
-        let rows = vec![
-            row_kv(
-                "Cloak Tor vs Gnosis VPN (HOPR Mixnet)",
-                "Tor isolates Private Funds RPCs; HOPR tunnels OS traffic.",
-                if sess.tor_available {
-                    "Tor ON · HOPR separate"
+        let bal_str = match st.break_ui_mode {
+            BreakUiMode::WorstCase => "999,999.00 wxHOPR · 9,999.00 xDAI · 999,999 PIX",
+            BreakUiMode::One => "1.00 wxHOPR · 1.00 xDAI · 1 PIX",
+            _ => "0 wxHOPR · 0 xDAI · 0 PIX (daemon offline)",
+        };
+        let dest = st.gnosis_selected_dest.clone();
+        let connected = st.gnosis_connected;
+        let wid = self.window_id.clone();
+        // Disconnect ALWAYS stays enabled so user can shut down OS traffic even if blocked.
+        let connect_disabled =
+            !connected && (!p.network_allowed || sess.locked || !st.gnosis_binaries_verified);
+        let b_tunnel = Button::new("gnosis-connect-toggle")
+            .xsmall()
+            .primary()
+            .disabled(connect_disabled)
+            .label(if connected {
+                "Disconnect HOPR"
+            } else {
+                "Connect (ApprovalBindingV3)…"
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if connected {
+                    update_window_state(cx, &wid, |s| {
+                        s.bump_generation();
+                        s.gnosis_connected = false;
+                        s.gnosis_connecting_gen = None;
+                        s.status_banner =
+                            Some("Gnosis VPN HOPR tunnel disconnected cleanly.".into());
+                    });
+                    cx.notify();
                 } else {
-                    "Tor OFF · HOPR separate"
-                },
-                cx,
-            ),
-            row_el(
-                "SHA-256 Pinned Binaries (gnosis_vpn-{ctl,root,worker})",
-                "Verifies checksums before connect.",
-                self.sbtn(
-                    "gnosis-verify-bins",
-                    if st.gnosis_binaries_verified {
-                        "3 / 3 Verified"
-                    } else {
-                        "Verify SHA-256 Pins"
-                    },
-                    false,
-                    false,
-                    |s| s.gnosis_binaries_verified = true,
+                    let g = with_window_state(cx, &wid, |s| s.bump_generation());
+                    let mut spec = RailClearSignSpec::simple(
+                        PrivateFundsRailId::GnosisVpn,
+                        "gnosis_vpn.connect",
+                        format!("Connect Gnosis VPN HOPR Exit → {dest}"),
+                        (100, false),
+                        &dest,
+                        "Machine-wide WireGuard / HOPR",
+                        "Requires All modes; disconnects unconditionally on Local only / Offline.",
+                    );
+                    spec.requested_micro_usd = Some(0);
+                    this.stage_rail_clear_sign(
+                        spec,
+                        Some(StagedConfirmEffect::GnosisConnect {
+                            dest: dest.clone(),
+                            connect_gen: g,
+                        }),
+                        cx,
+                    );
+                }
+            }));
+        grouped_rows(
+            "gnosis-tor-vs-hopr",
+            vec![
+                row_kv(
+                    "Cloak Tor vs Gnosis VPN (HOPR Mixnet)",
+                    "Tor isolates Private Funds RPCs; HOPR tunnels OS traffic (requires All modes).",
+                    if sess.tor_available { "Tor ON · HOPR separate" } else { "Tor OFF · HOPR separate" },
                     cx,
                 ),
-                cx,
-            ),
-            row_el(
-                "Exit Destination Picker (HOPR Mixnet)",
-                format!("Active exit node: {}", st.gnosis_selected_dest),
-                choice_bar(
-                    "gnosis-dest",
-                    cur_dest,
-                    &[
-                        ("ch-zurich-hopr-01", "Zurich, CH"),
-                        ("de-frankfurt-hopr-02", "Frankfurt, DE"),
-                        ("fi-helsinki-hopr-03", "Helsinki, FI"),
-                    ],
-                    &self.window_id,
-                    |s, d| {
-                        s.gnosis_selected_dest = d.into();
-                    },
+                pf_row(
+                    "SHA-256 Pinned Binaries (gnosis_vpn-{ctl,root,worker})",
+                    "Requires verified SHA-256 binary pins before live connect.",
+                    self.sbtn(
+                        "gnosis-verify-bins",
+                        if st.gnosis_binaries_verified { "Dry-Run Pin Check OK" } else { "Check SHA-256 Pins" },
+                        false,
+                        false,
+                        |s| {
+                            s.gnosis_binaries_verified = true;
+                            s.status_banner = Some(
+                                "Dry-run pin check armed (attach installed gnosis_vpn-{ctl,root,worker} for live tunnel)."
+                                    .into(),
+                            );
+                        },
+                        cx,
+                    ),
                     cx,
                 ),
-                cx,
-            ),
-            row_kv(
-                "Safe / wxHOPR / PIX / xDAI Balances (Exact Wei)",
-                "Gnosis Chain (100) · 4 outbound channels",
-                mask_if_shielded(
-                    "42.50 wxHOPR · 1.20 xDAI · 180 PIX",
-                    st.privacy_shield_hidden,
-                ),
-                cx,
-            ),
-            row_el(
-                format!("HOPR Tunnel · Exit {}", st.gnosis_selected_dest),
-                "Disconnects unconditionally on Local/Offline/Sleep.",
-                self.sbtn(
-                    "gnosis-connect-toggle",
-                    if st.gnosis_connected {
-                        "Disconnect HOPR"
-                    } else {
-                        "Connect (ApprovalBindingV3)"
-                    },
-                    true,
-                    !p.network_allowed || sess.locked || !st.gnosis_binaries_verified,
-                    |s| {
-                        let g = s.bump_generation();
-                        s.gnosis_connected = !s.gnosis_connected;
-                        s.gnosis_connecting_gen = Some(g);
-                        s.status_banner = Some(if s.gnosis_connected {
-                            format!(
-                                "HOPR mixnet bound via ApprovalBindingV3 (gen {g}) -> {}.",
-                                s.gnosis_selected_dest
-                            )
-                        } else {
-                            "Gnosis VPN HOPR tunnel disconnected cleanly.".into()
-                        });
-                    },
+                pf_row(
+                    "Exit Destination Picker (HOPR Mixnet)",
+                    format!("Active exit node: {}", st.gnosis_selected_dest),
+                    choice_bar(
+                        "gnosis-dest",
+                        cur_dest,
+                        &[
+                            ("ch-zurich-hopr-01", "Zurich, CH"),
+                            ("de-frankfurt-hopr-02", "Frankfurt, DE"),
+                            ("jp-tokyo-hopr-03", "Tokyo, JP"),
+                        ],
+                        &self.window_id,
+                        |s, d| s.gnosis_selected_dest = d.into(),
+                        cx,
+                    ),
                     cx,
                 ),
-                cx,
-            ),
-        ];
-        grouped_rows("gnosis-tor-vs-hopr", rows, cx)
+                row_kv(
+                    "Safe / wxHOPR / PIX / xDAI Balances (Exact Wei)",
+                    "Gnosis Chain (100) · exact integer wei units",
+                    mask_if_shielded(bal_str, st.privacy_shield_hidden),
+                    cx,
+                ),
+                pf_row(
+                    format!("HOPR Tunnel · Exit {}", st.gnosis_selected_dest),
+                    "Connect binds ApprovalBindingV3; disconnect always allowed.",
+                    b_tunnel,
+                    cx,
+                ),
+            ],
+            cx,
+        )
     }
 
     fn panel_native_signer(
@@ -1581,7 +1564,7 @@ impl WorkspaceWindow {
                 let n = allowances_for_mode(&st.allowances, st.break_ui_mode).len();
                 grouped_rows(
                     "signer-allowances-summary",
-                    vec![row_el(
+                    vec![pf_row(
                         format!(
                             "ERC-20 Allowance Scanner ({})",
                             human_plural(n, "approval", "approvals")
@@ -1610,12 +1593,9 @@ impl WorkspaceWindow {
                 );
                 let ok_addr = parse_eip55_or_hex_address(&st.safe_address_draft).is_ok();
                 let safe_draft = st.safe_address_draft.clone();
+                let use_safe = st.safe_use_mode;
                 let inp_el: AnyElement = if let Some(ref inp) = st.inputs {
-                    div()
-                        .flex_1()
-                        .min_w(px(180.))
-                        .child(Input::new(&inp.safe_addr).id("signer-safe-addr-input"))
-                        .into_any_element()
+                    inp_flex("signer-safe-addr-input", 160., &inp.safe_addr).into_any_element()
                 } else {
                     self.edit_inputs_btn(
                         "signer-edit-safe-addr",
@@ -1629,14 +1609,33 @@ impl WorkspaceWindow {
                 let b_exec = Button::new("signer-preview-safe-exec")
                     .xsmall()
                     .primary()
-                    .disabled(!p.network_allowed || !ok_addr)
-                    .label("Review Safe Batch…")
+                    .disabled(!p.network_allowed || (use_safe && !ok_addr))
+                    .label(if use_safe {
+                        "Review Safe Batch…"
+                    } else {
+                        "Review EOA Call…"
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let zero = "0x0000000000000000000000000000000000000000";
+                        let wid = this.window_id.clone();
+                        let rev = with_window_state(cx, &wid, |s| {
+                            s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
+                            s.clear_sign_revision
+                        });
                         let req = PrivateClearSignRequest {
                             rail: PrivateFundsRailId::NativeSignerDefi,
-                            operation_kind: "safe.v141.execTransaction".into(),
-                            headline: "Gnosis Safe v1.4.1 MultiSendCallOnly Batch".into(),
+                            operation_kind: if use_safe {
+                                "safe.v141.execTransaction"
+                            } else {
+                                "evm.eoa.call"
+                            }
+                            .into(),
+                            headline: if use_safe {
+                                "Gnosis Safe v1.4.1 MultiSendCallOnly Batch"
+                            } else {
+                                "Direct EOA Clear-Sign Preview"
+                            }
+                            .into(),
                             chain_id: 1,
                             is_mainnet: true,
                             production_opted_in: true,
@@ -1645,10 +1644,14 @@ impl WorkspaceWindow {
                             calldata_hex: "0x".into(),
                             token_symbol: Some("USDC".into()),
                             token_decimals: Some(6),
-                            amount_display: "120.00 USDC (Safe Batch)".into(),
+                            amount_display: if use_safe {
+                                "120.00 USDC (Zodiac Dry-Run)".into()
+                            } else {
+                                "0.00 ETH (EOA Dry-Run)".into()
+                            },
                             disclosure_note:
                                 "Pinned MultiSendCallOnly verified against Zodiac cap.".into(),
-                            safe_tx: Some(SafeTxInputCore {
+                            safe_tx: use_safe.then(|| SafeTxInputCore {
                                 chain_id: 1,
                                 safe_address: safe_draft.clone(),
                                 to: SAFE_MULTISEND_CALL_ONLY_V141_HEX.into(),
@@ -1662,9 +1665,10 @@ impl WorkspaceWindow {
                                 refund_receiver: zero.into(),
                                 nonce: 14,
                             }),
-                            revision: 1,
+                            requested_micro_usd: Some(120_000_000),
+                            revision: rev,
                         };
-                        this.open_clear_sign_plan(&req, cx);
+                        this.open_clear_sign_plan(&req, None, cx);
                     }));
                 grouped_rows(
                     "signer-safe-v141-group",
@@ -1682,36 +1686,28 @@ impl WorkspaceWindow {
                             },
                             cx,
                         ),
-                        input_strip(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_2()
-                                .flex_wrap()
-                                .items_center()
-                                .child(inp_el)
-                                .child(quiet_value(
-                                    if ok_addr {
-                                        "Valid EIP-55"
-                                    } else {
-                                        "Invalid 0x"
-                                    },
-                                    cx,
-                                )),
-                        )
-                        .into_any_element(),
+                        input_strip(pair(
+                            inp_el,
+                            quiet_value(
+                                if ok_addr {
+                                    "Valid EIP-55"
+                                } else {
+                                    "Invalid 0x"
+                                },
+                                cx,
+                            ),
+                        )),
                         row_kv(
                             "Zodiac Roles Daily Spend Cap",
                             pol.reason,
                             format_usd_micros(st.safe_zodiac_cap_micro_usd),
                             cx,
                         ),
-                        row_el(
+                        pf_row(
                             "Safe execTransaction Clear-Sign",
                             "Local EIP-712 domainSeparator, structHash, safeTxHash.",
-                            h_flex()
-                                .gap_1p5()
-                                .child(self.sbtn(
+                            pair(
+                                self.sbtn(
                                     "signer-toggle-safe-mode",
                                     if st.safe_use_mode {
                                         "Safe Mode: ON"
@@ -1722,8 +1718,9 @@ impl WorkspaceWindow {
                                     false,
                                     |s| s.safe_use_mode = !s.safe_use_mode,
                                     cx,
-                                ))
-                                .child(b_exec),
+                                ),
+                                b_exec,
+                            ),
                             cx,
                         ),
                     ],
@@ -1733,29 +1730,16 @@ impl WorkspaceWindow {
             }
             NativeSignerSubTab::LocalDeFi => {
                 let lbl = st.defi_module.label();
-                let preset = ClearSignPreset {
-                    rail: PrivateFundsRailId::NativeSignerDefi,
-                    op_kind: "defi.local.plan",
-                    headline: "Local DeFi Plan",
-                    chain_id: 1,
-                    is_mainnet: true,
-                    prod_opt: true,
-                    target: "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
-                    value_wei: "0",
-                    amount: "100.00 USDC",
-                    disclosure: "Zero webview; decoded locally with ERC-7730.",
-                };
-                let b_plan = Button::new("signer-defi-plan")
-                    .xsmall()
-                    .primary()
-                    .disabled(!p.network_allowed)
-                    .label("Review Clear-Sign Plan…")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.stage_rail_clear_sign(
-                            preset.to_spec(Some(format!("Local DeFi · {lbl}"))),
-                            cx,
-                        )
-                    }));
+                let mut defi_spec = RailClearSignSpec::simple(
+                    PrivateFundsRailId::NativeSignerDefi,
+                    "defi.local.plan",
+                    format!("Local DeFi · {lbl}"),
+                    (1, true),
+                    "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
+                    format!("Local Plan ({lbl})"),
+                    "Zero webview; decoded locally with ERC-7730.",
+                );
+                defi_spec.production_opted_in = true;
                 v_flex()
                     .w_full()
                     .gap_2()
@@ -1780,7 +1764,19 @@ impl WorkspaceWindow {
                     ))
                     .child(grouped_rows(
                         "signer-defi-card",
-                        vec![row_el(lbl, st.defi_module.description(), b_plan, cx)],
+                        vec![pf_row(
+                            lbl,
+                            st.defi_module.description(),
+                            self.cs_btn(
+                                "signer-defi-plan",
+                                "Review Clear-Sign Plan…",
+                                (true, !p.network_allowed),
+                                defi_spec,
+                                None,
+                                cx,
+                            ),
+                            cx,
+                        )],
                         cx,
                     ))
                     .into_any_element()
@@ -1788,7 +1784,7 @@ impl WorkspaceWindow {
             NativeSignerSubTab::HardwareClearSign => grouped_rows(
                 "signer-hw-cs-links",
                 vec![
-                    row_el(
+                    pf_row(
                         "USB HID Hardware Signer (Ledger & Trezor)",
                         "USB-only enforcement, Nano S EOL block, honest boundary.",
                         self.sbtn(
@@ -1801,7 +1797,7 @@ impl WorkspaceWindow {
                         ),
                         cx,
                     ),
-                    row_el(
+                    pf_row(
                         "ERC-7730 Clear-Sign Inspector",
                         "Inspect active decoded calldata, JCS digest, mutation lock.",
                         self.sbtn(

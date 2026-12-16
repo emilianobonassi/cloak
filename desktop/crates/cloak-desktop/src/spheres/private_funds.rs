@@ -23,7 +23,8 @@ use crate::workspace::WorkspaceWindow;
 
 use self::models::rail_rows_for_mode;
 use self::state::{
-    ActivePrivateModal, ensure_window_inputs, update_window_state, with_window_state,
+    ActivePrivateModal, MoneriumEnvChoice, StagedConfirmEffect, ensure_window_inputs,
+    sync_inputs_for_rail, update_window_state, with_window_state,
 };
 
 #[derive(Clone)]
@@ -39,6 +40,34 @@ pub(super) struct RailClearSignSpec<'a> {
     pub calldata_hex: &'a str,
     pub amount_display: String,
     pub disclosure_note: &'a str,
+    pub requested_micro_usd: Option<u64>,
+}
+
+impl<'a> RailClearSignSpec<'a> {
+    pub fn simple(
+        rail: PrivateFundsRailId,
+        op_kind: &'a str,
+        headline: impl Into<String>,
+        chain: (u64, bool),
+        target_address: &'a str,
+        amount_display: impl Into<String>,
+        disclosure_note: &'a str,
+    ) -> Self {
+        Self {
+            rail,
+            op_kind,
+            headline: headline.into(),
+            chain_id: chain.0,
+            is_mainnet: chain.1,
+            production_opted_in: !chain.1,
+            target_address,
+            value_wei_dec: "0",
+            calldata_hex: "0x",
+            amount_display: amount_display.into(),
+            disclosure_note,
+            requested_micro_usd: None,
+        }
+    }
 }
 
 impl WorkspaceWindow {
@@ -60,9 +89,13 @@ impl WorkspaceWindow {
                 .into_any_element();
         }
 
-        let posture =
-            self.service
-                .evaluate_rail_posture(st.active_rail, st.monerium_prod_opted_in, false);
+        let is_mon_prod = st.monerium_env == MoneriumEnvChoice::Production;
+        let posture = self.service.evaluate_rail_posture(
+            st.active_rail,
+            is_mon_prod,
+            st.monerium_prod_opted_in,
+            false,
+        );
         let offline_or_local = sess.offline_session_enforced
             || sess.security_profile == SecurityProfile::LocalOnly
             || sess.locked;
@@ -74,12 +107,7 @@ impl WorkspaceWindow {
             self.render_active_private_modal(&st, sess.tor_available, offline_or_local, cx);
         let content_el = self.render_active_rail_content(&st, &sess, &funds, &posture, cx);
         let shared_list_el = st.active_rail.spec().list_heading.map(|heading| {
-            let rows = rail_rows_for_mode(
-                st.active_rail,
-                st.break_ui_mode,
-                st.privacy_shield_hidden,
-                &st.filter_query,
-            );
+            let rows = rail_rows_for_mode(&st, st.active_rail);
             self.render_virtualized_rail_rows(
                 &st,
                 heading,
@@ -89,11 +117,27 @@ impl WorkspaceWindow {
             )
             .into_any_element()
         });
+        let wid_esc = win_id.clone();
 
         v_flex()
             .id("private-funds-surface")
             .size_full()
             .overflow_hidden()
+            .on_key_down(cx.listener(move |_, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    let closed = with_window_state(cx, &wid_esc, |s| {
+                        if s.active_modal != ActivePrivateModal::None {
+                            s.active_modal = ActivePrivateModal::None;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if closed {
+                        cx.notify();
+                    }
+                }
+            }))
             .child(
                 h_flex()
                     .flex_1()
@@ -190,6 +234,9 @@ impl WorkspaceWindow {
             s.active_rail = target;
         });
         ensure_window_inputs(window, cx, &win_id);
+        if previous != target {
+            sync_inputs_for_rail(window, cx, &win_id, target);
+        }
         cx.notify();
     }
 
@@ -212,6 +259,7 @@ impl WorkspaceWindow {
     pub(super) fn stage_rail_clear_sign(
         &mut self,
         spec: RailClearSignSpec<'_>,
+        effect: Option<StagedConfirmEffect>,
         cx: &mut Context<Self>,
     ) {
         let win_id = self.window_id.clone();
@@ -234,27 +282,32 @@ impl WorkspaceWindow {
             amount_display: spec.amount_display,
             disclosure_note: spec.disclosure_note.into(),
             safe_tx: None,
+            requested_micro_usd: spec.requested_micro_usd,
             revision: rev,
         };
-        self.open_clear_sign_plan(&req, cx);
+        self.open_clear_sign_plan(&req, effect, cx);
     }
 
     pub(super) fn open_clear_sign_plan(
         &mut self,
         req: &PrivateClearSignRequest,
+        effect: Option<StagedConfirmEffect>,
         cx: &mut Context<Self>,
     ) {
         let win_id = self.window_id.clone();
         match self.service.build_private_clear_sign_review(req) {
             Ok(plan) => update_window_state(cx, &win_id, |s| {
+                let rev = plan.revision;
                 s.clear_sign_plan = Some(plan);
                 s.clear_sign_acks.clear();
                 s.clear_sign_mutated_banner = None;
                 s.clear_sign_dry_run_confirmed = false;
+                s.staged_effect = effect.map(|e| (rev, e));
                 s.error_banner = None;
                 s.active_modal = ActivePrivateModal::ClearSign;
             }),
             Err(err) => update_window_state(cx, &win_id, |s| {
+                s.staged_effect = None;
                 s.error_banner = Some(err.to_string());
             }),
         }
@@ -270,11 +323,35 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let win_id = self.window_id.clone();
+        let (is_prod, opted) = with_window_state(cx, &win_id, |s| {
+            (
+                s.monerium_env == MoneriumEnvChoice::Production,
+                s.monerium_prod_opted_in,
+            )
+        });
+        let posture = self
+            .service
+            .evaluate_rail_posture(rail, is_prod, opted, false);
         match (rail, action_label) {
             (PrivateFundsRailId::GnosisVpn, "Select Exit") => {
                 update_window_state(cx, &win_id, |s| {
                     s.gnosis_selected_dest = payload.to_owned();
                     s.status_banner = Some(format!("Selected HOPR exit destination {payload}."));
+                });
+            }
+            (PrivateFundsRailId::PqaiEthereum, "Dry-Run") => {
+                update_window_state(cx, &win_id, |s| {
+                    s.pqai_dry_run_note = Some(
+                        "Hegota EIP-8141/8182 dry-run verified locally (zero broadcast).".into(),
+                    );
+                });
+            }
+            (_, "Reconcile") if !posture.network_allowed => {
+                update_window_state(cx, &win_id, |s| {
+                    s.error_banner = Some(format!(
+                        "Cannot reconcile while offline or locked: {}",
+                        posture.detail
+                    ));
                 });
             }
             (PrivateFundsRailId::PrivacyPoolsV2, "Reconcile") => {
@@ -289,17 +366,10 @@ impl WorkspaceWindow {
                     s.status_banner = Some("Zcash pending transaction reconciled.".into());
                 });
             }
-            (PrivateFundsRailId::PqaiEthereum, "Dry-Run") => {
-                update_window_state(cx, &win_id, |s| {
-                    s.pqai_dry_run_note = Some(
-                        "Hegota EIP-8141/8182 dry-run verified locally (zero broadcast).".into(),
-                    );
-                });
-            }
             _ => {
                 update_window_state(cx, &win_id, |s| {
                     s.status_banner = Some(format!(
-                        "{}: {} ({payload}) staged locally.",
+                        "{}: {} ({payload}) requires verified custody sidecar.",
                         rail.spec().short_label,
                         action_label
                     ));

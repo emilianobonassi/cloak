@@ -1,5 +1,5 @@
 //! ONE shared schema-driven `PrivateRailShell` + reusable Apple Settings UI combinators
-//! (`grouped_rows`, `choice_bar`, `input_strip`, shared `uniform_list`, Terms Gate, Toolbar, `/break-ui`).
+//! (`grouped_rows`, `pf_row`, `choice_bar`, `input_strip`, shared `uniform_list`, Terms Gate, Toolbar).
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
 };
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, human_plural, notice_banner,
-    privacy_pill, quiet_value, row_divider, section_header, settings_group, settings_row,
+    privacy_pill, quiet_value, row_divider, section_header, settings_group,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -48,6 +48,52 @@ pub(super) fn grouped_rows(
     g
 }
 
+/// 320px-safe Apple Settings row: wraps its trailing control cleanly instead of clipping off-screen.
+pub(super) fn pf_row(
+    title: impl Into<SharedString>,
+    sub: impl Into<SharedString>,
+    right: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2p5()
+        .gap_2()
+        .flex_wrap()
+        .items_start()
+        .justify_between()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(140.))
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(cx.theme().foreground)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(sub.into()),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .child(right),
+        )
+        .into_any_element()
+}
+
 /// Renders a wrap-safe segmented choice strip updating a field in per-window `PrivateFundsUiState`.
 pub(super) fn choice_bar<T: Copy + PartialEq + 'static>(
     prefix: &'static str,
@@ -80,7 +126,7 @@ pub(super) fn choice_bar<T: Copy + PartialEq + 'static>(
 }
 
 /// Full-width wrap-safe input strip placed as its own row inside `grouped_rows` (320px safe).
-pub(super) fn input_strip(content: impl IntoElement) -> Div {
+pub(super) fn input_strip(content: impl IntoElement) -> AnyElement {
     h_flex()
         .w_full()
         .min_w_0()
@@ -90,6 +136,7 @@ pub(super) fn input_strip(content: impl IntoElement) -> Div {
         .flex_wrap()
         .items_center()
         .child(content)
+        .into_any_element()
 }
 
 impl WorkspaceWindow {
@@ -126,33 +173,27 @@ impl WorkspaceWindow {
                     .child(grouped_rows(
                         "private-terms-items",
                         vec![
-                            settings_row(
+                            pf_row(
                                 "11 Unified Rails Across macOS, Windows & Linux",
-                                Some(
-                                    concat!(
-                                        "Privacy Pools v2, RAILGUN, Zcash, PQAI, Tacit, SEAL, ",
-                                        "Aztec/zkTLS, Zama, Monerium, Gnosis VPN, Signer & DeFi."
-                                    )
-                                    .into(),
+                                concat!(
+                                    "Privacy Pools v2, RAILGUN, Zcash, PQAI, Tacit, SEAL, ",
+                                    "Aztec/zkTLS, Zama, Monerium, Gnosis VPN, Signer & DeFi."
                                 ),
                                 quiet_value("Self-custodial", cx),
                                 cx,
-                            )
-                            .into_any_element(),
-                            settings_row(
+                            ),
+                            pf_row(
                                 "Preview & Mainnet Guards",
-                                Some("PQAI, SEAL, Aztec, Zama, and Zcash stay locked off mainnet; Monerium defaults to Sandbox.".into()),
+                                "PQAI, SEAL, Aztec, Zama, and Zcash stay locked off mainnet; Monerium defaults to Sandbox.",
                                 quiet_value("Enforced", cx),
                                 cx,
-                            )
-                            .into_any_element(),
-                            settings_row(
+                            ),
+                            pf_row(
                                 "Honest Plan vs Execute Separation",
-                                Some("Every transfer, revoke, or Safe batch binds an RFC 8785 JCS digest and ApprovalBindingV3.".into()),
+                                "Every transfer, revoke, or Safe batch binds an RFC 8785 JCS digest and ApprovalBindingV3.",
                                 quiet_value("ERC-7730", cx),
                                 cx,
-                            )
-                            .into_any_element(),
+                            ),
                         ],
                         cx,
                     ))
@@ -204,7 +245,7 @@ impl WorkspaceWindow {
         ];
         v_flex()
             .id("private-rail-sidebar")
-            .w(px(172.))
+            .w(px(164.))
             .flex_shrink_0()
             .h_full()
             .p_2()
@@ -266,7 +307,11 @@ impl WorkspaceWindow {
                 }
                 PrivateTransportPolicy::MandatoryTor => ("Tor Required", PrivacyBadgeTone::Caution),
                 PrivateTransportPolicy::HoprMixnetIndependent => {
-                    ("HOPR Mixnet", PrivacyBadgeTone::AnonymousTor)
+                    if sess.security_profile == SecurityProfile::PrivateCloud {
+                        ("HOPR Mixnet", PrivacyBadgeTone::PrivateCloud)
+                    } else {
+                        ("All Modes Required", PrivacyBadgeTone::Caution)
+                    }
                 }
                 PrivateTransportPolicy::AllModesOnly => {
                     ("All Modes Policy", PrivacyBadgeTone::PrivateCloud)
@@ -511,7 +556,8 @@ impl WorkspaceWindow {
                 NoticeTone::Neutral,
                 empty_message,
                 Some(if st.filter_query.is_empty() {
-                    "No entries recorded for the current state.".into()
+                    "Attach verified custody sidecar or switch Dev /break-ui mode to inspect stress rows."
+                        .into()
                 } else {
                     format!("No entries match \"{}\".", st.filter_query).into()
                 }),
@@ -542,7 +588,7 @@ impl WorkspaceWindow {
                                         .id(format!("pf-vrow-{}-{idx}", row.id))
                                         .w_full()
                                         .min_w_0()
-                                        .h(px(64.))
+                                        .h(px(66.))
                                         .px_2p5()
                                         .gap_1p5()
                                         .items_center()
@@ -553,18 +599,23 @@ impl WorkspaceWindow {
                                             v_flex()
                                                 .flex_1()
                                                 .min_w_0()
+                                                .overflow_hidden()
                                                 .gap_0p5()
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .font_semibold()
-                                                        .child(end_truncate(&row.primary, 38)),
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .child(end_truncate(&row.primary, 36)),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(cx.theme().muted_foreground)
-                                                        .child(end_truncate(&row.secondary, 62)),
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .child(end_truncate(&row.secondary, 58)),
                                                 ),
                                         )
                                         .child(
@@ -574,21 +625,24 @@ impl WorkspaceWindow {
                                                 .items_center()
                                                 .child(
                                                     v_flex()
-                                                        .max_w(px(136.))
+                                                        .max_w(px(124.))
                                                         .overflow_hidden()
                                                         .items_end()
                                                         .gap_0p5()
                                                         .child(
-                                                            div().text_xs().font_semibold().child(
-                                                                end_truncate(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .whitespace_nowrap()
+                                                                .child(end_truncate(
                                                                     &row.trailing_value,
-                                                                    22,
-                                                                ),
-                                                            ),
+                                                                    20,
+                                                                )),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_xs()
+                                                                .whitespace_nowrap()
                                                                 .text_color(rgb(row
                                                                     .status_tone
                                                                     .border_hex(
@@ -627,7 +681,7 @@ impl WorkspaceWindow {
                         },
                     )
                     .track_scroll(&st.rail_list_scroll)
-                    .h(px(260.))
+                    .h(px(264.))
                     .w_full(),
                 )
                 .into_any_element()
@@ -656,9 +710,10 @@ impl WorkspaceWindow {
                             h_flex()
                                 .gap_1p5()
                                 .items_center()
+                                .flex_wrap()
                                 .child(if let Some(ref inp) = st.inputs {
                                     div()
-                                        .w(px(210.))
+                                        .w(px(196.))
                                         .child(Input::new(&inp.filter).id("pf-row-filter-input"))
                                         .into_any_element()
                                 } else {

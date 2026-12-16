@@ -10,7 +10,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
 };
 use cloak_ui_kit::{
     NoticeTone, end_truncate, human_plural, middle_truncate, notice_banner, quiet_value,
-    section_header, settings_row,
+    section_header,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -25,10 +25,10 @@ use gpui_kit::*;
 use crate::workspace::WorkspaceWindow;
 
 use super::models::{allowances_for_mode, hardware_devices_for_mode, privacy_audit_rows};
-use super::shell::grouped_rows;
+use super::shell::{grouped_rows, pf_row};
 use super::state::{
-    ActivePrivateModal, AllowanceItem, PrivateFundsUiState, ensure_window_inputs,
-    update_window_state, with_window_state,
+    ActivePrivateModal, AllowanceItem, LocalDryRunRecord, MoneriumEnvChoice, PrivateFundsUiState,
+    StagedConfirmEffect, ensure_window_inputs, update_window_state, with_window_state,
 };
 
 impl WorkspaceWindow {
@@ -122,7 +122,7 @@ impl WorkspaceWindow {
                 NoticeTone::Neutral,
                 "No ERC-7730 clear-sign plan staged",
                 Some(
-                    "Stage a transfer, revoke, Safe batch, or Monerium order from any rail.".into(),
+                    "Stage a transfer, revoke, Safe batch, HOPR connect, or Monerium order.".into(),
                 ),
                 cx,
             )
@@ -136,90 +136,87 @@ impl WorkspaceWindow {
                     || plan.service_generation != st.last_service_generation
                     || plan.policy_epoch != st.last_policy_epoch;
                 let mut rows = vec![
-                    settings_row(
+                    pf_row(
                         "Rail & Chain",
-                        Some(
-                            format!("Rev {} · Policy epoch {}", plan.revision, plan.policy_epoch)
-                                .into(),
-                        ),
+                        format!("Rev {} · Policy epoch {}", plan.revision, plan.policy_epoch),
                         quiet_value(
                             format!("{} · Chain {}", plan.rail.spec().short_label, plan.chain_id),
                             cx,
                         ),
                         cx,
-                    )
-                    .into_any_element(),
-                    settings_row(
+                    ),
+                    pf_row(
                         "Exact Amount",
-                        Some("Exact integer / U256 units (zero float rounding)".into()),
+                        "Exact integer / U256 units (zero float rounding)",
                         quiet_value(plan.amount_display.clone(), cx),
                         cx,
-                    )
-                    .into_any_element(),
-                    settings_row(
+                    ),
+                    pf_row(
                         "Target / Counterparty",
-                        Some(plan.target_display.clone().into()),
+                        middle_truncate(&plan.target_display, 34),
                         quiet_value(middle_truncate(&plan.target_display, 18), cx),
                         cx,
-                    )
-                    .into_any_element(),
-                    settings_row(
+                    ),
+                    pf_row(
                         "RFC 8785 JCS Digest",
-                        Some(plan.plan_jcs_sha256.clone().into()),
-                        quiet_value(middle_truncate(&plan.plan_jcs_sha256, 20), cx),
+                        middle_truncate(&plan.plan_jcs_sha256, 34),
+                        quiet_value(middle_truncate(&plan.plan_jcs_sha256, 18), cx),
                         cx,
-                    )
-                    .into_any_element(),
+                    ),
                 ];
                 if let Some(ref dec) = plan.decoded_call {
-                    rows.push(
-                        settings_row(
-                            format!("ERC-7730 Decode · {}", dec.protocol),
-                            Some(dec.summary.clone().into()),
-                            quiet_value(
-                                if dec.blind_calldata_warning {
-                                    "Blind calldata"
-                                } else {
-                                    dec.action.as_str()
-                                },
-                                cx,
-                            ),
+                    rows.push(pf_row(
+                        format!("ERC-7730 Decode · {}", dec.protocol),
+                        dec.summary.clone(),
+                        quiet_value(
+                            if dec.blind_calldata_warning {
+                                "Blind calldata"
+                            } else {
+                                dec.action.as_str()
+                            },
                             cx,
-                        )
-                        .into_any_element(),
-                    );
+                        ),
+                        cx,
+                    ));
                 }
                 if let Some(ref sh) = plan.safe_hashes {
                     let pol = evaluate_safe_zodiac_policy(
                         &plan.target_display,
                         plan.safe_operation.unwrap_or(0),
-                        25_000_000,
+                        plan.requested_micro_usd.unwrap_or(0),
                         st.safe_zodiac_cap_micro_usd,
                     );
-                    rows.push(
-                        settings_row(
-                            "Safe v1.4.1 EIP-712 Hash",
-                            Some(pol.reason.into()),
-                            quiet_value(middle_truncate(&sh.safe_tx_hash_hex, 20), cx),
-                            cx,
-                        )
-                        .into_any_element(),
-                    );
+                    rows.push(pf_row(
+                        "Safe v1.4.1 EIP-712 Hash",
+                        pol.reason,
+                        quiet_value(middle_truncate(&sh.safe_tx_hash_hex, 20), cx),
+                        cx,
+                    ));
                 }
                 let wid_mut = win_id.clone();
                 let wid_ok = win_id.clone();
+                let can_confirm =
+                    all_acks && !stale && !offline_or_local && !st.clear_sign_dry_run_confirmed;
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_2()
                     .when_some(st.clear_sign_mutated_banner.clone(), |el, msg| {
-                        el.child(notice_banner(NoticeTone::ErrorRed, "Plan mutated — acks cleared", Some(msg.into()), cx))
+                        el.child(notice_banner(
+                            NoticeTone::ErrorRed,
+                            "Plan mutated — acks cleared",
+                            Some(msg.into()),
+                            cx,
+                        ))
                     })
                     .when(plan.is_mainnet, |el| {
                         el.child(notice_banner(
                             NoticeTone::SecurityOrange,
                             "Mainnet live funds guard",
-                            Some("Explicit opt-in required per tx; pressing Enter never confirms.".into()),
+                            Some(
+                                "Explicit opt-in required per tx; pressing Enter never confirms."
+                                    .into(),
+                            ),
                             cx,
                         ))
                     })
@@ -227,32 +224,40 @@ impl WorkspaceWindow {
                     .child(notice_banner(
                         NoticeTone::Neutral,
                         "Privacy & Execution Boundary",
-                        Some(format!("{} {}", plan.disclosure_note, plan.honest_execution_boundary).into()),
+                        Some(
+                            format!("{} {}", plan.disclosure_note, plan.honest_execution_boundary)
+                                .into(),
+                        ),
                         cx,
                     ))
-                    .child(v_flex().gap_1p5().children(plan.required_acks.iter().map(|(id, lbl)| {
-                        let aid = id.clone();
-                        let wid = win_id.clone();
-                        Checkbox::new(format!("pf-cs-ack-{id}"))
-                            .label(lbl.clone())
-                            .checked(st.clear_sign_acks.contains(id))
-                            .disabled(stale)
-                            .on_change(cx.listener(move |_, checked, _, cx| {
-                                update_window_state(cx, &wid, |s| {
-                                    if *checked {
-                                        s.clear_sign_acks.insert(aid.clone());
-                                    } else {
-                                        s.clear_sign_acks.remove(&aid);
-                                    }
-                                });
-                                cx.notify();
-                            }))
-                    })))
+                    .child(v_flex().gap_1p5().children(plan.required_acks.iter().map(
+                        |(id, lbl)| {
+                            let aid = id.clone();
+                            let wid = win_id.clone();
+                            Checkbox::new(format!("pf-cs-ack-{id}"))
+                                .label(lbl.clone())
+                                .checked(st.clear_sign_acks.contains(id))
+                                .disabled(stale || st.clear_sign_dry_run_confirmed)
+                                .on_change(cx.listener(move |_, checked, _, cx| {
+                                    update_window_state(cx, &wid, |s| {
+                                        if *checked {
+                                            s.clear_sign_acks.insert(aid.clone());
+                                        } else {
+                                            s.clear_sign_acks.remove(&aid);
+                                        }
+                                    });
+                                    cx.notify();
+                                }))
+                        },
+                    )))
                     .when(st.clear_sign_dry_run_confirmed, |el| {
                         el.child(notice_banner(
                             NoticeTone::InfoBlue,
                             "Dry-run review recorded (not broadcast)",
-                            Some("ApprovalBindingV3 verified locally; attach verified custody sidecar to execute.".into()),
+                            Some(
+                                "ApprovalBindingV3 verified locally; attach verified custody sidecar to execute."
+                                    .into(),
+                            ),
                             cx,
                         ))
                     })
@@ -269,12 +274,11 @@ impl WorkspaceWindow {
                                     .label("Simulate Revision Mutation")
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         update_window_state(cx, &wid_mut, |s| {
-                                            s.clear_sign_acks.clear();
-                                            s.clear_sign_dry_run_confirmed = false;
-                                            s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
-                                            s.clear_sign_mutated_banner = Some(format!(
-                                                "Mutated to rev {}; all checkboxes cleared.",
-                                                s.clear_sign_revision
+                                            s.clear_sign_revision =
+                                                s.clear_sign_revision.saturating_add(1);
+                                            let rev = s.clear_sign_revision;
+                                            s.invalidate_clear_sign(&format!(
+                                                "Mutated to rev {rev}; all checkboxes cleared."
                                             ));
                                         });
                                         cx.notify();
@@ -284,56 +288,14 @@ impl WorkspaceWindow {
                                 Button::new("pf-cs-confirm-plan")
                                     .small()
                                     .primary()
-                                    .label("Verify Plan & Record Dry-Run")
-                                    .disabled(!(all_acks && !stale && !offline_or_local))
+                                    .label(if st.clear_sign_dry_run_confirmed {
+                                        "Dry-Run Recorded"
+                                    } else {
+                                        "Verify Plan & Record Dry-Run"
+                                    })
+                                    .disabled(!can_confirm)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let live = this.session.read(cx).clone();
-                                        let svc = this.service.clone();
-                                        update_window_state(cx, &wid_ok, |s| {
-                                            let Some(p) = s.clear_sign_plan.clone() else { return };
-                                            let live_posture = svc.evaluate_rail_posture(
-                                                p.rail,
-                                                s.monerium_prod_opted_in,
-                                                true,
-                                            );
-                                            let drifted = live.locked
-                                                || live.offline_session_enforced
-                                                || live.security_profile == SecurityProfile::LocalOnly
-                                                || live.service_generation != p.service_generation
-                                                || live.policy_epoch != p.policy_epoch
-                                                || !live_posture.network_allowed;
-                                            if drifted {
-                                                s.clear_sign_acks.clear();
-                                                s.clear_sign_dry_run_confirmed = false;
-                                                s.clear_sign_mutated_banner = Some(
-                                                    if !live_posture.network_allowed {
-                                                        live_posture.detail
-                                                    } else {
-                                                        "Session or policy changed before confirm; acks cleared.".into()
-                                                    },
-                                                );
-                                                return;
-                                            }
-                                            if p.rail == PrivateFundsRailId::Monerium
-                                                && let Some((idem, cents, rev)) = s.monerium_staged_order.clone()
-                                                && rev == p.revision
-                                            {
-                                                if let Err(err) = s.monerium_ledger.check_and_reserve(&idem, cents) {
-                                                    s.error_banner = Some(err);
-                                                    return;
-                                                }
-                                                s.monerium_staged_order = None;
-                                            }
-                                            if let Some(aid) = s.staged_revoke_allowance_id.take()
-                                                && let Some(item) = s.allowances.iter_mut().find(|a| a.id == aid)
-                                            {
-                                                item.state = AllowanceBadgeState::RevokePending;
-                                                item.amount_display = "0 (revoke staged)".into();
-                                            }
-                                            s.clear_sign_dry_run_confirmed = true;
-                                            s.status_banner = Some("Clear-Sign dry-run recorded (not broadcast).".into());
-                                        });
-                                        cx.notify();
+                                        this.confirm_staged_clear_sign(&wid_ok, cx);
                                     })),
                             ),
                     )
@@ -349,6 +311,109 @@ impl WorkspaceWindow {
         )
     }
 
+    fn confirm_staged_clear_sign(&mut self, win_id: &str, cx: &mut Context<Self>) {
+        let live = self.session.read(cx).clone();
+        let svc = self.service.clone();
+        update_window_state(cx, win_id, |s| {
+            let Some(p) = s.clear_sign_plan.clone() else {
+                return;
+            };
+            let all_acks = p
+                .required_acks
+                .iter()
+                .all(|(id, _)| s.clear_sign_acks.contains(id));
+            if s.clear_sign_dry_run_confirmed || s.clear_sign_mutated_banner.is_some() || !all_acks
+            {
+                return;
+            }
+            let live_posture =
+                svc.evaluate_rail_posture(p.rail, p.is_mainnet, s.monerium_prod_opted_in, true);
+            let env_drifted = p.rail == PrivateFundsRailId::Monerium
+                && ((s.monerium_env == MoneriumEnvChoice::Production) != p.is_mainnet);
+            let posture_blocked = if p.rail == PrivateFundsRailId::PqaiEthereum {
+                live_posture.requires_hard_teardown
+            } else {
+                !live_posture.network_allowed || !live_posture.writes_allowed
+            };
+            let drifted = live.locked
+                || live.offline_session_enforced
+                || live.security_profile == SecurityProfile::LocalOnly
+                || live.service_generation != p.service_generation
+                || live.policy_epoch != p.policy_epoch
+                || env_drifted
+                || posture_blocked;
+            if drifted {
+                s.clear_sign_acks.clear();
+                s.clear_sign_dry_run_confirmed = false;
+                s.staged_effect = None;
+                s.clear_sign_mutated_banner = Some(if posture_blocked {
+                    live_posture.detail
+                } else {
+                    "Session, environment, or policy changed before confirm; acks cleared.".into()
+                });
+                return;
+            }
+            if let Some((rev, eff)) = s.staged_effect.clone()
+                && rev == p.revision
+            {
+                match eff {
+                    StagedConfirmEffect::MoneriumOrder {
+                        idem,
+                        cents,
+                        is_prod,
+                        ..
+                    } => {
+                        if let Err(err) = s
+                            .active_monerium_ledger_mut(is_prod)
+                            .check_and_reserve(&idem, cents)
+                        {
+                            s.error_banner = Some(err);
+                            return;
+                        }
+                    }
+                    StagedConfirmEffect::AllowanceRevoke { allowance_id } => {
+                        if let Some(item) = s.allowances.iter_mut().find(|a| a.id == allowance_id) {
+                            item.state = AllowanceBadgeState::RevokePending;
+                            item.amount_display =
+                                format!("0 {} (revoke staged)", item.token_symbol);
+                        }
+                    }
+                    StagedConfirmEffect::ZamaFinalizeUnwrap => {
+                        s.zama_interrupted_reconcile_count = 0;
+                        s.zama_unwrap_ready_to_finish = false;
+                    }
+                    StagedConfirmEffect::ZamaSetAclGrant { active } => {
+                        s.zama_auditor_grant_active = active;
+                    }
+                    StagedConfirmEffect::GnosisConnect { dest, connect_gen } => {
+                        s.gnosis_selected_dest = dest;
+                        s.gnosis_connected = true;
+                        s.gnosis_connecting_gen = Some(connect_gen);
+                    }
+                }
+                s.staged_effect = None;
+            }
+            s.dry_run_records.insert(
+                0,
+                LocalDryRunRecord {
+                    id: format!("dryrun-r{}-{}", p.revision, s.dry_run_records.len()),
+                    rail: p.rail,
+                    headline: p.headline.clone(),
+                    detail: format!(
+                        "JCS {} · Chain {} · Not broadcast",
+                        middle_truncate(&p.plan_jcs_sha256, 18),
+                        p.chain_id
+                    ),
+                    amount_display: p.amount_display.clone(),
+                },
+            );
+            s.dry_run_records.truncate(64);
+            s.clear_sign_dry_run_confirmed = true;
+            s.status_banner = Some("Clear-Sign dry-run recorded (not broadcast).".into());
+        });
+        cx.notify();
+    }
+
     fn render_hardware_signer_modal(
         &self,
         st: &PrivateFundsUiState,
@@ -356,17 +421,12 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let devices = hardware_devices_for_mode(st.break_ui_mode);
         let dev_rows: Vec<AnyElement> = if devices.is_empty() {
-            vec![
-                settings_row(
-                    "No USB HID hardware device detected",
-                    Some(
-                        "Connect Ledger or Trezor via USB cable (wireless bridges refused).".into(),
-                    ),
-                    quiet_value("USB only", cx),
-                    cx,
-                )
-                .into_any_element(),
-            ]
+            vec![pf_row(
+                "No USB HID hardware device detected",
+                "Connect Ledger or Trezor via USB cable (wireless bridges refused).",
+                quiet_value("USB only", cx),
+                cx,
+            )]
         } else {
             devices
                 .iter()
@@ -380,9 +440,9 @@ impl WorkspaceWindow {
                     };
                     div()
                         .id(format!("hw-dev-{}", d.id))
-                        .child(settings_row(
+                        .child(pf_row(
                             format!("{} · {}", d.model, d.transport),
-                            Some(format!("{} — {}", d.firmware, d.note).into()),
+                            format!("{} — {}", d.firmware, d.note),
                             quiet_value(badge, cx),
                             cx,
                         ))
@@ -408,7 +468,7 @@ impl WorkspaceWindow {
             ),
         ]
         .into_iter()
-        .map(|(t, s, v)| settings_row(t, Some(s.into()), quiet_value(v, cx), cx).into_any_element())
+        .map(|(t, s, v)| pf_row(t, s, quiet_value(v, cx), cx))
         .collect();
 
         let body = v_flex()
@@ -457,8 +517,8 @@ impl WorkspaceWindow {
         let list_el: AnyElement = if total == 0 {
             notice_banner(
                 NoticeTone::Neutral,
-                "No active ERC-20 spending approvals",
-                Some("Zero approvals found for the current wallet and network.".into()),
+                "No ERC-20 spending approvals loaded",
+                Some("Attach a verified Tor RPC scanner to inspect live token approvals.".into()),
                 cx,
             )
             .into_any_element()
@@ -489,7 +549,7 @@ impl WorkspaceWindow {
                                 .id(format!("modal-allow-{idx}"))
                                 .w_full()
                                 .min_w_0()
-                                .h(px(62.))
+                                .h(px(66.))
                                 .px_2p5()
                                 .gap_1p5()
                                 .items_center()
@@ -500,21 +560,28 @@ impl WorkspaceWindow {
                                     v_flex()
                                         .flex_1()
                                         .min_w_0()
+                                        .overflow_hidden()
                                         .gap_0p5()
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .font_semibold()
-                                                .child(end_truncate(&item.spender_label, 36)),
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .child(end_truncate(&item.spender_label, 32)),
                                         )
-                                        .child(quiet_value(
-                                            format!(
-                                                "{} · {}",
-                                                end_truncate(&item.amount_display, 24),
-                                                middle_truncate(&item.spender_address, 14)
-                                            ),
-                                            cx,
-                                        )),
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    middle_truncate(&item.amount_display, 26),
+                                                    middle_truncate(&item.spender_address, 12)
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     h_flex()
@@ -531,6 +598,7 @@ impl WorkspaceWindow {
                                                     tone.border_hex(cx.theme().is_dark())
                                                 ))
                                                 .text_xs()
+                                                .whitespace_nowrap()
                                                 .child(item.state.label()),
                                         )
                                         .child(
@@ -554,7 +622,7 @@ impl WorkspaceWindow {
                 },
             )
             .track_scroll(&st.modal_allowance_scroll)
-            .h(px(260.))
+            .h(px(264.))
             .w_full()
             .into_any_element()
         };
@@ -564,8 +632,14 @@ impl WorkspaceWindow {
             .min_w_0()
             .gap_2()
             .child(section_header(
-                format!("Token Allowances ({})", human_plural(total, "approval", "approvals")),
-                Some("Honest 4-state: Unlimited, Active · Bounded, Revoke pending, Revoked · Verified 0.".into()),
+                format!(
+                    "Token Allowances ({})",
+                    human_plural(total, "approval", "approvals")
+                ),
+                Some(
+                    "Honest 4-state: Unlimited, Active · Bounded, Revoke pending, Revoked · Verified 0."
+                        .into(),
+                ),
                 cx,
             ))
             .child(
@@ -600,9 +674,9 @@ impl WorkspaceWindow {
             .map(|r| {
                 div()
                     .id(format!("audit-row-{}", r.id))
-                    .child(settings_row(
+                    .child(pf_row(
                         r.label,
-                        Some(r.detail.into()),
+                        r.detail,
                         div()
                             .text_xs()
                             .font_medium()
@@ -661,7 +735,6 @@ impl WorkspaceWindow {
         };
         let rev = with_window_state(cx, &win_id, |s| {
             s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
-            s.staged_revoke_allowance_id = Some(item.id.clone());
             s.clear_sign_revision
         });
         let req = PrivateClearSignRequest {
@@ -678,12 +751,19 @@ impl WorkspaceWindow {
             value_wei_dec: "0".into(),
             calldata_hex: calldata,
             token_symbol: Some(item.token_symbol.clone()),
-            token_decimals: Some(6),
+            token_decimals: Some(item.token_decimals),
             amount_display: format!("0 {} (Revoke)", item.token_symbol),
             disclosure_note: "Sets ERC-20 allowance strictly to 0 over Tor.".into(),
             safe_tx: None,
+            requested_micro_usd: Some(0),
             revision: rev,
         };
-        self.open_clear_sign_plan(&req, cx);
+        self.open_clear_sign_plan(
+            &req,
+            Some(StagedConfirmEffect::AllowanceRevoke {
+                allowance_id: item.id.clone(),
+            }),
+            cx,
+        );
     }
 }

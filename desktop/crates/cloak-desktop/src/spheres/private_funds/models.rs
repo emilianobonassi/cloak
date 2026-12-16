@@ -1,4 +1,8 @@
 //! Schema-driven row models & `/break-ui` (`BreakUiMode`) data-boundary fixtures for all 11 rails.
+//!
+//! Strict honesty contract: `BreakUiMode::Normal` NEVER fabricates balances, spendable notes,
+//! connected hardware, or active allowances; synthetic stress fixtures exist ONLY under explicit
+//! `/break-ui` modes (`One`, `WorstCase`, `Huge`).
 
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, PrivateFundsRailId, format_eur_cents, format_iban_display,
@@ -7,7 +11,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
 use cloak_ui_kit::{BreakUiMode, NoticeTone, middle_truncate};
 use wallet_clear_sign_core::{UntrustedSource, UntrustedText};
 
-use super::state::AllowanceItem;
+use super::state::{AllowanceItem, PrivateFundsUiState};
 
 #[derive(Debug, Clone)]
 pub struct PrivateListRow {
@@ -76,7 +80,7 @@ pub fn sanitize_untrusted(raw: &str) -> String {
 }
 
 pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {
-    let all = [
+    let sample = [
         HardwareDeviceRow {
             id: "ledger-flex-usb",
             model: "Ledger Flex",
@@ -84,7 +88,7 @@ pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {
             firmware: "FW v1.2.0 · ETH App v1.12.0",
             allowed: true,
             verified: true,
-            note: "USB HID ready for ERC-7730 clear-sign framing and hardware-derived 0zk custody.",
+            note: "Vector-verified USB HID framing (physical audit pending).",
         },
         HardwareDeviceRow {
             id: "trezor-safe5-usb",
@@ -93,7 +97,7 @@ pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {
             firmware: "FW v2.8.7",
             allowed: true,
             verified: true,
-            note: "USB HID ready (messages 452/464 vector-verified; physical audit pending).",
+            note: "USB HID messages 452/464 vector-verified; physical audit pending.",
         },
         HardwareDeviceRow {
             id: "ledger-nanos-eol",
@@ -106,10 +110,11 @@ pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {
         },
     ];
     match mode {
-        BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![all[0]],
+        // Honest Normal & Empty: zero fabricated USB devices when no HID transport is attached.
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => vec![sample[0]],
         BreakUiMode::WorstCase => vec![
-            all[2],
+            sample[2],
             HardwareDeviceRow {
                 id: "ledger-nanox-ble",
                 model: "Ledger Nano X",
@@ -126,121 +131,145 @@ pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {
                 firmware: "Unverified firmware",
                 allowed: true,
                 verified: false,
-                note: "Firmware could not be verified automatically; manual screen check required.",
+                note: "Firmware unverified automatically; manual device screen check required.",
             },
         ],
-        BreakUiMode::Normal | BreakUiMode::Huge => all.to_vec(),
+        BreakUiMode::Huge => sample.to_vec(),
     }
 }
 
 pub fn privacy_audit_rows(tor_available: bool, offline: bool) -> [PrivacyAuditRow; 6] {
+    let (tor_status, tor_tone) = if offline {
+        ("Offline", NoticeTone::Neutral)
+    } else if tor_available {
+        ("Active", NoticeTone::LiveGreen)
+    } else {
+        ("Attention", NoticeTone::SecurityOrange)
+    };
+    let (rpc_status, rpc_tone) = if offline {
+        ("Offline", NoticeTone::Neutral)
+    } else if tor_available {
+        ("Tor gated", NoticeTone::InfoBlue)
+    } else {
+        ("Blocked (Tor off)", NoticeTone::SecurityOrange)
+    };
     [
         PrivacyAuditRow {
             id: "state-enc",
             label: "Encrypted local state & 0600 permissions",
-            status: "Passed",
+            status: "Enforced",
             tone: NoticeTone::LiveGreen,
-            detail: "v2 encrypted vault · owner-only 0600 permissions · opaque state filenames.",
+            detail: "Owner-only 0600 vault policy and opaque local state filenames.",
         },
         PrivacyAuditRow {
             id: "pinned-artifacts",
             label: "Pinned ZK prover artifacts",
-            status: "Pending",
-            tone: NoticeTone::SecurityOrange,
+            status: "On-demand",
+            tone: NoticeTone::InfoBlue,
             detail: "On-demand packs verify SHA-256 over Tor before first local proof.",
         },
         PrivacyAuditRow {
             id: "tor-isolation",
             label: "Private Funds Tor circuit policy",
-            status: if offline {
-                "Offline"
-            } else if tor_available {
-                "Active"
-            } else {
-                "Attention"
-            },
-            tone: if offline {
-                NoticeTone::Neutral
-            } else if tor_available {
-                NoticeTone::LiveGreen
-            } else {
-                NoticeTone::SecurityOrange
-            },
+            status: tor_status,
+            tone: tor_tone,
             detail: "Enforced independently from Cloud AI token Tor; blocks when Tor is down.",
         },
         PrivacyAuditRow {
             id: "rpc-quorum",
             label: "Multi-provider RPC quorum",
-            status: if offline { "Offline" } else { "Passed" },
-            tone: if offline {
-                NoticeTone::Neutral
-            } else {
-                NoticeTone::LiveGreen
-            },
-            detail: "3 pinned RPC providers over isolated Tor circuits · consensus verified.",
+            status: rpc_status,
+            tone: rpc_tone,
+            detail: "Pinned RPC quorum routes strictly over isolated Tor when sidecar connects.",
         },
         PrivacyAuditRow {
             id: "poi-tls",
             label: "PoI posture & TLS session isolation",
-            status: "Passed",
+            status: "Enforced",
             tone: NoticeTone::LiveGreen,
             detail: "TLS resumption disabled · bulk-only ASP & local Merkle Proof of Innocence.",
         },
         PrivacyAuditRow {
             id: "ephemeral-sep",
             label: "Ephemeral funding vault & EOA separation",
-            status: "Passed",
+            status: "Enforced",
             tone: NoticeTone::LiveGreen,
-            detail: "0 reused vaults · 0 main-EOA collisions · public 0x sweeps blocked.",
+            detail: "Single-use ephemeral vaults isolated from main EOA; public 0x sweeps blocked.",
         },
     ]
 }
 
+fn mk_allowance(
+    id: &str,
+    token: (&str, u8, &str),
+    spender: (String, &str),
+    amt: &str,
+    state: AllowanceBadgeState,
+) -> AllowanceItem {
+    AllowanceItem {
+        id: id.into(),
+        token_symbol: token.0.into(),
+        token_decimals: token.1,
+        token_address: token.2.into(),
+        spender_label: spender.0,
+        spender_address: spender.1.into(),
+        amount_display: amt.into(),
+        state,
+    }
+}
+
 pub fn allowances_for_mode(base: &[AllowanceItem], mode: BreakUiMode) -> Vec<AllowanceItem> {
+    let one_sample = || {
+        mk_allowance(
+            "allow-permit2-usdc",
+            ("USDC", 6, "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+            (
+                "Uniswap Permit2".into(),
+                "0x000000000022D473030F116dDEE9F6B43aC78BA3",
+            ),
+            "Unlimited USDC",
+            AllowanceBadgeState::UnlimitedRisk,
+        )
+    };
     match mode {
         BreakUiMode::Normal => base.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => base.iter().take(1).cloned().collect(),
-        BreakUiMode::WorstCase => [
-            (
+        BreakUiMode::One => {
+            if base.is_empty() {
+                vec![one_sample()]
+            } else {
+                base.iter().take(1).cloned().collect()
+            }
+        }
+        BreakUiMode::WorstCase => vec![
+            mk_allowance(
                 "allow-worst-1",
-                "USDC.e",
-                "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
-                sanitize_untrusted("Aleksandra Wiśniewska-Kowalczyk Vault v4.12\u{202E}evil"),
-                "0xdeadbeef00000000000000000000000000000000",
+                ("USDC.e", 6, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+                (
+                    sanitize_untrusted("Aleksandra Wiśniewska-Kowalczyk Vault v4.12\u{202E}evil"),
+                    "0xdeadbeef00000000000000000000000000000000",
+                ),
                 "115,792,089,237,316,195,423,570 USDC.e",
                 AllowanceBadgeState::UnlimitedRisk,
             ),
-            (
+            mk_allowance(
                 "allow-worst-2",
-                "wstETH",
-                "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0",
-                "northwind-treasury-router.long-subdomain-holdings.eth".into(),
-                "0x9641d764fc13c8B624c04430C7356C1C7C8102e2",
+                ("wstETH", 18, "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0"),
+                (
+                    "northwind-treasury-router.long-subdomain-holdings.eth".into(),
+                    "0x9641d764fc13c8B624c04430C7356C1C7C8102e2",
+                ),
                 "0.000000000000000001 wstETH",
                 AllowanceBadgeState::RevokePending,
             ),
-            (
+            mk_allowance(
                 "allow-worst-3",
-                "J",
-                "0x1111111111111111111111111111111111111111",
-                "Jo".into(),
-                "0x2222222222222222222222222222222222222222",
+                ("J", 18, "0x1111111111111111111111111111111111111111"),
+                ("Jo".into(), "0x2222222222222222222222222222222222222222"),
                 "0 J",
                 AllowanceBadgeState::RevokedVerified,
             ),
-        ]
-        .into_iter()
-        .map(|(id, sym, tok, lbl, sp, amt, state)| AllowanceItem {
-            id: id.into(),
-            token_symbol: sym.into(),
-            token_address: tok.into(),
-            spender_label: lbl,
-            spender_address: sp.into(),
-            amount_display: amt.into(),
-            state,
-        })
-        .collect(),
+        ],
         BreakUiMode::Huge => (0..1_284usize)
             .map(|i| {
                 let state = match i % 4 {
@@ -249,39 +278,44 @@ pub fn allowances_for_mode(base: &[AllowanceItem], mode: BreakUiMode) -> Vec<All
                     2 => AllowanceBadgeState::RevokePending,
                     _ => AllowanceBadgeState::RevokedVerified,
                 };
-                AllowanceItem {
-                    id: format!("allow-huge-{i}"),
-                    token_symbol: if i % 2 == 0 { "USDC" } else { "WETH" }.into(),
-                    token_address: format!("0x{:040x}", i + 0x1000),
-                    spender_label: format!("Protocol Spender #{:04} · Safe Module", i + 1),
-                    spender_address: format!("0x{:040x}", i + 0x9000),
-                    amount_display: match state {
-                        AllowanceBadgeState::UnlimitedRisk => "Unlimited".into(),
-                        AllowanceBadgeState::BoundedActive => format!("{}.00 USDC", (i % 500) + 1),
-                        AllowanceBadgeState::RevokePending => "0 (awaiting receipt)".into(),
-                        AllowanceBadgeState::RevokedVerified => "0".into(),
-                    },
+                let (sym, dec) = if i % 2 == 0 {
+                    ("USDC", 6)
+                } else {
+                    ("WETH", 18)
+                };
+                let amt = match state {
+                    AllowanceBadgeState::UnlimitedRisk => format!("Unlimited {sym}"),
+                    AllowanceBadgeState::BoundedActive => format!("{}.00 {sym}", (i % 500) + 1),
+                    AllowanceBadgeState::RevokePending => format!("0 {sym} (pending)"),
+                    AllowanceBadgeState::RevokedVerified => format!("0 {sym}"),
+                };
+                let tok = format!("0x{:040x}", i + 0x1000);
+                let sp = format!("0x{:040x}", i + 0x9000);
+                mk_allowance(
+                    &format!("allow-huge-{i}"),
+                    (sym, dec, &tok),
+                    (format!("Protocol Spender #{:04} · Safe Module", i + 1), &sp),
+                    &amt,
                     state,
-                }
+                )
             })
             .collect(),
     }
 }
 
 pub fn rail_rows_for_mode(
+    st: &PrivateFundsUiState,
     rail: PrivateFundsRailId,
-    mode: BreakUiMode,
-    hidden: bool,
-    filter_query: &str,
 ) -> Vec<PrivateListRow> {
-    let raw = match mode {
+    let h = st.privacy_shield_hidden;
+    let raw = match st.break_ui_mode {
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => normal_rows(rail, hidden).into_iter().take(1).collect(),
-        BreakUiMode::WorstCase => worst_case_rows(rail, hidden),
-        BreakUiMode::Huge => huge_rows(rail, hidden),
-        BreakUiMode::Normal => normal_rows(rail, hidden),
+        BreakUiMode::Normal => live_honest_rows(st, rail, h),
+        BreakUiMode::One => one_sample_row(rail, h),
+        BreakUiMode::WorstCase => worst_case_rows(rail, h),
+        BreakUiMode::Huge => huge_rows(rail, h),
     };
-    let q = filter_query.trim().to_ascii_lowercase();
+    let q = st.filter_query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return raw;
     }
@@ -295,218 +329,110 @@ pub fn rail_rows_for_mode(
         .collect()
 }
 
-fn normal_rows(rail: PrivateFundsRailId, h: bool) -> Vec<PrivateListRow> {
-    let m = |s: &str| mask_if_shielded(s, h);
-    let tr = |s: &str| middle_truncate(s, 18);
+/// Strictly honest rows in `BreakUiMode::Normal`:
+/// - Zero fabricated spendable balances, notes, orders, or live probes.
+/// - Shows real compile-time pinned protocol specs (PQAI devnet, Gnosis VPN exit catalog)
+///   and real dry-run plans explicitly recorded by the user in this session.
+fn live_honest_rows(
+    st: &PrivateFundsUiState,
+    rail: PrivateFundsRailId,
+    h: bool,
+) -> Vec<PrivateListRow> {
+    let mut rows: Vec<PrivateListRow> = st
+        .dry_run_records
+        .iter()
+        .filter(|r| r.rail == rail)
+        .map(|r| {
+            PrivateListRow::new(
+                r.id.clone(),
+                r.headline.clone(),
+                r.detail.clone(),
+                mask_if_shielded(&r.amount_display, h),
+                ("Dry-run only", NoticeTone::InfoBlue),
+                None,
+            )
+        })
+        .collect();
     match rail {
-        PrivateFundsRailId::PrivacyPoolsV2 => vec![
-            PrivateListRow::new(
-                "ppv2-note-1",
-                "Shielded Note · Base ETH Pool",
-                format!(
-                    "Commitment {} · ASP Approved · Isolated Tor",
-                    tr("0x7f9c2810b4e3f6c9a0d1e2f34567890abcdef1234567890abcdef1234567894a2d")
-                ),
-                m("0.5000 ETH"),
-                ("Spendable", NoticeTone::LiveGreen),
-                Some(("Withdraw", "ppv2-note-1".into())),
-            ),
-            PrivateListRow::new(
-                "ppv2-op-2",
-                "Relayed Exit -> alice.regents.eth",
-                "Outcome unknown after network reset · check status before retrying",
-                m("250.00 USDC"),
-                ("Check status", NoticeTone::SecurityOrange),
-                Some(("Reconcile", "ppv2-op-2".into())),
-            ),
-        ],
-        PrivateFundsRailId::Railgun => vec![
-            PrivateListRow::new(
-                "rg-1",
-                "0zk Shielded Balance · Ethereum",
-                format!(
-                    "Local Merkle PoI synced · {}",
-                    tr("0zk1qyq8f9w4e2r7t5y3u1i9o8p7a6s5d4f3g2h1j0k9l8m7n6")
-                ),
-                m("1,250.00 USDC"),
-                ("PoI verified", NoticeTone::LiveGreen),
-                Some(("Review Send", "rg-1".into())),
-            ),
-            PrivateListRow::new(
-                "rg-2",
-                "Shield Deposit · Arbitrum",
-                "Standby window active (PoI verification pending)",
-                m("0.2500 ETH"),
-                ("Pending PoI", NoticeTone::SecurityOrange),
-                None,
-            ),
-        ],
-        PrivateFundsRailId::Zcash => vec![
-            PrivateListRow::new(
-                "zec-1",
-                "Orchard Shielded Note · Confirmed",
-                format!(
-                    "UA {} · Height 3,184,220",
-                    tr("utest1q9w8e7r6t5y4u3i2o1p0a9s8d7f6g5h4j3k2l1z0x9c8v7")
-                ),
-                m(&format_zatoshis_exact(145_250_000)),
-                ("Confirmed", NoticeTone::LiveGreen),
-                None,
-            ),
-            PrivateListRow::new(
-                "zec-2",
-                "Pending Shielded Send (Reconciliation Required)",
-                format!(
-                    "Tx {}",
-                    tr("0x9d41e3b81f2a7091c5d6e4a8b0f2134567890abcdef1234567890abcdef12345")
-                ),
-                m(&format_zatoshis_exact(25_000_000)),
-                ("Outcome unknown", NoticeTone::SecurityOrange),
-                Some(("Reconcile", "zec-2".into())),
-            ),
-        ],
-        PrivateFundsRailId::PqaiEthereum => vec![
-            PrivateListRow::new(
+        PrivateFundsRailId::PqaiEthereum => {
+            rows.push(PrivateListRow::new(
                 "pqai-hegota",
                 "hegota-devnet-0 · EIP-8141 Expiry Verifier",
-                "Chain 705632405 · 7 execution clients · Bogota fork active",
-                "Live Devnet",
-                ("Verified", NoticeTone::LiveGreen),
+                "Pinned Chain 705632405 · 7 execution clients · Bogota fork spec",
+                "Pinned Spec",
+                ("Devnet", NoticeTone::InfoBlue),
                 Some(("Dry-Run", "pqai-hegota".into())),
-            ),
-            PrivateListRow::new(
+            ));
+            rows.push(PrivateListRow::new(
                 "pqai-eip8182",
                 "EIP-8182 Draft · 6-Frame ShieldedPool",
                 "EIP-8141 + EIP-8250 nullifiers + EIP-8272 roots + leanPCS (offline dry-run)",
                 "Offline Only",
                 ("Mainnet Locked", NoticeTone::SecurityOrange),
                 None,
-            ),
-        ],
-        PrivateFundsRailId::Tacit => vec![
-            PrivateListRow::new(
-                "tacit-bm-1",
-                "Recovered Bookmark #104 · STARFISH V2",
+            ));
+        }
+        PrivateFundsRailId::GnosisVpn => {
+            for (id, label, hops) in [
+                ("ch-zurich-hopr-01", "Zurich, Switzerland", "2-hop HOPR"),
+                ("de-frankfurt-hopr-02", "Frankfurt, Germany", "2-hop HOPR"),
+                ("jp-tokyo-hopr-03", "Tokyo, Japan", "3-hop HOPR"),
+            ] {
+                let active = st.gnosis_selected_dest == id;
+                rows.push(PrivateListRow::new(
+                    id,
+                    format!("{label} · {hops} exit"),
+                    "Awaiting verified gnosis_vpn-ctl daemon probe for live RTT and slots",
+                    if active { "Selected" } else { "Unprobed" },
+                    if active {
+                        ("Selected", NoticeTone::InfoBlue)
+                    } else {
+                        ("Daemon offline", NoticeTone::Neutral)
+                    },
+                    Some(("Select Exit", id.into())),
+                ));
+            }
+        }
+        PrivateFundsRailId::Aztec if st.aztec_handoff_qr.is_some() => {
+            rows.push(PrivateListRow::new(
+                "aztec-zktls-live",
                 format!(
-                    "Block 412 · Dest {} · ML-KEM-768 memo",
-                    tr("0x0000000000000c9e1d42cbd694a1dd3715e22d83")
+                    "Revolut → zkTLS → Aztec (Step {} of 4)",
+                    st.aztec_revolut_step
                 ),
-                m("0.75 ETH · 420 DAI"),
-                ("Tor verified", NoticeTone::LiveGreen),
-                Some(("Stage Exit", "tacit-bm-1".into())),
-            ),
-            PrivateListRow::new(
-                "tacit-pq-eth",
-                "ERC-8810 PQ Coverage · 4 Chains",
-                "Ethereum & Base Protected · Arbitrum & OP Unregistered",
-                "2 / 4 chains",
-                ("Review", NoticeTone::InfoBlue),
-                None,
-            ),
-        ],
-        PrivateFundsRailId::Seal => vec![
-            PrivateListRow::new(
-                "seal-cash-1",
-                "Private Cash · Sepolia USDC",
-                "Zero ASP · Hash-based PQ SNARK · Pool 0x0B81…25d3",
-                m("500.00 USDC"),
-                ("Sepolia Preview", NoticeTone::InfoBlue),
-                Some(("Quote Plan", "seal-cash-1".into())),
-            ),
-            PrivateListRow::new(
-                "seal-aave-1",
-                "Private Aave Earn · Sepolia aUSDC",
-                "Outgoing reclaimable peer payment · 7-day reclaim window",
-                m("210.00 aUSDC"),
-                ("Reclaimable", NoticeTone::SecurityOrange),
-                Some(("Plan Reclaim", "seal-aave-1".into())),
-            ),
-        ],
-        PrivateFundsRailId::Aztec => vec![
-            PrivateListRow::new(
-                "aztec-note-1",
-                "Private OXDAI Note · aztec-testnet",
-                "BN254 UltraHonk · zk.money profile prod-v6 · single-use receive",
-                m("150.00 OXDAI"),
-                ("Preview Alpha", NoticeTone::InfoBlue),
-                None,
-            ),
-            PrivateListRow::new(
-                "aztec-zktls-1",
-                "Revolut -> zkTLS -> Aztec Mobile Handoff",
-                "Frozen Wire Contract v1 (aligned with iOS 29229ad8 & Android 75f398ec)",
-                m("EUR 100.00"),
-                ("Intent ready", NoticeTone::Neutral),
-                Some(("Advance Step", "aztec-zktls-1".into())),
-            ),
-        ],
-        PrivateFundsRailId::Zama => vec![
-            PrivateListRow::new(
-                "zama-op-1",
-                "2-Phase Confidential Unwrap · cUSDC -> USDC",
-                "Sepolia Wrapper Registry isValid=true · KMS decryption proof ready",
-                m("75.00 cUSDC"),
-                ("Ready to finish", NoticeTone::SecurityOrange),
-                Some(("Finalize", "zama-op-1".into())),
-            ),
-            PrivateListRow::new(
-                "zama-grant-1",
-                "Viewer Decryption Grant · Auditor (Explicit Expiry)",
-                "Expires in 14 days · Wildcard disabled · Onchain tx required to revoke",
-                "Scoped",
-                ("Active", NoticeTone::LiveGreen),
-                Some(("Revoke Plan", "zama-grant-1".into())),
-            ),
-        ],
-        PrivateFundsRailId::Monerium => vec![
-            PrivateListRow::new(
-                "mon-ord-1",
-                "SEPA Instant Redeem -> Nordics Studio GmbH",
                 format!(
-                    "IBAN {} · Sandbox api.monerium.dev",
-                    format_iban_display("DE89370400440532013000")
+                    "Frozen Wire v1 ({}) · {}",
+                    st.aztec_network.wire_name(),
+                    st.aztec_zktls_scheme
                 ),
-                m(&format_eur_cents(12_550)),
-                ("Processed", NoticeTone::LiveGreen),
+                mask_if_shielded(
+                    &format!("{} {}", st.aztec_fiat_currency, st.amount_draft),
+                    h,
+                ),
+                ("Local draft", NoticeTone::InfoBlue),
                 None,
-            ),
-            PrivateListRow::new(
-                "mon-ord-2",
-                "SEPA Issue (IBAN -> EURe on Gnosis)",
-                "Pending settlement reconciliation · idempotency key recorded",
-                m(&format_eur_cents(50_000)),
-                ("Pending", NoticeTone::SecurityOrange),
-                Some(("Reconcile", "mon-ord-2".into())),
-            ),
-        ],
-        PrivateFundsRailId::GnosisVpn => vec![
-            PrivateListRow::new(
-                "ch-zurich-hopr-01",
-                "Zurich, Switzerland · 2-hop HOPR exit",
-                "0x8a7d…3c1e · 42 ms probe · 18/32 slots · 98% of best",
-                "Ready",
-                ("Healthy", NoticeTone::LiveGreen),
-                Some(("Select Exit", "ch-zurich-hopr-01".into())),
-            ),
-            PrivateListRow::new(
-                "de-frankfurt-hopr-02",
-                "Frankfurt, Germany · 2-hop HOPR exit",
-                "0x4e1b…9f02 · 51 ms probe · 9/32 slots · 91% of best",
-                "Ready",
-                ("Healthy", NoticeTone::LiveGreen),
-                Some(("Select Exit", "de-frankfurt-hopr-02".into())),
-            ),
-            PrivateListRow::new(
-                "jp-tokyo-hopr-03",
-                "Tokyo, Japan · 3-hop HOPR exit",
-                "0x91aa…22c0 · 188 ms probe · 2/16 slots · Degraded",
-                "High RTT",
-                ("Degraded", NoticeTone::SecurityOrange),
-                Some(("Select Exit", "jp-tokyo-hopr-03".into())),
-            ),
-        ],
-        PrivateFundsRailId::NativeSignerDefi | PrivateFundsRailId::Overview => Vec::new(),
+            ));
+        }
+        _ => {}
     }
+    rows
+}
+
+fn one_sample_row(rail: PrivateFundsRailId, h: bool) -> Vec<PrivateListRow> {
+    let val = match rail {
+        PrivateFundsRailId::Zcash => format_zatoshis_exact(100_000_000),
+        PrivateFundsRailId::Monerium => format_eur_cents(10_000),
+        PrivateFundsRailId::GnosisVpn => "Selected".into(),
+        _ => "1.00 USDC".into(),
+    };
+    vec![PrivateListRow::new(
+        format!("{}-one-1", rail.key()),
+        format!("{} · Single Entry (Plural Check)", rail.spec().short_label),
+        "Dev /break-ui single-item fixture (1 entry)",
+        mask_if_shielded(&val, h),
+        ("Preview", NoticeTone::InfoBlue),
+        None,
+    )]
 }
 
 fn worst_case_rows(rail: PrivateFundsRailId, h: bool) -> Vec<PrivateListRow> {
@@ -568,7 +494,7 @@ fn huge_rows(rail: PrivateFundsRailId, h: bool) -> Vec<PrivateListRow> {
             PrivateListRow::new(
                 format!("{}-row-{i}", rail.key()),
                 format!("{} Entry #{:04}", rail.spec().short_label, i + 1),
-                format!("Ref {} · Verified local ledger", middle_truncate(&hash, 20)),
+                format!("Ref {} · Dev stress fixture", middle_truncate(&hash, 20)),
                 mask_if_shielded(&amt, h),
                 status,
                 if i % 5 == 0 {

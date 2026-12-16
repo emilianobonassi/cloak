@@ -1146,6 +1146,7 @@ impl DesktopService {
     pub fn evaluate_rail_posture(
         &self,
         rail: private_funds_policy::PrivateFundsRailId,
+        monerium_is_production: bool,
         monerium_prod_opted_in: bool,
         is_consequential_write: bool,
     ) -> private_funds_policy::PrivateFundsPostureDecision {
@@ -1159,6 +1160,7 @@ impl DesktopService {
                 private_funds_tor_available: g.meta.tor_available,
                 locked: g.meta.locked,
                 lock_reason: g.meta.lock_reason.as_deref(),
+                monerium_is_production,
                 monerium_prod_opted_in,
                 is_consequential_write,
             },
@@ -1181,6 +1183,7 @@ impl DesktopService {
                     private_funds_tor_available: g.meta.tor_available,
                     locked: g.meta.locked,
                     lock_reason: g.meta.lock_reason.as_deref(),
+                    monerium_is_production: req.is_mainnet,
                     monerium_prod_opted_in: req.production_opted_in,
                     is_consequential_write: true,
                 },
@@ -1194,9 +1197,12 @@ impl DesktopService {
         if posture.status_code == "surface_locked" {
             return Err(ServiceError::Locked(posture.detail));
         }
-        if req.rail != private_funds_policy::PrivateFundsRailId::PqaiEthereum
-            && (!posture.network_allowed || !posture.writes_allowed)
-        {
+        let blocked = if req.rail == private_funds_policy::PrivateFundsRailId::PqaiEthereum {
+            posture.requires_hard_teardown
+        } else {
+            !posture.network_allowed || !posture.writes_allowed
+        };
+        if blocked {
             return Err(ServiceError::ExecutionBlocked(format!(
                 "{}: {}",
                 posture.headline, posture.detail
@@ -1217,7 +1223,10 @@ pub mod private_funds_policy {
     use cloak_core::security_profile::SecurityProfile;
     use cloak_core::zama::ZAMA_MAINNET_AUDITED;
     use serde::{Deserialize, Serialize};
+    use sha2::{Digest as _, Sha256};
     use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
     use uuid::Uuid;
     use wallet_clear_sign_core::{
         DecodedEvmCall, SAFE_MULTISEND_CALL_ONLY_V141_HEX, SafeTxHashesCore, SafeTxInputCore, U256,
@@ -1236,6 +1245,7 @@ pub mod private_funds_policy {
     pub const HEGOTA_DEVNET_CHAIN_ID: u64 = 705_632_405;
     pub const MONERIUM_SANDBOX_HOST: &str = "api.monerium.dev";
     pub const MONERIUM_PROD_HOST: &str = "api.monerium.app";
+    pub const MONERIUM_EURE_GNOSIS_V2_HEX: &str = "0x420CA0f9B9b604cE0fd9C18EF134C705e5Fa3430";
     pub const MONERIUM_MAX_EUR_CENTS: u64 = 1_000_000_000;
     pub const MONERIUM_DEFAULT_DAILY_CAP_CENTS: u64 = 250_000;
     pub const HARDWARE_SIGNER_BOUNDARY_NOTICE: &str = concat!(
@@ -1296,6 +1306,19 @@ pub mod private_funds_policy {
 
         pub const fn spec(self) -> &'static PrivateRailSpec {
             &PRIVATE_RAIL_SPECS[self as usize]
+        }
+
+        pub const fn is_evm_rail(self) -> bool {
+            matches!(
+                self,
+                Self::PrivacyPoolsV2
+                    | Self::Railgun
+                    | Self::Tacit
+                    | Self::Seal
+                    | Self::Zama
+                    | Self::Monerium
+                    | Self::NativeSignerDefi
+            )
         }
     }
 
@@ -1444,7 +1467,7 @@ pub mod private_funds_policy {
             "Sandbox / Testnet Alpha",
             PrivateTransportPolicy::MandatoryTor,
             AZTEC_MAINNET_LOCKED,
-            "Preview Aztec notes, .cloakaztec backup, and 4-step Revolut -> zkTLS mobile handoff.",
+            "Preview Aztec notes, .cloakaztec backup, and 4-step Revolut → zkTLS mobile handoff.",
             "Mainnet locked off; banking cookies, IBANs, PANs, and wire sim flags blocked.",
             Some("Aztec Notes & Mobile Handoffs"),
             "No Aztec notes or handoff sessions",
@@ -1465,7 +1488,7 @@ pub mod private_funds_policy {
         rail_spec!(
             PrivateFundsRailId::Monerium,
             "monerium-sepa",
-            "Monerium (SEPA IBAN <-> EURe)",
+            "Monerium (SEPA IBAN ↔ EURe)",
             "Monerium",
             "Sandbox Default · API v2",
             PrivateTransportPolicy::AllModesOnly,
@@ -1484,7 +1507,7 @@ pub mod private_funds_policy {
             PrivateTransportPolicy::HoprMixnetIndependent,
             false,
             "SHA-256 pinned gnosis_vpn-{ctl,root,worker}, HOPR exits, Safe/wxHOPR/PIX.",
-            "HOPR mixnet is separate from Cloak Tor and disconnects on Local only / Offline.",
+            "HOPR mixnet is separate from Cloak Tor, requires All modes, and tears down on Offline.",
             Some("HOPR Mixnet Exit Destinations"),
             "No HOPR exit destinations discovered",
         ),
@@ -1541,6 +1564,7 @@ pub mod private_funds_policy {
         pub private_funds_tor_available: bool,
         pub locked: bool,
         pub lock_reason: Option<&'a str>,
+        pub monerium_is_production: bool,
         pub monerium_prod_opted_in: bool,
         pub is_consequential_write: bool,
     }
@@ -1638,7 +1662,10 @@ pub mod private_funds_policy {
                 "Private Funds Tor circuit active",
                 "Isolated Tor routing enforced for Private Funds reads, relays, and packs.",
             ),
-            PrivateTransportPolicy::AllModesOnly if i.profile != SecurityProfile::PrivateCloud => {
+            PrivateTransportPolicy::AllModesOnly
+            | PrivateTransportPolicy::HoprMixnetIndependent
+                if i.profile != SecurityProfile::PrivateCloud =>
+            {
                 decision(
                     false,
                     false,
@@ -1651,6 +1678,7 @@ pub mod private_funds_policy {
             }
             PrivateTransportPolicy::AllModesOnly
                 if i.rail == PrivateFundsRailId::Monerium
+                    && i.monerium_is_production
                     && i.is_consequential_write
                     && !i.monerium_prod_opted_in =>
             {
@@ -1689,6 +1717,23 @@ pub mod private_funds_policy {
         }
     }
 
+    fn expected_sepa_iban_len(country: &str) -> Option<usize> {
+        Some(match country {
+            "AT" | "EE" | "LT" | "LU" => 20,
+            "BE" => 16,
+            "CH" | "LI" | "LV" => 21,
+            "DE" | "GB" | "IE" => 22,
+            "DK" | "FI" | "NL" => 18,
+            "ES" | "SE" => 24,
+            "FR" | "IT" => 27,
+            "IS" => 26,
+            "NO" => 15,
+            "PL" => 28,
+            "PT" => 25,
+            _ => return None,
+        })
+    }
+
     pub fn validate_iban_mod97(raw: &str) -> Result<String, String> {
         let compact: String = raw
             .chars()
@@ -1709,6 +1754,15 @@ pub mod private_funds_policy {
                 "IBAN must be 15–34 alphanumeric chars starting with CC + 2 digits.".into(),
             );
         }
+        if let Some(exp) = expected_sepa_iban_len(&compact[..2])
+            && compact.len() != exp
+        {
+            return Err(format!(
+                "{} IBANs must be exactly {exp} characters (got {}).",
+                &compact[..2],
+                compact.len()
+            ));
+        }
         let mut rem: u32 = 0;
         for &b in bytes[4..].iter().chain(bytes[..4].iter()) {
             if b.is_ascii_digit() {
@@ -1727,7 +1781,8 @@ pub mod private_funds_policy {
     }
 
     pub fn format_iban_display(raw: &str) -> String {
-        let compact: String = raw
+        let clean = UntrustedText::new(UntrustedSource::CallerNote, raw).sanitized_display();
+        let compact: String = clean
             .chars()
             .filter(|c| !c.is_whitespace() && *c != '-')
             .map(|c| c.to_ascii_uppercase())
@@ -1743,7 +1798,17 @@ pub mod private_funds_policy {
     }
 
     pub fn parse_fiat_minor_units(raw: &str, currency: &str) -> Result<u64, String> {
-        let s = raw.trim().trim_start_matches(['€', '£', '$']).trim();
+        let trimmed = raw.trim();
+        let sym = match currency {
+            "EUR" => Some('€'),
+            "GBP" => Some('£'),
+            "USD" => Some('$'),
+            _ => None,
+        };
+        let s = match sym {
+            Some(ch) => trimmed.strip_prefix(ch).unwrap_or(trimmed).trim(),
+            None => trimmed,
+        };
         if s.is_empty() || s.starts_with(['+', '-']) || s.contains(',') {
             return Err(format!(
                 "Enter a positive {currency} decimal using '.' (no commas)."
@@ -1800,6 +1865,14 @@ pub mod private_funds_policy {
         format!("€{}.{:02}", format_grouped_u64(cents / 100), cents % 100)
     }
 
+    pub fn format_fiat_minor(currency: &str, minor: u64) -> String {
+        format!(
+            "{currency} {}.{:02}",
+            format_grouped_u64(minor / 100),
+            minor % 100
+        )
+    }
+
     pub fn format_zatoshis_exact(zatoshis: u64) -> String {
         format!(
             "{}.{:08} ZEC",
@@ -1821,7 +1894,7 @@ pub mod private_funds_policy {
     impl Default for MoneriumDailyCapLedger {
         fn default() -> Self {
             Self {
-                day_key_utc: Utc::now().format("%Y-%m-%d").to_string(),
+                day_key_utc: Self::today_utc(),
                 daily_cap_cents: MONERIUM_DEFAULT_DAILY_CAP_CENTS,
                 spent_cents: 0,
                 seen_idempotency_keys: BTreeSet::new(),
@@ -1830,13 +1903,20 @@ pub mod private_funds_policy {
     }
 
     impl MoneriumDailyCapLedger {
-        pub fn check_would_fit(&self, idem: &str, amount_cents: u64) -> Result<(), String> {
-            let today = Utc::now().format("%Y-%m-%d").to_string();
-            let spent = if self.day_key_utc == today {
+        pub fn today_utc() -> String {
+            Utc::now().format("%Y-%m-%d").to_string()
+        }
+
+        pub fn live_spent_cents(&self) -> u64 {
+            if self.day_key_utc == Self::today_utc() {
                 self.spent_cents
             } else {
                 0
-            };
+            }
+        }
+
+        pub fn check_would_fit(&self, idem: &str, amount_cents: u64) -> Result<(), String> {
+            let spent = self.live_spent_cents();
             if self.seen_idempotency_keys.contains(idem) {
                 return Err(
                     "Duplicate Monerium order key blocked by anti-double-send journal.".into(),
@@ -1857,7 +1937,7 @@ pub mod private_funds_policy {
         }
 
         pub fn check_and_reserve(&mut self, idem: &str, amount_cents: u64) -> Result<(), String> {
-            let today = Utc::now().format("%Y-%m-%d").to_string();
+            let today = Self::today_utc();
             if self.day_key_utc != today {
                 self.day_key_utc = today;
                 self.spent_cents = 0;
@@ -1870,6 +1950,45 @@ pub mod private_funds_policy {
             self.seen_idempotency_keys.insert(idem.to_owned());
             Ok(())
         }
+    }
+
+    fn looks_like_iban_candidate(raw: &str) -> bool {
+        let looks_valid = |s: &[u8]| {
+            (15..=34).contains(&s.len())
+                && s[0].is_ascii_alphabetic()
+                && s[1].is_ascii_alphabetic()
+                && s[2].is_ascii_digit()
+                && s[3].is_ascii_digit()
+                && s[4..].iter().all(|b| b.is_ascii_alphanumeric())
+                && s[2..].iter().filter(|b| b.is_ascii_digit()).count() >= 8
+        };
+        if raw
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| looks_valid(tok.as_bytes()))
+        {
+            return true;
+        }
+        // Detect space/hyphen-grouped IBANs (e.g. "BE68 5390 0754 7034" or "NL91 ABNA 0417 1643 00").
+        let mut run = Vec::new();
+        for ch in raw.chars().chain(std::iter::once('\n')) {
+            if ch.is_ascii_alphanumeric() {
+                run.push(ch as u8);
+            } else if matches!(ch, ' ' | '-') {
+                continue;
+            } else {
+                if looks_valid(&run) {
+                    return true;
+                }
+                for start in 0..run.len().saturating_sub(14) {
+                    let tail = &run[start..];
+                    if tail.len() >= 15 && looks_valid(&tail[..tail.len().min(34)]) {
+                        return true;
+                    }
+                }
+                run.clear();
+            }
+        }
+        false
     }
 
     pub fn contains_banking_pii_or_secret(raw: &str) -> bool {
@@ -1894,16 +2013,27 @@ pub mod private_funds_policy {
             "seed_phrase",
             "mnemonic",
             "simulated=",
+            "simulate=",
             "trust_mock",
+            "mock_proof",
+            "bypass_zktls",
+            "skip_verify",
+            "fake_receipt",
         ];
         if BLOCKED.iter().any(|t| lower.contains(t)) {
             return true;
         }
-        if let Some(i) = lower.find("0x") {
-            let r = &lower[i + 2..];
-            if r.len() >= 64 && r.as_bytes()[..64].iter().all(|b| b.is_ascii_hexdigit()) {
+        // Scan ALL "0x" occurrences so an earlier short hex token cannot hide a 64-hex secret.
+        let mut cursor = lower.as_str();
+        while let Some(i) = cursor.find("0x") {
+            let after = &cursor[i + 2..];
+            if after.len() >= 64 && after.as_bytes()[..64].iter().all(|b| b.is_ascii_hexdigit()) {
                 return true;
             }
+            cursor = after;
+        }
+        if looks_like_iban_candidate(raw) {
+            return true;
         }
         raw.chars().filter(|c| c.is_ascii_digit()).count() >= 16
     }
@@ -1996,6 +2126,47 @@ pub mod private_funds_policy {
                 binary_sha256_prefix: format!("sha256:{}…", &b[..12]),
             })
         }
+
+        /// Verifies an actual pinned SEAL binary and 0600 encrypted backup file on disk using
+        /// SHA-256 (refusing symlinks, missing files, digest mismatches, and wide Unix modes).
+        pub fn verify_files_on_disk(
+            binary_path: &Path,
+            expected_binary_sha256: &str,
+            backup_path: &Path,
+        ) -> Result<Self, String> {
+            let hash_regular =
+                |p: &Path, require_0600: bool, label: &str| -> Result<String, String> {
+                    let meta = fs::symlink_metadata(p)
+                        .map_err(|_| format!("{label} not found on disk ({}).", p.display()))?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(format!("{label} must be a regular non-symlink file."));
+                    }
+                    if meta.len() == 0 {
+                        return Err(format!("{label} is empty."));
+                    }
+                    #[cfg(unix)]
+                    if require_0600 {
+                        use std::os::unix::fs::PermissionsExt;
+                        if (meta.permissions().mode() & 0o077) != 0 {
+                            return Err(format!("{label} must have owner-only 0600 permissions."));
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    let _ = require_0600;
+                    let bytes = fs::read(p).map_err(|e| format!("Failed reading {label}: {e}"))?;
+                    Ok(hex::encode(Sha256::digest(&bytes)))
+                };
+            let bin_digest = hash_regular(binary_path, false, "Pinned SEAL binary")?;
+            let exp = expected_binary_sha256
+                .trim()
+                .strip_prefix("sha256:")
+                .unwrap_or(expected_binary_sha256.trim());
+            if !bin_digest.eq_ignore_ascii_case(exp) {
+                return Err("Pinned SEAL binary SHA-256 mismatch; refusing backup check.".into());
+            }
+            let bkp_digest = hash_regular(backup_path, true, "Encrypted SEAL backup")?;
+            Self::verify_with_binary(&bin_digest, &bkp_digest)
+        }
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2052,6 +2223,8 @@ pub mod private_funds_policy {
         pub amount_display: String,
         pub disclosure_note: String,
         pub safe_tx: Option<SafeTxInputCore>,
+        #[serde(default)]
+        pub requested_micro_usd: Option<u64>,
         pub revision: u64,
     }
 
@@ -2059,6 +2232,7 @@ pub mod private_funds_policy {
     #[serde(rename_all = "camelCase")]
     pub struct PrivateClearSignPlan {
         pub rail: PrivateFundsRailId,
+        pub operation_kind: String,
         pub revision: u64,
         pub service_generation: u64,
         pub policy_epoch: u64,
@@ -2070,6 +2244,7 @@ pub mod private_funds_policy {
         pub decoded_call: Option<DecodedEvmCall>,
         pub safe_hashes: Option<SafeTxHashesCore>,
         pub safe_operation: Option<u8>,
+        pub requested_micro_usd: Option<u64>,
         pub plan_jcs_sha256: String,
         pub approval_binding: ApprovalBindingV3,
         pub required_acks: Vec<(String, String)>,
@@ -2077,46 +2252,83 @@ pub mod private_funds_policy {
         pub honest_execution_boundary: String,
     }
 
-    pub fn build_clear_sign_plan(
-        req: &PrivateClearSignRequest,
-        live_policy: &PolicySnapshot,
-        service_generation: u64,
-    ) -> Result<PrivateClearSignPlan, ServiceError> {
+    const fn is_known_mainnet_chain(chain_id: u64) -> bool {
+        matches!(
+            chain_id,
+            1 | 10 | 56 | 100 | 137 | 250 | 324 | 8453 | 42161 | 43114 | 59144
+        )
+    }
+
+    fn validate_rail_chain_policy(req: &PrivateClearSignRequest) -> Result<(), ServiceError> {
         let spec = req.rail.spec();
         if spec.mainnet_compile_locked {
-            if req.is_mainnet || matches!(req.chain_id, 1 | 10 | 137 | 8453 | 42161) {
+            if req.is_mainnet || is_known_mainnet_chain(req.chain_id) {
                 return Err(ServiceError::ExecutionBlocked(format!(
                     "{} is compile-locked off mainnet (Chain {} blocked).",
                     spec.title, req.chain_id
                 )));
             }
-            if req.rail == PrivateFundsRailId::PqaiEthereum && req.chain_id == SEPOLIA_CHAIN_ID {
-                return Err(ServiceError::ExecutionBlocked(
-                    "PQAI Ethereum devnet frames are blocked on Sepolia (11155111).".into(),
-                ));
-            }
-            if matches!(
-                req.rail,
+            match req.rail {
+                PrivateFundsRailId::PqaiEthereum if req.chain_id != HEGOTA_DEVNET_CHAIN_ID => {
+                    return Err(ServiceError::ExecutionBlocked(format!(
+                        "PQAI Ethereum is locked to hegota-devnet-0 (Chain {HEGOTA_DEVNET_CHAIN_ID})."
+                    )));
+                }
                 PrivateFundsRailId::Seal | PrivateFundsRailId::Zama
-            ) && req.chain_id != SEPOLIA_CHAIN_ID
-            {
+                    if req.chain_id != SEPOLIA_CHAIN_ID =>
+                {
+                    return Err(ServiceError::ExecutionBlocked(format!(
+                        "{} is locked to Sepolia (Chain {SEPOLIA_CHAIN_ID}).",
+                        spec.title
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if req.rail == PrivateFundsRailId::Monerium {
+            if req.is_mainnet {
+                if !req.production_opted_in {
+                    return Err(ServiceError::ExecutionBlocked(
+                        "Monerium Production requires explicit opt-in before live EUR orders."
+                            .into(),
+                    ));
+                }
+                if !matches!(req.chain_id, 1 | 100 | 137 | 8453) {
+                    return Err(ServiceError::ExecutionBlocked(format!(
+                        "Unsupported Monerium Production chain ID {}.",
+                        req.chain_id
+                    )));
+                }
+            } else if !matches!(req.chain_id, 10_200 | 84_532 | 11_155_111 | 80_002) {
                 return Err(ServiceError::ExecutionBlocked(format!(
-                    "{} is locked to Sepolia (Chain {SEPOLIA_CHAIN_ID}).",
-                    spec.title
+                    "Monerium Sandbox must target a testnet chain (Chain {} rejected).",
+                    req.chain_id
                 )));
             }
         }
-        if req.rail == PrivateFundsRailId::Monerium && req.is_mainnet && !req.production_opted_in {
-            return Err(ServiceError::ExecutionBlocked(
-                "Monerium Production requires explicit opt-in before live EUR orders.".into(),
-            ));
-        }
+        Ok(())
+    }
+
+    pub fn build_clear_sign_plan(
+        req: &PrivateClearSignRequest,
+        live_policy: &PolicySnapshot,
+        service_generation: u64,
+    ) -> Result<PrivateClearSignPlan, ServiceError> {
+        validate_rail_chain_policy(req)?;
         let data_bytes = parse_hex_bytes_strict(&req.calldata_hex)
             .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
         let value_wei = U256::from_canonical_dec_str(req.value_wei_dec.trim())?;
-        let decoded_call = parse_eip55_or_hex_address(&req.target_address)
-            .ok()
-            .and_then(|_| {
+        let must_decode_evm =
+            req.rail.is_evm_rail() || req.safe_tx.is_some() || !data_bytes.is_empty();
+        let decoded_call = if must_decode_evm {
+            let target_bytes = parse_eip55_or_hex_address(&req.target_address)
+                .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
+            if target_bytes == [0u8; 20] {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Zero target EVM address is blocked.".into(),
+                ));
+            }
+            Some(
                 decode_evm_calldata_local(
                     req.chain_id,
                     &req.target_address,
@@ -2125,11 +2337,32 @@ pub mod private_funds_policy {
                     req.token_symbol.as_deref(),
                     req.token_decimals,
                 )
-                .ok()
-            });
+                .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         let safe_operation = req.safe_tx.as_ref().map(|s| s.operation);
         let safe_hashes = match req.safe_tx.as_ref() {
             Some(stx) => {
+                if stx.chain_id != req.chain_id {
+                    return Err(ServiceError::ExecutionBlocked(
+                        "Safe transaction chain ID does not match outer clear-sign request.".into(),
+                    ));
+                }
+                let outer_to = parse_eip55_or_hex_address(&req.target_address)
+                    .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
+                let safe_to = parse_eip55_or_hex_address(&stx.to)
+                    .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
+                let safe_val = U256::from_canonical_dec_str(stx.value_wei.trim())?;
+                let safe_data = parse_hex_bytes_strict(&stx.data_hex)
+                    .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
+                if outer_to != safe_to || safe_val != value_wei || safe_data != data_bytes {
+                    return Err(ServiceError::ExecutionBlocked(
+                        "Safe transaction payload mismatches displayed target, value, or calldata."
+                            .into(),
+                    ));
+                }
                 let hashes = compute_safe_tx_hashes_pure(stx)
                     .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
                 if stx.operation == 1 && !hashes.pinned_multisend_call_only {
@@ -2150,6 +2383,10 @@ pub mod private_funds_policy {
             "valueWei": value_wei.to_dec_string(),
             "calldata": req.calldata_hex,
             "amount": req.amount_display,
+            "safeAddress": req.safe_tx.as_ref().map(|s| s.safe_address.as_str()),
+            "safeOperation": safe_operation,
+            "safeNonce": req.safe_tx.as_ref().map(|s| s.nonce),
+            "safeTxHash": safe_hashes.as_ref().map(|h| h.safe_tx_hash_hex.as_str()),
             "revision": req.revision,
             "policyEpoch": live_policy.policy_epoch,
         }))?;
@@ -2161,7 +2398,7 @@ pub mod private_funds_policy {
             stage: ApprovalStage::from_op_id(&req.operation_kind),
             destination: format!("eip155:{}:{}", req.chain_id, req.target_address),
             artifact_or_args_sha256: plan_jcs_sha256.clone(),
-            max_cost_micro_usd: 100_000_000,
+            max_cost_micro_usd: req.requested_micro_usd.unwrap_or(100_000_000),
             currency: "USD".into(),
             expires_at_rfc3339: (now + Duration::minutes(5)).to_rfc3339(),
             policy_epoch: live_policy.policy_epoch,
@@ -2200,6 +2437,7 @@ pub mod private_funds_policy {
         }
         Ok(PrivateClearSignPlan {
             rail: req.rail,
+            operation_kind: req.operation_kind.clone(),
             revision: req.revision,
             service_generation,
             policy_epoch: live_policy.policy_epoch,
@@ -2219,6 +2457,7 @@ pub mod private_funds_policy {
             decoded_call,
             safe_hashes,
             safe_operation,
+            requested_micro_usd: req.requested_micro_usd,
             plan_jcs_sha256,
             approval_binding: binding,
             required_acks,
