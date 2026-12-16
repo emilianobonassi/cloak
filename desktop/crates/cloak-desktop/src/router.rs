@@ -360,7 +360,7 @@ impl WorkspaceWindow {
                     Some(id) => format!("{slug}/{id}"),
                     None => slug.to_owned(),
                 };
-                self.record_consumed_deep_link_summary(CloakSphere::Work, &summary_sub, cx);
+                self.record_deep_link_summary(CloakSphere::Work, &summary_sub, cx);
                 if let Some(id) = item_id.as_deref() {
                     let notice = format!("Opened Local Work ({slug}) item {id}.");
                     self.session.update(cx, |s, cx| {
@@ -717,7 +717,9 @@ fn extract_safe_query_item_id(raw_url: &str) -> Option<String> {
     let before_frag = raw_url.split('#').next().unwrap_or(raw_url);
     let (_, query) = before_frag.split_once('?')?;
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if matches!(k.trim().to_ascii_lowercase().as_str(), "task" | "item") {
             let clean: String = v
                 .trim()

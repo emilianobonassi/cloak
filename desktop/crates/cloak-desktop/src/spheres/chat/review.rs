@@ -47,12 +47,18 @@ pub(crate) fn render_review_card(
         .edits
         .iter()
         .any(|e| e.status == StagedFileStatus::ConflictStale);
-    let has_pending = patch
+    let has_any_pending = patch
+        .edits
+        .iter()
+        .any(|e| e.status == StagedFileStatus::Pending);
+    let has_selected_pending = patch
         .edits
         .iter()
         .any(|e| e.status == StagedFileStatus::Pending && e.selected);
-    let can_apply =
-        has_pending && !has_conflict && selected_count > 0 && patch.approval_binding.is_some();
+    let can_apply = has_selected_pending
+        && !has_conflict
+        && selected_count > 0
+        && patch.approval_binding.is_some();
     let can_undo = !patch.undo_records.is_empty();
     let is_sample = grant.is_some_and(|g| g.disposable_sample);
 
@@ -79,7 +85,7 @@ pub(crate) fn render_review_card(
                     .into(),
             ),
         ),
-        _ if can_undo && has_pending => (
+        _ if can_undo && has_any_pending => (
             NoticeTone::InfoBlue,
             "Partial save active — review remaining changes",
             Some(format!(
@@ -548,7 +554,9 @@ pub(crate) fn render_review_card(
                     )
                 })
                 .when(
-                    has_conflict || matches!(thread.run_state, AgentRunState::NeedsReview { .. }),
+                    has_conflict
+                        || matches!(thread.run_state, AgentRunState::NeedsReview { .. })
+                        || (has_any_pending && patch.approval_binding.is_none()),
                     |el| {
                         let svc = service.clone();
                         let par = parent.clone();
@@ -564,7 +572,7 @@ pub(crate) fn render_review_card(
                         )
                     },
                 )
-                .when(is_sample && has_pending && !has_conflict, |el| {
+                .when(is_sample && has_any_pending && !has_conflict, |el| {
                     let svc = service.clone();
                     let par = parent.clone();
                     let ui_c = ui.clone();

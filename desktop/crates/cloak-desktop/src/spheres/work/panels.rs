@@ -2,7 +2,7 @@
 //! wired directly to `cloak_core` registries, posture checks, and side-effect-free disk reads.
 
 use super::schema::{PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS, WorkTabId};
-use super::state::{AntseedOfferSort, AntseedSubTab, WorkWorkbenchView};
+use super::state::{AntseedOfferSort, AntseedSubTab, TaskDetailIntent, WorkWorkbenchView};
 use crate::state::AppSession;
 use cloak_core::antseed_mcp::{ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS};
 use cloak_core::arkhai::{
@@ -672,8 +672,13 @@ impl WorkWorkbenchView {
                     format!("tm-hl-select-{ix}"),
                     "Inspect",
                     Btn::Ghost,
-                    cx.listener(move |this, _, _, cx| {
-                        this.select_highlighted_task(hl_sel.clone(), cx);
+                    cx.listener(move |this, _, window, cx| {
+                        this.open_taskmarket_row(
+                            hl_sel.clone(),
+                            TaskDetailIntent::Inspect,
+                            window,
+                            cx,
+                        );
                     }),
                 ))
                 .when(!hl.flagged_untrusted, |el| {
@@ -682,8 +687,12 @@ impl WorkWorkbenchView {
                         "Isolated Chat",
                         Btn::Primary,
                         cx.listener(move |this, _, window, cx| {
-                            this.select_highlighted_task(hl_chat.clone(), cx);
-                            this.launch_isolated_taskmarket_draft(&hl_chat, window, cx);
+                            this.open_taskmarket_row(
+                                hl_chat.clone(),
+                                TaskDetailIntent::IsolatedChat,
+                                window,
+                                cx,
+                            );
                         }),
                     ))
                 });
@@ -734,6 +743,33 @@ impl WorkWorkbenchView {
             ))
             .when_some(self.highlighted_partial_error.clone(), |el, warn| {
                 el.child(notice_banner(NoticeTone::SecurityOrange, warn, None, cx))
+            })
+            .when_some(self.pending_detail_retry.clone(), |el, retry| {
+                el.child(
+                    h_flex()
+                        .id("tm-detail-retry-banner")
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .child(
+                            div().flex_1().min_w_0().child(notice_banner(
+                                NoticeTone::SecurityOrange,
+                                format!("Full brief unavailable for {}", retry.row.id),
+                                Some(retry.error.into()),
+                                cx,
+                            )),
+                        )
+                        .child(act_btn(
+                            "tm-detail-retry-btn",
+                            "Retry",
+                            Btn::Primary,
+                            cx.listener(|this, _, window, cx| {
+                                this.retry_pending_taskmarket_detail(window, cx);
+                            }),
+                        )),
+                )
             })
             .child(grouped_rows("taskmarket-workflow-group", rows, cx))
     }

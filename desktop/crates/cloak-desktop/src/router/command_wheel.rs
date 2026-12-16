@@ -413,6 +413,19 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Returns true strictly for explicit global overlay chords (`⌥⇧Space` Command Wheel,
+    /// `⌘⇧Space` / `Ctrl+Shift+Space` / `⌥Space` Quick Bar) so capture-phase handling never
+    /// intercepts normal typing in focused text inputs.
+    pub(crate) fn is_explicit_shell_overlay_chord(keystroke: &Keystroke) -> bool {
+        let key = keystroke.key.to_ascii_lowercase();
+        let mods = keystroke.modifiers;
+        let is_space = key == "space" || key == " ";
+        is_space
+            && ((mods.alt && mods.shift && !mods.platform && !mods.control)
+                || ((mods.platform || mods.control) && mods.shift && !mods.alt)
+                || (mods.alt && !mods.shift && !mods.platform && !mods.control))
+    }
+
     /// Handles global shell overlay chords (`⌥⇧Space` / `Alt+Shift+Space` Command Wheel,
     /// `⌘⇧Space` / `Ctrl+Shift+Space` and `⌥Space` / `Alt+Space` Quick Bar) plus all overlay keys
     /// when an overlay is open.
