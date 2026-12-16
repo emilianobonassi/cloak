@@ -388,6 +388,8 @@ pub struct CheckReport {
     pub outcome: CheckOutcome,
     #[serde(default)]
     pub sources_changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fingerprints: Vec<(String, String)>,
     pub completed_at: String,
 }
 
@@ -461,6 +463,12 @@ impl CheckReport {
             CheckOutcome::Unavailable(reason) => {
                 text.push_str(reason);
                 text.push('\n');
+            }
+        }
+        if !self.fingerprints.is_empty() {
+            text.push_str("\nSelected files · SHA-256\n");
+            for (name, digest) in &self.fingerprints {
+                text.push_str(&format!("{name}\n{digest}\n"));
             }
         }
         text.push_str(&format!(
@@ -549,6 +557,54 @@ impl CheckPlan {
         }
     }
 
+    pub fn validate(&self) -> Result<(), String> {
+        let proposed_names: Vec<&str> = self
+            .changes
+            .iter()
+            .filter(|c| c.after.is_some())
+            .map(|c| c.destination.as_deref().unwrap_or(c.path.as_str()))
+            .collect();
+        if proposed_names.is_empty() {
+            return Err("Select at least one file to copy into the isolated guest.".into());
+        }
+        if self.recipe.uses_node() && !proposed_names.iter().any(|p| is_javascript(p)) {
+            return Err(
+                "Select a JavaScript file (.js, .mjs, .cjs) to run this JavaScript check.".into(),
+            );
+        }
+        if self.recipe == CheckRecipe::Notebook
+            && !proposed_names
+                .iter()
+                .any(|p| Path::new(p).file_name().is_some_and(|n| n == "notebook.py"))
+        {
+            return Err("Select a notebook.py file to run the isolated notebook check.".into());
+        }
+        if self.proposed_argv.len() < 2 {
+            return Err("Selected files do not match this check recipe.".into());
+        }
+        Ok(())
+    }
+
+    pub fn fingerprints(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for change in &self.changes {
+            if let Some(old) = &change.before {
+                out.push((
+                    format!("Original · {}", change.path),
+                    sha256_hex(old.text.as_bytes()),
+                ));
+            }
+            if let Some(new) = &change.after {
+                let target = change.destination.as_deref().unwrap_or(&change.path);
+                out.push((
+                    format!("Proposed · {target}"),
+                    sha256_hex(new.text.as_bytes()),
+                ));
+            }
+        }
+        out
+    }
+
     pub fn unavailable_report(&self, reason: String) -> CheckReport {
         CheckReport {
             binding: self.binding.clone(),
@@ -558,6 +614,7 @@ impl CheckPlan {
             proposed_argv: self.proposed_argv.clone(),
             outcome: CheckOutcome::Unavailable(reason),
             sources_changed: false,
+            fingerprints: self.fingerprints(),
             completed_at: Utc::now().to_rfc3339(),
         }
     }
@@ -578,13 +635,20 @@ impl CheckPlan {
             proposed_argv: self.proposed_argv.clone(),
             outcome: CheckOutcome::Stopped,
             sources_changed: false,
+            fingerprints: self.fingerprints(),
             completed_at: Utc::now().to_rfc3339(),
         };
 
         let outcome = self
             .run_stages(&mut report, &cancel_flag, &cancel_rx, &on_step)
             .await
-            .unwrap_or_else(CheckOutcome::Unavailable);
+            .unwrap_or_else(|err| {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    CheckOutcome::Stopped
+                } else {
+                    CheckOutcome::Unavailable(err)
+                }
+            });
         report.outcome = outcome;
         report.completed_at = Utc::now().to_rfc3339();
 
@@ -612,6 +676,13 @@ impl CheckPlan {
         cancel_rx: &smol::channel::Receiver<()>,
         on_step: &Arc<dyn Fn(String) + Send + Sync>,
     ) -> Result<CheckOutcome, String> {
+        if cancel_flag.load(Ordering::Relaxed) || !cancel_rx.is_empty() {
+            return Ok(CheckOutcome::Stopped);
+        }
+        self.validate()?;
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err(PLATFORM_UNSUPPORTED_MSG.to_owned());
+        }
         on_step("Verifying files and pinned Linux guest image".into());
         let helper =
             locate_helper_binary("cloak-check-host").ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
@@ -636,7 +707,12 @@ impl CheckPlan {
                 return Ok(CheckOutcome::Stopped);
             }
             on_step("Starting isolated Linux for original files".into());
-            let job = GuestJob::from_changes(&self.changes, true, self.original_argv.clone())?;
+            let job = GuestJob::from_changes_for_recipe(
+                self.recipe,
+                &self.changes,
+                true,
+                self.original_argv.clone(),
+            )?;
             let Some(baseline) = image
                 .execute(
                     job,
@@ -656,7 +732,12 @@ impl CheckPlan {
             return Ok(CheckOutcome::Stopped);
         }
         on_step("Starting isolated Linux for proposed files".into());
-        let job = GuestJob::from_changes(&self.changes, false, self.proposed_argv.clone())?;
+        let job = GuestJob::from_changes_for_recipe(
+            self.recipe,
+            &self.changes,
+            false,
+            self.proposed_argv.clone(),
+        )?;
         match image
             .execute(
                 job,
@@ -720,7 +801,16 @@ impl GuestJob {
         before: bool,
         argv: Vec<String>,
     ) -> Result<Self, String> {
-        let files: Vec<GuestJobFile> = changes
+        Self::from_changes_for_recipe(CheckRecipe::Words, changes, before, argv)
+    }
+
+    pub fn from_changes_for_recipe(
+        recipe: CheckRecipe,
+        changes: &[FileChange],
+        before: bool,
+        argv: Vec<String>,
+    ) -> Result<Self, String> {
+        let mut files: Vec<GuestJobFile> = changes
             .iter()
             .filter_map(|change| {
                 let (name, content) = if before {
@@ -740,6 +830,17 @@ impl GuestJob {
             .collect();
         if files.is_empty() {
             return Err("Select at least one file to copy into the isolated guest.".into());
+        }
+        if recipe == CheckRecipe::Notebook && !files.iter().any(|f| f.path == "session.py") {
+            let session_py = include_str!("../../../../../helpers/macos-check-host/session.py");
+            files.insert(
+                0,
+                GuestJobFile {
+                    path: "session.py".to_owned(),
+                    hash: sha256_hex(session_py.as_bytes()),
+                    text: session_py.to_owned(),
+                },
+            );
         }
         let snapshot_bytes =
             serde_json::to_vec(&files).map_err(|e| format!("Could not hash snapshot: {e}"))?;
@@ -946,6 +1047,9 @@ impl PreparedGuestImage {
         cancel_rx: &smol::channel::Receiver<()>,
         on_step: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Option<CheckReceipt>, String> {
+        if !cancel_rx.is_empty() {
+            return Ok(None);
+        }
         let mut command = Command::new(helper_path);
         command
             .current_dir(self.folder.path())

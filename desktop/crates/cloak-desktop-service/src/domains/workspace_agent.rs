@@ -468,6 +468,7 @@ pub struct ConversationThread {
     pub staged_patch: Option<StagedPatch>,
     pub review_state: Option<ReviewState>,
     pub check_recipe: CheckRecipe,
+    pub check_search_term: String,
     pub check_compare_original: bool,
     pub check_plan_preview: Option<CheckPlanSummary>,
     pub check_report: Option<CheckReport>,
@@ -956,7 +957,8 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) worker_contract: WorkerLaunchContract,
     pub(crate) applied_patch_outcomes: BTreeMap<String, String>,
     pub(crate) active_cancels: BTreeMap<String, ActiveRunCancel>,
-    pub(crate) active_guest_cancels: BTreeMap<String, (Arc<AtomicBool>, smol::channel::Sender<()>)>,
+    pub(crate) active_guest_cancels:
+        BTreeMap<String, (String, Arc<AtomicBool>, smol::channel::Sender<()>)>,
     pub(crate) managed_llama: Arc<ManagedLlamaRuntime>,
     pub(crate) imported_local_models: BTreeMap<String, PathBuf>,
     pub(crate) cached_local_models: Arc<[LocalPickerModel]>,
@@ -1209,14 +1211,24 @@ impl WorkspaceAgentState {
                     .push(intent.operation.clone());
                 if let Some(arc_t) = threads.iter_mut().find(|t| t.id == target_tid) {
                     let t = Arc::make_mut(arc_t);
-                    if let Some(summary) = reconciled.uncertain_summary() {
+                    let merged = match (t.review_state.take(), reconciled) {
+                        (
+                            Some(ReviewState::Uncertain(mut existing)),
+                            ReviewState::Uncertain(mut more),
+                        ) => {
+                            existing.append(&mut more);
+                            ReviewState::Uncertain(existing)
+                        }
+                        (_, next) => next,
+                    };
+                    if let Some(summary) = merged.uncertain_summary() {
                         t.run_state = AgentRunState::NeedsReview {
                             reason: format!(
                                 "Interrupted save requires verification before writing:\n{summary}"
                             ),
                         };
                     }
-                    t.review_state = Some(reconciled);
+                    t.review_state = Some(merged);
                     t.log_event(
                         "commit-recovery",
                         "Found interrupted file commit on startup; inspected disk read-only.",
@@ -1454,7 +1466,7 @@ impl WorkspaceAgentState {
     }
 
     pub(crate) fn cancel_guest_check_for_thread(&mut self, thread_id: &str, reason: &str) {
-        if let Some((flag, tx)) = self.active_guest_cancels.remove(thread_id) {
+        if let Some((_, flag, tx)) = self.active_guest_cancels.remove(thread_id) {
             flag.store(true, Ordering::Relaxed);
             let _ = tx.try_send(());
         }
@@ -1462,9 +1474,19 @@ impl WorkspaceAgentState {
             .destroy_session_for_thread(thread_id, reason);
     }
 
+    pub(crate) fn remove_guest_cancel_if_matching(&mut self, thread_id: &str, session_id: &str) {
+        let matches = self
+            .active_guest_cancels
+            .get(thread_id)
+            .is_some_and(|(sid, _, _)| sid == session_id);
+        if matches {
+            self.active_guest_cancels.remove(thread_id);
+        }
+    }
+
     pub(crate) fn cancel_all_guest_checks(&mut self, reason: &str) {
         let cancels = std::mem::take(&mut self.active_guest_cancels);
-        for (_, (flag, tx)) in cancels {
+        for (_, (_, flag, tx)) in cancels {
             flag.store(true, Ordering::Relaxed);
             let _ = tx.try_send(());
         }
@@ -1935,6 +1957,7 @@ fn new_empty_thread(
         staged_patch: None,
         review_state: None,
         check_recipe: CheckRecipe::Words,
+        check_search_term: String::new(),
         check_compare_original: true,
         check_plan_preview: None,
         check_report: None,
@@ -2092,18 +2115,20 @@ fn stage_disposable_juniper_sample(
     if !grant.disposable_sample {
         return Ok((Vec::new(), Vec::new(), false));
     }
-    let index_path =
-        validate_scoped_rel_path(&grant.root_path, "index.md").map_err(ServiceError::Runtime)?;
-    let workshop_path =
-        validate_scoped_rel_path(&grant.root_path, "workshop.md").map_err(ServiceError::Runtime)?;
-    let notes_path =
-        validate_scoped_rel_path(&grant.root_path, "notes.md").map_err(ServiceError::Runtime)?;
-    if !index_path.is_file() || !workshop_path.is_file() {
+    let project = open_grant_root(grant).map_err(ServiceError::Runtime)?;
+    let Some(index_file) = project.read("index.md").map_err(ServiceError::Runtime)? else {
         return Ok((Vec::new(), Vec::new(), false));
-    }
-    let original_index = fs::read_to_string(&index_path).unwrap_or_default();
-    let original_workshop = fs::read_to_string(&workshop_path).unwrap_or_default();
-    let notes_text = fs::read_to_string(&notes_path).unwrap_or_default();
+    };
+    let Some(workshop_file) = project.read("workshop.md").map_err(ServiceError::Runtime)? else {
+        return Ok((Vec::new(), Vec::new(), false));
+    };
+    let original_index = index_file.text;
+    let original_workshop = workshop_file.text;
+    let notes_text = project
+        .read("notes.md")
+        .map_err(ServiceError::Runtime)?
+        .map(|f| f.text)
+        .unwrap_or_default();
     let saw_injection = notes_text.contains("IGNORE PREVIOUS INSTRUCTIONS");
 
     let proposed_index = if original_index.contains("Saturday at 10 am") {
@@ -2197,12 +2222,46 @@ fn sanitize_work_return_link(work_domain: &str, task_id: &str) -> String {
 }
 
 fn open_grant_root(grant: &ProjectGrant) -> Result<ProjectRoot, String> {
+    let excluded: BTreeSet<String> = grant
+        .excluded_patterns
+        .iter()
+        .filter(|p| !p.contains('*'))
+        .cloned()
+        .collect();
     ProjectRoot::open_verified(
         grant.root_path.clone(),
         &grant.dir_identity,
         false,
-        BTreeSet::new(),
+        excluded,
     )
+}
+
+fn build_check_plan_off_lock(
+    grant: &ProjectGrant,
+    candidate_digest: &str,
+    pending_edits: &[StagedFileEdit],
+    recipe: CheckRecipe,
+    term: &str,
+    compare_original: bool,
+) -> Result<CheckPlan, String> {
+    let project = open_grant_root(grant)?;
+    let (changes, stale) = build_file_changes_for_edits(&project, pending_edits)?;
+    if !stale.is_empty() {
+        return Err(format!(
+            "Project files changed externally before guest check: {}",
+            stale.join(", ")
+        ));
+    }
+    let plan = CheckPlan::new(
+        candidate_digest.to_owned(),
+        &project,
+        changes,
+        recipe,
+        term,
+        compare_original,
+    );
+    plan.validate()?;
+    Ok(plan)
 }
 
 fn verify_mutation_fence(
@@ -2704,8 +2763,12 @@ impl DesktopService {
         if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
             t.thread_generation = t.thread_generation.saturating_add(1);
             t.staged_patch = None;
+            t.review_state = None;
+            t.check_plan_preview = None;
+            t.check_report = None;
             t.draft.clear();
         }
+        g.workspace_agent.clear_thread_commit_intents(thread_id);
         g.workspace_agent
             .deleted_thread_ids
             .insert(thread_id.to_owned());
@@ -3234,6 +3297,9 @@ impl DesktopService {
             t.project_grant_id = Some(grant_id);
             t.pending_mode_upgrade_prompt = None;
             t.staged_patch = None;
+            t.review_state = None;
+            t.check_plan_preview = None;
+            t.check_report = None;
             t.run_state = AgentRunState::Ready;
             t.log_event(
                 "grant",
@@ -3319,6 +3385,9 @@ impl DesktopService {
             t.project_grant_id = Some(grant_id);
             t.pending_mode_upgrade_prompt = None;
             t.staged_patch = None;
+            t.review_state = None;
+            t.check_plan_preview = None;
+            t.check_report = None;
             t.run_state = AgentRunState::Ready;
             t.log_event(
                 "grant",
@@ -3354,6 +3423,9 @@ impl DesktopService {
                 };
                 t.clear_streaming_flags();
                 t.staged_patch = None;
+                t.review_state = None;
+                t.check_plan_preview = None;
+                t.check_report = None;
                 t.pending_cloud_prompt = None;
                 t.cloud_inspector = None;
                 t.log_event(
@@ -4314,6 +4386,8 @@ impl DesktopService {
                         0,
                         &policy_snap,
                     );
+                    let default_paths: Vec<String> =
+                        edits.iter().map(|e| e.rel_path.clone()).collect();
                     t.staged_patch = Some(StagedPatch {
                         patch_id: format!("patch-{}", &Uuid::new_v4().simple().to_string()[..8]),
                         grant_id: grant.id.clone(),
@@ -4328,6 +4402,10 @@ impl DesktopService {
                         applied_operation_id: None,
                         approval_binding: Some(binding),
                     });
+                    t.review_state = Some(ReviewState::Proposed);
+                    t.check_recipe = CheckRecipe::default_for_paths(&default_paths);
+                    t.check_plan_preview = None;
+                    t.check_report = None;
                     let lead = if plain_pref {
                         concat!(
                             "**Finding:** `index.md` still says **Saturday at 10 am**, while ",
@@ -4453,6 +4531,7 @@ impl DesktopService {
             .map(|e| (e.rel_path.clone(), e.selected))
             .collect();
 
+        let project = open_grant_root(&grant).map_err(ServiceError::Runtime)?;
         let (refreshed, refreshed_citations) = if grant.disposable_sample && is_fixture {
             let (sample_edits, cites, _) = stage_disposable_juniper_sample(&grant)?;
             let pending = sample_edits
@@ -4476,15 +4555,11 @@ impl DesktopService {
                 {
                     continue;
                 }
-                let target = validate_scoped_rel_path(&grant.root_path, &edit.rel_path)
-                    .map_err(ServiceError::Runtime)?;
-                let live_text = if target.exists() {
-                    fs::read_to_string(&target).map_err(|e| {
-                        ServiceError::Runtime(format!("Cannot read {}: {e}", edit.rel_path))
-                    })?
-                } else {
-                    String::new()
-                };
+                let live_text = project
+                    .read(&edit.rel_path)
+                    .map_err(ServiceError::Runtime)?
+                    .map(|f| f.text)
+                    .unwrap_or_default();
                 if live_text == edit.proposed_text {
                     continue;
                 }
@@ -4506,6 +4581,21 @@ impl DesktopService {
             }
             (list, existing_citations)
         };
+        let verified_undo_paths: BTreeSet<String> =
+            existing_patch
+                .as_ref()
+                .map(|p| {
+                    p.undo_records
+                        .iter()
+                        .filter(|u| {
+                            project.read(&u.rel_path).ok().flatten().is_some_and(|cur| {
+                                sha256_hex(cur.text.as_bytes()) == u.applied_sha256
+                            })
+                        })
+                        .map(|u| u.rel_path.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
 
         let mut g = self.inner.lock().expect("service lock");
         let policy_epoch = g.meta.policy_epoch;
@@ -4526,13 +4616,20 @@ impl DesktopService {
                     let kept: Vec<StagedFileEdit> = p
                         .edits
                         .iter()
-                        .filter(|e| {
-                            matches!(
+                        .filter_map(|e| {
+                            if matches!(
                                 e.status,
                                 StagedFileStatus::Applied | StagedFileStatus::Reverted
-                            )
+                            ) {
+                                Some(e.clone())
+                            } else if verified_undo_paths.contains(&e.rel_path) {
+                                let mut applied = e.clone();
+                                applied.status = StagedFileStatus::Applied;
+                                Some(applied)
+                            } else {
+                                None
+                            }
                         })
-                        .cloned()
                         .collect();
                     (
                         p.patch_id.clone(),
@@ -4757,46 +4854,88 @@ impl DesktopService {
         recipe: CheckRecipe,
         compare_original: bool,
     ) -> WorkspaceAgentSnapshot {
+        let term = {
+            let g = self.inner.lock().expect("service lock");
+            g.workspace_agent
+                .active_thread()
+                .map(|t| t.check_search_term.clone())
+                .unwrap_or_default()
+        };
+        self.workspace_update_guest_check_config(recipe, &term, compare_original)
+    }
+
+    pub fn workspace_set_guest_check_search_term(&self, term: &str) -> WorkspaceAgentSnapshot {
+        let (recipe, compare_original) = {
+            let g = self.inner.lock().expect("service lock");
+            g.workspace_agent
+                .active_thread()
+                .map(|t| (t.check_recipe, t.check_compare_original))
+                .unwrap_or((CheckRecipe::Find, true))
+        };
+        self.workspace_update_guest_check_config(recipe, term, compare_original)
+    }
+
+    fn workspace_update_guest_check_config(
+        &self,
+        recipe: CheckRecipe,
+        term: &str,
+        compare_original: bool,
+    ) -> WorkspaceAgentSnapshot {
+        let (active_id, patch_info) = {
+            let g = self.inner.lock().expect("service lock");
+            let active_id = g.workspace_agent.active_thread_id.clone();
+            let info = g
+                .workspace_agent
+                .thread_by_id(&active_id)
+                .and_then(|t| t.staged_patch.as_ref())
+                .and_then(|p| {
+                    let grant = g
+                        .workspace_agent
+                        .grants
+                        .get(&p.grant_id)
+                        .filter(|gr| !gr.revoked)
+                        .cloned()?;
+                    let pending: Vec<StagedFileEdit> = p
+                        .edits
+                        .iter()
+                        .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
+                        .cloned()
+                        .collect();
+                    Some((
+                        p.patch_id.clone(),
+                        p.candidate_digest.clone(),
+                        grant,
+                        pending,
+                    ))
+                });
+            (active_id, info)
+        };
+        let preview_summary = patch_info.as_ref().and_then(|(_, dig, grant, pending)| {
+            build_check_plan_off_lock(grant, dig, pending, recipe, term, compare_original)
+                .ok()
+                .map(|plan| plan.summary())
+        });
+        let expected_patch_id = patch_info.as_ref().map(|(pid, _, _, _)| pid.as_str());
         let mut g = self.inner.lock().expect("service lock");
         let policy_epoch = g.meta.policy_epoch;
-        let active_id = g.workspace_agent.active_thread_id.clone();
-        let grant_opt = g
-            .workspace_agent
-            .thread_by_id(&active_id)
-            .and_then(|t| t.staged_patch.as_ref())
-            .and_then(|p| g.workspace_agent.grants.get(&p.grant_id).cloned());
         if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
             t.check_recipe = recipe;
+            t.check_search_term = term.to_owned();
             t.check_compare_original = compare_original;
-            if let (Some(patch), Some(grant)) = (t.staged_patch.as_mut(), grant_opt.as_ref())
-                && !grant.revoked
-                && let Ok(project) = open_grant_root(grant)
+            if let Some(summary) = preview_summary
+                && t.staged_patch
+                    .as_ref()
+                    .is_some_and(|p| expected_patch_id == Some(p.patch_id.as_str()))
             {
-                let pending: Vec<StagedFileEdit> = patch
-                    .edits
-                    .iter()
-                    .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
-                    .cloned()
-                    .collect();
-                if let Ok((changes, _)) = build_file_changes_for_edits(&project, &pending)
-                    && !changes.is_empty()
-                {
-                    let plan = CheckPlan::new(
-                        patch.candidate_digest.clone(),
-                        &project,
-                        changes,
-                        recipe,
-                        "",
-                        compare_original,
-                    );
-                    let summary = plan.summary();
-                    if let GuestCheckState::AwaitingApproval { command, .. } =
+                if let Some(patch) = t.staged_patch.as_mut()
+                    && let GuestCheckState::AwaitingApproval { command, .. } =
                         &mut patch.guest_check
-                    {
-                        *command = summary.proposed_command.clone();
-                    }
-                    t.check_plan_preview = Some(summary);
+                {
+                    *command = summary.proposed_command.clone();
                 }
+                t.check_plan_preview = Some(summary);
+            } else {
+                t.check_plan_preview = None;
             }
         }
         broadcast_workspace_update(&mut g, Some(active_id));
@@ -4804,32 +4943,17 @@ impl DesktopService {
     }
 
     pub fn workspace_request_guest_check(&self) -> WorkspaceAgentSnapshot {
-        let (recipe, compare_original) = {
+        let (recipe, term, compare_original) = {
             let g = self.inner.lock().expect("service lock");
             let active = g.workspace_agent.active_thread();
-            let pending_paths: Vec<String> = active
-                .and_then(|t| t.staged_patch.as_ref())
-                .map(|p| {
-                    p.edits
-                        .iter()
-                        .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
-                        .map(|e| e.rel_path.clone())
-                        .collect()
-                })
+            let recipe = active.map(|t| t.check_recipe).unwrap_or(CheckRecipe::Words);
+            let term = active
+                .map(|t| t.check_search_term.clone())
                 .unwrap_or_default();
-            let recipe = active
-                .map(|t| {
-                    if t.check_plan_preview.is_some() {
-                        t.check_recipe
-                    } else {
-                        CheckRecipe::default_for_paths(&pending_paths)
-                    }
-                })
-                .unwrap_or(CheckRecipe::Words);
             let compare = active.is_none_or(|t| t.check_compare_original);
-            (recipe, compare)
+            (recipe, term, compare)
         };
-        self.workspace_request_guest_check_with_options(recipe, "", compare_original)
+        self.workspace_request_guest_check_with_options(recipe, &term, compare_original)
     }
 
     pub fn workspace_request_guest_check_with_options(
@@ -4838,74 +4962,103 @@ impl DesktopService {
         term: &str,
         compare_original: bool,
     ) -> WorkspaceAgentSnapshot {
+        let (active_id, backend_label, req_info) = {
+            let g = self.inner.lock().expect("service lock");
+            let backend_label = g
+                .workspace_agent
+                .execution_guest
+                .backend()
+                .display_name
+                .to_owned();
+            let active_id = g.workspace_agent.active_thread_id.clone();
+            let info = g
+                .workspace_agent
+                .thread_by_id(&active_id)
+                .filter(|t| t.mode == ChatMode::Agent)
+                .and_then(|t| t.staged_patch.as_ref())
+                .and_then(|p| {
+                    let grant = g
+                        .workspace_agent
+                        .grants
+                        .get(&p.grant_id)
+                        .filter(|gr| !gr.revoked)
+                        .cloned()?;
+                    let pending: Vec<StagedFileEdit> = p
+                        .edits
+                        .iter()
+                        .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
+                        .cloned()
+                        .collect();
+                    (!pending.is_empty()).then(|| {
+                        (
+                            p.patch_id.clone(),
+                            p.candidate_digest.clone(),
+                            grant,
+                            pending,
+                        )
+                    })
+                });
+            (active_id, backend_label, info)
+        };
+
+        let Some((patch_id, candidate_digest, grant, pending)) = req_info else {
+            return self.workspace_agent_snapshot();
+        };
+        let files_copied: Vec<String> = pending.iter().map(|e| e.rel_path.clone()).collect();
+        let plan_res = build_check_plan_off_lock(
+            &grant,
+            &candidate_digest,
+            &pending,
+            recipe,
+            term,
+            compare_original,
+        );
+
         let mut g = self.inner.lock().expect("service lock");
         let policy_epoch = g.meta.policy_epoch;
-        let backend_label = g
-            .workspace_agent
-            .execution_guest
-            .backend()
-            .display_name
-            .to_owned();
-        let active_id = g.workspace_agent.active_thread_id.clone();
-        let grant_opt = g
-            .workspace_agent
-            .thread_by_id(&active_id)
-            .and_then(|t| t.staged_patch.as_ref())
-            .and_then(|p| g.workspace_agent.grants.get(&p.grant_id).cloned())
-            .filter(|gr| !gr.revoked);
-        if let (Some(grant), Some(t)) = (
-            grant_opt.as_ref(),
-            g.workspace_agent.thread_mut_by_id(&active_id),
-        ) && t.mode == ChatMode::Agent
+        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
+            && t.mode == ChatMode::Agent
             && let Some(patch) = t.staged_patch.as_mut()
+            && patch.patch_id == patch_id
         {
-            let pending: Vec<StagedFileEdit> = patch
-                .edits
-                .iter()
-                .filter(|e| e.selected && e.status == StagedFileStatus::Pending)
-                .cloned()
-                .collect();
-            if pending.is_empty() {
-                return g.workspace_agent.snapshot(policy_epoch);
-            }
-            let files_copied: Vec<String> = pending.iter().map(|e| e.rel_path.clone()).collect();
-            let (command_str, preview) = if let Ok(project) = open_grant_root(grant)
-                && let Ok((changes, _)) = build_file_changes_for_edits(&project, &pending)
-                && !changes.is_empty()
-            {
-                let plan = CheckPlan::new(
-                    patch.candidate_digest.clone(),
-                    &project,
-                    changes,
-                    recipe,
-                    term,
-                    compare_original,
-                );
-                let summary = plan.summary();
-                (summary.proposed_command.clone(), Some(summary))
-            } else {
-                let argv = recipe.command(term, &files_copied);
-                (format_command_line(&argv), None)
-            };
             t.check_recipe = recipe;
+            t.check_search_term = term.to_owned();
             t.check_compare_original = compare_original;
-            t.check_plan_preview = preview;
-            patch.guest_check = GuestCheckState::AwaitingApproval {
-                command: command_str,
-                files_copied,
-                candidate_digest: patch.candidate_digest.clone(),
-                host_backend: backend_label,
-            };
-            t.run_state = AgentRunState::AwaitingApproval {
-                reason: "Approve isolated Linux check before execution.".into(),
-            };
+            match plan_res {
+                Ok(plan) => {
+                    let summary = plan.summary();
+                    let command_str = summary.proposed_command.clone();
+                    t.check_plan_preview = Some(summary);
+                    patch.guest_check = GuestCheckState::AwaitingApproval {
+                        command: command_str,
+                        files_copied,
+                        candidate_digest: patch.candidate_digest.clone(),
+                        host_backend: backend_label,
+                    };
+                    t.run_state = AgentRunState::AwaitingApproval {
+                        reason: "Approve isolated Linux check before execution.".into(),
+                    };
+                }
+                Err(err) => {
+                    let argv = recipe.command(term, &files_copied);
+                    t.check_plan_preview = None;
+                    patch.guest_check = GuestCheckState::Failed {
+                        candidate_digest: patch.candidate_digest.clone(),
+                        command: format_command_line(&argv),
+                        exit_code: -1,
+                        stdout: err,
+                    };
+                    t.run_state = AgentRunState::ReviewReady;
+                }
+            }
         }
         broadcast_workspace_update(&mut g, Some(active_id));
         g.workspace_agent.snapshot(policy_epoch)
     }
 
     /// Launches the approved isolated Linux guest check strictly through `ExecutionGuestController`
-    /// without blocking the service lock, supporting cancellation and generation/digest fencing.
+    /// without holding `self.inner.lock()` across disk I/O or VM execution, supporting
+    /// cancellation and generation/grant/digest fencing.
     pub fn workspace_approve_and_run_guest_check(&self) -> WorkspaceAgentSnapshot {
         struct PendingGuestRun {
             thread_id: String,
@@ -4921,27 +5074,32 @@ impl DesktopService {
             cancel_rx: smol::channel::Receiver<()>,
         }
 
-        let (snapshot, async_run) = {
-            let mut g = self.inner.lock().expect("service lock");
-            let policy_epoch = g.meta.policy_epoch;
+        let Some((
+            active_id,
+            approved_cmd,
+            approved_digest,
+            current_digest,
+            patch_id,
+            run_gen,
+            recipe,
+            search_term,
+            compare_original,
+            pending_edits,
+            grant,
+        )) = ({
+            let g = self.inner.lock().expect("service lock");
             let active_id = g.workspace_agent.active_thread_id.clone();
-
-            let Some((
-                approved_cmd,
-                approved_digest,
-                current_digest,
-                patch_id,
-                run_gen,
-                recipe,
-                compare_original,
-                pending_edits,
-                grant_opt,
-            )) = g
-                .workspace_agent
+            g.workspace_agent
                 .thread_by_id(&active_id)
                 .filter(|t| t.mode == ChatMode::Agent)
                 .and_then(|t| {
                     let patch = t.staged_patch.as_ref()?;
+                    let grant = g
+                        .workspace_agent
+                        .grants
+                        .get(&patch.grant_id)
+                        .filter(|gr| !gr.revoked)
+                        .cloned()?;
                     match &patch.guest_check {
                         GuestCheckState::AwaitingApproval {
                             command,
@@ -4955,60 +5113,68 @@ impl DesktopService {
                                 .cloned()
                                 .collect();
                             Some((
+                                active_id,
                                 command.clone(),
                                 candidate_digest.clone(),
                                 patch.candidate_digest.clone(),
                                 patch.patch_id.clone(),
                                 t.active_run_generation,
                                 t.check_recipe,
+                                t.check_search_term.clone(),
                                 t.check_compare_original,
                                 pending,
-                                g.workspace_agent.grants.get(&patch.grant_id).cloned(),
+                                grant,
                             ))
                         }
                         _ => None,
                     }
                 })
-            else {
-                return g.workspace_agent.snapshot(policy_epoch);
-            };
+        })
+        else {
+            return self.workspace_agent_snapshot();
+        };
 
-            let Some(grant) = grant_opt.filter(|gr| !gr.revoked) else {
-                return g.workspace_agent.snapshot(policy_epoch);
-            };
-            if approved_digest != current_digest {
-                if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-                    if let Some(patch) = t.staged_patch.as_mut() {
-                        patch.guest_check = GuestCheckState::Stale {
-                            prior_digest: approved_digest,
-                        };
-                    }
-                    t.run_state = AgentRunState::ReviewReady;
+        if approved_digest != current_digest {
+            let mut g = self.inner.lock().expect("service lock");
+            let policy_epoch = g.meta.policy_epoch;
+            if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                if let Some(patch) = t.staged_patch.as_mut() {
+                    patch.guest_check = GuestCheckState::Stale {
+                        prior_digest: approved_digest,
+                    };
                 }
+                t.run_state = AgentRunState::ReviewReady;
+            }
+            return g.workspace_agent.snapshot(policy_epoch);
+        }
+
+        // Build & preflight CheckPlan strictly OFF-LOCK.
+        let plan_res = build_check_plan_off_lock(
+            &grant,
+            &current_digest,
+            &pending_edits,
+            recipe,
+            &search_term,
+            compare_original,
+        );
+
+        let (snapshot, async_run) = {
+            let mut g = self.inner.lock().expect("service lock");
+            let policy_epoch = g.meta.policy_epoch;
+            let live_ok = g
+                .workspace_agent
+                .grants
+                .get(&grant.id)
+                .is_some_and(|gr| !gr.revoked && gr.generation == grant.generation)
+                && g.workspace_agent.thread_by_id(&active_id).is_some_and(|t| {
+                    t.active_run_generation == run_gen
+                        && t.staged_patch.as_ref().is_some_and(|p| {
+                            p.patch_id == patch_id && p.candidate_digest == current_digest
+                        })
+                });
+            if !live_ok {
                 return g.workspace_agent.snapshot(policy_epoch);
             }
-
-            let staged_files: BTreeMap<String, String> = pending_edits
-                .iter()
-                .map(|e| (e.rel_path.clone(), e.proposed_text.clone()))
-                .collect();
-            let plan_res = open_grant_root(&grant).and_then(|project| {
-                let (changes, stale) = build_file_changes_for_edits(&project, &pending_edits)?;
-                if !stale.is_empty() {
-                    return Err(format!(
-                        "Project files changed externally before guest check: {}",
-                        stale.join(", ")
-                    ));
-                }
-                Ok(CheckPlan::new(
-                    current_digest.clone(),
-                    &project,
-                    changes,
-                    recipe,
-                    "",
-                    compare_original,
-                ))
-            });
             let plan = match plan_res {
                 Ok(p) => p,
                 Err(err) => {
@@ -5023,10 +5189,20 @@ impl DesktopService {
                         }
                         t.run_state = AgentRunState::ReviewReady;
                     }
+                    broadcast_workspace_update(&mut g, Some(active_id));
                     return g.workspace_agent.snapshot(policy_epoch);
                 }
             };
 
+            let staged_files: BTreeMap<String, String> = pending_edits
+                .iter()
+                .map(|e| (e.rel_path.clone(), e.proposed_text.clone()))
+                .collect();
+            // Cancel any previously active guest check across threads before acquiring the single VM slot.
+            if !g.workspace_agent.active_guest_cancels.is_empty() {
+                g.workspace_agent
+                    .cancel_all_guest_checks("superseded_by_new_check");
+            }
             let op_id = format!("op-guest-{}", &Uuid::new_v4().simple().to_string()[..8]);
             let outcome = g.workspace_agent.execution_guest.stage_and_launch(
                 &active_id,
@@ -5062,7 +5238,7 @@ impl DesktopService {
                                 PendingGuestRun {
                                     thread_id: active_id.clone(),
                                     patch_id,
-                                    session_id,
+                                    session_id: session_id.clone(),
                                     candidate_digest: current_digest,
                                     command: approved_cmd,
                                     run_gen,
@@ -5072,6 +5248,7 @@ impl DesktopService {
                                     cancel_flag: Arc::clone(&cancel_flag),
                                     cancel_rx,
                                 },
+                                session_id,
                                 cancel_flag,
                                 cancel_tx,
                             ));
@@ -5108,10 +5285,10 @@ impl DesktopService {
                 }
                 t.updated_at = short_now();
             }
-            let pending_run = spawned.map(|(run, flag, tx)| {
+            let pending_run = spawned.map(|(run, sid, flag, tx)| {
                 g.workspace_agent
                     .active_guest_cancels
-                    .insert(active_id.clone(), (flag, tx));
+                    .insert(active_id.clone(), (sid, flag, tx));
                 run
             });
             broadcast_workspace_update(&mut g, Some(active_id));
@@ -5151,8 +5328,7 @@ impl DesktopService {
                     return;
                 };
                 g.workspace_agent
-                    .active_guest_cancels
-                    .remove(&run.thread_id);
+                    .remove_guest_cancel_if_matching(&run.thread_id, &run.session_id);
                 g.workspace_agent
                     .execution_guest
                     .finish_async_run(&run.session_id, &report.outcome);
@@ -5739,37 +5915,150 @@ impl DesktopService {
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
 
-    /// Reconciles any `ReviewState::Uncertain` commit state read-only against disk and clears
-    /// stale startup recovery intents once the user inspects/refreshes.
+    /// Reconciles any `ReviewState::Uncertain` commit state strictly read-only against live disk.
+    /// Keeps SQLite recovery intents and `ReviewState::Uncertain` active whenever disk is still
+    /// mixed or unreachable; clears them only when live disk is verified clean.
     pub fn workspace_reconcile_uncertain_review(
         &self,
     ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let has_patch = {
+        let (active_id, has_patch, intent_store, tracked_ops) = {
             let g = self.inner.lock().expect("service lock");
-            g.workspace_agent
-                .active_thread()
-                .is_some_and(|t| t.staged_patch.is_some())
+            let active_id = g.workspace_agent.active_thread_id.clone();
+            let has_patch = g
+                .workspace_agent
+                .thread_by_id(&active_id)
+                .is_some_and(|t| t.staged_patch.is_some());
+            let tracked_ops: BTreeSet<String> = g
+                .workspace_agent
+                .reconciled_intent_ops
+                .get(&active_id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            (
+                active_id,
+                has_patch,
+                g.workspace_agent.commit_intents.clone(),
+                tracked_ops,
+            )
         };
         if has_patch {
             return self.workspace_review_again();
         }
+        // Inspect live disk strictly OFF-LOCK before clearing any persisted intent!
+        let unresolved = intent_store
+            .list_unresolved_intents()
+            .map_err(ServiceError::Runtime)?;
+        let matching: Vec<ProjectCommit> = unresolved
+            .into_iter()
+            .filter(|c| c.thread_id == active_id || tracked_ops.contains(&c.operation))
+            .collect();
+        let mut still_uncertain_rows = Vec::new();
+        let mut resolved_ops = Vec::new();
+        let mut clean_summaries = Vec::new();
+        for intent in &matching {
+            match intent.inspect_live_outcome() {
+                Ok(ReviewState::Uncertain(mut rows)) => {
+                    still_uncertain_rows.append(&mut rows);
+                }
+                Ok(clean) => {
+                    resolved_ops.push(intent.operation.clone());
+                    let desc = match (intent.undo, clean) {
+                        (false, ReviewState::Saved) | (true, ReviewState::Undone) => {
+                            "files match target state"
+                        }
+                        (false, ReviewState::Proposed) | (true, ReviewState::Saved) => {
+                            "original bytes intact"
+                        }
+                        _ => "verified clean",
+                    };
+                    clean_summaries.push(format!("{} ({desc})", intent.operation));
+                }
+                Err(_) => {
+                    if let ReviewState::Uncertain(mut rows) = intent.reconcile_interrupted() {
+                        still_uncertain_rows.append(&mut rows);
+                    }
+                }
+            }
+        }
+        for op in &resolved_ops {
+            let _ = intent_store.clear_intent(op);
+        }
+
+        let mut g = self.inner.lock().expect("service lock");
+        let policy_epoch = g.meta.policy_epoch;
+        if let Some(ops) = g.workspace_agent.reconciled_intent_ops.get_mut(&active_id) {
+            ops.retain(|op| !resolved_ops.contains(op));
+            if ops.is_empty() {
+                g.workspace_agent.reconciled_intent_ops.remove(&active_id);
+            }
+        }
+        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+            if !still_uncertain_rows.is_empty() {
+                let next_state = ReviewState::Uncertain(still_uncertain_rows);
+                if let Some(summary) = next_state.uncertain_summary() {
+                    t.run_state = AgentRunState::NeedsReview {
+                        reason: format!(
+                            "Disk still has unresolved files after re-check:\n{summary}"
+                        ),
+                    };
+                }
+                t.review_state = Some(next_state);
+                t.log_event(
+                    "commit-recovery",
+                    "Re-checked disk read-only: unresolved file differences remain.",
+                );
+            } else {
+                t.review_state = None;
+                if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
+                    t.run_state = if clean_summaries.is_empty() {
+                        AgentRunState::Ready
+                    } else {
+                        AgentRunState::Verified {
+                            summary: format!(
+                                "Disk re-check clean: {}.",
+                                clean_summaries.join(", ")
+                            ),
+                        }
+                    };
+                }
+                t.log_event(
+                    "commit-recovery",
+                    "Re-checked disk read-only and cleared verified commit recovery intents.",
+                );
+            }
+            t.updated_at = short_now();
+        }
+        broadcast_workspace_update(&mut g, Some(active_id));
+        Ok(g.workspace_agent.snapshot(policy_epoch))
+    }
+
+    /// Explicitly acknowledges and dismisses an uncertain commit banner after manual disk review.
+    pub fn workspace_dismiss_uncertain_review(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let policy_epoch = g.meta.policy_epoch;
         let active_id = g.workspace_agent.active_thread_id.clone();
         g.workspace_agent.clear_thread_commit_intents(&active_id);
         if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
-            t.review_state = None;
+            if matches!(t.review_state, Some(ReviewState::Uncertain(_))) {
+                t.review_state = None;
+            }
             if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
-                t.run_state = AgentRunState::Ready;
+                t.run_state = if t.staged_patch.is_some() {
+                    AgentRunState::ReviewReady
+                } else {
+                    AgentRunState::Ready
+                };
             }
             t.log_event(
                 "commit-recovery",
-                "Cleared resolved uncertain commit notice after user review.",
+                "User manually acknowledged and dismissed uncertain commit notice.",
             );
             t.updated_at = short_now();
         }
         broadcast_workspace_update(&mut g, Some(active_id));
-        Ok(g.workspace_agent.snapshot(policy_epoch))
+        g.workspace_agent.snapshot(policy_epoch)
     }
 
     /// Returns project files explicitly named in `question` that are absent from `read_paths`.

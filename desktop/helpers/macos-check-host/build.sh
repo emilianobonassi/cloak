@@ -43,7 +43,7 @@ if command -v go >/dev/null 2>&1; then
     (
         cd "${SCRIPT_DIR}/guest"
         CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-            go build -trimpath -ldflags="-s -w" -o "${GUEST_OUT}" .
+            go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${GUEST_OUT}" .
     )
     chmod 0644 "${GUEST_OUT}"
     echo "Built ${GUEST_OUT} (linux/arm64 static guest init)"

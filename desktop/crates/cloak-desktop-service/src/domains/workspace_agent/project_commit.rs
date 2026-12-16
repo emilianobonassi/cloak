@@ -5,7 +5,7 @@
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata, OpenOptions};
 use chrono::Utc;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -491,6 +491,20 @@ impl ProjectRoot {
         if self.read_only {
             return Err("This folder is read-only.".into());
         }
+        if change.destination.is_none() && change.before.is_none() && change.after.is_none() {
+            return Err(format!(
+                "Empty file change for '{}' is invalid.",
+                change.path
+            ));
+        }
+        if change.destination.is_some()
+            && (change.before.is_none() || change.after != change.before)
+        {
+            return Err(format!(
+                "Rename for '{}' requires matching before and after bytes.",
+                change.path
+            ));
+        }
         if self.read(&change.path)? != change.before {
             return Err(format!("{} changed outside Cloak.", change.path));
         }
@@ -532,6 +546,8 @@ impl ProjectRoot {
                 let _ = move_new(&out, &to_name, &dir, &name);
                 return Err(format!("'{}' changed during rename.", change.path));
             }
+            sync_dir_best_effort(&out);
+            sync_dir_best_effort(&dir);
         } else if let Some(next) = &change.after {
             let mut options = OpenOptions::new();
             options.create_new(true).write(true);
@@ -550,8 +566,9 @@ impl ProjectRoot {
                 #[cfg(unix)]
                 {
                     use cap_std::fs::{Permissions, PermissionsExt as _};
+                    let safe_mode = next.mode & 0o777;
                     stage
-                        .set_permissions(Permissions::from_mode(next.mode))
+                        .set_permissions(Permissions::from_mode(safe_mode))
                         .map_err(|e| format!("Permission restore failed: {e}"))?;
                 }
                 stage
@@ -570,8 +587,10 @@ impl ProjectRoot {
                     let _ = dir.remove_file(&temp);
                     return Err(format!("Atomic create failed for '{}': {err}", change.path));
                 }
+                sync_dir_best_effort(&dir);
             } else if let Some(expected_before) = &change.before {
                 swap_staged_edit(&dir, &temp, &name, expected_before, next)?;
+                sync_dir_best_effort(&dir);
             }
         } else {
             move_new(&dir, &name, &dir, &temp)
@@ -585,6 +604,7 @@ impl ProjectRoot {
             }
             dir.remove_file(&temp)
                 .map_err(|e| format!("Could not remove '{}': {e}", change.path))?;
+            sync_dir_best_effort(&dir);
         }
         if !self.applied(change)? {
             return Err(format!(
@@ -618,11 +638,26 @@ pub fn swap_staged_edit(
                 verified_file(dir, target_name),
                 Ok(Some(cur)) if cur.text == expected_after.text
             ) {
-                let _ = swap();
-                let _ = dir.remove_file(temp_name);
+                match swap() {
+                    Ok(()) => {
+                        let _ = dir.remove_file(temp_name);
+                        return Err(format!(
+                            "'{target_name}' changed externally while saving; original external edit preserved."
+                        ));
+                    }
+                    Err(swap_err) => {
+                        return Err(format!(
+                            concat!(
+                                "'{}' changed externally while saving and rollback swap failed ({}); ",
+                                "displaced bytes kept in '{}'."
+                            ),
+                            target_name, swap_err, temp_name
+                        ));
+                    }
+                }
             }
             return Err(format!(
-                "'{target_name}' changed externally while saving; original external edit preserved."
+                "'{target_name}' changed externally while saving; displaced bytes kept in '{temp_name}' for inspection."
             ));
         }
         dir.remove_file(temp_name)
@@ -634,6 +669,17 @@ pub fn swap_staged_edit(
         let _ = (expected_before, expected_after);
         dir.rename(temp_name, dir, target_name)
             .map_err(|e| format!("Atomic replace failed on '{target_name}': {e}"))
+    }
+}
+
+fn sync_dir_best_effort(dir: &Dir) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = rustix::fs::fsync(dir);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = dir;
     }
 }
 
@@ -823,56 +869,60 @@ impl ProjectCommit {
         ReviewState::Uncertain(statuses)
     }
 
-    /// Re-opens the project capability read-only to reconcile an interrupted intent on startup.
-    pub fn reconcile_interrupted(&self) -> ReviewState {
-        let reopened = ProjectRoot::open_verified(
+    /// Re-opens the project capability read-only and returns its live `ReviewState` without writing.
+    pub fn inspect_live_outcome(&self) -> Result<ReviewState, String> {
+        let live_root = ProjectRoot::open_verified(
             self.project.path.clone(),
             &self.project.identity,
             self.project.read_only,
             self.project.excluded.clone(),
-        );
-        match reopened {
-            Ok(live_root) => {
-                let probe = Self {
-                    operation: self.operation.clone(),
-                    thread_id: self.thread_id.clone(),
-                    patch_id: self.patch_id.clone(),
-                    project: live_root,
-                    changes: self.changes.clone(),
-                    undo: self.undo,
+        )?;
+        let probe = Self {
+            operation: self.operation.clone(),
+            thread_id: self.thread_id.clone(),
+            patch_id: self.patch_id.clone(),
+            project: live_root,
+            changes: self.changes.clone(),
+            undo: self.undo,
+        };
+        Ok(probe.outcome())
+    }
+
+    /// Re-opens the project capability read-only to reconcile an interrupted intent on startup.
+    pub fn reconcile_interrupted(&self) -> ReviewState {
+        match self.inspect_live_outcome() {
+            Ok(ReviewState::Uncertain(rows)) => ReviewState::Uncertain(rows),
+            Ok(other) => {
+                let matches_target = (!self.undo && other == ReviewState::Saved)
+                    || (self.undo && other == ReviewState::Undone);
+                let still_original = (!self.undo && other == ReviewState::Proposed)
+                    || (self.undo && other == ReviewState::Saved);
+                let (state, note) = if matches_target {
+                    (
+                        FileDiskState::MatchesRequested,
+                        "Cloak closed before verification finished; files match target state.",
+                    )
+                } else if still_original {
+                    (
+                        FileDiskState::Unchanged,
+                        "Cloak closed before verification finished; original bytes are intact.",
+                    )
+                } else {
+                    (
+                        FileDiskState::NeedsReview,
+                        "Cloak closed before verification finished; compare files before writing.",
+                    )
                 };
-                match probe.outcome() {
-                    ReviewState::Uncertain(rows) => ReviewState::Uncertain(rows),
-                    other => {
-                        let note = match other {
-                            ReviewState::Saved | ReviewState::Undone => {
-                                "Cloak closed before verification finished; files match target state."
-                            }
-                            ReviewState::Proposed => {
-                                "Cloak closed before verification finished; original bytes are intact."
-                            }
-                            _ => {
-                                "Cloak closed before verification finished; compare files before writing."
-                            }
-                        };
-                        let rows = self
-                            .changes
-                            .iter()
-                            .map(|c| FileRecoveryStatus {
-                                path: c.path.clone(),
-                                state: match other {
-                                    ReviewState::Saved | ReviewState::Undone => {
-                                        FileDiskState::MatchesRequested
-                                    }
-                                    ReviewState::Proposed => FileDiskState::Unchanged,
-                                    _ => FileDiskState::NeedsReview,
-                                },
-                                detail: note.into(),
-                            })
-                            .collect();
-                        ReviewState::Uncertain(rows)
-                    }
-                }
+                let rows = self
+                    .changes
+                    .iter()
+                    .map(|c| FileRecoveryStatus {
+                        path: c.path.clone(),
+                        state,
+                        detail: note.into(),
+                    })
+                    .collect();
+                ReviewState::Uncertain(rows)
             }
             Err(err) => {
                 let rows = self
@@ -962,6 +1012,15 @@ impl CommitIntentStore {
             cloak_core::storage::make_owner_only_dir(parent)
                 .map_err(|e| format!("Could not prepare intent store directory: {e}"))?;
         }
+        #[cfg(unix)]
+        if !self.db_path.exists() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let _ = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&self.db_path);
+        }
         let conn = Connection::open(&self.db_path)
             .map_err(|e| format!("Could not open commit intent database: {e}"))?;
         conn.execute_batch(
@@ -1046,19 +1105,28 @@ impl CommitIntentStore {
         Ok(())
     }
 
-    /// Reads unresolved intents strictly side-effect free (never mutates project files or DB rows).
+    /// Reads unresolved intents strictly side-effect free (read-only SQLite open; never mutates
+    /// project files, DB rows, schema, or WAL state).
     pub fn list_unresolved_intents(&self) -> Result<Vec<ProjectCommit>, String> {
         if !self.db_path.exists() {
             return Ok(Vec::new());
         }
-        let conn = self.open_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT payload_json FROM pending_project_commits
-                 WHERE status IN ('in_progress', 'uncertain')
-                 ORDER BY updated_at ASC",
-            )
-            .map_err(|e| format!("Could not query commit intents: {e}"))?;
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("Could not open commit intent database read-only: {e}"))?;
+        let mut stmt = match conn.prepare(
+            "SELECT payload_json FROM pending_project_commits
+             WHERE status IN ('in_progress', 'uncertain')
+             ORDER BY updated_at ASC",
+        ) {
+            Ok(stmt) => stmt,
+            Err(rusqlite::Error::SqliteFailure(_, Some(msg))) if msg.contains("no such table") => {
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(format!("Could not query commit intents: {e}")),
+        };
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| format!("Could not read commit intent rows: {e}"))?;
@@ -1231,7 +1299,11 @@ pub async fn spawn_confined_worker(
         #[cfg(target_os = "linux")]
         let mut command = {
             use cloak_core::linux_sandbox::{LinuxSandboxPolicy, wrap_command_with_bwrap};
-            let policy = LinuxSandboxPolicy::zero_egress_worker(&exe, Vec::new(), home.path());
+            let temp_canon = home
+                .path()
+                .canonicalize()
+                .map_err(|e| format!("Scratch dir unavailable: {e}"))?;
+            let policy = LinuxSandboxPolicy::zero_egress_worker(&exe, Vec::new(), &temp_canon);
             let std_cmd = wrap_command_with_bwrap(&policy, &exe, &spec.args)
                 .map_err(|e| format!("Linux zero-network worker sandbox unavailable: {e}"))?;
             Command::from(std_cmd)
