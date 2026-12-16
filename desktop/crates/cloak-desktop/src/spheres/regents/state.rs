@@ -1,11 +1,15 @@
 //! State machine for `RegentsWorkbenchView`:
 //! - Zero fabricated `Normal`-mode results, orders, SIWA identities, companion invites, or Aztec handoffs
-//! - Real `cloak-handoff` sidecar stdio JSON-lines bridge with sealed key, monotonic generation tokens,
-//!   background I/O off the GPUI UI thread, and unconditional teardown on lock / offline / LocalOnly / Drop
-//! - Side-effect-free read-only SIWA identity inspection & typed `apply_sub_route`
-//! - Explicit `is_visible` pause/resume lifecycle & real `cloak_core::regents_account::generate_pkce_pair()`.
+//! - Real `cloak-handoff` sidecar bridge (`handoff_bridge.rs`) with monotonic generation tokens,
+//!   cached `Arc<QrMatrix>` via `cloak_ui_kit::encode_qr`, and unconditional teardown on lock /
+//!   offline / LocalOnly / Drop
+//! - Side-effect-free read-only SIWA identity inspection, typed `apply_sub_route`,
+//!   explicit `is_visible` pause/resume lifecycle & `cloak_core::regents_account::generate_pkce_pair()`.
 
-use super::qr_matrix::{QrMatrix, encode_qr};
+use super::handoff_bridge::{
+    CompanionInvite, CompanionPairedDevice, CompanionStatusOutcome, HandoffBridge,
+    HandoffWireStatus, detect_primary_lan_origin,
+};
 use super::schema::{
     AztecCompanionSummary, AztecFiatCurrency, AztecHandoffQRCodec, AztecZkTlsAction,
     AztecZkTlsHandoffSession, AztecZkTlsScheme, AztecZkTlsStatus, CLOAK_HANDOFF_DEFAULT_PORT,
@@ -16,38 +20,21 @@ use super::schema::{
 use crate::state::{AppSession, CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::sidecar_integrity::{locate_installed_sidecar, verify_sidecar_before_spawn};
 use cloak_core::siwa_identity::{SiwaEndpointConfig, SiwaIdentityManager};
-use cloak_core::storage::{
-    ProcessJobObject, SecretStore, read_bounded_regular_file_if_present, spawn_managed_child,
-    write_owner_only_atomically,
-};
 use cloak_desktop_service::DesktopService;
-use cloak_ui_kit::{BreakUiMode, human_plural};
+use cloak_ui_kit::{BreakUiMode, QrMatrix, encode_qr, human_plural};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
 };
 use gpui_kit::*;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-const HANDOFF_KEY_DOMAIN: &[u8] = b"regents-cloak/phone-handoff/key/v1";
-const HANDOFF_KEY_FILE: &str = "phone-handoff.key";
-const HANDOFF_STORE_FILE: &str = "phone-handoff.sealed";
-const HANDOFF_TAILSCALE_FILE: &str = "phone-handoff-tailscale.txt";
-const MAX_HANDOFF_LINE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_INVITE_TTL_SECS: i64 = 300;
-const HANDOFF_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RegentsAsyncToken {
@@ -55,554 +42,79 @@ pub struct RegentsAsyncToken {
     pub revision: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct CompanionPairedDevice {
-    pub name: String,
-    pub id: String,
-    #[serde(default)]
-    pub device_kind: String,
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-    #[serde(default)]
-    pub has_public_key: bool,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct HandoffWireStatus {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    pending: Option<String>,
-    #[serde(rename = "requestID", default)]
-    request_id: Option<String>,
-    #[serde(default)]
-    devices: Vec<CompanionPairedDevice>,
-    #[serde(default)]
-    inviting: bool,
-    #[serde(default)]
-    has_guardian_bundle: bool,
-    #[serde(default)]
-    tailscale_origin: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct CompanionInvite {
-    pub url: String,
-    pub qr_matrix: Option<Arc<QrMatrix>>,
-    pub spki_pin: Option<String>,
+pub(crate) struct CompanionUiState {
+    pub bridge: Arc<HandoffBridge>,
+    pub gen_id: u64,
+    pub sidecar_path: Option<PathBuf>,
+    pub fingerprint: Option<String>,
+    pub paired_device: Option<String>,
+    pub devices: Vec<CompanionPairedDevice>,
+    pub pending_device: Option<String>,
+    pub pending_request_id: Option<String>,
+    pub invite: Option<CompanionInvite>,
     pub lan_origin: Option<String>,
     pub tailscale_origin: Option<String>,
-    pub expires_at_unix: i64,
+    pub busy: Option<&'static str>,
+    pub error: Option<String>,
+    pub task: Option<Task<()>>,
+    pub poll_task: Option<Task<()>>,
 }
 
-#[derive(Debug, Clone)]
-struct CompanionStatusOutcome {
-    sidecar_path: Option<PathBuf>,
-    lan_origin: Option<String>,
-    fingerprint: Option<String>,
-    wire: HandoffWireStatus,
-}
-
-struct ActiveChild {
-    child: Child,
-    _job: Option<ProcessJobObject>,
-}
-
-impl Drop for ActiveChild {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct HandoffIo {
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-enum ExchangeError {
-    App(String),
-    Transport(String),
-}
-
-impl HandoffIo {
-    fn exchange_raw(&mut self, msg: &Value) -> Result<Value, ExchangeError> {
-        serde_json::to_writer(&mut self.input, msg)
-            .map_err(|e| ExchangeError::Transport(e.to_string()))?;
-        self.input
-            .write_all(b"\n")
-            .and_then(|_| self.input.flush())
-            .map_err(|e| ExchangeError::Transport(e.to_string()))?;
-        let mut buf = Vec::new();
-        (&mut self.output)
-            .take(MAX_HANDOFF_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut buf)
-            .map_err(|e| ExchangeError::Transport(e.to_string()))?;
-        if buf.is_empty() || buf.len() > MAX_HANDOFF_LINE_BYTES {
-            return Err(ExchangeError::Transport(
-                "Phone Companion helper stopped responding.".into(),
-            ));
-        }
-        let parsed: Value = serde_json::from_slice(&buf).map_err(|_| {
-            ExchangeError::Transport("Phone Companion helper returned invalid JSON.".to_string())
-        })?;
-        if let Some(reason) = parsed.get("error").and_then(Value::as_str) {
-            return Err(ExchangeError::App(reason.to_owned()));
-        }
-        Ok(parsed)
-    }
-}
-
-/// Manages the `cloak-handoff` sidecar with strict lock separation: `active_child` is NEVER held
-/// across blocking stdio I/O, so policy teardown, timeout watchdogs, and `Drop` kill immediately.
-pub(crate) struct HandoffBridge {
-    data_dir: PathBuf,
-    active_child: Mutex<Option<ActiveChild>>,
-    io: Mutex<Option<HandoffIo>>,
-    shutdown_epoch: AtomicU64,
-}
-
-impl HandoffBridge {
-    fn new(data_dir: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
-            data_dir,
-            active_child: Mutex::new(None),
-            io: Mutex::new(None),
-            shutdown_epoch: AtomicU64::new(1),
-        })
-    }
-
-    /// Mirrors `cloak_door::locate_handoff_sidecar()` using `cloak_core::sidecar_integrity`.
-    pub(crate) fn locate_sidecar() -> Option<PathBuf> {
-        let bin = if cfg!(windows) {
-            "cloak-handoff.exe"
-        } else {
-            "cloak-handoff"
-        };
-        locate_installed_sidecar(
-            "CLOAK_HANDOFF_BIN",
-            &[bin],
-            &["binaries", "../binaries", ""],
-            &["binaries", ""],
-            &[
-                "windows/src-tauri/target/cloud-binaries",
-                "guest/handoff/target/release",
-                "guest/handoff/target/debug",
-                "handoff",
-            ],
-            false,
-        )
-    }
-
-    pub(crate) fn has_persisted_pairing(&self) -> bool {
-        self.data_dir.join(HANDOFF_STORE_FILE).is_file()
-    }
-
-    fn is_running(&self) -> bool {
-        self.active_child.lock().ok().is_some_and(|g| g.is_some())
-    }
-
-    fn terminate_child_now(&self) {
-        let taken = self.active_child.lock().ok().and_then(|mut g| g.take());
-        drop(taken);
-    }
-
-    fn child_has_exited(&self) -> bool {
-        self.active_child
-            .lock()
-            .ok()
-            .is_none_or(|mut g| match g.as_mut() {
-                None => true,
-                Some(active) => match active.child.try_wait() {
-                    Ok(None) => false,
-                    _ => {
-                        *g = None;
-                        true
-                    }
-                },
-            })
-    }
-
-    fn saved_tailscale_origin(&self) -> Option<String> {
-        let path = self.data_dir.join(HANDOFF_TAILSCALE_FILE);
-        let bytes = read_bounded_regular_file_if_present(&path, 1024, "tailscale-origin")
-            .ok()
-            .flatten()?;
-        let raw = String::from_utf8(bytes).ok()?;
-        let trimmed = raw.trim().trim_end_matches('/');
-        is_valid_tailscale_origin(trimmed).then(|| trimmed.to_owned())
-    }
-
-    fn load_or_create_key(&self, allow_create: bool) -> Result<[u8; 32], String> {
-        let key_path = self.data_dir.join(HANDOFF_KEY_FILE);
-        let store_path = self.data_dir.join(HANDOFF_STORE_FILE);
-        let store = SecretStore::new(&self.data_dir);
-        if let Some(sealed) =
-            read_bounded_regular_file_if_present(&key_path, 4096, HANDOFF_KEY_FILE)
-                .map_err(|e| format!("Could not read companion key safely: {e}"))?
-        {
-            let mut plain = store
-                .unprotect(&sealed, HANDOFF_KEY_DOMAIN)
-                .map_err(|e| format!("Could not unlock companion storage key: {e}"))?;
-            if plain.len() != 32 {
-                zeroize_bytes(&mut plain);
-                return Err("Companion storage key has unexpected length.".into());
-            }
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&plain);
-            zeroize_bytes(&mut plain);
-            return Ok(key);
-        }
-        if store_path.exists() {
-            return Err(
-                "Companion pairing store exists but its sealed key is missing — refusing to overwrite."
-                    .into(),
-            );
-        }
-        if !allow_create {
-            return Err("Companion key not initialized yet.".into());
-        }
-        let mut seed = [0u8; 64];
-        for chunk in seed.as_chunks_mut::<16>().0 {
-            chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        }
-        let key = cloak_core::state::sha256(&seed);
-        zeroize_bytes(&mut seed);
-        let sealed = store
-            .protect(&key, HANDOFF_KEY_DOMAIN)
-            .map_err(|e| format!("Could not seal companion storage key: {e}"))?;
-        write_owner_only_atomically(&key_path, &sealed)
-            .map_err(|e| format!("Could not save companion storage key: {e}"))?;
-        Ok(key)
-    }
-
-    fn fingerprint(&self, allow_create: bool) -> Result<String, String> {
-        let mut key = self.load_or_create_key(allow_create)?;
-        let fp = derive_companion_fingerprint(&key);
-        zeroize_bytes(&mut key);
-        Ok(fp)
-    }
-
-    fn exchange_io_bounded(
-        self: &Arc<Self>,
-        io: &mut HandoffIo,
-        msg: &Value,
-        epoch: u64,
-    ) -> Result<Value, ExchangeError> {
-        let done = Arc::new((Mutex::new(false), Condvar::new()));
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let done_w = Arc::clone(&done);
-        let timed_out_w = Arc::clone(&timed_out);
-        let bridge_w = Arc::clone(self);
-        let watchdog = std::thread::Builder::new()
-            .name("cloak-gpui-handoff-wd".into())
-            .spawn(move || {
-                let (lock, cvar) = &*done_w;
-                if let Ok(guard) = lock.lock() {
-                    let res = cvar.wait_timeout_while(guard, HANDOFF_EXCHANGE_TIMEOUT, |f| !*f);
-                    if let Ok((g, _)) = res
-                        && !*g
-                    {
-                        timed_out_w.store(true, Ordering::SeqCst);
-                        if bridge_w.shutdown_epoch.load(Ordering::SeqCst) == epoch {
-                            bridge_w.terminate_child_now();
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        let res = io.exchange_raw(msg);
-        if let Ok(mut finished) = done.0.lock() {
-            *finished = true;
-            done.1.notify_one();
-        }
-        if let Some(handle) = watchdog {
-            let _ = handle.join();
-        }
-        if timed_out.load(Ordering::SeqCst) {
-            return Err(ExchangeError::Transport(
-                "Phone Companion helper timed out and was stopped.".into(),
-            ));
-        }
-        res
-    }
-
-    fn exchange(self: &Arc<Self>, req: &Value, spawn_if_missing: bool) -> Result<Value, String> {
-        let epoch = self.shutdown_epoch.load(Ordering::SeqCst);
-        let mut io_slot = self
-            .io
-            .lock()
-            .map_err(|_| "Phone Companion helper lock poisoned.".to_string())?;
-        if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
-            *io_slot = None;
-            self.terminate_child_now();
-            return Err("Phone Companion paused by privacy policy.".into());
-        }
-        if io_slot.is_some() && self.child_has_exited() {
-            *io_slot = None;
-        }
-        if io_slot.is_none() {
-            if !spawn_if_missing {
-                return Err("Phone Companion helper is stopped.".into());
-            }
-            let binary = Self::locate_sidecar().ok_or_else(|| {
-                "Bundled Phone Companion sidecar (`cloak-handoff`) is not installed in this build."
-                    .to_string()
-            })?;
-            verify_sidecar_before_spawn(&binary)
-                .map_err(|e| format!("Phone Companion binary integrity check failed: {e}"))?;
-            let mut key = self.load_or_create_key(true)?;
-            let store_path = self.data_dir.join(HANDOFF_STORE_FILE);
-            if let Some(parent) = store_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let device = host_device_label();
-            let mut cmd = Command::new(&binary);
-            cmd.arg(&store_path)
-                .arg(&device)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-            let mut child = spawn_managed_child(cmd).map_err(|e| {
-                zeroize_bytes(&mut key);
-                format!("Could not start `cloak-handoff`: {e}")
-            })?;
-            let job = ProcessJobObject::attach_pid(child.id()).ok();
-            let Some(input) = child.stdin.take() else {
-                zeroize_bytes(&mut key);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Phone Companion stdin unavailable.".to_string());
-            };
-            let Some(stdout) = child.stdout.take() else {
-                zeroize_bytes(&mut key);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Phone Companion stdout unavailable.".to_string());
-            };
-            let output = BufReader::new(stdout);
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = std::thread::Builder::new()
-                    .name("cloak-gpui-handoff-stderr".into())
-                    .spawn(move || {
-                        let mut sink = [0u8; 256];
-                        while matches!(stderr.read(&mut sink), Ok(n) if n > 0) {}
-                    });
-            }
-            if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
-                zeroize_bytes(&mut key);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Phone Companion paused by privacy policy.".into());
-            }
-            if let Ok(mut active) = self.active_child.lock() {
-                *active = Some(ActiveChild { child, _job: job });
-            } else {
-                zeroize_bytes(&mut key);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Phone Companion process lock poisoned.".to_string());
-            }
-            let mut io = HandoffIo { input, output };
-            let mut key_b64 = encode_base64_standard(&key);
-            zeroize_bytes(&mut key);
-            let open_res = self.exchange_io_bounded(
-                &mut io,
-                &json!({ "command": "open", "key": key_b64 }),
-                epoch,
-            );
-            zeroize_string(&mut key_b64);
-            if let Err(err) = open_res {
-                drop(io);
-                self.terminate_child_now();
-                return Err(match err {
-                    ExchangeError::App(m) | ExchangeError::Transport(m) => m,
-                });
-            }
-            if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
-                drop(io);
-                self.terminate_child_now();
-                return Err("Phone Companion paused by privacy policy.".into());
-            }
-            *io_slot = Some(io);
-        }
-
-        let Some(io) = io_slot.as_mut() else {
-            return Err("Phone Companion helper unavailable.".to_string());
-        };
-        let res = self.exchange_io_bounded(io, req, epoch);
-        if self.shutdown_epoch.load(Ordering::SeqCst) != epoch {
-            *io_slot = None;
-            self.terminate_child_now();
-            return Err("Phone Companion paused by privacy policy.".into());
-        }
-        match res {
-            Ok(val) => Ok(val),
-            Err(ExchangeError::App(msg)) => {
-                if self.child_has_exited() {
-                    *io_slot = None;
-                }
-                Err(msg)
-            }
-            Err(ExchangeError::Transport(msg)) => {
-                *io_slot = None;
-                self.terminate_child_now();
-                Err(msg)
-            }
+impl CompanionUiState {
+    fn new(data_dir: PathBuf) -> Self {
+        let bridge = HandoffBridge::new(data_dir);
+        let tailscale_origin = bridge.saved_tailscale_origin();
+        let fingerprint = bridge.fingerprint(false).ok();
+        Self {
+            bridge,
+            gen_id: 1,
+            sidecar_path: HandoffBridge::locate_sidecar(),
+            fingerprint,
+            paired_device: None,
+            devices: Vec::new(),
+            pending_device: None,
+            pending_request_id: None,
+            invite: None,
+            lan_origin: None,
+            tailscale_origin,
+            busy: None,
+            error: None,
+            task: None,
+            poll_task: None,
         }
     }
 
-    fn shutdown_async(self: &Arc<Self>) {
-        self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
-        let active = self.active_child.lock().ok().and_then(|mut g| g.take());
-        let bridge = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("cloak-gpui-handoff-stop".into())
-            .spawn(move || {
-                drop(active);
-                if let Ok(mut io) = bridge.io.lock() {
-                    *io = None;
-                }
-            });
+    fn is_active(&self) -> bool {
+        self.invite.is_some()
+            || self.pending_device.is_some()
+            || self.busy.is_some()
+            || self.task.is_some()
+            || self.poll_task.is_some()
+            || self.bridge.is_running()
     }
 
-    fn shutdown_sync(&self) {
-        self.shutdown_epoch.fetch_add(1, Ordering::SeqCst);
-        self.terminate_child_now();
-        if let Ok(mut io) = self.io.try_lock() {
-            *io = None;
+    fn teardown(&mut self) {
+        self.gen_id = self.gen_id.saturating_add(1);
+        self.task = None;
+        self.poll_task = None;
+        self.busy = None;
+        self.invite = None;
+        self.pending_device = None;
+        self.pending_request_id = None;
+        self.lan_origin = None;
+        self.bridge.shutdown_async();
+    }
+
+    fn apply_wire(&mut self, wire: HandoffWireStatus) -> bool {
+        self.paired_device = wire.name;
+        self.devices = wire.devices;
+        self.pending_device = wire.pending;
+        self.pending_request_id = self.pending_device.as_ref().and(wire.request_id);
+        if let Some(ts) = wire.tailscale_origin.filter(|s| !s.trim().is_empty()) {
+            self.tailscale_origin = Some(ts);
         }
+        wire.has_guardian_bundle
     }
-
-    fn clear_persisted_pairing_offline(&self) {
-        self.shutdown_sync();
-        if let Ok(mut io) = self.io.lock() {
-            *io = None;
-        }
-        for file in [HANDOFF_STORE_FILE, HANDOFF_TAILSCALE_FILE] {
-            let _ = fs::remove_file(self.data_dir.join(file));
-        }
-    }
-}
-
-fn zeroize_bytes(buf: &mut [u8]) {
-    buf.fill(0);
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-}
-
-fn zeroize_string(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
-    zeroize_bytes(&mut bytes);
-}
-
-fn encode_base64_standard(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
-        let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn derive_companion_fingerprint(key: &[u8]) -> String {
-    let mut pre = Vec::with_capacity(29 + key.len());
-    pre.extend_from_slice(b"cloak-companion-public-fp-v1:");
-    pre.extend_from_slice(key);
-    let hex = cloak_core::trust_bundle::sha256_hex(&pre);
-    zeroize_bytes(&mut pre);
-    hex[..16.min(hex.len())].to_owned()
-}
-
-fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
-    if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() {
-        return false;
-    }
-    let [a, b, _, _] = ip.octets();
-    a == 10
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 168)
-        || (a == 100 && (64..=127).contains(&b))
-}
-
-fn detect_primary_lan_origin(port: u16) -> Option<String> {
-    [
-        "192.168.0.1:80",
-        "10.0.0.1:80",
-        "172.16.0.1:80",
-        "1.1.1.1:80",
-    ]
-    .into_iter()
-    .find_map(|probe| {
-        let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-        sock.connect(probe).ok()?;
-        let SocketAddr::V4(addr) = sock.local_addr().ok()? else {
-            return None;
-        };
-        is_usable_lan_ipv4(*addr.ip()).then(|| format!("https://{}:{port}", addr.ip()))
-    })
-}
-
-fn is_valid_tailscale_origin(raw: &str) -> bool {
-    let t = raw.trim();
-    if t.is_empty() || t.len() > 512 {
-        return false;
-    }
-    let Some(rest) = t.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.trim_end_matches('/');
-    if authority.contains(['/', '?', '#', '@', ' ']) {
-        return false;
-    }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    host.ends_with(".ts.net")
-        && host.len() > ".ts.net".len()
-        && !host.starts_with('.')
-        && !host.contains("..")
-}
-
-fn host_device_label() -> String {
-    let fallback = if cfg!(windows) {
-        "Cloak on Windows"
-    } else if cfg!(target_os = "linux") {
-        "Cloak on Linux"
-    } else {
-        "Cloak Desktop"
-    };
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .map(|s| s.trim().chars().take(60).collect::<String>())
-        .filter(|s| !s.is_empty() && !s.contains(['/', '\\']))
-        .unwrap_or_else(|| fallback.into())
 }
 
 pub struct RegentsWorkbenchView {
@@ -629,21 +141,7 @@ pub struct RegentsWorkbenchView {
     pub(crate) siwa_agents: Vec<SiwaAgentIdentity>,
     pub(crate) next_siwa_seq: usize,
     pub(crate) selected_siwa_id: Option<String>,
-    pub(crate) companion_bridge: Arc<HandoffBridge>,
-    pub(crate) companion_gen: u64,
-    pub(crate) companion_sidecar_path: Option<PathBuf>,
-    pub(crate) companion_fingerprint: Option<String>,
-    pub(crate) companion_paired_device: Option<String>,
-    pub(crate) companion_devices: Vec<CompanionPairedDevice>,
-    pub(crate) companion_pending_device: Option<String>,
-    pub(crate) companion_pending_request_id: Option<String>,
-    pub(crate) companion_invite: Option<CompanionInvite>,
-    pub(crate) companion_lan_origin: Option<String>,
-    pub(crate) companion_tailscale_origin: Option<String>,
-    pub(crate) companion_busy: Option<&'static str>,
-    pub(crate) companion_error: Option<String>,
-    pub(crate) companion_task: Option<Task<()>>,
-    pub(crate) companion_poll_task: Option<Task<()>>,
+    pub(crate) companion: CompanionUiState,
     pub(crate) guardian_vault_staged: bool,
     pub(crate) guardian_modal_open: bool,
     pub(crate) mesh_peers: Vec<MeshPeerItem>,
@@ -672,7 +170,7 @@ pub struct RegentsWorkbenchView {
 
 impl Drop for RegentsWorkbenchView {
     fn drop(&mut self) {
-        self.companion_bridge.shutdown_sync();
+        self.companion.bridge.shutdown_sync();
     }
 }
 
@@ -709,6 +207,13 @@ fn preview_for_mode<T>(mode: BreakUiMode, build: fn() -> Vec<T>) -> Vec<T> {
     }
 }
 
+fn sha256_prefixed(input: &str) -> String {
+    format!(
+        "sha256:{}",
+        cloak_core::trust_bundle::sha256_hex(input.as_bytes())
+    )
+}
+
 impl RegentsWorkbenchView {
     pub fn new(
         workspace: Entity<WorkspaceWindow>,
@@ -724,12 +229,7 @@ impl RegentsWorkbenchView {
             .collect();
         let live_agents = load_readonly_siwa_agents(&service);
         let selected_siwa_id = live_agents.first().map(|a| a.agent_id.clone());
-        let data_dir = service.data_dir();
-        let companion_bridge = HandoffBridge::new(data_dir);
-        let companion_sidecar_path = HandoffBridge::locate_sidecar();
-        let companion_tailscale_origin = companion_bridge.saved_tailscale_origin();
-        let companion_fingerprint = companion_bridge.fingerprint(false).ok();
-        let companion_lan_origin = None;
+        let companion = CompanionUiState::new(service.data_dir());
         let ws_id = workspace.entity_id();
         let sess_sub = cx.observe(&session, |this, s, cx| {
             let snap = s.read(cx).clone();
@@ -765,21 +265,7 @@ impl RegentsWorkbenchView {
             siwa_agents: live_agents,
             next_siwa_seq: 1,
             selected_siwa_id,
-            companion_bridge,
-            companion_gen: 1,
-            companion_sidecar_path,
-            companion_fingerprint,
-            companion_paired_device: None,
-            companion_devices: Vec::new(),
-            companion_pending_device: None,
-            companion_pending_request_id: None,
-            companion_invite: None,
-            companion_lan_origin,
-            companion_tailscale_origin,
-            companion_busy: None,
-            companion_error: None,
-            companion_task: None,
-            companion_poll_task: None,
+            companion,
             guardian_vault_staged: false,
             guardian_modal_open: false,
             mesh_peers: Vec::new(),
@@ -858,74 +344,48 @@ impl RegentsWorkbenchView {
         true
     }
 
-    fn teardown_companion(&mut self) {
-        self.companion_gen = self.companion_gen.saturating_add(1);
-        self.companion_task = None;
-        self.companion_poll_task = None;
-        self.companion_busy = None;
-        self.companion_invite = None;
-        self.companion_pending_device = None;
-        self.companion_pending_request_id = None;
-        self.companion_lan_origin = None;
-        self.companion_bridge.shutdown_async();
-    }
-
-    fn apply_companion_wire_status(&mut self, out: CompanionStatusOutcome) {
-        self.companion_sidecar_path = out.sidecar_path;
-        self.companion_lan_origin = out.lan_origin;
-        if out.fingerprint.is_some() {
-            self.companion_fingerprint = out.fingerprint;
-        }
-        self.companion_paired_device = out.wire.name;
-        self.companion_devices = out.wire.devices;
-        self.companion_pending_device = out.wire.pending;
-        self.companion_pending_request_id = self
-            .companion_pending_device
-            .as_ref()
-            .and(out.wire.request_id);
-        self.guardian_vault_staged = out.wire.has_guardian_bundle;
-        if let Some(ts) = out.wire.tailscale_origin.filter(|s| !s.trim().is_empty()) {
-            self.companion_tailscale_origin = Some(ts);
-        }
-        if self.companion_pending_device.is_some() || !out.wire.inviting {
-            self.companion_invite = None;
-            self.companion_poll_task = None;
-        }
-    }
-
     fn is_companion_online_unlocked(&self) -> bool {
         self.service.snapshot().is_ok_and(|s| {
             !s.locked && regents_online_allowed(s.security_profile, s.offline_session_enforced)
         })
     }
 
-    fn finish_companion_status_op(
+    fn spawn_companion_op<T: Send + 'static>(
         &mut self,
-        op_gen: u64,
-        res: Result<CompanionStatusOutcome, String>,
-        ok_msg: &str,
+        busy_label: &'static str,
+        require_online: bool,
+        work: impl FnOnce(Arc<HandoffBridge>) -> T + Send + 'static,
+        on_done: impl FnOnce(&mut Self, u64, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.companion_gen != op_gen {
-            return;
-        }
-        self.companion_busy = None;
-        if !self.is_companion_online_unlocked() {
-            self.teardown_companion();
-            cx.notify();
-            return;
-        }
-        match res {
-            Ok(out) => {
-                self.apply_companion_wire_status(out);
-                self.companion_error = None;
-                self.ok_note(ok_msg, cx);
-            }
-            Err(err) => {
-                self.companion_error = Some(err);
-                cx.notify();
-            }
-        }
+        self.companion.gen_id = self.companion.gen_id.saturating_add(1);
+        let op_gen = self.companion.gen_id;
+        self.companion.busy = Some(busy_label);
+        self.companion.error = None;
+        let bridge = Arc::clone(&self.companion.bridge);
+        self.companion.task = Some(cx.spawn(async move |weak, cx| {
+            let out = cx
+                .background_executor()
+                .spawn(async move { work(bridge) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.companion.gen_id != op_gen {
+                    return;
+                }
+                this.companion.busy = None;
+                let still_ok = if require_online {
+                    this.is_companion_online_unlocked()
+                } else {
+                    !this.service.snapshot().is_ok_and(|s| s.locked)
+                };
+                if !still_ok {
+                    this.companion.teardown();
+                    return cx.notify();
+                }
+                on_done(this, op_gen, out, cx);
+            });
+        }));
+        cx.notify();
     }
 
     fn spawn_companion_status_cmd(
@@ -937,43 +397,55 @@ impl RegentsWorkbenchView {
         ok_msg: &'static str,
         cx: &mut Context<Self>,
     ) {
-        self.companion_gen = self.companion_gen.saturating_add(1);
-        let op_gen = self.companion_gen;
-        self.companion_busy = Some(busy_label);
-        self.companion_error = None;
-        let bridge = Arc::clone(&self.companion_bridge);
-        self.companion_task = Some(cx.spawn(async move |weak, cx| {
-            let res: Result<CompanionStatusOutcome, String> = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(cmd) = pre_cmd {
-                        bridge.exchange(&cmd, spawn_if_missing)?;
-                    }
-                    let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
-                    let fp = bridge.fingerprint(false).ok();
-                    let wire = if spawn_if_missing || bridge.is_running() {
-                        let raw = bridge.exchange(
-                            &json!({ "command": "status", "policyEpoch": policy_epoch }),
-                            spawn_if_missing,
-                        )?;
-                        serde_json::from_value::<HandoffWireStatus>(raw)
-                            .map_err(|e| format!("Invalid companion status payload: {e}"))?
-                    } else {
-                        HandoffWireStatus::default()
-                    };
-                    Ok(CompanionStatusOutcome {
-                        sidecar_path: HandoffBridge::locate_sidecar(),
-                        lan_origin: lan,
-                        fingerprint: fp,
-                        wire,
-                    })
+        self.spawn_companion_op(
+            busy_label,
+            true,
+            move |bridge| -> Result<CompanionStatusOutcome, String> {
+                if let Some(cmd) = pre_cmd {
+                    bridge.exchange(&cmd, spawn_if_missing)?;
+                }
+                let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
+                let fp = bridge.fingerprint(false).ok();
+                let wire = if spawn_if_missing || bridge.is_running() {
+                    let raw = bridge.exchange(
+                        &json!({ "command": "status", "policyEpoch": policy_epoch }),
+                        spawn_if_missing,
+                    )?;
+                    serde_json::from_value::<HandoffWireStatus>(raw)
+                        .map_err(|e| format!("Invalid companion status payload: {e}"))?
+                } else {
+                    HandoffWireStatus::default()
+                };
+                Ok(CompanionStatusOutcome {
+                    sidecar_path: HandoffBridge::locate_sidecar(),
+                    lan_origin: lan,
+                    fingerprint: fp,
+                    wire,
                 })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                this.finish_companion_status_op(op_gen, res, ok_msg, cx);
-            });
-        }));
-        cx.notify();
+            },
+            move |this, _, res, cx| match res {
+                Ok(out) => {
+                    this.companion.sidecar_path = out.sidecar_path;
+                    this.companion.lan_origin = out.lan_origin;
+                    if out.fingerprint.is_some() {
+                        this.companion.fingerprint = out.fingerprint;
+                    }
+                    let inviting = out.wire.inviting;
+                    this.guardian_vault_staged = this.companion.apply_wire(out.wire);
+                    if this.companion.pending_device.is_some() || !inviting {
+                        this.companion.invite = None;
+                        this.companion.poll_task = None;
+                    }
+                    this.companion.error = None;
+                    this.ok_note(ok_msg, cx);
+                }
+                Err(err) => {
+                    this.companion.error = Some(err);
+                    cx.notify();
+                }
+            },
+            cx,
+        );
     }
 
     pub(crate) fn refresh_companion_status(
@@ -987,24 +459,22 @@ impl RegentsWorkbenchView {
         if snap.locked
             || !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
         {
-            self.teardown_companion();
-            self.companion_error = Some(if snap.locked {
+            self.companion.teardown();
+            self.companion.error = Some(if snap.locked {
                 "Unlock Cloak to inspect Phone Companion.".into()
             } else {
                 "Phone Companion requires Cloud allowed with Offline Session off.".into()
             });
-            cx.notify();
-            return;
+            return cx.notify();
         }
         let sidecar = HandoffBridge::locate_sidecar();
-        self.companion_sidecar_path = sidecar.clone();
+        self.companion.sidecar_path = sidecar.clone();
         if sidecar.is_none() {
-            self.companion_busy = None;
-            self.companion_error = None;
-            cx.notify();
-            return;
+            self.companion.busy = None;
+            self.companion.error = None;
+            return cx.notify();
         }
-        let should_spawn = spawn_if_unpaired || self.companion_bridge.has_persisted_pairing();
+        let should_spawn = spawn_if_unpaired || self.companion.bridge.has_persisted_pairing();
         self.spawn_companion_status_cmd(
             "Checking companion…",
             None,
@@ -1024,140 +494,92 @@ impl RegentsWorkbenchView {
             return;
         }
         let sidecar = HandoffBridge::locate_sidecar();
-        self.companion_sidecar_path = sidecar.clone();
+        self.companion.sidecar_path = sidecar.clone();
         if sidecar.is_none() {
-            self.companion_error =
+            self.companion.error =
                 Some("Bundled `cloak-handoff` sidecar is not installed in this build.".into());
-            cx.notify();
-            return;
+            return cx.notify();
         }
-        self.companion_gen = self.companion_gen.saturating_add(1);
-        let op_gen = self.companion_gen;
-        self.companion_poll_task = None;
-        self.companion_invite = None;
-        self.companion_error = None;
-        self.companion_busy = Some("Starting cloak-handoff & generating 5m QR…");
-        let bridge = Arc::clone(&self.companion_bridge);
-        let saved_ts = self.companion_tailscale_origin.clone();
-        self.companion_task = Some(cx.spawn(async move |weak, cx| {
-            let res: Result<(CompanionInvite, String), String> = cx
-                .background_executor()
-                .spawn(async move {
-                    let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
-                    let ts = saved_ts.or_else(|| bridge.saved_tailscale_origin());
-                    if lan.is_none() && ts.is_none() {
-                        return Err(
-                            "Connect to Wi-Fi / LAN (or configure an HTTPS Tailscale address) before generating a pairing QR."
-                                .into(),
-                        );
-                    }
-                    let fp = bridge.fingerprint(true)?;
-                    let mut cmd = json!({ "command": "invite", "fingerprint": fp });
-                    if let Some(ref lan_url) = lan {
-                        cmd["lan"] = Value::String(lan_url.clone());
-                    }
-                    if let Some(ref ts_url) = ts {
-                        cmd["server"] = Value::String(ts_url.clone());
-                    }
-                    let raw = bridge.exchange(&cmd, true)?;
-                    let url = raw
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            "Pairing URL missing from `cloak-handoff` response.".to_string()
-                        })?
-                        .to_owned();
-                    let qr_matrix = Arc::new(encode_qr(url.as_bytes()).ok_or_else(|| {
-                        "Pairing URL from `cloak-handoff` exceeded scannable QR capacity."
-                            .to_string()
-                    })?);
-                    let expires_at_unix = raw
-                        .get("expiresAt")
-                        .and_then(Value::as_str)
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|dt| dt.timestamp())
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp() + DEFAULT_INVITE_TTL_SECS);
-                    let invite = CompanionInvite {
+        self.companion.poll_task = None;
+        self.companion.invite = None;
+        let saved_ts = self.companion.tailscale_origin.clone();
+        self.spawn_companion_op(
+            "Starting cloak-handoff & generating 5m QR…",
+            true,
+            move |bridge| -> Result<(CompanionInvite, String), String> {
+                let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
+                let ts = saved_ts.or_else(|| bridge.saved_tailscale_origin());
+                if lan.is_none() && ts.is_none() {
+                    return Err("Connect to Wi-Fi / LAN (or configure an HTTPS Tailscale address) before generating a pairing QR.".into());
+                }
+                let fp = bridge.fingerprint(true)?;
+                let mut cmd = json!({ "command": "invite", "fingerprint": fp });
+                if let Some(ref u) = lan {
+                    cmd["lan"] = Value::String(u.clone());
+                }
+                if let Some(ref u) = ts {
+                    cmd["server"] = Value::String(u.clone());
+                }
+                let raw = bridge.exchange(&cmd, true)?;
+                let str_field = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
+                let url = str_field("url").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Pairing URL missing from `cloak-handoff` response.".to_owned())?;
+                let qr = encode_qr(url.as_bytes())
+                    .ok_or_else(|| "Pairing URL from `cloak-handoff` exceeded scannable QR capacity.".to_owned())?;
+                let exp = raw
+                    .get("expiresAt")
+                    .and_then(Value::as_str)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp())
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp() + DEFAULT_INVITE_TTL_SECS);
+                Ok((
+                    CompanionInvite {
                         url,
-                        qr_matrix: Some(qr_matrix),
-                        spki_pin: raw
-                            .get("spkiPin")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        lan_origin: raw
-                            .get("lan")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .or(lan),
-                        tailscale_origin: raw
-                            .get("server")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .or(ts),
-                        expires_at_unix,
-                    };
-                    Ok((invite, fp))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.companion_gen != op_gen {
-                    return;
+                        qr_matrix: Some(qr),
+                        spki_pin: str_field("spkiPin"),
+                        lan_origin: str_field("lan").or(lan),
+                        tailscale_origin: str_field("server").or(ts),
+                        expires_at_unix: exp,
+                    },
+                    fp,
+                ))
+            },
+            |this, op_gen, res, cx| match res {
+                Ok((inv, fp)) => {
+                    this.companion.lan_origin = inv.lan_origin.clone();
+                    this.companion.fingerprint = Some(fp);
+                    this.companion.invite = Some(inv);
+                    this.companion.error = None;
+                    this.start_companion_invite_ticker(op_gen, cx);
+                    this.ok_note("Prepared live 5-minute pairing QR from `cloak-handoff`.", cx);
                 }
-                this.companion_busy = None;
-                let live_ok = this.service.snapshot().is_ok_and(|s| {
-                    !s.locked
-                        && regents_online_allowed(s.security_profile, s.offline_session_enforced)
-                });
-                if !live_ok {
-                    this.teardown_companion();
+                Err(err) => {
+                    this.companion.error = Some(err);
                     cx.notify();
-                    return;
                 }
-                match res {
-                    Ok((invite, fp)) => {
-                        this.companion_lan_origin = invite.lan_origin.clone();
-                        this.companion_fingerprint = Some(fp);
-                        this.companion_invite = Some(invite);
-                        this.companion_error = None;
-                        this.start_companion_invite_ticker(op_gen, cx);
-                        this.ok_note(
-                            "Prepared live 5-minute pairing QR from `cloak-handoff`.",
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        this.companion_error = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn start_companion_invite_ticker(&mut self, op_gen: u64, cx: &mut Context<Self>) {
-        let bridge = Arc::clone(&self.companion_bridge);
-        self.companion_poll_task = Some(cx.spawn(async move |weak, cx| {
+        let bridge = Arc::clone(&self.companion.bridge);
+        self.companion.poll_task = Some(cx.spawn(async move |weak, cx| {
             let mut ticks = 0u32;
             loop {
                 smol::Timer::after(Duration::from_secs(1)).await;
                 ticks = ticks.wrapping_add(1);
-                let mut should_continue = false;
-                let mut should_poll = false;
-                let mut policy_epoch = 0u64;
+                let (mut cont, mut poll, mut epoch) = (false, false, 0u64);
                 let _ = weak.update(cx, |this, cx| {
-                    if this.companion_gen != op_gen || !this.is_visible {
+                    if this.companion.gen_id != op_gen || !this.is_visible {
                         return;
                     }
-                    let Some(ref mut invite) = this.companion_invite else {
+                    let Some(inv) = this.companion.invite.as_mut() else {
                         return;
                     };
-                    let now = chrono::Utc::now().timestamp();
                     cx.notify();
-                    if now >= invite.expires_at_unix {
-                        invite.qr_matrix = None;
+                    if chrono::Utc::now().timestamp() >= inv.expires_at_unix {
+                        inv.qr_matrix = None;
                         return;
                     }
                     if let Ok(snap) = this.service.snapshot()
@@ -1167,129 +589,99 @@ impl RegentsWorkbenchView {
                             snap.offline_session_enforced,
                         )
                     {
-                        should_continue = true;
-                        should_poll =
-                            (ticks == 1 || ticks.is_multiple_of(3)) && bridge.is_running();
-                        policy_epoch = snap.policy_epoch;
+                        cont = true;
+                        poll = (ticks == 1 || ticks.is_multiple_of(3)) && bridge.is_running();
+                        epoch = snap.policy_epoch;
                     }
                 });
-                if !should_continue {
+                if !cont {
                     break;
                 }
-                if should_poll {
-                    let b = Arc::clone(&bridge);
-                    let polled = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let raw = b.exchange(
-                                &json!({ "command": "status", "policyEpoch": policy_epoch }),
-                                false,
-                            )?;
-                            serde_json::from_value::<HandoffWireStatus>(raw)
-                                .map_err(|e| e.to_string())
-                        })
-                        .await;
-                    let mut stop_now = false;
-                    let _ = weak.update(cx, |this, cx| {
-                        if this.companion_gen != op_gen {
-                            stop_now = true;
-                            return;
-                        }
-                        let live_ok = this.service.snapshot().is_ok_and(|s| {
-                            !s.locked
-                                && regents_online_allowed(
-                                    s.security_profile,
-                                    s.offline_session_enforced,
-                                )
-                        });
-                        if !live_ok {
-                            this.teardown_companion();
-                            cx.notify();
-                            stop_now = true;
-                            return;
-                        }
-                        match polled {
-                            Ok(wire) => {
-                                this.companion_paired_device = wire.name;
-                                this.companion_devices = wire.devices;
-                                this.companion_pending_device = wire.pending;
-                                this.companion_pending_request_id =
-                                    this.companion_pending_device.as_ref().and(wire.request_id);
-                                this.guardian_vault_staged = wire.has_guardian_bundle;
-                                if this.companion_pending_device.is_some() {
-                                    this.companion_invite = None;
-                                    this.ok_note(
-                                        "Phone pairing request received — approve or deny below.",
-                                        cx,
-                                    );
-                                    stop_now = true;
-                                } else if !wire.inviting {
-                                    if let Some(inv) = this.companion_invite.as_mut() {
-                                        inv.expires_at_unix = 0;
-                                        inv.qr_matrix = None;
-                                    }
-                                    stop_now = true;
-                                }
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                this.companion_error = Some(err);
-                                stop_now = true;
-                                cx.notify();
-                            }
-                        }
-                    });
-                    if stop_now {
-                        break;
+                if !poll {
+                    continue;
+                }
+                let b = Arc::clone(&bridge);
+                let polled = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let raw = b.exchange(
+                            &json!({ "command": "status", "policyEpoch": epoch }),
+                            false,
+                        )?;
+                        serde_json::from_value::<HandoffWireStatus>(raw).map_err(|e| e.to_string())
+                    })
+                    .await;
+                let mut stop = false;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.companion.gen_id != op_gen {
+                        stop = true;
+                        return;
                     }
+                    if !this.is_companion_online_unlocked() {
+                        this.companion.teardown();
+                        cx.notify();
+                        stop = true;
+                        return;
+                    }
+                    match polled {
+                        Ok(wire) => {
+                            let inviting = wire.inviting;
+                            this.guardian_vault_staged = this.companion.apply_wire(wire);
+                            if this.companion.pending_device.is_some() {
+                                this.companion.invite = None;
+                                this.ok_note(
+                                    "Phone pairing request received — approve or deny below.",
+                                    cx,
+                                );
+                                stop = true;
+                            } else if !inviting {
+                                if let Some(inv) = this.companion.invite.as_mut() {
+                                    inv.expires_at_unix = 0;
+                                    inv.qr_matrix = None;
+                                }
+                                stop = true;
+                            }
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            this.companion.error = Some(err);
+                            stop = true;
+                            cx.notify();
+                        }
+                    }
+                });
+                if stop {
+                    break;
                 }
             }
         }));
     }
 
     pub(crate) fn cancel_companion_invite(&mut self, cx: &mut Context<Self>) {
-        self.companion_gen = self.companion_gen.saturating_add(1);
-        let op_gen = self.companion_gen;
-        self.companion_poll_task = None;
-        self.companion_invite = None;
-        self.companion_error = None;
-        if !self.companion_bridge.is_running() {
-            self.ok_note("Cancelled pairing QR.", cx);
-            return;
+        self.companion.poll_task = None;
+        self.companion.invite = None;
+        self.companion.error = None;
+        if !self.companion.bridge.is_running() {
+            self.companion.gen_id = self.companion.gen_id.saturating_add(1);
+            return self.ok_note("Cancelled pairing QR.", cx);
         }
-        let bridge = Arc::clone(&self.companion_bridge);
-        self.companion_busy = Some("Cancelling invite…");
-        self.companion_task = Some(cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    bridge.exchange(&json!({ "command": "revoke", "id": "pending" }), false)
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.companion_gen != op_gen {
-                    return;
-                }
-                this.companion_busy = None;
-                if this.service.snapshot().is_ok_and(|s| s.locked) {
-                    this.teardown_companion();
+        self.spawn_companion_op(
+            "Cancelling invite…",
+            false,
+            |bridge| bridge.exchange(&json!({ "command": "revoke", "id": "pending" }), false),
+            |this, _, res, cx| match res {
+                Ok(_) => this.ok_note("Cancelled active Phone Companion pairing QR.", cx),
+                Err(err) => {
+                    this.companion.error = Some(err);
                     cx.notify();
-                    return;
                 }
-                match res {
-                    Ok(_) => this.ok_note("Cancelled active Phone Companion pairing QR.", cx),
-                    Err(err) => {
-                        this.companion_error = Some(err);
-                        cx.notify();
-                    }
-                }
-            });
-        }));
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(crate) fn copy_companion_invite_url(&mut self, cx: &mut Context<Self>) {
-        if let Some(inv) = &self.companion_invite {
+        if let Some(inv) = &self.companion.invite {
             if chrono::Utc::now().timestamp() >= inv.expires_at_unix {
                 return self.fail(
                     "Pairing QR expired — click Regenerate for a fresh link.",
@@ -1313,7 +705,7 @@ impl RegentsWorkbenchView {
         ) {
             return;
         }
-        let Some(req_id) = self.companion_pending_request_id.clone() else {
+        let Some(req_id) = self.companion.pending_request_id.clone() else {
             return self.fail("No pending pairing request to resolve.", cx);
         };
         let policy_epoch = self.session.read(cx).policy_epoch;
@@ -1344,42 +736,25 @@ impl RegentsWorkbenchView {
         if snap.locked {
             return self.fail("Unlock Cloak before unpairing a phone.", cx);
         }
-        let online = regents_online_allowed(snap.security_profile, snap.offline_session_enforced);
-        self.companion_poll_task = None;
-        self.companion_invite = None;
-        self.companion_error = None;
-        if !online {
-            self.companion_gen = self.companion_gen.saturating_add(1);
-            let op_gen = self.companion_gen;
-            let bridge = Arc::clone(&self.companion_bridge);
-            self.companion_busy = Some("Clearing local pairing…");
-            self.companion_task = Some(cx.spawn(async move |weak, cx| {
-                cx.background_executor()
-                    .spawn(async move {
-                        bridge.clear_persisted_pairing_offline();
-                    })
-                    .await;
-                let _ = weak.update(cx, |this, cx| {
-                    if this.companion_gen != op_gen {
-                        return;
-                    }
-                    this.companion_busy = None;
-                    if this.service.snapshot().is_ok_and(|s| s.locked) {
-                        this.teardown_companion();
-                        cx.notify();
-                        return;
-                    }
-                    this.companion_devices.clear();
-                    this.companion_paired_device = None;
-                    this.companion_pending_device = None;
-                    this.companion_pending_request_id = None;
-                    this.companion_tailscale_origin = None;
+        self.companion.poll_task = None;
+        self.companion.invite = None;
+        self.companion.error = None;
+        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
+            return self.spawn_companion_op(
+                "Clearing local pairing…",
+                false,
+                |bridge| bridge.clear_persisted_pairing_offline(),
+                |this, _, (), cx| {
+                    this.companion.devices.clear();
+                    this.companion.paired_device = None;
+                    this.companion.pending_device = None;
+                    this.companion.pending_request_id = None;
+                    this.companion.tailscale_origin = None;
                     this.guardian_vault_staged = false;
                     this.ok_note("Cleared persisted Phone Companion pairing locally.", cx);
-                });
-            }));
-            cx.notify();
-            return;
+                },
+                cx,
+            );
         }
         let cmd = match device_id {
             Some(id) => json!({ "command": "revoke", "id": id }),
@@ -1395,19 +770,17 @@ impl RegentsWorkbenchView {
         );
     }
 
-    /// Typed sub-route entry point preserving case-sensitive `item_id` and restoring the user's
-    /// selected Regents result when returning to the same slug.
     pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {
         let target = sub.map(RegentsSlug::from_slug).unwrap_or(self.active_slug);
-        let slug_changed = self.active_slug != target;
+        let changed = self.active_slug != target;
         self.invalidate_in_flight();
         self.active_slug = target;
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             self.selected_result_id = Some(id.to_owned());
-        } else if slug_changed {
+        } else if changed {
             self.selected_result_id = None;
         }
-        if slug_changed {
+        if changed {
             self.filter_query.clear();
             self.pending_clear_search = true;
             self.reset_scroll();
@@ -1426,7 +799,7 @@ impl RegentsWorkbenchView {
             let mk = |ph: &'static str, w: &mut Window, cx: &mut Context<Self>| {
                 cx.new(|cx| InputState::new(w, cx).placeholder(ph))
             };
-            let (search, draft_title, draft_body, siwa_name, siwa_code, guardian_pass) = (
+            let (search, d_title, d_body, s_name, s_code, g_pass) = (
                 mk("Filter Regents results...", window, cx),
                 mk("Session draft title...", window, cx),
                 mk(
@@ -1438,10 +811,10 @@ impl RegentsWorkbenchView {
                 mk("One-time pairing code from Regents Web", window, cx),
                 mk("Recovery passphrase (12+ characters)", window, cx),
             );
-            let sub_change = |inp: &Entity<InputState>,
-                              w: &mut Window,
-                              cx: &mut Context<Self>,
-                              f: fn(&mut Self, String)| {
+            let sub = |inp: &Entity<InputState>,
+                       w: &mut Window,
+                       cx: &mut Context<Self>,
+                       f: fn(&mut Self, String)| {
                 cx.subscribe_in(inp, w, move |this, st, ev: &InputEvent, _, cx| {
                     if matches!(ev, InputEvent::Change) {
                         f(this, st.read(cx).value().to_string());
@@ -1449,30 +822,29 @@ impl RegentsWorkbenchView {
                     }
                 })
             };
-            let subs = [
-                sub_change(&search, window, cx, |t, v| {
+            self._subscriptions.extend([
+                sub(&search, window, cx, |t, v| {
                     t.filter_query = v;
                     t.reset_scroll();
                 }),
-                sub_change(&draft_title, window, cx, |t, v| {
+                sub(&d_title, window, cx, |t, v| {
                     if let Some(d) = t.drafts.get_mut(&t.active_slug) {
                         d.title = v;
                     }
                 }),
-                sub_change(&draft_body, window, cx, |t, v| {
+                sub(&d_body, window, cx, |t, v| {
                     if let Some(d) = t.drafts.get_mut(&t.active_slug) {
                         d.body = v;
                     }
                 }),
-                sub_change(&siwa_code, window, cx, |_, _| {}),
-            ];
+                sub(&s_code, window, cx, |_, _| {}),
+            ]);
             self.search_input = Some(search);
-            self.draft_title_input = Some(draft_title);
-            self.draft_body_input = Some(draft_body);
-            self.siwa_name_input = Some(siwa_name);
-            self.siwa_code_input = Some(siwa_code);
-            self.guardian_pass_input = Some(guardian_pass);
-            self._subscriptions.extend(subs);
+            self.draft_title_input = Some(d_title);
+            self.draft_body_input = Some(d_body);
+            self.siwa_name_input = Some(s_name);
+            self.siwa_code_input = Some(s_code);
+            self.guardian_pass_input = Some(g_pass);
         }
         if self.pending_clear_secrets {
             self.clear_secret_inputs(window, cx);
@@ -1482,8 +854,7 @@ impl RegentsWorkbenchView {
             Self::set_input(&self.search_input, String::new(), window, cx);
         }
         if self.mounted_window_id.is_none() {
-            let win_id = window.window_handle().window_id();
-            let ws_id = self.workspace_entity_id;
+            let (win_id, ws_id) = (window.window_handle().window_id(), self.workspace_entity_id);
             self.mounted_window_id = Some(win_id);
             self._subscriptions
                 .push(cx.on_window_closed(move |cx, closed_id| {
@@ -1554,25 +925,24 @@ impl RegentsWorkbenchView {
         if !now_visible {
             self.invalidate_in_flight();
             self.pending_external_url = None;
-            self.companion_poll_task = None;
+            self.companion.poll_task = None;
         } else {
             self.on_session_changed(sess, cx);
-            let online =
-                regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
-            if let Some(inv) = self.companion_invite.as_mut()
-                && chrono::Utc::now().timestamp() >= inv.expires_at_unix
+            let now = chrono::Utc::now().timestamp();
+            if let Some(inv) = self.companion.invite.as_mut()
+                && now >= inv.expires_at_unix
             {
                 inv.qr_matrix = None;
             }
-            if online
-                && !sess.locked
+            if !sess.locked
+                && regents_online_allowed(sess.security_profile, sess.offline_session_enforced)
                 && self
-                    .companion_invite
+                    .companion
+                    .invite
                     .as_ref()
-                    .is_some_and(|i| chrono::Utc::now().timestamp() < i.expires_at_unix)
+                    .is_some_and(|i| now < i.expires_at_unix)
             {
-                let op_gen = self.companion_gen;
-                self.start_companion_invite_ticker(op_gen, cx);
+                self.start_companion_invite_ticker(self.companion.gen_id, cx);
             }
         }
         cx.notify();
@@ -1580,30 +950,21 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn sync_session_posture(&mut self, sess: &AppSession) -> bool {
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
-        let posture_changed = sess.security_profile != self.last_profile
+        let changed = sess.security_profile != self.last_profile
             || sess.offline_session_enforced != self.last_offline;
         let pkce_pending = matches!(self.account_state, PkceDeviceLinkState::Pending { .. });
-        let companion_active = self.companion_invite.is_some()
-            || self.companion_pending_device.is_some()
-            || self.companion_busy.is_some()
-            || self.companion_task.is_some()
-            || self.companion_poll_task.is_some()
-            || self.companion_bridge.is_running();
-        let qr_visible = self.expanded_aztec_qr.is_some() || self.pkce_qr_matrix.is_some();
-        let needs_close = (sess.locked
-            && (self.guardian_modal_open
-                || self.agents_modal_open
-                || self.editing_draft
-                || self.pending_external_url.is_some()
-                || companion_active
-                || qr_visible
-                || pkce_pending))
-            || (!online
-                && (self.pending_external_url.is_some()
-                    || companion_active
-                    || qr_visible
-                    || pkce_pending));
-        if !posture_changed && !needs_close {
+        let active_online = self.pending_external_url.is_some()
+            || self.companion.is_active()
+            || self.expanded_aztec_qr.is_some()
+            || self.pkce_qr_matrix.is_some()
+            || pkce_pending;
+        let needs_close = (!online && active_online)
+            || (sess.locked
+                && (active_online
+                    || self.guardian_modal_open
+                    || self.agents_modal_open
+                    || self.editing_draft));
+        if !changed && !needs_close {
             return false;
         }
         self.invalidate_in_flight();
@@ -1612,7 +973,7 @@ impl RegentsWorkbenchView {
             self.pending_clear_secrets = true;
             self.expanded_aztec_qr = None;
             self.pkce_qr_matrix = None;
-            self.teardown_companion();
+            self.companion.teardown();
             if pkce_pending {
                 self.account_state = PkceDeviceLinkState::Disconnected;
             }
@@ -1695,17 +1056,17 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn filtered_results(&self) -> Vec<RegentsResultItem> {
         let q = self.filter_query.trim().to_ascii_lowercase();
-        let filter_lane =
+        let by_lane =
             self.active_slug == RegentsSlug::Techtree && self.techtree_lane != "All lanes";
         self.results_by_slug
             .get(&self.active_slug)
             .map(|items| {
                 items
                     .iter()
-                    .filter(|item| {
-                        (!filter_lane || item.lane.eq_ignore_ascii_case(self.techtree_lane))
+                    .filter(|i| {
+                        (!by_lane || i.lane.eq_ignore_ascii_case(self.techtree_lane))
                             && (q.is_empty()
-                                || [&item.title, &item.detail, &item.kind]
+                                || [&i.title, &i.detail, &i.kind]
                                     .iter()
                                     .any(|f| f.to_ascii_lowercase().contains(&q)))
                     })
@@ -1734,67 +1095,64 @@ impl RegentsWorkbenchView {
         if !self.is_visible {
             return;
         }
-        let snap = match self.service.snapshot() {
-            Ok(s) => s,
-            Err(err) => return self.fail(format!("DesktopService snapshot failed: {err}"), cx),
+        let Ok(snap) = self.service.snapshot() else {
+            return self.fail("DesktopService snapshot failed.", cx);
         };
         let spec = self.active_slug.spec();
         if !spec.local_only_capable
             && !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
         {
             return self.fail(
-                concat!(
-                    "Public Regents lookups are paused under Local only or Offline Session. ",
-                    "Local identities, Defend records, and drafts stay available."
-                ),
+                "Public Regents lookups are paused under Local only or Offline Session. Local \
+                 identities, Defend records, and drafts stay available.",
                 cx,
             );
         }
         self.invalidate_in_flight();
-        if self.active_slug == RegentsSlug::Mobile {
-            self.refresh_companion_status(false, cx);
-            return;
-        }
-        if self.active_slug == RegentsSlug::Siwa && self.break_ui_mode == BreakUiMode::Normal {
-            self.siwa_agents = load_readonly_siwa_agents(&self.service);
-            self.selected_siwa_id = self.siwa_agents.first().map(|a| a.agent_id.clone());
-            return self.ok_note(
+        match self.active_slug {
+            RegentsSlug::Mobile => self.refresh_companion_status(false, cx),
+            RegentsSlug::Siwa if self.break_ui_mode == BreakUiMode::Normal => {
+                self.siwa_agents = load_readonly_siwa_agents(&self.service);
+                self.selected_siwa_id = self.siwa_agents.first().map(|a| a.agent_id.clone());
+                self.ok_note(
+                    format!(
+                        "Scanned local SIWA vault read-only: {} found on this device.",
+                        human_plural(self.siwa_agents.len(), "identity", "identities")
+                    ),
+                    cx,
+                );
+            }
+            RegentsSlug::Defend => {
+                let sample = json!({
+                    "schema_version": "regents.repair-record.v1",
+                    "recorded_check": {
+                        "recipe_id": "ssh-known-hosts-pin",
+                        "observed_at": now_rfc3339(chrono::Utc::now()),
+                        "before_status": "fail", "after_status": "pass"
+                    }
+                });
+                let ok = sample["schema_version"] == "regents.repair-record.v1"
+                    && sample["recorded_check"]["recipe_id"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty());
+                self.ok_note(
+                    if ok {
+                        "Defend offline schema validated (regents.repair-record.v1 · read-only \
+                         local check)."
+                    } else {
+                        "Defend sample record failed schema validation."
+                    },
+                    cx,
+                );
+            }
+            _ => self.ok_note(
                 format!(
-                    "Scanned local SIWA vault read-only: {} found on this device.",
-                    human_plural(self.siwa_agents.len(), "identity", "identities")
+                    "{}: checked {} against live service snapshot (gen {}, epoch {}).",
+                    spec.display_title, op_label, snap.service_generation, snap.policy_epoch
                 ),
                 cx,
-            );
-        }
-        if self.active_slug == RegentsSlug::Defend {
-            let sample = serde_json::json!({
-                "schema_version": "regents.repair-record.v1",
-                "recorded_check": {
-                    "recipe_id": "ssh-known-hosts-pin",
-                    "observed_at": now_rfc3339(chrono::Utc::now()),
-                    "before_status": "fail", "after_status": "pass"
-                }
-            });
-            let ok = sample["schema_version"] == "regents.repair-record.v1"
-                && sample["recorded_check"]["recipe_id"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty());
-            return self.ok_note(
-                if ok {
-                    "Defend offline schema validated (regents.repair-record.v1 · read-only local check)."
-                } else {
-                    "Defend sample record failed schema validation."
-                },
-                cx,
-            );
-        }
-        self.ok_note(
-            format!(
-                "{}: checked {} against live service snapshot (gen {}, epoch {}).",
-                spec.display_title, op_label, snap.service_generation, snap.policy_epoch
             ),
-            cx,
-        );
+        }
     }
 
     pub(crate) fn start_pkce_device_link(&mut self, cx: &mut Context<Self>) {
@@ -1809,10 +1167,10 @@ impl RegentsWorkbenchView {
             Ok(pair) => pair,
             Err(err) => return self.fail(format!("PKCE CSPRNG generation failed: {err}"), cx),
         };
-        let pkce_url = format!(
+        let url = format!(
             "https://regents.sh/account/link?code_challenge={challenge}&code_challenge_method=S256"
         );
-        self.pkce_qr_matrix = encode_qr(pkce_url.as_bytes()).map(Arc::new);
+        self.pkce_qr_matrix = encode_qr(url.as_bytes());
         self.account_state = PkceDeviceLinkState::Pending {
             code_challenge_s256: challenge,
             expires_at_unix: chrono::Utc::now().timestamp() + 300,
@@ -1843,11 +1201,17 @@ impl RegentsWorkbenchView {
             .is_some_and(|(id, _)| id == &session_id)
         {
             self.expanded_aztec_qr = None;
+            cx.notify();
+        } else if let Some(m) = encode_qr(qr_url.as_bytes()) {
+            self.expanded_aztec_qr = Some((session_id, m));
+            cx.notify();
         } else {
-            self.expanded_aztec_qr =
-                encode_qr(qr_url.as_bytes()).map(|m| (session_id, Arc::new(m)));
+            self.expanded_aztec_qr = None;
+            self.fail(
+                "Aztec handoff URL exceeded QR capacity — copy the link instead.",
+                cx,
+            );
         }
-        cx.notify();
     }
 
     pub(crate) fn verify_and_download_techtree_order(
@@ -1885,10 +1249,12 @@ impl RegentsWorkbenchView {
         if self.session.read(cx).locked {
             return self.fail("Unlock Cloak before creating a SIWA identity.", cx);
         }
-        let raw = Self::read_input(&self.siwa_name_input, cx);
-        let clean = cloak_core::PrivacyShield::strip_invisible_smuggling_chars(&raw)
-            .trim()
-            .to_owned();
+        let clean = cloak_core::PrivacyShield::strip_invisible_smuggling_chars(&Self::read_input(
+            &self.siwa_name_input,
+            cx,
+        ))
+        .trim()
+        .to_owned();
         if clean.is_empty() || clean.chars().count() > 80 {
             return self.fail("Enter an agent name between 1 and 80 characters.", cx);
         }
@@ -1933,8 +1299,10 @@ impl RegentsWorkbenchView {
                 cx,
             );
         }
-        let code = Self::read_input(&self.siwa_code_input, cx);
-        if code.trim().is_empty() {
+        if Self::read_input(&self.siwa_code_input, cx)
+            .trim()
+            .is_empty()
+        {
             return self.fail("Enter a one-time pairing code from Regents Web.", cx);
         }
         Self::set_input(&self.siwa_code_input, String::new(), window, cx);
@@ -1951,11 +1319,11 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn aztec_companion_summary(&self, sess: &AppSession) -> AztecCompanionSummary {
         let caps = self.service.platform_capabilities();
-        let now_unix = chrono::Utc::now().timestamp();
+        let now = chrono::Utc::now().timestamp();
         let pending = self
             .aztec_handoffs
             .iter()
-            .filter(|s| !s.effective_status(now_unix).is_terminal())
+            .filter(|s| !s.effective_status(now).is_terminal())
             .count();
         let pxe_ready = caps.os == "macos" && !sess.offline_session_enforced;
         AztecCompanionSummary {
@@ -2025,25 +1393,20 @@ impl RegentsWorkbenchView {
             AztecZkTlsScheme::PeerTeeNitroV3,
             "aztec-testnet",
         );
-        let req_json = serde_json::json!({
+        let req_json = json!({
             "action": act, "fiatCurrency": cur, "fiatAmountMinor": minor, "targetAsset": "OXDAI",
-            "network": net, "zkTlsScheme": scheme, "revolutRevtag": "@revolut-preview-escrow",
-            "memoTag": "desktop-handoff",
+            "network": net, "zkTlsScheme": scheme, "revolutRevtag": "@revolut-preview-escrow", "memoTag": "desktop-handoff",
         });
-        let intent_hash = cloak_core::jcs::sha256_prefixed_jcs(&req_json).unwrap_or_else(|_| {
-            format!(
-                "sha256:{}",
-                cloak_core::trust_bundle::sha256_hex(sid.as_bytes())
-            )
-        });
+        let intent_hash = cloak_core::jcs::sha256_prefixed_jcs(&req_json)
+            .unwrap_or_else(|_| sha256_prefixed(&sid));
         let fp = &cloak_core::trust_bundle::sha256_hex(sid.as_bytes())[..16];
         let qr_url = AztecHandoffQRCodec::encode_url(&sid, act, net, fp, &exp).filter(|u| {
             AztecHandoffQRCodec::parse_url(u).is_some_and(|p| p.v == 1 && p.session_id == sid)
         });
-        let expanded_qr = qr_url
+        self.expanded_aztec_qr = qr_url
             .as_deref()
             .and_then(|u| encode_qr(u.as_bytes()))
-            .map(|m| (sid.clone(), Arc::new(m)));
+            .map(|m| (sid.clone(), m));
         let mut session = AztecZkTlsHandoffSession::new_intent(
             sid.clone(),
             (act, cur, minor, scheme),
@@ -2053,14 +1416,7 @@ impl RegentsWorkbenchView {
         );
         session.memo_tag = Some("desktop-handoff".into());
         self.aztec_handoffs.insert(0, session);
-        self.expanded_aztec_qr = expanded_qr;
-        self.ok_note(
-            format!(
-                "Created aztec-zktls Revolut intent preview {} (regentsmobile://aztec-handoff QR ready).",
-                &sid[..8]
-            ),
-            cx,
-        );
+        self.ok_note(format!("Created aztec-zktls Revolut intent preview {} (regentsmobile://aztec-handoff QR ready).", &sid[..8]), cx);
     }
 
     pub(crate) fn submit_aztec_zktls_proof(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -2081,18 +1437,13 @@ impl RegentsWorkbenchView {
                 cx,
             );
         }
-        let (fiat_currency, fiat_amount_minor) =
-            (existing.fiat_currency.code(), existing.fiat_amount_minor);
-        let proof_commitment = format!(
-            "sha256:{}",
-            cloak_core::trust_bundle::sha256_hex(
-                format!("{session_id}:cHJldmlldy16a3Rscy1wcm9vZg==").as_bytes()
-            )
-        );
+        let (cur, minor) = (existing.fiat_currency.code(), existing.fiat_amount_minor);
+        let proof_commitment =
+            sha256_prefixed(&format!("{session_id}:cHJldmlldy16a3Rscy1wcm9vZg=="));
         let nullifier_hash = format!(
             "0x{}",
             cloak_core::trust_bundle::sha256_hex(
-                format!("nullifier:{session_id}:{fiat_currency}:{fiat_amount_minor}").as_bytes()
+                format!("nullifier:{session_id}:{cur}:{minor}").as_bytes()
             )
         );
         if self.spent_nullifiers.contains(&nullifier_hash) {
@@ -2114,9 +1465,7 @@ impl RegentsWorkbenchView {
             entry.revision = entry.revision.saturating_add(1);
             entry.updated_at = now_rfc3339(now);
             self.ok_note(
-                format!(
-                    "Preview proof staged for {fiat_currency} {fiat_amount_minor} minor units."
-                ),
+                format!("Preview proof staged for {cur} {minor} minor units."),
                 cx,
             );
         }
@@ -2144,7 +1493,6 @@ impl RegentsWorkbenchView {
         }
         let caps = self.service.platform_capabilities();
         let now = chrono::Utc::now();
-        let now_str = now_rfc3339(now);
         let Some(entry) = self
             .aztec_handoffs
             .iter_mut()
@@ -2183,7 +1531,7 @@ impl RegentsWorkbenchView {
             if self.spent_nullifiers.contains(&nullifier) {
                 return self.fail("Replay refused: nullifier hash already spent.", cx);
             }
-            let meta = serde_json::json!({
+            let meta = json!({
                 "protocolBadge": "Aztec zk.money Revolut zkTLS", "network": entry.network,
                 "isPreviewNetwork": entry.is_preview_network, "fiatRail": entry.fiat_rail,
                 "fiatAmountDisplay": entry.expected_amount_display,
@@ -2217,7 +1565,7 @@ impl RegentsWorkbenchView {
             "Aztec zkTLS handoff declined safely.".into()
         };
         entry.revision = entry.revision.saturating_add(1);
-        entry.updated_at = now_str;
+        entry.updated_at = now_rfc3339(now);
         self.ok_note(note, cx);
     }
 
@@ -2230,8 +1578,12 @@ impl RegentsWorkbenchView {
             self.clear_secret_inputs(window, cx);
             return self.fail("Unlock Cloak before staging a Guardian Vault backup.", cx);
         }
-        let pass = Self::read_input(&self.guardian_pass_input, cx);
-        if pass.trim().chars().count() < 12 {
+        if Self::read_input(&self.guardian_pass_input, cx)
+            .trim()
+            .chars()
+            .count()
+            < 12
+        {
             return self.fail("Use a recovery passphrase of at least 12 characters.", cx);
         }
         Self::set_input(&self.guardian_pass_input, String::new(), window, cx);

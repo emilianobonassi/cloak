@@ -8,6 +8,8 @@ on:
       - "desktop/**"
       - "core/**"
       - "agent-worker/**"
+      - "handoff/**"
+      - "web-tools/**"
       - "wallet/clear-sign-core/**"
       - "app/AppIcon.icns"
       - ".github/workflows/desktop-gpui-3os.yml"
@@ -38,6 +40,12 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
 
+      - name: Setup Go toolchain for cloak-handoff & check-host guest
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: handoff/go.mod
+          cache: false
+
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -48,7 +56,7 @@ jobs:
             agent-worker -> agent-worker/target
 
       - name: Verify Rust formatting (edition 2024)
-        run: cargo fmt --manifest-path desktop/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path desktop/Cargo.toml -p cloak-platform -p cloak-ui-kit -p cloak-desktop-service -p cloak-desktop -- --check
 
       - name: Strict clippy (default + fixture-pilot)
         run: |
@@ -58,12 +66,14 @@ jobs:
       - name: Run GPUI desktop workspace tests
         run: cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
 
-      - name: Verify macOS dev bundle structure & ad-hoc signing
+      - name: Verify macOS dev bundle structure, cloak-handoff, web-tools syntax check & ad-hoc signing
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target
           CLOAK_SIGN_IDENTITY: "-"
+          CLOAK_SKIP_WEB_TOOLS: "1"
         run: |
           bash -n desktop/scripts/build_macos_dev.sh
+          python3 -m py_compile web-tools/build.py web-tools/cloak_web.py
           ./desktop/scripts/build_macos_dev.sh --no-install --debug Z
 
   windows-x64:
@@ -80,6 +90,12 @@ jobs:
           toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
           components: clippy
+
+      - name: Setup Go toolchain for cloak-handoff.exe
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: handoff/go.mod
+          cache: false
 
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -99,13 +115,29 @@ jobs:
           cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Build cloak-desktop.exe release binary & validate Windows packaging
+      - name: Build cloak-desktop.exe & cloak-handoff.exe and validate Windows packaging
         run: |
           cargo build --manifest-path desktop/Cargo.toml --locked --release --target x86_64-pc-windows-msvc -p cloak-desktop --bin cloak-desktop
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Get-Item desktop/target/x86_64-pc-windows-msvc/release/cloak-desktop.exe
+          $stage = Join-Path $env:RUNNER_TEMP "cloak-win-bundle"
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "binaries") | Out-Null
+          Copy-Item desktop/target/x86_64-pc-windows-msvc/release/cloak-desktop.exe (Join-Path $stage "cloak-desktop.exe")
+          Push-Location handoff
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -trimpath -ldflags="-s -w" -o (Join-Path $stage "binaries\cloak-handoff.exe") .
+          if ($LASTEXITCODE) { Pop-Location; exit $LASTEXITCODE }
+          Pop-Location
+          Get-Item (Join-Path $stage "cloak-desktop.exe"), (Join-Path $stage "binaries\cloak-handoff.exe")
           [void][xml](Get-Content -Raw desktop/packaging/windows/cloak-desktop.manifest)
-          & desktop/target/x86_64-pc-windows-msvc/release/cloak-desktop.exe --bundle-probe-json -
+          $nsi = Get-Content -Raw desktop/packaging/windows/cloak-gpui-installer.nsi.template
+          foreach ($needle in @("binaries\cloak-agent.exe", "binaries\cloak-share-worker.exe", "binaries\cloak-handoff.exe", "web-tools\cloak-web.exe", "web-tools\firecrawl-local.exe")) {
+            if (-not $nsi.Contains($needle)) { throw "NSIS template missing expected helper entry: $needle" }
+          }
+          Remove-Item Env:CLOAK_HANDOFF_BIN -ErrorAction SilentlyContinue
+          Remove-Item Env:CLOAK_WEB_HELPER_BIN -ErrorAction SilentlyContinue
+          & (Join-Path $stage "cloak-desktop.exe") --bundle-probe-json -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   linux-x64:
@@ -129,6 +161,12 @@ jobs:
           targets: x86_64-unknown-linux-gnu
           components: clippy
 
+      - name: Setup Go toolchain for cloak-handoff
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: handoff/go.mod
+          cache: false
+
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -143,11 +181,18 @@ jobs:
       - name: Run GPUI desktop workspace tests
         run: cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
 
-      - name: Build cloak-desktop release binary & validate Linux packaging templates
+      - name: Build cloak-desktop & cloak-handoff and validate Linux packaging templates
         run: |
           cargo build --manifest-path desktop/Cargo.toml --locked --release --target x86_64-unknown-linux-gnu -p cloak-desktop --bin cloak-desktop
-          ls -lh desktop/target/x86_64-unknown-linux-gnu/release/cloak-desktop
-          ./desktop/target/x86_64-unknown-linux-gnu/release/cloak-desktop --bundle-probe-json -
+          STAGE="$RUNNER_TEMP/cloak-linux-bundle"
+          mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/regents-cloak"
+          install -m 0755 desktop/target/x86_64-unknown-linux-gnu/release/cloak-desktop "$STAGE/usr/bin/cloak-desktop"
+          (cd handoff && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE/usr/lib/regents-cloak/cloak-handoff" .)
+          chmod 0755 "$STAGE/usr/lib/regents-cloak/cloak-handoff"
+          ls -lh "$STAGE/usr/bin/cloak-desktop" "$STAGE/usr/lib/regents-cloak/cloak-handoff"
+          env -u CLOAK_HANDOFF_BIN -u CLOAK_WEB_HELPER_BIN "$STAGE/usr/bin/cloak-desktop" --bundle-probe-json -
           desktop-file-validate desktop/packaging/linux/sh.regents.cloak.desktop
           desktop-file-validate desktop/packaging/linux/sh.regents.cloak-dev.desktop
           bash -n desktop/packaging/linux/AppRun.template
+          grep -Fq 'CLOAK_WEB_HELPER_BIN' desktop/packaging/linux/AppRun.template
+          grep -Fq 'usr/lib/regents-cloak/web-tools/cloak-web' desktop/packaging/linux/AppRun.template

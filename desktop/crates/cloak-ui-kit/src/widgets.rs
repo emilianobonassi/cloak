@@ -18,6 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Shared `/break-ui` worst-case stress strings reused across spheres.
 pub const WORST_NAME: &str = "Aleksandra Wiśniewska-Kowalczyk · 日本語ドキュメント · Tiếng Việt";
@@ -188,6 +189,70 @@ pub fn act_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
     btn(id, label, kind, false, on_click)
+}
+
+pub fn v_btn<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: Btn,
+    dis: bool,
+    f: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Button {
+    btn(
+        id,
+        label,
+        kind,
+        dis,
+        cx.listener(move |v, _, _, cx| f(v, cx)),
+    )
+}
+
+pub fn v_ghost<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    f: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Button {
+    v_btn(id, label, Btn::Ghost, false, f, cx)
+}
+
+pub fn v_primary<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    dis: bool,
+    f: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Button {
+    v_btn(id, label, Btn::Primary, dis, f, cx)
+}
+
+pub fn v_choice<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    f: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Button {
+    v_btn(
+        id,
+        label,
+        if active { Btn::Primary } else { Btn::Ghost },
+        false,
+        f,
+        cx,
+    )
+}
+
+pub fn v_row_btn<V: 'static>(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    action: (impl Into<ElementId>, impl Into<SharedString>, Btn, bool),
+    f: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let b = v_btn(action.0, action.1, action.2, action.3, f, cx);
+    row_sub(title, subtitle, b, cx)
 }
 
 pub fn labeled_checkbox(
@@ -994,4 +1059,117 @@ where
     }
     s.bound_windows.insert(win_key.clone(), live_id);
     s.window_subs.entry(win_key).or_default().push(close_sub);
+}
+
+const QR_QUIET_MODULES: usize = 4;
+
+/// Monochrome QR symbol matrix (`size × size` modules, row-major, `true` = dark).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrMatrix {
+    pub size: usize,
+    pub modules: Vec<bool>,
+}
+
+impl QrMatrix {
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.size > 0
+            && self
+                .size
+                .checked_mul(self.size)
+                .is_some_and(|n| self.modules.len() == n)
+    }
+
+    #[inline]
+    pub fn get(&self, x: usize, y: usize) -> bool {
+        if x >= self.size || y >= self.size {
+            return false;
+        }
+        y.checked_mul(self.size)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|idx| self.modules.get(idx))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+/// Encodes `payload` into a monochrome QR matrix (ISO/IEC 18004, EC Level M via `qrcode`).
+/// Returns `None` if `payload` is empty or exceeds QR capacity.
+pub fn encode_qr(payload: &[u8]) -> Option<Arc<QrMatrix>> {
+    if payload.is_empty() {
+        return None;
+    }
+    let code = qrcode::QrCode::with_error_correction_level(payload, qrcode::EcLevel::M).ok()?;
+    let size = code.width();
+    let modules = code
+        .into_colors()
+        .into_iter()
+        .map(|c| c == qrcode::Color::Dark)
+        .collect();
+    let matrix = QrMatrix { size, modules };
+    matrix.is_valid().then(|| Arc::new(matrix))
+}
+
+/// Renders a pre-encoded, camera-scannable monochrome QR symbol on a solid white card with a full
+/// ISO/IEC 18004 4-module quiet zone on all four sides (never inverted in dark mode).
+pub fn qr_code_card(
+    id: impl Into<ElementId>,
+    matrix: Option<Arc<QrMatrix>>,
+    target_px: f32,
+    cx: &App,
+) -> AnyElement {
+    let Some(matrix) = matrix.filter(|m| m.is_valid()) else {
+        return quiet_value("QR payload exceeds capacity — copy link instead.", cx)
+            .into_any_element();
+    };
+    let safe_target = if target_px.is_finite() && target_px > 0.0 {
+        target_px
+    } else {
+        160.0
+    };
+    let total_mods = matrix.size + QR_QUIET_MODULES * 2;
+    let cell_px = (safe_target / total_mods as f32).floor().max(2.0);
+    let side_px = cell_px * total_mods as f32;
+
+    let qr_canvas = canvas(
+        |bounds, _, _| bounds,
+        move |bounds, _, window, _| {
+            let white = rgb(0xFFFFFF);
+            let black = rgb(0x000000);
+            window.paint_quad(fill(bounds, white));
+            let n = matrix.size;
+            for y in 0..n {
+                let mut x = 0usize;
+                while x < n {
+                    if !matrix.get(x, y) {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < n && matrix.get(x, y) {
+                        x += 1;
+                    }
+                    let rx = bounds.origin.x + px((QR_QUIET_MODULES + start) as f32 * cell_px);
+                    let ry = bounds.origin.y + px((QR_QUIET_MODULES + y) as f32 * cell_px);
+                    let rw = px((x - start) as f32 * cell_px);
+                    let rh = px(cell_px);
+                    window.paint_quad(fill(Bounds::new(point(rx, ry), size(rw, rh)), black));
+                }
+            }
+        },
+    )
+    .w(px(side_px))
+    .h(px(side_px))
+    .flex_shrink_0();
+
+    div()
+        .id(id)
+        .p_1p5()
+        .rounded(px(10.))
+        .bg(rgb(0xFFFFFF))
+        .border_1()
+        .border_color(cx.theme().border)
+        .flex_shrink_0()
+        .child(qr_canvas)
+        .into_any_element()
 }

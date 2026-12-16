@@ -7,7 +7,12 @@
 # - Never modifies /Applications/Cloak.app or any other letter's Cloak Dev app.
 # - Uses shared CARGO_TARGET_DIR (/tmp/cloak-gpui-swarm-target) + lockf + sccache
 #   so desktop/target/, core/target/, and agent-worker/target/ are never created.
-# - Signs inside-out (Helpers first -> manifest.json SHA-256 pins -> outer .app)
+# - Stages bundled helpers into exact discovery paths:
+#     Contents/Helpers/{cloak-agent,cloak-share-worker,cloak-dictate,cloak-check-host}
+#     Contents/MacOS/cloak-handoff
+#     Contents/Resources/cloak-check-linux-arm64
+#     Contents/Resources/web-tools/{cloak-web,firecrawl-local}
+# - Signs inside-out (Helpers/sidecars first -> manifest.json SHA-256 pins -> outer .app)
 #   and removes its temporary staging directory so Spotlight indexes only one copy.
 #
 # Usage:
@@ -24,17 +29,19 @@ CLI_LABEL_SET=0
 BUILD_PROFILE="release"
 DO_INSTALL=1
 BUNDLE_HELPERS=1
+SKIP_WEB_TOOLS="${CLOAK_SKIP_WEB_TOOLS:-0}"
 
 usage() {
   cat >&2 <<'EOF'
-usage: desktop/scripts/build_macos_dev.sh [--release|--debug] [--no-install] [--no-helpers] <A-Z>
+usage: desktop/scripts/build_macos_dev.sh [--release|--debug] [--no-install] [--no-helpers] [--no-web-tools] <A-Z>
 
 Options:
-  --release      Build optimized release binaries (default)
-  --debug        Build unoptimized debug binaries for fast iteration
-  --no-install   Stage, sign, and verify in a temp dir without writing to /Applications
-  --no-helpers   Skip building/staging cloak-agent and cloak-share-worker
-  <A-Z>          Mandatory single uppercase letter label (e.g. S -> Cloak Dev S.app)
+  --release       Build optimized release binaries (default)
+  --debug         Build unoptimized debug binaries for fast iteration
+  --no-install    Stage, sign, and verify in a temp dir without writing to /Applications
+  --no-helpers    Skip building/staging bundled helpers (agent, share-worker, handoff, dictate, check-host, cloak-web)
+  --no-web-tools  Skip optional web-tools/build.py (cloak-web + firecrawl-local) build
+  <A-Z>           Mandatory single uppercase letter label (e.g. S -> Cloak Dev S.app)
 EOF
 }
 
@@ -44,6 +51,7 @@ for arg in "$@"; do
     --debug) BUILD_PROFILE="debug" ;;
     --no-install) DO_INSTALL=0 ;;
     --no-helpers) BUNDLE_HELPERS=0 ;;
+    --no-web-tools) SKIP_WEB_TOOLS=1 ;;
     -h|--help)
       usage
       exit 0
@@ -89,6 +97,16 @@ fi
 if [ -n "${CLOAK_DICTATION_BIN:-}" ] && [ ! -f "$CLOAK_DICTATION_BIN" ]; then
   echo "error: CLOAK_DICTATION_BIN points to missing file '$CLOAK_DICTATION_BIN'" >&2
   exit 1
+fi
+if [ -n "${CLOAK_HANDOFF_BIN:-}" ] && [ ! -f "$CLOAK_HANDOFF_BIN" ]; then
+  echo "error: CLOAK_HANDOFF_BIN points to missing file '$CLOAK_HANDOFF_BIN'" >&2
+  exit 1
+fi
+if [ -n "${CLOAK_WEB_TOOLS_DIR:-}" ]; then
+  if [ ! -f "$CLOAK_WEB_TOOLS_DIR/cloak-web" ] || [ ! -f "$CLOAK_WEB_TOOLS_DIR/firecrawl-local" ]; then
+    echo "error: CLOAK_WEB_TOOLS_DIR must contain both cloak-web and firecrawl-local ('$CLOAK_WEB_TOOLS_DIR')" >&2
+    exit 1
+  fi
 fi
 
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/cloak-gpui-swarm-target}"
@@ -189,6 +207,61 @@ if [ "$BUILD_PROFILE" = "release" ]; then
 fi
 
 STAGED_HELPERS=()
+STAGED_HANDOFF=0
+STAGED_DICTATE=0
+STAGED_CHECK_HOST=0
+STAGED_CHECK_GUEST=0
+STAGED_WEB_TOOLS=0
+HANDOFF_STATUS="skipped (--no-helpers)"
+DICTATE_STATUS="skipped (--no-helpers)"
+CHECK_HOST_STATUS="skipped (--no-helpers)"
+WEB_TOOLS_STATUS="skipped (--no-helpers)"
+
+# Discover signing identity before staging optional helpers so web-tools/build.py
+# receives --codesign-identity when building with a Developer ID certificate.
+SIGN_IDENTITY="${CLOAK_SIGN_IDENTITY:-}"
+SIGN_MODE="adhoc"
+AVAILABLE_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+if [ -z "$SIGN_IDENTITY" ] && [ -f "$ROOT/app/release.json" ]; then
+  RELEASE_ID="$(plutil -extract identity raw "$ROOT/app/release.json" 2>/dev/null || true)"
+  if [ -n "$RELEASE_ID" ] && printf '%s\n' "$AVAILABLE_IDS" | grep -Fq "$RELEASE_ID"; then
+    SIGN_IDENTITY="$RELEASE_ID"
+  fi
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
+    | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
+    | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="-"
+fi
+
+case "$SIGN_IDENTITY" in
+  "Developer ID Application:"*) SIGN_MODE="developer_id" ;;
+  "Apple Development:"*) SIGN_MODE="apple_dev" ;;
+  "-") SIGN_MODE="adhoc" ;;
+  *) SIGN_MODE="custom" ;;
+esac
+
+sign_target() {
+  case "$SIGN_MODE" in
+    developer_id)
+      codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "$@"
+      ;;
+    apple_dev|custom)
+      codesign --force --sign "$SIGN_IDENTITY" --options runtime "$@"
+      ;;
+    adhoc)
+      codesign --force --sign - "$@"
+      ;;
+  esac
+}
+
 if [ "$BUNDLE_HELPERS" -eq 1 ]; then
   install -m 0755 "$AGENT_BIN" "$STAGE_APP/Contents/Helpers/cloak-agent"
   install -m 0755 "$SHARE_BIN" "$STAGE_APP/Contents/Helpers/cloak-share-worker"
@@ -198,26 +271,54 @@ if [ "$BUNDLE_HELPERS" -eq 1 ]; then
   STAGED_HELPERS+=("cloak-agent" "cloak-share-worker")
 fi
 
+# Build or stage Phone Companion sidecar (`cloak-handoff`) into Contents/MacOS/cloak-handoff,
+# matching app/build.sh:172, HandoffBridge::locate_sidecar(), and cloak_door::locate_handoff_sidecar().
+if [ -n "${CLOAK_HANDOFF_BIN:-}" ]; then
+  install -m 0755 "$CLOAK_HANDOFF_BIN" "$STAGE_APP/Contents/MacOS/cloak-handoff"
+  STAGED_HANDOFF=1
+  HANDOFF_STATUS="staged from CLOAK_HANDOFF_BIN -> Contents/MacOS/cloak-handoff"
+elif [ "$BUNDLE_HELPERS" -eq 1 ]; then
+  if command -v go >/dev/null 2>&1 && [ -f "$ROOT/handoff/go.mod" ]; then
+    echo "==> Building cloak-handoff (Go static sidecar)"
+    (
+      cd "$ROOT/handoff"
+      CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE_APP/Contents/MacOS/cloak-handoff" .
+    )
+    chmod 0755 "$STAGE_APP/Contents/MacOS/cloak-handoff"
+    STAGED_HANDOFF=1
+    HANDOFF_STATUS="built via go -> Contents/MacOS/cloak-handoff"
+  elif [ -f "$ROOT/handoff/cloak-handoff" ]; then
+    install -m 0755 "$ROOT/handoff/cloak-handoff" "$STAGE_APP/Contents/MacOS/cloak-handoff"
+    STAGED_HANDOFF=1
+    HANDOFF_STATUS="staged prebuilt handoff/cloak-handoff -> Contents/MacOS/cloak-handoff"
+  else
+    HANDOFF_STATUS="skipped (go toolchain not installed and no prebuilt handoff/cloak-handoff)"
+    echo "warning: $HANDOFF_STATUS" >&2
+  fi
+fi
+
 # Build or stage the native macOS Apple Speech dictation helper (`cloak-dictate`).
 DICTATE_CANDIDATE=""
 if [ -n "${CLOAK_DICTATION_BIN:-}" ]; then
-  if [ ! -f "$CLOAK_DICTATION_BIN" ]; then
-    echo "error: CLOAK_DICTATION_BIN points to missing file '$CLOAK_DICTATION_BIN'" >&2
-    exit 1
-  fi
   DICTATE_CANDIDATE="$CLOAK_DICTATION_BIN"
+  DICTATE_STATUS="staged from CLOAK_DICTATION_BIN -> Contents/Helpers/cloak-dictate"
 elif [ "$BUNDLE_HELPERS" -eq 1 ] && [ -x "$ROOT/desktop/helpers/macos-dictate/build.sh" ]; then
-  echo ">>> Building macOS on-device dictation helper (cloak-dictate)..."
+  echo "==> Building macOS on-device dictation helper (cloak-dictate)"
   DICTATE_BUILT="$STAGE_ROOT/cloak-dictate"
   "$ROOT/desktop/helpers/macos-dictate/build.sh" "$DICTATE_BUILT"
   DICTATE_CANDIDATE="$DICTATE_BUILT"
-else
+  DICTATE_STATUS="built via macos-dictate/build.sh -> Contents/Helpers/cloak-dictate"
+elif [ "$BUNDLE_HELPERS" -eq 1 ]; then
   for cand in "${BIN_DIR}/cloak-dictate" "$ROOT/desktop/build/cloak-dictate"; do
     if [ -f "$cand" ]; then
       DICTATE_CANDIDATE="$cand"
+      DICTATE_STATUS="staged prebuilt $cand -> Contents/Helpers/cloak-dictate"
       break
     fi
   done
+  if [ -z "$DICTATE_CANDIDATE" ]; then
+    DICTATE_STATUS="skipped (macos-dictate builder/prebuilt not found)"
+  fi
 fi
 if [ -n "$DICTATE_CANDIDATE" ] && [ -f "$DICTATE_CANDIDATE" ]; then
   install -m 0755 "$DICTATE_CANDIDATE" "$STAGE_APP/Contents/Helpers/cloak-dictate"
@@ -225,10 +326,10 @@ if [ -n "$DICTATE_CANDIDATE" ] && [ -f "$DICTATE_CANDIDATE" ]; then
     strip -x "$STAGE_APP/Contents/Helpers/cloak-dictate" 2>/dev/null || true
   fi
   STAGED_HELPERS+=("cloak-dictate")
+  STAGED_DICTATE=1
 fi
 
 # Optional non-fatal build/stage of macOS Virtualization check host + arm64 Linux guest init.
-STAGED_CHECK_HOST=0
 if [ "$BUNDLE_HELPERS" -eq 1 ] && [ -x "$ROOT/desktop/helpers/macos-check-host/build.sh" ]; then
   CHECK_HOST_STAGE="$STAGE_ROOT/check-host-out"
   if "$ROOT/desktop/helpers/macos-check-host/build.sh" "$CHECK_HOST_STAGE"; then
@@ -243,11 +344,77 @@ if [ "$BUNDLE_HELPERS" -eq 1 ] && [ -x "$ROOT/desktop/helpers/macos-check-host/b
     if [ -f "$CHECK_HOST_STAGE/cloak-check-linux-arm64" ]; then
       install -m 0644 "$CHECK_HOST_STAGE/cloak-check-linux-arm64" \
         "$STAGE_APP/Contents/Resources/cloak-check-linux-arm64"
+      STAGED_CHECK_GUEST=1
     fi
+    CHECK_HOST_STATUS="staged (host=${STAGED_CHECK_HOST}, linux-arm64=${STAGED_CHECK_GUEST})"
   else
+    CHECK_HOST_STATUS="skipped (macos-check-host build failed)"
     echo "warning: optional macos-check-host build failed; continuing without check host." >&2
   fi
+elif [ "$BUNDLE_HELPERS" -eq 1 ]; then
+  CHECK_HOST_STATUS="skipped (macos-check-host builder not found)"
 fi
+
+# Build or stage offline website capture helpers (`cloak-web` + `firecrawl-local`) into
+# Contents/Resources/web-tools/, matching find_cloak_web_helper() and web-tools/cloak_web.py.
+# Never run `strip` on PyInstaller --onefile binaries (`cloak-web`) or the embedded archive breaks.
+WEB_TOOLS_SRC=""
+if [ -n "${CLOAK_WEB_TOOLS_DIR:-}" ]; then
+  WEB_TOOLS_SRC="$CLOAK_WEB_TOOLS_DIR"
+  WEB_TOOLS_STATUS="staged from CLOAK_WEB_TOOLS_DIR -> Contents/Resources/web-tools/"
+elif [ "$BUNDLE_HELPERS" -eq 1 ]; then
+  for cand_dir in "$ROOT/web-tools/build/dist" "$ROOT/web-tools/dist"; do
+    if [ -f "$cand_dir/cloak-web" ] && [ -f "$cand_dir/firecrawl-local" ]; then
+      WEB_TOOLS_SRC="$cand_dir"
+      WEB_TOOLS_STATUS="staged prebuilt ${cand_dir} -> Contents/Resources/web-tools/"
+      break
+    fi
+  done
+  if [ -z "$WEB_TOOLS_SRC" ]; then
+    if [ "$SKIP_WEB_TOOLS" = "1" ]; then
+      WEB_TOOLS_STATUS="skipped (--no-web-tools / CLOAK_SKIP_WEB_TOOLS=1)"
+    elif [ -f "$ROOT/web-tools/build.py" ] && command -v uv >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1; then
+      echo "==> Building cloak-web + firecrawl-local via web-tools/build.py"
+      WEB_TOOLS_STAGE="$STAGE_ROOT/web-tools-out"
+      WEB_TOOLS_ARGS=("$ROOT/web-tools/build.py" "$WEB_TOOLS_STAGE")
+      if [ "$SIGN_MODE" = "developer_id" ]; then
+        WEB_TOOLS_ARGS+=(--codesign-identity "$SIGN_IDENTITY")
+      fi
+      if uv run "${WEB_TOOLS_ARGS[@]}"; then
+        if [ -f "$WEB_TOOLS_STAGE/cloak-web" ] && [ -f "$WEB_TOOLS_STAGE/firecrawl-local" ]; then
+          WEB_TOOLS_SRC="$WEB_TOOLS_STAGE"
+          WEB_TOOLS_STATUS="built via web-tools/build.py -> Contents/Resources/web-tools/"
+        else
+          WEB_TOOLS_STATUS="skipped (web-tools/build.py completed without cloak-web + firecrawl-local)"
+        fi
+      else
+        WEB_TOOLS_STATUS="skipped (web-tools/build.py prerequisites/cache unavailable)"
+        echo "warning: optional web-tools/build.py failed; continuing without cloak-web." >&2
+      fi
+    else
+      WEB_TOOLS_STATUS="skipped (requires uv + cargo for web-tools/build.py or CLOAK_WEB_TOOLS_DIR)"
+    fi
+  fi
+fi
+
+if [ -n "$WEB_TOOLS_SRC" ]; then
+  mkdir -p "$STAGE_APP/Contents/Resources/web-tools"
+  install -m 0755 "$WEB_TOOLS_SRC/cloak-web" "$STAGE_APP/Contents/Resources/web-tools/cloak-web"
+  install -m 0755 "$WEB_TOOLS_SRC/firecrawl-local" "$STAGE_APP/Contents/Resources/web-tools/firecrawl-local"
+  for extra in "$WEB_TOOLS_SRC"/*-LICENSE "$WEB_TOOLS_SRC"/firecrawl-local-*.crate; do
+    if [ -f "$extra" ]; then
+      install -m 0644 "$extra" "$STAGE_APP/Contents/Resources/web-tools/"
+    fi
+  done
+  STAGED_WEB_TOOLS=1
+fi
+
+echo "==> Helper staging summary:"
+echo "    cloak-agent / cloak-share-worker : $([ "$BUNDLE_HELPERS" -eq 1 ] && echo 'staged -> Contents/Helpers/' || echo 'skipped (--no-helpers)')"
+echo "    cloak-handoff                    : ${HANDOFF_STATUS}"
+echo "    cloak-dictate                    : ${DICTATE_STATUS}"
+echo "    cloak-check-host                 : ${CHECK_HOST_STATUS}"
+echo "    cloak-web + firecrawl-local      : ${WEB_TOOLS_STATUS}"
 
 cp "$ICON_SRC" "$STAGE_APP/Contents/Resources/AppIcon.icns"
 if [ -d "$ROOT/agent-worker/THIRD_PARTY_LICENSES/nanocode" ]; then
@@ -307,51 +474,6 @@ PY
 
 plutil -lint "$STAGE_APP/Contents/Info.plist" >/dev/null
 
-# Discover signing identity (explicit override -> app/release.json Developer ID ->
-# Keychain Developer ID -> Apple Development -> ad-hoc fallback).
-SIGN_IDENTITY="${CLOAK_SIGN_IDENTITY:-}"
-SIGN_MODE="adhoc"
-AVAILABLE_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-
-if [ -z "$SIGN_IDENTITY" ] && [ -f "$ROOT/app/release.json" ]; then
-  RELEASE_ID="$(plutil -extract identity raw "$ROOT/app/release.json" 2>/dev/null || true)"
-  if [ -n "$RELEASE_ID" ] && printf '%s\n' "$AVAILABLE_IDS" | grep -Fq "$RELEASE_ID"; then
-    SIGN_IDENTITY="$RELEASE_ID"
-  fi
-fi
-if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
-    | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
-fi
-if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
-    | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)"
-fi
-if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="-"
-fi
-
-case "$SIGN_IDENTITY" in
-  "Developer ID Application:"*) SIGN_MODE="developer_id" ;;
-  "Apple Development:"*) SIGN_MODE="apple_dev" ;;
-  "-") SIGN_MODE="adhoc" ;;
-  *) SIGN_MODE="custom" ;;
-esac
-
-sign_target() {
-  case "$SIGN_MODE" in
-    developer_id)
-      codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "$@"
-      ;;
-    apple_dev|custom)
-      codesign --force --sign "$SIGN_IDENTITY" --options runtime "$@"
-      ;;
-    adhoc)
-      codesign --force --sign - "$@"
-      ;;
-  esac
-}
-
 echo "==> Signing bundle inside-out (identity=${SIGN_IDENTITY}, mode=${SIGN_MODE})"
 for helper in ${STAGED_HELPERS[@]+"${STAGED_HELPERS[@]}"}; do
   sign_target "$STAGE_APP/Contents/Helpers/$helper"
@@ -360,31 +482,57 @@ if [ "$STAGED_CHECK_HOST" -eq 1 ]; then
   sign_target --entitlements "$ROOT/desktop/helpers/macos-check-host/CheckHost.entitlements" \
     "$STAGE_APP/Contents/Helpers/cloak-check-host"
 fi
+if [ "$STAGED_HANDOFF" -eq 1 ]; then
+  sign_target "$STAGE_APP/Contents/MacOS/cloak-handoff"
+fi
+if [ "$STAGED_WEB_TOOLS" -eq 1 ]; then
+  sign_target "$STAGE_APP/Contents/Resources/web-tools/firecrawl-local"
+  sign_target "$STAGE_APP/Contents/Resources/web-tools/cloak-web"
+fi
 
-# Pin SHA-256 digests AFTER helper signing (codesign rewrites Mach-O headers)
+# Pin SHA-256 digests AFTER helper/sidecar signing (codesign rewrites Mach-O headers)
 # and BEFORE sealing the outer .app bundle.
-python3 - "$STAGE_APP/Contents/Helpers" "$STAGE_APP/Contents/Resources/manifest.json" \
+python3 - "$STAGE_APP/Contents" "$STAGE_APP/Contents/Resources/manifest.json" \
   "$SHORT_VERSION" "$BUILD_NUMBER" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
 
-helpers_dir = Path(sys.argv[1])
+contents_dir = Path(sys.argv[1])
 manifest_out = Path(sys.argv[2])
 short_ver, build_num = sys.argv[3], sys.argv[4]
 
-pins = []
-for helper in sorted(helpers_dir.iterdir()):
-    if not helper.is_file():
-        continue
+def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
-    with helper.open("rb") as f:
+    with path.open("rb") as f:
         while chunk := f.read(1 << 20):
             h.update(chunk)
-    pins.append({
-        "part": helper.name.replace("-", "_"),
-        "path": f"Helpers/{helper.name}",
-        "sha256": h.hexdigest(),
-    })
+    return h.hexdigest()
+
+pin_targets: list[tuple[str, Path]] = []
+helpers_dir = contents_dir / "Helpers"
+if helpers_dir.is_dir():
+    for helper in sorted(helpers_dir.iterdir()):
+        if helper.is_file():
+            pin_targets.append((f"Helpers/{helper.name}", helper))
+
+for rel in (
+    "MacOS/cloak-handoff",
+    "Resources/cloak-check-linux-arm64",
+    "Resources/web-tools/cloak-web",
+    "Resources/web-tools/firecrawl-local",
+):
+    candidate = contents_dir / rel
+    if candidate.is_file():
+        pin_targets.append((rel, candidate))
+
+pins = [
+    {
+        "part": path.name.replace("-", "_"),
+        "path": rel,
+        "sha256": sha256_file(path),
+    }
+    for rel, path in pin_targets
+]
 
 manifest = {
     "channel": "dev",
@@ -410,13 +558,29 @@ if [ "$SIGN_MODE" = "developer_id" ]; then
 fi
 
 echo "==> Probing staged bundle helper discovery & manifest verification"
-PROBE_JSON="$("$STAGE_APP/Contents/MacOS/cloak-desktop" --bundle-probe-json -)"
+PROBE_JSON="$(env -u CLOAK_HANDOFF_BIN -u CLOAK_WEB_HELPER_BIN "$STAGE_APP/Contents/MacOS/cloak-desktop" --bundle-probe-json -)"
 printf '%s\n' "$PROBE_JSON"
 
-python3 - "$DISPLAY_NAME" "$BUNDLE_ID" "$DEV_LABEL" "$BUNDLE_HELPERS" "$PROBE_JSON" <<'PY'
-import json, sys
+python3 - "$DISPLAY_NAME" "$BUNDLE_ID" "$DEV_LABEL" "$BUNDLE_HELPERS" \
+  "$STAGED_HANDOFF" "$STAGED_DICTATE" "$STAGED_CHECK_HOST" "$STAGED_CHECK_GUEST" "$STAGED_WEB_TOOLS" \
+  "$STAGE_APP/Contents" "$PROBE_JSON" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
 
-display_name, bundle_id, dev_label, bundle_helpers_flag, raw = sys.argv[1:6]
+(
+    display_name,
+    bundle_id,
+    dev_label,
+    bundle_helpers_flag,
+    staged_handoff,
+    staged_dictate,
+    staged_check_host,
+    staged_check_guest,
+    staged_web_tools,
+    contents_str,
+    raw,
+) = sys.argv[1:12]
+contents = Path(contents_str)
 data = json.loads(raw)
 assert data["channel"] == "dev", f"expected dev channel: {data}"
 assert data["displayName"] == display_name, f"displayName mismatch: {data}"
@@ -426,6 +590,19 @@ assert data["defaultDataDir"].endswith(f"Regents Cloak GPUI Dev {dev_label}"), (
 )
 assert data["appIconExists"] is True, f"AppIcon.icns missing: {data}"
 assert data["manifestPath"], f"manifest.json not discovered: {data}"
+
+manifest = json.loads((contents / "Resources" / "manifest.json").read_text(encoding="utf-8"))
+pins_by_path = {entry["path"]: entry["sha256"] for entry in manifest["pins"]}
+
+def assert_pinned(rel: str, require_exec: bool = True) -> None:
+    path = contents / rel
+    assert path.is_file(), f"expected staged helper at {path}"
+    if require_exec:
+        assert os.access(path, os.X_OK), f"expected executable helper at {path}"
+    assert rel in pins_by_path, f"{rel} missing from manifest.json pins: {sorted(pins_by_path)}"
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert actual == pins_by_path[rel], f"SHA-256 mismatch for {rel}: {actual} != {pins_by_path[rel]}"
+
 if bundle_helpers_flag == "1":
     by_name = {h["name"]: h for h in data["helpers"]}
     for req in ("cloak-agent", "cloak-share-worker"):
@@ -433,6 +610,18 @@ if bundle_helpers_flag == "1":
         h = by_name[req]
         assert h["discoverable"] is True, f"{req} not discoverable: {h}"
         assert h["manifestVerified"] is True, f"{req} manifest check failed: {h}"
+    if staged_dictate == "1":
+        h = by_name["cloak-dictate"]
+        assert h["discoverable"] is True and h["manifestVerified"] is True, f"cloak-dictate failed: {h}"
+if staged_handoff == "1":
+    assert_pinned("MacOS/cloak-handoff", require_exec=True)
+if staged_check_host == "1":
+    assert_pinned("Helpers/cloak-check-host", require_exec=True)
+if staged_check_guest == "1":
+    assert_pinned("Resources/cloak-check-linux-arm64", require_exec=False)
+if staged_web_tools == "1":
+    assert_pinned("Resources/web-tools/cloak-web", require_exec=True)
+    assert_pinned("Resources/web-tools/firecrawl-local", require_exec=True)
 PY
 
 if [ "$DO_INSTALL" -eq 1 ]; then

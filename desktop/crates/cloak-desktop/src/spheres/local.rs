@@ -1,20 +1,19 @@
 //! Unified 7-Pillar / 17-Page Schema-Driven Local Workspace (`CloakSphere::Local`).
-//!
-//! Driven by one declarative pillar/page registry (`local/registry.rs`) and shared `cloak-ui-kit`
-//! primitives, covering all 7 pillars and 17 3-OS pages with zero duplicated boilerplate,
-//! generation-token guarded async actions, unconditional policy-downgrade teardown, and dev-only
-//! `/break-ui` stress testing.
 
 mod benchmarks;
 mod break_ui;
 mod catalog;
 mod content_tools;
+mod library;
 mod model_download;
 mod models_swarm;
+mod notebooks;
 mod profile_security;
+mod recipes;
 mod registry;
 mod state;
 mod voice;
+mod websites;
 
 pub(crate) use break_ui::WORST_LONG_NAME;
 pub(crate) use registry::{adaptive_row, render_virtual_rows};
@@ -27,13 +26,11 @@ use crate::state::LocalSubTab;
 use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::{CloakDestination, LocalSubRoute};
 use cloak_preferences::PreferenceStatus;
-use cloak_ui_kit::{BreakUiMode, NoticeTone, agent_details_strip, notice_banner};
-use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+use cloak_ui_kit::{
+    BreakUiMode, NoticeTone, agent_details_strip, break_ui_toolbar, notice_banner, pick,
+    quiet_value, v_choice, v_ghost,
 };
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -49,8 +46,7 @@ impl WorkspaceWindow {
             h.local_sub_tab = coarse;
             cx.notify();
         });
-        let ent = local_ui_entity(&self.window_id, cx);
-        let (should_kick_pqc, should_scan_models_dir) = ent.update(cx, |s, cx| {
+        let (kick_pqc, scan_models) = local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
             s.active_page = target;
             s.last_synced_sub_tab = coarse;
             cx.notify();
@@ -61,10 +57,10 @@ impl WorkspaceWindow {
                 matches!(target, LocalPage::Models | LocalPage::Overview),
             )
         });
-        if should_kick_pqc {
+        if kick_pqc {
             self.trigger_offline_pqc_audit(cx);
         }
-        if should_scan_models_dir {
+        if scan_models {
             self.refresh_local_models_disk_status(cx);
         }
         cx.notify();
@@ -91,12 +87,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn set_local_status_notice(&mut self, msg: String, cx: &mut Context<Self>) {
-        let ent = local_ui_entity(&self.window_id, cx);
-        ent.update(cx, |s, cx| {
-            s.status_notice = Some(msg);
-            cx.notify();
-        });
-        cx.notify();
+        self.update_local_ui(cx, |s| s.status_notice = Some(msg));
     }
 
     /// Unified 7-Pillar / 17-Page Local sphere renderer.
@@ -112,7 +103,6 @@ impl WorkspaceWindow {
             .iter()
             .filter(|i| i.status == PreferenceStatus::Pending)
             .count();
-
         let routed_page = crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
             matches!(d, CloakDestination::Local { .. })
         })
@@ -120,127 +110,106 @@ impl WorkspaceWindow {
             CloakDestination::Local { sub } => Some(local_page_for_sub_route(sub)),
             _ => None,
         });
-        let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (
-            active_page,
-            status_notice,
-            break_mode,
-            narrow_320,
-            show_agent_spec,
-            inbox_pending,
-            aborted_model,
-        ) = ui_ent.update(cx, |st, _cx| {
-            // Unconditional teardown when policy tightens to Local only or Offline Session.
-            let aborted = st.enforce_policy_teardown(
-                sess.policy_epoch,
-                sess.security_profile,
-                sess.offline_session_enforced,
-            );
-            // Reconcile typed `CloakDestination::Local` fallback (or legacy `local_sub_tab` switch).
-            if let Some(page) = routed_page {
-                st.active_page = page;
-                st.last_synced_sub_tab = coarse_sub_tab_for_page(page);
-            } else if host_store.local_sub_tab != st.last_synced_sub_tab {
-                st.active_page = match host_store.local_sub_tab {
-                    LocalSubTab::AiProfile => LocalPage::AiProfile,
-                    LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
-                    LocalSubTab::ModelsAndPacks => LocalPage::Models,
-                };
-                st.last_synced_sub_tab = host_store.local_sub_tab;
-            }
-            if host_store.last_deep_link != st.last_synced_deep_link {
-                st.last_synced_deep_link = host_store.last_deep_link.clone();
-            }
-            let inbox_n = st
-                .inbox_items
-                .iter()
-                .filter(|i| i.status == "Inbox")
-                .count();
-            (
-                st.active_page,
-                st.status_notice.clone(),
-                st.break_ui_mode,
-                st.narrow_320_preview,
-                st.show_agent_details,
-                inbox_n,
-                aborted,
-            )
-        });
+
+        let (active_page, notice, break_mode, narrow_320, show_spec, inbox_n, aborted_model) =
+            local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
+                let aborted = st.enforce_policy_teardown(
+                    sess.policy_epoch,
+                    sess.security_profile,
+                    sess.offline_session_enforced,
+                );
+                if let Some(page) = routed_page {
+                    st.active_page = page;
+                    st.last_synced_sub_tab = coarse_sub_tab_for_page(page);
+                } else if host_store.local_sub_tab != st.last_synced_sub_tab {
+                    st.active_page = match host_store.local_sub_tab {
+                        LocalSubTab::AiProfile => LocalPage::AiProfile,
+                        LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
+                        LocalSubTab::ModelsAndPacks => LocalPage::Models,
+                    };
+                    st.last_synced_sub_tab = host_store.local_sub_tab;
+                }
+                if host_store.last_deep_link != st.last_synced_deep_link {
+                    st.last_synced_deep_link = host_store.last_deep_link.clone();
+                }
+                let inbox_n = st
+                    .inbox_items
+                    .iter()
+                    .filter(|i| i.status == "Inbox")
+                    .count();
+                (
+                    st.active_page,
+                    st.status_notice.clone(),
+                    st.break_ui_mode,
+                    st.narrow_320_preview,
+                    st.show_agent_details,
+                    inbox_n,
+                    aborted,
+                )
+            });
         if let Some((spec, models_dir)) = aborted_model {
             self.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
         }
 
         let active_spec = page_spec(active_page);
         let active_pillar = pillar_spec(active_spec.pillar);
-        let attention_count = pending_prefs + inbox_pending;
+        let attention = pending_prefs + inbox_n;
+        let nav_bar = |id: &'static str, py_dense: bool, cx: &App| {
+            let b = h_flex()
+                .id(id)
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .gap_1p5()
+                .flex_wrap()
+                .border_b_1()
+                .border_color(cx.theme().border);
+            if py_dense {
+                b.py_1p5().bg(cx.theme().secondary)
+            } else {
+                b.py_2()
+            }
+        };
 
         v_flex()
             .id("local-sphere-root")
             .size_full()
             .min_w_0()
-            // Primary 7-Pillar navigation bar
             .child(
-                h_flex()
-                    .id("local-pillar-bar")
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .children(LOCAL_PILLARS.iter().map(|pillar| {
-                        let selected = pillar.id == active_pillar.id;
-                        let target_page = pillar.default_page;
-                        let label = if pillar.id == LocalPillar::InboxProfile && attention_count > 0
-                        {
-                            format!("{} ({attention_count})", pillar.label)
+                nav_bar("local-pillar-bar", false, cx).children(LOCAL_PILLARS.iter().map(
+                    |pillar| {
+                        let target = pillar.default_page;
+                        let label = if pillar.id == LocalPillar::InboxProfile && attention > 0 {
+                            format!("{} ({attention})", pillar.label)
                         } else {
                             pillar.label.to_owned()
                         };
-                        let mut btn = Button::new(pillar.element_id)
-                            .xsmall()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate_local_page(target_page, cx);
-                            }));
-                        btn = if selected { btn.primary() } else { btn.ghost() };
-                        btn
-                    })),
+                        v_choice(
+                            pillar.element_id,
+                            label,
+                            pillar.id == active_pillar.id,
+                            move |t, cx| t.navigate_local_page(target, cx),
+                            cx,
+                        )
+                    },
+                )),
             )
-            // Secondary subpage bar when pillar has > 1 page
             .when(active_pillar.pages.len() > 1, |el| {
-                el.child(
-                    h_flex()
-                        .id("local-subpage-bar")
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .py_1p5()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .bg(cx.theme().secondary)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .children(active_pillar.pages.iter().copied().map(|pg| {
-                            let spec = page_spec(pg);
-                            let selected = pg == active_page;
-                            let mut btn = Button::new(spec.element_id)
-                                .xsmall()
-                                .label(spec.title)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.navigate_local_page(pg, cx);
-                                }));
-                            btn = if selected { btn.primary() } else { btn.ghost() };
-                            btn
-                        })),
-                )
+                el.child(nav_bar("local-subpage-bar", true, cx).children(
+                    active_pillar.pages.iter().copied().map(|pg| {
+                        let spec = page_spec(pg);
+                        v_choice(
+                            spec.element_id,
+                            spec.title,
+                            pg == active_page,
+                            move |t, cx| t.navigate_local_page(pg, cx),
+                            cx,
+                        )
+                    }),
+                ))
             })
-            // Optional Agent Details boundary strip (driven from declarative PageSpec)
-            .when(show_agent_spec, |el| {
+            .when(show_spec, |el| {
                 let spec_md = active_spec.agent_details.markdown_summary();
-                let subtitle = active_spec.subtitle;
                 el.child(
                     v_flex()
                         .px_3()
@@ -249,20 +218,14 @@ impl WorkspaceWindow {
                         .child(agent_details_strip(
                             &active_spec.agent_details,
                             move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(spec_md.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(spec_md.clone()))
                             },
                             cx,
                         ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(subtitle),
-                        ),
+                        .child(quiet_value(active_spec.subtitle, cx)),
                 )
             })
-            // Dismissible transient status notice banner
-            .when_some(status_notice, |el, msg| {
+            .when_some(notice, |el, msg| {
                 el.child(
                     h_flex()
                         .px_3()
@@ -275,55 +238,34 @@ impl WorkspaceWindow {
                             Some(msg.into()),
                             cx,
                         )))
-                        .child(
-                            Button::new("local-status-dismiss")
-                                .xsmall()
-                                .ghost()
-                                .label("Dismiss")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let ent = local_ui_entity(&this.window_id, cx);
-                                    ent.update(cx, |s, cx| {
-                                        s.status_notice = None;
-                                        cx.notify();
-                                    });
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(v_ghost(
+                            "local-status-dismiss",
+                            "Dismiss",
+                            |t, cx| t.update_local_ui(cx, |s| s.status_notice = None),
+                            cx,
+                        )),
                 )
             })
-            // Active page content (optionally constrained to 320px during dev /break-ui preview)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .map(|container| {
-                        let inner = div()
-                            .h_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .map(|el| {
-                                if narrow_320 {
-                                    el.w(px(320.)).border_r_1().border_color(cx.theme().border)
-                                } else {
-                                    el.w_full()
-                                }
-                            })
-                            .child(self.render_local_active_page(active_page, cx));
-                        container.child(inner)
-                    }),
+                div().flex_1().min_h_0().min_w_0().overflow_hidden().child(
+                    div()
+                        .h_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .map(|el| {
+                            if narrow_320 {
+                                el.w(px(320.)).border_r_1().border_color(cx.theme().border)
+                            } else {
+                                el.w_full()
+                            }
+                        })
+                        .child(self.render_local_active_page(active_page, cx)),
+                ),
             )
-            // Dev-only `/break-ui` stress-test bar (never compiled into release builds without feature)
             .when(
                 cfg!(any(debug_assertions, feature = "fixture-pilot")),
                 |el| {
-                    el.child(self.render_local_break_ui_bar(
-                        break_mode,
-                        narrow_320,
-                        show_agent_spec,
-                        cx,
-                    ))
+                    el.child(self.render_local_break_ui_bar(break_mode, narrow_320, show_spec, cx))
                 },
             )
     }
@@ -356,9 +298,10 @@ impl WorkspaceWindow {
         &self,
         active_mode: BreakUiMode,
         narrow_320: bool,
-        show_agent_spec: bool,
+        show_spec: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let entity = cx.entity().downgrade();
         h_flex()
             .id("local-break-ui-chrome")
             .w_full()
@@ -372,80 +315,38 @@ impl WorkspaceWindow {
             .bg(cx.theme().secondary)
             .border_t_1()
             .border_color(cx.theme().border)
+            .child(break_ui_toolbar(
+                "local",
+                active_mode,
+                move |mode, _, cx| {
+                    let m = *mode;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.update_local_ui(cx, |s| s.break_ui_mode = m)
+                    });
+                },
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap_1()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("/break-ui (dev):"),
-                    )
-                    .children(BreakUiMode::ALL.iter().copied().map(|mode| {
-                        let selected = mode == active_mode;
-                        let mut b = Button::new(format!("local-{}", mode.id()))
-                            .xsmall()
-                            .label(mode.label())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let ent = local_ui_entity(&this.window_id, cx);
-                                ent.update(cx, |s, cx| {
-                                    s.break_ui_mode = mode;
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            }));
-                        b = if selected { b.primary() } else { b.ghost() };
-                        b
-                    })),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child({
-                        let mut b = Button::new("local-break-ui-agent-spec")
-                            .xsmall()
-                            .label(if show_agent_spec {
-                                "Agent Spec: ON"
-                            } else {
-                                "Agent Spec"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let ent = local_ui_entity(&this.window_id, cx);
-                                ent.update(cx, |s, cx| {
-                                    s.show_agent_details = !s.show_agent_details;
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            }));
-                        b = if show_agent_spec {
-                            b.primary()
-                        } else {
-                            b.ghost()
-                        };
-                        b
-                    })
-                    .child({
-                        let mut b = Button::new("local-break-ui-320px")
-                            .xsmall()
-                            .label(if narrow_320 {
-                                "320px: ON"
-                            } else {
-                                "320px pane"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let ent = local_ui_entity(&this.window_id, cx);
-                                ent.update(cx, |s, cx| {
-                                    s.narrow_320_preview = !s.narrow_320_preview;
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            }));
-                        b = if narrow_320 { b.primary() } else { b.ghost() };
-                        b
-                    }),
+                    .child(v_choice(
+                        "local-break-ui-agent-spec",
+                        pick(show_spec, "Agent Spec: ON", "Agent Spec"),
+                        show_spec,
+                        |t, cx| {
+                            t.update_local_ui(cx, |s| s.show_agent_details = !s.show_agent_details)
+                        },
+                        cx,
+                    ))
+                    .child(v_choice(
+                        "local-break-ui-320px",
+                        pick(narrow_320, "320px: ON", "320px pane"),
+                        narrow_320,
+                        |t, cx| {
+                            t.update_local_ui(cx, |s| s.narrow_320_preview = !s.narrow_320_preview)
+                        },
+                        cx,
+                    )),
             )
     }
 }

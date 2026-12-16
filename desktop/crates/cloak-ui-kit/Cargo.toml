@@ -9,3 +9,4 @@ description = "Shared Cloak design-system tokens, Okabe-Ito privacy pills, and c
 
 [dependencies]
 gpui-kit.workspace = true
+qrcode.workspace = true

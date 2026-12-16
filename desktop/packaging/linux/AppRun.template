@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # AppDir / AppImage launcher template for the Regents Cloak GPUI desktop shell.
 # Keeps Linux GPUI runtime dependency-free from GTK3 and WebKitGTK while locating
-# bundled helpers (`usr/bin/cloak-share-worker`, `usr/lib/regents-cloak/cloak-agent`,
-# and optional `usr/lib/regents-cloak/cloak-dictate`).
+# bundled helpers:
+#   - `usr/bin/cloak-share-worker`
+#   - `usr/lib/regents-cloak/cloak-agent`
+#   - `usr/lib/regents-cloak/cloak-handoff` (discovered automatically with CLOAK_HANDOFF_BIN unset)
+#   - optional `usr/lib/regents-cloak/cloak-dictate`
+#   - optional `usr/lib/regents-cloak/web-tools/cloak-web` (+ `firecrawl-local`)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,6 +14,10 @@ export PATH="$HERE/usr/bin:$PATH"
 
 if [ -z "${CLOAK_DICTATION_BIN:-}" ] && [ -x "$HERE/usr/lib/regents-cloak/cloak-dictate" ]; then
   export CLOAK_DICTATION_BIN="$HERE/usr/lib/regents-cloak/cloak-dictate"
+fi
+
+if [ -z "${CLOAK_WEB_HELPER_BIN:-}" ] && [ -x "$HERE/usr/lib/regents-cloak/web-tools/cloak-web" ]; then
+  export CLOAK_WEB_HELPER_BIN="$HERE/usr/lib/regents-cloak/web-tools/cloak-web"
 fi
 
 exec "$HERE/usr/bin/cloak-desktop" "$@"
