@@ -1,25 +1,23 @@
 //! Main Regents sphere UI shell:
 //! - Accessible `Button`-based product rail with distinct colored **13-block Crown logos** for
-//!   `All Apps` + all 11 Regents slugs (NEVER displaying `"Today"` in primary headers)
+//!   `All Apps` + all 10 Regents slugs (`"today"` redirects cleanly to `"gallery"`)
 //! - `All Apps` gallery grid, editable session-only drafts, native `v_virtual_list`,
 //!   `cloak_core::regents_work::valid_url` external link validation bar, and Ask Agent footer.
 
-use super::schema::{
-    REGENTS_PRODUCTS, RegentsResultItem, RegentsSlug, regents_crown_logo, regents_online_allowed,
-};
+use super::schema::{REGENTS_PRODUCTS, RegentsResultItem, RegentsSlug, regents_online_allowed};
 use super::state::RegentsWorkbenchView;
 use crate::state::AppSession;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, banner, break_ui_toolbar, btn, btn_pair, card_box,
     choice_btn, choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_state_card,
-    end_truncate, human_plural, middle_truncate, notice_banner, pick, quiet_value, row_wrap,
-    section_heading_sm, section_heading_xs, section_sub, selectable_vlist_row, sidebar_rail,
-    virtual_list_frame, wrap_bar,
+    end_truncate, human_plural, middle_truncate, notice_banner, pick, quiet_value,
+    regents_crown_mark, regents_crown_tile, row_wrap, section_heading_sm, section_heading_xs,
+    section_sub, selectable_vlist_row, sidebar_rail, virtual_list_frame, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::Input,
     v_flex, v_virtual_list,
@@ -145,7 +143,7 @@ impl RegentsWorkbenchView {
                     .py_1p5()
                     .gap_2()
                     .items_center()
-                    .child(regents_crown_logo(0x0A84FF, 22.0, true))
+                    .child(regents_crown_tile(0x0A84FF, 22.0))
                     .child(div().text_sm().font_semibold().child("Regents")),
             )
             .children(REGENTS_PRODUCTS.iter().map(|spec| {
@@ -164,7 +162,7 @@ impl RegentsWorkbenchView {
                                 .min_w_0()
                                 .gap_2()
                                 .items_center()
-                                .child(regents_crown_logo(spec.accent_hex, 18.0, false))
+                                .child(regents_crown_mark(16.0, rgb(spec.accent_hex).into()))
                                 .child(
                                     div()
                                         .flex_1()
@@ -190,7 +188,12 @@ impl RegentsWorkbenchView {
                         )
                     })
                     .child(if self.active_slug == target {
-                        b.primary()
+                        let active_variant = ButtonCustomVariant::new(cx)
+                            .color(cx.theme().primary)
+                            .foreground(cx.theme().foreground)
+                            .hover(cx.theme().primary.opacity(0.22))
+                            .active(cx.theme().primary.opacity(0.26));
+                        b.custom(active_variant)
                     } else {
                         b.ghost()
                     })
@@ -220,7 +223,7 @@ impl RegentsWorkbenchView {
                     .min_w_0()
                     .gap_2p5()
                     .items_center()
-                    .child(regents_crown_logo(spec.accent_hex, 34.0, true))
+                    .child(regents_crown_tile(spec.accent_hex, 34.0))
                     .child(
                         v_flex()
                             .flex_1()
@@ -401,7 +404,7 @@ impl RegentsWorkbenchView {
                                         .min_w_0()
                                         .gap_2p5()
                                         .items_center()
-                                        .child(regents_crown_logo(spec.accent_hex, 30.0, true))
+                                        .child(regents_crown_tile(spec.accent_hex, 30.0))
                                         .child(
                                             v_flex()
                                                 .flex_1()

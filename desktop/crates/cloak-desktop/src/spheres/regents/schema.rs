@@ -1,72 +1,16 @@
 //! Declarative schema for the Regents Sphere:
-//! `All Apps` + 11 Regents slugs (`tauri.regents.today` -> `"Activity & Overview"`),
+//! `All Apps` + 10 Regents slugs (`"today"` / `"tauri.regents.today"` redirects to `"gallery"`),
 //! 13-block Crown logos, OAuth PKCE, Techtree, SIWA, Phone Companion, frozen `aztec-zktls`
 //! Revolut wire types & `AztecHandoffQRCodec`, and dev-only `/break-ui` fixtures.
 
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{BreakUiMode, WORST_CJK_RTL, WORST_EMAIL, WORST_NAME};
-use gpui_kit::*;
 use serde::{Deserialize, Serialize};
-
-pub const CROWN_13_BLOCKS: &[(usize, usize)] = &[
-    (0, 0),
-    (2, 0),
-    (4, 0),
-    (0, 1),
-    (1, 1),
-    (2, 1),
-    (3, 1),
-    (4, 1),
-    (0, 2),
-    (1, 2),
-    (2, 2),
-    (3, 2),
-    (4, 2),
-];
-
-pub fn regents_crown_logo(accent_hex: u32, tile_size: f32, with_tile: bool) -> Div {
-    let block = (tile_size * 0.115).max(2.0);
-    let pitch = block + (block * 0.2).max(1.0);
-    let color = rgb(accent_hex);
-    let mut crown = div()
-        .relative()
-        .w(px(pitch * 4.0 + block))
-        .h(px(pitch * 2.0 + block))
-        .flex_shrink_0();
-    for &(col, row) in CROWN_13_BLOCKS {
-        crown = crown.child(
-            div()
-                .absolute()
-                .left(px(col as f32 * pitch))
-                .top(px(row as f32 * pitch))
-                .w(px(block))
-                .h(px(block))
-                .rounded(px((block * 0.18).max(0.5)))
-                .bg(color),
-        );
-    }
-    if !with_tile {
-        return crown;
-    }
-    div()
-        .w(px(tile_size))
-        .h(px(tile_size))
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .rounded(px((tile_size * 0.24).round()))
-        .bg(rgba((accent_hex << 8) | 0x22))
-        .border_1()
-        .border_color(rgba((accent_hex << 8) | 0x55))
-        .child(crown)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum RegentsSlug {
     #[default]
     Gallery,
-    Today,
     Techtree,
     Keyfleet,
     Patchbay,
@@ -81,7 +25,6 @@ pub enum RegentsSlug {
 impl RegentsSlug {
     pub const ALL: &'static [Self] = &[
         Self::Gallery,
-        Self::Today,
         Self::Techtree,
         Self::Keyfleet,
         Self::Patchbay,
@@ -100,8 +43,11 @@ impl RegentsSlug {
     }
     pub fn from_slug(raw: &str) -> Self {
         let norm = raw.trim().to_ascii_lowercase();
-        if matches!(norm.as_str(), "activity" | "overview") {
-            return Self::Today;
+        if matches!(
+            norm.as_str(),
+            "today" | "tauri.regents.today" | "activity" | "overview"
+        ) {
+            return Self::Gallery;
         }
         REGENTS_PRODUCTS
             .iter()
@@ -160,8 +106,9 @@ const fn prod(
     }
 }
 
-/// Static 11-product Regents directory; every `web_url` passes `cloak_core::regents_work::valid_url`.
-pub const REGENTS_PRODUCTS: [RegentsProductSpec; 11] = [
+/// Static 10-product Regents directory (`"today"` redirects cleanly to `"gallery"`).
+/// Every `web_url` passes `cloak_core::regents_work::valid_url`.
+pub const REGENTS_PRODUCTS: [RegentsProductSpec; 10] = [
     prod(
         RegentsSlug::Gallery,
         ("gallery", "tauri.regents.gallery", "All Apps", None),
@@ -171,22 +118,6 @@ pub const REGENTS_PRODUCTS: [RegentsProductSpec; 11] = [
             "https://regents.sh/cloak",
         ),
         ("catalog", "Browse All Apps", None),
-        (true, None),
-    ),
-    prod(
-        RegentsSlug::Today,
-        (
-            "today",
-            "tauri.regents.today",
-            "Activity & Overview",
-            Some("Overview"),
-        ),
-        (
-            "Recent Regents activity, local session drafts, and connected device readiness.",
-            0x14B8A6,
-            "https://regents.sh/cloak",
-        ),
-        ("pulse", "Refresh activity", None),
         (true, None),
     ),
     prod(
@@ -691,14 +622,14 @@ pub fn regents_online_allowed(profile: SecurityProfile, offline: bool) -> bool {
 
 fn preview_one_result(slug: RegentsSlug) -> RegentsResultItem {
     let target = if slug == RegentsSlug::Gallery {
-        RegentsSlug::Today
+        RegentsSlug::Techtree
     } else {
         slug
     };
     let sp = target.spec();
     let drill = matches!(
         target,
-        RegentsSlug::Today | RegentsSlug::Techtree | RegentsSlug::Keyfleet | RegentsSlug::Patchbay
+        RegentsSlug::Techtree | RegentsSlug::Keyfleet | RegentsSlug::Patchbay
     )
     .then(|| sp.primary_op.into());
     RegentsResultItem {

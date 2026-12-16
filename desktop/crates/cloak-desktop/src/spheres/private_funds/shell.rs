@@ -20,15 +20,54 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateFundsPostureDecision, PrivateFundsRailId, PrivateTransportPolicy,
 };
 use cloak_ui_kit::{
-    Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, btn, choice_btn, choice_strip, col,
-    end_truncate, header_bar, human_plural, kv_group, list_or_notice, pick, privacy_pill,
-    quiet_value, row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs,
-    sidebar_rail, virtual_list_frame, vlist_row, wrap_bar,
+    BrandLogo, Btn, LucideIcon, NoticeTone, PrivacyBadgeTone, act_btn, banner, brand_logo, btn,
+    choice_btn, choice_strip, col, end_truncate, header_bar, human_plural, kv_group,
+    list_or_notice, lucide_icon, pick, privacy_pill, quiet_value, row_sub, row_wrap, scroll_pane,
+    section_heading_sm, section_heading_xs, sidebar_rail, virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    h_flex,
+    input::Input,
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+fn private_rail_mark(rail: PrivateFundsRailId, size_px: f32, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    use PrivateFundsRailId as R;
+    match rail {
+        R::Overview => lucide_icon(LucideIcon::LayoutGrid, size_px).into_any_element(),
+        R::PrivacyPoolsV2 => brand_logo(BrandLogo::PrivacyPools, size_px, is_dark),
+        R::Railgun => brand_logo(BrandLogo::Railgun, size_px, is_dark),
+        R::Zcash => brand_logo(BrandLogo::Zcash, size_px, is_dark),
+        R::PqaiEthereum => lucide_icon(LucideIcon::Atom, size_px).into_any_element(),
+        R::Tacit => brand_logo(BrandLogo::Tacit, size_px, is_dark),
+        R::Seal => brand_logo(BrandLogo::Seal, size_px, is_dark),
+        R::Aztec => brand_logo(BrandLogo::Aztec, size_px, is_dark),
+        R::Zama => lucide_icon(LucideIcon::FileLock, size_px).into_any_element(),
+        R::Monerium => lucide_icon(LucideIcon::Landmark, size_px).into_any_element(),
+        R::GnosisVpn => lucide_icon(LucideIcon::ShieldCheck, size_px).into_any_element(),
+        R::NativeSignerDefi => lucide_icon(LucideIcon::KeyRound, size_px).into_any_element(),
+    }
+}
+
+fn private_rail_is_pinned(
+    rail: PrivateFundsRailId,
+    pinned: &std::collections::BTreeSet<String>,
+) -> bool {
+    let key = rail.key();
+    pinned.iter().any(|p| {
+        let low = p.to_ascii_lowercase();
+        low == key
+            || low.ends_with(&format!(".{key}"))
+            || low.ends_with(&format!(":{key}"))
+            || low.ends_with(&format!("/{key}"))
+    })
+}
 
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
@@ -134,6 +173,23 @@ fn probe_live_tor_socks(data_dir: &Path) -> Option<String> {
 }
 
 impl WorkspaceWindow {
+    /// Navigates back to `PrivateFundsRailId::Overview` when viewing an individual rail (`⌘[`).
+    pub(crate) fn private_funds_back_to_overview(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let on_rail = with_window_state(cx, &self.window_id, |s| {
+            s.terms_accepted && s.active_rail != PrivateFundsRailId::Overview
+        });
+        if !on_rail {
+            return false;
+        }
+        self.evict_private_funds_qr_slot(cx);
+        self.switch_private_rail(PrivateFundsRailId::Overview, window, cx);
+        true
+    }
+
     pub(super) fn render_terms_gate(&self, cx: &mut Context<Self>) -> impl IntoElement {
         scroll_pane("private-funds-terms-gate").child(
             v_flex()
@@ -208,7 +264,8 @@ impl WorkspaceWindow {
             ("Fiat & Mixnet", &[R::Monerium, R::GnosisVpn]),
             ("Signer & DeFi", &[R::NativeSignerDefi]),
         ];
-        sidebar_rail("private-rail-sidebar", 164.0, cx).children(GROUPS.iter().flat_map(
+        let pinned_apps = self.command_wheel_state(cx).pinned_sphere_apps;
+        sidebar_rail("private-rail-sidebar", 180.0, cx).children(GROUPS.iter().flat_map(
             |(grp, rails)| {
                 let mut els: Vec<AnyElement> = vec![
                     section_heading_xs(*grp)
@@ -219,18 +276,57 @@ impl WorkspaceWindow {
                         .into_any_element(),
                 ];
                 for &rail in *rails {
-                    els.push(
-                        choice_btn(
-                            format!("private-rail-nav-{}", rail.key()),
-                            rail.spec().short_label,
-                            active == rail,
-                            cx.listener(move |this, _, window, cx| {
-                                this.switch_private_rail(rail, window, cx);
-                            }),
-                        )
+                    let selected = active == rail;
+                    let pinned = private_rail_is_pinned(rail, &pinned_apps);
+                    let mut b = Button::new(format!("private-rail-nav-{}", rail.key()))
+                        .xsmall()
                         .w_full()
-                        .into_any_element(),
-                    );
+                        .justify_start()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.switch_private_rail(rail, window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(private_rail_mark(rail, 15.0, cx))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(rail.spec().short_label),
+                                        ),
+                                )
+                                .when(pinned, |row| {
+                                    row.child(
+                                        lucide_icon(LucideIcon::Pin, 11.0)
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                }),
+                        );
+                    let active_variant = ButtonCustomVariant::new(cx)
+                        .color(cx.theme().primary)
+                        .foreground(cx.theme().foreground)
+                        .hover(cx.theme().primary.opacity(0.22))
+                        .active(cx.theme().primary.opacity(0.26));
+                    b = if selected {
+                        b.custom(active_variant)
+                    } else {
+                        b.ghost()
+                    };
+                    els.push(b.into_any_element());
                 }
                 els
             },
@@ -320,20 +416,67 @@ impl WorkspaceWindow {
                         row_wrap()
                             .min_w_0()
                             .gap_2()
-                            .child(act_btn(
-                                "private-toggle-sidebar",
-                                pick(st.rail_sidebar_open, "Hide Rails", "Rails (11)"),
-                                Btn::Ghost,
-                                cx.listener(|this, _, window, cx| {
-                                    let wid = this.window_id.clone();
-                                    update_window_state(cx, &wid, |s| {
-                                        s.rail_sidebar_open = !s.rail_sidebar_open;
-                                    });
-                                    ensure_window_inputs(window, cx, &wid);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(section_heading_sm(st.active_rail.spec().title))
+                            .child(
+                                Button::new("private-toggle-sidebar")
+                                    .xsmall()
+                                    .ghost()
+                                    .accessibility_label(pick(
+                                        st.rail_sidebar_open,
+                                        "Hide Private Funds rail sidebar",
+                                        "Show Private Funds rail sidebar",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let wid = this.window_id.clone();
+                                        update_window_state(cx, &wid, |s| {
+                                            s.rail_sidebar_open = !s.rail_sidebar_open;
+                                        });
+                                        ensure_window_inputs(window, cx, &wid);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(lucide_icon(LucideIcon::PanelLeft, 13.0))
+                                            .child(div().text_xs().font_medium().child(pick(
+                                                st.rail_sidebar_open,
+                                                "Hide Rails",
+                                                "Rails (11)",
+                                            ))),
+                                    ),
+                            )
+                            .when(st.active_rail != PrivateFundsRailId::Overview, |el| {
+                                el.child(
+                                    Button::new("private-back-overview")
+                                        .xsmall()
+                                        .ghost()
+                                        .accessibility_label("Return to Private Funds Overview")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.evict_private_funds_qr_slot(cx);
+                                            this.switch_private_rail(
+                                                PrivateFundsRailId::Overview,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(lucide_icon(LucideIcon::ChevronLeft, 13.0))
+                                                .child(
+                                                    div().text_xs().font_medium().child("Overview"),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(private_rail_mark(st.active_rail, 16.0, cx))
+                                    .child(section_heading_sm(st.active_rail.spec().title)),
+                            )
                             .child(privacy_pill(pill_text, pill_tone, cx)),
                     )
                     .child(
@@ -344,6 +487,7 @@ impl WorkspaceWindow {
                                 pick(st.privacy_shield_hidden, "Show Balances", "Hide Balances"),
                                 Btn::Ghost,
                                 cx.listener(|this, _, _, cx| {
+                                    this.evict_private_funds_qr_slot(cx);
                                     this.pf_update(cx, |s| {
                                         s.privacy_shield_hidden = !s.privacy_shield_hidden
                                     });
@@ -355,6 +499,7 @@ impl WorkspaceWindow {
                                 "Lock & Wipe",
                                 Btn::Danger,
                                 cx.listener(|this, _, window, cx| {
+                                    this.evict_private_funds_qr_slot(cx);
                                     this.lock_and_wipe_private_funds(window, cx);
                                 }),
                             )),

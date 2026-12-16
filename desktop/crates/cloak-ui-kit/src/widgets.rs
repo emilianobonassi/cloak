@@ -283,6 +283,24 @@ pub fn choice_btn(
     )
 }
 
+/// Segmented pill button with a leading Lucide icon matching Cloak Stable's `SettingsSubTabBar`.
+pub fn icon_choice_btn(
+    id: impl Into<ElementId>,
+    icon: crate::LucideIcon,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let b = Button::new(id).xsmall().on_click(on_click).child(
+        h_flex()
+            .items_center()
+            .gap_1p5()
+            .child(crate::lucide_icon(icon, 13.0))
+            .child(div().text_xs().font_medium().child(label.into())),
+    );
+    if active { b.primary() } else { b.ghost() }
+}
+
 pub fn choice_strip<T: Copy + PartialEq + 'static>(
     prefix: &'static str,
     items: &[(T, &'static str)],

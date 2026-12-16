@@ -27,12 +27,53 @@ use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::{CloakDestination, LocalSubRoute};
 use cloak_preferences::PreferenceStatus;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, agent_details_strip, break_ui_toolbar, notice_banner, pick,
-    quiet_value, v_choice, v_ghost,
+    BreakUiMode, NoticeTone, agent_details_strip, break_ui_toolbar, icon_choice_btn, notice_banner,
+    pick, quiet_value, v_choice, v_ghost, window_mount_hook,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+struct LocalDefaultPageInitGlobal {
+    initialized: BTreeSet<String>,
+    bound_windows: BTreeMap<String, (WindowId, Subscription)>,
+}
+
+impl Global for LocalDefaultPageInitGlobal {}
+
+fn ensure_local_default_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
+    let live_id = window.window_handle().window_id();
+    if cx
+        .try_global::<LocalDefaultPageInitGlobal>()
+        .and_then(|g| g.bound_windows.get(window_id))
+        .is_some_and(|(id, _)| *id == live_id)
+    {
+        return;
+    }
+    let key = window_id.to_owned();
+    let sub = cx.on_window_closed(move |cx, closed_id| {
+        if closed_id == live_id && cx.has_global::<LocalDefaultPageInitGlobal>() {
+            let k = key.clone();
+            cx.defer(move |cx| {
+                if cx.has_global::<LocalDefaultPageInitGlobal>() {
+                    cx.update_global::<LocalDefaultPageInitGlobal, ()>(|g, _| {
+                        if g.bound_windows
+                            .get(&k)
+                            .is_some_and(|(id, _)| *id == closed_id)
+                        {
+                            g.bound_windows.remove(&k);
+                            g.initialized.remove(&k);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    let g = cx.default_global::<LocalDefaultPageInitGlobal>();
+    g.bound_windows.insert(window_id.to_owned(), (live_id, sub));
+}
 
 impl WorkspaceWindow {
     /// Navigates directly to one of the 17 Local pages while keeping `host_readonly.local_sub_tab`
@@ -111,42 +152,72 @@ impl WorkspaceWindow {
             _ => None,
         });
 
-        let (active_page, notice, break_mode, narrow_320, show_spec, inbox_n, aborted_model) =
-            local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
-                let aborted = st.enforce_policy_teardown(
-                    sess.policy_epoch,
-                    sess.security_profile,
-                    sess.offline_session_enforced,
-                );
-                if let Some(page) = routed_page {
-                    st.active_page = page;
-                    st.last_synced_sub_tab = coarse_sub_tab_for_page(page);
-                } else if host_store.local_sub_tab != st.last_synced_sub_tab {
-                    st.active_page = match host_store.local_sub_tab {
-                        LocalSubTab::AiProfile => LocalPage::AiProfile,
-                        LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
-                        LocalSubTab::ModelsAndPacks => LocalPage::Models,
-                    };
-                    st.last_synced_sub_tab = host_store.local_sub_tab;
-                }
-                if host_store.last_deep_link != st.last_synced_deep_link {
-                    st.last_synced_deep_link = host_store.last_deep_link.clone();
-                }
-                let inbox_n = st
-                    .inbox_items
-                    .iter()
-                    .filter(|i| i.status == "Inbox")
-                    .count();
-                (
-                    st.active_page,
-                    st.status_notice.clone(),
-                    st.break_ui_mode,
-                    st.narrow_320_preview,
-                    st.show_agent_details,
-                    inbox_n,
-                    aborted,
-                )
-            });
+        let was_first_visit = !self.service.is_fixture_mode()
+            && !cx
+                .try_global::<LocalDefaultPageInitGlobal>()
+                .is_some_and(|g| g.initialized.contains(&self.window_id));
+        if was_first_visit {
+            cx.default_global::<LocalDefaultPageInitGlobal>()
+                .initialized
+                .insert(self.window_id.clone());
+        }
+        let first_open_default_models = was_first_visit && routed_page.is_none();
+
+        let (
+            active_page,
+            notice,
+            break_mode,
+            narrow_320,
+            show_spec,
+            inbox_n,
+            aborted_model,
+            scan_models_now,
+        ) = local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
+            let aborted = st.enforce_policy_teardown(
+                sess.policy_epoch,
+                sess.security_profile,
+                sess.offline_session_enforced,
+            );
+            let mut scan_models = false;
+            if let Some(page) = routed_page {
+                st.active_page = page;
+                st.last_synced_sub_tab = coarse_sub_tab_for_page(page);
+                scan_models = matches!(page, LocalPage::Models | LocalPage::Overview);
+            } else if first_open_default_models && st.active_page == LocalPage::AiProfile {
+                st.active_page = LocalPage::Models;
+                st.last_synced_sub_tab = host_store.local_sub_tab;
+                scan_models = true;
+            } else if host_store.local_sub_tab != st.last_synced_sub_tab {
+                st.active_page = match host_store.local_sub_tab {
+                    LocalSubTab::AiProfile => LocalPage::AiProfile,
+                    LocalSubTab::MemoryAndProjects => LocalPage::MemoryProjects,
+                    LocalSubTab::ModelsAndPacks => LocalPage::Models,
+                };
+                st.last_synced_sub_tab = host_store.local_sub_tab;
+                scan_models = matches!(st.active_page, LocalPage::Models | LocalPage::Overview);
+            }
+            if host_store.last_deep_link != st.last_synced_deep_link {
+                st.last_synced_deep_link = host_store.last_deep_link.clone();
+            }
+            let inbox_n = st
+                .inbox_items
+                .iter()
+                .filter(|i| i.status == "Inbox")
+                .count();
+            (
+                st.active_page,
+                st.status_notice.clone(),
+                st.break_ui_mode,
+                st.narrow_320_preview,
+                st.show_agent_details,
+                inbox_n,
+                aborted,
+                scan_models,
+            )
+        });
+        if scan_models_now {
+            self.refresh_local_models_disk_status(cx);
+        }
         if let Some((spec, models_dir)) = aborted_model {
             self.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
         }
@@ -171,10 +242,15 @@ impl WorkspaceWindow {
             }
         };
 
+        let win_hook_id = self.window_id.clone();
+
         v_flex()
             .id("local-sphere-root")
             .size_full()
             .min_w_0()
+            .child(window_mount_hook(move |window, cx| {
+                ensure_local_default_eviction(&win_hook_id, window, cx);
+            }))
             .child(
                 nav_bar("local-pillar-bar", false, cx).children(LOCAL_PILLARS.iter().map(
                     |pillar| {
@@ -184,12 +260,14 @@ impl WorkspaceWindow {
                         } else {
                             pillar.label.to_owned()
                         };
-                        v_choice(
+                        icon_choice_btn(
                             pillar.element_id,
+                            pillar.icon,
                             label,
                             pillar.id == active_pillar.id,
-                            move |t, cx| t.navigate_local_page(target, cx),
-                            cx,
+                            cx.listener(move |this, _, _, cx| {
+                                this.navigate_local_page(target, cx);
+                            }),
                         )
                     },
                 )),
@@ -370,7 +448,13 @@ const fn local_page_for_sub_route(sub: LocalSubRoute) -> LocalPage {
         LocalSubRoute::Notebooks => LocalPage::Notebooks,
         LocalSubRoute::Recipes => LocalPage::Recipes,
         LocalSubRoute::Voice => LocalPage::Voice,
-        LocalSubRoute::Media => LocalPage::Media,
+        LocalSubRoute::Media => {
+            if cfg!(any(debug_assertions, feature = "fixture-pilot")) {
+                LocalPage::Media
+            } else {
+                LocalPage::Voice
+            }
+        }
         LocalSubRoute::Inbox => LocalPage::Inbox,
         LocalSubRoute::AiProfile => LocalPage::AiProfile,
         LocalSubRoute::MemoryProjects => LocalPage::MemoryProjects,
