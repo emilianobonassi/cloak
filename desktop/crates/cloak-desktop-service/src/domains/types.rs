@@ -110,6 +110,8 @@ pub struct PresenceEvidence {
     pub(crate) owner_principal_id: Uuid,
     pub(crate) device_id: String,
     pub(crate) auth_generation: u64,
+    pub(crate) lock_epoch: u64,
+    pub(crate) nonce: String,
     pub(crate) verified: bool,
     pub(crate) reason: Option<String>,
     pub(crate) simulated: bool,
@@ -122,6 +124,8 @@ impl PresenceEvidence {
             owner_principal_id: Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
             device_id: "fixture-owner-presence".into(),
             auth_generation,
+            lock_epoch: 0,
+            nonce: String::new(),
             verified: true,
             reason: None,
             simulated: true,
@@ -135,6 +139,8 @@ impl PresenceEvidence {
             owner_principal_id: Uuid::nil(),
             device_id: String::new(),
             auth_generation,
+            lock_epoch: 0,
+            nonce: String::new(),
             verified: false,
             reason: Some(reason.into()),
             simulated: false,
@@ -142,15 +148,27 @@ impl PresenceEvidence {
     }
 
     pub(crate) fn from_platform_payload(
-        owner_principal_id: Uuid,
+        expected_principal_id: Uuid,
+        expected_device_id: &str,
+        expected_nonce: &str,
+        lock_epoch: u64,
         payload: cloak_platform::PresenceEvidencePayload,
     ) -> Self {
+        let verified = payload.verified
+            && payload.mechanism != cloak_platform::PresenceMechanism::Unavailable
+            && !expected_principal_id.is_nil()
+            && !expected_device_id.trim().is_empty()
+            && !expected_nonce.trim().is_empty()
+            && payload.owner_principal_id == expected_principal_id.to_string()
+            && payload.device_id == expected_device_id
+            && payload.nonce == expected_nonce;
         Self {
-            owner_principal_id,
+            owner_principal_id: expected_principal_id,
             device_id: payload.device_id,
             auth_generation: payload.auth_generation,
-            verified: payload.verified
-                && payload.mechanism != cloak_platform::PresenceMechanism::Unavailable,
+            lock_epoch,
+            nonce: payload.nonce,
+            verified,
             reason: payload.reason,
             simulated: false,
         }
@@ -176,17 +194,27 @@ impl PresenceEvidence {
         self.reason.as_deref()
     }
 
-    pub(crate) fn is_authorized_for(&self, live_generation: u64, fixture_mode: bool) -> bool {
+    pub(crate) fn is_authorized_for(
+        &self,
+        expected_principal_id: Uuid,
+        expected_device_id: &str,
+        live_generation: u64,
+        live_lock_epoch: u64,
+        fixture_mode: bool,
+    ) -> bool {
         if !self.verified || self.auth_generation != live_generation {
             return false;
         }
         if self.device_id.trim().is_empty() || self.owner_principal_id.is_nil() {
             return false;
         }
-        if self.simulated && !fixture_mode {
-            return false;
+        if self.simulated {
+            return fixture_mode;
         }
-        true
+        self.owner_principal_id == expected_principal_id
+            && self.device_id == expected_device_id
+            && self.lock_epoch == live_lock_epoch
+            && !self.nonce.trim().is_empty()
     }
 }
 

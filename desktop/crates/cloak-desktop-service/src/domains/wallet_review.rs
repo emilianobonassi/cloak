@@ -201,7 +201,7 @@ impl DesktopService {
         presence: &PresenceEvidence,
         faults: &DispatchFaultInjector,
     ) -> Result<OwnerReviewProjection, ServiceError> {
-        let (rec, live_policy, meta_snap, positions_snap, fixture_mode) = {
+        let (rec, live_policy, meta_snap, positions_snap, fixture_mode, live_lock_epoch, has_nonce) = {
             let mut g = self.inner.lock().expect("service lock");
             if g.meta.locked {
                 return Err(ServiceError::Locked(
@@ -261,7 +261,18 @@ impl DesktopService {
             }
             let policy = build_policy_snapshot(&g.meta)?;
             let positions = g.ledger.list_positions()?;
-            (rec, policy, g.meta.clone(), positions, g.fixture_mode)
+            let lock_epoch = g.presence_lock_epoch;
+            let nonce_present =
+                presence.simulated || g.pending_presence_nonces.contains(&presence.nonce);
+            (
+                rec,
+                policy,
+                g.meta.clone(),
+                positions,
+                g.fixture_mode,
+                lock_epoch,
+                nonce_present,
+            )
         };
 
         if req.choice == OwnerChoice::Decline {
@@ -312,19 +323,26 @@ impl DesktopService {
         if !missing.is_empty() {
             return Err(ServiceError::MissingRiskAcknowledgments(missing));
         }
-        if !presence.is_authorized_for(meta_snap.service_generation, fixture_mode) {
+        let presence_valid = presence.is_authorized_for(
+            self.owner_principal_id,
+            &self.device_id,
+            meta_snap.service_generation,
+            live_lock_epoch,
+            fixture_mode,
+        ) && has_nonce;
+        if !presence_valid {
             let mut g = self.inner.lock().expect("service lock");
             let _ = g.ledger.record_audit(
                 &rec.proposal_id,
                 rec.revision,
                 "stale_or_failed_presence",
-                "Owner presence did not match active generation or was cancelled.",
+                "Owner presence did not match active generation, was already used, or was cancelled.",
             );
             return Err(ServiceError::PresenceFailed(
                 presence
                     .reason
                     .clone()
-                    .unwrap_or_else(|| "stale or denied presence".into()),
+                    .unwrap_or_else(|| "stale, replayed, or denied presence".into()),
             ));
         }
         if faults.host_interrupt == Some(HostInterruptionPoint::BeforeHostDecisionCommit) {
@@ -402,7 +420,33 @@ impl DesktopService {
                     got_gen: meta_snap.service_generation,
                 });
             }
+            if g.meta.policy_epoch != meta_snap.policy_epoch {
+                return Err(ServiceError::ApprovalRevalidation(
+                    "Security policy epoch changed before authorization commit.".into(),
+                ));
+            }
+            if let Some(live_rec) = g.ledger.get_proposal(&rec.proposal_id)? {
+                if live_rec.grant_revoked {
+                    return Err(ServiceError::GrantRevoked);
+                }
+                if live_rec.revision != rec.revision || live_rec.plan_digest != rec.plan_digest {
+                    return Err(ServiceError::PlanDigestMismatch);
+                }
+            }
             ensure_custody_ready_locked(&g)?;
+            let still_authorized = presence.is_authorized_for(
+                self.owner_principal_id,
+                &self.device_id,
+                g.meta.service_generation,
+                g.presence_lock_epoch,
+                g.fixture_mode,
+            ) && (presence.simulated
+                || g.pending_presence_nonces.contains(&presence.nonce));
+            if !still_authorized {
+                return Err(ServiceError::PresenceFailed(
+                    "Owner presence expired or was already consumed before commit.".into(),
+                ));
+            }
             let nonce = g.ledger.next_nonce_for_account(1)?;
             let ts = Utc::now().to_rfc3339();
             let attempt = AttemptRecord {
@@ -441,6 +485,9 @@ impl DesktopService {
             let Some(_ev) = g.ledger.commit_authorize_attempt_cas(&commit)? else {
                 return Err(ServiceError::DecisionAlreadyRecorded);
             };
+            if !presence.simulated {
+                g.pending_presence_nonces.remove(&presence.nonce);
+            }
             g.meta = new_meta;
             attempt
         };

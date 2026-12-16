@@ -67,6 +67,7 @@ impl WorkspaceWindow {
         let live_gen = self.session.read(cx).service_generation;
         match self.service.open_owner_review(proposal_id) {
             Ok(proj) => {
+                self.cancel_pending_presence_task(Some(cx));
                 let default_qty = match &proj.plan.semantics {
                     ReviewSemantics::EvmTransfer { amount, .. } => {
                         amount.format_exact().unwrap_or_default()
@@ -94,7 +95,7 @@ impl WorkspaceWindow {
 
     pub fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Closing a review NEVER implies approval or cancels a still-pending request.
-        self.cancel_pending_presence_task();
+        self.cancel_pending_presence_task(Some(cx));
         self.active_review = None;
         window.focus(&self.window_focus, cx);
         cx.notify();
@@ -149,6 +150,9 @@ impl WorkspaceWindow {
             acknowledged_risk_ids: review.checked_acks.clone(),
         };
         if matches!(choice, OwnerChoice::Decline) {
+            if self.session.read(cx).os_auth_in_progress {
+                return;
+            }
             let pres = PresenceEvidence::unverified(
                 review.service_generation,
                 "decline does not require owner presence",
@@ -215,6 +219,9 @@ impl WorkspaceWindow {
                         && r.revision == expected_rev
                         && r.service_generation == expected_gen
                         && r.projection.plan_digest_sha256 == expected_digest
+                        && r.projection.challenge_nonce == req.challenge_nonce
+                        && r.all_required_acks_checked()
+                        && r.checked_acks == req.acknowledged_risk_ids
                 });
                 if !still_matches {
                     this.set_session_notice(
@@ -666,7 +673,7 @@ impl WorkspaceWindow {
                                 format!("inbox-row-{}", item.proposal_id),
                                 "Open review",
                                 Btn::Ghost,
-                                sess.locked,
+                                sess.locked || sess.os_auth_in_progress,
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_proposal_review(&pid, window, cx);
                                 }),

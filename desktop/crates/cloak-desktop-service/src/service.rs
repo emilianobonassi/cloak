@@ -10,7 +10,7 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::{OwnerPresenceAuth, PlatformCapabilities};
 use cloak_preferences::{PendingSharePlan, PreferencesDocument};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -43,6 +43,8 @@ pub(crate) struct ServiceInner {
     pub(crate) meta: ServiceMeta,
     pub(crate) fixture_mode: bool,
     pub(crate) os_auth_in_progress: bool,
+    pub(crate) presence_lock_epoch: u64,
+    pub(crate) pending_presence_nonces: BTreeSet<String>,
     pub(crate) active_prover: Option<ProverLeaseHandle>,
     pub(crate) governor: MemoryGovernor,
     pub(crate) subscribers: Vec<Arc<Mutex<EventSubscriber>>>,
@@ -157,6 +159,8 @@ impl DesktopService {
             meta,
             fixture_mode: false,
             os_auth_in_progress: false,
+            presence_lock_epoch: 0,
+            pending_presence_nonces: BTreeSet::new(),
             active_prover: None,
             governor,
             subscribers: Vec::new(),
@@ -259,6 +263,8 @@ impl DesktopService {
             meta,
             fixture_mode: true,
             os_auth_in_progress: false,
+            presence_lock_epoch: 0,
+            pending_presence_nonces: BTreeSet::new(),
             active_prover: None,
             governor,
             subscribers: Vec::new(),

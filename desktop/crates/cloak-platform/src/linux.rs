@@ -132,14 +132,31 @@ pub struct LinuxPolkitPamAuth;
 
 impl LinuxPolkitPamAuth {
     pub fn is_polkit_policy_installed(&self) -> bool {
-        Path::new(LINUX_POLKIT_POLICY_PATH).is_file()
-            || Path::new("/usr/local/share/polkit-1/actions/sh.regents.cloak.policy").is_file()
+        let fixed = [
+            LINUX_POLKIT_POLICY_PATH,
+            "/usr/local/share/polkit-1/actions/sh.regents.cloak.policy",
+            "/run/current-system/sw/share/polkit-1/actions/sh.regents.cloak.policy",
+        ];
+        if fixed.iter().any(|p| Path::new(p).is_file()) {
+            return true;
+        }
+        std::env::var_os("XDG_DATA_DIRS").is_some_and(|dirs| {
+            std::env::split_paths(&dirs).any(|dir| {
+                dir.join("polkit-1/actions/sh.regents.cloak.policy")
+                    .is_file()
+            })
+        })
     }
 }
 
 /// Maps an owner-presence prompt reason to the matching Cloak Polkit action ID.
 pub fn polkit_action_for_reason(reason: &str) -> &'static str {
-    let lower = reason.to_ascii_lowercase();
+    let lower = reason.trim().to_ascii_lowercase();
+    if lower.starts_with("confirm it is you to authorize")
+        || lower.starts_with("confirm it's you to authorize")
+    {
+        return LINUX_POLKIT_ACTION_AUTHORIZE_TX;
+    }
     if lower.contains("private key") || lower.contains("recovery phrase") {
         LINUX_POLKIT_ACTION_REVEAL_KEY
     } else if lower.contains("export") || lower.contains("backup") {
@@ -155,7 +172,25 @@ pub fn polkit_action_for_reason(reason: &str) -> &'static str {
 
 /// Extracts process start time (field 22) from `/proc/self/stat` for race-free Polkit `--process`.
 pub fn parse_proc_stat_start_time(stat_line: &str) -> Option<&str> {
-    stat_line.rsplit_once(')')?.1.split_whitespace().nth(19)
+    stat_line
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Formats the `pkcheck --process` subject tuple (`pid,start_time,uid` when available).
+pub fn format_polkit_process_subject(
+    pid: u32,
+    start_time: Option<&str>,
+    uid: Option<u32>,
+) -> String {
+    match (start_time, uid) {
+        (Some(start), Some(u)) => format!("{pid},{start},{u}"),
+        (Some(start), None) => format!("{pid},{start}"),
+        (None, _) => pid.to_string(),
+    }
 }
 
 fn is_unregistered_polkit_action(stderr: &str) -> bool {
@@ -198,8 +233,14 @@ pub fn classify_polkit_result(
             "Linux Polkit denied owner authentication.".into(),
         ));
     }
+    let detail = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| format!(": {l}"))
+        .unwrap_or_default();
     Err(PlatformError::Unavailable(format!(
-        "Linux Polkit owner authentication failed (status {code:?})."
+        "Linux Polkit owner authentication failed (status {code:?}){detail}"
     )))
 }
 
@@ -252,6 +293,15 @@ fn run_pkcheck_bounded(
             }
         })?;
 
+    // Drain stderr concurrently so pipe buffers can never stall `pkcheck`.
+    let stderr_reader = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
+
     let deadline = Instant::now() + PROMPT_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -260,6 +310,9 @@ fn run_pkcheck_bounded(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(handle) = stderr_reader {
+                        let _ = handle.join();
+                    }
                     return Err(PlatformError::AuthDenied(
                         "Linux Polkit owner authentication timed out.".into(),
                     ));
@@ -269,6 +322,9 @@ fn run_pkcheck_bounded(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(handle) = stderr_reader {
+                    let _ = handle.join();
+                }
                 return Err(PlatformError::Unavailable(format!(
                     "failed waiting for Polkit prompt: {e}"
                 )));
@@ -276,10 +332,9 @@ fn run_pkcheck_bounded(
         }
     };
 
-    let mut stderr_buf = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr_buf);
-    }
+    let stderr_buf = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     Ok((status.code(), stderr_buf))
 }
 
@@ -296,23 +351,18 @@ impl OwnerPresenceAuth for LinuxPolkitPamAuth {
         }
         #[cfg(target_os = "linux")]
         {
+            use std::os::unix::fs::MetadataExt as _;
+
             let Some(pkcheck) = resolve_pkcheck_binary() else {
                 return Err(PlatformError::Unavailable(
                     "Linux Polkit (pkcheck) is not installed on this system.".into(),
                 ));
             };
-            if !self.is_polkit_policy_installed() {
-                return Err(PlatformError::Unavailable(format!(
-                    "Missing Polkit policy at {LINUX_POLKIT_POLICY_PATH} (gen {auth_generation})"
-                )));
-            }
             let pid = std::process::id();
-            let subject = std::fs::read_to_string("/proc/self/stat")
-                .ok()
-                .and_then(|line| {
-                    parse_proc_stat_start_time(&line).map(|start| format!("{pid},{start}"))
-                })
-                .unwrap_or_else(|| pid.to_string());
+            let stat_raw = std::fs::read_to_string("/proc/self/stat").ok();
+            let start = stat_raw.as_deref().and_then(parse_proc_stat_start_time);
+            let uid = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+            let subject = format_polkit_process_subject(pid, start, uid);
             let action_id = polkit_action_for_reason(reason);
             let (code, stderr) = run_pkcheck_bounded(&pkcheck, action_id, &subject)?;
             if action_id != LINUX_POLKIT_ACTION_AUTHORIZE_TX

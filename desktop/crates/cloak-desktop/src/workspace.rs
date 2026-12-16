@@ -173,7 +173,7 @@ impl WorkspaceWindow {
                     let _ = weak.update(cx, |this, _| {
                         this._stream_task = None;
                         this.resync_retry_task = None;
-                        this.cancel_pending_presence_task();
+                        this.cancel_pending_presence_task(None);
                     });
                 });
             }
@@ -358,6 +358,13 @@ impl WorkspaceWindow {
 
     pub(crate) fn refresh_all_stores(&mut self, cx: &mut Context<Self>) {
         if let Ok(snap) = self.service.snapshot() {
+            let (prev_gen, prev_locked) = {
+                let s = self.session.read(cx);
+                (s.service_generation, s.locked)
+            };
+            if snap.service_generation != prev_gen || (!prev_locked && snap.locked) {
+                self.cancel_pending_presence_task(None);
+            }
             self.session.update(cx, |s, cx| {
                 s.apply_snapshot(&snap);
                 cx.notify();
@@ -374,9 +381,17 @@ impl WorkspaceWindow {
         self.refresh_host_readonly_store(cx);
     }
 
-    pub(crate) fn cancel_pending_presence_task(&mut self) {
+    pub(crate) fn cancel_pending_presence_task(&mut self, cx: Option<&mut Context<Self>>) {
         self.presence_request_gen = self.presence_request_gen.saturating_add(1);
         self.pending_presence_task = None;
+        if let Some(cx) = cx
+            && let Ok(snap) = self.service.snapshot()
+        {
+            self.session.update(cx, |s, cx| {
+                s.os_auth_in_progress = snap.os_auth_in_progress;
+                cx.notify();
+            });
+        }
     }
 
     pub(crate) fn request_verified_unlock(&mut self, cx: &mut Context<Self>) {
@@ -440,12 +455,12 @@ impl WorkspaceWindow {
         let live_gen = event.service_generation;
         match event.kind {
             ServiceEventKind::SnapshotResync { snapshot } => {
-                let prev_gen = self.session.read(cx).service_generation;
-                if snapshot.locked
-                    && !snapshot.os_auth_in_progress
-                    && snapshot.service_generation != prev_gen
-                {
-                    self.cancel_pending_presence_task();
+                let (prev_gen, prev_locked) = {
+                    let s = self.session.read(cx);
+                    (s.service_generation, s.locked)
+                };
+                if snapshot.service_generation != prev_gen || (!prev_locked && snapshot.locked) {
+                    self.cancel_pending_presence_task(None);
                 }
                 self.session.update(cx, |s, cx| {
                     s.apply_snapshot(&snapshot);
@@ -484,7 +499,7 @@ impl WorkspaceWindow {
                     .as_ref()
                     .is_some_and(|r| r.proposal_id == proposal_id)
                 {
-                    self.cancel_pending_presence_task();
+                    self.cancel_pending_presence_task(Some(cx));
                 }
                 if let Some(review) = self.active_review.as_mut()
                     && review.proposal_id == proposal_id
@@ -521,21 +536,46 @@ impl WorkspaceWindow {
                 reason,
                 os_auth_in_progress,
             } => {
-                let prev_gen = self.session.read(cx).service_generation;
-                if locked && !os_auth_in_progress && live_gen != prev_gen {
-                    self.cancel_pending_presence_task();
+                let (prev_gen, prev_locked) = {
+                    let s = self.session.read(cx);
+                    (s.service_generation, s.locked)
+                };
+                if live_gen != prev_gen || (!prev_locked && locked) {
+                    self.cancel_pending_presence_task(None);
                 }
-                self.refresh_all_stores(cx);
-                if locked {
-                    self.active_review = None;
-                    self.purge_shell_overlays_on_lock_event(cx);
+                if let Ok(snap) = self.service.snapshot() {
+                    if snap.service_generation != prev_gen || (!prev_locked && snap.locked) {
+                        self.cancel_pending_presence_task(None);
+                    }
+                    self.session.update(cx, |s, cx| {
+                        s.apply_snapshot(&snap);
+                        cx.notify();
+                    });
+                    self.inbox.update(cx, |i, cx| {
+                        i.apply_snapshot(&snap);
+                        cx.notify();
+                    });
+                    self.funds.update(cx, |f, cx| {
+                        f.apply_snapshot(&snap);
+                        cx.notify();
+                    });
+                    self.refresh_host_readonly_store(cx);
+                    if snap.locked || (locked && live_gen >= snap.service_generation) {
+                        self.active_review = None;
+                        self.purge_shell_overlays_on_lock_event(cx);
+                    }
+                } else {
+                    if locked {
+                        self.active_review = None;
+                        self.purge_shell_overlays_on_lock_event(cx);
+                    }
+                    self.session.update(cx, |s, cx| {
+                        s.locked = locked;
+                        s.lock_reason = reason;
+                        s.os_auth_in_progress = os_auth_in_progress;
+                        cx.notify();
+                    });
                 }
-                self.session.update(cx, |s, cx| {
-                    s.locked = locked;
-                    s.lock_reason = reason;
-                    s.os_auth_in_progress = os_auth_in_progress;
-                    cx.notify();
-                });
                 self.clamp_overlays_for_posture(cx);
             }
             ServiceEventKind::WorkspaceUpdated { .. } => {

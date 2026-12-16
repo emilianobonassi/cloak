@@ -307,181 +307,552 @@ fn dpapi_unprotect(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformErr
 #[derive(Debug, Default, Clone)]
 pub struct WindowsHelloAuth;
 
-/// Classifies stdout/stderr/exit status from the bounded Windows Hello WinRT
-/// `UserConsentVerifier` helper into honest `OwnerPresenceResult` or `PlatformError`.
-pub fn classify_windows_hello_output(
-    code: Option<i32>,
-    stdout: &str,
-    stderr: &str,
+/// Sanitizes and validates a Windows Hello prompt reason before passing it to WinRT.
+pub fn sanitize_windows_hello_reason(reason: &str) -> Result<String, PlatformError> {
+    let cleaned: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(PlatformError::InvalidInput(
+            "Windows Hello requires a reason".into(),
+        ));
+    }
+    Ok(trimmed.chars().take(256).collect())
+}
+
+/// Maps WinRT `UserConsentVerifierAvailability` enum values (`0..=4`) into readiness or `Unavailable`.
+pub fn classify_windows_hello_availability(code: i32) -> Result<(), PlatformError> {
+    match code {
+        0 => Ok(()),
+        1 => Err(PlatformError::Unavailable(
+            "Windows Hello hardware is not present on this PC.".into(),
+        )),
+        2 => Err(PlatformError::Unavailable(
+            "Windows Hello is not configured for this Windows account.".into(),
+        )),
+        3 => Err(PlatformError::Unavailable(
+            "Windows Hello is disabled by system policy.".into(),
+        )),
+        4 => Err(PlatformError::Unavailable(
+            "Windows Hello device is busy; try again.".into(),
+        )),
+        other => Err(PlatformError::Unavailable(format!(
+            "Windows Hello is unavailable (code {other})."
+        ))),
+    }
+}
+
+/// Maps WinRT `UserConsentVerificationResult` enum values (`0..=6`) into honest
+/// `OwnerPresenceResult` or `PlatformError`.
+pub fn classify_windows_hello_result(
+    code: i32,
     auth_generation: u64,
 ) -> Result<OwnerPresenceResult, PlatformError> {
-    let mut marker: Option<&str> = None;
-    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("RESULT:") || line.starts_with("UNAVAILABLE:") {
-            marker = Some(line);
-        }
+    match code {
+        0 => Ok(OwnerPresenceResult {
+            auth_generation,
+            verified: true,
+            mechanism: "windows_hello".into(),
+        }),
+        1 => Err(PlatformError::Unavailable(
+            "Windows Hello hardware is not present on this PC.".into(),
+        )),
+        2 => Err(PlatformError::Unavailable(
+            "Windows Hello is not configured for this Windows account.".into(),
+        )),
+        3 => Err(PlatformError::Unavailable(
+            "Windows Hello is disabled by system policy.".into(),
+        )),
+        4 => Err(PlatformError::Unavailable(
+            "Windows Hello device is busy; try again.".into(),
+        )),
+        5 => Err(PlatformError::AuthDenied(
+            "Windows Hello verification failed after too many attempts.".into(),
+        )),
+        6 => Err(PlatformError::AuthDenied(
+            "Windows Hello verification was cancelled.".into(),
+        )),
+        other => Err(PlatformError::AuthDenied(format!(
+            "Windows Hello verification did not succeed (code {other})."
+        ))),
     }
-    if let Some(tag) = marker {
-        if let Some(res) = tag.strip_prefix("RESULT:") {
-            return match res.trim().to_ascii_lowercase().as_str() {
-                "verified" if code == Some(0) => Ok(OwnerPresenceResult {
-                    auth_generation,
-                    verified: true,
-                    mechanism: "windows_hello".into(),
-                }),
-                "canceled" | "cancelled" => Err(PlatformError::AuthDenied(
-                    "Windows Hello verification was cancelled.".into(),
-                )),
-                "retriesexhausted" => Err(PlatformError::AuthDenied(
-                    "Windows Hello verification failed after too many attempts.".into(),
-                )),
-                "devicenotpresent" => Err(PlatformError::Unavailable(
-                    "Windows Hello hardware is not present on this PC.".into(),
-                )),
-                "notconfiguredforuser" => Err(PlatformError::Unavailable(
-                    "Windows Hello is not configured for this Windows account.".into(),
-                )),
-                "disabledbypolicy" => Err(PlatformError::Unavailable(
-                    "Windows Hello is disabled by system policy.".into(),
-                )),
-                "devicebusy" => Err(PlatformError::Unavailable(
-                    "Windows Hello device is busy; try again.".into(),
-                )),
-                other => Err(PlatformError::AuthDenied(format!(
-                    "Windows Hello verification did not succeed ({other})."
-                ))),
-            };
-        }
-        if let Some(avail) = tag.strip_prefix("UNAVAILABLE:") {
-            return match avail.trim().to_ascii_lowercase().as_str() {
-                "devicenotpresent" => Err(PlatformError::Unavailable(
-                    "Windows Hello hardware is not present on this PC.".into(),
-                )),
-                "notconfiguredforuser" => Err(PlatformError::Unavailable(
-                    "Windows Hello is not configured for this Windows account.".into(),
-                )),
-                "disabledbypolicy" => Err(PlatformError::Unavailable(
-                    "Windows Hello is disabled by system policy.".into(),
-                )),
-                "devicebusy" => Err(PlatformError::Unavailable(
-                    "Windows Hello device is busy; try again.".into(),
-                )),
-                other => Err(PlatformError::Unavailable(format!(
-                    "Windows Hello is unavailable ({other})."
-                ))),
-            };
-        }
-    }
-    let err_hint = stderr
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("no verification response returned");
-    Err(PlatformError::Unavailable(format!(
-        "Windows Hello verification unavailable (status {code:?}): {err_hint}"
-    )))
 }
 
 #[cfg(target_os = "windows")]
-fn run_windows_hello_verifier(
-    reason: &str,
-    auth_generation: u64,
-) -> Result<OwnerPresenceResult, PlatformError> {
-    use std::io::Read as _;
-    use std::os::windows::process::CommandExt as _;
-    use std::process::{Command, Stdio};
+mod windows_hello_winrt {
+    use super::{classify_windows_hello_availability, classify_windows_hello_result};
+    use crate::{OwnerPresenceResult, PlatformError};
+    use std::ffi::{CStr, c_char, c_void};
+    use std::ptr;
+    use std::sync::OnceLock;
     use std::time::{Duration, Instant};
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RO_INIT_MULTITHREADED: u32 = 1;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const RPC_E_CHANGED_MODE: i32 = -2_147_417_850; // 0x80010106
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const ASYNC_STATUS_STARTED: i32 = 0;
+    const ASYNC_STATUS_COMPLETED: i32 = 1;
+    const ASYNC_STATUS_CANCELED: i32 = 2;
+    const ASYNC_STATUS_ERROR: i32 = 3;
     const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
-    const SCRIPT: &str = concat!(
-        "$ErrorActionPreference = 'Stop';",
-        "Add-Type -AssemblyName System.Runtime.WindowsRuntime;",
-        "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {",
-        " $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and",
-        " $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0];",
-        "function Await($op, $t) {",
-        " $m = $asTask.MakeGenericMethod($t);",
-        " $task = $m.Invoke($null, @($op));",
-        " $task.Wait(-1) | Out-Null; $task.Result };",
-        "$null = [Windows.Security.Credentials.UI.UserConsentVerifier,",
-        "Windows.Security.Credentials.UI,ContentType=WindowsRuntime];",
-        "$avail = Await ([Windows.Security.Credentials.UI.UserConsentVerifier]::",
-        "CheckAvailabilityAsync())",
-        " ([Windows.Security.Credentials.UI.UserConsentVerifierAvailability]);",
-        "if ($avail -ne [Windows.Security.Credentials.UI.",
-        "UserConsentVerifierAvailability]::Available) {",
-        " Write-Output ('UNAVAILABLE:' + $avail); exit 0 };",
-        "$res = Await ([Windows.Security.Credentials.UI.UserConsentVerifier]::",
-        "RequestVerificationAsync($env:CLOAK_HELLO_REASON))",
-        " ([Windows.Security.Credentials.UI.UserConsentVerificationResult]);",
-        "Write-Output ('RESULT:' + $res);"
-    );
 
-    let sys_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let ps_exe = sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    if !ps_exe.is_file() {
-        return Err(PlatformError::Unavailable(
-            "Windows PowerShell WinRT host is unavailable for Windows Hello.".into(),
-        ));
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        _data1: u32,
+        _data2: u16,
+        _data3: u16,
+        _data4: [u8; 8],
     }
 
-    let mut child = Command::new(&ps_exe)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            SCRIPT,
-        ])
-        .env("CLOAK_HELLO_REASON", reason)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| {
-            PlatformError::Unavailable(format!("failed to start Windows Hello prompt: {e}"))
-        })?;
-
-    let deadline = Instant::now() + PROMPT_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(PlatformError::AuthDenied(
-                        "Windows Hello verification timed out.".into(),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(PlatformError::Unavailable(format!(
-                    "failed waiting for Windows Hello prompt: {e}"
-                )));
-            }
-        }
+    // Verified against Windows SDK / `windows-0.62.2` & `windows-future-0.3.2`.
+    const IID_IUSER_CONSENT_VERIFIER_STATICS: Guid = Guid {
+        _data1: 0xaf4f_3f91,
+        _data2: 0x564c,
+        _data3: 0x4ddc,
+        _data4: [0xb8, 0xb5, 0x97, 0x34, 0x47, 0x62, 0x7c, 0x65],
+    };
+    const IID_IUSER_CONSENT_VERIFIER_INTEROP: Guid = Guid {
+        _data1: 0x39e0_50c3,
+        _data2: 0x4e74,
+        _data3: 0x441a,
+        _data4: [0x8d, 0xc0, 0xb8, 0x11, 0x04, 0xdf, 0x94, 0x9c],
+    };
+    const IID_IASYNC_INFO: Guid = Guid {
+        _data1: 0x0000_0036,
+        _data2: 0x0000,
+        _data3: 0x0000,
+        _data4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+    };
+    // Parameterized WinRT GUID for `IAsyncOperation<UserConsentVerificationResult>`.
+    const IID_IASYNC_OP_VERIFICATION_RESULT: Guid = Guid {
+        _data1: 0xfd59_6ffd,
+        _data2: 0x2318,
+        _data3: 0x558f,
+        _data4: [0x9d, 0xbe, 0xd2, 0x1d, 0xf4, 0x37, 0x64, 0xa5],
     };
 
-    let mut stdout_buf = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = out.read_to_string(&mut stdout_buf);
+    #[repr(C)]
+    struct IUnknownVtbl {
+        query_interface:
+            unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+        _add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
     }
-    let mut stderr_buf = String::new();
-    if let Some(mut err) = child.stderr.take() {
-        let _ = err.read_to_string(&mut stderr_buf);
+
+    #[repr(C)]
+    struct IUserConsentVerifierStaticsVtbl {
+        _inspectable: [*const c_void; 6],
+        check_availability_async: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+        request_verification_async:
+            unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32,
     }
-    classify_windows_hello_output(status.code(), &stdout_buf, &stderr_buf, auth_generation)
+
+    #[repr(C)]
+    struct IUserConsentVerifierInteropVtbl {
+        _inspectable: [*const c_void; 6],
+        request_verification_for_window_async: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> i32,
+    }
+
+    #[repr(C)]
+    struct IAsyncInfoVtbl {
+        _inspectable: [*const c_void; 6],
+        _id: *const c_void,
+        status: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+        error_code: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+        cancel: unsafe extern "system" fn(*mut c_void) -> i32,
+        close: unsafe extern "system" fn(*mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct IAsyncOperationI32Vtbl {
+        _inspectable: [*const c_void; 6],
+        _set_completed: *const c_void,
+        _completed: *const c_void,
+        get_results: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+    }
+
+    type RoInitializeFn = unsafe extern "system" fn(u32) -> i32;
+    type RoUninitializeFn = unsafe extern "system" fn();
+    type RoGetActivationFactoryFn =
+        unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+    type WindowsCreateStringFn =
+        unsafe extern "system" fn(*const u16, u32, *mut *mut c_void) -> i32;
+    type WindowsDeleteStringFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    struct CombaseApi {
+        ro_initialize: RoInitializeFn,
+        ro_uninitialize: RoUninitializeFn,
+        ro_get_activation_factory: RoGetActivationFactoryFn,
+        windows_create_string: WindowsCreateStringFn,
+        windows_delete_string: WindowsDeleteStringFn,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(lib_file_name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *const c_void;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, process_id: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn EnumWindows(
+            enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+    }
+
+    fn combase_api() -> Result<&'static CombaseApi, PlatformError> {
+        static API: OnceLock<Result<CombaseApi, String>> = OnceLock::new();
+        let res = API.get_or_init(|| {
+            let dll_w: Vec<u16> = "combase.dll\0".encode_utf16().collect();
+            let module = unsafe {
+                LoadLibraryExW(
+                    dll_w.as_ptr(),
+                    ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if module.is_null() {
+                return Err("combase.dll WinRT runtime is unavailable on this PC.".into());
+            }
+            let load_sym = |name: &CStr| -> Result<*const c_void, String> {
+                let p = unsafe { GetProcAddress(module, name.as_ptr()) };
+                if p.is_null() {
+                    Err(format!("combase.dll missing WinRT export {:?}", name))
+                } else {
+                    Ok(p)
+                }
+            };
+            unsafe {
+                Ok(CombaseApi {
+                    ro_initialize: std::mem::transmute::<*const c_void, RoInitializeFn>(load_sym(
+                        c"RoInitialize",
+                    )?),
+                    ro_uninitialize: std::mem::transmute::<*const c_void, RoUninitializeFn>(
+                        load_sym(c"RoUninitialize")?,
+                    ),
+                    ro_get_activation_factory: std::mem::transmute::<
+                        *const c_void,
+                        RoGetActivationFactoryFn,
+                    >(load_sym(
+                        c"RoGetActivationFactory",
+                    )?),
+                    windows_create_string: std::mem::transmute::<
+                        *const c_void,
+                        WindowsCreateStringFn,
+                    >(load_sym(c"WindowsCreateString")?),
+                    windows_delete_string: std::mem::transmute::<
+                        *const c_void,
+                        WindowsDeleteStringFn,
+                    >(load_sym(c"WindowsDeleteString")?),
+                })
+            }
+        });
+        res.as_ref()
+            .map_err(|msg| PlatformError::Unavailable(msg.clone()))
+    }
+
+    struct RoInitGuard {
+        uninit: Option<RoUninitializeFn>,
+    }
+
+    impl RoInitGuard {
+        fn enter(api: &CombaseApi) -> Result<Self, PlatformError> {
+            let hr = unsafe { (api.ro_initialize)(RO_INIT_MULTITHREADED) };
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self {
+                    uninit: Some(api.ro_uninitialize),
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self { uninit: None })
+            } else {
+                Err(PlatformError::Unavailable(format!(
+                    "Windows Runtime initialization failed (HRESULT 0x{:08x}).",
+                    hr as u32
+                )))
+            }
+        }
+    }
+
+    impl Drop for RoInitGuard {
+        fn drop(&mut self) {
+            if let Some(uninit) = self.uninit {
+                unsafe { uninit() };
+            }
+        }
+    }
+
+    struct OwnedHString {
+        raw: *mut c_void,
+        delete_fn: WindowsDeleteStringFn,
+    }
+
+    impl OwnedHString {
+        fn new(api: &CombaseApi, text: &str) -> Result<Self, PlatformError> {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let len = u32::try_from(utf16.len())
+                .map_err(|_| PlatformError::InvalidInput("Windows Hello text too long".into()))?;
+            let mut raw = ptr::null_mut();
+            let hr = unsafe { (api.windows_create_string)(utf16.as_ptr(), len, &mut raw) };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable(format!(
+                    "WindowsCreateString failed (HRESULT 0x{:08x}).",
+                    hr as u32
+                )));
+            }
+            Ok(Self {
+                raw,
+                delete_fn: api.windows_delete_string,
+            })
+        }
+    }
+
+    impl Drop for OwnedHString {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { (self.delete_fn)(self.raw) };
+                self.raw = ptr::null_mut();
+            }
+        }
+    }
+
+    struct ComPtr(*mut c_void);
+
+    impl ComPtr {
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+
+        fn query_interface(&self, iid: &Guid) -> Result<ComPtr, i32> {
+            let vtbl = unsafe { &*(*self.0.cast::<*const IUnknownVtbl>()) };
+            let mut out = ptr::null_mut();
+            let hr = unsafe { (vtbl.query_interface)(self.0, iid, &mut out) };
+            if hr < 0 || out.is_null() {
+                Err(hr)
+            } else {
+                Ok(ComPtr(out))
+            }
+        }
+    }
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                let vtbl = unsafe { &*(*self.0.cast::<*const IUnknownVtbl>()) };
+                unsafe { (vtbl.release)(self.0) };
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    struct EnumHwndState {
+        target_pid: u32,
+        found: *mut c_void,
+    }
+
+    unsafe extern "system" fn enum_process_window(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let state = unsafe { &mut *(lparam as *mut EnumHwndState) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == state.target_pid && unsafe { IsWindowVisible(hwnd) } != 0 {
+            state.found = hwnd;
+            0
+        } else {
+            1
+        }
+    }
+
+    fn find_cloak_window_hwnd() -> *mut c_void {
+        let my_pid = std::process::id();
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() {
+            let mut fg_pid = 0u32;
+            unsafe { GetWindowThreadProcessId(fg, &mut fg_pid) };
+            if fg_pid == my_pid {
+                return fg;
+            }
+        }
+        let mut state = EnumHwndState {
+            target_pid: my_pid,
+            found: ptr::null_mut(),
+        };
+        unsafe { EnumWindows(enum_process_window, ptr::from_mut(&mut state) as isize) };
+        if !state.found.is_null() {
+            return state.found;
+        }
+        fg
+    }
+
+    fn await_async_operation_i32(op: &ComPtr, label: &str) -> Result<i32, PlatformError> {
+        let info = op.query_interface(&IID_IASYNC_INFO).map_err(|hr| {
+            PlatformError::Unavailable(format!(
+                "Windows Hello {label} missing IAsyncInfo (HRESULT 0x{:08x}).",
+                hr as u32
+            ))
+        })?;
+        let info_vtbl = unsafe { &*(*info.as_ptr().cast::<*const IAsyncInfoVtbl>()) };
+        let deadline = Instant::now() + PROMPT_TIMEOUT;
+        loop {
+            let mut status = ASYNC_STATUS_STARTED;
+            let hr = unsafe { (info_vtbl.status)(info.as_ptr(), &mut status) };
+            if hr < 0 {
+                let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
+                return Err(PlatformError::Unavailable(format!(
+                    "Windows Hello {label} status query failed (HRESULT 0x{:08x}).",
+                    hr as u32
+                )));
+            }
+            match status {
+                ASYNC_STATUS_STARTED => {
+                    if Instant::now() >= deadline {
+                        let _ = unsafe { (info_vtbl.cancel)(info.as_ptr()) };
+                        let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
+                        return Err(PlatformError::AuthDenied(
+                            "Windows Hello verification timed out.".into(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                ASYNC_STATUS_COMPLETED => {
+                    let op_vtbl =
+                        unsafe { &*(*op.as_ptr().cast::<*const IAsyncOperationI32Vtbl>()) };
+                    let mut result = -1i32;
+                    let res_hr = unsafe { (op_vtbl.get_results)(op.as_ptr(), &mut result) };
+                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
+                    if res_hr < 0 {
+                        return Err(PlatformError::Unavailable(format!(
+                            "Windows Hello {label} result failed (HRESULT 0x{:08x}).",
+                            res_hr as u32
+                        )));
+                    }
+                    return Ok(result);
+                }
+                ASYNC_STATUS_CANCELED => {
+                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
+                    return Err(PlatformError::AuthDenied(
+                        "Windows Hello verification was cancelled.".into(),
+                    ));
+                }
+                ASYNC_STATUS_ERROR => {
+                    let mut err_hr = 0i32;
+                    let _ = unsafe { (info_vtbl.error_code)(info.as_ptr(), &mut err_hr) };
+                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
+                    return Err(PlatformError::Unavailable(format!(
+                        "Windows Hello {label} failed (HRESULT 0x{:08x}).",
+                        err_hr as u32
+                    )));
+                }
+                other => {
+                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
+                    return Err(PlatformError::Unavailable(format!(
+                        "Windows Hello {label} returned unexpected async status {other}."
+                    )));
+                }
+            }
+        }
+    }
+
+    pub(super) fn verify_windows_hello(
+        reason: &str,
+        auth_generation: u64,
+    ) -> Result<OwnerPresenceResult, PlatformError> {
+        let api = combase_api()?;
+        let _ro = RoInitGuard::enter(api)?;
+        let class_id =
+            OwnedHString::new(api, "Windows.Security.Credentials.UI.UserConsentVerifier")?;
+
+        let mut statics_raw = ptr::null_mut();
+        let hr = unsafe {
+            (api.ro_get_activation_factory)(
+                class_id.raw,
+                &IID_IUSER_CONSENT_VERIFIER_STATICS,
+                &mut statics_raw,
+            )
+        };
+        if hr < 0 || statics_raw.is_null() {
+            return Err(PlatformError::Unavailable(format!(
+                "Windows Hello UserConsentVerifier is unavailable (HRESULT 0x{:08x}).",
+                hr as u32
+            )));
+        }
+        let statics = ComPtr(statics_raw);
+        let statics_vtbl = unsafe {
+            &*(*statics
+                .as_ptr()
+                .cast::<*const IUserConsentVerifierStaticsVtbl>())
+        };
+
+        let mut avail_op_raw = ptr::null_mut();
+        let hr =
+            unsafe { (statics_vtbl.check_availability_async)(statics.as_ptr(), &mut avail_op_raw) };
+        if hr < 0 || avail_op_raw.is_null() {
+            return Err(PlatformError::Unavailable(format!(
+                "Windows Hello availability check failed (HRESULT 0x{:08x}).",
+                hr as u32
+            )));
+        }
+        let avail_op = ComPtr(avail_op_raw);
+        let avail_code = await_async_operation_i32(&avail_op, "availability check")?;
+        classify_windows_hello_availability(avail_code)?;
+
+        let msg = OwnedHString::new(api, reason)?;
+        let hwnd = find_cloak_window_hwnd();
+        let verify_op = if !hwnd.is_null()
+            && let Ok(interop) = statics.query_interface(&IID_IUSER_CONSENT_VERIFIER_INTEROP)
+        {
+            let interop_vtbl = unsafe {
+                &*(*interop
+                    .as_ptr()
+                    .cast::<*const IUserConsentVerifierInteropVtbl>())
+            };
+            let mut op_raw = ptr::null_mut();
+            let hr = unsafe {
+                (interop_vtbl.request_verification_for_window_async)(
+                    interop.as_ptr(),
+                    hwnd,
+                    msg.raw,
+                    &IID_IASYNC_OP_VERIFICATION_RESULT,
+                    &mut op_raw,
+                )
+            };
+            if hr < 0 || op_raw.is_null() {
+                return Err(PlatformError::Unavailable(format!(
+                    "Windows Hello prompt failed to open (HRESULT 0x{:08x}).",
+                    hr as u32
+                )));
+            }
+            ComPtr(op_raw)
+        } else {
+            let mut op_raw = ptr::null_mut();
+            let hr = unsafe {
+                (statics_vtbl.request_verification_async)(statics.as_ptr(), msg.raw, &mut op_raw)
+            };
+            if hr < 0 || op_raw.is_null() {
+                return Err(PlatformError::Unavailable(format!(
+                    "Windows Hello prompt failed to open (HRESULT 0x{:08x}).",
+                    hr as u32
+                )));
+            }
+            ComPtr(op_raw)
+        };
+
+        let result_code = await_async_operation_i32(&verify_op, "owner verification")?;
+        classify_windows_hello_result(result_code, auth_generation)
+    }
 }
 
 impl OwnerPresenceAuth for WindowsHelloAuth {
@@ -490,20 +861,10 @@ impl OwnerPresenceAuth for WindowsHelloAuth {
         reason: &str,
         auth_generation: u64,
     ) -> Result<OwnerPresenceResult, PlatformError> {
-        let cleaned: String = reason
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
-            return Err(PlatformError::InvalidInput(
-                "Windows Hello requires a reason".into(),
-            ));
-        }
-        let prompt: String = trimmed.chars().take(256).collect();
+        let prompt = sanitize_windows_hello_reason(reason)?;
         #[cfg(target_os = "windows")]
         {
-            run_windows_hello_verifier(&prompt, auth_generation)
+            windows_hello_winrt::verify_windows_hello(&prompt, auth_generation)
         }
         #[cfg(not(target_os = "windows"))]
         {

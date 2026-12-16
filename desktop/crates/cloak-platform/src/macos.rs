@@ -338,7 +338,7 @@ pub fn classify_la_error(code: Option<isize>, detail: Option<&str>) -> PlatformE
         Some(-10) => {
             PlatformError::Unavailable("LocalAuthentication context was invalidated.".into())
         }
-        Some(-13..=-11) => {
+        Some(-14..=-11) => {
             PlatformError::Unavailable(fallback("Biometry or companion device is unavailable."))
         }
         Some(-1004) => PlatformError::Unavailable(

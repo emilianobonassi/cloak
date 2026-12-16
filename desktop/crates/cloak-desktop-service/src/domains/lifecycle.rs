@@ -98,7 +98,7 @@ impl DesktopService {
         reason: &str,
         expected_generation: u64,
     ) -> Result<PresenceEvidence, ServiceError> {
-        {
+        let start_lock_epoch = {
             let mut g = self.inner.lock().expect("service lock");
             if g.os_auth_in_progress {
                 return Err(ServiceError::PresenceFailed(
@@ -132,7 +132,8 @@ impl DesktopService {
                     },
                 },
             );
-        }
+            g.presence_lock_epoch
+        };
 
         let mut panic_guard = OsAuthInProgressGuard::new(self);
         let nonce = Uuid::new_v4().to_string();
@@ -149,10 +150,15 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         g.os_auth_in_progress = false;
         let live_gen = g.meta.service_generation;
+        let live_lock_epoch = g.presence_lock_epoch;
         let fixture_mode = g.fixture_mode;
         let outcome = match auth_res {
             Ok(payload) => {
-                if !payload.verified || payload.auth_generation != live_gen {
+                if !payload.verified
+                    || payload.auth_generation != live_gen
+                    || live_lock_epoch != start_lock_epoch
+                    || payload.nonce != nonce
+                {
                     let _ = g.ledger.record_audit(
                         "system",
                         0,
@@ -167,9 +173,24 @@ impl DesktopService {
                         payload.auth_generation
                     )))
                 } else {
-                    let ev =
-                        PresenceEvidence::from_platform_payload(self.owner_principal_id, payload);
-                    if ev.is_authorized_for(live_gen, fixture_mode) {
+                    let ev = PresenceEvidence::from_platform_payload(
+                        self.owner_principal_id,
+                        &self.device_id,
+                        &nonce,
+                        live_lock_epoch,
+                        payload,
+                    );
+                    if ev.is_authorized_for(
+                        self.owner_principal_id,
+                        &self.device_id,
+                        live_gen,
+                        live_lock_epoch,
+                        fixture_mode,
+                    ) {
+                        if g.pending_presence_nonces.len() >= 32 {
+                            g.pending_presence_nonces.clear();
+                        }
+                        g.pending_presence_nonces.insert(ev.nonce.clone());
                         Ok(ev)
                     } else {
                         Err(ServiceError::PresenceFailed(
@@ -282,6 +303,8 @@ impl DesktopService {
                 g.meta.locked = false;
                 g.meta.lock_reason = None;
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 let live_gen = g.meta.service_generation;
                 g.ledger.save_meta(&g.meta)?;
                 let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
@@ -291,12 +314,21 @@ impl DesktopService {
                 message = "Unlocked with fresh authorized snapshot.".into();
             }
             LifecycleEvent::UnlockWithVerifiedPresence(presence) => {
-                if !presence.is_authorized_for(g.meta.service_generation, g.fixture_mode) {
+                let authorized = presence.is_authorized_for(
+                    self.owner_principal_id,
+                    &self.device_id,
+                    g.meta.service_generation,
+                    g.presence_lock_epoch,
+                    g.fixture_mode,
+                );
+                let nonce_ok = authorized
+                    && (presence.simulated || g.pending_presence_nonces.remove(&presence.nonce));
+                if !nonce_ok {
                     let _ = g.ledger.record_audit(
                         "system",
                         0,
                         "unlock_rejected_unverified_presence",
-                        "Refused unlock request with unverified or stale owner presence.",
+                        "Refused unlock request with unverified, replayed, or stale owner presence.",
                     );
                     return Err(ServiceError::PresenceFailed(
                         presence.reason.unwrap_or_else(|| {
@@ -307,6 +339,8 @@ impl DesktopService {
                 g.meta.locked = false;
                 g.meta.lock_reason = None;
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 let live_gen = g.meta.service_generation;
                 g.ledger.save_meta(&g.meta)?;
                 let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
@@ -337,6 +371,8 @@ impl DesktopService {
             LifecycleEvent::ForkReset { new_instance_gen } => {
                 g.meta.chain_instance_gen = new_instance_gen.clone();
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 g.ledger.save_meta(&g.meta)?;
                 let _ = g.ledger.record_audit(
                     "system",
@@ -417,6 +453,8 @@ impl DesktopService {
                     clipboard_cleared = true;
                 }
                 g.meta.locked = true;
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 g.meta.lock_reason = Some(match event {
                     LifecycleEvent::LeavePrivateFunds => "Locked when leaving Private Funds".into(),
                     LifecycleEvent::RailChanged { ref new_rail } => {
@@ -472,6 +510,8 @@ impl DesktopService {
                 g.meta.lock_reason = Some(reason.clone());
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 g.ledger.save_meta(&g.meta)?;
                 #[cfg(any(test, feature = "fixture-pilot"))]
                 {
