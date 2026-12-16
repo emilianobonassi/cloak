@@ -1,6 +1,7 @@
 import CloakChat
 import CloakControl
 @testable import CloakDoor
+import CloakSupervisor
 import CryptoKit
 import Foundation
 import Testing
@@ -260,7 +261,7 @@ struct PrivacyMcpWirersHardeningTests {
         #expect(pausedCheck.summary.contains("Paused"))
 
         door.setAppPaused(appID, paused: false)
-        door.updateAppPolicy(appID) { $0.route = .near }
+        _ = door.updateAppPolicy(appID) { $0.route = .near }
         let blockedRouteCheck = await door.verifyAppRoute(appID)
         #expect(blockedRouteCheck.ok == false)
         #expect(blockedRouteCheck.summary.contains("Blocked by Local-only profile"))
