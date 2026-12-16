@@ -225,9 +225,9 @@ def collect_live_rows(root: Path = ROOT) -> list[dict[str, Any]]:
     wheel_path = root / "windows/src/lib/commandWheel.ts"
     if wheel_path.exists():
         wh = read_text(wheel_path)
-        ln, sectors = extract_ts_union(wh, "CommandWheelSectorId")
+        ln, sectors = extract_ts_union(wh, "CommandWheelSector")
         if not sectors:
-            ln, sectors = extract_ts_union(wh, "CommandWheelQuadrant")
+            ln, sectors = extract_ts_union(wh, "CommandWheelSectorId")
         for s in sectors:
             add(f"wheel.{s}", "wheel", ln)
 

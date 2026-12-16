@@ -1,7 +1,7 @@
 //! Bundled offline Cloak Guide catalog, sub-millisecond local search, link sanitizer,
 //! and damaged-manifest/index recovery fallback (PRD Rev 1 §12).
 
-use crate::host_readonly::parse_deep_link_url;
+use cloak_platform::chrome::{CloakDestination, ExternalBrowserConfirmState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -178,6 +178,29 @@ impl OfflineGuideCatalog {
         self.pages.iter().find(|p| p.key == key)
     }
 
+    /// Resolves a page key, `/docs/cloak/...` path, short slug (`install`), or alias.
+    pub fn resolve_page_key(&self, raw: &str) -> Option<&GuidePageMeta> {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let target_key = trimmed
+            .strip_prefix("/docs/")
+            .unwrap_or(trimmed)
+            .trim_matches('/');
+        let prefixed = if target_key.starts_with("cloak/") || target_key == "cloak" {
+            None
+        } else {
+            Some(format!("cloak/{target_key}"))
+        };
+        self.pages.iter().find(|p| {
+            p.key == target_key
+                || p.path == trimmed
+                || prefixed.as_deref() == Some(p.key.as_str())
+                || p.aliases.iter().any(|a| a == trimmed || a == target_key)
+        })
+    }
+
     pub fn page_markdown(&self, key: &str) -> Option<&str> {
         self.bodies.get(key).map(String::as_str)
     }
@@ -269,6 +292,36 @@ impl OfflineGuideCatalog {
         scored
     }
 
+    /// Resolves a clicked link relative to `current_key`, supporting same-page `#anchor` jumps
+    /// in addition to all internal guide, `cloak://`, root-relative `regents.sh`, and external links.
+    pub fn resolve_link_from(
+        &self,
+        current_key: &str,
+        href: &str,
+        strict_offline: bool,
+    ) -> GuideLinkTarget {
+        let trimmed = href.trim();
+        if let Some(frag) = trimmed.strip_prefix('#') {
+            let anchor = frag.trim();
+            if anchor.is_empty() || anchor.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return GuideLinkTarget::Blocked {
+                    reason: "Invalid section anchor.".into(),
+                };
+            }
+            return if self.page_meta(current_key).is_some() {
+                GuideLinkTarget::InternalPage {
+                    key: current_key.to_owned(),
+                    anchor: Some(anchor.to_owned()),
+                }
+            } else {
+                GuideLinkTarget::Blocked {
+                    reason: "Current guide page unavailable.".into(),
+                }
+            };
+        }
+        self.resolve_link(href, strict_offline)
+    }
+
     /// Resolves any clicked link inside the offline guide without ever fetching remote resources.
     pub fn resolve_link(&self, href: &str, strict_offline: bool) -> GuideLinkTarget {
         let trimmed = href.trim();
@@ -277,36 +330,51 @@ impl OfflineGuideCatalog {
                 reason: "Empty link target.".into(),
             };
         }
+        let has_bidi = trimmed
+            .chars()
+            .any(|c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'));
+        if trimmed.chars().any(|c| c.is_control()) || has_bidi {
+            return GuideLinkTarget::Blocked {
+                reason: "Link contains disallowed control or bidi characters.".into(),
+            };
+        }
         // Internal Cloak settings/sphere deep links (navigation & highlight only).
         if trimmed.starts_with("cloak://") || trimmed.starts_with("cloak-dev://") {
-            return match parse_deep_link_url(trimmed) {
+            return match CloakDestination::parse_cloak_url(trimmed) {
+                Ok(CloakDestination::OAuthCallbackRedacted { .. }) => GuideLinkTarget::Blocked {
+                    reason: "OAuth callback links cannot be invoked from the offline guide.".into(),
+                },
                 Ok(_) => GuideLinkTarget::AppRoute {
                     url: trimmed.to_owned(),
                 },
-                Err(err) => GuideLinkTarget::Blocked {
-                    reason: err.to_string(),
-                },
+                Err(err) => GuideLinkTarget::Blocked { reason: err },
             };
         }
-        // Internal manual routes (`/docs/cloak...` or `cloak-help://...`).
+        // Internal manual routes (`/docs/cloak...`, `https://regents.sh/docs/cloak...`, `cloak-help://...`).
+        let is_help_scheme = trimmed.starts_with("cloak-help://");
         let internal_raw = trimmed
             .strip_prefix("https://regents.sh")
             .or_else(|| trimmed.strip_prefix("cloak-help://"))
             .unwrap_or(trimmed);
-        if internal_raw.starts_with("/docs/cloak") || internal_raw.starts_with("cloak") {
+        let is_internal_doc = is_help_scheme
+            || internal_raw == "/docs/cloak"
+            || internal_raw.starts_with("/docs/cloak/")
+            || internal_raw.starts_with("/docs/cloak#")
+            || internal_raw == "cloak"
+            || internal_raw.starts_with("cloak/")
+            || internal_raw.starts_with("cloak#");
+        if is_internal_doc {
             let (path_part, anchor) = match internal_raw.split_once('#') {
-                Some((p, a)) => (p.trim_end_matches('/'), Some(a.to_owned())),
+                Some((p, a)) => {
+                    let a_trim = a.trim();
+                    (
+                        p.trim_end_matches('/'),
+                        (!a_trim.is_empty()).then(|| a_trim.to_owned()),
+                    )
+                }
                 None => (internal_raw.trim_end_matches('/'), None),
             };
-            let target_key = path_part
-                .strip_prefix("/docs/")
-                .unwrap_or(path_part)
-                .trim_matches('/');
-            if let Some(meta) = self.pages.iter().find(|p| {
-                p.key == target_key
-                    || p.path == path_part
-                    || p.aliases.iter().any(|a| a == path_part)
-            }) {
+            if let Some(meta) = self.resolve_page_key(path_part) {
                 return GuideLinkTarget::InternalPage {
                     key: meta.key.clone(),
                     anchor,
@@ -316,15 +384,34 @@ impl OfflineGuideCatalog {
                 reason: format!("Offline guide topic not found: {path_part}"),
             };
         }
+        // Root-relative `regents.sh` paths bundled in offline docs (e.g. `/cloak/download`,
+        // `/cloak/download/mac`, `/cloak/download#platform-linux`, `/cloak/vs`,
+        // `/changelog/cloak`, `/docs/iphone`, `/mobile`, `/mobile#ios-testflight-invite`).
+        if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+            if trimmed.contains("..")
+                || trimmed.contains('\\')
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return GuideLinkTarget::Blocked {
+                    reason: format!("Invalid site path: {trimmed}"),
+                };
+            }
+            let mapped = format!("https://regents.sh{trimmed}");
+            return match ExternalBrowserConfirmState::prepare(&mapped, strict_offline) {
+                Ok(_) if strict_offline => GuideLinkTarget::ExternalCopyOnly { url: mapped },
+                Ok(_) => GuideLinkTarget::ExternalConfirm { url: mapped },
+                Err(reason) => GuideLinkTarget::Blocked { reason },
+            };
+        }
         if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-            return if strict_offline {
-                GuideLinkTarget::ExternalCopyOnly {
+            return match ExternalBrowserConfirmState::prepare(trimmed, strict_offline) {
+                Ok(_) if strict_offline => GuideLinkTarget::ExternalCopyOnly {
                     url: trimmed.to_owned(),
-                }
-            } else {
-                GuideLinkTarget::ExternalConfirm {
+                },
+                Ok(_) => GuideLinkTarget::ExternalConfirm {
                     url: trimmed.to_owned(),
-                }
+                },
+                Err(reason) => GuideLinkTarget::Blocked { reason },
             };
         }
         GuideLinkTarget::Blocked {

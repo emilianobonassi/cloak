@@ -1,6 +1,8 @@
 //! Declarative 10-tab Settings schema, DB-scoped shared preferences + per-window UI state,
-//! search index, atomic field persistence, and `/break-ui` worst-case data boundary fixtures.
+//! search index, persist-before-commit atomic field storage, native `InputState` registry with
+//! `on_window_closed` eviction, and `/break-ui` worst-case data boundary fixtures.
 
+use crate::workspace::WorkspaceWindow;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::SecurityProfile;
@@ -10,8 +12,8 @@ use cloak_core::trust_bundle::{
     ReceiptId, ReceiptTime, formal_verification_catalog, verify_receipt_bundle_bytes,
 };
 use cloak_platform::chrome::{
-    ExternalBrowserConfirmState, PopOutChatState, QuickBarModel, TransientWindowManager,
-    TripwireHudController,
+    CloakDestination, ExternalBrowserConfirmState, PopOutChatState, QuickBarModel,
+    SettingsSubRoute, TransientWindowManager, TripwireHudController,
 };
 use cloak_platform::linux::LinuxOo7SecretVault;
 use cloak_platform::macos::MacOsKeychainVault;
@@ -21,7 +23,11 @@ use cloak_platform::migration::{
 use cloak_platform::windows::WindowsDpapiVault;
 use cloak_platform::{GlobalHotkeySpec, InMemorySecretVault, SecretVault};
 use cloak_ui_kit::{AgentDetailsSpec, BreakUiMode, ElementTier};
-use gpui_kit::{BorrowAppContext as _, Context, FocusHandle, Global, KeyDownEvent};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::{
+    App, AppContext as _, BorrowAppContext as _, Entity, FocusHandle, Global, KeyDownEvent,
+    Subscription, WeakEntity, Window, WindowId,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -192,6 +198,21 @@ impl SettingsTab {
 
     pub const fn meta(self) -> &'static TabMeta {
         &TAB_SPECS[self as usize]
+    }
+
+    pub const fn from_sub_route(sub: SettingsSubRoute) -> Self {
+        match sub {
+            SettingsSubRoute::General => Self::General,
+            SettingsSubRoute::RemoteHosts => Self::RemoteHosts,
+            SettingsSubRoute::Interface => Self::Interface,
+            SettingsSubRoute::Themes => Self::Themes,
+            SettingsSubRoute::Shortcuts => Self::Shortcuts,
+            SettingsSubRoute::Notifications => Self::Notifications,
+            SettingsSubRoute::StatusAndProofs => Self::StatusAndProofs,
+            SettingsSubRoute::Advanced => Self::Advanced,
+            SettingsSubRoute::Developer => Self::Developer,
+            SettingsSubRoute::Feedback => Self::Feedback,
+        }
     }
 }
 
@@ -407,36 +428,8 @@ impl RemoteHostEntry {
         }
         let lower = addr.to_ascii_lowercase();
         let normalized = match protocol {
-            RemoteHostProtocol::Https => {
-                if lower.starts_with("http://") || lower.starts_with("ssh://") {
-                    return Err("Address scheme must match HTTPS.".into());
-                }
-                let rest = if lower.starts_with("https://") {
-                    &addr[8..]
-                } else {
-                    addr
-                };
-                let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-                if auth.is_empty() || auth.contains('@') {
-                    return Err("Enter a valid HTTPS host without embedded credentials.".into());
-                }
-                format!("https://{rest}")
-            }
-            RemoteHostProtocol::Http => {
-                if lower.starts_with("https://") || lower.starts_with("ssh://") {
-                    return Err("Address scheme must match HTTP.".into());
-                }
-                let rest = if lower.starts_with("http://") {
-                    &addr[7..]
-                } else {
-                    addr
-                };
-                let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-                if auth.is_empty() || auth.contains('@') {
-                    return Err("Enter a valid HTTP host without embedded credentials.".into());
-                }
-                format!("http://{rest}")
-            }
+            RemoteHostProtocol::Https => validate_http_addr(addr, &lower, "https", "http")?,
+            RemoteHostProtocol::Http => validate_http_addr(addr, &lower, "http", "https")?,
             RemoteHostProtocol::Ssh => {
                 if lower.starts_with("http://") || lower.starts_with("https://") {
                     return Err("Address scheme must match SSH.".into());
@@ -516,11 +509,9 @@ impl SurfaceTheme {
 
     pub const fn preview_hex(self, dark: bool) -> u32 {
         match (self, dark) {
-            (Self::Neutral, false) => 0xF5F5F7,
             (Self::WarmPaper, false) => 0xFAF6EE,
             (Self::CoastalLinen, false) => 0xF1F6F8,
             (Self::HighContrast, false) => 0xFFFFFF,
-            (Self::Neutral, true) => 0x1C1C1E,
             (Self::AbyssalSlate, true) => 0x131922,
             (Self::WarmCharcoal, true) => 0x201D1A,
             (Self::OledMidnight, true) => 0x0A0A0C,
@@ -711,15 +702,85 @@ impl Default for PersistedSettings {
     }
 }
 
+/// All 7 Settings text inputs, each wired to a native `gpui_kit::component::input::InputState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsInputField {
-    Search,
-    DeviceLabel,
-    RemoteHostName,
-    RemoteHostAddr,
-    DoorPort,
-    DailySpendUsd,
-    FeedbackBody,
+    Search = 0,
+    DeviceLabel = 1,
+    RemoteHostName = 2,
+    RemoteHostAddr = 3,
+    DoorPort = 4,
+    DailySpendUsd = 5,
+    FeedbackBody = 6,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsInputSpec {
+    pub id: &'static str,
+    pub placeholder: &'static str,
+    pub max_len: usize,
+}
+
+const INPUT_SPECS: [SettingsInputSpec; 7] = [
+    SettingsInputSpec {
+        id: "settings-search-input",
+        placeholder: "Search Settings",
+        max_len: 120,
+    },
+    SettingsInputSpec {
+        id: "settings-device-label-input",
+        placeholder: "Cloak Desktop",
+        max_len: 120,
+    },
+    SettingsInputSpec {
+        id: "settings-host-name-input",
+        placeholder: "Mac Studio",
+        max_len: 120,
+    },
+    SettingsInputSpec {
+        id: "settings-host-addr-input",
+        placeholder: "https://studio.tailnet.ts.net:11434",
+        max_len: 512,
+    },
+    SettingsInputSpec {
+        id: "settings-door-port-input",
+        placeholder: "8742",
+        max_len: 5,
+    },
+    SettingsInputSpec {
+        id: "settings-daily-spend-input",
+        placeholder: "10.00",
+        max_len: 12,
+    },
+    SettingsInputSpec {
+        id: "settings-feedback-input",
+        placeholder: "Describe what happened and what you expected…",
+        max_len: 4000,
+    },
+];
+
+impl SettingsInputField {
+    pub const ALL: [Self; 7] = [
+        Self::Search,
+        Self::DeviceLabel,
+        Self::RemoteHostName,
+        Self::RemoteHostAddr,
+        Self::DoorPort,
+        Self::DailySpendUsd,
+        Self::FeedbackBody,
+    ];
+
+    pub const fn idx(self) -> usize {
+        self as usize
+    }
+
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    pub const fn spec(self) -> SettingsInputSpec {
+        INPUT_SPECS[self as usize]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -735,20 +796,14 @@ pub struct VerifiedBundleSummary {
 pub struct SettingsTransient {
     pub back_stack: Vec<SettingsTab>,
     pub forward_stack: Vec<SettingsTab>,
-    pub search_query: String,
-    pub active_input: Option<SettingsInputField>,
+    pub drafts: [String; 7],
     pub narrow_preview_320: bool,
-    pub device_label_draft: String,
-    pub host_name_draft: String,
-    pub host_addr_draft: String,
     pub host_form_error: Option<String>,
     pub recording_shortcut_id: Option<String>,
     pub shortcut_error: Option<String>,
     pub last_notification_test: Option<String>,
     pub verified_bundle: Option<VerifiedBundleSummary>,
-    pub door_port_draft: String,
     pub door_port_error: Option<String>,
-    pub daily_spend_draft: String,
     pub spend_error: Option<String>,
     pub restore_confirm_open: bool,
     pub diagnostics_snapshot: Option<String>,
@@ -761,10 +816,12 @@ pub struct SettingsTransient {
     pub tripwire_hud: TripwireHudController,
     pub popout_chat: PopOutChatState,
     pub chrome_preview_notice: Option<String>,
-    pub feedback_draft: String,
     pub feedback_scrubbed: Option<(String, usize)>,
     pub pending_external_browser: Option<ExternalBrowserConfirmState>,
     pub status_banner: Option<String>,
+    pub save_error: Option<String>,
+    pub sync_inputs_mask: u8,
+    pub last_consumed_nav_seq: u64,
 }
 
 pub struct SettingsUiState {
@@ -774,17 +831,28 @@ pub struct SettingsUiState {
     pub break_ui_mode: BreakUiMode,
     pub migration_platform: LegacySourcePlatform,
     pub migration_dev_namespace: bool,
+    pub prefs_path: PathBuf,
+    pub bound_window_id: Option<WindowId>,
+    pub inputs: Option<[Entity<InputState>; 7]>,
+    _subs: Vec<Subscription>,
     pub d: SettingsTransient,
 }
 
 impl SettingsUiState {
-    pub fn new(focus_handle: FocusHandle, prefs: &PersistedSettings) -> Self {
-        let d = SettingsTransient {
-            device_label_draft: prefs.device_label.clone(),
-            door_port_draft: prefs.door_port.to_string(),
-            daily_spend_draft: format_micros_input(prefs.daily_cap_micro_usd),
+    pub fn new(
+        focus_handle: FocusHandle,
+        prefs_path: PathBuf,
+        prefs: &PersistedSettings,
+        load_err: Option<String>,
+    ) -> Self {
+        let mut d = SettingsTransient {
+            save_error: load_err,
             ..Default::default()
         };
+        d.drafts[SettingsInputField::DeviceLabel.idx()] = prefs.device_label.clone();
+        d.drafts[SettingsInputField::DoorPort.idx()] = prefs.door_port.to_string();
+        d.drafts[SettingsInputField::DailySpendUsd.idx()] =
+            format_micros_input(prefs.daily_cap_micro_usd);
         Self {
             focus_handle,
             active_tab: SettingsTab::General,
@@ -792,12 +860,57 @@ impl SettingsUiState {
             break_ui_mode: BreakUiMode::Normal,
             migration_platform: LegacySourcePlatform::current(),
             migration_dev_namespace: true,
+            prefs_path,
+            bound_window_id: None,
+            inputs: None,
+            _subs: Vec::new(),
             d,
         }
     }
 
+    pub fn draft(&self, field: SettingsInputField) -> &str {
+        &self.d.drafts[field.idx()]
+    }
+
+    pub fn clear_draft(&mut self, field: SettingsInputField) {
+        if !self.d.drafts[field.idx()].is_empty() {
+            self.d.drafts[field.idx()].clear();
+            self.d.sync_inputs_mask |= field.bit();
+        }
+    }
+
+    fn set_draft_from_input(&mut self, field: SettingsInputField, raw: String) -> bool {
+        let max_len = field.spec().max_len;
+        let clamped: String = raw.chars().take(max_len).collect();
+        let truncated = raw.chars().count() > max_len;
+        if truncated {
+            self.d.sync_inputs_mask |= field.bit();
+        }
+        if self.d.drafts[field.idx()] == clamped {
+            return truncated;
+        }
+        self.d.drafts[field.idx()] = clamped;
+        match field {
+            SettingsInputField::RemoteHostName | SettingsInputField::RemoteHostAddr => {
+                self.d.host_form_error = None;
+            }
+            SettingsInputField::DoorPort => self.d.door_port_error = None,
+            SettingsInputField::DailySpendUsd => self.d.spend_error = None,
+            SettingsInputField::FeedbackBody => {
+                let text = self.d.drafts[field.idx()].clone();
+                if text.is_empty() {
+                    self.d.feedback_scrubbed = None;
+                } else {
+                    self.scrub_feedback_text(&text);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     pub fn select_tab(&mut self, next: SettingsTab) {
-        self.d.search_query.clear();
+        self.clear_draft(SettingsInputField::Search);
         self.d.recording_shortcut_id = None;
         if self.active_tab != next {
             self.d.back_stack.push(self.active_tab);
@@ -809,18 +922,19 @@ impl SettingsUiState {
         }
     }
 
-    pub fn go_back(&mut self) {
-        if let Some(prev) = self.d.back_stack.pop() {
-            self.d.forward_stack.push(self.active_tab);
-            self.active_tab = prev;
-            self.d.recording_shortcut_id = None;
-        }
-    }
-
-    pub fn go_forward(&mut self) {
-        if let Some(next) = self.d.forward_stack.pop() {
-            self.d.back_stack.push(self.active_tab);
-            self.active_tab = next;
+    pub fn step_history(&mut self, forward: bool) {
+        let next = if forward {
+            self.d.forward_stack.pop()
+        } else {
+            self.d.back_stack.pop()
+        };
+        if let Some(target) = next {
+            if forward {
+                self.d.back_stack.push(self.active_tab);
+            } else {
+                self.d.forward_stack.push(self.active_tab);
+            }
+            self.active_tab = target;
             self.d.recording_shortcut_id = None;
         }
     }
@@ -832,91 +946,16 @@ impl SettingsUiState {
         }
     }
 
-    pub fn focus_field(&mut self, field: SettingsInputField, prefs: &PersistedSettings) {
-        if self.d.active_input != Some(field) {
-            match field {
-                SettingsInputField::DeviceLabel => {
-                    self.d.device_label_draft = prefs.device_label.clone()
-                }
-                SettingsInputField::DoorPort => {
-                    self.d.door_port_draft = prefs.door_port.to_string()
-                }
-                SettingsInputField::DailySpendUsd => {
-                    self.d.daily_spend_draft = format_micros_input(prefs.daily_cap_micro_usd);
-                }
-                _ => {}
-            }
-        }
-        self.d.active_input = Some(field);
-        self.d.recording_shortcut_id = None;
-    }
-
-    /// Handles typing for focused inputs or active shortcut recording.
+    /// Handles shortcut chord recording when active; all text inputs use native `InputState`.
     /// Returns `(handled, prefs_dirty)`.
     pub fn handle_key_down(
         &mut self,
         ev: &KeyDownEvent,
         prefs: &mut PersistedSettings,
     ) -> (bool, bool) {
-        if let Some(action_id) = self.d.recording_shortcut_id.clone() {
-            return self.handle_shortcut_record(action_id, ev, prefs);
-        }
-        let Some(field) = self.d.active_input else {
+        let Some(action_id) = self.d.recording_shortcut_id.clone() else {
             return (false, false);
         };
-        if ev.keystroke.key == "escape" {
-            self.d.active_input = None;
-            return (true, false);
-        }
-        if ev.keystroke.key == "backspace" {
-            self.field_mut(field).pop();
-            self.after_field_edit(field);
-            return (true, false);
-        }
-        if ev.keystroke.key == "enter" {
-            let dirty = match field {
-                SettingsInputField::DoorPort => self.save_door_port(prefs),
-                SettingsInputField::DailySpendUsd => self.save_daily_spend_cap(prefs),
-                SettingsInputField::RemoteHostAddr => self.submit_remote_host(prefs),
-                SettingsInputField::DeviceLabel => self.save_device_label(prefs),
-                _ => false,
-            };
-            return (true, dirty);
-        }
-        let typed = ev
-            .keystroke
-            .key_char
-            .as_deref()
-            .or_else(|| (ev.keystroke.key == "space").then_some(" "));
-        if !ev.keystroke.modifiers.platform
-            && !ev.keystroke.modifiers.control
-            && let Some(ch) = typed
-            && !ch.is_empty()
-            && !ch.chars().any(|c| c.is_control())
-        {
-            let max_len = match field {
-                SettingsInputField::DoorPort => 5,
-                SettingsInputField::DailySpendUsd => 12,
-                SettingsInputField::RemoteHostAddr => 512,
-                SettingsInputField::FeedbackBody => 4000,
-                _ => 120,
-            };
-            let buf = self.field_mut(field);
-            if buf.chars().count() < max_len {
-                buf.push_str(ch);
-                self.after_field_edit(field);
-            }
-            return (true, false);
-        }
-        (false, false)
-    }
-
-    fn handle_shortcut_record(
-        &mut self,
-        action_id: String,
-        ev: &KeyDownEvent,
-        prefs: &mut PersistedSettings,
-    ) -> (bool, bool) {
         let key = ev.keystroke.key.as_str();
         if key == "escape" {
             self.d.recording_shortcut_id = None;
@@ -980,52 +1019,30 @@ impl SettingsUiState {
         (true, dirty)
     }
 
-    fn field_mut(&mut self, field: SettingsInputField) -> &mut String {
-        match field {
-            SettingsInputField::Search => &mut self.d.search_query,
-            SettingsInputField::DeviceLabel => &mut self.d.device_label_draft,
-            SettingsInputField::RemoteHostName => &mut self.d.host_name_draft,
-            SettingsInputField::RemoteHostAddr => &mut self.d.host_addr_draft,
-            SettingsInputField::DoorPort => &mut self.d.door_port_draft,
-            SettingsInputField::DailySpendUsd => &mut self.d.daily_spend_draft,
-            SettingsInputField::FeedbackBody => &mut self.d.feedback_draft,
-        }
-    }
-
-    fn after_field_edit(&mut self, field: SettingsInputField) {
-        match field {
-            SettingsInputField::DoorPort => self.d.door_port_error = None,
-            SettingsInputField::DailySpendUsd => self.d.spend_error = None,
-            SettingsInputField::RemoteHostName | SettingsInputField::RemoteHostAddr => {
-                self.d.host_form_error = None;
-            }
-            SettingsInputField::FeedbackBody => {
-                let raw = self.d.feedback_draft.clone();
-                self.scrub_feedback_text(&raw);
-            }
-            _ => {}
-        }
-    }
-
     pub fn save_device_label(&mut self, prefs: &mut PersistedSettings) -> bool {
-        let t = self.d.device_label_draft.trim();
+        let t = self.draft(SettingsInputField::DeviceLabel).trim();
         let next: String = if t.is_empty() { "Cloak Desktop" } else { t }
             .chars()
             .take(120)
             .collect();
         prefs.device_label = next.clone();
-        self.d.device_label_draft = next;
-        self.d.active_input = None;
+        self.d.drafts[SettingsInputField::DeviceLabel.idx()] = next;
+        self.d.sync_inputs_mask |= SettingsInputField::DeviceLabel.bit();
+        self.d.status_banner = Some("Saved device label.".into());
         true
     }
 
     pub fn save_door_port(&mut self, prefs: &mut PersistedSettings) -> bool {
-        match self.d.door_port_draft.trim().parse::<u16>() {
+        match self
+            .draft(SettingsInputField::DoorPort)
+            .trim()
+            .parse::<u16>()
+        {
             Ok(port) if port >= 1024 => {
                 prefs.door_port = port;
-                self.d.door_port_draft = port.to_string();
+                self.d.drafts[SettingsInputField::DoorPort.idx()] = port.to_string();
                 self.d.door_port_error = None;
-                self.d.active_input = None;
+                self.d.sync_inputs_mask |= SettingsInputField::DoorPort.bit();
                 self.d.status_banner = Some(format!(
                     "Saved CloakDoor port localhost:{port}. Restart listener to apply."
                 ));
@@ -1040,12 +1057,13 @@ impl SettingsUiState {
     }
 
     pub fn save_daily_spend_cap(&mut self, prefs: &mut PersistedSettings) -> bool {
-        match parse_usd_to_micro(self.d.daily_spend_draft.trim()) {
+        match parse_usd_to_micro(self.draft(SettingsInputField::DailySpendUsd).trim()) {
             Some(micros) => {
                 prefs.daily_cap_micro_usd = micros;
-                self.d.daily_spend_draft = format_micros_input(micros);
+                self.d.drafts[SettingsInputField::DailySpendUsd.idx()] =
+                    format_micros_input(micros);
                 self.d.spend_error = None;
-                self.d.active_input = None;
+                self.d.sync_inputs_mask |= SettingsInputField::DailySpendUsd.bit();
                 self.d.status_banner = Some(format!(
                     "Saved daily spend cap ({}).",
                     cloak_ui_kit::format_usd_micros(micros)
@@ -1062,15 +1080,15 @@ impl SettingsUiState {
 
     pub fn submit_remote_host(&mut self, prefs: &mut PersistedSettings) -> bool {
         match RemoteHostEntry::validate(
-            &self.d.host_name_draft,
+            self.draft(SettingsInputField::RemoteHostName),
             self.host_proto_draft,
-            &self.d.host_addr_draft,
+            self.draft(SettingsInputField::RemoteHostAddr),
             &prefs.remote_hosts,
         ) {
             Ok(host) => {
                 prefs.remote_hosts.push(host);
-                self.d.host_name_draft.clear();
-                self.d.host_addr_draft.clear();
+                self.clear_draft(SettingsInputField::RemoteHostName);
+                self.clear_draft(SettingsInputField::RemoteHostAddr);
                 self.d.host_form_error = None;
                 true
             }
@@ -1131,8 +1149,18 @@ impl SettingsUiState {
         }
     }
 
+    fn migration_cfg(&self, base_dir: &Path, target_name: &str) -> MigrationExecutionConfig {
+        MigrationExecutionConfig {
+            source_dir: base_dir.to_path_buf(),
+            target_dir: base_dir.with_file_name(target_name),
+            platform: self.migration_platform,
+            dev_namespace: self.migration_dev_namespace,
+            allow_resume: true,
+            dry_run_only: true,
+        }
+    }
+
     /// Simulated migration preview backed by an isolated synthetic `InMemorySecretVault`.
-    /// Never reads OS Keychain/DPAPI/Secret Service and never writes to any host directory.
     pub fn run_simulated_migration_preview(&mut self, base_dir: &Path) {
         let vault = InMemorySecretVault::default();
         if self.d.migration_sim_locked {
@@ -1151,14 +1179,7 @@ impl SettingsUiState {
                 let _ = vault.set_secret(svc, acct, val);
             }
         }
-        let cfg = MigrationExecutionConfig {
-            source_dir: base_dir.to_path_buf(),
-            target_dir: base_dir.with_file_name("cloak-migration-preview-disjoint"),
-            platform: self.migration_platform,
-            dev_namespace: self.migration_dev_namespace,
-            allow_resume: true,
-            dry_run_only: true,
-        };
+        let cfg = self.migration_cfg(base_dir, "cloak-migration-preview-disjoint");
         if let Ok(mut report) = LegacyMigrator::execute_transactional(&cfg, &vault) {
             report.summary =
                 "Simulated migration preview (synthetic vault — no host files touched).".into();
@@ -1169,38 +1190,31 @@ impl SettingsUiState {
 
     /// Read-only dry-run against the real OS secret vault (read-only handle, zero writes).
     pub fn run_real_host_dry_run(&mut self, base_dir: &Path) {
-        let cfg = MigrationExecutionConfig {
-            source_dir: base_dir.to_path_buf(),
-            target_dir: base_dir.with_file_name("cloak-migration-host-disjoint"),
-            platform: self.migration_platform,
-            dev_namespace: self.migration_dev_namespace,
-            allow_resume: true,
-            dry_run_only: true,
-        };
+        let cfg = self.migration_cfg(base_dir, "cloak-migration-host-disjoint");
         let report = match self.migration_platform {
-            LegacySourcePlatform::MacOs => {
-                let vault = MacOsKeychainVault {
+            LegacySourcePlatform::MacOs => LegacyMigrator::execute_transactional(
+                &cfg,
+                &MacOsKeychainVault {
                     is_dev: self.migration_dev_namespace,
                     dev_label: None,
                     use_data_protection: !self.migration_dev_namespace,
                     read_only: true,
-                };
-                LegacyMigrator::execute_transactional(&cfg, &vault)
-            }
-            LegacySourcePlatform::Windows => {
-                let vault = WindowsDpapiVault {
+                },
+            ),
+            LegacySourcePlatform::Windows => LegacyMigrator::execute_transactional(
+                &cfg,
+                &WindowsDpapiVault {
                     base_dir: base_dir.to_path_buf(),
                     read_only: true,
-                };
-                LegacyMigrator::execute_transactional(&cfg, &vault)
-            }
-            LegacySourcePlatform::Linux => {
-                let vault = LinuxOo7SecretVault {
+                },
+            ),
+            LegacySourcePlatform::Linux => LegacyMigrator::execute_transactional(
+                &cfg,
+                &LinuxOo7SecretVault {
                     collection_label: "default".into(),
                     read_only: true,
-                };
-                LegacyMigrator::execute_transactional(&cfg, &vault)
-            }
+                },
+            ),
         };
         if let Ok(rep) = report {
             self.d.migration_report_is_simulated = false;
@@ -1208,21 +1222,35 @@ impl SettingsUiState {
         }
     }
 
-    pub fn open_external_link(&mut self, url: &str, offline_session_enforced: bool) {
+    pub fn open_external_link(
+        &mut self,
+        url: &str,
+        offline_session_enforced: bool,
+    ) -> Result<ExternalBrowserConfirmState, String> {
         match ExternalBrowserConfirmState::prepare(url, offline_session_enforced) {
-            Ok(state) => self.d.pending_external_browser = Some(state),
-            Err(err) => self.d.status_banner = Some(err),
+            Ok(state) => {
+                self.d.pending_external_browser = Some(state.clone());
+                Ok(state)
+            }
+            Err(err) => {
+                self.d.status_banner = Some(err.clone());
+                Err(err)
+            }
         }
     }
 
     pub fn restore_defaults(&mut self, prefs: &mut PersistedSettings) -> bool {
         *prefs = PersistedSettings::default();
-        self.d.device_label_draft = prefs.device_label.clone();
-        self.d.door_port_draft = prefs.door_port.to_string();
-        self.d.daily_spend_draft = format_micros_input(prefs.daily_cap_micro_usd);
+        self.d.drafts[SettingsInputField::DeviceLabel.idx()] = prefs.device_label.clone();
+        self.d.drafts[SettingsInputField::DoorPort.idx()] = prefs.door_port.to_string();
+        self.d.drafts[SettingsInputField::DailySpendUsd.idx()] =
+            format_micros_input(prefs.daily_cap_micro_usd);
         self.d.door_port_error = None;
         self.d.spend_error = None;
         self.d.restore_confirm_open = false;
+        self.d.sync_inputs_mask |= SettingsInputField::DeviceLabel.bit()
+            | SettingsInputField::DoorPort.bit()
+            | SettingsInputField::DailySpendUsd.bit();
         self.d.status_banner = Some(
             "Settings restored to defaults. Wallets, keys, chats, and local models stay untouched."
                 .into(),
@@ -1248,11 +1276,13 @@ impl SettingsGlobal {
             .join("settings-prefs.json")
     }
 
-    pub fn ensure<'a, V: 'static>(
-        window_id: &str,
-        db_path: &Path,
-        cx: &'a mut Context<V>,
-    ) -> (&'a SettingsUiState, &'a PersistedSettings) {
+    pub fn pending_external_for(window_id: &str, cx: &App) -> Option<ExternalBrowserConfirmState> {
+        cx.try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .and_then(|u| u.d.pending_external_browser.clone())
+    }
+
+    fn ensure_app(window_id: &str, db_path: &Path, cx: &mut App) {
         let pkey = Self::prefs_key(db_path);
         let needs_init = !cx.has_global::<Self>()
             || !cx.global::<Self>().prefs_by_path.contains_key(&pkey)
@@ -1263,16 +1293,32 @@ impl SettingsGlobal {
                 cx.set_global(Self::default());
             }
             cx.update_global::<Self, _>(|g, _| {
+                let mut load_err = None;
                 let prefs = g
                     .prefs_by_path
                     .entry(pkey.clone())
-                    .or_insert_with(|| load_persisted_settings(&pkey).unwrap_or_default())
+                    .or_insert_with(|| match load_persisted_settings(&pkey) {
+                        Ok(loaded) => loaded,
+                        Err(err) => {
+                            load_err = Some(err);
+                            PersistedSettings::default()
+                        }
+                    })
                     .clone();
                 g.windows
                     .entry(window_id.to_owned())
-                    .or_insert_with(|| SettingsUiState::new(fh, &prefs));
+                    .or_insert_with(|| SettingsUiState::new(fh, pkey.clone(), &prefs, load_err));
             });
         }
+    }
+
+    pub fn ensure<'a>(
+        window_id: &str,
+        db_path: &Path,
+        cx: &'a mut App,
+    ) -> (&'a SettingsUiState, &'a PersistedSettings) {
+        let pkey = Self::prefs_key(db_path);
+        Self::ensure_app(window_id, db_path, cx);
         let g = cx.global::<Self>();
         (
             g.windows.get(window_id).expect("settings ui initialized"),
@@ -1282,51 +1328,321 @@ impl SettingsGlobal {
         )
     }
 
-    pub fn mutate_ui<V: 'static, R>(
+    /// Binds `cx.on_window_closed` eviction for `window_id` even before Settings renders.
+    pub fn bind_window_close_eviction(
         window_id: &str,
         db_path: &Path,
-        cx: &mut Context<V>,
-        f: impl FnOnce(&mut SettingsUiState) -> R,
-    ) -> R {
-        let _ = Self::ensure(window_id, db_path, cx);
-        cx.update_global::<Self, R>(|g, _| f(g.windows.get_mut(window_id).expect("ui")))
-    }
-
-    pub fn mutate_prefs<V: 'static>(
-        window_id: &str,
-        db_path: &Path,
-        cx: &mut Context<V>,
-        f: impl FnOnce(&mut PersistedSettings),
+        window: &mut Window,
+        cx: &mut App,
     ) {
-        let pkey = Self::prefs_key(db_path);
-        let _ = Self::ensure(window_id, db_path, cx);
+        Self::ensure_app(window_id, db_path, cx);
+        let live_win_id = window.window_handle().window_id();
+        let needs_bind = cx
+            .global::<Self>()
+            .windows
+            .get(window_id)
+            .is_some_and(|st| st.bound_window_id != Some(live_win_id));
+        if !needs_bind {
+            return;
+        }
+        let win_key = window_id.to_owned();
+        let close_sub = cx.on_window_closed(move |cx, closed_id| {
+            if closed_id == live_win_id && cx.has_global::<Self>() {
+                let remove_pkey = cx
+                    .global::<Self>()
+                    .windows
+                    .get(&win_key)
+                    .filter(|st| st.bound_window_id == Some(closed_id))
+                    .map(|st| st.prefs_path.clone());
+                if let Some(pkey) = remove_pkey {
+                    cx.update_global::<Self, _>(|g, _| {
+                        g.windows.remove(&win_key);
+                        if !g.windows.values().any(|w| w.prefs_path == pkey) {
+                            g.prefs_by_path.remove(&pkey);
+                        }
+                    });
+                }
+            }
+        });
         cx.update_global::<Self, _>(|g, _| {
-            let prefs = g.prefs_by_path.get_mut(&pkey).expect("prefs");
-            f(prefs);
-            let _ = save_persisted_settings(&pkey, prefs);
+            if let Some(st) = g.windows.get_mut(window_id) {
+                st.bound_window_id = Some(live_win_id);
+                st._subs.push(close_sub);
+            }
         });
     }
 
-    pub fn mutate_both<V: 'static, R>(
-        window_id: &str,
-        db_path: &Path,
-        cx: &mut Context<V>,
-        f: impl FnOnce(&mut SettingsUiState, &mut PersistedSettings) -> (R, bool),
-    ) -> R {
-        let pkey = Self::prefs_key(db_path);
-        let _ = Self::ensure(window_id, db_path, cx);
-        cx.update_global::<Self, R>(|g, _| {
+    /// Consumes the latest typed `CloakDestination` from `router::latest_destination` by `nav_seq`.
+    pub fn consume_latest_destination(window_id: &str, db_path: &Path, cx: &mut App) -> bool {
+        let Some((seq, dest)) = crate::router::latest_destination(cx) else {
+            return false;
+        };
+        Self::ensure_app(window_id, db_path, cx);
+        cx.update_global::<Self, bool>(|g, _| {
             let ui = g.windows.get_mut(window_id).expect("ui");
-            let prefs = g.prefs_by_path.get_mut(&pkey).expect("prefs");
-            let (out, dirty) = f(ui, prefs);
-            if dirty {
-                let _ = save_persisted_settings(&pkey, prefs);
+            if seq <= ui.d.last_consumed_nav_seq {
+                return false;
             }
-            out
+            ui.d.last_consumed_nav_seq = seq;
+            if let CloakDestination::Settings { sub } = dest {
+                ui.select_tab(SettingsTab::from_sub_route(sub));
+                true
+            } else {
+                false
+            }
         })
     }
 
-    pub fn on_posture_change<V: 'static>(profile_wire: &str, offline: bool, cx: &mut Context<V>) {
+    /// Initializes all 7 native `InputState` widgets, binds `on_window_closed` eviction,
+    /// and synchronizes any programmatic draft updates into the live `InputState` entities.
+    pub fn ensure_mounted(
+        window_id: &str,
+        db_path: &Path,
+        parent: WeakEntity<WorkspaceWindow>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::bind_window_close_eviction(window_id, db_path, window, cx);
+        let needs_inputs = cx
+            .global::<Self>()
+            .windows
+            .get(window_id)
+            .is_some_and(|st| st.inputs.is_none());
+        if needs_inputs {
+            let init_drafts = cx
+                .global::<Self>()
+                .windows
+                .get(window_id)
+                .expect("ui")
+                .d
+                .drafts
+                .clone();
+            let mut subs = Vec::with_capacity(7);
+            let inputs: [Entity<InputState>; 7] = std::array::from_fn(|ix| {
+                let field = SettingsInputField::ALL[ix];
+                let spec = field.spec();
+                let init = init_drafts[ix].clone();
+                let ent = cx.new(|cx| {
+                    let mut s = InputState::new(window, cx).placeholder(spec.placeholder);
+                    if !init.is_empty() {
+                        s.set_value(init, window, cx);
+                    }
+                    s
+                });
+                let wid = window_id.to_owned();
+                let db = db_path.to_path_buf();
+                let weak = parent.clone();
+                let sub = cx.subscribe(&ent, move |state, ev: &InputEvent, cx| match ev {
+                    InputEvent::Change => {
+                        let val = state.read(cx).value().to_string();
+                        if Self::mutate_ui(&wid, &db, cx, |ui| ui.set_draft_from_input(field, val))
+                        {
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let committed = matches!(
+                            field,
+                            SettingsInputField::DeviceLabel
+                                | SettingsInputField::DoorPort
+                                | SettingsInputField::DailySpendUsd
+                                | SettingsInputField::RemoteHostAddr
+                        );
+                        if committed {
+                            Self::mutate_both(&wid, &db, cx, |ui, prefs| {
+                                let dirty = match field {
+                                    SettingsInputField::DeviceLabel => ui.save_device_label(prefs),
+                                    SettingsInputField::DoorPort => ui.save_door_port(prefs),
+                                    SettingsInputField::DailySpendUsd => {
+                                        ui.save_daily_spend_cap(prefs)
+                                    }
+                                    SettingsInputField::RemoteHostAddr => {
+                                        ui.submit_remote_host(prefs)
+                                    }
+                                    _ => false,
+                                };
+                                ((), dirty)
+                            });
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                    _ => {}
+                });
+                subs.push(sub);
+                ent
+            });
+            cx.update_global::<Self, _>(|g, _| {
+                if let Some(st) = g.windows.get_mut(window_id)
+                    && st.inputs.is_none()
+                {
+                    st.inputs = Some(inputs);
+                    st._subs.extend(subs);
+                }
+            });
+        }
+        Self::sync_pending_inputs(window_id, window, cx);
+        Self::pull_live_inputs(window_id, cx);
+    }
+
+    fn pull_live_inputs(window_id: &str, cx: &mut App) {
+        let Some((inputs, pending_mask)) = cx
+            .try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .and_then(|st| st.inputs.clone().map(|arr| (arr, st.d.sync_inputs_mask)))
+        else {
+            return;
+        };
+        let live: Vec<(SettingsInputField, String)> = SettingsInputField::ALL
+            .into_iter()
+            .filter(|f| (pending_mask & f.bit()) == 0)
+            .map(|f| (f, inputs[f.idx()].read(cx).value().to_string()))
+            .collect();
+        cx.update_global::<Self, _>(|g, _| {
+            if let Some(st) = g.windows.get_mut(window_id) {
+                for (field, val) in live {
+                    st.set_draft_from_input(field, val);
+                }
+            }
+        });
+    }
+
+    fn sync_pending_inputs(window_id: &str, window: &mut Window, cx: &mut App) {
+        let updates: Vec<(Entity<InputState>, String)> = cx.update_global::<Self, _>(|g, _| {
+            let Some(st) = g.windows.get_mut(window_id) else {
+                return Vec::new();
+            };
+            let mask = std::mem::take(&mut st.d.sync_inputs_mask);
+            if mask == 0 {
+                return Vec::new();
+            }
+            let Some(inputs) = st.inputs.as_ref() else {
+                return Vec::new();
+            };
+            SettingsInputField::ALL
+                .into_iter()
+                .filter(|f| (mask & f.bit()) != 0)
+                .map(|f| (inputs[f.idx()].clone(), st.draft(f).to_owned()))
+                .collect()
+        });
+        for (ent, desired) in updates {
+            if ent.read(cx).value().as_ref() != desired {
+                ent.update(cx, |inp, cx| inp.set_value(desired, window, cx));
+            }
+        }
+    }
+
+    pub fn mutate_ui<R>(
+        window_id: &str,
+        db_path: &Path,
+        cx: &mut App,
+        f: impl FnOnce(&mut SettingsUiState) -> R,
+    ) -> R {
+        Self::ensure_app(window_id, db_path, cx);
+        cx.update_global::<Self, R>(|g, _| f(g.windows.get_mut(window_id).expect("ui")))
+    }
+
+    /// Persists candidate preferences to disk BEFORE committing in memory.
+    /// Returns `true` if persisted; `false` if disk write failed (rolled back with `save_error`).
+    pub fn mutate_prefs(
+        window_id: &str,
+        db_path: &Path,
+        cx: &mut App,
+        f: impl FnOnce(&mut PersistedSettings),
+    ) -> bool {
+        Self::mutate_both_checked(window_id, db_path, cx, |_, prefs| {
+            f(prefs);
+            ((), true)
+        })
+        .1
+    }
+
+    pub fn mutate_both<R>(
+        window_id: &str,
+        db_path: &Path,
+        cx: &mut App,
+        f: impl FnOnce(&mut SettingsUiState, &mut PersistedSettings) -> (R, bool),
+    ) -> R {
+        Self::mutate_both_checked(window_id, db_path, cx, f).0
+    }
+
+    pub fn mutate_both_checked<R>(
+        window_id: &str,
+        db_path: &Path,
+        cx: &mut App,
+        f: impl FnOnce(&mut SettingsUiState, &mut PersistedSettings) -> (R, bool),
+    ) -> (R, bool) {
+        let pkey = Self::prefs_key(db_path);
+        Self::ensure_app(window_id, db_path, cx);
+        Self::pull_live_inputs(window_id, cx);
+        cx.update_global::<Self, (R, bool)>(|g, _| {
+            let prev_prefs = g.prefs_by_path.get(&pkey).expect("prefs").clone();
+            let mut candidate = prev_prefs.clone();
+            let ui = g.windows.get_mut(window_id).expect("ui");
+            let prev_banner = ui.d.status_banner.clone();
+            let prev_drafts = ui.d.drafts.clone();
+            let prev_mask = ui.d.sync_inputs_mask;
+            let (out, dirty) = f(ui, &mut candidate);
+            if !dirty {
+                return (out, true);
+            }
+            match save_persisted_settings(&pkey, &candidate) {
+                Ok(()) => {
+                    let old_port = prev_prefs.door_port.to_string();
+                    let new_port = candidate.door_port.to_string();
+                    let old_cap = format_micros_input(prev_prefs.daily_cap_micro_usd);
+                    let new_cap = format_micros_input(candidate.daily_cap_micro_usd);
+                    let new_label = candidate.device_label.clone();
+                    g.prefs_by_path.insert(pkey.clone(), candidate);
+                    for (wid, w) in g.windows.iter_mut() {
+                        if w.prefs_path != pkey {
+                            continue;
+                        }
+                        w.d.save_error = None;
+                        if wid == window_id {
+                            continue;
+                        }
+                        // Sync clean peer-window drafts without clobbering unsaved local edits.
+                        let pairs = [
+                            (
+                                SettingsInputField::DeviceLabel,
+                                prev_prefs.device_label.as_str(),
+                                new_label.as_str(),
+                            ),
+                            (
+                                SettingsInputField::DoorPort,
+                                old_port.as_str(),
+                                new_port.as_str(),
+                            ),
+                            (
+                                SettingsInputField::DailySpendUsd,
+                                old_cap.as_str(),
+                                new_cap.as_str(),
+                            ),
+                        ];
+                        for (field, old_v, new_v) in pairs {
+                            if old_v != new_v && w.d.drafts[field.idx()] == old_v {
+                                w.d.drafts[field.idx()] = new_v.to_owned();
+                                w.d.sync_inputs_mask |= field.bit();
+                            }
+                        }
+                    }
+                    (out, true)
+                }
+                Err(err) => {
+                    let ui = g.windows.get_mut(window_id).expect("ui");
+                    ui.d.status_banner = prev_banner;
+                    ui.d.drafts = prev_drafts;
+                    ui.d.sync_inputs_mask = prev_mask;
+                    ui.d.save_error = Some(format!(
+                        "Could not save settings ({err}). Previous saved values remain active."
+                    ));
+                    (out, false)
+                }
+            }
+        })
+    }
+
+    pub fn on_posture_change(profile_wire: &str, offline: bool, cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
@@ -1343,7 +1659,7 @@ impl SettingsGlobal {
         });
     }
 
-    pub fn on_hard_lock<V: 'static>(cx: &mut Context<V>) {
+    pub fn on_hard_lock(cx: &mut App) {
         if !cx.has_global::<Self>() {
             return;
         }
@@ -1356,7 +1672,6 @@ impl SettingsGlobal {
                 ui.d.popout_chat.close_on_lock(&mut ui.d.chrome_manager);
                 ui.d.pending_external_browser = None;
                 ui.d.recording_shortcut_id = None;
-                ui.d.active_input = None;
                 ui.d.restore_confirm_open = false;
             }
         });
@@ -1417,7 +1732,11 @@ pub fn effective_remote_hosts(mode: BreakUiMode, live: &[RemoteHostEntry]) -> Ve
                 mk(
                     format!("break-huge-{i}"),
                     format!("Inference Node #{:04}", i + 1),
-                    if i % 3 == 0 { RemoteHostProtocol::Ssh } else { RemoteHostProtocol::Https },
+                    if i % 3 == 0 {
+                        RemoteHostProtocol::Ssh
+                    } else {
+                        RemoteHostProtocol::Https
+                    },
                     format!("https://node-{:04}.cluster.internal.example.com:11434", i + 1),
                     Some((i % 7) + 1),
                     None,
@@ -1532,20 +1851,10 @@ fn format_shortcut_display(mods: &[String], key: &str) -> String {
         .map(|m| match m.as_str() {
             "cmd" => "⌘",
             "ctrl" => "Ctrl+",
-            "alt" => {
-                if cfg!(target_os = "macos") {
-                    "⌥"
-                } else {
-                    "Alt+"
-                }
-            }
-            "shift" => {
-                if cfg!(target_os = "macos") {
-                    "⇧"
-                } else {
-                    "Shift+"
-                }
-            }
+            "alt" if cfg!(target_os = "macos") => "⌥",
+            "alt" => "Alt+",
+            "shift" if cfg!(target_os = "macos") => "⇧",
+            "shift" => "Shift+",
             other => other,
         })
         .collect();
@@ -1557,28 +1866,70 @@ fn format_shortcut_display(mods: &[String], key: &str) -> String {
     format!("{}{}", parts.join(""), k)
 }
 
-fn load_persisted_settings(path: &Path) -> Option<PersistedSettings> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+fn load_persisted_settings(path: &Path) -> Result<PersistedSettings, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            format!("Saved settings file could not be parsed ({e}); showing safe defaults.")
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PersistedSettings::default()),
+        Err(err) => Err(format!(
+            "Saved settings file could not be read ({err}); showing safe defaults."
+        )),
+    }
 }
 
 fn save_persisted_settings(path: &Path, prefs: &PersistedSettings) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec_pretty(prefs)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.part");
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)?;
-    file.write_all(&bytes)?;
-    let _ = file.sync_all();
-    drop(file);
-    fs::rename(&tmp, path)
+    let tmp = parent.join(format!("settings-prefs.{}.part", Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn receipt_schema_version_label() -> String {
     format!("v{RECEIPT_SCHEMA_VERSION}")
+}
+
+fn validate_http_addr(
+    addr: &str,
+    lower: &str,
+    scheme: &str,
+    other: &str,
+) -> Result<String, String> {
+    let other_prefix = format!("{other}://");
+    if lower.starts_with(&other_prefix) || lower.starts_with("ssh://") {
+        return Err(format!(
+            "Address scheme must match {}.",
+            scheme.to_ascii_uppercase()
+        ));
+    }
+    let own_prefix = format!("{scheme}://");
+    let rest = if lower.starts_with(&own_prefix) {
+        &addr[own_prefix.len()..]
+    } else {
+        addr
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if auth.is_empty() || auth.contains('@') {
+        return Err(format!(
+            "Enter a valid {} host without embedded credentials.",
+            scheme.to_ascii_uppercase()
+        ));
+    }
+    Ok(format!("{scheme}://{rest}"))
 }

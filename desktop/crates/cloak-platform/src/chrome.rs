@@ -9,136 +9,390 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "sphere", rename_all = "camelCase")]
 pub enum CloakDestination {
-    Chat { thread_id: Option<String> },
-    Local { sub: LocalSubRoute },
-    Cloud { sub: CloudSubRoute },
-    Apps { sub: AppsSubRoute },
-    PrivateFunds { sub: PrivateFundsSubRoute },
-    Work { sub: WorkSubRoute },
-    Regents { sub: RegentsSubRoute },
-    Settings { sub: SettingsSubRoute },
-    Help { page_key: Option<String> },
-    OAuthCallbackRedacted { provider: String },
+    Chat {
+        #[serde(default, alias = "threadId", skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+    },
+    Local {
+        sub: LocalSubRoute,
+    },
+    Cloud {
+        sub: CloudSubRoute,
+    },
+    Apps {
+        sub: AppsSubRoute,
+    },
+    PrivateFunds {
+        sub: PrivateFundsSubRoute,
+    },
+    Work {
+        sub: WorkSubRoute,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+    },
+    Regents {
+        sub: RegentsSubRoute,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item_id: Option<String>,
+    },
+    Settings {
+        sub: SettingsSubRoute,
+    },
+    Help {
+        page_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        anchor: Option<String>,
+    },
+    OAuthCallbackRedacted {
+        provider: String,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LocalSubRoute {
-    Overview,
-    Models,
-    Swarm,
-    Files,
-    Websites,
-    Notebooks,
-    Voice,
-    Inbox,
-    AiProfile,
-    MemoryProjects,
-    SecretsBroker,
-    OfflinePacks,
-    Archive,
-    LocalAccess,
+macro_rules! sub_route_enum {
+    (
+        $(#[$meta:meta])*
+        pub enum $name:ident {
+            $($var:ident => $canon:literal $(| [$($alias:literal),+])?),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub enum $name {
+            $($var,)+
+        }
+
+        impl $name {
+            pub const fn canonical_slug(self) -> &'static str {
+                match self {
+                    $(Self::$var => $canon,)+
+                }
+            }
+
+            pub fn from_alias(slug: &str) -> Option<Self> {
+                match slug {
+                    $($canon $($( | $alias)+)? => Some(Self::$var),)+
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CloudSubRoute {
-    Overview,
-    ZkApi,
-    Near,
-    Phala,
-    Boundless,
-    Venice,
-    Surplus,
-    Pearl,
-    Prime,
-    OpenRouter,
-    Engy,
-    DeepInfra,
-    AkashMl,
-    Malibu,
-    Chutes,
-    Orbio,
-    OpenGradient,
-    Blackthorn,
-    Activity,
+sub_route_enum! {
+    pub enum LocalSubRoute {
+        Overview => "overview" | ["summary"],
+        Models => "models" | ["local-models", "studio", "model-studio"],
+        Benchmarks => "benchmarks" | ["bench"],
+        Swarm => "swarm" | ["openface", "pirateface"],
+        Files => "library" | ["files", "rag"],
+        Websites => "websites" | ["web"],
+        Notebooks => "notebooks" | ["marimo"],
+        Recipes => "recipes",
+        Voice => "voice" | ["translate", "voice-notes"],
+        Media => "media" | ["photos"],
+        Inbox => "inbox" | ["private-inbox"],
+        AiProfile => "ai-profile" | ["profile", "aiprofile", "onefold"],
+        MemoryProjects => "memory-projects" | ["projects", "memory"],
+        SecretsBroker => "secrets-broker" | ["secrets", "ssh", "pqc"],
+        OfflinePacks => "datasets" | ["offline", "packs", "offline-packs"],
+        Archive => "archive" | ["backup"],
+        LocalAccess => "local-access" | ["access"],
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AppsSubRoute {
-    AppsAndRules,
-    AgentHome,
-    LiveActivity,
-    Permissions,
+sub_route_enum! {
+    pub enum CloudSubRoute {
+        Overview => "overview" | ["credits", "wallets"],
+        ZkApi => "zkapi" | ["anon-inference"],
+        Near => "near" | ["near-ai"],
+        Phala => "phala",
+        Boundless => "boundless" | ["tempo", "mpp"],
+        Venice => "venice",
+        Surplus => "surplus",
+        Pearl => "pearl" | ["pearl_global", "pearl_eu", "pearl-global", "pearl-eu"],
+        Prime => "prime_inference" | ["prime", "prime-inference", "prime_gateway", "prime-gateway"],
+        OpenRouter => "openrouter" | ["open-router"],
+        Engy => "engy" | ["sn53"],
+        DeepInfra => "deepinfra" | ["deep-infra"],
+        AkashMl => "akashml" | ["akash-ml", "akash"],
+        Malibu => "malibu",
+        Chutes => "chutes" | ["sn64"],
+        Orbio => "orbio" | ["orbio_incognito", "orbio_gateway", "orbio-incognito", "orbio-gateway"],
+        OpenGradient => "opengradient" | [
+            "opengradient_private",
+            "opengradient_verified",
+            "opengradient-private",
+            "opengradient-verified"
+        ],
+        Blackthorn => "blackthorn" | ["arcium"],
+        Activity => "activity",
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PrivateFundsSubRoute {
-    Overview,
-    PrivacyPools,
-    Railgun,
-    Zcash,
-    PqaiEthereum,
-    Aztec,
-    Tacit,
-    Seal,
-    Zama,
-    Monerium,
-    GnosisVpn,
-    HardwareCustody,
+sub_route_enum! {
+    pub enum AppsSubRoute {
+        AppsAndRules => "apps" | ["rules", "apps-and-rules", "connected-apps"],
+        AgentHome => "agent-home" | ["agenthome", "proposals"],
+        LiveActivity => "activity" | ["live-activity"],
+        Permissions => "permissions" | ["mcp"],
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum WorkSubRoute {
-    Overview,
-    Darkbloom,
-    Antseed,
-    Malibu,
-    Taskmarket,
-    Poidh,
-    Arkhai,
-    Yukon,
-    Bio,
-    Pearl,
-    Imd,
-    Visa,
+sub_route_enum! {
+    pub enum PrivateFundsSubRoute {
+        Overview => "overview",
+        PrivacyPools => "privacy-pools" | ["privacypools", "privacy-pools-v2", "ppv2"],
+        Railgun => "railgun",
+        Zcash => "zcash" | ["zec"],
+        PqaiEthereum => "pqai-ethereum" | ["pqai", "hegota"],
+        Aztec => "aztec" | ["zkmoney", "zk-money"],
+        Tacit => "tacit" | ["starfish"],
+        Seal => "seal",
+        Zama => "zama" | ["fhevm"],
+        Monerium => "monerium" | ["eure"],
+        GnosisVpn => "gnosis-vpn" | ["gnosisvpn", "hopr"],
+        HardwareCustody => "hardware" | [
+            "hardware-custody",
+            "native-signer",
+            "signer",
+            "defi",
+            "allowances",
+            "safe"
+        ],
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RegentsSubRoute {
-    Gallery,
-    Today,
-    Keyfleet,
-    Patchbay,
-    Siwa,
-    Autolaunch,
-    Techtree,
-    Chainagent,
-    Defend,
-    Protocol,
-    Companion,
+sub_route_enum! {
+    pub enum WorkSubRoute {
+        Overview => "overview" | ["work", "local-work"],
+        Darkbloom => "darkbloom",
+        Antseed => "antseed",
+        Malibu => "malibu",
+        Taskmarket => "taskmarket",
+        Poidh => "poidh",
+        Arkhai => "arkhai" | ["arkhai-scm"],
+        Yukon => "yukon",
+        Bio => "bio" | ["molecule", "bio-molecule"],
+        Pearl => "pearl",
+        Imd => "imd",
+        Visa => "visa" | ["visa-cli"],
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SettingsSubRoute {
-    General,
-    RemoteHosts,
-    Interface,
-    Themes,
-    Shortcuts,
-    Notifications,
-    StatusAndProofs,
-    Advanced,
-    Developer,
-    Feedback,
+sub_route_enum! {
+    /// Note: `Companion` canonically maps to `"mobile"` to match `RegentsSlug::from_slug`.
+    pub enum RegentsSubRoute {
+        Gallery => "gallery" | ["all-apps", "all_apps"],
+        Today => "today" | ["activity", "overview"],
+        Keyfleet => "keyfleet",
+        Patchbay => "patchbay",
+        Siwa => "siwa",
+        Autolaunch => "autolaunch",
+        Techtree => "techtree",
+        Chainagent => "chainagent",
+        Defend => "defend",
+        Protocol => "protocol",
+        Companion => "mobile" | ["companion", "pairing", "phone"],
+    }
+}
+
+sub_route_enum! {
+    pub enum SettingsSubRoute {
+        General => "general" | ["preferences", "security", "updates"],
+        RemoteHosts => "remote-hosts" | ["remotehosts", "hosts"],
+        Interface => "interface" | ["appearance"],
+        Themes => "themes" | ["theme"],
+        Shortcuts => "shortcuts" | ["hotkeys"],
+        Notifications => "notifications" | ["alerts"],
+        StatusAndProofs => "status-proofs" | ["status", "status-and-proofs", "trust-proofs", "proofs"],
+        Advanced => "advanced" | ["spend", "port"],
+        Developer => "developer" | ["dev", "migration", "chrome", "break-ui"],
+        Feedback => "feedback" | ["support", "bug"],
+    }
 }
 
 impl CloakDestination {
+    pub fn chat(item_id: Option<impl Into<String>>) -> Self {
+        Self::Chat {
+            item_id: item_id.and_then(|s| normalize_item_id(s.into())),
+        }
+    }
+
+    pub const fn work(sub: WorkSubRoute) -> Self {
+        Self::Work { sub, item_id: None }
+    }
+
+    pub fn work_item(sub: WorkSubRoute, item_id: impl Into<String>) -> Self {
+        Self::Work {
+            sub,
+            item_id: normalize_item_id(item_id.into()),
+        }
+    }
+
+    pub const fn regents(sub: RegentsSubRoute) -> Self {
+        Self::Regents { sub, item_id: None }
+    }
+
+    pub fn regents_item(sub: RegentsSubRoute, item_id: impl Into<String>) -> Self {
+        Self::Regents {
+            sub,
+            item_id: normalize_item_id(item_id.into()),
+        }
+    }
+
+    pub fn item_id(&self) -> Option<&str> {
+        match self {
+            Self::Chat { item_id } | Self::Work { item_id, .. } | Self::Regents { item_id, .. } => {
+                item_id.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Maps each of the 6 Apps Radial Command Wheel sectors to its default typed destination.
+    pub const fn from_wheel_sector(sector: WheelSector) -> Self {
+        match sector {
+            WheelSector::Ask => Self::Chat { item_id: None },
+            WheelSector::Local => Self::Local {
+                sub: LocalSubRoute::Models,
+            },
+            WheelSector::Cloud => Self::Cloud {
+                sub: CloudSubRoute::Overview,
+            },
+            WheelSector::Private => Self::PrivateFunds {
+                sub: PrivateFundsSubRoute::Overview,
+            },
+            WheelSector::Work => Self::work(WorkSubRoute::Overview),
+            WheelSector::Regents => Self::regents(RegentsSubRoute::Gallery),
+        }
+    }
+
+    /// Maps a Command Wheel ring-2 action ID into its lossless typed destination.
+    /// Returns `None` for non-navigation control actions (e.g. `private_lock_now`).
+    pub fn from_wheel_action(action_id: &str) -> Option<Self> {
+        let norm = action_id.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "quick_bar" | "quickbar" | "new_local_chat" | "newlocalchat" | "new_cloud_chat"
+            | "newcloudchat" => Some(Self::Chat { item_id: None }),
+            "voice_note" | "local_voice_notes" => Some(Self::Local {
+                sub: LocalSubRoute::Voice,
+            }),
+            "local_models" | "localmodels" => Some(Self::Local {
+                sub: LocalSubRoute::Models,
+            }),
+            "local_files" | "locallibrary" => Some(Self::Local {
+                sub: LocalSubRoute::Files,
+            }),
+            "local_memory" | "localmemory" => Some(Self::Local {
+                sub: LocalSubRoute::MemoryProjects,
+            }),
+            "local_profile" => Some(Self::Local {
+                sub: LocalSubRoute::AiProfile,
+            }),
+            "local_secrets" | "localsecrets" => Some(Self::Local {
+                sub: LocalSubRoute::SecretsBroker,
+            }),
+            "cloud_overview" | "cloudproviders" => Some(Self::Cloud {
+                sub: CloudSubRoute::Overview,
+            }),
+            "cloud_zkapi" => Some(Self::Cloud {
+                sub: CloudSubRoute::ZkApi,
+            }),
+            "cloud_near" => Some(Self::Cloud {
+                sub: CloudSubRoute::Near,
+            }),
+            "cloud_venice" => Some(Self::Cloud {
+                sub: CloudSubRoute::Venice,
+            }),
+            "connectedapps" => Some(Self::Apps {
+                sub: AppsSubRoute::AppsAndRules,
+            }),
+            "liveactivity" => Some(Self::Apps {
+                sub: AppsSubRoute::LiveActivity,
+            }),
+            "trustproofs" => Some(Self::Settings {
+                sub: SettingsSubRoute::StatusAndProofs,
+            }),
+            "settings" => Some(Self::Settings {
+                sub: SettingsSubRoute::General,
+            }),
+            "private_wallet" | "privatewallet" => Some(Self::PrivateFunds {
+                sub: PrivateFundsSubRoute::Overview,
+            }),
+            "private_ppv2" => Some(Self::PrivateFunds {
+                sub: PrivateFundsSubRoute::PrivacyPools,
+            }),
+            "private_railgun" => Some(Self::PrivateFunds {
+                sub: PrivateFundsSubRoute::Railgun,
+            }),
+            "private_zcash" => Some(Self::PrivateFunds {
+                sub: PrivateFundsSubRoute::Zcash,
+            }),
+            "work_overview" | "workoverview" => Some(Self::work(WorkSubRoute::Overview)),
+            "work_taskmarket" => Some(Self::work(WorkSubRoute::Taskmarket)),
+            "work_arkhai" => Some(Self::work(WorkSubRoute::Arkhai)),
+            "work_yukon" => Some(Self::work(WorkSubRoute::Yukon)),
+            "work_bio" => Some(Self::work(WorkSubRoute::Bio)),
+            "regents_home" | "regentshome" => Some(Self::regents(RegentsSubRoute::Gallery)),
+            "regents_today" => Some(Self::regents(RegentsSubRoute::Today)),
+            "regents_keyfleet" => Some(Self::regents(RegentsSubRoute::Keyfleet)),
+            "regents_patchbay" => Some(Self::regents(RegentsSubRoute::Patchbay)),
+            "regents_pairing" => Some(Self::regents(RegentsSubRoute::Companion)),
+            _ => {
+                if let Some(slug) = norm.strip_prefix("workapp:") {
+                    return WorkSubRoute::from_alias(slug).map(Self::work);
+                }
+                if let Some(slug) = norm.strip_prefix("regentsapp:") {
+                    return RegentsSubRoute::from_alias(slug).map(Self::regents);
+                }
+                None
+            }
+        }
+    }
+
+    /// Formats a canonical, redacted `cloak://` URL (never emits query parameters or secrets).
+    pub fn to_cloak_url(&self) -> String {
+        match self {
+            Self::Chat { item_id: Some(t) } => format!("cloak://chat/{t}"),
+            Self::Chat { item_id: None } => "cloak://chat".into(),
+            Self::Local { sub } => format!("cloak://local/{}", sub.canonical_slug()),
+            Self::Cloud { sub } => format!("cloak://cloud/{}", sub.canonical_slug()),
+            Self::Apps { sub } => format!("cloak://apps/{}", sub.canonical_slug()),
+            Self::PrivateFunds { sub } => {
+                format!("cloak://private-funds/{}", sub.canonical_slug())
+            }
+            Self::Work {
+                sub,
+                item_id: Some(id),
+            } => {
+                format!("cloak://work/{}/{}", sub.canonical_slug(), id)
+            }
+            Self::Work { sub, item_id: None } => format!("cloak://work/{}", sub.canonical_slug()),
+            Self::Regents {
+                sub,
+                item_id: Some(id),
+            } => format!("cloak://regents/{}/{}", sub.canonical_slug(), id),
+            Self::Regents { sub, item_id: None } => {
+                format!("cloak://regents/{}", sub.canonical_slug())
+            }
+            Self::Settings { sub } => format!("cloak://settings/{}", sub.canonical_slug()),
+            Self::Help { page_key, anchor } => {
+                let base = match page_key {
+                    Some(k) => format!("cloak://help/{k}"),
+                    None => "cloak://help".into(),
+                };
+                match anchor {
+                    Some(a) => format!("{base}#{a}"),
+                    None => base,
+                }
+            }
+            Self::OAuthCallbackRedacted { provider } => {
+                format!("cloak://oauth/{provider}/callback")
+            }
+        }
+    }
+
     /// Parses a `cloak://` or `cloak-dev://` URL into a lossless typed destination without
     /// echoing query secrets.
     pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {
@@ -154,10 +408,14 @@ impl CloakDestination {
             .strip_prefix("cloak://")
             .or_else(|| trimmed.strip_prefix("cloak-dev://"))
             .ok_or_else(|| "Only cloak:// and cloak-dev:// schemes are accepted.".to_owned())?;
-        let route = rest
-            .split('#')
-            .next()
-            .unwrap_or("")
+        let (before_frag, anchor) = match rest.split_once('#') {
+            Some((head, frag)) => {
+                let a = frag.trim();
+                (head, (!a.is_empty()).then(|| a.to_owned()))
+            }
+            None => (rest, None),
+        };
+        let route = before_frag
             .split('?')
             .next()
             .unwrap_or("")
@@ -172,7 +430,7 @@ impl CloakDestination {
 
         match host.as_str() {
             "" | "chat" => Ok(Self::Chat {
-                thread_id: raw_parts.get(1).map(|s| (*s).to_owned()),
+                item_id: (raw_parts.len() > 1).then(|| raw_parts[1..].join("/")),
             }),
             "help" | "guide" => {
                 let page_key = (raw_parts.len() > 1).then(|| {
@@ -182,63 +440,37 @@ impl CloakDestination {
                         .collect::<Vec<_>>()
                         .join("/")
                 });
-                Ok(Self::Help { page_key })
+                Ok(Self::Help { page_key, anchor })
             }
-            "local" | "local-models" | "library" | "profile" | "offline" | "projects"
-            | "memory" | "secrets-broker" | "voice" | "websites" | "inbox" => {
-                let slug = if host == "local" {
-                    sub.as_deref().unwrap_or("models")
-                } else {
-                    &host
-                };
-                let parsed = match slug {
-                    "local-models" | "models" => LocalSubRoute::Models,
-                    "swarm" => LocalSubRoute::Swarm,
-                    "library" | "files" => LocalSubRoute::Files,
-                    "websites" => LocalSubRoute::Websites,
-                    "notebooks" | "marimo" => LocalSubRoute::Notebooks,
-                    "voice" => LocalSubRoute::Voice,
-                    "inbox" => LocalSubRoute::Inbox,
-                    "profile" | "aiprofile" | "ai-profile" => LocalSubRoute::AiProfile,
-                    "projects" | "memory" | "memory-projects" => LocalSubRoute::MemoryProjects,
-                    "secrets-broker" | "secrets" => LocalSubRoute::SecretsBroker,
-                    "offline" | "datasets" | "packs" => LocalSubRoute::OfflinePacks,
-                    "archive" => LocalSubRoute::Archive,
-                    "local-access" => LocalSubRoute::LocalAccess,
-                    _ => LocalSubRoute::Overview,
-                };
+            "wheel" | "command-wheel" => {
+                let target = sub.as_deref().unwrap_or("ask");
+                match target {
+                    "ask" => Ok(Self::from_wheel_sector(WheelSector::Ask)),
+                    "local" => Ok(Self::from_wheel_sector(WheelSector::Local)),
+                    "cloud" => Ok(Self::from_wheel_sector(WheelSector::Cloud)),
+                    "private" => Ok(Self::from_wheel_sector(WheelSector::Private)),
+                    "work" => Ok(Self::from_wheel_sector(WheelSector::Work)),
+                    "regents" => Ok(Self::from_wheel_sector(WheelSector::Regents)),
+                    other => Self::from_wheel_action(other)
+                        .ok_or_else(|| format!("Unsupported command wheel target '{other}'.")),
+                }
+            }
+            "local" => {
+                let slug = sub.as_deref().unwrap_or("models");
+                let parsed = LocalSubRoute::from_alias(slug).unwrap_or(LocalSubRoute::Overview);
                 Ok(Self::Local { sub: parsed })
             }
-            "cloud" | "credits" | "zkapi" | "malibu" => {
-                let slug = if matches!(host.as_str(), "cloud" | "credits") {
-                    sub.as_deref().unwrap_or("overview")
-                } else {
-                    &host
-                };
-                let parsed = match slug {
-                    "zkapi" => CloudSubRoute::ZkApi,
-                    "near" => CloudSubRoute::Near,
-                    "phala" => CloudSubRoute::Phala,
-                    "boundless" | "tempo" => CloudSubRoute::Boundless,
-                    "venice" => CloudSubRoute::Venice,
-                    "surplus" => CloudSubRoute::Surplus,
-                    "pearl" => CloudSubRoute::Pearl,
-                    "prime" | "prime_inference" => CloudSubRoute::Prime,
-                    "openrouter" => CloudSubRoute::OpenRouter,
-                    "engy" => CloudSubRoute::Engy,
-                    "deepinfra" => CloudSubRoute::DeepInfra,
-                    "akashml" => CloudSubRoute::AkashMl,
-                    "malibu" => CloudSubRoute::Malibu,
-                    "chutes" => CloudSubRoute::Chutes,
-                    "orbio" => CloudSubRoute::Orbio,
-                    "opengradient" => CloudSubRoute::OpenGradient,
-                    "blackthorn" => CloudSubRoute::Blackthorn,
-                    "activity" => CloudSubRoute::Activity,
-                    _ => CloudSubRoute::Overview,
-                };
+            "cloud" | "credits" => {
+                let slug = sub.as_deref().unwrap_or("overview");
+                if slug == "local" {
+                    return Ok(Self::Local {
+                        sub: LocalSubRoute::Models,
+                    });
+                }
+                let parsed = CloudSubRoute::from_alias(slug).unwrap_or(CloudSubRoute::Overview);
                 Ok(Self::Cloud { sub: parsed })
             }
-            "apps" | "agent-home" | "proposals" | "activity" | "permissions" => {
+            "apps" | "agent-home" | "agenthome" | "proposals" | "activity" | "permissions" => {
                 let slug = if host == "apps" {
                     sub.as_deref().unwrap_or("apps")
                 } else {
@@ -246,87 +478,45 @@ impl CloakDestination {
                 };
                 let parsed = match slug {
                     "agent-home" | "agenthome" | "proposals" => AppsSubRoute::AgentHome,
-                    "activity" => AppsSubRoute::LiveActivity,
-                    "permissions" => AppsSubRoute::Permissions,
+                    "activity" | "live-activity" => AppsSubRoute::LiveActivity,
+                    "permissions" | "mcp" => AppsSubRoute::Permissions,
                     _ => AppsSubRoute::AppsAndRules,
                 };
                 Ok(Self::Apps { sub: parsed })
             }
             "private-funds" | "privatefunds" | "shieldedwallet" | "private" => {
-                let parsed = match sub.as_deref().unwrap_or("overview") {
-                    "privacypools" | "privacy-pools" | "ppv2" => PrivateFundsSubRoute::PrivacyPools,
-                    "railgun" => PrivateFundsSubRoute::Railgun,
-                    "zcash" => PrivateFundsSubRoute::Zcash,
-                    "pqai" | "pqai-ethereum" => PrivateFundsSubRoute::PqaiEthereum,
-                    "aztec" => PrivateFundsSubRoute::Aztec,
-                    "tacit" => PrivateFundsSubRoute::Tacit,
-                    "seal" => PrivateFundsSubRoute::Seal,
-                    "zama" => PrivateFundsSubRoute::Zama,
-                    "monerium" => PrivateFundsSubRoute::Monerium,
-                    "gnosis-vpn" | "gnosisvpn" => PrivateFundsSubRoute::GnosisVpn,
-                    "hardware" => PrivateFundsSubRoute::HardwareCustody,
-                    _ => PrivateFundsSubRoute::Overview,
-                };
+                let slug = sub.as_deref().unwrap_or("overview");
+                let parsed = PrivateFundsSubRoute::from_alias(slug)
+                    .unwrap_or(PrivateFundsSubRoute::Overview);
                 Ok(Self::PrivateFunds { sub: parsed })
             }
-            "work" | "local-work" | "taskmarket" | "arkhai" | "antseed" | "darkbloom" | "yukon"
-            | "pearl" | "poidh" | "imd" | "bio" | "visa" => {
-                let slug = if matches!(host.as_str(), "work" | "local-work") {
-                    sub.as_deref().unwrap_or("overview")
-                } else {
-                    &host
-                };
-                let parsed = match slug {
-                    "darkbloom" => WorkSubRoute::Darkbloom,
-                    "antseed" => WorkSubRoute::Antseed,
-                    "malibu" => WorkSubRoute::Malibu,
-                    "taskmarket" => WorkSubRoute::Taskmarket,
-                    "poidh" => WorkSubRoute::Poidh,
-                    "arkhai" => WorkSubRoute::Arkhai,
-                    "yukon" => WorkSubRoute::Yukon,
-                    "bio" => WorkSubRoute::Bio,
-                    "pearl" => WorkSubRoute::Pearl,
-                    "imd" => WorkSubRoute::Imd,
-                    "visa" => WorkSubRoute::Visa,
-                    _ => WorkSubRoute::Overview,
-                };
-                Ok(Self::Work { sub: parsed })
+            "work" | "local-work" => {
+                let slug = sub.as_deref().unwrap_or("overview");
+                let parsed = WorkSubRoute::from_alias(slug).unwrap_or(WorkSubRoute::Overview);
+                let item_id = (raw_parts.len() > 2).then(|| raw_parts[2..].join("/"));
+                Ok(Self::Work {
+                    sub: parsed,
+                    item_id,
+                })
             }
             "regents" => {
-                let parsed = match sub.as_deref().unwrap_or("gallery") {
-                    "today" => RegentsSubRoute::Today,
-                    "keyfleet" => RegentsSubRoute::Keyfleet,
-                    "patchbay" => RegentsSubRoute::Patchbay,
-                    "siwa" => RegentsSubRoute::Siwa,
-                    "autolaunch" => RegentsSubRoute::Autolaunch,
-                    "techtree" => RegentsSubRoute::Techtree,
-                    "chainagent" => RegentsSubRoute::Chainagent,
-                    "defend" => RegentsSubRoute::Defend,
-                    "protocol" => RegentsSubRoute::Protocol,
-                    "companion" | "mobile" => RegentsSubRoute::Companion,
-                    _ => RegentsSubRoute::Gallery,
-                };
-                Ok(Self::Regents { sub: parsed })
+                let slug = sub.as_deref().unwrap_or("gallery");
+                let parsed = RegentsSubRoute::from_alias(slug).unwrap_or(RegentsSubRoute::Gallery);
+                let item_id = (raw_parts.len() > 2).then(|| raw_parts[2..].join("/"));
+                Ok(Self::Regents {
+                    sub: parsed,
+                    item_id,
+                })
             }
-            "settings" | "updates" | "status" | "trust-proofs" | "advanced" | "feedback" => {
+            "settings" | "updates" | "status" | "trust-proofs" | "advanced" | "feedback"
+            | "themes" | "shortcuts" | "notifications" | "remote-hosts" | "developer" => {
                 let slug = if host == "settings" {
                     sub.as_deref().unwrap_or("general")
                 } else {
                     &host
                 };
-                let parsed = match slug {
-                    "remote-hosts" | "remotehosts" => SettingsSubRoute::RemoteHosts,
-                    "interface" => SettingsSubRoute::Interface,
-                    "themes" => SettingsSubRoute::Themes,
-                    "shortcuts" => SettingsSubRoute::Shortcuts,
-                    "notifications" => SettingsSubRoute::Notifications,
-                    "status" | "status-proofs" | "status-and-proofs" | "trust-proofs"
-                    | "proofs" => SettingsSubRoute::StatusAndProofs,
-                    "advanced" => SettingsSubRoute::Advanced,
-                    "developer" => SettingsSubRoute::Developer,
-                    "feedback" => SettingsSubRoute::Feedback,
-                    _ => SettingsSubRoute::General,
-                };
+                let parsed =
+                    SettingsSubRoute::from_alias(slug).unwrap_or(SettingsSubRoute::General);
                 Ok(Self::Settings { sub: parsed })
             }
             "oauth"
@@ -338,9 +528,44 @@ impl CloakDestination {
                     provider: sub.unwrap_or_default(),
                 })
             }
-            _ => Err("Unsupported deep link route.".into()),
+            // Top-level work integration routes (`cloak://taskmarket/<id>`, `cloak://arkhai/<id>`, ...)
+            // Checked before Cloud for `pearl`, after explicit `malibu` Cloud precedence below.
+            "taskmarket" | "arkhai" | "arkhai-scm" | "antseed" | "darkbloom" | "yukon"
+            | "pearl" | "poidh" | "imd" | "bio" | "molecule" | "visa" | "visa-cli" => {
+                let parsed = WorkSubRoute::from_alias(&host).unwrap_or(WorkSubRoute::Overview);
+                let item_id = (raw_parts.len() > 1).then(|| raw_parts[1..].join("/"));
+                Ok(Self::Work {
+                    sub: parsed,
+                    item_id,
+                })
+            }
+            other => {
+                // Top-level aliases across Local (all 17), Cloud (21 routes), Private Funds (11 rails),
+                // and Regents (11 slugs), excluding ambiguous generic words like "overview"/"summary".
+                if !matches!(other, "overview" | "summary" | "activity") {
+                    if let Some(sub) = LocalSubRoute::from_alias(other) {
+                        return Ok(Self::Local { sub });
+                    }
+                    if let Some(sub) = CloudSubRoute::from_alias(other) {
+                        return Ok(Self::Cloud { sub });
+                    }
+                    if let Some(sub) = PrivateFundsSubRoute::from_alias(other) {
+                        return Ok(Self::PrivateFunds { sub });
+                    }
+                    if let Some(sub) = RegentsSubRoute::from_alias(other) {
+                        let item_id = (raw_parts.len() > 1).then(|| raw_parts[1..].join("/"));
+                        return Ok(Self::Regents { sub, item_id });
+                    }
+                }
+                Err("Unsupported deep link route.".into())
+            }
         }
     }
+}
+
+fn normalize_item_id(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -707,177 +932,54 @@ impl RadialCommandWheelSnapshot {
         } else {
             "Requires Private cloud in Settings -> General"
         };
-        let mk = |sector, id: &str, title: &str, ok: bool, reason: &str| WheelActionItem {
-            id: id.into(),
-            sector,
-            title: title.into(),
-            enabled: ok,
-            disabled_reason: (!ok).then(|| reason.into()),
-        };
+        // Gate levels: 0 = always available, 1 = any cloud (anon/private), 2 = private cloud.
+        const WHEEL_SPEC: &[(WheelSector, &str, &str, u8)] = &[
+            (WheelSector::Ask, "quick_bar", "Quick Bar", 0),
+            (WheelSector::Ask, "new_local_chat", "Local Chat", 0),
+            (WheelSector::Ask, "new_cloud_chat", "Cloud Chat", 1),
+            (WheelSector::Ask, "voice_note", "Voice Note", 0),
+            (WheelSector::Local, "local_models", "Local Models", 0),
+            (WheelSector::Local, "local_files", "Files & Search", 0),
+            (WheelSector::Local, "local_profile", "AI Profile", 0),
+            (WheelSector::Local, "local_secrets", "Secrets & SSH", 0),
+            (WheelSector::Cloud, "cloud_overview", "Cloud Overview", 1),
+            (WheelSector::Cloud, "cloud_zkapi", "Anon Inference", 1),
+            (WheelSector::Cloud, "cloud_near", "NEAR AI", 2),
+            (WheelSector::Cloud, "cloud_venice", "Venice", 2),
+            (WheelSector::Private, "private_ppv2", "Privacy Pools v2", 1),
+            (WheelSector::Private, "private_railgun", "RAILGUN", 1),
+            (WheelSector::Private, "private_zcash", "Zcash Shielded", 1),
+            (
+                WheelSector::Private,
+                "private_lock_now",
+                "Lock Private Funds",
+                0,
+            ),
+            (WheelSector::Work, "work_taskmarket", "Taskmarket", 2),
+            (WheelSector::Work, "work_arkhai", "Arkhai SCM", 2),
+            (WheelSector::Work, "work_yukon", "Yukon", 2),
+            (WheelSector::Work, "work_bio", "Bio & marimo", 0),
+            (WheelSector::Regents, "regents_today", "Today", 2),
+            (WheelSector::Regents, "regents_keyfleet", "Keyfleet", 2),
+            (WheelSector::Regents, "regents_patchbay", "Patchbay", 2),
+            (WheelSector::Regents, "regents_pairing", "Device Pairing", 2),
+        ];
 
-        let mut sectors = BTreeMap::new();
-        sectors.insert(
-            WheelSector::Ask,
-            vec![
-                mk(WheelSector::Ask, "quick_bar", "Quick Bar", true, ""),
-                mk(WheelSector::Ask, "new_local_chat", "Local Chat", true, ""),
-                mk(
-                    WheelSector::Ask,
-                    "new_cloud_chat",
-                    "Cloud Chat",
-                    any_cloud,
-                    reason_cloud,
-                ),
-                mk(WheelSector::Ask, "voice_note", "Voice Note", true, ""),
-            ],
-        );
-        sectors.insert(
-            WheelSector::Local,
-            vec![
-                mk(WheelSector::Local, "local_models", "Local Models", true, ""),
-                mk(
-                    WheelSector::Local,
-                    "local_files",
-                    "Files & Search",
-                    true,
-                    "",
-                ),
-                mk(WheelSector::Local, "local_profile", "AI Profile", true, ""),
-                mk(
-                    WheelSector::Local,
-                    "local_secrets",
-                    "Secrets & SSH",
-                    true,
-                    "",
-                ),
-            ],
-        );
-        sectors.insert(
-            WheelSector::Cloud,
-            vec![
-                mk(
-                    WheelSector::Cloud,
-                    "cloud_overview",
-                    "Cloud Overview",
-                    any_cloud,
-                    reason_cloud,
-                ),
-                mk(
-                    WheelSector::Cloud,
-                    "cloud_zkapi",
-                    "Anon Inference",
-                    any_cloud,
-                    reason_cloud,
-                ),
-                mk(
-                    WheelSector::Cloud,
-                    "cloud_near",
-                    "NEAR AI",
-                    full_cloud,
-                    reason_all,
-                ),
-                mk(
-                    WheelSector::Cloud,
-                    "cloud_venice",
-                    "Venice",
-                    full_cloud,
-                    reason_all,
-                ),
-            ],
-        );
-        sectors.insert(
-            WheelSector::Private,
-            vec![
-                mk(
-                    WheelSector::Private,
-                    "private_ppv2",
-                    "Privacy Pools v2",
-                    any_cloud,
-                    reason_cloud,
-                ),
-                mk(
-                    WheelSector::Private,
-                    "private_railgun",
-                    "RAILGUN",
-                    any_cloud,
-                    reason_cloud,
-                ),
-                mk(
-                    WheelSector::Private,
-                    "private_zcash",
-                    "Zcash Shielded",
-                    any_cloud,
-                    reason_cloud,
-                ),
-                mk(
-                    WheelSector::Private,
-                    "private_lock_now",
-                    "Lock Private Funds",
-                    true,
-                    "",
-                ),
-            ],
-        );
-        sectors.insert(
-            WheelSector::Work,
-            vec![
-                mk(
-                    WheelSector::Work,
-                    "work_taskmarket",
-                    "Taskmarket",
-                    full_cloud,
-                    reason_all,
-                ),
-                mk(
-                    WheelSector::Work,
-                    "work_arkhai",
-                    "Arkhai SCM",
-                    full_cloud,
-                    reason_all,
-                ),
-                mk(
-                    WheelSector::Work,
-                    "work_yukon",
-                    "Yukon",
-                    full_cloud,
-                    reason_all,
-                ),
-                mk(WheelSector::Work, "work_bio", "Bio & marimo", true, ""),
-            ],
-        );
-        sectors.insert(
-            WheelSector::Regents,
-            vec![
-                mk(
-                    WheelSector::Regents,
-                    "regents_today",
-                    "Today",
-                    full_cloud,
-                    reason_all,
-                ),
-                mk(
-                    WheelSector::Regents,
-                    "regents_keyfleet",
-                    "Keyfleet",
-                    full_cloud,
-                    reason_all,
-                ),
-                mk(
-                    WheelSector::Regents,
-                    "regents_patchbay",
-                    "Patchbay",
-                    full_cloud,
-                    reason_all,
-                ),
-                mk(
-                    WheelSector::Regents,
-                    "regents_pairing",
-                    "Device Pairing",
-                    full_cloud,
-                    reason_all,
-                ),
-            ],
-        );
+        let mut sectors: BTreeMap<WheelSector, Vec<WheelActionItem>> = BTreeMap::new();
+        for &(sector, id, title, gate) in WHEEL_SPEC {
+            let (enabled, reason) = match gate {
+                0 => (true, ""),
+                1 => (any_cloud, reason_cloud),
+                _ => (full_cloud, reason_all),
+            };
+            sectors.entry(sector).or_default().push(WheelActionItem {
+                id: id.into(),
+                sector,
+                title: title.into(),
+                enabled,
+                disabled_reason: (!enabled).then(|| reason.into()),
+            });
+        }
 
         Self {
             hub_title: if offline {
@@ -1211,7 +1313,10 @@ impl ExternalBrowserConfirmState {
             return Err("Only http:// and https:// web links can be opened.".into());
         };
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
-        if authority.is_empty() || authority.contains(char::is_whitespace) {
+        if authority.is_empty()
+            || authority.contains(char::is_whitespace)
+            || authority.contains('\\')
+        {
             return Err("URL is missing a valid hostname.".into());
         }
         if authority.contains('@') {

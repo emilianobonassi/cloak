@@ -905,6 +905,30 @@ def extract_rust_string_literals(text: str) -> list[tuple[int, str]]:
                     j += 1
             i = j
             continue
+        # Character / byte-character literal: 'a', '"', '\'', '\"', '\x7f', '\u{1F600}', b'"'
+        # Preserves Rust lifetimes ('a, 'static) by requiring a matching closing quote.
+        char_start = -1
+        if ch == "'":
+            char_start = i + 1
+        elif ch == "b" and i + 1 < n and text[i + 1] == "'" and (
+            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        ):
+            char_start = i + 2
+        if char_start != -1 and char_start < n:
+            if text[char_start] == "\\":
+                j = char_start + 2
+                while j < n and text[j] not in ("'", "\n"):
+                    j += 1
+                if j < n and text[j] == "'":
+                    i = j + 1
+                    continue
+            elif (
+                char_start + 1 < n
+                and text[char_start] not in ("'", "\n")
+                and text[char_start + 1] == "'"
+            ):
+                i = char_start + 2
+                continue
         # Raw string r"...", r#"..."#, br#"..."#, cr#"..."#
         raw_start = -1
         if ch == "r":
