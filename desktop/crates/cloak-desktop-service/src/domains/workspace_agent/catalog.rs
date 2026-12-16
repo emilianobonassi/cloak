@@ -10,6 +10,7 @@ use cloak_core::provider_registry::{
 };
 use cloak_core::security_profile::SecurityProfile;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteModelDef {
@@ -106,15 +107,22 @@ pub struct MissingModelRecommendation {
 const RECOMMENDED_CURATED_IDS: &[&str] =
     &["qwen3-4b", "smollm2-360m-instruct", "qwen4-35b-a3b-ud-q3"];
 
+/// Cached embedded curated model catalog (`load_curated_catalog(None)` parses static manifests,
+/// so parsing once per process eliminates repeated JSON parsing on UI/service calls).
+pub(crate) fn curated_catalog() -> &'static [CatalogModelSpec] {
+    static CATALOG: OnceLock<Vec<CatalogModelSpec>> = OnceLock::new();
+    CATALOG.get_or_init(|| load_curated_catalog(None).unwrap_or_default())
+}
+
 fn find_spec<'a>(catalog: &'a [CatalogModelSpec], id: &str) -> Option<&'a CatalogModelSpec> {
     catalog.iter().find(|m| m.id == id || m.manifest_name == id)
 }
 
 impl MissingModelRecommendation {
     pub fn tested_default(available_disk_bytes: u64) -> Self {
-        let catalog = load_curated_catalog(None).unwrap_or_default();
-        let qwen3_4b = find_spec(&catalog, "qwen3-4b");
-        let smol = find_spec(&catalog, "smollm2-360m-instruct");
+        let catalog = curated_catalog();
+        let qwen3_4b = find_spec(catalog, "qwen3-4b");
+        let smol = find_spec(catalog, "smollm2-360m-instruct");
         let primary = if available_disk_bytes > 0
             && qwen3_4b.is_some_and(|s| available_disk_bytes < s.total_bytes)
         {
@@ -170,15 +178,15 @@ impl MissingModelRecommendation {
                 format!("sha256:{prefix}...verified")
             })
             .unwrap_or_else(|| "Pinned SHA-256 verified".into());
-        let quant_label = format!(
-            "{} · {} · Pinned SHA-256",
-            if spec.is_gguf { "GGUF" } else { &spec.engine },
-            spec.engine
-        );
+        let quant_label = if spec.is_gguf {
+            format!("GGUF · {} · Pinned SHA-256", spec.engine)
+        } else {
+            format!("{} · Pinned SHA-256", spec.engine)
+        };
         let alternative_models = RECOMMENDED_CURATED_IDS
             .iter()
             .filter(|&&cid| cid != spec.id)
-            .filter_map(|&cid| find_spec(&catalog, cid))
+            .filter_map(|&cid| find_spec(catalog, cid))
             .map(|alt| format!("{} ({})", alt.display_name, alt.id))
             .collect();
 

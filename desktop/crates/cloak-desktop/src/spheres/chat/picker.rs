@@ -130,8 +130,10 @@ pub(crate) fn render_two_part_route_picker(
                     let allowed = route.is_allowed(profile, offline);
                     let tags = route.privacy_tags.join(" · ");
                     let is_builtin_local = route.route_id == "local";
-                    let has_installed_local =
-                        ws.local_models.iter().any(|m| m.running || m.installed);
+                    let has_installed_local = ws
+                        .local_models
+                        .iter()
+                        .any(|m| m.running || (m.installed && m.runnable_on_host));
                     v_flex()
                         .w_full()
                         .min_w_0()
@@ -228,7 +230,8 @@ pub(crate) fn render_two_part_route_picker(
                                 .children(route.models.iter().map(|m| {
                                     let is_sel = thread.selected_route_id == route.route_id
                                         && (thread.selected_model_id.as_deref() == Some(m.id)
-                                            || thread.selected_model == m.display_name);
+                                            || (thread.selected_model_id.is_none()
+                                                && thread.selected_model == m.display_name));
                                     let svc = service.clone();
                                     let par = parent.clone();
                                     let ui_c = ui.clone();
@@ -311,7 +314,9 @@ fn render_live_local_model_buttons(
             let is_sel = thread.selected_route_id == "local"
                 && (thread.selected_model_id.as_deref().is_some_and(|sid| {
                     sid.eq_ignore_ascii_case(&m.model_id)
-                        || sid.eq_ignore_ascii_case(&m.manifest_name)
+                        || (!m.imported
+                            && !m.manifest_name.is_empty()
+                            && sid.eq_ignore_ascii_case(&m.manifest_name))
                 }) || (thread.selected_model_id.is_none()
                     && !thread.selected_model.trim().is_empty()
                     && thread.selected_model == m.display_name));
@@ -592,7 +597,11 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                 let p = inp_c.read(cx).value().to_string();
                                 let snap = svc.workspace_import_local_model(&p);
                                 let import_failed = snap.active_thread.as_deref().is_some_and(|t| {
-                                    matches!(t.run_state, AgentRunState::NeedsReview { .. })
+                                    matches!(
+                                        &t.run_state,
+                                        AgentRunState::NeedsReview { reason }
+                                            if reason.starts_with("Could not import")
+                                    )
                                 });
                                 if !import_failed {
                                     inp_c.update(cx, |s, cx| s.set_value("", window, cx));

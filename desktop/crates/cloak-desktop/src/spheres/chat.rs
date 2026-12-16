@@ -400,11 +400,16 @@ fn render_top_workspace_bar(
                 .child(privacy_pill(posture_text, posture_tone, cx))
                 .child({
                     let ui_c = ui.clone();
+                    let svc_p = service.clone();
                     Button::new("chat-open-model-picker")
                         .xsmall()
                         .ghost()
                         .label(format!("Model: {model_label}"))
                         .on_click(move |_, _, cx| {
+                            let opening = !ui_c.read(cx).picker_open;
+                            if opening {
+                                svc_p.workspace_refresh_local_models_async();
+                            }
                             ui_c.update(cx, |u, cx| {
                                 u.picker_open = !u.picker_open;
                                 cx.notify();

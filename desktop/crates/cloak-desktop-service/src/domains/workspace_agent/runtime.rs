@@ -18,7 +18,7 @@ use cloak_agent_client::{
     SessionPhase, SourceExcerpt, StagedProposal, locate_agent_worker_binary,
 };
 use cloak_core::agent_home::PolicySnapshot;
-use cloak_core::models::{CatalogModelSpec, load_curated_catalog, scan_all_installed_models};
+use cloak_core::models::{CatalogModelSpec, scan_all_installed_models};
 use cloak_core::security_profile::{DoorRoute, SecurityProfile};
 use cloak_core::state::CloakConfig;
 use cloak_core::storage::SecretStore;
@@ -43,12 +43,12 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use super::catalog::{LocalPickerModel, RouteCatalogDef, route_by_id};
+use super::catalog::{LocalPickerModel, RouteCatalogDef, curated_catalog, route_by_id};
 use super::{
     AgentRunState, GuestCheckState, ProjectGrant, StagedFileEdit, StagedFileStatus, StagedPatch,
     TurnReceipt, UsageKind, WorkspaceAgentState, WorkspaceMessage, build_unified_diff,
-    build_workspace_approval_binding, compute_candidate_digest, restore_unsent_draft, sha256_hex,
-    short_now,
+    build_workspace_approval_binding, compute_candidate_digest, refresh_local_models_from_weak,
+    restore_unsent_draft, sha256_hex, short_now,
 };
 use crate::runtime_bridge::RuntimeBridge;
 use crate::service::{
@@ -270,6 +270,7 @@ pub(crate) struct ResolvedLocalModel {
     pub(crate) picker: LocalPickerModel,
     pub(crate) weights_path: Option<PathBuf>,
     pub(crate) mmproj_path: Option<PathBuf>,
+    pub(crate) engram_ssd_streaming: bool,
 }
 
 /// Default local model choice returned by `resolve_default_local_model_choice`.
@@ -288,33 +289,69 @@ impl LocalModelChoice {
     }
 }
 
-fn inspect_imported_model(
-    path: &Path,
-) -> (
-    bool,
-    bool,
-    &'static str,
-    u64,
-    Option<PathBuf>,
-    Option<PathBuf>,
-) {
+/// Shared single-source validation & inspection result for an imported local file or directory.
+#[derive(Debug, Clone)]
+pub(crate) struct ImportedModelInspection {
+    pub(crate) installed: bool,
+    pub(crate) runnable_on_host: bool,
+    pub(crate) engine: &'static str,
+    pub(crate) total_bytes: u64,
+    pub(crate) weights_path: Option<PathBuf>,
+    pub(crate) mmproj_path: Option<PathBuf>,
+}
+
+/// Computes stable, collision-free `(manifest_name, display_name)` for an imported model key.
+/// Hash-disambiguated keys (`imported:model.gguf#<tag>`) keep their `#<tag>` in both
+/// `manifest_name` and `display_name` so distinct imported files can NEVER collide.
+pub(crate) fn imported_model_labels(key: &str, path: &Path) -> (String, String) {
+    let raw_id = key.strip_prefix("imported:").unwrap_or(key);
+    let base_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| raw_id.to_owned());
+    if let Some((_, tag)) = raw_id.rsplit_once('#')
+        && !tag.is_empty()
+    {
+        return (
+            raw_id.to_owned(),
+            format!("{base_name} (#{tag} · Local import)"),
+        );
+    }
+    (base_name.clone(), format!("{base_name} (Local import)"))
+}
+
+pub(crate) fn inspect_imported_model(path: &Path) -> ImportedModelInspection {
+    let invalid = || ImportedModelInspection {
+        installed: false,
+        runnable_on_host: false,
+        engine: "unknown",
+        total_bytes: 0,
+        weights_path: None,
+        mmproj_path: None,
+    };
     if path.is_file() {
-        let is_gguf = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
-        if is_gguf {
+        let lower_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_weights_gguf = lower_name.ends_with(".gguf")
+            && !lower_name.contains("mmproj")
+            && !lower_name.contains("lora")
+            && !lower_name.contains("draft");
+        if is_weights_gguf {
             let bytes = fs::metadata(path).map_or(0, |m| m.len());
-            return (
-                true,
-                true,
-                "llama.cpp",
-                bytes,
-                Some(path.to_path_buf()),
-                None,
-            );
+            return ImportedModelInspection {
+                installed: true,
+                runnable_on_host: true,
+                engine: "llama.cpp",
+                total_bytes: bytes,
+                weights_path: Some(path.to_path_buf()),
+                mmproj_path: None,
+            };
         }
-        return (false, false, "unknown", 0, None, None);
+        return invalid();
     }
     if path.is_dir() {
         let mut weights = None;
@@ -352,13 +389,27 @@ fn inspect_imported_model(
             }
         }
         if weights.is_some() {
-            return (true, true, "llama.cpp", total_bytes, weights, mmproj);
+            return ImportedModelInspection {
+                installed: true,
+                runnable_on_host: true,
+                engine: "llama.cpp",
+                total_bytes,
+                weights_path: weights,
+                mmproj_path: mmproj,
+            };
         }
         if has_safetensors {
-            return (true, host_supports_mlx(), "mlx", total_bytes, None, None);
+            return ImportedModelInspection {
+                installed: true,
+                runnable_on_host: host_supports_mlx(),
+                engine: "mlx",
+                total_bytes,
+                weights_path: None,
+                mmproj_path: None,
+            };
         }
     }
-    (false, false, "unknown", 0, None, None)
+    invalid()
 }
 
 fn running_matches_entry(
@@ -375,9 +426,14 @@ fn running_matches_entry(
             return true;
         }
         if let Some(stripped) = model_id.strip_prefix("imported:")
+            && !stripped.is_empty()
             && rid.eq_ignore_ascii_case(stripped)
         {
             return true;
+        }
+        // When both sides carry distinct stable IDs, NEVER cross-match via display_name.
+        if !model_id.is_empty() {
+            return false;
         }
     }
     if let Some(rname) = running_name
@@ -391,7 +447,7 @@ fn running_matches_entry(
 }
 
 /// Builds the single authoritative live local model list from:
-/// 1. `cloak_core::models::load_curated_catalog(None)`
+/// 1. Cached `cloak_core::models::load_curated_catalog(None)`
 /// 2. `cloak_core::models::scan_all_installed_models(&models_dir, None)` across
 ///    `workspace_root/models` and optional `readonly_host_dir/models` (strictly read-only)
 /// 3. `imported_local_models`
@@ -415,8 +471,9 @@ pub(crate) fn collect_live_local_models(
     let mut entries: Vec<ResolvedLocalModel> = Vec::new();
     let mut key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
 
-    for spec in load_curated_catalog(None).unwrap_or_default() {
-        let runnable = spec_runnable_on_host(&spec);
+    for spec in curated_catalog() {
+        let runnable = spec_runnable_on_host(spec);
+        let engram = spec.requires_engram_ssd_streaming();
         let running = running_matches_entry(
             running_id,
             running_name,
@@ -429,10 +486,10 @@ pub(crate) fn collect_live_local_models(
         key_to_idx.insert(spec.manifest_name.clone(), idx);
         entries.push(ResolvedLocalModel {
             picker: LocalPickerModel {
-                model_id: spec.id,
-                manifest_name: spec.manifest_name,
-                display_name: spec.display_name,
-                engine: spec.engine,
+                model_id: spec.id.clone(),
+                manifest_name: spec.manifest_name.clone(),
+                display_name: spec.display_name.clone(),
+                engine: spec.engine.clone(),
                 total_bytes: spec.total_bytes,
                 context_tokens: spec.context_tokens,
                 installed: false,
@@ -442,13 +499,12 @@ pub(crate) fn collect_live_local_models(
             },
             weights_path: None,
             mmproj_path: None,
+            engram_ssd_streaming: engram,
         });
     }
 
-    for dir in [Some(workspace_root), readonly_host_dir]
-        .into_iter()
-        .flatten()
-    {
+    let ro_dedup = readonly_host_dir.filter(|ro| *ro != workspace_root);
+    for dir in [Some(workspace_root), ro_dedup].into_iter().flatten() {
         let mdir = dir.join("models");
         if !mdir.is_dir() {
             continue;
@@ -468,6 +524,7 @@ pub(crate) fn collect_live_local_models(
                 }
             } else if item.installed {
                 let runnable = spec_runnable_on_host(&item.spec);
+                let engram = item.spec.requires_engram_ssd_streaming();
                 let running = running_matches_entry(
                     running_id,
                     running_name,
@@ -493,6 +550,7 @@ pub(crate) fn collect_live_local_models(
                     },
                     weights_path: item.weights_path,
                     mmproj_path: item.mmproj_path,
+                    engram_ssd_streaming: engram,
                 });
             }
         }
@@ -502,36 +560,31 @@ pub(crate) fn collect_live_local_models(
         if key_to_idx.contains_key(key) {
             continue;
         }
-        let (installed, runnable, engine, total_bytes, weights_path, mmproj_path) =
-            inspect_imported_model(path);
-        if !installed {
+        let insp = inspect_imported_model(path);
+        if !insp.installed {
             continue;
         }
-        let base_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| key.strip_prefix("imported:").unwrap_or(key).to_owned());
-        let display_name = format!("{base_name} (Local import)");
+        let (manifest_name, display_name) = imported_model_labels(key, path);
         let running =
-            running_matches_entry(running_id, running_name, key, &base_name, &display_name);
+            running_matches_entry(running_id, running_name, key, &manifest_name, &display_name);
         let idx = entries.len();
         key_to_idx.insert(key.clone(), idx);
         entries.push(ResolvedLocalModel {
             picker: LocalPickerModel {
                 model_id: key.clone(),
-                manifest_name: base_name,
+                manifest_name,
                 display_name,
-                engine: engine.to_owned(),
-                total_bytes,
+                engine: insp.engine.to_owned(),
+                total_bytes: insp.total_bytes,
                 context_tokens: 0,
                 installed: true,
-                runnable_on_host: runnable,
+                runnable_on_host: insp.runnable_on_host,
                 running,
                 imported: true,
             },
-            weights_path,
-            mmproj_path,
+            weights_path: insp.weights_path,
+            mmproj_path: insp.mmproj_path,
+            engram_ssd_streaming: false,
         });
     }
 
@@ -556,6 +609,7 @@ pub(crate) fn collect_live_local_models(
             },
             weights_path: None,
             mmproj_path: None,
+            engram_ssd_streaming: false,
         });
     }
 
@@ -630,6 +684,9 @@ pub(crate) fn local_model_matches(
     candidate_display: &str,
 ) -> bool {
     if let Some(req_id) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if req_id.starts_with("imported:") && candidate_id.starts_with("imported:") {
+            return req_id.eq_ignore_ascii_case(candidate_id);
+        }
         if req_id.eq_ignore_ascii_case(candidate_id)
             || (!candidate_manifest.is_empty() && req_id.eq_ignore_ascii_case(candidate_manifest))
         {
@@ -738,11 +795,19 @@ fn route_wants_tor(
     }
 }
 
-type InstalledGguf = (String, String, PathBuf, Option<PathBuf>);
+#[derive(Debug, Clone)]
+pub(crate) struct AutoStartGguf {
+    pub(crate) model_id: String,
+    pub(crate) display_name: String,
+    pub(crate) weights_path: PathBuf,
+    pub(crate) mmproj_path: Option<PathBuf>,
+    pub(crate) context_tokens: u32,
+    pub(crate) engram_ssd_streaming: bool,
+}
 
 pub(crate) enum LocalEndpointPlan {
     Running { url: String, observed_model: String },
-    AutoStart(InstalledGguf),
+    AutoStart(AutoStartGguf),
     EnvLoopback { url: String, model_id: String },
 }
 
@@ -750,17 +815,9 @@ pub(crate) fn resolve_builtin_local_endpoint(
     selected_model_id: Option<&str>,
     selected_model: &str,
     wire_model: &str,
-    workspace_root: &Path,
-    readonly_host_dir: Option<&Path>,
+    live_models: &[ResolvedLocalModel],
     managed_llama: &ManagedLlamaRuntime,
-    imported_local_models: &BTreeMap<String, PathBuf>,
 ) -> Result<LocalEndpointPlan, String> {
-    let live_models = collect_live_local_models(
-        workspace_root,
-        readonly_host_dir,
-        managed_llama,
-        imported_local_models,
-    );
     let req_id_clean = selected_model_id.map(str::trim).filter(|s| !s.is_empty());
     let req_disp_clean = selected_model.trim();
     let req_label = if !req_disp_clean.is_empty() {
@@ -816,13 +873,18 @@ pub(crate) fn resolve_builtin_local_endpoint(
             running_id,
             running_name,
         );
-        if !matches && !running_name.is_empty() {
+        if !matches {
+            let shown_running = if running_name.is_empty() {
+                "another local model"
+            } else {
+                running_name
+            };
             return Err(format!(
                 concat!(
                     "Built-in local engine is running '{}', not '{}'. ",
                     "Switch models in Local Models or select '{}' — your draft was preserved."
                 ),
-                running_name, req_label, running_name
+                shown_running, req_label, shown_running
             ));
         }
         return Ok(LocalEndpointPlan::Running {
@@ -850,12 +912,14 @@ pub(crate) fn resolve_builtin_local_endpoint(
             && weights.is_file()
         {
             if locate_llama_server().is_some() {
-                return Ok(LocalEndpointPlan::AutoStart((
-                    entry.picker.model_id.clone(),
-                    entry.picker.display_name.clone(),
-                    weights,
-                    entry.mmproj_path.clone(),
-                )));
+                return Ok(LocalEndpointPlan::AutoStart(AutoStartGguf {
+                    model_id: entry.picker.model_id.clone(),
+                    display_name: entry.picker.display_name.clone(),
+                    weights_path: weights,
+                    mmproj_path: entry.mmproj_path.clone(),
+                    context_tokens: entry.picker.context_tokens,
+                    engram_ssd_streaming: entry.engram_ssd_streaming,
+                }));
             }
             return Err(format!(
                 concat!(
@@ -937,7 +1001,7 @@ pub(crate) struct AskPrepareInput<'a> {
     pub workspace_root: &'a Path,
     pub readonly_host_dir: Option<&'a Path>,
     pub managed_llama: &'a ManagedLlamaRuntime,
-    pub imported_local_models: &'a BTreeMap<String, PathBuf>,
+    pub live_local_models: &'a [ResolvedLocalModel],
 }
 
 pub(crate) struct ProtectedCloudPayload {
@@ -951,7 +1015,7 @@ pub(crate) struct ProtectedCloudPayload {
 pub(crate) enum PreparedAskDispatch {
     LocalLoopback {
         base_url: Option<String>,
-        auto_start_model: Option<InstalledGguf>,
+        auto_start_model: Option<AutoStartGguf>,
         external_discover: bool,
         model_id: String,
         requested_display: String,
@@ -1007,10 +1071,8 @@ pub(crate) fn prepare_ask_dispatch(
             input.selected_model_id,
             input.selected_model,
             &model_id,
-            input.workspace_root,
-            input.readonly_host_dir,
+            input.live_local_models,
             input.managed_llama,
-            input.imported_local_models,
         )?;
         let (base_url, auto_start_model, resolved_model) = match plan {
             LocalEndpointPlan::Running {
@@ -1489,17 +1551,23 @@ async fn execute_ask_async(
         } => {
             let resolved_url = if let Some(url) = base_url {
                 url
-            } else if let Some((id, name, weights, mmproj)) = auto_start_model {
-                set_thread_activity(target, format!("Starting {name}..."), 1);
-                let mut cfg = ManagedLlamaConfig::new(&id, &name, weights);
-                cfg.mmproj_path = mmproj;
+            } else if let Some(auto) = auto_start_model {
+                set_thread_activity(target, format!("Starting {}...", auto.display_name), 1);
+                let mut cfg =
+                    ManagedLlamaConfig::new(&auto.model_id, &auto.display_name, auto.weights_path);
+                cfg.mmproj_path = auto.mmproj_path;
+                if auto.context_tokens > 0 {
+                    cfg.ctx_size = auto.context_tokens;
+                }
+                cfg.engram_ssd_streaming = auto.engram_ssd_streaming;
                 let st = tokio::select! {
                     biased;
                     () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
                     r = managed_llama.start(cfg) => r,
                 }
                 .map_err(|e| AskFailure::NotSent(format!("{e} Your draft was preserved.")))?;
-                model_id = st.model_name.unwrap_or(name);
+                refresh_local_models_from_weak(&target.inner);
+                model_id = st.model_name.unwrap_or(auto.display_name);
                 st.base_url.ok_or_else(|| {
                     AskFailure::NotSent(
                         "Local engine started without a loopback URL. Your draft was preserved."
@@ -2106,7 +2174,7 @@ impl UpstreamAdapter for ObservingLocalUpstream {
 pub(crate) struct PreparedAgentDispatch {
     pub(crate) worker_bin: PathBuf,
     pub(crate) upstream_url: Option<String>,
-    pub(crate) auto_start_model: Option<InstalledGguf>,
+    pub(crate) auto_start_model: Option<AutoStartGguf>,
     pub(crate) external_discover: bool,
     pub(crate) pinned_model: String,
     pub(crate) model_label: String,
@@ -2119,7 +2187,7 @@ pub(crate) fn prepare_agent_dispatch(
     workspace_root: &Path,
     readonly_host_dir: Option<&Path>,
     managed_llama: &ManagedLlamaRuntime,
-    imported_local_models: &BTreeMap<String, PathBuf>,
+    live_local_models: &[ResolvedLocalModel],
 ) -> Result<PreparedAgentDispatch, String> {
     if route_id != "local" && route_id != "external_local" {
         return Err(format!(
@@ -2157,10 +2225,8 @@ pub(crate) fn prepare_agent_dispatch(
         selected_model_id,
         selected_model,
         &wire_model,
-        workspace_root,
-        readonly_host_dir,
+        live_local_models,
         managed_llama,
-        imported_local_models,
     )?;
     let (upstream_url, auto_start_model, pinned_model) = match plan {
         LocalEndpointPlan::Running {
@@ -2209,10 +2275,15 @@ async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> Age
     let mut pinned_model = task.prepared.pinned_model.clone();
     let upstream_url = if let Some(url) = task.prepared.upstream_url.clone() {
         url
-    } else if let Some((id, name, weights, mmproj)) = task.prepared.auto_start_model.clone() {
-        set_thread_activity(target, format!("Starting {name}..."), 1);
-        let mut cfg = ManagedLlamaConfig::new(&id, &name, weights);
-        cfg.mmproj_path = mmproj;
+    } else if let Some(auto) = task.prepared.auto_start_model.clone() {
+        set_thread_activity(target, format!("Starting {}...", auto.display_name), 1);
+        let mut cfg =
+            ManagedLlamaConfig::new(&auto.model_id, &auto.display_name, auto.weights_path);
+        cfg.mmproj_path = auto.mmproj_path;
+        if auto.context_tokens > 0 {
+            cfg.ctx_size = auto.context_tokens;
+        }
+        cfg.engram_ssd_streaming = auto.engram_ssd_streaming;
         let st_res = tokio::select! {
             biased;
             () = task.cancel.wait_cancelled() => {
@@ -2224,7 +2295,8 @@ async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> Age
             Ok(s) => s,
             Err(e) => return AgentExecOutcome::Failed(format!("{e} Your draft was preserved.")),
         };
-        pinned_model = st.model_name.unwrap_or(name);
+        refresh_local_models_from_weak(&target.inner);
+        pinned_model = st.model_name.unwrap_or(auto.display_name);
         let Some(url) = st.base_url else {
             return AgentExecOutcome::Failed(
                 "Local engine started without a loopback URL. Your draft was preserved.".into(),

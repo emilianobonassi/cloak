@@ -19,8 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak};
 use uuid::Uuid;
 
 use self::catalog::{LocalPickerModel, MissingModelRecommendation, ROUTE_CATALOG, route_by_id};
@@ -34,9 +33,9 @@ use self::gate_store::{
 use self::protocol::WorkerLaunchContract;
 use self::runtime::{
     ActiveRunCancel, AgentTurnTask, AskPrepareInput, AskTurnTask, LocalModelChoice,
-    collect_live_local_models, prepare_agent_dispatch, prepare_ask_dispatch,
-    probe_available_disk_bytes, resolve_default_local_model_choice, spawn_agent_turn,
-    spawn_ask_turn,
+    ResolvedLocalModel, collect_live_local_models, imported_model_labels, inspect_imported_model,
+    local_model_matches, prepare_agent_dispatch, prepare_ask_dispatch, probe_available_disk_bytes,
+    resolve_default_local_model_choice, spawn_agent_turn, spawn_ask_turn,
 };
 use crate::domains::types::{LifecycleEvent, ServiceError};
 use crate::service::{
@@ -614,7 +613,7 @@ pub struct WorkspaceAgentSnapshot {
     pub paranoid_mode: bool,
     pub missing_local_model: bool,
     pub missing_model_guidance: MissingModelRecommendation,
-    pub local_models: Vec<LocalPickerModel>,
+    pub local_models: Arc<[LocalPickerModel]>,
     pub active_gate_store: GateStoreStatus,
     pub storage_load_error: Option<String>,
     pub execution_guest: ExecutionGuestStatus,
@@ -805,7 +804,101 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) active_cancels: BTreeMap<String, ActiveRunCancel>,
     pub(crate) managed_llama: Arc<ManagedLlamaRuntime>,
     pub(crate) imported_local_models: BTreeMap<String, PathBuf>,
-    pub(crate) disk_probe_cache: Mutex<(Instant, u64)>,
+    pub(crate) cached_local_models: Arc<[LocalPickerModel]>,
+    pub(crate) cached_missing_local_model: bool,
+    pub(crate) cached_missing_model_guidance: MissingModelRecommendation,
+    pub(crate) local_models_refresh_gen: u64,
+}
+
+fn env_local_server_url_ready() -> bool {
+    std::env::var("CLOAK_LOCAL_SERVER_URL")
+        .ok()
+        .is_some_and(|u| is_loopback_url(&u))
+}
+
+fn compute_missing_from_models(local_models: &[LocalPickerModel]) -> bool {
+    !local_models
+        .iter()
+        .any(|m| m.running || (m.installed && m.runnable_on_host))
+}
+
+struct LocalModelsRefreshInputs {
+    workspace_root: PathBuf,
+    readonly_host_dir: Option<PathBuf>,
+    managed_llama: Arc<ManagedLlamaRuntime>,
+    imported_local_models: BTreeMap<String, PathBuf>,
+    refresh_gen: u64,
+}
+
+struct ComputedLocalModelsCache {
+    resolved: Vec<ResolvedLocalModel>,
+    picker: Arc<[LocalPickerModel]>,
+    missing: bool,
+    guidance: MissingModelRecommendation,
+}
+
+fn capture_local_models_inputs(g: &ServiceInner) -> LocalModelsRefreshInputs {
+    LocalModelsRefreshInputs {
+        workspace_root: g.workspace_agent.workspace_root.clone(),
+        readonly_host_dir: g.workspace_agent.readonly_host_dir.clone(),
+        managed_llama: Arc::clone(&g.workspace_agent.managed_llama),
+        imported_local_models: g.workspace_agent.imported_local_models.clone(),
+        refresh_gen: g.workspace_agent.local_models_refresh_gen,
+    }
+}
+
+fn compute_local_models_cache_off_lock(inp: &LocalModelsRefreshInputs) -> ComputedLocalModelsCache {
+    let resolved = collect_live_local_models(
+        &inp.workspace_root,
+        inp.readonly_host_dir.as_deref(),
+        &inp.managed_llama,
+        &inp.imported_local_models,
+    );
+    let picker: Arc<[LocalPickerModel]> = resolved.iter().map(|e| e.picker.clone()).collect();
+    let missing = compute_missing_from_models(&picker);
+    let disk_bytes = probe_available_disk_bytes(&inp.workspace_root);
+    let guidance = MissingModelRecommendation::tested_default(disk_bytes);
+    ComputedLocalModelsCache {
+        resolved,
+        picker,
+        missing,
+        guidance,
+    }
+}
+
+fn apply_local_models_cache_locked(
+    wa: &mut WorkspaceAgentState,
+    expected_gen: u64,
+    computed: &ComputedLocalModelsCache,
+) -> bool {
+    if wa.local_models_refresh_gen != expected_gen {
+        return false;
+    }
+    let changed = wa.cached_local_models != computed.picker
+        || wa.cached_missing_local_model != computed.missing
+        || wa.cached_missing_model_guidance != computed.guidance;
+    wa.cached_local_models = Arc::clone(&computed.picker);
+    wa.cached_missing_local_model = computed.missing;
+    wa.cached_missing_model_guidance = computed.guidance.clone();
+    let thread_filled = wa.fill_untouched_empty_local_thread();
+    changed || thread_filled
+}
+
+/// Refreshes the cached local-model projection strictly off-lock from a weak service handle
+/// (used by async runtime hooks right after `ManagedLlamaRuntime::start` or background refresh).
+pub(crate) fn refresh_local_models_from_weak(inner: &Weak<Mutex<ServiceInner>>) {
+    let Some(arc) = inner.upgrade() else {
+        return;
+    };
+    let inputs = {
+        let g = arc.lock().expect("service lock");
+        capture_local_models_inputs(&g)
+    };
+    let computed = compute_local_models_cache_off_lock(&inputs);
+    let mut g = arc.lock().expect("service lock");
+    if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed) {
+        broadcast_workspace_update(&mut g, None);
+    }
 }
 
 impl WorkspaceAgentState {
@@ -816,7 +909,7 @@ impl WorkspaceAgentState {
     ) -> Self {
         let managed_llama = Arc::new(ManagedLlamaRuntime::new());
         let imported_local_models = BTreeMap::new();
-        let initial_locals: Vec<LocalPickerModel> = collect_live_local_models(
+        let initial_locals: Arc<[LocalPickerModel]> = collect_live_local_models(
             &workspace_root,
             readonly_host_dir.as_deref(),
             &managed_llama,
@@ -825,6 +918,7 @@ impl WorkspaceAgentState {
         .into_iter()
         .map(|e| e.picker)
         .collect();
+        let cached_missing_local_model = compute_missing_from_models(&initial_locals);
         let default_local = resolve_default_local_model_choice(&initial_locals);
 
         let mut gate_store = HostGateStore::new(&workspace_root);
@@ -885,6 +979,8 @@ impl WorkspaceAgentState {
             WorkerLaunchContract::for_project_agent(route, model, true)
         };
         let initial_disk_bytes = probe_available_disk_bytes(&workspace_root);
+        let cached_missing_model_guidance =
+            MissingModelRecommendation::tested_default(initial_disk_bytes);
         Self {
             save_history_enabled: true,
             active_thread_id: active_id,
@@ -905,58 +1001,95 @@ impl WorkspaceAgentState {
             active_cancels: BTreeMap::new(),
             managed_llama,
             imported_local_models,
-            disk_probe_cache: Mutex::new((Instant::now(), initial_disk_bytes)),
+            cached_local_models: initial_locals,
+            cached_missing_local_model,
+            cached_missing_model_guidance,
+            local_models_refresh_gen: 1,
         }
-    }
-
-    pub(crate) fn live_local_models(&self) -> Vec<LocalPickerModel> {
-        collect_live_local_models(
-            &self.workspace_root,
-            self.readonly_host_dir.as_deref(),
-            &self.managed_llama,
-            &self.imported_local_models,
-        )
-        .into_iter()
-        .map(|e| e.picker)
-        .collect()
     }
 
     pub(crate) fn resolve_default_local_model_choice(&self) -> LocalModelChoice {
-        let locals = self.live_local_models();
-        resolve_default_local_model_choice(&locals)
+        resolve_default_local_model_choice(&self.cached_local_models)
     }
 
-    pub(crate) fn effective_missing_local_model(&self, local_models: &[LocalPickerModel]) -> bool {
+    pub(crate) fn effective_missing_local_model(&self) -> bool {
         if let Some(ov) = self.missing_local_model_override {
             return ov;
         }
-        let env_ready = std::env::var("CLOAK_LOCAL_SERVER_URL")
-            .ok()
-            .is_some_and(|u| is_loopback_url(&u));
-        if env_ready {
+        if env_local_server_url_ready() {
             return false;
         }
-        !local_models
-            .iter()
-            .any(|m| m.running || (m.installed && m.runnable_on_host))
+        self.cached_missing_local_model
     }
 
-    pub(crate) fn sync_readonly_host_dir(&mut self, dir: Option<PathBuf>) {
-        self.readonly_host_dir = dir;
+    pub(crate) fn sync_worker_contract_for_active(&mut self) {
+        let Some((route_id, model_id, tools_on)) = self.active_thread().map(|t| {
+            let route = t
+                .locked_route
+                .as_ref()
+                .map(|l| l.route_id.as_str())
+                .unwrap_or(t.selected_route_id.as_str());
+            let model = t
+                .locked_route
+                .as_ref()
+                .and_then(|l| l.model_id.as_deref())
+                .or(t.selected_model_id.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(t.selected_model.as_str());
+            let tools = t.mode == ChatMode::Agent && route_by_id(route).supports_tools;
+            (route.to_owned(), model.to_owned(), tools)
+        }) else {
+            return;
+        };
+        self.worker_contract =
+            WorkerLaunchContract::for_project_agent(&route_id, &model_id, tools_on);
+    }
+
+    pub(crate) fn fill_untouched_empty_local_thread(&mut self) -> bool {
         let choice = self.resolve_default_local_model_choice();
         if choice.model_id.is_none() {
-            return;
+            return false;
         }
+        let mut updated = false;
         if let Some(t) = self.active_thread_mut()
             && t.messages.is_empty()
-            && t.locked_route.is_none()
             && t.selected_route_id == "local"
             && t.selected_model_id.is_none()
             && t.selected_model.trim().is_empty()
+            && t.locked_route.as_ref().is_none_or(|l| {
+                l.route_id == "local" && l.model_id.is_none() && l.model_name.trim().is_empty()
+            })
         {
-            t.selected_model_id = choice.model_id;
-            t.selected_model = choice.display_name;
+            t.selected_model_id = choice.model_id.clone();
+            t.selected_model = choice.display_name.clone();
+            if let Some(locked) = t.locked_route.as_mut() {
+                locked.model_id = choice.model_id;
+                locked.model_name = choice.display_name;
+            }
+            updated = true;
         }
+        if updated {
+            self.sync_worker_contract_for_active();
+        }
+        updated
+    }
+
+    fn clear_cached_running_flags(&mut self) {
+        if !self.cached_local_models.iter().any(|m| m.running) {
+            return;
+        }
+        let updated: Arc<[LocalPickerModel]> = self
+            .cached_local_models
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.running = false;
+                m
+            })
+            .collect();
+        self.cached_missing_local_model = compute_missing_from_models(&updated);
+        self.cached_local_models = updated;
+        self.local_models_refresh_gen = self.local_models_refresh_gen.saturating_add(1);
     }
 
     fn resolve_explicit_selection(
@@ -968,28 +1101,44 @@ impl WorkspaceAgentState {
         let req_id = model_id.map(str::trim).filter(|s| !s.is_empty());
         let req_name = (!model_name.trim().is_empty()).then_some(model_name.trim());
         if route_id == "local" {
-            let locals = self.live_local_models();
+            let locals = &self.cached_local_models;
             if req_id.is_none() && req_name.is_none() {
-                return resolve_default_local_model_choice(&locals);
+                return resolve_default_local_model_choice(locals);
             }
-            if let Some(found) = locals.iter().find(|m| {
-                req_id.is_some_and(|id| {
+            // Match explicit stable `model_id` FIRST across all entries; NEVER fall back to
+            // display_name when an explicit `model_id` was provided (prevents silent substitution!).
+            if let Some(id) = req_id {
+                if let Some(found) = locals.iter().find(|m| {
                     id.eq_ignore_ascii_case(&m.model_id)
-                        || id.eq_ignore_ascii_case(&m.manifest_name)
-                }) || req_name.is_some_and(|n| {
-                    n.eq_ignore_ascii_case(&m.model_id)
-                        || n.eq_ignore_ascii_case(&m.manifest_name)
-                        || n.eq_ignore_ascii_case(&m.display_name)
+                        || (!m.manifest_name.is_empty()
+                            && id.eq_ignore_ascii_case(&m.manifest_name))
+                }) {
+                    return LocalModelChoice {
+                        model_id: Some(found.model_id.clone()),
+                        display_name: found.display_name.clone(),
+                    };
+                }
+                return LocalModelChoice {
+                    model_id: Some(id.to_owned()),
+                    display_name: req_name.unwrap_or(id).to_owned(),
+                };
+            }
+            if let Some(name) = req_name
+                && let Some(found) = locals.iter().find(|m| {
+                    name.eq_ignore_ascii_case(&m.model_id)
+                        || (!m.manifest_name.is_empty()
+                            && name.eq_ignore_ascii_case(&m.manifest_name))
+                        || name.eq_ignore_ascii_case(&m.display_name)
                 })
-            }) {
+            {
                 return LocalModelChoice {
                     model_id: Some(found.model_id.clone()),
                     display_name: found.display_name.clone(),
                 };
             }
             return LocalModelChoice {
-                model_id: req_id.or(req_name).map(str::to_owned),
-                display_name: req_name.or(req_id).unwrap_or("").to_owned(),
+                model_id: req_name.map(str::to_owned),
+                display_name: req_name.unwrap_or("").to_owned(),
             };
         }
 
@@ -1004,18 +1153,32 @@ impl WorkspaceAgentState {
                 })
                 .unwrap_or_else(LocalModelChoice::unselected);
         }
-        if let Some(m) = def.models.iter().find(|m| {
-            req_id.is_some_and(|id| m.id == id)
-                || req_name.is_some_and(|n| m.display_name == n || m.id == n)
-        }) {
+        if let Some(id) = req_id {
+            if let Some(m) = def.models.iter().find(|m| m.id == id) {
+                return LocalModelChoice {
+                    model_id: Some(m.id.to_owned()),
+                    display_name: m.display_name.to_owned(),
+                };
+            }
+            return LocalModelChoice {
+                model_id: Some(id.to_owned()),
+                display_name: req_name.unwrap_or(id).to_owned(),
+            };
+        }
+        if let Some(name) = req_name
+            && let Some(m) = def
+                .models
+                .iter()
+                .find(|m| m.display_name == name || m.id == name)
+        {
             return LocalModelChoice {
                 model_id: Some(m.id.to_owned()),
                 display_name: m.display_name.to_owned(),
             };
         }
         LocalModelChoice {
-            model_id: req_id.or(req_name).map(str::to_owned),
-            display_name: req_name.or(req_id).unwrap_or("").to_owned(),
+            model_id: req_name.map(str::to_owned),
+            display_name: req_name.unwrap_or("").to_owned(),
         }
     }
 
@@ -1165,20 +1328,6 @@ impl WorkspaceAgentState {
         }
     }
 
-    pub(crate) fn cached_available_disk_bytes(&self) -> u64 {
-        const TTL: Duration = Duration::from_secs(10);
-        if let Ok(mut guard) = self.disk_probe_cache.lock() {
-            if guard.0.elapsed() >= TTL {
-                *guard = (
-                    Instant::now(),
-                    probe_available_disk_bytes(&self.workspace_root),
-                );
-            }
-            return guard.1;
-        }
-        probe_available_disk_bytes(&self.workspace_root)
-    }
-
     pub(crate) fn cancel_thread_run(&mut self, thread_id: &str, stop_ack_gen: u64) -> bool {
         if let Some(cancel) = self.active_cancels.get(thread_id) {
             cancel.request_stop(stop_ack_gen);
@@ -1320,8 +1469,6 @@ impl WorkspaceAgentState {
         let active_gate_store = self
             .gate_store
             .status_for(&self.active_thread_id, active_saved);
-        let local_models = self.live_local_models();
-        let missing_local_model = self.effective_missing_local_model(&local_models);
         WorkspaceAgentSnapshot {
             save_history_enabled: self.save_history_enabled,
             active_thread_id: self.active_thread_id.clone(),
@@ -1336,11 +1483,9 @@ impl WorkspaceAgentState {
             active_policy_epoch: policy_epoch,
             host_execution_backend: self.execution_guest.backend().display_name.to_owned(),
             paranoid_mode: self.paranoid_mode,
-            missing_local_model,
-            missing_model_guidance: MissingModelRecommendation::tested_default(
-                self.cached_available_disk_bytes(),
-            ),
-            local_models,
+            missing_local_model: self.effective_missing_local_model(),
+            missing_model_guidance: self.cached_missing_model_guidance.clone(),
+            local_models: Arc::clone(&self.cached_local_models),
             active_gate_store,
             storage_load_error: self.gate_store.load_errors().first().cloned(),
             execution_guest: self.execution_guest.status(),
@@ -1363,6 +1508,7 @@ impl WorkspaceAgentState {
         if hard_lock {
             self.execution_guest.destroy_active_session("hard_lock");
             let _ = self.managed_llama.stop();
+            self.clear_cached_running_flags();
         }
         if !cloud_forbidden {
             self.paranoid_mode = false;
@@ -1933,6 +2079,39 @@ fn retention_for(saved: bool) -> GateSessionRetention {
 }
 
 impl DesktopService {
+    /// Recomputes the local-model catalog & free disk guidance strictly off-lock, swaps the
+    /// cached `Arc<[LocalPickerModel]>` atomically if generation still matches, and notifies
+    /// subscribers ONLY when the projection actually changed.
+    pub(crate) fn refresh_local_models_off_lock(&self) -> Vec<ResolvedLocalModel> {
+        let inputs = {
+            let g = self.inner.lock().expect("service lock");
+            capture_local_models_inputs(&g)
+        };
+        let computed = compute_local_models_cache_off_lock(&inputs);
+        let mut g = self.inner.lock().expect("service lock");
+        if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed) {
+            broadcast_workspace_update(&mut g, None);
+        }
+        computed.resolved
+    }
+
+    /// Explicitly refreshes the cached live local-model inventory strictly off-lock (for model
+    /// install/download completion, removal, engine start/stop, or manual refresh).
+    pub fn workspace_refresh_local_models(&self) -> WorkspaceAgentSnapshot {
+        let _ = self.refresh_local_models_off_lock();
+        self.workspace_agent_snapshot()
+    }
+
+    /// Triggers a non-blocking background refresh of the cached local-model inventory on the
+    /// shared Tokio runtime so UI events (such as opening the picker) never stall rendering.
+    pub fn workspace_refresh_local_models_async(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        drop(self.runtime_bridge().spawn(async move {
+            let _ =
+                tokio::task::spawn_blocking(move || refresh_local_models_from_weak(&weak)).await;
+        }));
+    }
+
     pub fn workspace_agent_snapshot(&self) -> WorkspaceAgentSnapshot {
         let g = self.inner.lock().expect("service lock");
         let mut snap = g.workspace_agent.snapshot(g.meta.policy_epoch);
@@ -1948,6 +2127,7 @@ impl DesktopService {
         mode: ChatMode,
         title: Option<String>,
     ) -> WorkspaceAgentSnapshot {
+        let _ = self.refresh_local_models_off_lock();
         let mut g = self.inner.lock().expect("service lock");
         let saved = g.workspace_agent.save_history_enabled && !g.workspace_agent.paranoid_mode;
         let choice = g.workspace_agent.resolve_default_local_model_choice();
@@ -1959,6 +2139,7 @@ impl DesktopService {
             choice,
         );
         let id = g.workspace_agent.insert_and_activate_thread(t, 0);
+        g.workspace_agent.sync_worker_contract_for_active();
         broadcast_workspace_update(&mut g, Some(id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -1972,6 +2153,7 @@ impl DesktopService {
         task_id: &str,
         draft_text: &str,
     ) -> WorkspaceAgentSnapshot {
+        let _ = self.refresh_local_models_off_lock();
         let mut g = self.inner.lock().expect("service lock");
         let saved = g.workspace_agent.save_history_enabled && !g.workspace_agent.paranoid_mode;
         let trimmed_domain = work_domain.trim();
@@ -2025,6 +2207,7 @@ impl DesktopService {
             .take_while(|existing| existing.pinned)
             .count();
         let id = g.workspace_agent.insert_and_activate_thread(t, insert_ix);
+        g.workspace_agent.sync_worker_contract_for_active();
         broadcast_workspace_update(&mut g, Some(id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -2037,6 +2220,7 @@ impl DesktopService {
             let prev = g.workspace_agent.active_thread_id.clone();
             g.workspace_agent.previous_active_thread_id = Some(prev);
             g.workspace_agent.active_thread_id = thread_id.to_owned();
+            g.workspace_agent.sync_worker_contract_for_active();
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -2244,6 +2428,7 @@ impl DesktopService {
         } else if g.workspace_agent.active_thread_id == thread_id {
             g.workspace_agent.active_thread_id = g.workspace_agent.threads[0].id.clone();
         }
+        g.workspace_agent.sync_worker_contract_for_active();
         broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -2315,6 +2500,7 @@ impl DesktopService {
                 SecurityProfile::LocalOnly,
             ));
             let _ = self.handle_lifecycle_event(LifecycleEvent::OfflineEnforced(true));
+            let _ = self.refresh_local_models_off_lock();
             let mut g = self.inner.lock().expect("service lock");
             g.workspace_agent.paranoid_mode = true;
             g.workspace_agent.save_history_enabled = false;
@@ -2346,6 +2532,7 @@ impl DesktopService {
                     "1-Click Paranoid Mode ON: Local only, Strict Offline, zero new disk writes.",
                 );
             }
+            g.workspace_agent.sync_worker_contract_for_active();
             broadcast_workspace_update(&mut g, Some(active_id));
             g.workspace_agent.snapshot(g.meta.policy_epoch)
         } else {
@@ -2446,6 +2633,12 @@ impl DesktopService {
         model_name: &str,
         is_cloud: bool,
     ) -> WorkspaceAgentSnapshot {
+        if route_id == "local"
+            && model_id.is_none_or(|s| s.trim().is_empty())
+            && model_name.trim().is_empty()
+        {
+            let _ = self.refresh_local_models_off_lock();
+        }
         let mut g = self.inner.lock().expect("service lock");
         let profile = wire_to_profile(&g.meta.security_profile);
         let offline = g.meta.offline_session_enforced;
@@ -2490,6 +2683,7 @@ impl DesktopService {
                 t.route_change_prompt = None;
                 t.pending_route_switch = None;
                 t.pending_route_switch_model_id = None;
+                t.last_submission_rejected = None;
                 let tools_on = t.mode == ChatMode::Agent && def.supports_tools;
                 let contract_m = chosen
                     .model_id
@@ -2532,6 +2726,7 @@ impl DesktopService {
                 t.route_change_prompt = None;
                 t.pending_route_switch = None;
                 t.pending_route_switch_model_id = None;
+                t.last_submission_rejected = None;
                 let tools_on = t.mode == ChatMode::Agent && def.supports_tools;
                 let contract_m = chosen
                     .model_id
@@ -2573,6 +2768,9 @@ impl DesktopService {
         model_name: &str,
         reviewed_excerpt: Option<&str>,
     ) -> WorkspaceAgentSnapshot {
+        if route_id == "local" {
+            let _ = self.refresh_local_models_off_lock();
+        }
         let mut g = self.inner.lock().expect("service lock");
         let profile = wire_to_profile(&g.meta.security_profile);
         let offline = g.meta.offline_session_enforced;
@@ -2627,6 +2825,7 @@ impl DesktopService {
             ),
         );
         let id = g.workspace_agent.insert_and_activate_thread(fresh, 0);
+        g.workspace_agent.sync_worker_contract_for_active();
         broadcast_workspace_update(&mut g, Some(id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -2855,45 +3054,34 @@ impl DesktopService {
     }
 
     pub fn workspace_set_missing_local_model(&self, missing: bool) -> WorkspaceAgentSnapshot {
+        let workspace_root = self
+            .inner
+            .lock()
+            .expect("service lock")
+            .workspace_agent
+            .workspace_root
+            .clone();
+        let fresh_disk = probe_available_disk_bytes(&workspace_root);
+        let fresh_guidance = MissingModelRecommendation::tested_default(fresh_disk);
         let mut g = self.inner.lock().expect("service lock");
         g.workspace_agent.missing_local_model_override = Some(missing);
-        let fresh_disk = probe_available_disk_bytes(&g.workspace_agent.workspace_root);
-        if let Ok(mut cache) = g.workspace_agent.disk_probe_cache.lock() {
-            *cache = (Instant::now(), fresh_disk);
-        }
+        g.workspace_agent.cached_missing_model_guidance = fresh_guidance;
+        broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
     pub fn workspace_import_local_model(&self, path: &str) -> WorkspaceAgentSnapshot {
-        let mut g = self.inner.lock().expect("service lock");
         let trimmed = path.trim();
         let candidate = Path::new(trimmed);
-        let valid_weights = if candidate.is_file() {
-            candidate
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-        } else if candidate.is_dir() {
-            fs::read_dir(candidate)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|ent| {
-                    ent.path()
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| {
-                            e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("safetensors")
-                        })
-                })
-        } else {
-            false
-        };
-        if trimmed.is_empty() || !candidate.exists() || !valid_weights {
+        // Validate & canonicalize strictly OFF-LOCK using the exact same single-source
+        // `inspect_imported_model` used by `collect_live_local_models`.
+        let exists = !trimmed.is_empty() && candidate.exists();
+        let insp = exists.then(|| inspect_imported_model(candidate));
+        if !exists || insp.as_ref().is_none_or(|i| !i.installed) {
+            let mut g = self.inner.lock().expect("service lock");
             if let Some(t) = g.workspace_agent.active_thread_mut() {
                 t.run_state = AgentRunState::NeedsReview {
-                    reason: if trimmed.is_empty() || !candidate.exists() {
+                    reason: if !exists {
                         format!(
                             "Could not import local model: path '{}' does not exist on disk.",
                             if trimmed.is_empty() {
@@ -2904,7 +3092,11 @@ impl DesktopService {
                         )
                     } else {
                         format!(
-                            "Could not import '{}': choose a .gguf file or an MLX folder containing model weights.",
+                            concat!(
+                                "Could not import '{}': choose a runnable .gguf weights file ",
+                                "or an MLX folder containing model weights ",
+                                "(projector/LoRA/draft-only files cannot run standalone)."
+                            ),
                             trimmed
                         )
                     },
@@ -2918,44 +3110,56 @@ impl DesktopService {
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Imported Local GGUF".into());
-        let base_key = format!("imported:{label}");
-        let import_key = match g.workspace_agent.imported_local_models.get(&base_key) {
-            Some(existing) if existing != &canon => {
-                let tag = &sha256_hex(canon.to_string_lossy().as_bytes())[..8];
-                format!("imported:{label}#{tag}")
-            }
-            _ => base_key,
-        };
-        let display_label = format!("{label} (Local import)");
-        g.workspace_agent
-            .imported_local_models
-            .insert(import_key.clone(), canon);
-        g.workspace_agent.missing_local_model_override = None;
-        if let Some(t) = g.workspace_agent.active_thread_mut() {
-            let empty_local_lock = t.messages.is_empty()
-                && t.locked_route.as_ref().is_some_and(|l| {
-                    l.route_id == "local" && l.model_id.is_none() && l.model_name.trim().is_empty()
-                });
-            if t.locked_route.is_none() || empty_local_lock {
-                t.selected_route_id = "local".into();
-                t.selected_model_id = Some(import_key.clone());
-                t.selected_model = display_label.clone();
-                if let Some(locked) = t.locked_route.as_mut() {
-                    locked.model_id = Some(import_key);
-                    locked.model_name = display_label;
+
+        {
+            let mut g = self.inner.lock().expect("service lock");
+            let base_key = format!("imported:{label}");
+            let import_key = match g.workspace_agent.imported_local_models.get(&base_key) {
+                Some(existing) if existing != &canon => {
+                    let tag = &sha256_hex(canon.to_string_lossy().as_bytes())[..8];
+                    format!("imported:{label}#{tag}")
                 }
+                _ => base_key,
+            };
+            let (_, display_label) = imported_model_labels(&import_key, &canon);
+            g.workspace_agent
+                .imported_local_models
+                .insert(import_key.clone(), canon);
+            g.workspace_agent.missing_local_model_override = None;
+            g.workspace_agent.local_models_refresh_gen =
+                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+            if let Some(t) = g.workspace_agent.active_thread_mut() {
+                let empty_local_lock = t.messages.is_empty()
+                    && t.locked_route.as_ref().is_some_and(|l| {
+                        l.route_id == "local"
+                            && l.model_id.is_none()
+                            && l.model_name.trim().is_empty()
+                    });
+                if t.locked_route.is_none() || empty_local_lock {
+                    t.selected_route_id = "local".into();
+                    t.selected_model_id = Some(import_key.clone());
+                    t.selected_model = display_label.clone();
+                    if let Some(locked) = t.locked_route.as_mut() {
+                        locked.model_id = Some(import_key);
+                        locked.model_name = display_label;
+                    }
+                }
+                if t.staged_patch.is_none()
+                    && matches!(t.run_state, AgentRunState::NeedsReview { .. })
+                {
+                    t.run_state = AgentRunState::Ready;
+                }
+                t.last_submission_rejected = None;
+                t.log_event(
+                    "model",
+                    format!("Imported local model '{label}' offline (zero network traffic)."),
+                );
             }
-            if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
-                t.run_state = AgentRunState::Ready;
-            }
-            t.last_submission_rejected = None;
-            t.log_event(
-                "model",
-                format!("Imported local model '{label}' offline (zero network traffic)."),
-            );
+            g.workspace_agent.sync_worker_contract_for_active();
+            broadcast_workspace_update(&mut g, None);
         }
-        broadcast_workspace_update(&mut g, None);
-        g.workspace_agent.snapshot(g.meta.policy_epoch)
+        let _ = self.refresh_local_models_off_lock();
+        self.workspace_agent_snapshot()
     }
 
     /// Starts an interactive running state so users/reviewers can exercise Stop (<150ms) and Steer.
@@ -3047,6 +3251,7 @@ impl DesktopService {
                         t.project_grant_id = None;
                         t.mode = ChatMode::Ask;
                     }
+                    t.last_submission_rejected = None;
                     t.run_state = AgentRunState::Ready;
                     t.log_event(
                         "disclosure",
@@ -3080,13 +3285,13 @@ impl DesktopService {
                         t.active_run_generation = t.active_run_generation.saturating_add(1);
                     }
                     t.cloud_inspector = None;
-                    t.run_state = AgentRunState::NeedsReview {
-                        reason: concat!(
-                            "Security policy or folder access changed since cloud disclosure ",
-                            "opened. Nothing was sent — your draft was preserved."
-                        )
-                        .into(),
-                    };
+                    let reason = concat!(
+                        "Security policy or folder access changed since cloud disclosure ",
+                        "opened. Nothing was sent — your draft was preserved."
+                    )
+                    .to_owned();
+                    t.last_submission_rejected = Some(reason.clone());
+                    t.run_state = AgentRunState::NeedsReview { reason };
                 }
                 broadcast_workspace_update(&mut g, Some(active_id));
                 return Ok(g.workspace_agent.snapshot(policy_epoch));
@@ -3156,6 +3361,31 @@ impl DesktopService {
         trimmed: &str,
         cloud_disclosure_approved: bool,
     ) -> Result<TurnSubmissionOutcome, ServiceError> {
+        let is_local_route = {
+            let g = self.inner.lock().expect("service lock");
+            if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Conversation was deleted; late turn rejected.".into(),
+                ));
+            }
+            let t = g
+                .workspace_agent
+                .thread_by_id(thread_id)
+                .ok_or_else(|| ServiceError::NotFound("active thread".into()))?;
+            let eff_route = t
+                .locked_route
+                .as_ref()
+                .map(|l| l.route_id.as_str())
+                .unwrap_or(t.selected_route_id.as_str());
+            eff_route == "local"
+        };
+        // Resolve live local availability strictly OFF-LOCK right before dispatch!
+        let live_local_models = if is_local_route {
+            self.refresh_local_models_off_lock()
+        } else {
+            Vec::new()
+        };
+
         let mut g = self.inner.lock().expect("service lock");
         if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
             return Err(ServiceError::ExecutionBlocked(
@@ -3185,14 +3415,27 @@ impl DesktopService {
                 .workspace_agent
                 .thread_by_id(thread_id)
                 .ok_or_else(|| ServiceError::NotFound("active thread".into()))?;
+            let eff_route = t
+                .locked_route
+                .as_ref()
+                .map(|l| l.route_id.clone())
+                .unwrap_or_else(|| t.selected_route_id.clone());
+            let eff_model_id = t
+                .locked_route
+                .as_ref()
+                .and_then(|l| l.model_id.clone())
+                .or_else(|| t.selected_model_id.clone());
+            let eff_model_name = t
+                .locked_route
+                .as_ref()
+                .map(|l| l.model_name.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| t.selected_model.clone());
             (
                 t.mode,
-                t.selected_route_id.clone(),
-                t.locked_route
-                    .as_ref()
-                    .and_then(|l| l.model_id.clone())
-                    .or_else(|| t.selected_model_id.clone()),
-                t.selected_model.clone(),
+                eff_route,
+                eff_model_id,
+                eff_model_name,
                 t.attachments.iter().any(|a| !a.supported),
                 t.project_grant_id
                     .as_ref()
@@ -3239,6 +3482,7 @@ impl DesktopService {
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
                 t.last_submission_rejected = Some(reason.clone());
             }
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(TurnSubmissionOutcome::Rejected {
                 thread_id: thread_id.to_owned(),
                 reason,
@@ -3260,6 +3504,7 @@ impl DesktopService {
                 );
                 t.updated_at = short_now();
             }
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(TurnSubmissionOutcome::Queued {
                 thread_id: thread_id.to_owned(),
                 snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
@@ -3309,15 +3554,30 @@ impl DesktopService {
         }
 
         // Gate 3: Local missing-model check (never silently falls back to cloud!).
-        let local_models_now = g.workspace_agent.live_local_models();
-        let missing_local_now = g
-            .workspace_agent
-            .effective_missing_local_model(&local_models_now);
+        let missing_local_now = g.workspace_agent.effective_missing_local_model();
         let is_disposable_fixture_preview = mode == ChatMode::Agent
             && g.workspace_agent.fixture_mode
             && grant_opt.as_ref().is_some_and(|gr| gr.disposable_sample)
             && g.workspace_agent.missing_local_model_override != Some(true);
-        if route_id == "local" && missing_local_now && !is_disposable_fixture_preview {
+        let explicitly_selected_installed_external = g.workspace_agent.missing_local_model_override
+            != Some(true)
+            && (model_id.is_some() || !model_name.trim().is_empty())
+            && live_local_models.iter().any(|e| {
+                e.picker.installed
+                    && local_model_matches(
+                        model_id.as_deref(),
+                        &model_name,
+                        model_id.as_deref().unwrap_or(&model_name),
+                        &e.picker.model_id,
+                        &e.picker.manifest_name,
+                        &e.picker.display_name,
+                    )
+            });
+        if route_id == "local"
+            && missing_local_now
+            && !is_disposable_fixture_preview
+            && !explicitly_selected_installed_external
+        {
             let reason = concat!(
                 "No local model is ready yet. Install a curated model in Local Models ",
                 "or import a local GGUF file below — Cloak will never silently switch ",
@@ -3389,22 +3649,26 @@ impl DesktopService {
                 };
                 t.updated_at = short_now();
             }
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(TurnSubmissionOutcome::AwaitingDisclosure {
                 thread_id: thread_id.to_owned(),
                 snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
             });
         }
 
-        // Verify hardened worker launch contract before dispatch.
-        g.workspace_agent.worker_contract = WorkerLaunchContract::for_project_agent(
+        // Verify hardened worker launch contract before dispatch (only update global Details
+        // preview contract when dispatching on `active_thread_id` so Quick Bar never perturbs Chat).
+        let launch_contract = WorkerLaunchContract::for_project_agent(
             &route_id,
             model_id.as_deref().unwrap_or(&model_name),
             mode == ChatMode::Agent && route_def.supports_tools,
         );
-        g.workspace_agent
-            .worker_contract
+        launch_contract
             .verify_hardened()
             .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
+        if thread_id == g.workspace_agent.active_thread_id {
+            g.workspace_agent.worker_contract = launch_contract;
+        }
 
         let pref_audit = resolve_turn_preferences(&g, mode, route_def.is_cloud, exclude_personal);
 
@@ -3430,7 +3694,7 @@ impl DesktopService {
                 workspace_root: &workspace_root,
                 readonly_host_dir: readonly_host_dir.as_deref(),
                 managed_llama: &managed_llama,
-                imported_local_models: &g.workspace_agent.imported_local_models,
+                live_local_models: &live_local_models,
             }) {
                 Ok(p) => p,
                 Err(reason) => {
@@ -3452,11 +3716,16 @@ impl DesktopService {
                     });
                 }
             };
+            let task_model_label = if !model_name.trim().is_empty() {
+                model_name.clone()
+            } else {
+                model_id.clone().unwrap_or_else(|| "local".into())
+            };
             let (run_gen, user_msg, asst_msg_id) = g.workspace_agent.begin_async_turn(
                 thread_id,
                 mode,
                 trimmed,
-                (&route_id, model_id.as_deref(), &model_name),
+                (&route_id, model_id.as_deref(), &task_model_label),
                 pref_audit,
                 upgrade_note,
             )?;
@@ -3481,7 +3750,7 @@ impl DesktopService {
                     run_gen,
                     policy_epoch,
                     route_id,
-                    selected_model: model_name,
+                    selected_model: task_model_label,
                     user_msg,
                     asst_msg_id,
                     original_draft: trimmed.to_owned(),
@@ -3565,7 +3834,7 @@ impl DesktopService {
             &workspace_root,
             readonly_host_dir.as_deref(),
             &managed_llama,
-            &g.workspace_agent.imported_local_models,
+            &live_local_models,
         );
 
         match agent_prepared {
@@ -3629,12 +3898,17 @@ impl DesktopService {
                     s.to_ascii_lowercase().contains("plain")
                         || s.to_ascii_lowercase().contains("concise")
                 });
+                let receipt_model = if model_name.trim().is_empty() {
+                    "Disposable sample fixture".to_owned()
+                } else {
+                    model_name.clone()
+                };
                 let receipt = TurnReceipt {
                     turn_id: format!("turn-{asst_msg_id}"),
                     timestamp: short_now(),
                     route_id: route_id.clone(),
-                    answering_model: model_name.clone(),
-                    requested_model: Some(model_name.clone()),
+                    answering_model: receipt_model.clone(),
+                    requested_model: Some(receipt_model),
                     observed_model: None,
                     served_host: Some("Disposable fixture (no model invoked)".into()),
                     privacy_label: route_def.privacy_label.to_owned(),
@@ -3942,6 +4216,22 @@ impl DesktopService {
             return Err(format!(
                 "Stale run generation for '{thread_id}': expected {expected}, active is {live_gen}."
             ));
+        }
+        let has_live_task = g.workspace_agent.active_cancels.contains_key(thread_id);
+        let is_stoppable_state = g.workspace_agent.thread_by_id(thread_id).is_some_and(|t| {
+            t.run_state.is_active()
+                || matches!(t.run_state, AgentRunState::AwaitingApproval { .. })
+                || t.staged_patch.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.guest_check,
+                        GuestCheckState::Running { .. } | GuestCheckState::AwaitingApproval { .. }
+                    )
+                })
+        });
+        if !has_live_task && !is_stoppable_state {
+            // Thread is already terminal (`Ready`, `NeedsReview`, `ReviewReady`, `Verified`,
+            // `Stopped`): return cleanly without clobbering completed/error/review state!
+            return Ok(g.workspace_agent.snapshot(g.meta.policy_epoch));
         }
         let stopping_async = g
             .workspace_agent
