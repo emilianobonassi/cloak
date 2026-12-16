@@ -322,7 +322,10 @@ impl DesktopService {
         sub
     }
 
-    /// Lock-order-safe subscriber drain: releases `subscriber` lock BEFORE calling `self.snapshot()`.
+    /// Lock-order-safe subscriber drain: releases `subscriber.lock()` on `ResyncNeeded`, then
+    /// acquires `self.inner` -> `build_snapshot_locked` -> `subscriber.lock()` (same lock order
+    /// as `broadcast_event`: zero AB-BA deadlock and zero snapshot-vs-push race). If snapshot
+    /// building fails, `subscriber.overflowed` remains `true` for automatic retry.
     pub fn drain_subscriber(
         &self,
         subscriber: &Arc<Mutex<EventSubscriber>>,
@@ -334,12 +337,14 @@ impl DesktopService {
         match outcome {
             DrainOutcome::Events(events) => Ok(events),
             DrainOutcome::ResyncNeeded { .. } => {
-                let snap = self.snapshot()?;
+                let g = self.inner.lock().expect("service lock");
+                let snap = build_snapshot_locked(&g)?;
                 let seq = snap.cursor_seq;
                 let sgen = snap.service_generation;
                 if let Ok(mut sub) = subscriber.lock() {
-                    sub.note_resync_seq(seq);
+                    sub.apply_snapshot_resync(seq);
                 }
+                drop(g);
                 Ok(vec![ServiceEvent {
                     seq,
                     service_generation: sgen,
@@ -356,28 +361,22 @@ impl DesktopService {
         broadcast_workspace_update(&mut g, thread_id);
     }
 
-    /// Watches a `SingleInstanceLock` directory for sequenced activation spool files and emits
-    /// a wakeup ONLY when a pending signal is detected. Setting the returned flag to `true` stops it.
-    pub fn start_activation_spool_watcher(
+    /// Attaches ONE event-driven, owner-only IPC activation receiver to `lock` (idempotent across
+    /// windows; zero idle polling). Incoming activation signals immediately wake subscribers via
+    /// `Weak<Mutex<ServiceInner>>` without keeping `RuntimeBridge` alive.
+    pub fn attach_instance_lock(
         &self,
         lock: Arc<crate::host_readonly::SingleInstanceLock>,
-    ) -> Arc<std::sync::atomic::AtomicBool> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_bg = Arc::clone(&stop);
-        let svc = self.clone();
-        drop(self.runtime_bridge.spawn(async move {
-            while !stop_bg.load(Ordering::Acquire) {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                if stop_bg.load(Ordering::Acquire) {
-                    break;
-                }
-                if lock.has_pending_activation_signals() {
-                    svc.notify_workspace_updated(None);
-                }
+    ) -> Result<(), crate::host_readonly::HostReadOnlyError> {
+        let inner_weak = Arc::downgrade(&self.inner);
+        let on_signal: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(arc) = inner_weak.upgrade()
+                && let Ok(mut g) = arc.lock()
+            {
+                broadcast_workspace_update(&mut g, None);
             }
-        }));
-        stop
+        });
+        lock.start_ipc_listener(&self.runtime_bridge.handle(), on_signal)
     }
 
     pub fn snapshot(&self) -> Result<ServiceSnapshot, ServiceError> {

@@ -187,7 +187,10 @@ impl RenderOnce for ChatSphereSurface {
                 && t.active_run_generation != restored_gen
                 && live_draft.is_empty()
                 && !t.draft.is_empty()
-                && matches!(t.run_state, AgentRunState::NeedsReview { .. })
+                && matches!(
+                    t.run_state,
+                    AgentRunState::NeedsReview { .. } | AgentRunState::Ready
+                )
             {
                 let restored = t.draft.clone();
                 let gen_now = t.active_run_generation;
@@ -872,7 +875,7 @@ fn render_center_column(
                                 .ghost()
                                 .label("Dismiss")
                                 .on_click(move |_, _, cx| {
-                                    let _ = svc_clr.workspace_cancel_queued_followup();
+                                    let _ = svc_clr.workspace_dismiss_next_queued_followup();
                                     par_clr.update(cx, |_, cx| cx.notify());
                                 }),
                         ),
@@ -1076,7 +1079,7 @@ fn render_running_activity_bar(
                             .ghost()
                             .label("Cancel")
                             .on_click(move |_, _, cx| {
-                                let _ = svc.workspace_cancel_queued_followup();
+                                let _ = svc.workspace_dismiss_next_queued_followup();
                                 par.update(cx, |_, cx| cx.notify());
                             }),
                     ),

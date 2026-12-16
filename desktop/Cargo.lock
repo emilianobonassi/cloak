@@ -1406,6 +1406,7 @@ dependencies = [
  "tokio",
  "uuid",
  "wallet-clear-sign-core",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

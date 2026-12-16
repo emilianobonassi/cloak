@@ -105,13 +105,11 @@ async fn await_one_frame(win_handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool
     if ok.is_err() {
         return false;
     }
-    for _ in 0..80 {
-        if rx.try_recv().is_ok() {
-            return true;
-        }
-        smol::Timer::after(Duration::from_millis(5)).await;
-    }
-    false
+    smol::future::or(async move { rx.recv().await.is_ok() }, async move {
+        smol::Timer::after(Duration::from_millis(400)).await;
+        false
+    })
+    .await
 }
 
 /// Measures pre-draw frame entry (`input_accepted_ms`) AND chains a second `on_next_frame` after
@@ -133,22 +131,17 @@ async fn measure_input_and_post_draw(
         });
         window.refresh();
     });
-    let mut pre_ms = None;
-    let mut post_ms = None;
-    for _ in 0..100 {
-        if pre_ms.is_none()
-            && let Ok(ms) = pre_rx.try_recv()
-        {
-            pre_ms = Some(round2(ms));
-        }
-        if post_ms.is_none()
-            && let Ok(ms) = post_rx.try_recv()
-        {
-            post_ms = Some(round2(ms));
-            break;
-        }
-        smol::Timer::after(Duration::from_millis(5)).await;
-    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let pre_ms = smol::future::or(async { pre_rx.recv().await.ok().map(round2) }, async {
+        smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+        None
+    })
+    .await;
+    let post_ms = smol::future::or(async { post_rx.recv().await.ok().map(round2) }, async {
+        smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+        None
+    })
+    .await;
     (pre_ms, post_ms)
 }
 
@@ -158,7 +151,12 @@ fn main() {
     let fixture_pilot = args.iter().any(|a| a == "--fixture-pilot");
     let explicit_db_dir = flag_value(&args, "--db-dir").map(PathBuf::from);
     let readonly_host_dir = flag_value(&args, "--readonly-host-dir").map(PathBuf::from);
-    let open_url = flag_value(&args, "--open-url");
+    let open_url = flag_value(&args, "--open-url").or_else(|| {
+        args.iter()
+            .skip(1)
+            .find(|a| a.starts_with("cloak://") || a.starts_with("cloak-dev://"))
+            .cloned()
+    });
     let smoke_json_path = flag_value(&args, "--smoke-window-json").map(PathBuf::from);
     let perf_bench_path = flag_value(&args, "--perf-bench-json").map(PathBuf::from);
     let wait_activation_path = flag_value(&args, "--wait-for-activation-json").map(PathBuf::from);
@@ -232,6 +230,9 @@ fn main() {
         && let Err(err) = service.attach_readonly_host_dir(host_dir)
     {
         eprintln!("cloak-desktop: read-only host inspection warning: {err}");
+    }
+    if let Err(err) = service.attach_instance_lock(Arc::clone(&instance_lock)) {
+        eprintln!("cloak-desktop: failed to start owner-only activation IPC listener: {err}");
     }
 
     let first_frame_ms = Arc::new(Mutex::new(None::<f64>));

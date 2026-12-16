@@ -3,16 +3,19 @@
 //!
 //! Honesty & Security Invariants:
 //! - Never silently substitutes a different model/server when an explicit model is requested.
-//! - Carries real `requested_model`, `observed_model`, `served_host`, `UsageKind`, optional
-//!   token counts, and optional billing (`None` when cloud omits cost — never fake `$0.00`).
-//! - Cloud requests pass `SecurityProfile`, `OfflineSession`, Tor, and `PrivacyShield` first.
+//! - Carries real `requested_model`, `observed_model` (ONLY `Some` when actually echoed on the
+//!   wire), `served_host`, `UsageKind`, optional token counts, and optional billing (`None` when
+//!   cloud omits cost — never fake `$0.00` or `"Observed 0 in / 0 out"`).
+//! - Cloud requests pass `SecurityProfile`, `OfflineSession`, per-route Tor policy, and
+//!   `PrivacyShield` BEFORE dispatch; never routes Tor-required calls over clearnet host helpers.
 //! - `ProviderAuthType::None` routes (Antseed `127.0.0.1:8377`) dispatch without an API key and
 //!   never route loopback over Tor.
+//! - Level-triggered `watch` cancellation (`ActiveRunCancel`) eliminates lost wakeups across
+//!   pre-connect, discovery, sidecar startup, streaming, and worker teardown.
 
 use cloak_agent_client::{
     AgentService, AgentServiceConfig, AgentSessionSnapshot, DoorHttpTransport, HostModelTransport,
-    HostResponsesReply, HostResponsesRequest, SourceExcerpt, StagedProposal,
-    locate_agent_worker_binary,
+    SessionPhase, SourceExcerpt, StagedProposal, locate_agent_worker_binary,
 };
 use cloak_core::agent_home::PolicySnapshot;
 use cloak_core::models::scan_installed_models;
@@ -24,50 +27,57 @@ use cloak_core::{
     RedactionMap, SpendLedger, StreamingUnscrubber,
 };
 use cloak_door::{
-    CloudRouteSettings, CompatTransport, DoorServer, DoorState, LocalLoopbackClient,
+    BoxFuture, CloudRouteSettings, CompatTransport, DoorFailure, DoorServer, DoorState,
     LoopbackUpstreamAdapter, ManagedLlamaConfig, ManagedLlamaRuntime, NearRoute, NearSidecarClient,
-    SenderSidecarClient, StreamEvent, SurplusClient, VeniceClient, compat_stream,
+    SenderSidecarClient, StreamEvent, SurplusClient, UpstreamAdapter, VeniceClient, compat_stream,
     discover_loopback_servers, fresh_64_hex_identity, is_loopback_url, locate_llama_server,
     locate_near_sidecar, locate_sender_sidecar,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use super::catalog::route_by_id;
+use super::catalog::{RouteCatalogDef, route_by_id};
 use super::{
     AgentRunState, GuestCheckState, ProjectGrant, StagedFileEdit, StagedFileStatus, StagedPatch,
     TurnReceipt, UsageKind, WorkspaceAgentState, WorkspaceMessage, build_unified_diff,
-    compute_candidate_digest, sha256_hex, short_now,
+    build_workspace_approval_binding, compute_candidate_digest, restore_unsent_draft, sha256_hex,
+    short_now,
 };
 use crate::runtime_bridge::RuntimeBridge;
 use crate::service::{
     ServiceInner, broadcast_workspace_update, build_policy_snapshot, wire_to_profile,
 };
 
-/// Active per-thread cooperative cancellation fence scoped strictly to `(thread_id, run_gen)`.
+/// Level-triggered per-thread cooperative cancellation fence scoped strictly to
+/// `(thread_id, run_gen)`. Uses `tokio::sync::watch` so pre-poll signals are NEVER lost.
 #[derive(Clone)]
 pub(crate) struct ActiveRunCancel {
     pub(crate) run_gen: u64,
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) stop_ack_gen: Arc<AtomicU64>,
-    pub(crate) notify: Arc<Notify>,
+    tx: Arc<watch::Sender<bool>>,
 }
 
 impl ActiveRunCancel {
     pub(crate) fn new(run_gen: u64) -> Self {
+        let (tx, _rx) = watch::channel(false);
         Self {
             run_gen,
             cancelled: Arc::new(AtomicBool::new(false)),
             stop_ack_gen: Arc::new(AtomicU64::new(0)),
-            notify: Arc::new(Notify::new()),
+            tx: Arc::new(tx),
         }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(crate) fn request_stop(&self, stop_ack_gen: u64) {
@@ -75,7 +85,15 @@ impl ActiveRunCancel {
             self.stop_ack_gen.store(stop_ack_gen, Ordering::Release);
         }
         self.cancelled.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        let _ = self.tx.send(true);
+    }
+
+    pub(crate) async fn wait_cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow_and_update() || self.is_cancelled() {
+            return;
+        }
+        let _ = rx.wait_for(|&c| c).await;
     }
 }
 
@@ -158,13 +176,40 @@ pub(crate) fn map_route_to_door(route_id: &str) -> Option<DoorRoute> {
     })
 }
 
+/// Resolves a catalog display name or raw model string to the exact upstream wire model ID
+/// WITHOUT corrupting colon-tagged models like `qwen3:8b`, `claude-sonnet-4.5:zdr`, or `:free`.
 fn wire_model_id(route_id: &str, selected_model: &str) -> String {
-    let raw = route_by_id(route_id)
+    let trimmed = selected_model.trim();
+    if let Some(m) = route_by_id(route_id)
         .models
         .iter()
-        .find(|m| m.display_name == selected_model || m.id == selected_model)
-        .map_or(selected_model, |m| m.id);
-    raw.split_once(':').map_or(raw, |(_, rest)| rest).to_owned()
+        .find(|m| m.display_name == trimmed || m.id == trimmed)
+    {
+        let pfx = format!("{route_id}:");
+        let stripped =
+            m.id.strip_prefix(&pfx)
+                .or_else(|| {
+                    (route_id == "external_local")
+                        .then(|| m.id.strip_prefix("ollama:"))
+                        .flatten()
+                })
+                .unwrap_or(m.id);
+        return stripped.to_owned();
+    }
+    let clean = trimmed
+        .trim_end_matches("(Local import)")
+        .trim_end_matches("(Local)")
+        .trim();
+    let pfx = format!("{route_id}:");
+    clean
+        .strip_prefix(&pfx)
+        .or_else(|| {
+            (route_id == "external_local")
+                .then(|| clean.strip_prefix("ollama:"))
+                .flatten()
+        })
+        .unwrap_or(clean)
+        .to_owned()
 }
 
 fn normalize_model_key(raw: &str) -> String {
@@ -202,17 +247,29 @@ fn load_readonly_config(workspace_root: &Path, readonly_host_dir: Option<&Path>)
     CloakConfig::default()
 }
 
+/// Reads an optional provider API key without ever mutating an external `readonly_host_dir`.
 fn load_provider_api_key_readonly(
     route_id: &str,
     workspace_root: &Path,
     readonly_host_dir: Option<&Path>,
 ) -> Option<String> {
-    for dir in [Some(workspace_root), readonly_host_dir]
-        .into_iter()
-        .flatten()
+    let mut dirs: Vec<&Path> = vec![workspace_root];
+    if let Some(ro) = readonly_host_dir
+        && ro != workspace_root
     {
+        dirs.push(ro);
+    }
+    for dir in dirs {
         let cred_path = dir.join("credentials.enc");
         if !cred_path.is_file() {
+            continue;
+        }
+        // Never trigger legacy `CLKSEC01` keyfile lock/migration writes inside an external RO dir.
+        if dir != workspace_root
+            && fs::read(&cred_path)
+                .ok()
+                .is_some_and(|b| b.starts_with(b"CLKSEC01"))
+        {
             continue;
         }
         let Ok(store) = EncryptedCredentialStore::open(&cred_path, SecretStore::new(dir)) else {
@@ -231,6 +288,28 @@ fn load_provider_api_key_readonly(
     None
 }
 
+/// Evaluates whether a cloud route requires Tor under `0.11.5` `cloak-door` semantics.
+fn route_wants_tor(
+    door_route: DoorRoute,
+    def: &RouteCatalogDef,
+    profile: SecurityProfile,
+    settings: &CloudRouteSettings,
+) -> bool {
+    if def.blocks_tor() || door_route == DoorRoute::Antseed {
+        return false;
+    }
+    if def.requires_tor || profile == SecurityProfile::AnonCloud {
+        return true;
+    }
+    match door_route {
+        DoorRoute::PrimeInference => settings.prime_tor,
+        DoorRoute::Pearl => settings.pearl_tor,
+        DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito => settings.orbio_tor,
+        DoorRoute::Near => settings.near_tor,
+        _ => settings.token_tor,
+    }
+}
+
 type InstalledGguf = (String, String, PathBuf, Option<PathBuf>);
 
 enum LocalEndpointPlan {
@@ -245,6 +324,7 @@ fn resolve_builtin_local_endpoint(
     workspace_root: &Path,
     readonly_host_dir: Option<&Path>,
     managed_llama: &ManagedLlamaRuntime,
+    imported_local_models: &BTreeMap<String, PathBuf>,
 ) -> Result<LocalEndpointPlan, String> {
     let st = managed_llama.status();
     if st.running
@@ -281,7 +361,7 @@ fn resolve_builtin_local_endpoint(
         });
     }
     if locate_llama_server().is_some() {
-        let mut installed = Vec::new();
+        let mut installed: Vec<InstalledGguf> = Vec::new();
         for dir in [Some(workspace_root), readonly_host_dir]
             .into_iter()
             .flatten()
@@ -298,6 +378,16 @@ fn resolve_builtin_local_endpoint(
                         installed.push((m.spec.id, m.spec.display_name, w, m.mmproj_path));
                     }
                 }
+            }
+        }
+        for (label, path) in imported_local_models {
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                installed.push((label.clone(), label.clone(), path.clone(), None));
             }
         }
         if let Some(exact) = installed.iter().find(|(id, name, _, _)| {
@@ -364,6 +454,7 @@ pub(crate) struct AskPrepareInput<'a> {
     pub workspace_root: &'a Path,
     pub readonly_host_dir: Option<&'a Path>,
     pub managed_llama: &'a ManagedLlamaRuntime,
+    pub imported_local_models: &'a BTreeMap<String, PathBuf>,
 }
 
 pub(crate) struct ProtectedCloudPayload {
@@ -372,8 +463,6 @@ pub(crate) struct ProtectedCloudPayload {
     masked_count: usize,
     model_id: String,
     settings: CloudRouteSettings,
-    via_tor: bool,
-    sender_bin: Option<PathBuf>,
 }
 
 pub(crate) enum PreparedAskDispatch {
@@ -433,6 +522,7 @@ pub(crate) fn prepare_ask_dispatch(
             input.workspace_root,
             input.readonly_host_dir,
             input.managed_llama,
+            input.imported_local_models,
         )?;
         let (base_url, auto_start_model, resolved_model) = match plan {
             LocalEndpointPlan::Running {
@@ -469,18 +559,32 @@ pub(crate) fn prepare_ask_dispatch(
         });
     }
 
-    if def.requires_tor && !input.tor_available {
-        return Err(format!(
-            "{} requires Tor, which is currently unavailable. Nothing was sent — your draft was preserved.",
-            def.display_name
-        ));
-    }
     let Some(door_route) = map_route_to_door(input.route_id) else {
         return Err(format!(
             "Cloud route '{}' is not wired in this runtime. Your draft was preserved.",
             def.display_name
         ));
     };
+    let settings = CloudRouteSettings::from_config(&cfg);
+    let wants_tor = route_wants_tor(door_route, def, input.profile, &settings);
+    if wants_tor {
+        // Host-spawned `cloak-sender --unix/--tcp` uses `Network::direct()` (clearnet), never Tor.
+        // Never silently downgrade a Tor-required request to clearnet!
+        let detail = if !input.tor_available {
+            "Tor is currently unavailable"
+        } else {
+            "no Sealed VM Tor transport is attached to this desktop session"
+        };
+        return Err(format!(
+            concat!(
+                "{} requires Tor routing under your current privacy settings, ",
+                "but {}. Start the Sealed VM or disable Tor for {} in Settings ",
+                "— nothing was sent and your draft was preserved."
+            ),
+            def.display_name, detail, def.display_name
+        ));
+    }
+
     let raw_body = serde_json::to_vec(&json!({
         "model": model_id,
         "messages": build_openai_messages(&[], input.history, input.prompt),
@@ -498,28 +602,19 @@ pub(crate) fn prepare_ask_dispatch(
     let protected =
         PrivacyShield::protect_request_json(&raw_body, &mut redaction_map, &shield_policy)
             .map_err(|e| format!("{e} Your draft was preserved."))?;
-    let via_tor =
-        !def.blocks_tor() && (def.requires_tor || input.profile == SecurityProfile::AnonCloud);
-    let sender_bin = locate_sender_sidecar();
-    if via_tor && sender_bin.is_none() {
-        return Err(format!(
-            "{} requires the Tor sender helper (`cloak-sender`), which is not installed here. Your draft was preserved.",
-            def.display_name
-        ));
-    }
     let cloud = ProtectedCloudPayload {
         masked_body: protected.data,
         redaction_map,
         masked_count: protected.masked_count,
         model_id,
-        settings: CloudRouteSettings::from_config(&cfg),
-        via_tor,
-        sender_bin: sender_bin.clone(),
+        settings,
     };
     let require_key = |id: &str, name: &str| {
         load_provider_api_key_readonly(id, input.workspace_root, input.readonly_host_dir)
             .ok_or_else(|| {
-                format!("Add your {name} API key in Cloud & Credits before sending. Your draft was preserved.")
+                format!(
+                    "Add your {name} API key in Cloud & Credits before sending. Your draft was preserved."
+                )
             })
     };
 
@@ -549,7 +644,7 @@ pub(crate) fn prepare_ask_dispatch(
     }
     if door_route == DoorRoute::Venice {
         let api_key = require_key("venice", "Venice")?;
-        let bin = sender_bin.ok_or_else(|| {
+        let bin = locate_sender_sidecar().ok_or_else(|| {
             "Venice requires the `cloak-sender` helper, which is not installed here. Your draft was preserved."
                 .to_owned()
         })?;
@@ -567,18 +662,6 @@ pub(crate) fn prepare_ask_dispatch(
                 def.display_name
             )
         })?;
-        let wants_tor = via_tor
-            || (door_route == DoorRoute::Near && cloud.settings.near_tor)
-            || (door_route == DoorRoute::Phala && cloud.settings.token_tor);
-        if wants_tor {
-            return Err(format!(
-                concat!(
-                    "{} Tor routing requires an active Tor proxy, which is not running in this desktop session. ",
-                    "Disable Tor for {} or start Tor — your draft was preserved."
-                ),
-                def.display_name, def.display_name
-            ));
-        }
         return Ok(if door_route == DoorRoute::Near {
             PreparedAskDispatch::CloudNear {
                 api_key,
@@ -595,7 +678,7 @@ pub(crate) fn prepare_ask_dispatch(
     }
     if door_route == DoorRoute::Surplus {
         let api_key = require_key("surplus", "Surplus")?;
-        let bin = sender_bin.ok_or_else(|| {
+        let bin = locate_sender_sidecar().ok_or_else(|| {
             "Surplus requires the `cloak-sender` helper, which is not installed here. Your draft was preserved."
                 .to_owned()
         })?;
@@ -716,6 +799,14 @@ pub(crate) fn spawn_ask_turn(bridge: &RuntimeBridge, task: AskTurnTask) {
             policy_epoch: task.policy_epoch,
             asst_msg_id: task.asst_msg_id,
         };
+        if task.cancel.is_cancelled() {
+            confirm_run_stopped(
+                &target,
+                &task.cancel,
+                Ok("Active Ask stream stopped cleanly."),
+            );
+            return;
+        }
         let res = execute_ask_async(
             &target,
             &task.data_dir,
@@ -724,7 +815,7 @@ pub(crate) fn spawn_ask_turn(bridge: &RuntimeBridge, task: AskTurnTask) {
             &task.managed_llama,
         )
         .await;
-        if task.cancel.cancelled.load(Ordering::Acquire) {
+        if task.cancel.is_cancelled() {
             confirm_run_stopped(
                 &target,
                 &task.cancel,
@@ -743,18 +834,86 @@ pub(crate) fn spawn_ask_turn(bridge: &RuntimeBridge, task: AskTurnTask) {
     }));
 }
 
+async fn spawn_sender_cancellable(
+    bin: PathBuf,
+    data_dir: PathBuf,
+    cancel: &ActiveRunCancel,
+) -> Result<Arc<SenderSidecarClient>, AskFailure> {
+    if cancel.is_cancelled() {
+        return Err(AskFailure::NotSent("Stopped.".into()));
+    }
+    let mut handle =
+        tokio::task::spawn_blocking(move || SenderSidecarClient::spawn(&bin, &data_dir));
+    tokio::select! {
+        biased;
+        () = cancel.wait_cancelled() => {
+            // Ensure spawned child is dropped/reaped if `spawn_blocking` finishes later.
+            tokio::spawn(async move { let _ = handle.await; });
+            Err(AskFailure::NotSent("Stopped.".into()))
+        }
+        res = &mut handle => match res {
+            Ok(Ok(client)) => Ok(Arc::new(client)),
+            Ok(Err(e)) => Err(AskFailure::NotSent(format!("{} Your draft was preserved.", e.message))),
+            Err(e) => Err(AskFailure::NotSent(format!("Sender helper startup failed ({e}). Your draft was preserved."))),
+        }
+    }
+}
+
+async fn discover_matching_external_loopback(
+    requested_display: &str,
+    wire_model: &str,
+    cancel: &ActiveRunCancel,
+) -> Result<(String, String), String> {
+    let found = tokio::select! {
+        biased;
+        () = cancel.wait_cancelled() => return Err("Stopped.".into()),
+        list = discover_loopback_servers(Duration::from_millis(800)) => list,
+    };
+    if found.is_empty() {
+        return Err(concat!(
+            "No local OpenAI-compatible server found on 127.0.0.1 ",
+            "(Ollama, LM Studio, llama-server, mlx-serve). Your draft was preserved."
+        )
+        .into());
+    }
+    if let Some(pair) = found.iter().find_map(|srv| {
+        srv.models
+            .iter()
+            .find(|m| models_match(requested_display, wire_model, m))
+            .map(|m| (srv.base_url.clone(), m.clone()))
+    }) {
+        return Ok(pair);
+    }
+    let listing = found
+        .iter()
+        .map(|s| format!("{} [{}]", s.base_url, s.models.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(format!(
+        concat!(
+            "No external loopback server serves '{}' (found: {}). ",
+            "Select a served model — your draft was preserved."
+        ),
+        requested_display, listing
+    ))
+}
+
 async fn drain_stream_events(
     target: &StreamTarget,
-    mut rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+    mut rx: mpsc::Receiver<StreamEvent>,
     cancel: &ActiveRunCancel,
     empty_msg: &str,
+    is_local: bool,
 ) -> Result<AskCompletion, AskFailure> {
     let (mut full, mut usage, mut cost, mut host, mut obs_model) =
         (String::new(), None, None, None, None);
     loop {
+        if cancel.is_cancelled() {
+            return Err(AskFailure::NotSent("Stopped.".into()));
+        }
         let ev_opt = tokio::select! {
             biased;
-            () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
+            () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
             ev = rx.recv() => ev,
         };
         let Some(ev) = ev_opt else { break };
@@ -816,10 +975,10 @@ async fn drain_stream_events(
         text: full,
         observed_model: obs_model,
         observed_usage: usage,
-        observed_cost_micros: cost,
+        observed_cost_micros: if is_local { Some(0) } else { cost },
         served_host: host,
         verification_override: None,
-        is_local: false,
+        is_local,
     })
 }
 
@@ -848,7 +1007,7 @@ async fn execute_ask_async(
                 cfg.mmproj_path = mmproj;
                 let st = tokio::select! {
                     biased;
-                    () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
+                    () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
                     r = managed_llama.start(cfg) => r,
                 }
                 .map_err(|e| AskFailure::NotSent(format!("{e} Your draft was preserved.")))?;
@@ -861,34 +1020,10 @@ async fn execute_ask_async(
                 })?
             } else if external_discover {
                 set_thread_activity(target, "Checking 127.0.0.1 local servers...", 1);
-                let found = discover_loopback_servers(Duration::from_millis(800)).await;
-                if found.is_empty() {
-                    return Err(AskFailure::NotSent(concat!(
-                        "No local OpenAI-compatible server found on 127.0.0.1 ",
-                        "(Ollama, LM Studio, llama-server, mlx-serve). Your draft was preserved."
-                    )
-                    .into()));
-                }
-                let matched = found.iter().find_map(|srv| {
-                    srv.models
-                        .iter()
-                        .find(|m| models_match(&requested_display, &model_id, m))
-                        .map(|m| (srv.base_url.clone(), m.clone()))
-                });
-                let Some((url, exact_model)) = matched else {
-                    let listing = found
-                        .iter()
-                        .map(|s| format!("{} [{}]", s.base_url, s.models.join(", ")))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(AskFailure::NotSent(format!(
-                        concat!(
-                            "No external loopback server serves '{}' (found: {}). ",
-                            "Select a served model — your draft was preserved."
-                        ),
-                        requested_display, listing
-                    )));
-                };
+                let (url, exact_model) =
+                    discover_matching_external_loopback(&requested_display, &model_id, cancel)
+                        .await
+                        .map_err(AskFailure::NotSent)?;
                 model_id = exact_model;
                 url
             } else {
@@ -897,68 +1032,42 @@ async fn execute_ask_async(
                 ));
             };
 
-            let client = LocalLoopbackClient::new(&resolved_url)
+            let upstream = LoopbackUpstreamAdapter::new(Some(resolved_url.clone()))
                 .map_err(|e| AskFailure::NotSent(format!("{e} Your draft was preserved.")))?;
             let body = serde_json::to_vec(&json!({
                 "model": model_id,
                 "messages": messages,
                 "stream": true,
+                "stream_options": { "include_usage": true },
             }))
             .map_err(|e| AskFailure::NotSent(e.to_string()))?;
 
             set_thread_activity(target, format!("Streaming from {model_id}..."), 2);
-            let streamed = Arc::new(Mutex::new(String::new()));
-            let (s_cb, t_cb, c_cb) = (
-                Arc::clone(&streamed),
-                target.clone(),
-                Arc::clone(&cancel.cancelled),
-            );
-            let fut = client.stream_chat_completions(&body, move |delta| {
-                if c_cb.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Ok(mut buf) = s_cb.lock() {
-                    buf.push_str(delta);
-                }
-                append_stream_delta(&t_cb, delta);
-            });
-            let outcome = tokio::select! {
+            let rx = tokio::select! {
                 biased;
-                () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
-                r = fut => r,
-            };
-            match outcome {
-                Ok(text) if !text.trim().is_empty() => Ok(AskCompletion {
-                    text,
-                    observed_model: Some(model_id),
-                    observed_usage: None,
-                    observed_cost_micros: Some(0),
-                    served_host: Some(if is_external {
-                        resolved_url
-                    } else {
-                        format!("This device ({resolved_url})")
-                    }),
-                    verification_override: None,
-                    is_local: true,
-                }),
-                Ok(_) => Err(AskFailure::MidStream {
-                    partial: String::new(),
-                    reason: "The local model returned an empty reply.".into(),
-                }),
-                Err(err) => {
-                    let partial = streamed.lock().map(|s| s.clone()).unwrap_or_default();
-                    if partial.is_empty() {
-                        Err(AskFailure::NotSent(format!(
-                            "Local server at {resolved_url} could not answer ({err}). Your draft was preserved."
-                        )))
-                    } else {
-                        Err(AskFailure::MidStream {
-                            partial,
-                            reason: format!("Stream interrupted: {err}"),
-                        })
-                    }
-                }
+                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
+                r = upstream.complete_stream(DoorRoute::Local, body, "", None) => r,
             }
+            .map_err(|e| {
+                AskFailure::NotSent(format!(
+                    "Local server at {resolved_url} could not answer ({}). Your draft was preserved.",
+                    e.message
+                ))
+            })?;
+            let mut done = drain_stream_events(
+                target,
+                rx,
+                cancel,
+                "The local model returned an empty reply.",
+                true,
+            )
+            .await?;
+            done.served_host = Some(if is_external {
+                resolved_url
+            } else {
+                format!("This device ({resolved_url})")
+            });
+            Ok(done)
         }
         PreparedAskDispatch::CloudCompat {
             door_route,
@@ -966,22 +1075,12 @@ async fn execute_ask_async(
             cloud,
         } => {
             log_mask_if_any(target, cloud.masked_count, "cloud send");
-            let transport = if cloud.via_tor {
-                let bin = cloud
-                    .sender_bin
-                    .ok_or_else(|| AskFailure::NotSent("Tor sender helper unavailable.".into()))?;
-                let sender = Arc::new(
-                    SenderSidecarClient::spawn(&bin, data_dir)
-                        .map_err(|e| AskFailure::NotSent(e.message))?,
-                );
-                CompatTransport::via_sender(sender, fresh_64_hex_identity(), true)
-            } else {
-                CompatTransport::direct().map_err(|e| AskFailure::NotSent(e.message))?
-            };
+            let transport =
+                CompatTransport::direct().map_err(|e| AskFailure::NotSent(e.message))?;
             set_thread_activity(target, format!("Streaming from {}...", cloud.model_id), 2);
             let rx = tokio::select! {
                 biased;
-                () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
+                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
                 r = compat_stream(
                     door_route,
                     &cloud.settings,
@@ -997,6 +1096,7 @@ async fn execute_ask_async(
                 rx,
                 cancel,
                 "Cloud provider returned an empty reply.",
+                false,
             )
             .await
         }
@@ -1006,11 +1106,9 @@ async fn execute_ask_async(
             cloud,
         } => {
             log_mask_if_any(target, cloud.masked_count, "Venice send");
-            let sender = Arc::new(
-                SenderSidecarClient::spawn(&sender_bin, data_dir)
-                    .map_err(|e| AskFailure::NotSent(e.message))?,
-            );
-            let client = VeniceClient::new(sender, fresh_64_hex_identity(), cloud.via_tor);
+            let sender =
+                spawn_sender_cancellable(sender_bin, data_dir.to_path_buf(), cancel).await?;
+            let client = VeniceClient::new(sender, fresh_64_hex_identity(), false);
             let unscrubber = Arc::new(Mutex::new(StreamingUnscrubber::new(cloud.redaction_map)));
             let streamed = Arc::new(Mutex::new(String::new()));
             let (s_cb, u_cb, t_cb, c_cb) = (
@@ -1018,6 +1116,11 @@ async fn execute_ask_async(
                 Arc::clone(&unscrubber),
                 target.clone(),
                 Arc::clone(&cancel.cancelled),
+            );
+            set_thread_activity(
+                target,
+                format!("Streaming from Venice ({})...", cloud.model_id),
+                2,
             );
             let fut = client.stream_chat_completions(
                 &api_key,
@@ -1041,7 +1144,7 @@ async fn execute_ask_async(
             );
             let reply = tokio::select! {
                 biased;
-                () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
+                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
                 r = fut => r,
             }
             .map_err(|e| {
@@ -1066,7 +1169,8 @@ async fn execute_ask_async(
             text.push_str(&tail);
             Ok(AskCompletion {
                 text,
-                observed_model: Some(cloud.model_id),
+                // `VeniceClient` rejects mismatched echoed models, but does not expose raw echoed ID.
+                observed_model: None,
                 observed_usage: reply.normalized_usage.or_else(|| {
                     reply.tokens.map(|t| NormalizedTokenUsage {
                         prompt_tokens: Some(t.input),
@@ -1095,7 +1199,7 @@ async fn execute_ask_async(
             let near_client = NearSidecarClient::new(sidecar_path);
             let handle = tokio::select! {
                 biased;
-                () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
+                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
                 r = near_client.ask_stream(
                     &cloud.model_id,
                     &api_key,
@@ -1110,9 +1214,14 @@ async fn execute_ask_async(
             .map_err(|s| {
                 AskFailure::NotSent(format!("{} Your draft was preserved.", s.failure.message))
             })?;
-            let mut done =
-                drain_stream_events(target, handle.rx, cancel, "NEAR returned an empty reply.")
-                    .await?;
+            let mut done = drain_stream_events(
+                target,
+                handle.rx,
+                cancel,
+                "NEAR returned an empty reply.",
+                false,
+            )
+            .await?;
             if let Ok(Ok(meta)) = handle.outcome.await {
                 done.verification_override = Some(meta.proof.summary());
             }
@@ -1138,7 +1247,7 @@ async fn execute_ask_async(
             );
             let res = tokio::select! {
                 biased;
-                () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
+                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
                 r = fut => r,
             }
             .map_err(|s| {
@@ -1172,6 +1281,7 @@ async fn execute_ask_async(
                 observed_model: parsed
                     .get("model")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned),
                 observed_usage: usage,
                 observed_cost_micros: None,
@@ -1186,19 +1296,17 @@ async fn execute_ask_async(
             cloud,
         } => {
             log_mask_if_any(target, cloud.masked_count, "Surplus send");
-            let sender = Arc::new(
-                SenderSidecarClient::spawn(&sender_bin, data_dir)
-                    .map_err(|e| AskFailure::NotSent(e.message))?,
-            );
+            let sender =
+                spawn_sender_cancellable(sender_bin, data_dir.to_path_buf(), cancel).await?;
             set_thread_activity(
                 target,
                 format!("Streaming from Surplus ({})...", cloud.model_id),
                 2,
             );
-            let surplus_client = SurplusClient::new(sender, fresh_64_hex_identity(), cloud.via_tor);
+            let surplus_client = SurplusClient::new(sender, fresh_64_hex_identity(), false);
             let handle = tokio::select! {
                 biased;
-                () = cancel.notify.notified() => return Err(AskFailure::NotSent("Stopped.".into())),
+                () = cancel.wait_cancelled() => return Err(AskFailure::NotSent("Stopped.".into())),
                 r = surplus_client.chat_completions_stream(
                     &cloud.masked_body,
                     Some(&cloud.model_id),
@@ -1223,6 +1331,7 @@ async fn execute_ask_async(
                 handle.rx,
                 cancel,
                 "Surplus returned an empty reply.",
+                false,
             )
             .await
         }
@@ -1237,6 +1346,13 @@ fn log_mask_if_any(target: &StreamTarget, masked_count: usize, label: &str) {
         return;
     };
     let mut g = arc.lock().expect("service lock");
+    if g.meta.policy_epoch != target.policy_epoch
+        || g.workspace_agent
+            .gate_store
+            .is_tombstoned(&target.thread_id)
+    {
+        return;
+    }
     if let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id)
         && t.active_run_generation == target.run_gen
     {
@@ -1377,7 +1493,7 @@ fn commit_ask_result(
         }
         Err(AskFailure::NotSent(reason)) => {
             t.remove_messages_from(user_msg.id);
-            t.draft = original_draft.to_owned();
+            restore_unsent_draft(t, original_draft);
             t.run_state = AgentRunState::NeedsReview {
                 reason: reason.clone(),
             };
@@ -1411,57 +1527,48 @@ struct ObservedAgentMeta {
     observed_model: Option<String>,
 }
 
-/// Wraps `DoorHttpTransport` to capture real observed `/v1/responses` usage & model identity.
-struct ObservedDoorTransport {
-    inner: DoorHttpTransport,
+/// Wraps `LoopbackUpstreamAdapter` inside `DoorServer` so we observe the raw upstream model ID
+/// and real usage BEFORE `ResponsesBridge` synthesizes zeros for omitted usage or echoes the
+/// requested model ID.
+struct ObservingLocalUpstream {
+    inner: LoopbackUpstreamAdapter,
     meta: Mutex<ObservedAgentMeta>,
 }
 
-impl ObservedDoorTransport {
-    fn new(inner: DoorHttpTransport) -> Self {
+impl ObservingLocalUpstream {
+    fn new(inner: LoopbackUpstreamAdapter) -> Self {
         Self {
             inner,
             meta: Mutex::new(ObservedAgentMeta::default()),
         }
     }
 
-    fn record_from_body(&self, body: &str) {
+    fn record_completion_json(&self, raw: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
         let Ok(mut m) = self.meta.lock() else { return };
-        for chunk in body.split("\n\n") {
-            let sse = chunk
-                .lines()
-                .filter_map(|l| l.strip_prefix("data:").map(str::trim))
-                .filter(|s| !s.is_empty() && *s != "[DONE]")
-                .collect::<Vec<_>>()
-                .join("\n");
-            let Ok(v) =
-                serde_json::from_str::<Value>(if sse.is_empty() { chunk.trim() } else { &sse })
-            else {
-                continue;
-            };
-            if let Some(model) = v
-                .pointer("/response/model")
-                .or_else(|| v.get("model"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+        if let Some(model) = v
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            m.observed_model = Some(model.to_owned());
+        }
+        if let Some(u) = v.get("usage").and_then(Value::as_object) {
+            if let Some(inp) = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(Value::as_u64)
             {
-                m.observed_model = Some(model.to_owned());
+                m.input_tokens = Some(m.input_tokens.unwrap_or(0).saturating_add(inp));
             }
-            if let Some(u) = v.pointer("/response/usage").or_else(|| v.get("usage")) {
-                if let Some(inp) = u
-                    .get("input_tokens")
-                    .or_else(|| u.get("prompt_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    m.input_tokens = Some(m.input_tokens.unwrap_or(0).saturating_add(inp));
-                }
-                if let Some(out) = u
-                    .get("output_tokens")
-                    .or_else(|| u.get("completion_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    m.output_tokens = Some(m.output_tokens.unwrap_or(0).saturating_add(out));
-                }
+            if let Some(out) = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(Value::as_u64)
+            {
+                m.output_tokens = Some(m.output_tokens.unwrap_or(0).saturating_add(out));
             }
         }
     }
@@ -1478,25 +1585,33 @@ impl ObservedDoorTransport {
     }
 }
 
-impl HostModelTransport for ObservedDoorTransport {
-    fn responses(
-        &self,
-        req: HostResponsesRequest,
-    ) -> Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<HostResponsesReply, cloak_agent_client::AgentClientError>,
-                > + Send
-                + '_,
-        >,
-    > {
+impl UpstreamAdapter for ObservingLocalUpstream {
+    fn list_models<'a>(&'a self, route: DoorRoute) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
+        self.inner.list_models(route)
+    }
+
+    fn complete<'a>(
+        &'a self,
+        route: DoorRoute,
+        openai_body: Vec<u8>,
+        identity: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
         Box::pin(async move {
-            let reply = self.inner.responses(req).await?;
-            if (200..300).contains(&reply.status) {
-                self.record_from_body(&reply.body);
-            }
-            Ok(reply)
+            let bytes = self.inner.complete(route, openai_body, identity).await?;
+            self.record_completion_json(&bytes);
+            Ok(bytes)
         })
+    }
+
+    fn complete_stream<'a>(
+        &'a self,
+        route: DoorRoute,
+        openai_body: Vec<u8>,
+        identity: &'a str,
+        redaction_map: Option<RedactionMap>,
+    ) -> BoxFuture<'a, Result<mpsc::Receiver<StreamEvent>, DoorFailure>> {
+        self.inner
+            .complete_stream(route, openai_body, identity, redaction_map)
     }
 }
 
@@ -1504,6 +1619,7 @@ pub(crate) struct PreparedAgentDispatch {
     pub(crate) worker_bin: PathBuf,
     pub(crate) upstream_url: Option<String>,
     pub(crate) auto_start_model: Option<InstalledGguf>,
+    pub(crate) external_discover: bool,
     pub(crate) pinned_model: String,
     pub(crate) model_label: String,
 }
@@ -1514,6 +1630,7 @@ pub(crate) fn prepare_agent_dispatch(
     workspace_root: &Path,
     readonly_host_dir: Option<&Path>,
     managed_llama: &ManagedLlamaRuntime,
+    imported_local_models: &BTreeMap<String, PathBuf>,
 ) -> Result<PreparedAgentDispatch, String> {
     if route_id != "local" && route_id != "external_local" {
         return Err(format!(
@@ -1534,21 +1651,15 @@ pub(crate) fn prepare_agent_dispatch(
     let wire_model = wire_model_id(route_id, selected_model);
     if route_id == "external_local" {
         let cfg = load_readonly_config(workspace_root, readonly_host_dir);
-        let Some(url) = cfg
+        let configured = cfg
             .local_server_url
             .or_else(|| std::env::var("CLOAK_LOCAL_SERVER_URL").ok())
-            .filter(|u| is_loopback_url(u))
-        else {
-            return Err(concat!(
-                "Configure a local loopback server URL before running Agent on External Local ",
-                "— your draft was preserved."
-            )
-            .into());
-        };
+            .filter(|u| is_loopback_url(u));
         return Ok(PreparedAgentDispatch {
             worker_bin,
-            upstream_url: Some(url),
+            upstream_url: configured.clone(),
             auto_start_model: None,
+            external_discover: configured.is_none(),
             pinned_model: wire_model,
             model_label: selected_model.to_owned(),
         });
@@ -1559,6 +1670,7 @@ pub(crate) fn prepare_agent_dispatch(
         workspace_root,
         readonly_host_dir,
         managed_llama,
+        imported_local_models,
     )?;
     let (upstream_url, auto_start_model, pinned_model) = match plan {
         LocalEndpointPlan::Running {
@@ -1572,6 +1684,7 @@ pub(crate) fn prepare_agent_dispatch(
         worker_bin,
         upstream_url,
         auto_start_model,
+        external_discover: false,
         pinned_model,
         model_label: selected_model.to_owned(),
     })
@@ -1595,11 +1708,15 @@ pub(crate) struct AgentTurnTask {
 
 enum AgentExecOutcome {
     Completed(Box<AgentSessionSnapshot>, ObservedAgentMeta, String),
-    Stopped(Result<(), String>),
+    Stopped(Result<&'static str, String>),
     Failed(String),
 }
 
 async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> AgentExecOutcome {
+    if task.cancel.is_cancelled() {
+        return AgentExecOutcome::Stopped(Ok("Confined agent turn stopped before launch."));
+    }
+    let mut pinned_model = task.prepared.pinned_model.clone();
     let upstream_url = if let Some(url) = task.prepared.upstream_url.clone() {
         url
     } else if let Some((id, name, weights, mmproj)) = task.prepared.auto_start_model.clone() {
@@ -1608,40 +1725,76 @@ async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> Age
         cfg.mmproj_path = mmproj;
         let st_res = tokio::select! {
             biased;
-            () = task.cancel.notify.notified() => return AgentExecOutcome::Stopped(Ok(())),
+            () = task.cancel.wait_cancelled() => {
+                return AgentExecOutcome::Stopped(Ok("Local model startup stopped cleanly."));
+            }
             r = task.managed_llama.start(cfg) => r,
         };
         let st = match st_res {
             Ok(s) => s,
             Err(e) => return AgentExecOutcome::Failed(format!("{e} Your draft was preserved.")),
         };
+        pinned_model = st.model_name.unwrap_or(name);
         let Some(url) = st.base_url else {
             return AgentExecOutcome::Failed(
                 "Local engine started without a loopback URL. Your draft was preserved.".into(),
             );
         };
         url
+    } else if task.prepared.external_discover {
+        set_thread_activity(target, "Checking 127.0.0.1 local servers...", 1);
+        match discover_matching_external_loopback(
+            &task.prepared.model_label,
+            &pinned_model,
+            &task.cancel,
+        )
+        .await
+        {
+            Ok((url, exact_model)) => {
+                pinned_model = exact_model;
+                url
+            }
+            Err(_) if task.cancel.is_cancelled() => {
+                return AgentExecOutcome::Stopped(Ok("Stopped during local server discovery."));
+            }
+            Err(reason) => return AgentExecOutcome::Failed(reason),
+        }
     } else {
         return AgentExecOutcome::Failed(
             "No local model runtime is available. Your draft was preserved.".into(),
         );
     };
 
-    let upstream = match LoopbackUpstreamAdapter::new(Some(upstream_url.clone())) {
-        Ok(u) => Arc::new(u),
+    if task.cancel.is_cancelled() {
+        return AgentExecOutcome::Stopped(Ok("Confined agent turn stopped before launch."));
+    }
+
+    let loopback = match LoopbackUpstreamAdapter::new(Some(upstream_url.clone())) {
+        Ok(u) => u,
         Err(e) => {
             return AgentExecOutcome::Failed(format!(
                 "Invalid local model endpoint: {e}. Your draft was preserved."
             ));
         }
     };
+    let observing_upstream = Arc::new(ObservingLocalUpstream::new(loopback));
     let door_cfg = CloakConfig {
         default_route: DoorRoute::Local,
         ..CloakConfig::default()
     };
-    let door_state = DoorState::new(door_cfg, SpendLedger::in_memory(), upstream);
+    let door_state = DoorState::new(
+        door_cfg,
+        SpendLedger::in_memory(),
+        Arc::clone(&observing_upstream) as Arc<dyn UpstreamAdapter>,
+    );
     let token = door_state.register_internal_project_agent_token();
-    let door_srv = match DoorServer::bind(door_state, 0).await {
+    let door_srv = match tokio::select! {
+        biased;
+        () = task.cancel.wait_cancelled() => {
+            return AgentExecOutcome::Stopped(Ok("Confined agent turn stopped before bridge bind."));
+        }
+        r = DoorServer::bind(door_state, 0) => r,
+    } {
         Ok(s) => s,
         Err(e) => {
             return AgentExecOutcome::Failed(format!(
@@ -1656,15 +1809,14 @@ async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> Age
             return AgentExecOutcome::Failed(format!("{e} Your draft was preserved."));
         }
     };
-    let observed_transport = Arc::new(ObservedDoorTransport::new(http_transport));
-    let transport: Arc<dyn HostModelTransport> = observed_transport.clone();
+    let transport: Arc<dyn HostModelTransport> = Arc::new(http_transport);
 
     // Dedicated `AgentService` strictly owned by `(thread_id, run_gen)` — zero cross-thread wipe!
     let agent_service = Arc::new(AgentService::new(AgentServiceConfig::default()));
     agent_service.set_worker_binary(task.prepared.worker_bin.clone());
     if let Err(e) = agent_service.choose_project(
         &task.grant.root_path,
-        &task.prepared.pinned_model,
+        &pinned_model,
         &task.prepared.model_label,
     ) {
         door_srv.shutdown().await;
@@ -1720,20 +1872,34 @@ async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> Age
 
     let outcome = tokio::select! {
         biased;
-        () = task.cancel.notify.notified() => {
-            let stop_res = agent_service.stop().await.map(|_| ()).map_err(|e| e.to_string());
+        () = task.cancel.wait_cancelled() => {
+            let stop_res = match agent_service.stop().await {
+                Ok(snap) if snap.phase == SessionPhase::StopUnconfirmed => Err(
+                    snap.last_error
+                        .unwrap_or_else(|| "Agent worker did not confirm stop.".into()),
+                ),
+                Ok(snap) if snap.last_error_code.as_deref() == Some("worker_killed_on_stop") => {
+                    Ok("Confined agent worker did not acknowledge stop in time and was terminated.")
+                }
+                Ok(_) => Ok("Confined agent worker and local CloakDoor bridge stopped cleanly."),
+                Err(e) => Err(e.to_string()),
+            };
             AgentExecOutcome::Stopped(stop_res)
         }
         r = agent_service.start_turn(task.prompt.clone(), transport, policy_fn) => match r {
             Ok(snap) => AgentExecOutcome::Completed(
                 Box::new(snap),
-                observed_transport.take_meta(),
+                observing_upstream.take_meta(),
                 upstream_url,
             ),
             Err(e) => AgentExecOutcome::Failed(format!("Agent turn failed: {e}. Your draft was preserved.")),
         },
     };
     progress_task.abort();
+    // Always close the per-turn worker process cleanly before tearing down CloakDoor.
+    if !matches!(outcome, AgentExecOutcome::Stopped(Err(_))) {
+        let _ = agent_service.clear().await;
+    }
     door_srv.shutdown().await;
     outcome
 }
@@ -1749,16 +1915,10 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
         };
         match execute_agent_inner(&target, &task).await {
             AgentExecOutcome::Stopped(stop_res) => {
-                confirm_run_stopped(
-                    &target,
-                    &task.cancel,
-                    stop_res.map(
-                        |()| "Confined agent worker and local CloakDoor bridge stopped cleanly.",
-                    ),
-                );
+                confirm_run_stopped(&target, &task.cancel, stop_res);
             }
             AgentExecOutcome::Completed(snap, obs, upstream_url) => {
-                if task.cancel.cancelled.load(Ordering::Acquire) {
+                if task.cancel.is_cancelled() {
                     confirm_run_stopped(
                         &target,
                         &task.cancel,
@@ -1769,7 +1929,7 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
                 }
             }
             AgentExecOutcome::Failed(reason) => {
-                if task.cancel.cancelled.load(Ordering::Acquire) {
+                if task.cancel.is_cancelled() {
                     confirm_run_stopped(
                         &target,
                         &task.cancel,
@@ -1782,11 +1942,16 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
                 };
                 let mut g = arc.lock().expect("service lock");
                 remove_cancel_if_matching(&mut g.workspace_agent, &task.thread_id, task.run_gen);
+                if g.workspace_agent.gate_store.is_tombstoned(&task.thread_id)
+                    || g.meta.policy_epoch != task.policy_epoch
+                {
+                    return;
+                }
                 if let Some(t) = g.workspace_agent.thread_mut_by_id(&task.thread_id)
                     && t.active_run_generation == task.run_gen
                 {
                     t.remove_messages_from(task.user_msg.id);
-                    t.draft = task.prompt;
+                    restore_unsent_draft(t, &task.prompt);
                     t.run_state = AgentRunState::NeedsReview {
                         reason: reason.clone(),
                     };
@@ -1805,6 +1970,7 @@ fn proposal_to_staged_patch(
     pref_rev: u64,
     citations: Vec<String>,
     excerpts: &[SourceExcerpt],
+    policy_snap: &PolicySnapshot,
 ) -> StagedPatch {
     let original_text = excerpts
         .iter()
@@ -1818,13 +1984,18 @@ fn proposal_to_staged_patch(
     } else {
         prop.preview_diff.clone()
     };
+    let base_sha256 = prop
+        .base_sha256
+        .strip_prefix("sha256:")
+        .unwrap_or(&prop.base_sha256)
+        .to_owned();
     let edits = vec![StagedFileEdit {
         rel_path: prop.relative_path.clone(),
         summary: format!(
             "{} · +{} / -{} lines",
             prop.file_name, prop.added_lines, prop.removed_lines
         ),
-        base_sha256: prop.base_sha256.clone(),
+        base_sha256,
         proposed_sha256: sha256_hex(proposed_text.as_bytes()),
         original_text,
         proposed_text,
@@ -1833,6 +2004,13 @@ fn proposal_to_staged_patch(
         status: StagedFileStatus::Pending,
     }];
     let candidate_digest = compute_candidate_digest(&edits);
+    let binding = build_workspace_approval_binding(
+        "cloak_project_apply_changes",
+        &grant.root_path.display().to_string(),
+        &candidate_digest,
+        0,
+        policy_snap,
+    );
     StagedPatch {
         patch_id: format!("patch-{}", &Uuid::new_v4().simple().to_string()[..8]),
         grant_id: grant.id.clone(),
@@ -1845,7 +2023,7 @@ fn proposal_to_staged_patch(
         guest_check: GuestCheckState::NotRun,
         undo_records: Vec::new(),
         applied_operation_id: None,
-        approval_binding: Some(prop.approval_binding.clone()),
+        approval_binding: Some(binding),
     }
 }
 
@@ -1866,6 +2044,13 @@ fn commit_agent_success(
     {
         return;
     }
+    let policy_snap = build_policy_snapshot(&g.meta).unwrap_or_else(|_| PolicySnapshot {
+        policy_epoch: g.meta.policy_epoch,
+        posture_hash: String::new(),
+        dimensions: Default::default(),
+        hard_blocked_scopes: Vec::new(),
+        captured_at: chrono::Utc::now(),
+    });
     let Some(t) = g.workspace_agent.thread_mut_by_id(&task.thread_id) else {
         return;
     };
@@ -1902,9 +2087,7 @@ fn commit_agent_success(
         turn_id: format!("turn-{}", target.asst_msg_id),
         route_id: &task.route_id,
         requested_model: &task.prepared.model_label,
-        observed_model: obs
-            .observed_model
-            .or_else(|| Some(task.prepared.pinned_model.clone())),
+        observed_model: obs.observed_model,
         served_host: Some(format!("Cloak Agent worker ({upstream_url})")),
         obs_usage: usage_opt,
         obs_cost: Some(0),
@@ -1926,6 +2109,7 @@ fn commit_agent_success(
             task.pref_rev,
             citations.clone(),
             &snap.source_excerpts,
+            &policy_snap,
         ));
         t.run_state = AgentRunState::ReviewReady;
         t.log_event(
@@ -1954,8 +2138,19 @@ fn set_thread_activity(target: &StreamTarget, activity: impl Into<String>, step:
         return;
     };
     let mut g = arc.lock().expect("service lock");
+    if g.meta.policy_epoch != target.policy_epoch
+        || g.workspace_agent
+            .gate_store
+            .is_tombstoned(&target.thread_id)
+    {
+        return;
+    }
     if let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id)
         && t.active_run_generation == target.run_gen
+        && matches!(
+            t.run_state,
+            AgentRunState::Preparing | AgentRunState::Running { .. }
+        )
     {
         t.run_state = AgentRunState::Running {
             activity: activity.into(),

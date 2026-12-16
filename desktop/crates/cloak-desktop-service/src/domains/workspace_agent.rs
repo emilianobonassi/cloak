@@ -19,7 +19,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use self::catalog::{MissingModelRecommendation, ROUTE_CATALOG, route_by_id};
@@ -740,6 +741,8 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) applied_patch_outcomes: BTreeMap<String, String>,
     pub(crate) active_cancels: BTreeMap<String, ActiveRunCancel>,
     pub(crate) managed_llama: Arc<ManagedLlamaRuntime>,
+    pub(crate) imported_local_models: BTreeMap<String, PathBuf>,
+    pub(crate) disk_probe_cache: Mutex<(Instant, u64)>,
 }
 
 impl WorkspaceAgentState {
@@ -777,6 +780,7 @@ impl WorkspaceAgentState {
             id
         };
 
+        let initial_disk_bytes = probe_available_disk_bytes(&workspace_root);
         Self {
             save_history_enabled: true,
             active_thread_id: active_id,
@@ -799,6 +803,8 @@ impl WorkspaceAgentState {
             applied_patch_outcomes: BTreeMap::new(),
             active_cancels: BTreeMap::new(),
             managed_llama: Arc::new(ManagedLlamaRuntime::new()),
+            imported_local_models: BTreeMap::new(),
+            disk_probe_cache: Mutex::new((Instant::now(), initial_disk_bytes)),
         }
     }
 
@@ -913,6 +919,7 @@ impl WorkspaceAgentState {
         t.pending_mode_upgrade_prompt = upgrade_prompt;
         t.cloud_inspector = None;
         t.pending_cloud_prompt = None;
+        t.draft.clear();
         t.run_state = AgentRunState::Preparing;
         t.push_message(user_msg.clone());
         t.push_message(placeholder);
@@ -920,14 +927,19 @@ impl WorkspaceAgentState {
         Ok((t.active_run_generation, user_msg, asst_msg_id))
     }
 
-    pub(crate) fn fail_pre_dispatch(
+    pub(crate) fn fail_pre_dispatch_with_draft(
         &mut self,
         thread_id: &str,
         reason: impl Into<String>,
         log_kind: Option<&str>,
+        restore_draft: Option<&str>,
     ) {
         let msg = reason.into();
         if let Some(t) = self.thread_mut_by_id(thread_id) {
+            if let Some(draft) = restore_draft {
+                t.draft = draft.to_owned();
+                t.active_run_generation = t.active_run_generation.saturating_add(1);
+            }
             t.run_state = AgentRunState::NeedsReview {
                 reason: msg.clone(),
             };
@@ -936,6 +948,20 @@ impl WorkspaceAgentState {
             }
             t.updated_at = short_now();
         }
+    }
+
+    pub(crate) fn cached_available_disk_bytes(&self) -> u64 {
+        const TTL: Duration = Duration::from_secs(10);
+        if let Ok(mut guard) = self.disk_probe_cache.lock() {
+            if guard.0.elapsed() >= TTL {
+                *guard = (
+                    Instant::now(),
+                    probe_available_disk_bytes(&self.workspace_root),
+                );
+            }
+            return guard.1;
+        }
+        probe_available_disk_bytes(&self.workspace_root)
     }
 
     pub(crate) fn cancel_thread_run(&mut self, thread_id: &str, stop_ack_gen: u64) -> bool {
@@ -1095,7 +1121,7 @@ impl WorkspaceAgentState {
             paranoid_mode: self.paranoid_mode,
             missing_local_model: self.missing_local_model,
             missing_model_guidance: MissingModelRecommendation::tested_default(
-                probe_available_disk_bytes(&self.workspace_root),
+                self.cached_available_disk_bytes(),
             ),
             active_gate_store,
             storage_load_error: self.gate_store.load_errors().first().cloned(),
@@ -1268,6 +1294,18 @@ fn new_empty_thread(
         gate_store_epoch: 1,
         persistence_error: None,
         updated_at: short_now(),
+    }
+}
+
+pub(crate) fn restore_unsent_draft(t: &mut ConversationThread, unsent: &str) {
+    let trimmed = unsent.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if t.draft.trim().is_empty() {
+        t.draft = trimmed.to_owned();
+    } else if !t.draft.contains(trimmed) {
+        t.draft = format!("{trimmed}\n{}", t.draft);
     }
 }
 
@@ -1964,6 +2002,7 @@ impl DesktopService {
         } else if g.workspace_agent.active_thread_id == thread_id {
             g.workspace_agent.active_thread_id = g.workspace_agent.threads[0].id.clone();
         }
+        broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -2061,6 +2100,7 @@ impl DesktopService {
                     "1-Click Paranoid Mode ON: Local only, Strict Offline, zero new disk writes.",
                 );
             }
+            broadcast_workspace_update(&mut g, Some(active_id));
             g.workspace_agent.snapshot(g.meta.policy_epoch)
         } else {
             let _ = self.handle_lifecycle_event(LifecycleEvent::OfflineEnforced(false));
@@ -2072,6 +2112,7 @@ impl DesktopService {
                     "Paranoid Mode OFF (Strict Offline released; Security Profile stays Local only until changed in Settings).",
                 );
             }
+            broadcast_workspace_update(&mut g, None);
             g.workspace_agent.snapshot(g.meta.policy_epoch)
         }
     }
@@ -2130,6 +2171,7 @@ impl DesktopService {
                 .execution_guest
                 .destroy_session_for_thread(&active_id, "switched_to_ask");
         }
+        broadcast_workspace_update(&mut g, Some(active_id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -2190,6 +2232,7 @@ impl DesktopService {
         if let Some(c) = new_contract {
             g.workspace_agent.worker_contract = c;
         }
+        broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -2242,7 +2285,8 @@ impl DesktopService {
                 def.display_name, model_name
             ),
         );
-        let _ = g.workspace_agent.insert_and_activate_thread(fresh, 0);
+        let id = g.workspace_agent.insert_and_activate_thread(fresh, 0);
+        broadcast_workspace_update(&mut g, Some(id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -2465,12 +2509,17 @@ impl DesktopService {
             wa.execution_guest
                 .destroy_session_for_thread(tid, "grant_revoked");
         }
-        wa.snapshot(policy_epoch)
+        broadcast_workspace_update(&mut g, None);
+        g.workspace_agent.snapshot(policy_epoch)
     }
 
     pub fn workspace_set_missing_local_model(&self, missing: bool) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         g.workspace_agent.missing_local_model = missing;
+        let fresh_disk = probe_available_disk_bytes(&g.workspace_agent.workspace_root);
+        if let Ok(mut cache) = g.workspace_agent.disk_probe_cache.lock() {
+            *cache = (Instant::now(), fresh_disk);
+        }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -2478,37 +2527,72 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         let trimmed = path.trim();
         let candidate = Path::new(trimmed);
-        if trimmed.is_empty() || !candidate.exists() {
+        let valid_weights = if candidate.is_file() {
+            candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        } else if candidate.is_dir() {
+            fs::read_dir(candidate)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|ent| {
+                    ent.path()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("safetensors")
+                        })
+                })
+        } else {
+            false
+        };
+        if trimmed.is_empty() || !candidate.exists() || !valid_weights {
             if let Some(t) = g.workspace_agent.active_thread_mut() {
                 t.run_state = AgentRunState::NeedsReview {
-                    reason: format!(
-                        "Could not import local model: path '{}' does not exist on disk.",
-                        if trimmed.is_empty() {
-                            "(empty)"
-                        } else {
+                    reason: if trimmed.is_empty() || !candidate.exists() {
+                        format!(
+                            "Could not import local model: path '{}' does not exist on disk.",
+                            if trimmed.is_empty() {
+                                "(empty)"
+                            } else {
+                                trimmed
+                            }
+                        )
+                    } else {
+                        format!(
+                            "Could not import '{}': choose a .gguf file or an MLX folder containing model weights.",
                             trimmed
-                        }
-                    ),
+                        )
+                    },
                 };
             }
             return g.workspace_agent.snapshot(g.meta.policy_epoch);
         }
-        let label = candidate
+        let canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        let label = canon
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Imported Local GGUF".into());
+        let display_label = format!("{label} (Local import)");
+        g.workspace_agent
+            .imported_local_models
+            .insert(label.clone(), canon);
         g.workspace_agent.missing_local_model = false;
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             if t.locked_route.is_none() {
                 t.selected_route_id = "local".into();
-                t.selected_model = format!("{label} (Local import)");
+                t.selected_model = display_label;
             }
             t.log_event(
                 "model",
                 format!("Imported local model '{label}' offline (zero network traffic)."),
             );
         }
+        broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -2556,6 +2640,18 @@ impl DesktopService {
         popped
     }
 
+    pub fn workspace_dismiss_next_queued_followup(&self) -> WorkspaceAgentSnapshot {
+        let mut g = self.inner.lock().expect("service lock");
+        if let Some(t) = g.workspace_agent.active_thread_mut()
+            && t.pop_queued_followup().is_some()
+        {
+            t.log_event("steer", "Dismissed next queued follow-up.");
+            t.updated_at = short_now();
+        }
+        broadcast_workspace_update(&mut g, None);
+        g.workspace_agent.snapshot(g.meta.policy_epoch)
+    }
+
     pub fn workspace_cancel_queued_followup(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         if let Some(t) = g.workspace_agent.active_thread_mut() {
@@ -2563,6 +2659,7 @@ impl DesktopService {
             t.log_event("steer", "Cancelled queued follow-up before dispatch.");
             t.updated_at = short_now();
         }
+        broadcast_workspace_update(&mut g, None);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -2578,7 +2675,10 @@ impl DesktopService {
             let active_id = g.workspace_agent.active_thread_id.clone();
             if !approve {
                 if let Some(t) = g.workspace_agent.active_thread_mut() {
-                    t.pending_cloud_prompt = None;
+                    if let Some(pending) = t.pending_cloud_prompt.take() {
+                        restore_unsent_draft(t, &pending);
+                        t.active_run_generation = t.active_run_generation.saturating_add(1);
+                    }
                     t.cloud_inspector = None;
                     if exclude_folder {
                         t.project_grant_id = None;
@@ -2590,10 +2690,11 @@ impl DesktopService {
                         if exclude_folder {
                             "Folder excluded from cloud request; switched to Ask without sending folder files."
                         } else {
-                            "Cloud folder disclosure declined. Nothing was sent."
+                            "Cloud folder disclosure declined. Nothing was sent — draft restored."
                         },
                     );
                 }
+                broadcast_workspace_update(&mut g, Some(active_id));
                 return Ok(g.workspace_agent.snapshot(policy_epoch));
             }
             let binding_ok = g.workspace_agent.active_thread().is_some_and(|t| {
@@ -2611,16 +2712,20 @@ impl DesktopService {
             });
             if !binding_ok {
                 if let Some(t) = g.workspace_agent.active_thread_mut() {
-                    t.pending_cloud_prompt = None;
+                    if let Some(pending) = t.pending_cloud_prompt.take() {
+                        restore_unsent_draft(t, &pending);
+                        t.active_run_generation = t.active_run_generation.saturating_add(1);
+                    }
                     t.cloud_inspector = None;
                     t.run_state = AgentRunState::NeedsReview {
                         reason: concat!(
                             "Security policy or folder access changed since cloud disclosure ",
-                            "opened. Nothing was sent — submit again to review."
+                            "opened. Nothing was sent — your draft was preserved."
                         )
                         .into(),
                     };
                 }
+                broadcast_workspace_update(&mut g, Some(active_id));
                 return Ok(g.workspace_agent.snapshot(policy_epoch));
             }
             let prompt = g
@@ -2731,17 +2836,20 @@ impl DesktopService {
         let route_def = route_by_id(&route_id);
         // Gate 1: Reject unsupported attachments BEFORE sending (`PRD §7.1`).
         if has_unsupported_att {
-            g.workspace_agent.fail_pre_dispatch(
+            g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
                 "Remove unsupported attachments before sending. Your draft was preserved.",
                 None,
+                Some(trimmed),
             );
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
         // Gate 2: Re-verify SecurityProfile + Strict Offline BEFORE every dispatch (`PRD §7.3`).
         if !route_def.is_allowed(profile, offline) {
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+                t.draft = trimmed.to_owned();
                 t.route_change_prompt = Some(format!(
                     concat!(
                         "{} is blocked under the current privacy posture. ",
@@ -2751,19 +2859,22 @@ impl DesktopService {
                 ));
                 t.run_state = AgentRunState::Stopped;
             }
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
         // Gate 3: Local missing-model check (never silently falls back to cloud!).
         if route_id == "local" && g.workspace_agent.missing_local_model {
-            g.workspace_agent.fail_pre_dispatch(
+            g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
                 concat!(
                     "No local model is ready yet. Install or import a local model below ",
                     "— Cloak will never silently switch to cloud. Your draft was preserved."
                 ),
                 None,
+                Some(trimmed),
             );
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
@@ -2787,6 +2898,7 @@ impl DesktopService {
                 &policy_snap,
             );
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+                t.draft.clear();
                 t.pending_cloud_prompt = Some(trimmed.to_owned());
                 t.cloud_inspector = Some(CloudRequestPreview {
                     operation_id: op_id,
@@ -2832,6 +2944,7 @@ impl DesktopService {
 
         let pref_audit = resolve_turn_preferences(&g, mode, route_def.is_cloud, exclude_personal);
 
+        let restore_unsent = Some(trimmed);
         // Ask mode: dispatch through real `cloak-door` (zero fake echo or fabricated receipt!).
         if mode == ChatMode::Ask {
             let edit_ask = looks_like_edit_request(trimmed);
@@ -2852,6 +2965,7 @@ impl DesktopService {
                 workspace_root: &workspace_root,
                 readonly_host_dir: readonly_host_dir.as_deref(),
                 managed_llama: &managed_llama,
+                imported_local_models: &g.workspace_agent.imported_local_models,
             }) {
                 Ok(p) => p,
                 Err(reason) => {
@@ -2859,10 +2973,11 @@ impl DesktopService {
                         t.pending_mode_upgrade_prompt = upgrade_note;
                         t.preference_audit = pref_audit;
                     }
-                    g.workspace_agent.fail_pre_dispatch(
+                    g.workspace_agent.fail_pre_dispatch_with_draft(
                         thread_id,
                         reason,
                         Some("runtime_unavailable"),
+                        restore_unsent,
                     );
                     broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
                     return Ok(g.workspace_agent.snapshot(policy_epoch));
@@ -2911,7 +3026,7 @@ impl DesktopService {
 
         // Agent mode: require tool-capable route + active non-revoked folder grant.
         if !route_def.supports_tools {
-            g.workspace_agent.fail_pre_dispatch(
+            g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
                 format!(
                     concat!(
@@ -2921,29 +3036,35 @@ impl DesktopService {
                     route_def.display_name
                 ),
                 None,
+                restore_unsent,
             );
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
         let Some(grant) = grant_opt else {
-            g.workspace_agent.fail_pre_dispatch(
+            g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
                 concat!(
                     "Choose a project folder (or Try a sample in fixture mode) first ",
                     "so Agent has an explicit, scoped folder grant. Your draft was preserved."
                 ),
                 None,
+                restore_unsent,
             );
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         };
         if grant.revoked {
-            g.workspace_agent.fail_pre_dispatch(
+            g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
                 format!(
                     "Access to '{}' was revoked. Grant a folder again before running Agent — your draft was preserved.",
                     grant.name
                 ),
                 None,
+                restore_unsent,
             );
+            broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
@@ -2954,6 +3075,7 @@ impl DesktopService {
             &workspace_root,
             readonly_host_dir.as_deref(),
             &managed_llama,
+            &g.workspace_agent.imported_local_models,
         );
 
         match agent_prepared {
@@ -3034,6 +3156,9 @@ impl DesktopService {
                     .thread_mut_by_id(thread_id)
                     .ok_or_else(|| ServiceError::NotFound("active thread".into()))?;
                 t.active_run_generation = t.active_run_generation.saturating_add(1);
+                t.draft.clear();
+                t.cloud_inspector = None;
+                t.pending_cloud_prompt = None;
                 if t.locked_route.is_none() {
                     t.locked_route = Some(RouteLock {
                         route_id,
@@ -3139,12 +3264,15 @@ impl DesktopService {
             Err(reason) => {
                 if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
                     t.preference_audit = pref_audit;
-                    t.run_state = AgentRunState::NeedsReview {
-                        reason: reason.clone(),
-                    };
-                    t.log_event("runtime_unavailable", reason);
-                    t.updated_at = short_now();
+                    t.cloud_inspector = None;
+                    t.pending_cloud_prompt = None;
                 }
+                g.workspace_agent.fail_pre_dispatch_with_draft(
+                    thread_id,
+                    reason,
+                    Some("runtime_unavailable"),
+                    restore_unsent,
+                );
                 broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
                 Ok(g.workspace_agent.snapshot(policy_epoch))
             }
@@ -3844,6 +3972,7 @@ impl DesktopService {
                 .applied_patch_outcomes
                 .insert(op_id, summary);
         }
+        broadcast_workspace_update(&mut g, Some(active_id));
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
 
@@ -3996,6 +4125,7 @@ impl DesktopService {
             );
             t.updated_at = short_now();
         }
+        broadcast_workspace_update(&mut g, Some(active_id));
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
 
@@ -4014,6 +4144,7 @@ impl DesktopService {
             );
             t.updated_at = short_now();
         }
+        broadcast_workspace_update(&mut g, Some(active_id));
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
