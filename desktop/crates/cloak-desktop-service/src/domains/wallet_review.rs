@@ -1,33 +1,37 @@
 //! Wallet proposal admission, mutation, exact-effect `ApprovalBindingV3` review,
 //! 7-step durable dispatch protocol, hold accounting, and crash reconciliation.
 
+pub mod custody_bridge;
+
 use chrono::{Duration, Utc};
 use cloak_core::approval_contract::{
     APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalStage, ExecutionRevalidationInput,
     verify_approval_binding_for_execution,
 };
+use cloak_core::security_profile::SecurityProfile;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 use wallet_clear_sign_core::{
     AssetAmount, CallerStatusProjection, DecisionKind, DecisionRequest, ExecutionMode, HoldKind,
     InboxProposalRef, OperationSnapshot, OwnerChoice, OwnerReviewProjection, Position,
-    PositionHold, RecoveryAction, RedactionClass, ReviewPlanV1, ReviewSemantics,
-    decision_signing_payload, diff_review_plans, project_for_accessibility, project_for_caller,
-    project_for_inbox, project_for_owner, types::UNCERTAIN_DISPATCH_MESSAGE,
+    PositionHold, RailKind, RecoveryAction, RedactionClass, ReviewPlanV1, ReviewSemantics,
+    TxObservation, TxStatus, U256, decision_signing_payload, diff_review_plans,
+    project_for_accessibility, project_for_caller, project_for_inbox, project_for_owner,
+    types::UNCERTAIN_DISPATCH_MESSAGE,
 };
-#[cfg(any(test, feature = "fixture-pilot"))]
-use wallet_clear_sign_core::{TxObservation, TxStatus, U256};
 
-#[cfg(any(test, feature = "fixture-pilot"))]
-use crate::domains::types::LifecycleEvent;
 use crate::domains::types::{
-    DispatchFaultInjector, HostInterruptionPoint, PresenceEvidence, ServiceError, ServiceEvent,
-    ServiceEventKind,
+    DispatchFaultInjector, HostInterruptionPoint, LifecycleEvent, PresenceEvidence, ServiceError,
+    ServiceEvent, ServiceEventKind,
 };
 #[cfg(any(test, feature = "fixture-pilot"))]
 use crate::fake_worker::WorkerError;
 use crate::ledger::{AttemptRecord, AuthorizeAttemptCommit, IdempotencyLookup, ProposalRecord};
-use crate::service::{DesktopService, ServiceInner, broadcast_event, build_policy_snapshot};
+use crate::service::{
+    DesktopService, ServiceInner, broadcast_event, build_policy_snapshot, wire_to_profile,
+};
+
+use self::custody_bridge::LiveAttemptDispatchResult;
 
 impl DesktopService {
     /// Step 1: Admit and prepare proposal with strict idempotency key checking.
@@ -187,8 +191,23 @@ impl DesktopService {
 
     /// Checks whether a live custody execution worker is attached before authorizing or reserving holds.
     pub fn ensure_custody_ready(&self) -> Result<(), ServiceError> {
-        let g = self.inner.lock().expect("service lock");
-        ensure_custody_ready_locked(&g)
+        self.ensure_custody_ready_for_rail(RailKind::Evm)
+    }
+
+    fn ensure_custody_ready_for_rail(&self, rail: RailKind) -> Result<(), ServiceError> {
+        let is_fixture = {
+            let g = self.inner.lock().expect("service lock");
+            if g.fixture_mode {
+                ensure_fixture_custody_ready_locked(&g)?;
+                true
+            } else {
+                false
+            }
+        };
+        if is_fixture {
+            return Ok(());
+        }
+        self.check_production_custody_ready_for_rail(rail)
     }
 
     /// Steps 2–7: Authoritative owner decision (Decline or simulated Confirm) with CAS,
@@ -351,7 +370,7 @@ impl DesktopService {
             ));
         }
         // Verify custody readiness BEFORE reserving SQLite balance holds or committing authorization.
-        self.ensure_custody_ready()?;
+        self.ensure_custody_ready_for_rail(rec.plan.chain_context.rail_kind)?;
 
         let now = Utc::now();
         let binding = ApprovalBindingV3 {
@@ -433,7 +452,19 @@ impl DesktopService {
                     return Err(ServiceError::PlanDigestMismatch);
                 }
             }
-            ensure_custody_ready_locked(&g)?;
+            if g.fixture_mode {
+                ensure_fixture_custody_ready_locked(&g)?;
+            } else if g.meta.offline_session_enforced
+                || wire_to_profile(&g.meta.security_profile) == SecurityProfile::LocalOnly
+            {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Custody dispatch blocked in Local only or Offline Session.".into(),
+                ));
+            } else if !g.meta.tor_available {
+                return Err(ServiceError::Worker(
+                    "Private Funds Tor circuit is unavailable; refusing clearnet fallback.".into(),
+                ));
+            }
             let still_authorized = presence.is_authorized_for(
                 self.owner_principal_id,
                 &self.device_id,
@@ -503,8 +534,313 @@ impl DesktopService {
         self.execute_attempt_from_authorized(&attempt.attempt_id, faults)
     }
 
-    #[cfg(any(test, feature = "fixture-pilot"))]
     fn execute_attempt_from_authorized(
+        &self,
+        attempt_id: &str,
+        faults: &DispatchFaultInjector,
+    ) -> Result<OwnerReviewProjection, ServiceError> {
+        let is_fixture = self.inner.lock().expect("service lock").fixture_mode;
+        if is_fixture {
+            #[cfg(any(test, feature = "fixture-pilot"))]
+            {
+                return self.execute_attempt_via_fixture_worker(attempt_id, faults);
+            }
+            #[cfg(not(any(test, feature = "fixture-pilot")))]
+            {
+                return Err(ServiceError::FixtureDisabled);
+            }
+        }
+        self.execute_attempt_via_live_custody(attempt_id, faults)
+    }
+
+    fn execute_attempt_via_live_custody(
+        &self,
+        attempt_id: &str,
+        faults: &DispatchFaultInjector,
+    ) -> Result<OwnerReviewProjection, ServiceError> {
+        let (attempt, rec) = {
+            let g = self.inner.lock().expect("service lock");
+            let att = g
+                .ledger
+                .get_attempt(attempt_id)?
+                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+            let rec = g
+                .ledger
+                .get_proposal(&att.proposal_id)?
+                .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+            (att, rec)
+        };
+
+        if faults.host_interrupt == Some(HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord) {
+            return Err(ServiceError::InjectedHostInterruption(
+                HostInterruptionPoint::AfterWorkerPrepBeforeHostRecord,
+            ));
+        }
+
+        {
+            let mut g = self.inner.lock().expect("service lock");
+            let mut att = g
+                .ledger
+                .get_attempt(attempt_id)?
+                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+            att.stage = "prepared_in_custody".into();
+            att.worker_opaque_ref = Some(format!("custody-sidecar-{}", att.attempt_id));
+            att.updated_at = Utc::now().to_rfc3339();
+            g.ledger.upsert_attempt_and_positions(
+                &att,
+                &[],
+                None,
+                "worker_prepared",
+                &format!(
+                    "Prepared live custody dispatch for attempt {}.",
+                    att.attempt_id
+                ),
+            )?;
+        }
+
+        if faults.disconnect_rpc_before_claim {
+            let _ = self.handle_lifecycle_event(LifecycleEvent::RpcCallerDisconnected {
+                proposal_id: attempt.proposal_id.clone(),
+            });
+            return Err(ServiceError::CallerDisconnectedBeforeDispatch);
+        }
+
+        if faults.host_interrupt == Some(HostInterruptionPoint::BeforeDispatchClaimCommit) {
+            return Err(ServiceError::InjectedHostInterruption(
+                HostInterruptionPoint::BeforeDispatchClaimCommit,
+            ));
+        }
+
+        let claimed_att = {
+            let _gate = self.dispatch_invalidation_gate.lock().expect("gate");
+            let mut g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return Err(ServiceError::Locked(
+                    g.meta
+                        .lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "Locked".into()),
+                ));
+            }
+            if g.meta.offline_session_enforced
+                || wire_to_profile(&g.meta.security_profile) == SecurityProfile::LocalOnly
+            {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Custody dispatch blocked in Local only or Offline Session.".into(),
+                ));
+            }
+            let live_rec = g
+                .ledger
+                .get_proposal(&attempt.proposal_id)?
+                .ok_or_else(|| ServiceError::NotFound(attempt.proposal_id.clone()))?;
+            let mut att = g
+                .ledger
+                .get_attempt(attempt_id)?
+                .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+            if live_rec.grant_revoked
+                || att.rpc_caller_disconnected
+                || att.stage == "cancelled_before_dispatch"
+            {
+                return Err(ServiceError::CallerDisconnectedBeforeDispatch);
+            }
+            if att.worker_session_gen != g.meta.service_generation {
+                return Err(ServiceError::StaleRevisionOrGeneration {
+                    expected_rev: live_rec.revision,
+                    got_rev: att.revision,
+                    expected_gen: g.meta.service_generation,
+                    got_gen: att.worker_session_gen,
+                });
+            }
+            if !g.meta.tor_available {
+                return Err(ServiceError::Worker(
+                    "Private Funds Tor route unavailable; dispatch paused without clearnet fallback."
+                        .into(),
+                ));
+            }
+            att.stage = "dispatch_claimed".into();
+            att.updated_at = Utc::now().to_rfc3339();
+            g.ledger.upsert_attempt_and_positions(
+                &att,
+                &[],
+                None,
+                "dispatch_claimed",
+                &format!(
+                    "Claimed live custody dispatch for attempt {}.",
+                    att.attempt_id
+                ),
+            )?;
+            att
+        };
+
+        if faults.host_interrupt == Some(HostInterruptionPoint::AfterDispatchClaimBeforeWorkerSend)
+        {
+            return Err(ServiceError::InjectedHostInterruption(
+                HostInterruptionPoint::AfterDispatchClaimBeforeWorkerSend,
+            ));
+        }
+
+        let dispatch_res = self.dispatch_attempt_to_live_custody(&claimed_att, &rec);
+
+        if faults.disconnect_rpc_after_claim {
+            let _ = self.handle_lifecycle_event(LifecycleEvent::RpcCallerDisconnected {
+                proposal_id: attempt.proposal_id.clone(),
+            });
+        }
+
+        match dispatch_res {
+            LiveAttemptDispatchResult::Observations {
+                observations,
+                chain_instance,
+            } => self.apply_observations_and_reconcile(attempt_id, observations, chain_instance),
+            LiveAttemptDispatchResult::FailedPreBroadcast(reason) => {
+                self.record_attempt_failed_pre_broadcast(attempt_id, &reason)
+            }
+            LiveAttemptDispatchResult::OutcomeUnknown(reason) => {
+                self.record_attempt_outcome_unknown(attempt_id, &reason)
+            }
+            LiveAttemptDispatchResult::TorUnavailable(reason) => {
+                let mut g = self.inner.lock().expect("service lock");
+                let mut att = g
+                    .ledger
+                    .get_attempt(attempt_id)?
+                    .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+                att.stage = "blocked_tor_unavailable".into();
+                att.last_error = Some(reason.clone());
+                att.updated_at = Utc::now().to_rfc3339();
+                g.ledger.upsert_attempt_and_positions(
+                    &att,
+                    &[],
+                    None,
+                    "tor_unavailable",
+                    "Live custody dispatch blocked because Private Funds Tor is unavailable.",
+                )?;
+                Err(ServiceError::Worker(reason))
+            }
+        }
+    }
+
+    fn record_attempt_failed_pre_broadcast(
+        &self,
+        attempt_id: &str,
+        reason: &str,
+    ) -> Result<OwnerReviewProjection, ServiceError> {
+        let mut g = self.inner.lock().expect("service lock");
+        let mut att = g
+            .ledger
+            .get_attempt(attempt_id)?
+            .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+        let mut positions = g.ledger.list_positions()?;
+        let p_hold = format!("hold-principal-{}", att.attempt_id);
+        let f_hold = format!("hold-fee-{}", att.attempt_id);
+        for pos in &mut positions {
+            pos.release_hold(&p_hold);
+            pos.release_hold(&f_hold);
+        }
+        att.stage = "failed".into();
+        att.last_error = Some(reason.to_owned());
+        att.updated_at = Utc::now().to_rfc3339();
+        let ev = g.ledger.upsert_attempt_and_positions(
+            &att,
+            &positions,
+            None,
+            "attempt_failed",
+            &format!(
+                "Custody sidecar failed attempt {} before broadcast.",
+                att.attempt_id
+            ),
+        )?;
+        let a11y = project_for_accessibility(&att.proposal_id, &att.stage);
+        let sgen = g.meta.service_generation;
+        broadcast_event(
+            &mut g,
+            ServiceEvent {
+                seq: ev.sequence,
+                service_generation: sgen,
+                kind: ServiceEventKind::OperationUpdated {
+                    proposal_id: att.proposal_id.clone(),
+                    attempt_id: att.attempt_id.clone(),
+                    stage: att.stage.clone(),
+                    announcement: a11y.text,
+                },
+            },
+        );
+        let rec = g
+            .ledger
+            .get_proposal(&att.proposal_id)?
+            .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+        build_owner_projection_locked(&g, &rec)
+    }
+
+    fn record_attempt_outcome_unknown(
+        &self,
+        attempt_id: &str,
+        reason: &str,
+    ) -> Result<OwnerReviewProjection, ServiceError> {
+        let mut g = self.inner.lock().expect("service lock");
+        let mut att = g
+            .ledger
+            .get_attempt(attempt_id)?
+            .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
+        att.stage = "outcome_unknown".into();
+        att.last_error = Some(reason.to_owned());
+        if att.tx_observations.is_empty() {
+            att.tx_observations = att
+                .expected_tx_refs
+                .iter()
+                .map(|r| TxObservation {
+                    tx_ref: r.clone(),
+                    status: TxStatus::OutcomeUnknown,
+                    status_message: reason.to_owned(),
+                    block_ref: None,
+                    fee_charged: None,
+                    principal_settled: false,
+                    receipt_verified: false,
+                })
+                .collect();
+        }
+        att.updated_at = Utc::now().to_rfc3339();
+        let mut positions = g.ledger.list_positions()?;
+        for pos in &mut positions {
+            for h in &mut pos.holds {
+                if h.operation_id == att.attempt_id {
+                    h.kind = HoldKind::UnknownOutcome;
+                }
+            }
+        }
+        let ev = g.ledger.upsert_attempt_and_positions(
+            &att,
+            &positions,
+            None,
+            "dispatch_outcome_unknown",
+            &format!(
+                "Custody sidecar outcome unknown for {}; holds retained for reconciliation.",
+                att.attempt_id
+            ),
+        )?;
+        let a11y = project_for_accessibility(&att.proposal_id, &att.stage);
+        let sgen = g.meta.service_generation;
+        broadcast_event(
+            &mut g,
+            ServiceEvent {
+                seq: ev.sequence,
+                service_generation: sgen,
+                kind: ServiceEventKind::OperationUpdated {
+                    proposal_id: att.proposal_id.clone(),
+                    attempt_id: att.attempt_id.clone(),
+                    stage: att.stage.clone(),
+                    announcement: a11y.text,
+                },
+            },
+        );
+        let rec = g
+            .ledger
+            .get_proposal(&att.proposal_id)?
+            .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+        build_owner_projection_locked(&g, &rec)
+    }
+
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    fn execute_attempt_via_fixture_worker(
         &self,
         attempt_id: &str,
         faults: &DispatchFaultInjector,
@@ -778,18 +1114,6 @@ impl DesktopService {
         }
     }
 
-    #[cfg(not(any(test, feature = "fixture-pilot")))]
-    fn execute_attempt_from_authorized(
-        &self,
-        _attempt_id: &str,
-        _faults: &DispatchFaultInjector,
-    ) -> Result<OwnerReviewProjection, ServiceError> {
-        Err(ServiceError::ExecutionBlocked(
-            "Production custody sidecar is not attached.".into(),
-        ))
-    }
-
-    #[cfg(any(test, feature = "fixture-pilot"))]
     fn apply_observations_and_reconcile(
         &self,
         attempt_id: &str,
@@ -991,30 +1315,49 @@ impl DesktopService {
     }
 
     /// Explicit user-triggered status check ("Check status") on an attempt (also observes reorgs/forks).
-    #[cfg(any(test, feature = "fixture-pilot"))]
     pub fn check_attempt_status(
         &self,
         attempt_id: &str,
     ) -> Result<OwnerReviewProjection, ServiceError> {
-        let (obs_opt, proposal_id) = {
-            let mut g = self.inner.lock().expect("service lock");
+        let (is_fixture, att, rec) = {
+            let g = self.inner.lock().expect("service lock");
             let att = g
                 .ledger
                 .get_attempt(attempt_id)?
                 .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
-            let inst = g.meta.chain_instance_gen.clone();
-            let obs = match g.worker.as_mut() {
-                Some(worker) => worker
-                    .observe_attempt(attempt_id, &inst)
-                    .map_err(|e| ServiceError::Worker(e.to_string()))?,
-                None => None,
-            };
-            (obs, att.proposal_id)
+            let rec = g
+                .ledger
+                .get_proposal(&att.proposal_id)?
+                .ok_or_else(|| ServiceError::NotFound(att.proposal_id.clone()))?;
+            (g.fixture_mode, att, rec)
         };
-        if let Some((obs, inst)) = obs_opt {
-            self.apply_observations_and_reconcile(attempt_id, obs, Some(inst))
+        if is_fixture {
+            #[cfg(any(test, feature = "fixture-pilot"))]
+            {
+                let obs_opt = {
+                    let mut g = self.inner.lock().expect("service lock");
+                    let inst = g.meta.chain_instance_gen.clone();
+                    match g.worker.as_mut() {
+                        Some(worker) => worker
+                            .observe_attempt(attempt_id, &inst)
+                            .map_err(|e| ServiceError::Worker(e.to_string()))?,
+                        None => None,
+                    }
+                };
+                if let Some((obs, inst)) = obs_opt {
+                    return self.apply_observations_and_reconcile(attempt_id, obs, Some(inst));
+                }
+            }
+            return self.open_owner_review(&att.proposal_id);
+        }
+        if let Some(poll) = self.query_live_attempt_status(&att, &rec.plan)? {
+            self.apply_observations_and_reconcile(
+                attempt_id,
+                poll.observations,
+                poll.chain_instance,
+            )
         } else {
-            self.open_owner_review(&proposal_id)
+            self.open_owner_review(&att.proposal_id)
         }
     }
 
@@ -1035,7 +1378,7 @@ struct ReservedHolds {
     updated_positions: Vec<Position>,
 }
 
-fn ensure_custody_ready_locked(g: &ServiceInner) -> Result<(), ServiceError> {
+fn ensure_fixture_custody_ready_locked(g: &ServiceInner) -> Result<(), ServiceError> {
     #[cfg(any(test, feature = "fixture-pilot"))]
     {
         if g.worker.is_some() {
@@ -1044,7 +1387,7 @@ fn ensure_custody_ready_locked(g: &ServiceInner) -> Result<(), ServiceError> {
     }
     let _ = g;
     Err(ServiceError::ExecutionBlocked(
-        "Production custody sidecar is not attached.".into(),
+        "Fixture custody worker is not attached.".into(),
     ))
 }
 
@@ -1109,7 +1452,6 @@ fn reserve_holds_for_plan(
     })
 }
 
-#[cfg(any(test, feature = "fixture-pilot"))]
 fn apply_settled_deduction(
     positions: &mut [Position],
     hold_id: &str,
@@ -1127,7 +1469,6 @@ fn apply_settled_deduction(
     Ok(())
 }
 
-#[cfg(any(test, feature = "fixture-pilot"))]
 fn restore_reorged_hold(
     positions: &mut [Position],
     hold_id: &str,
@@ -1161,7 +1502,7 @@ fn build_operation_snapshot_locked(
     };
     let recovery_actions = match att.stage.as_str() {
         "confirmed" => vec![RecoveryAction::InspectDetails],
-        "reverted_with_fees" => vec![
+        "reverted_with_fees" | "failed" => vec![
             RecoveryAction::InspectDetails,
             RecoveryAction::DismissFailed,
         ],
@@ -1172,14 +1513,29 @@ fn build_operation_snapshot_locked(
         ],
     };
     let status_summary = match att.stage.as_str() {
-        "confirmed" => "Simulated test transfer confirmed.".into(),
+        "confirmed" => {
+            if g.fixture_mode {
+                "Simulated test transfer confirmed.".into()
+            } else {
+                "Confirmed on chain (custody sidecar receipt verified).".into()
+            }
+        }
         "reverted_with_fees" => "Reverted on chain; network fee was charged.".into(),
+        "failed" => att.last_error.clone().unwrap_or_else(|| {
+            "Custody sidecar rejected or failed before broadcast.".into()
+        }),
         "reorged_missing" => {
             "Previously confirmed receipt disappeared after a reorg. Check status before trying again."
                 .into()
         }
         "outcome_unknown" => UNCERTAIN_DISPATCH_MESSAGE.into(),
-        "submitted" => "Submitted; awaiting confirmation.".into(),
+        "submitted" => {
+            if g.fixture_mode {
+                "Submitted; awaiting confirmation.".into()
+            } else {
+                "Broadcast by custody sidecar; awaiting confirmation.".into()
+            }
+        }
         "prepared_in_custody" | "prepared_not_sent_recovered" => {
             "Prepared in isolated custody worker; not yet broadcast.".into()
         }
