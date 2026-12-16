@@ -6,21 +6,57 @@
 //! fabricated rows.
 
 use super::schema::{
-    ActionBlocker, ActionGraphInput, IsolatedTaskmarketDraft, LivePosture, PearlDurableSpendLedger,
-    WorkItemRow, WorkProposalDrawer, WorkTabId, build_work_rows, check_visa_tempo_collision,
-    evaluate_action_graph,
+    ActionBlocker, ActionGraphInput, ArkhaiSubTab, IsolatedTaskmarketDraft, LiveLoadState,
+    LivePosture, WorkItemRow, WorkProposalDrawer, WorkTabId, arkhai_stage_label, build_work_rows,
+    check_visa_tempo_collision, evaluate_action_graph,
 };
 use crate::state::{AppSession, CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
+use cloak_core::agents::{DetectedCodingTool, LocalToolDetector};
 use cloak_core::antseed_mcp::{AntseedOperationalHealthSnapshot, dispatch_antseed_mcp_tool};
-use cloak_core::app_platform::DomainMcpCallContext;
-use cloak_core::pearl::{PearlResidency, PearlSpendSummary, pearl_active_spend_summary};
-use cloak_core::poidh::{PoidhPinningStatus, poidh_pinning_status};
+use cloak_core::app_platform::{
+    DomainMcpCallContext, MalibuHostJournal, MalibuHostProposal, dispatch_domain_mcp_tool_sync,
+    read_bounded_json, reject_symlink_path,
+};
+use cloak_core::arkhai::registry::fetch_live_listings;
+use cloak_core::arkhai::{
+    AgentDealProposal, AlkahestDeal, ArkhaiGpu, ArkhaiJournal, ArkhaiNetwork, ArkhaiSnapshot,
+    ComputeIntentRequest, ComputeRouteRecommendation, CreateDealRequest,
+    DEFAULT_ARKHAI_REGISTRY_URL, HardwareProbeInput, LiveOrderbookSnapshot, QuoteExtractionResult,
+    build_ephemeral_node_spec, build_shielded_funding_plan, evaluate_arkhai_network_posture,
+    extract_and_scrub_quotes, format_usd_cents, route_compute_intent, verify_arkhai_contract,
+};
+use cloak_core::imd::journal::ImdJournalState;
+use cloak_core::imd::models::{ImdCapabilityMatrix, ImdRoute, ImdWatchEntry};
+use cloak_core::imd::paid_flow::ImdRequestProposal;
+use cloak_core::imd::{CachedImdSnapshot, ImdController, ImdInspectReply, ImdPolicyInput};
+use cloak_core::notebooks::{
+    MarimoHubConfig, NotebookDocument, NotebookService, NotebookTemplateKind, build_template_cells,
+    check_wasm_compatibility, load_hub_config, render_marimo_source,
+};
+use cloak_core::pearl::{
+    PearlMcpDispatchContext, PearlPersistedState, PearlReceiptInput, PearlResidency,
+    PearlSpendSummary, PearlUsageReceipt, ToolApprovalDecision, canonicalize_and_gate_tool_call,
+    clear_pearl_receipts_preserving_spend, evaluate_pearl_readiness, has_stored_pearl_api_key,
+    mutate_pearl_state, pearl_active_spend_summary, pearl_state_path, pearl_utc_day,
+    record_pearl_receipt_durable, validate_custom_base_url,
+};
+use cloak_core::poidh::{
+    PoidhCanonicalId, PoidhContractDescriptor, PoidhFeedFilter, PoidhFeedResult, PoidhLocalDraft,
+    PoidhOpRecord, PoidhPinningStatus, PoidhRpcPolicy, PoidhWalletStatus, evaluate_poidh_egress,
+    fetch_poidh_bounties_feed, poidh_pinning_status, poidh_v3_contract_registry,
+    poidh_wallet_status, validate_proof_url,
+};
+use cloak_core::science::{
+    ScienceController, ScienceIdentityStatus, ScienceOpJournal, ScienceOperation,
+    ScienceRuntimeConfig,
+};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::taskmarket::{
     RichTaskDetail, RichTaskSummary, TaskmarketController, TaskmarketDispatchCtx,
     TaskmarketDispatchError, dispatch_taskmarket_action, task_link_target,
 };
+#[cfg(unix)]
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_platform::chrome::CloakDestination;
@@ -164,6 +200,95 @@ impl TaskmarketFetchOutcome {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct BioTemplatePreview {
+    pub title: String,
+    pub cell_count: usize,
+    pub byte_len: usize,
+    pub wasm_compatible: bool,
+    pub wasm_note: String,
+    pub source_excerpt: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BioLocalReadout {
+    pub notebooks: Vec<NotebookDocument>,
+    pub hub_config: MarimoHubConfig,
+    pub identities: Vec<ScienceIdentityStatus>,
+    pub operations: Vec<ScienceOperation>,
+    pub local_labs_count: usize,
+    pub openlabs_drafts_count: usize,
+    pub cached_research_count: usize,
+    pub runtime_config: ScienceRuntimeConfig,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PearlLocalReadout {
+    pub persisted: PearlPersistedState,
+    pub spend: PearlSpendSummary,
+    pub has_api_key: bool,
+    pub readiness_state: String,
+    pub readiness_summary: String,
+    pub readiness_next_step: String,
+    pub blocker_count: usize,
+    pub detected_tools: Vec<DetectedCodingTool>,
+    pub state_file_exists: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PoidhLocalReadout {
+    pub registry: Vec<PoidhContractDescriptor>,
+    pub pinning: Option<PoidhPinningStatus>,
+    pub wallet: Option<PoidhWalletStatus>,
+    pub ops: Vec<PoidhOpRecord>,
+    pub drafts: Vec<PoidhLocalDraft>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ImdLocalReadout {
+    pub watchlist: Vec<ImdWatchEntry>,
+    pub cached_pages: BTreeMap<String, CachedImdSnapshot>,
+    pub journal: ImdJournalState,
+    pub proposals: Vec<ImdRequestProposal>,
+    pub wallet_seal_present: bool,
+    pub quarantine_count: usize,
+    pub capabilities: ImdCapabilityMatrix,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MalibuLocalReadout {
+    pub api_base: String,
+    pub default_model: String,
+    pub egress_allowed: bool,
+    pub egress_reason: Option<String>,
+    pub plaintext_boundary: String,
+    pub verification_boundary: String,
+    pub app_attest_boundary: String,
+    pub credits_notice: String,
+    pub cli_present: bool,
+    pub launch_agent_present: bool,
+    pub config_present: bool,
+    pub install_manifest_present: bool,
+    pub last_cli_version: Option<String>,
+    pub last_pool_status: Option<String>,
+    pub last_observed_at: Option<String>,
+    pub proposals: Vec<MalibuHostProposal>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ImdCacheFile {
+    #[serde(default)]
+    pages: BTreeMap<String, CachedImdSnapshot>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ImdProposalsFile {
+    #[serde(default)]
+    proposals: Vec<ImdRequestProposal>,
+}
+
 pub struct WorkWorkbenchView {
     pub(crate) workspace: WeakEntity<WorkspaceWindow>,
     pub(crate) workspace_entity_id: EntityId,
@@ -188,12 +313,32 @@ pub struct WorkWorkbenchView {
     pub(crate) proposal_drawer: Option<WorkProposalDrawer>,
     pub(crate) last_isolated_draft: Option<IsolatedTaskmarketDraft>,
     pub(crate) visa_active_tempo_tasks: BTreeSet<String>,
-    pub(crate) pearl_spend: PearlDurableSpendLedger,
-    pub(crate) pearl_residency: PearlResidency,
-    pub(crate) pearl_staged_agents: BTreeSet<String>,
     pub(crate) antseed_nav_by_project: BTreeMap<String, AntseedProjectNav>,
-    pub(crate) bio_ip_xray_clean: bool,
-    pub(crate) imd_cache_offline_ready: bool,
+    pub(crate) arkhai_sub_tab: ArkhaiSubTab,
+    pub(crate) arkhai_snapshot: LiveLoadState<ArkhaiSnapshot>,
+    pub(crate) arkhai_orderbook: LiveLoadState<LiveOrderbookSnapshot>,
+    pub(crate) arkhai_route: Option<ComputeRouteRecommendation>,
+    pub(crate) arkhai_router_vram_gb: u32,
+    pub(crate) arkhai_router_hours: u32,
+    pub(crate) arkhai_router_private_weights: bool,
+    pub(crate) arkhai_router_dedicated_vm: bool,
+    pub(crate) arkhai_extraction: Option<QuoteExtractionResult>,
+    pub(crate) arkhai_sell_gpu: ArkhaiGpu,
+    pub(crate) arkhai_sell_hours: u32,
+    pub(crate) arkhai_sell_bounty_cents: u64,
+    pub(crate) arkhai_confirming_clear_deals: bool,
+    pub(crate) bio_state: LiveLoadState<BioLocalReadout>,
+    pub(crate) bio_template_preview: Option<BioTemplatePreview>,
+    pub(crate) pearl_state: LiveLoadState<PearlLocalReadout>,
+    pub(crate) poidh_state: LiveLoadState<PoidhLocalReadout>,
+    pub(crate) poidh_feed: LiveLoadState<PoidhFeedResult>,
+    pub(crate) poidh_via_tor: bool,
+    pub(crate) poidh_preflight_note: Option<String>,
+    pub(crate) imd_state: LiveLoadState<ImdLocalReadout>,
+    pub(crate) imd_live_inspect: LiveLoadState<ImdInspectReply>,
+    pub(crate) imd_via_tor: bool,
+    pub(crate) imd_draft_note: Option<String>,
+    pub(crate) malibu_state: LiveLoadState<MalibuLocalReadout>,
     pub(crate) taskmarket_via_tor: bool,
     pub(crate) status_notice: Option<String>,
     pub(crate) error_notice: Option<String>,
@@ -576,12 +721,32 @@ impl WorkWorkbenchView {
             proposal_drawer: None,
             last_isolated_draft: None,
             visa_active_tempo_tasks: BTreeSet::new(),
-            pearl_spend: PearlDurableSpendLedger::default(),
-            pearl_residency: PearlResidency::EnterpriseEu,
-            pearl_staged_agents: BTreeSet::new(),
             antseed_nav_by_project: BTreeMap::new(),
-            bio_ip_xray_clean: true,
-            imd_cache_offline_ready: true,
+            arkhai_sub_tab: ArkhaiSubTab::Market,
+            arkhai_snapshot: LiveLoadState::NotLoaded,
+            arkhai_orderbook: LiveLoadState::NotLoaded,
+            arkhai_route: None,
+            arkhai_router_vram_gb: 80,
+            arkhai_router_hours: 4,
+            arkhai_router_private_weights: false,
+            arkhai_router_dedicated_vm: false,
+            arkhai_extraction: None,
+            arkhai_sell_gpu: ArkhaiGpu::H200,
+            arkhai_sell_hours: 4,
+            arkhai_sell_bounty_cents: 4_000,
+            arkhai_confirming_clear_deals: false,
+            bio_state: LiveLoadState::NotLoaded,
+            bio_template_preview: None,
+            pearl_state: LiveLoadState::NotLoaded,
+            poidh_state: LiveLoadState::NotLoaded,
+            poidh_feed: LiveLoadState::NotLoaded,
+            poidh_via_tor: true,
+            poidh_preflight_note: None,
+            imd_state: LiveLoadState::NotLoaded,
+            imd_live_inspect: LiveLoadState::NotLoaded,
+            imd_via_tor: true,
+            imd_draft_note: None,
+            malibu_state: LiveLoadState::NotLoaded,
             taskmarket_via_tor: false,
             status_notice: None,
             error_notice: None,
@@ -642,6 +807,7 @@ impl WorkWorkbenchView {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty() && Path::new(s).exists());
+        #[cfg(unix)]
         let data_unix = self
             .service
             .db_path()
@@ -649,7 +815,29 @@ impl WorkWorkbenchView {
             .map(default_tor_unix_socket_path)
             .filter(|p| p.exists())
             .and_then(|p| p.to_str().map(str::to_owned));
+        #[cfg(not(unix))]
+        let data_unix: Option<String> = None;
         (port, env_unix.or(data_unix))
+    }
+
+    pub(crate) fn live_tor_proxy_uri(&self, tor_available: bool) -> Option<String> {
+        if !tor_available {
+            return None;
+        }
+        let (port, unix) = self.live_managed_tor_endpoint();
+        port.map(|p| format!("socks5h://127.0.0.1:{p}")).or(unix)
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.service.db_path().parent().map(Path::to_path_buf)
+    }
+
+    fn user_home_dir(&self, fallback: &Path) -> PathBuf {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| fallback.to_path_buf())
     }
 
     /// Typed sub-route entry point preserving case-sensitive `item_id`, `submitted_query`,
@@ -694,6 +882,7 @@ impl WorkWorkbenchView {
             self.status_notice = None;
             self.error_notice = None;
             self.pending_detail_retry = None;
+            self.arkhai_confirming_clear_deals = false;
             self.reset_scroll();
         }
         self.proposal_drawer = None;
@@ -821,8 +1010,33 @@ impl WorkWorkbenchView {
         }
         if downgraded || drifted {
             self.invalidate_in_flight();
-            if sess.locked {
-                self.proposal_drawer = None;
+            if downgraded {
+                self.arkhai_orderbook = LiveLoadState::NotLoaded;
+                self.arkhai_confirming_clear_deals = false;
+                self.poidh_feed = LiveLoadState::NotLoaded;
+                self.imd_live_inspect = LiveLoadState::NotLoaded;
+                self.sync_tab_rows(WorkTabId::Poidh);
+                if sess.locked {
+                    self.proposal_drawer = None;
+                    self.bio_template_preview = None;
+                }
+            }
+            if let LiveLoadState::Loaded(snap) = &mut self.arkhai_snapshot {
+                snap.posture = evaluate_arkhai_network_posture(
+                    sess.security_profile,
+                    sess.offline_session_enforced,
+                    sess.tor_available,
+                );
+            }
+            let imd_tor_proxy = self.live_tor_proxy_uri(sess.tor_available);
+            if let LiveLoadState::Loaded(imd) = &mut self.imd_state {
+                let policy = ImdPolicyInput {
+                    security_profile: sess.security_profile,
+                    offline_session_enforced: sess.offline_session_enforced,
+                    via_tor: self.imd_via_tor,
+                    tor_socks_proxy: imd_tor_proxy,
+                };
+                imd.capabilities = policy.to_network_policy().capabilities(None, &[]);
             }
         }
         if let Some(drawer) = self.proposal_drawer.as_mut()
@@ -876,8 +1090,8 @@ impl WorkWorkbenchView {
         self.invalidate_in_flight();
         self.break_ui_mode = mode;
         for &tab in WorkTabId::ALL {
-            let rows = if mode == BreakUiMode::Normal && tab == WorkTabId::Taskmarket {
-                self.live_taskmarket_rows.clone()
+            let rows = if mode == BreakUiMode::Normal {
+                self.live_rows_for_tab(tab)
             } else {
                 build_work_rows(tab, mode)
             };
@@ -953,7 +1167,145 @@ impl WorkWorkbenchView {
         }
     }
 
+    pub(crate) fn live_rows_for_tab(&self, tab: WorkTabId) -> Vec<WorkItemRow> {
+        match tab {
+            WorkTabId::Taskmarket => self.live_taskmarket_rows.clone(),
+            WorkTabId::Arkhai => self.arkhai_snapshot.loaded().map_or_else(Vec::new, |s| {
+                let mut rows: Vec<WorkItemRow> =
+                    s.deals.iter().map(WorkItemRow::from_arkhai_deal).collect();
+                rows.extend(s.proposals.iter().map(WorkItemRow::from_arkhai_proposal));
+                rows
+            }),
+            WorkTabId::Bio => self.bio_state.loaded().map_or_else(Vec::new, |b| {
+                let mut rows: Vec<WorkItemRow> = b
+                    .notebooks
+                    .iter()
+                    .map(WorkItemRow::from_bio_notebook)
+                    .collect();
+                rows.extend(b.operations.iter().map(WorkItemRow::from_bio_science_op));
+                rows
+            }),
+            WorkTabId::Pearl => self.pearl_state.loaded().map_or_else(Vec::new, |p| {
+                p.persisted
+                    .recent_receipts
+                    .iter()
+                    .map(WorkItemRow::from_pearl_receipt)
+                    .collect()
+            }),
+            WorkTabId::Poidh => {
+                let mut rows: Vec<WorkItemRow> =
+                    self.poidh_state.loaded().map_or_else(Vec::new, |p| {
+                        p.ops.iter().map(WorkItemRow::from_poidh_op).collect()
+                    });
+                if let Some(feed) = self.poidh_feed.loaded() {
+                    rows.extend(feed.items.iter().map(WorkItemRow::from_poidh_feed_item));
+                }
+                rows
+            }
+            WorkTabId::Imd => self.imd_state.loaded().map_or_else(Vec::new, |i| {
+                let mut rows: Vec<WorkItemRow> = i
+                    .proposals
+                    .iter()
+                    .map(WorkItemRow::from_imd_proposal)
+                    .collect();
+                rows.extend(
+                    i.cached_pages
+                        .iter()
+                        .map(|(k, v)| WorkItemRow::from_imd_cached(k, v)),
+                );
+                rows
+            }),
+            WorkTabId::Malibu => self.malibu_state.loaded().map_or_else(Vec::new, |m| {
+                m.proposals
+                    .iter()
+                    .map(WorkItemRow::from_malibu_proposal)
+                    .collect()
+            }),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn sync_tab_rows(&mut self, tab: WorkTabId) {
+        if self.break_ui_mode == BreakUiMode::Normal {
+            let rows = self.live_rows_for_tab(tab);
+            self.rows_by_tab.insert(tab, rows);
+        }
+    }
+
+    pub(crate) fn active_tab_empty_copy(&self, has_filter: bool) -> (&'static str, String) {
+        let spec = self.active_tab.spec();
+        if has_filter {
+            return (
+                "No matching records",
+                format!("Try clearing filters ({}).", spec.filter_hint),
+            );
+        }
+        if self.active_tab == WorkTabId::Taskmarket {
+            return (
+                "No live records yet",
+                "No live tasks loaded yet. Search or paste taskmarket.dev/tasks/<id> above, or click Refresh when Cloud is allowed."
+                    .into(),
+            );
+        }
+        let load_note: Option<(bool, Option<&str>)> = match self.active_tab {
+            WorkTabId::Arkhai => Some((
+                self.arkhai_snapshot.loaded().is_some(),
+                self.arkhai_snapshot.error(),
+            )),
+            WorkTabId::Bio => Some((self.bio_state.loaded().is_some(), self.bio_state.error())),
+            WorkTabId::Pearl => Some((
+                self.pearl_state.loaded().is_some(),
+                self.pearl_state.error(),
+            )),
+            WorkTabId::Poidh => Some((
+                self.poidh_state.loaded().is_some(),
+                self.poidh_state.error(),
+            )),
+            WorkTabId::Imd => Some((self.imd_state.loaded().is_some(), self.imd_state.error())),
+            WorkTabId::Malibu => Some((
+                self.malibu_state.loaded().is_some(),
+                self.malibu_state.error(),
+            )),
+            _ => None,
+        };
+        if let Some((loaded, err)) = load_note {
+            if let Some(reason) = err {
+                return ("Local snapshot error", reason.to_owned());
+            }
+            if !loaded {
+                return (
+                    "Snapshot not loaded yet",
+                    format!(
+                        "{} local state has not been inspected yet. Click Load Snapshot or Refresh (zero disk writes).",
+                        spec.label
+                    ),
+                );
+            }
+            return (
+                "No local records",
+                format!(
+                    "{} loaded cleanly with 0 {}.",
+                    spec.label, spec.item_nouns.1
+                ),
+            );
+        }
+        (
+            "No live records yet",
+            format!(
+                "No live {} loaded for this profile yet. Connect when Cloud is allowed or inspect local status in the detail panel.",
+                spec.item_nouns.1
+            ),
+        )
+    }
+
     pub(crate) fn pending_reconcile_count(&self, tab: WorkTabId) -> usize {
+        if self.break_ui_mode == BreakUiMode::Normal && tab == WorkTabId::Arkhai {
+            return self.arkhai_snapshot.loaded().map_or(0, |s| {
+                s.action_graph.in_flight_tx_count
+                    + s.reclaimable_deal_count
+                    + s.pending_proposal_count
+            });
+        }
         self.rows_by_tab
             .get(&tab)
             .map_or(0, |rows| rows.iter().filter(|r| r.needs_reconcile).count())
@@ -969,7 +1321,7 @@ impl WorkWorkbenchView {
             caps: self.service.platform_capabilities(),
             pending_reconcile_count: self.pending_reconcile_count(self.active_tab),
             has_tempo_collision: !self.visa_active_tempo_tasks.is_empty(),
-            pearl_cap_reached: self.pearl_spend.is_cap_reached(),
+            pearl_cap_reached: self.is_pearl_cap_reached(),
             has_open_proposal: self.proposal_drawer.is_some(),
         })
     }
@@ -978,24 +1330,26 @@ impl WorkWorkbenchView {
         !sess.offline_session_enforced && sess.security_profile == SecurityProfile::PrivateCloud
     }
 
-    /// Side-effect-free Pearl spend summary from disk (never creates directories on blank profiles).
-    pub(crate) fn read_only_pearl_spend(&self) -> Option<PearlSpendSummary> {
-        let db = self.service.db_path();
-        let data_dir = db.parent()?;
-        data_dir
-            .join("pearl")
-            .exists()
-            .then(|| pearl_active_spend_summary(data_dir, chrono::Utc::now()))
+    /// Strictly side-effect-free Pearl spend summary & cap from `pearl_state.json`
+    /// (zero disk writes or quarantine mutations on blank or corrupt profiles).
+    pub(crate) fn read_only_pearl_spend(&self) -> Option<(PearlSpendSummary, u64)> {
+        if let Some(ro) = self.pearl_state.loaded() {
+            return Some((
+                ro.spend.clone(),
+                ro.persisted.profile.daily_spend_cap_micro_usd,
+            ));
+        }
+        let data_dir = self.data_dir()?;
+        let path = pearl_state_path(&data_dir);
+        let parsed = read_bounded_json::<PearlPersistedState>(&path, 4 * 1024 * 1024).ok()??;
+        let now = chrono::Utc::now();
+        let summary = pearl_active_spend_summary(&data_dir, now);
+        Some((summary, parsed.profile.daily_spend_cap_micro_usd))
     }
 
-    /// Side-effect-free POIDH IPFS pinning status from disk (never creates directories on blank profiles).
-    pub(crate) fn read_only_poidh_pinning(&self) -> Option<PoidhPinningStatus> {
-        let db = self.service.db_path();
-        let data_dir = db.parent()?;
-        data_dir
-            .join("poidh")
-            .exists()
-            .then(|| poidh_pinning_status(data_dir))
+    pub(crate) fn is_pearl_cap_reached(&self) -> bool {
+        self.read_only_pearl_spend()
+            .is_some_and(|(s, cap)| cap > 0 && s.effective_today_micro_usd >= cap)
     }
 
     pub(crate) fn proposal_block_reason(
@@ -1015,7 +1369,16 @@ impl WorkWorkbenchView {
         if !drawer.ack_checked {
             return Some("Check the required risk acknowledgment first.".into());
         }
-        if drawer.tab.spec().requires_private_cloud_online && !self.is_network_allowed(sess) {
+        let is_arkhai_local_sim = drawer.tab == WorkTabId::Arkhai
+            && (drawer.operation_id == "arkhai.approve_agent_proposal.v3"
+                || drawer
+                    .clear_sign_lines
+                    .iter()
+                    .any(|(k, v)| k == "Mode" && v == "Local Simulation"));
+        if drawer.tab.spec().requires_private_cloud_online
+            && !is_arkhai_local_sim
+            && !self.is_network_allowed(sess)
+        {
             return Some(
                 "Network execution blocked by global privacy profile. Switch to Cloud allowed in Settings."
                     .into(),
@@ -1027,7 +1390,7 @@ impl WorkWorkbenchView {
                     .into(),
             );
         }
-        if drawer.tab == WorkTabId::Pearl && self.pearl_spend.is_cap_reached() {
+        if drawer.tab == WorkTabId::Pearl && self.is_pearl_cap_reached() {
             return Some("Pearl durable UTC spend cap reached.".into());
         }
         if drawer.tab == WorkTabId::Taskmarket
@@ -1446,6 +1809,15 @@ impl WorkWorkbenchView {
             self.run_taskmarket_fetch(TaskmarketFetchOp::RefreshAll { query }, cx);
             return;
         }
+        match self.active_tab {
+            WorkTabId::Arkhai => return self.load_arkhai_snapshot(cx),
+            WorkTabId::Bio => return self.load_bio_state(cx),
+            WorkTabId::Pearl => return self.load_pearl_state(cx),
+            WorkTabId::Poidh => return self.load_poidh_state(cx),
+            WorkTabId::Imd => return self.load_imd_state(cx),
+            WorkTabId::Malibu => return self.load_malibu_state(cx),
+            _ => {}
+        }
         let spec = self.active_tab.spec();
         let Some(snap) = self.snapshot_or_fail(cx) else {
             return;
@@ -1630,6 +2002,15 @@ impl WorkWorkbenchView {
             }
             return;
         }
+        if matches!(
+            op_id.as_str(),
+            "arkhai.erc7730_lock.v3"
+                | "arkhai.erc7730_reclaim.v3"
+                | "arkhai.approve_agent_proposal.v3"
+        ) {
+            self.execute_arkhai_approved_drawer(&drawer_snapshot, cx);
+            return;
+        }
         if let Some(drawer) = self.proposal_drawer.as_mut() {
             drawer.outcome_status = Some(format!(
                 "Preview staged with verified ApprovalBindingV3 JCS SHA-256 (epoch {}, gen {}).",
@@ -1651,6 +2032,65 @@ impl WorkWorkbenchView {
                 cx,
             );
         }
+        if self.active_tab == WorkTabId::Arkhai && self.break_ui_mode == BreakUiMode::Normal {
+            match &self.arkhai_snapshot {
+                LiveLoadState::NotLoaded => {
+                    self.status_notice = Some(
+                        "Arkhai SCM snapshot is not loaded yet — click Load Snapshot first to inspect pending escrows and agent proposals."
+                            .into(),
+                    );
+                    self.error_notice = None;
+                    cx.notify();
+                }
+                LiveLoadState::Error { reason } => {
+                    let msg = format!("Arkhai SCM snapshot error: {reason}");
+                    self.fail(msg, cx);
+                }
+                LiveLoadState::Loaded(s) => {
+                    let g = &s.action_graph;
+                    let total = g.in_flight_tx_count
+                        + s.reclaimable_deal_count
+                        + s.pending_proposal_count
+                        + g.expired_demand_count;
+                    self.status_notice = Some(if total == 0 {
+                        format!(
+                            "Arkhai SCM loaded ({} deals tracked): 0 in-flight, 0 reclaimable, 0 pending proposals.",
+                            s.deals.len()
+                        )
+                    } else {
+                        format!(
+                            "Arkhai SCM: {} in-flight tx, {} reclaimable, {} pending proposals, {} expired demands.",
+                            g.in_flight_tx_count,
+                            s.reclaimable_deal_count,
+                            s.pending_proposal_count,
+                            g.expired_demand_count
+                        )
+                    });
+                    self.error_notice = None;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.break_ui_mode == BreakUiMode::Normal {
+            let not_loaded = match self.active_tab {
+                WorkTabId::Bio => matches!(self.bio_state, LiveLoadState::NotLoaded),
+                WorkTabId::Pearl => matches!(self.pearl_state, LiveLoadState::NotLoaded),
+                WorkTabId::Poidh => matches!(self.poidh_state, LiveLoadState::NotLoaded),
+                WorkTabId::Imd => matches!(self.imd_state, LiveLoadState::NotLoaded),
+                WorkTabId::Malibu => matches!(self.malibu_state, LiveLoadState::NotLoaded),
+                _ => false,
+            };
+            if not_loaded {
+                self.status_notice = Some(format!(
+                    "{} local state is not loaded yet — click Load Snapshot first.",
+                    self.active_tab.spec().label
+                ));
+                self.error_notice = None;
+                cx.notify();
+                return;
+            }
+        }
         let online = !snap.offline_session_enforced
             && snap.security_profile == SecurityProfile::PrivateCloud;
         if self.active_tab.spec().requires_private_cloud_online && !online {
@@ -1668,7 +2108,7 @@ impl WorkWorkbenchView {
             )
         } else {
             format!(
-                "{} awaiting reconciliation in {} (preview dataset).",
+                "{} awaiting reconciliation in {}.",
                 human_plural(pending, "operation", "operations"),
                 self.active_tab.spec().label
             )
@@ -1745,16 +2185,1454 @@ impl WorkWorkbenchView {
             "confidence": 0.98
         });
         let res = cloak_core::validate_json_against_schema(&sample, &schema);
-        self.status_notice = Some(if res.valid {
+        let gate =
+            canonicalize_and_gate_tool_call("read_notes", &sample.to_string(), Some(&schema));
+        let gate_ok = matches!(gate.decision, ToolApprovalDecision::AutoAllowedReadOnly);
+        let residency_label = self
+            .pearl_state
+            .loaded()
+            .map_or(PearlResidency::Global.label(), |p| {
+                p.persisted.profile.residency.label()
+            });
+        self.status_notice = Some(if res.valid && gate_ok {
             format!(
-                "$0 local egress preview passed ({} · 0 bytes sent · residency {}).",
-                res.validated_by,
-                self.pearl_residency.label()
+                "$0 local egress preview passed ({} · tool gate OK · 0 bytes sent · residency {residency_label}).",
+                res.validated_by
             )
         } else {
-            "Local JSON schema preview found validation errors (0 bytes sent).".into()
+            "Local JSON schema or tool gate preview flagged validation issues (0 bytes sent)."
+                .into()
         });
         self.error_notice = None;
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Wave 5C Live Core Loaders & Mutations: Arkhai, Bio, Pearl, POIDH, IMD, Malibu
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn set_arkhai_sub_tab(&mut self, tab: ArkhaiSubTab, cx: &mut Context<Self>) {
+        self.arkhai_sub_tab = tab;
+        self.arkhai_confirming_clear_deals = false;
+        cx.notify();
+    }
+
+    /// Loads live `ArkhaiSnapshot` from `ArkhaiJournal::open(data_dir)?.snapshot(posture, now)`.
+    /// Zero disk writes on blank profiles (`arkhai_deals.json` missing).
+    pub(crate) fn load_arkhai_snapshot(&mut self, cx: &mut Context<Self>) {
+        let Some(data_dir) = self.data_dir() else {
+            self.arkhai_snapshot = LiveLoadState::Error {
+                reason: "Profile data directory is unavailable.".into(),
+            };
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let sess = self.session.read(cx).clone();
+        let posture = evaluate_arkhai_network_posture(
+            sess.security_profile,
+            sess.offline_session_enforced,
+            sess.tor_available,
+        );
+        match ArkhaiJournal::open(&data_dir).and_then(|j| j.snapshot(posture, chrono::Utc::now())) {
+            Ok(snap) => {
+                let (deals, pending) = (snap.deals.len(), snap.pending_proposal_count);
+                self.arkhai_snapshot = LiveLoadState::Loaded(snap);
+                self.sync_tab_rows(WorkTabId::Arkhai);
+                self.status_notice = Some(format!(
+                    "Loaded Arkhai SCM snapshot ({}, {} pending approval).",
+                    human_plural(deals, "deal", "deals"),
+                    pending
+                ));
+                self.error_notice = None;
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                self.arkhai_snapshot = LiveLoadState::Error {
+                    reason: reason.clone(),
+                };
+                self.error_notice = Some(format!("Arkhai snapshot failed: {reason}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn update_arkhai_config(
+        &mut self,
+        network: Option<ArkhaiNetwork>,
+        live_mode: Option<bool>,
+        registry_url: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before changing Arkhai SCM settings.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        match ArkhaiJournal::open(&data_dir)
+            .and_then(|j| j.update_config(network, live_mode, registry_url, None))
+        {
+            Ok(_) => self.load_arkhai_snapshot(cx),
+            Err(err) => self.fail(format!("Could not update Arkhai settings: {err}"), cx),
+        }
+    }
+
+    /// Shared generation-token, PolicyEpoch, ServiceGeneration, and `in_flight_abort`
+    /// wrapper for PrivateCloud async Work fetches.
+    fn spawn_private_cloud_fetch<T, Fut, Apply, Teardown>(
+        &mut self,
+        snap: &ServiceSnapshot,
+        loading_msg: String,
+        work: Fut,
+        on_teardown: Teardown,
+        on_result: Apply,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        Apply: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        Teardown: FnOnce(&mut Self) + 'static,
+    {
+        let token = self.invalidate_in_flight();
+        self.refresh_busy = true;
+        self.error_notice = None;
+        self.status_notice = Some(loading_msg);
+        let (captured_epoch, captured_gen) = (snap.policy_epoch, snap.service_generation);
+        let (tx, rx) = smol::channel::bounded(1);
+        let handle = self.service.runtime_bridge().spawn(async move {
+            let _ = tx.send(work.await).await;
+        });
+        self.in_flight_abort = Some(Box::new(move || handle.abort()));
+        cx.spawn(async move |weak, cx| {
+            let Ok(out) = rx.recv().await else { return };
+            let _ = weak.update(cx, |this, cx| {
+                if this.fetch_token != token || !this.is_visible {
+                    return;
+                }
+                let Ok(live) = this.service.snapshot() else {
+                    this.refresh_busy = false;
+                    this.in_flight_abort = None;
+                    cx.notify();
+                    return;
+                };
+                if live.locked
+                    || live.offline_session_enforced
+                    || live.security_profile != SecurityProfile::PrivateCloud
+                    || live.policy_epoch != captured_epoch
+                    || live.service_generation != captured_gen
+                {
+                    this.refresh_busy = false;
+                    this.in_flight_abort = None;
+                    on_teardown(this);
+                    cx.notify();
+                    return;
+                }
+                this.refresh_busy = false;
+                this.in_flight_abort = None;
+                on_result(this, out, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_arkhai_live_listings(&mut self, cx: &mut Context<Self>) {
+        if !self.is_visible {
+            return;
+        }
+        let Some(snap) = self.snapshot_or_fail(cx) else {
+            return;
+        };
+        if snap.locked {
+            return self.fail("Unlock Cloak before fetching live Arkhai listings.", cx);
+        }
+        let posture = evaluate_arkhai_network_posture(
+            snap.security_profile,
+            snap.offline_session_enforced,
+            snap.tor_available,
+        );
+        if !posture.allowed {
+            return self.fail(
+                posture
+                    .block_reason
+                    .unwrap_or_else(|| "Arkhai live listings paused by privacy posture.".into()),
+                cx,
+            );
+        }
+        let registry_url = self
+            .arkhai_snapshot
+            .loaded()
+            .and_then(|s| s.config.registry_url.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_ARKHAI_REGISTRY_URL.to_owned());
+        let (profile, offline, hours) = (
+            snap.security_profile,
+            snap.offline_session_enforced,
+            self.arkhai_router_hours.max(1),
+        );
+        let msg = format!("Loading live SCM orderbook from {registry_url}…");
+        self.spawn_private_cloud_fetch(
+            &snap,
+            msg,
+            async move {
+                fetch_live_listings(
+                    &registry_url,
+                    None,
+                    hours,
+                    true,
+                    profile,
+                    offline,
+                    chrono::Utc::now(),
+                    false,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            },
+            |this| this.arkhai_orderbook = LiveLoadState::NotLoaded,
+            |this, res, _| match res {
+                Ok(book) => {
+                    let count = book.listings.len();
+                    this.arkhai_orderbook = LiveLoadState::Loaded(book);
+                    this.status_notice = Some(format!(
+                        "Fetched {} from Arkhai SCM registry.",
+                        human_plural(count, "listing", "listings")
+                    ));
+                    this.error_notice = None;
+                }
+                Err(reason) => {
+                    this.arkhai_orderbook = LiveLoadState::Error {
+                        reason: reason.clone(),
+                    };
+                    this.error_notice = Some(format!("Arkhai orderbook fetch failed: {reason}"));
+                }
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn run_arkhai_route_intent(&mut self, cx: &mut Context<Self>) {
+        let sess = self.session.read(cx).clone();
+        let req = ComputeIntentRequest {
+            workload_label: format!(
+                "{} GB compute burst ({} h)",
+                self.arkhai_router_vram_gb, self.arkhai_router_hours
+            ),
+            required_vram_gb: self.arkhai_router_vram_gb,
+            hours: self.arkhai_router_hours,
+            max_budget_cents: 0,
+            prefer_private_weights: self.arkhai_router_private_weights,
+            needs_dedicated_vm: self.arkhai_router_dedicated_vm,
+            host_ram_gb_override: None,
+            security_profile: sess.security_profile,
+            offline_session_enforced: sess.offline_session_enforced,
+            has_tor_socket: sess.tor_available,
+        };
+        let rec = route_compute_intent(&req);
+        self.status_notice = Some(rec.headline.clone());
+        self.arkhai_route = Some(rec);
+        self.error_notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn run_arkhai_extract_quotes(
+        &mut self,
+        sample_fallback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.filter_query.trim();
+        let input = if raw.is_empty() && sample_fallback {
+            "seller-alpha: 1x H200 $3.10/hr 4h dedicated non-preemptible fees $0.50\nseller-beta: 1x H100 $2.35/hr 4h fixed-term"
+        } else {
+            raw
+        };
+        if input.is_empty() {
+            return self.fail(
+                "Paste a compute quote into the search bar above, or run the local sample scrub.",
+                cx,
+            );
+        }
+        match extract_and_scrub_quotes(
+            input,
+            ArkhaiGpu::H200,
+            1,
+            self.arkhai_router_hours.max(1),
+            chrono::Utc::now(),
+            &[],
+            &[],
+        ) {
+            Ok(res) => {
+                if res.injection_flagged || res.disclosure_blocked {
+                    self.error_notice = Some(
+                        "Quote input blocked by local prompt-injection or secret disclosure checks."
+                            .into(),
+                    );
+                    self.status_notice = None;
+                } else {
+                    self.status_notice = Some(format!(
+                        "Scrubbed & extracted {} locally (0 bytes sent).",
+                        human_plural(res.rows.len(), "quote", "quotes")
+                    ));
+                    self.error_notice = None;
+                }
+                self.arkhai_extraction = Some(res);
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Quote extraction failed: {err}"), cx),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_arkhai_deal(
+        &mut self,
+        reference: String,
+        gpu: ArkhaiGpu,
+        gpu_count: u32,
+        hours: u32,
+        hourly_vm_cents: u64,
+        fees_cents: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before staging an Arkhai deal.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let (network, live_broadcast) =
+            self.arkhai_snapshot
+                .loaded()
+                .map_or((ArkhaiNetwork::EthereumMainnet, false), |s| {
+                    (
+                        s.config.network,
+                        s.config.live_mode && s.config.network.live_escrow_supported(),
+                    )
+                });
+        let req = CreateDealRequest {
+            reference,
+            gpu,
+            gpu_count: gpu_count.max(1),
+            hours: hours.max(1),
+            hourly_vm_cents: hourly_vm_cents.max(1),
+            fees_cents,
+            arbiter_kind: cloak_core::arkhai::ArbiterKind::HardwareTruthProbe,
+            reclaim_deadline_utc: None,
+            contract_address: live_broadcast
+                .then(|| network.escrow_contract().map(str::to_string))
+                .flatten(),
+            chain_id: Some(network.chain_id()),
+            live_broadcast,
+            proposal_source: Some("Cloak Desktop Work".into()),
+        };
+        match ArkhaiJournal::open(&data_dir).and_then(|j| j.create_deal(req, chrono::Utc::now())) {
+            Ok(deal) => {
+                self.arkhai_sub_tab = ArkhaiSubTab::Deals;
+                self.load_arkhai_snapshot(cx);
+                self.status_notice = Some(format!(
+                    "Staged {} ({}) — open Review & Lock to authorize.",
+                    deal.deal_id,
+                    if deal.live_broadcast {
+                        "Live On-Chain"
+                    } else {
+                        "Local Simulation"
+                    }
+                ));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not stage Arkhai deal: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn open_arkhai_deal_drawer(
+        &mut self,
+        deal: &AlkahestDeal,
+        op_id: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut row = WorkItemRow::from_arkhai_deal(deal);
+        row.proposal_operation_id = Some(op_id.into());
+        self.open_proposal_for_row(&row, cx);
+    }
+
+    pub(crate) fn open_arkhai_proposal_drawer(
+        &mut self,
+        prop: &AgentDealProposal,
+        cx: &mut Context<Self>,
+    ) {
+        let row = WorkItemRow::from_arkhai_proposal(prop);
+        self.open_proposal_for_row(&row, cx);
+    }
+
+    fn execute_arkhai_approved_drawer(
+        &mut self,
+        drawer_snap: &WorkProposalDrawer,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let now = chrono::Utc::now();
+        let Ok(journal) = ArkhaiJournal::open(&data_dir) else {
+            return self.fail("Could not open Arkhai journal.", cx);
+        };
+        match drawer_snap.operation_id.as_str() {
+            "arkhai.approve_agent_proposal.v3" => {
+                match journal.resolve_proposal(&drawer_snap.row_id, true, now) {
+                    Ok((_, deal)) => {
+                        let deal_note = deal
+                            .map(|d| {
+                                format!("Staged deal {} as Demand (no funds locked).", d.deal_id)
+                            })
+                            .unwrap_or_else(|| "Proposal approved.".into());
+                        if let Some(d) = self.proposal_drawer.as_mut() {
+                            d.outcome_status = Some(deal_note.clone());
+                        }
+                        self.load_arkhai_snapshot(cx);
+                        self.status_notice = Some(deal_note);
+                        cx.notify();
+                    }
+                    Err(err) => self.fail(format!("Proposal approval failed: {err}"), cx),
+                }
+            }
+            "arkhai.erc7730_lock.v3" => {
+                let Ok(deal) = journal.get_deal(&drawer_snap.row_id) else {
+                    return self.fail("Arkhai deal not found in local journal.", cx);
+                };
+                if deal.live_broadcast {
+                    let cid = deal.network.chain_id();
+                    let addr = deal
+                        .escrow_contract
+                        .as_deref()
+                        .or_else(|| deal.network.escrow_contract())
+                        .unwrap_or("");
+                    if let Err(err) = verify_arkhai_contract(cid, addr, true) {
+                        return self.fail(format!("Live contract pin check refused: {err}"), cx);
+                    }
+                    if deal.step_a_approved_at_utc.is_none()
+                        && let Err(err) = journal.approve_step_a(
+                            &deal.deal_id,
+                            &deal.terms.approval_digest_a,
+                            now,
+                        )
+                    {
+                        return self.fail(format!("Step A binding failed: {err}"), cx);
+                    }
+                    let msg = format!(
+                        "Verified ERC-7730 pin on {} & recorded Step A for {}. \
+                         On-chain ERC-20 broadcast requires hardware/EOA signing.",
+                        deal.network.label(),
+                        deal.deal_id
+                    );
+                    if let Some(d) = self.proposal_drawer.as_mut() {
+                        d.outcome_status = Some(msg.clone());
+                    }
+                    self.load_arkhai_snapshot(cx);
+                    self.status_notice = Some(msg);
+                    cx.notify();
+                } else {
+                    let step_a = if deal.step_a_approved_at_utc.is_none() {
+                        journal.approve_step_a(&deal.deal_id, &deal.terms.approval_digest_a, now)
+                    } else {
+                        Ok(deal.clone())
+                    };
+                    match step_a.and_then(|d| {
+                        journal.approve_step_b(
+                            &d.deal_id,
+                            &d.terms.approval_digest_b,
+                            true,
+                            false,
+                            now,
+                        )
+                    }) {
+                        Ok(locked) => {
+                            let msg = format!(
+                                "Locked simulation escrow {} ({} · {}).",
+                                locked.deal_id,
+                                format_usd_cents(locked.terms.total_cents),
+                                arkhai_stage_label(locked.stage)
+                            );
+                            if let Some(d) = self.proposal_drawer.as_mut() {
+                                d.outcome_status = Some(msg.clone());
+                            }
+                            self.load_arkhai_snapshot(cx);
+                            self.status_notice = Some(msg);
+                            cx.notify();
+                        }
+                        Err(err) => self.fail(format!("Escrow lock failed: {err}"), cx),
+                    }
+                }
+            }
+            "arkhai.erc7730_reclaim.v3" => {
+                let Ok(deal) = journal.get_deal(&drawer_snap.row_id) else {
+                    return self.fail("Arkhai deal not found in local journal.", cx);
+                };
+                if deal.live_broadcast {
+                    let msg = format!(
+                        "Live reclaim review verified for {}. Submit on-chain reclaim via dedicated EOA wallet signer.",
+                        deal.deal_id
+                    );
+                    if let Some(d) = self.proposal_drawer.as_mut() {
+                        d.outcome_status = Some(msg.clone());
+                    }
+                    self.status_notice = Some(msg);
+                    cx.notify();
+                } else {
+                    match journal.settle_or_reclaim(&deal.deal_id, "reclaim", now) {
+                        Ok(reclaimed) => {
+                            let msg = format!(
+                                "Reclaimed simulation escrow {} (100% cap recovered).",
+                                reclaimed.deal_id
+                            );
+                            if let Some(d) = self.proposal_drawer.as_mut() {
+                                d.outcome_status = Some(msg.clone());
+                            }
+                            self.load_arkhai_snapshot(cx);
+                            self.status_notice = Some(msg);
+                            cx.notify();
+                        }
+                        Err(err) => self.fail(format!("Escrow reclaim failed: {err}"), cx),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn verify_arkhai_deal_hardware(&mut self, deal_id: &str, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before running hardware verification.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let Ok(journal) = ArkhaiJournal::open(&data_dir) else {
+            return self.fail("Could not open Arkhai journal.", cx);
+        };
+        let Ok(deal) = journal.get_deal(deal_id) else {
+            return self.fail("Deal not found.", cx);
+        };
+        let raw = self.filter_query.trim();
+        let probe = if !raw.is_empty() {
+            HardwareProbeInput {
+                raw_text: Some(raw.to_owned()),
+                ..HardwareProbeInput::default()
+            }
+        } else {
+            HardwareProbeInput {
+                gpu_model: Some(format!("NVIDIA {}", deal.terms.gpu.as_str())),
+                gpu_count: Some(deal.terms.gpu_count),
+                vram_gb_per_gpu: Some(deal.terms.gpu.expected_min_vram_gb()),
+                ecc_enabled: Some(true),
+                ..HardwareProbeInput::default()
+            }
+        };
+        match journal.record_hardware_probe(deal_id, &probe, chrono::Utc::now()) {
+            Ok(updated) => {
+                let passed = updated.hardware_report.as_ref().is_some_and(|r| r.passed);
+                self.load_arkhai_snapshot(cx);
+                self.status_notice = Some(format!(
+                    "Hardware Truth for {}: {} ({}).",
+                    updated.deal_id,
+                    if passed { "PASS" } else { "DISPUTED" },
+                    arkhai_stage_label(updated.stage)
+                ));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Hardware probe failed: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn settle_arkhai_simulation_deal(&mut self, deal_id: &str, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before settling an Arkhai deal.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        match ArkhaiJournal::open(&data_dir)
+            .and_then(|j| j.settle_or_reclaim(deal_id, "settle", chrono::Utc::now()))
+        {
+            Ok(done) => {
+                self.load_arkhai_snapshot(cx);
+                self.status_notice = Some(format!("Settled simulation deal {}.", done.deal_id));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not settle deal: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn inspect_arkhai_deal_plan(&mut self, deal: &AlkahestDeal, cx: &mut Context<Self>) {
+        let sess = self.session.read(cx).clone();
+        let posture = evaluate_arkhai_network_posture(
+            sess.security_profile,
+            sess.offline_session_enforced,
+            sess.tor_available,
+        );
+        let node = build_ephemeral_node_spec(deal, "Qwen/Qwen3-32B-FP8", "vllm", &posture);
+        let plan_note = build_shielded_funding_plan(deal)
+            .map(|p| format!("{} · {}", p.privacy_rail, p.ephemeral_buyer_note))
+            .unwrap_or_else(|e| e.to_string());
+        self.status_notice = Some(format!(
+            "{}: {} ({}) · {}",
+            deal.deal_id, node.engine, node.transport, plan_note
+        ));
+        self.error_notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_arkhai_deal(&mut self, deal_id: &str, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before dismissing an Arkhai deal.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        match ArkhaiJournal::open(&data_dir).and_then(|j| j.dismiss_deal(deal_id)) {
+            Ok(_) => {
+                self.load_arkhai_snapshot(cx);
+                self.status_notice = Some(format!("Dismissed unstaged deal {deal_id}."));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not dismiss deal: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn arm_clear_arkhai_deals(&mut self, armed: bool, cx: &mut Context<Self>) {
+        self.arkhai_confirming_clear_deals = armed;
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_clear_arkhai_deals(&mut self, cx: &mut Context<Self>) {
+        if !self.arkhai_confirming_clear_deals {
+            return;
+        }
+        if self.session.read(cx).locked {
+            self.arkhai_confirming_clear_deals = false;
+            return self.fail("Unlock Cloak before clearing the Arkhai journal.", cx);
+        }
+        if self
+            .arkhai_snapshot
+            .loaded()
+            .is_some_and(|s| s.action_graph.in_flight_tx_count > 0)
+        {
+            self.arkhai_confirming_clear_deals = false;
+            return self.fail(
+                "Cannot clear Arkhai journal while on-chain transactions are in flight.",
+                cx,
+            );
+        }
+        let Some(data_dir) = self.data_dir() else {
+            self.arkhai_confirming_clear_deals = false;
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        self.arkhai_confirming_clear_deals = false;
+        match ArkhaiJournal::open(&data_dir).and_then(|j| j.clear_journal()) {
+            Ok(()) => {
+                self.arkhai_orderbook = LiveLoadState::NotLoaded;
+                self.load_arkhai_snapshot(cx);
+                self.status_notice = Some("Cleared local Arkhai deals and proposals.".into());
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not clear Arkhai journal: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn reject_arkhai_proposal(&mut self, proposal_id: &str, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before rejecting an agent proposal.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        match ArkhaiJournal::open(&data_dir)
+            .and_then(|j| j.resolve_proposal(proposal_id, false, chrono::Utc::now()))
+        {
+            Ok((prop, _)) => {
+                self.load_arkhai_snapshot(cx);
+                self.status_notice = Some(format!("Rejected proposal {}.", prop.proposal_id));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not reject proposal: {err}"), cx),
+        }
+    }
+
+    /// Strictly read-only Bio & Molecule + marimo Notebook loader (zero disk writes).
+    pub(crate) fn load_bio_state(&mut self, cx: &mut Context<Self>) {
+        let Some(data_dir) = self.data_dir() else {
+            self.bio_state = LiveLoadState::Error {
+                reason: "Profile data directory is unavailable.".into(),
+            };
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let load = || -> Result<BioLocalReadout, String> {
+            let nb_svc = NotebookService::open_live(&data_dir).map_err(|e| e.to_string())?;
+            let notebooks = nb_svc.list().to_vec();
+            let hub_config = load_hub_config(&data_dir);
+            let sci_ctrl = ScienceController::open(&data_dir).map_err(|e| e.to_string())?;
+            let identities = sci_ctrl.identities();
+            let ops = ScienceOpJournal::open_live(&data_dir)
+                .map_err(|e| e.to_string())?
+                .list()
+                .to_vec();
+            let sci_dir = data_dir.join("science");
+            let local_labs: Vec<serde_json::Value> =
+                read_bounded_json(&sci_dir.join("local-labs.json"), 2 * 1024 * 1024)
+                    .map_err(|e| format!("science/local-labs.json: {e}"))?
+                    .unwrap_or_default();
+            let drafts: Vec<serde_json::Value> =
+                read_bounded_json(&sci_dir.join("openlabs-drafts.json"), 2 * 1024 * 1024)
+                    .map_err(|e| format!("science/openlabs-drafts.json: {e}"))?
+                    .unwrap_or_default();
+            let cached: Vec<serde_json::Value> =
+                read_bounded_json(&sci_dir.join("research-cache.json"), 2 * 1024 * 1024)
+                    .map_err(|e| format!("science/research-cache.json: {e}"))?
+                    .unwrap_or_default();
+            Ok(BioLocalReadout {
+                notebooks,
+                hub_config,
+                identities,
+                operations: ops,
+                local_labs_count: local_labs.len(),
+                openlabs_drafts_count: drafts.len(),
+                cached_research_count: cached.len(),
+                runtime_config: sci_ctrl.config,
+            })
+        };
+        match load() {
+            Ok(ro) => {
+                let (nbs, ops) = (ro.notebooks.len(), ro.operations.len());
+                self.bio_state = LiveLoadState::Loaded(ro);
+                self.sync_tab_rows(WorkTabId::Bio);
+                self.status_notice = Some(format!(
+                    "Loaded Bio & Molecule local state ({}, {}).",
+                    human_plural(nbs, "notebook", "notebooks"),
+                    human_plural(ops, "science op", "science ops")
+                ));
+                self.error_notice = None;
+            }
+            Err(reason) => {
+                self.bio_state = LiveLoadState::Error {
+                    reason: reason.clone(),
+                };
+                self.error_notice = Some(format!("Bio & Molecule load failed: {reason}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Pure in-memory template preview — zero disk writes.
+    pub(crate) fn preview_bio_template(
+        &mut self,
+        kind: NotebookTemplateKind,
+        cx: &mut Context<Self>,
+    ) {
+        let deps = kind.dependencies();
+        let cells = build_template_cells(kind);
+        let source = render_marimo_source(kind.default_title(), &deps, &cells);
+        let wasm = check_wasm_compatibility(&deps, &source);
+        let excerpt: String = source.lines().take(6).collect::<Vec<_>>().join(" | ");
+        let wasm_note = if wasm.compatible {
+            "Pure Python stdlib (WASM compatible)".into()
+        } else {
+            format!(
+                "Native Python required ({})",
+                wasm.incompatible_packages.join(", ")
+            )
+        };
+        self.bio_template_preview = Some(BioTemplatePreview {
+            title: kind.default_title().into(),
+            cell_count: cells.len(),
+            byte_len: source.len(),
+            wasm_compatible: wasm.compatible,
+            wasm_note,
+            source_excerpt: excerpt,
+        });
+        self.status_notice = Some(format!(
+            "Previewed {} in memory (0 bytes written to disk).",
+            kind.default_title()
+        ));
+        self.error_notice = None;
+        cx.notify();
+    }
+
+    /// Explicit click-only staging of a real `0600` marimo `.py` notebook via `NotebookService`.
+    pub(crate) fn stage_bio_template_notebook(
+        &mut self,
+        kind: NotebookTemplateKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before staging a local notebook.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        match NotebookService::open_live(&data_dir)
+            .and_then(|mut svc| svc.create_from_template(kind, None))
+        {
+            Ok(doc) => {
+                self.load_bio_state(cx);
+                self.status_notice = Some(format!(
+                    "Staged local marimo notebook '{}' ({}) with Network: Off.",
+                    doc.title, doc.document_id
+                ));
+                self.error_notice = None;
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not stage notebook: {err}"), cx),
+        }
+    }
+
+    /// Strictly side-effect-free Pearl loader (zero disk writes or quarantine mutations on read).
+    pub(crate) fn load_pearl_state(&mut self, cx: &mut Context<Self>) {
+        let Some(data_dir) = self.data_dir() else {
+            self.pearl_state = LiveLoadState::Error {
+                reason: "Profile data directory is unavailable.".into(),
+            };
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let sess = self.session.read(cx).clone();
+        let port = self.host_readonly.read(cx).host.door_port;
+        let now = chrono::Utc::now();
+        let path = pearl_state_path(&data_dir);
+        let parsed = match read_bounded_json::<PearlPersistedState>(&path, 4 * 1024 * 1024) {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = format!("Could not parse pearl_state.json: {err}");
+                self.pearl_state = LiveLoadState::Error {
+                    reason: reason.clone(),
+                };
+                return self.fail(reason, cx);
+            }
+        };
+        let state_file_exists = parsed.is_some();
+        let (persisted, spend) = match parsed {
+            Some(mut st) => {
+                st.sync_daily_spend_for_day(now);
+                let sp = pearl_active_spend_summary(&data_dir, now);
+                (st, sp)
+            }
+            None => {
+                let mut st = PearlPersistedState::default();
+                st.sync_daily_spend_for_day(now);
+                let sp = PearlSpendSummary {
+                    utc_day: pearl_utc_day(now),
+                    settled_today_micro_usd: 0,
+                    in_flight_reserved_micro_usd: 0,
+                    effective_today_micro_usd: 0,
+                    active_turns: 0,
+                    daily_spend: st.daily_spend.clone(),
+                };
+                (st, sp)
+            }
+        };
+        let has_api_key = has_stored_pearl_api_key(&data_dir);
+        let ctx = PearlMcpDispatchContext {
+            data_dir: &data_dir,
+            security_profile: sess.security_profile,
+            has_api_key,
+            is_remote_lease: false,
+            offline_session_enforced: sess.offline_session_enforced,
+            tor_running: sess.tor_available,
+        };
+        let ready_val = evaluate_pearl_readiness(&ctx, &persisted, now);
+        let home_dir = self.user_home_dir(&data_dir);
+        let door_base = format!("http://127.0.0.1:{port}");
+        let openai_base = format!("{door_base}/v1");
+        let detected_tools =
+            LocalToolDetector::detect_installed(&home_dir, &door_base, &openai_base, None, true);
+        let receipt_count = persisted.recent_receipts.len();
+        let ro = PearlLocalReadout {
+            persisted,
+            spend,
+            has_api_key,
+            readiness_state: ready_val
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned(),
+            readiness_summary: ready_val
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Pearl readiness evaluated.")
+                .to_owned(),
+            readiness_next_step: ready_val
+                .get("nextStep")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            blocker_count: ready_val
+                .get("blockers")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len),
+            detected_tools,
+            state_file_exists,
+        };
+        self.pearl_state = LiveLoadState::Loaded(ro);
+        self.sync_tab_rows(WorkTabId::Pearl);
+        self.status_notice = Some(format!(
+            "Loaded Pearl durable spend & settings ({} on disk).",
+            human_plural(receipt_count, "receipt", "receipts")
+        ));
+        self.error_notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn set_pearl_residency(&mut self, res: PearlResidency, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before changing Pearl residency.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let validated_custom = if res == PearlResidency::EnterpriseCustom {
+            let candidate = self.filter_query.trim();
+            let raw = if !candidate.is_empty() {
+                candidate.to_owned()
+            } else {
+                self.pearl_state
+                    .loaded()
+                    .and_then(|p| p.persisted.profile.custom_base_url.clone())
+                    .unwrap_or_default()
+            };
+            match validate_custom_base_url(&raw) {
+                Ok(clean) => Some(clean),
+                Err(err) => {
+                    return self.fail(
+                        format!(
+                            "Enterprise Custom URL rejected ({err}). Enter a public https:// endpoint in the input bar above first."
+                        ),
+                        cx,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        match mutate_pearl_state(&data_dir, |st| {
+            st.profile.residency = res;
+            if let Some(url) = validated_custom.clone() {
+                st.profile.custom_base_url = Some(url);
+            }
+            Ok(())
+        }) {
+            Ok(()) => {
+                self.load_pearl_state(cx);
+                self.status_notice = Some(format!("Persisted Pearl residency: {}.", res.label()));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not save Pearl residency: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn toggle_pearl_via_tor(&mut self, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before changing Pearl routing.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        match mutate_pearl_state(&data_dir, |st| {
+            st.profile.via_tor = !st.profile.via_tor;
+            Ok(st.profile.via_tor)
+        }) {
+            Ok(via_tor) => {
+                self.load_pearl_state(cx);
+                self.status_notice = Some(format!(
+                    "Pearl transport saved: {}.",
+                    if via_tor {
+                        "Tor SOCKS5"
+                    } else {
+                        "Direct HTTPS"
+                    }
+                ));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not save Pearl Tor setting: {err}"), cx),
+        }
+    }
+
+    pub(crate) fn clear_pearl_ui_receipts(&mut self, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before clearing displayed Pearl receipts.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        match clear_pearl_receipts_preserving_spend(&data_dir, chrono::Utc::now()) {
+            Ok((removed, _)) => {
+                self.load_pearl_state(cx);
+                self.status_notice = Some(format!(
+                    "Cleared {} displayed Pearl receipt(s); durable UTC daily spend preserved on disk.",
+                    removed
+                ));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not clear Pearl receipts: {err}"), cx),
+        }
+    }
+
+    #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
+    pub(crate) fn record_pearl_preview_usage(&mut self, micro_usd: u64, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before recording Pearl preview usage.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let profile = self
+            .pearl_state
+            .loaded()
+            .map(|p| p.persisted.profile.clone())
+            .unwrap_or_default();
+        let host = profile
+            .resolved_base_url()
+            .unwrap_or_else(|_| cloak_core::pearl::PEARL_GLOBAL_BASE_URL.into());
+        let receipt = PearlUsageReceipt::new_redacted(
+            &profile,
+            PearlReceiptInput {
+                endpoint_host: &host,
+                model_id: "pearl-dev-preview",
+                estimated_micro_usd: Some(micro_usd),
+                status: "preview_recorded",
+                raw_summary: "Dev/fixture durable spend verification receipt",
+                ..PearlReceiptInput::default()
+            },
+        );
+        match record_pearl_receipt_durable(&data_dir, receipt, 0, chrono::Utc::now()) {
+            Ok(_) => {
+                self.load_pearl_state(cx);
+                self.status_notice = Some(format!(
+                    "Recorded {} into durable Pearl UTC daily spend ledger on disk.",
+                    cloak_ui_kit::format_usd_micros(micro_usd)
+                ));
+                cx.notify();
+            }
+            Err(err) => self.fail(format!("Could not persist Pearl preview usage: {err}"), cx),
+        }
+    }
+
+    /// Strictly read-only POIDH loader (zero disk writes on blank or corrupt profiles).
+    pub(crate) fn load_poidh_state(&mut self, cx: &mut Context<Self>) {
+        let Some(data_dir) = self.data_dir() else {
+            self.poidh_state = LiveLoadState::Error {
+                reason: "Profile data directory is unavailable.".into(),
+            };
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let load = || -> Result<PoidhLocalReadout, String> {
+            let poidh_dir = data_dir.join("poidh");
+            let pin_path = poidh_dir.join("pinning.seal");
+            let pinning = (reject_symlink_path(&pin_path).is_ok() && pin_path.is_file())
+                .then(|| poidh_pinning_status(&data_dir));
+            let wallet_path = poidh_dir.join("wallet.seal");
+            let wallet = (reject_symlink_path(&wallet_path).is_ok() && wallet_path.is_file())
+                .then(|| poidh_wallet_status(&data_dir));
+            let ops: Vec<PoidhOpRecord> =
+                read_bounded_json(&poidh_dir.join("ops.json"), 4 * 1024 * 1024)
+                    .map_err(|e| format!("poidh/ops.json: {e}"))?
+                    .unwrap_or_default();
+            let drafts: Vec<PoidhLocalDraft> =
+                read_bounded_json(&poidh_dir.join("drafts.json"), 1024 * 1024)
+                    .map_err(|e| format!("poidh/drafts.json: {e}"))?
+                    .unwrap_or_default();
+            Ok(PoidhLocalReadout {
+                registry: poidh_v3_contract_registry(),
+                pinning,
+                wallet,
+                ops,
+                drafts,
+            })
+        };
+        match load() {
+            Ok(ro) => {
+                let (ops, drafts) = (ro.ops.len(), ro.drafts.len());
+                self.poidh_state = LiveLoadState::Loaded(ro);
+                self.sync_tab_rows(WorkTabId::Poidh);
+                self.status_notice = Some(format!(
+                    "Loaded POIDH v3 local state ({}, {}).",
+                    human_plural(ops, "op", "ops"),
+                    human_plural(drafts, "draft", "drafts")
+                ));
+                self.error_notice = None;
+            }
+            Err(reason) => {
+                self.poidh_state = LiveLoadState::Error {
+                    reason: reason.clone(),
+                };
+                self.error_notice = Some(format!("POIDH local state error: {reason}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn check_poidh_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.filter_query.trim();
+        if raw.is_empty() {
+            return self.fail(
+                "Enter a https://poidh.xyz/<net>/bounty/<id> link or https:///ipfs:// proof URL above.",
+                cx,
+            );
+        }
+        let msg = if raw.starts_with("https://poidh.xyz/") {
+            match PoidhCanonicalId::parse_link(raw) {
+                Ok(id) => format!(
+                    "Verified POIDH v3 link: {} #{} (contract ID {}, {}).",
+                    id.network.display_name(),
+                    id.number,
+                    id.contract_id,
+                    id.contract_address
+                ),
+                Err(err) => {
+                    self.poidh_preflight_note = Some(format!("Rejected: {err}"));
+                    return self.fail(err.to_string(), cx);
+                }
+            }
+        } else {
+            match validate_proof_url(raw) {
+                Ok(rep) => format!(
+                    "Proof URI valid ({}): {} {}",
+                    rep.scheme,
+                    rep.normalized_url,
+                    rep.warnings.join(" ")
+                ),
+                Err(err) => {
+                    self.poidh_preflight_note = Some(format!("Rejected: {err}"));
+                    return self.fail(err.to_string(), cx);
+                }
+            }
+        };
+        self.poidh_preflight_note = Some(msg.clone());
+        self.status_notice = Some(msg);
+        self.error_notice = None;
+        cx.notify();
+    }
+
+    pub(crate) fn fetch_poidh_feed(&mut self, cx: &mut Context<Self>) {
+        if !self.is_visible {
+            return;
+        }
+        let Some(snap) = self.snapshot_or_fail(cx) else {
+            return;
+        };
+        if snap.locked {
+            return self.fail("Unlock Cloak before fetching live POIDH bounties.", cx);
+        }
+        let tor_proxy = self.live_tor_proxy_uri(snap.tor_available);
+        let egress = evaluate_poidh_egress(
+            snap.security_profile,
+            snap.offline_session_enforced,
+            self.poidh_via_tor,
+            tor_proxy.as_deref(),
+        );
+        if !egress.allowed {
+            return self.fail(
+                egress
+                    .reason
+                    .unwrap_or_else(|| "POIDH feed blocked by privacy posture.".into()),
+                cx,
+            );
+        }
+        let filter = PoidhFeedFilter {
+            query: (!self.filter_query.trim().is_empty()).then(|| self.filter_query.trim().into()),
+            limit: Some(30),
+            ..PoidhFeedFilter::default()
+        };
+        let policy = PoidhRpcPolicy {
+            profile: snap.security_profile,
+            offline: snap.offline_session_enforced,
+            prefer_tor: self.poidh_via_tor,
+            tor_socks_proxy: tor_proxy,
+            rpc_url_override: None,
+            allow_loopback_rpc_for_test: false,
+        };
+        self.spawn_private_cloud_fetch(
+            &snap,
+            "Loading live POIDH v3 bounties…".into(),
+            async move {
+                fetch_poidh_bounties_feed(&filter, &policy)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            |this| {
+                this.poidh_feed = LiveLoadState::NotLoaded;
+                this.sync_tab_rows(WorkTabId::Poidh);
+            },
+            |this, res, _| match res {
+                Ok(feed) => {
+                    let count = feed.items.len();
+                    this.poidh_feed = LiveLoadState::Loaded(feed);
+                    this.sync_tab_rows(WorkTabId::Poidh);
+                    this.status_notice = Some(format!(
+                        "Loaded {} from poidh.xyz.",
+                        human_plural(count, "v3 bounty", "v3 bounties")
+                    ));
+                    this.error_notice = None;
+                }
+                Err(reason) => {
+                    this.poidh_feed = LiveLoadState::Error {
+                        reason: reason.clone(),
+                    };
+                    this.error_notice = Some(format!("POIDH feed failed: {reason}"));
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Strictly side-effect-free IMD disk cache, quarantine, watchlist & proposal loader
+    /// (zero disk writes, lock files, or corrupt-file quarantining on read).
+    pub(crate) fn load_imd_state(&mut self, cx: &mut Context<Self>) {
+        let Some(data_dir) = self.data_dir() else {
+            self.imd_state = LiveLoadState::Error {
+                reason: "Profile data directory is unavailable.".into(),
+            };
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let sess = self.session.read(cx).clone();
+        let tor_proxy = self.live_tor_proxy_uri(sess.tor_available);
+        let load = || -> Result<ImdLocalReadout, String> {
+            let imd_dir = data_dir.join("imd");
+            let watchlist: Vec<ImdWatchEntry> =
+                read_bounded_json(&imd_dir.join("watchlist.json"), 1024 * 1024)
+                    .map_err(|e| format!("imd/watchlist.json: {e}"))?
+                    .unwrap_or_default();
+            let cache: ImdCacheFile =
+                read_bounded_json(&imd_dir.join("cache.json"), 4 * 1024 * 1024)
+                    .map_err(|e| format!("imd/cache.json: {e}"))?
+                    .unwrap_or_default();
+            let journal: ImdJournalState =
+                read_bounded_json(&imd_dir.join("journal.json"), 4 * 1024 * 1024)
+                    .map_err(|e| format!("imd/journal.json: {e}"))?
+                    .unwrap_or_default();
+            let prop_file: ImdProposalsFile =
+                read_bounded_json(&imd_dir.join("proposals.json"), 2 * 1024 * 1024)
+                    .map_err(|e| format!("imd/proposals.json: {e}"))?
+                    .unwrap_or_default();
+            let wallet_path = imd_dir.join("wallet.seal");
+            let wallet_seal_present = reject_symlink_path(&wallet_path).is_ok()
+                && std::fs::symlink_metadata(&wallet_path).is_ok_and(|m| m.file_type().is_file());
+            let q_dir = imd_dir.join("quarantine");
+            let quarantine_count = if reject_symlink_path(&q_dir).is_ok() && q_dir.is_dir() {
+                std::fs::read_dir(&q_dir)
+                    .map(|rd| {
+                        rd.flatten()
+                            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file() || ft.is_dir()))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let policy = ImdPolicyInput {
+                security_profile: sess.security_profile,
+                offline_session_enforced: sess.offline_session_enforced,
+                via_tor: self.imd_via_tor,
+                tor_socks_proxy: tor_proxy.clone(),
+            };
+            let capabilities = policy.to_network_policy().capabilities(None, &[]);
+            Ok(ImdLocalReadout {
+                watchlist,
+                cached_pages: cache.pages,
+                journal,
+                proposals: prop_file.proposals,
+                wallet_seal_present,
+                quarantine_count,
+                capabilities,
+            })
+        };
+        match load() {
+            Ok(ro) => {
+                let (cached, q_cnt) = (ro.cached_pages.len(), ro.quarantine_count);
+                self.imd_state = LiveLoadState::Loaded(ro);
+                self.sync_tab_rows(WorkTabId::Imd);
+                self.status_notice = Some(format!(
+                    "Loaded IMD local cache ({}, {} quarantined).",
+                    human_plural(cached, "cached route", "cached routes"),
+                    q_cnt
+                ));
+                self.error_notice = None;
+            }
+            Err(reason) => {
+                self.imd_state = LiveLoadState::Error {
+                    reason: reason.clone(),
+                };
+                self.error_notice = Some(format!("IMD local state error: {reason}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn check_imd_draft_disclosure(&mut self, cx: &mut Context<Self>) {
+        let brief = self.filter_query.trim();
+        if brief.is_empty() {
+            return self.fail(
+                "Enter a short public IMD brief in the input bar above to run local disclosure scan.",
+                cx,
+            );
+        }
+        match ImdController::check_draft_disclosure("report", brief, None, &[], &[]) {
+            Ok(rep) => {
+                let verdict = if rep.disclosure_scan.passed {
+                    format!(
+                        "Disclosure check passed (token {}…). {}",
+                        &rep.draft_check_token[..12.min(rep.draft_check_token.len())],
+                        rep.boundary_notice
+                    )
+                } else {
+                    format!(
+                        "Disclosure check flagged {} finding(s) — nothing sent.",
+                        rep.disclosure_scan.findings.len()
+                    )
+                };
+                self.imd_draft_note = Some(verdict.clone());
+                self.status_notice = Some(verdict);
+                self.error_notice = None;
+                cx.notify();
+            }
+            Err(err) => self.fail(err, cx),
+        }
+    }
+
+    pub(crate) fn fetch_imd_public_route(&mut self, route: ImdRoute, cx: &mut Context<Self>) {
+        if !self.is_visible {
+            return;
+        }
+        let Some(snap) = self.snapshot_or_fail(cx) else {
+            return;
+        };
+        if snap.locked {
+            return self.fail("Unlock Cloak before fetching live IMD swarm status.", cx);
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let tor_proxy = self.live_tor_proxy_uri(snap.tor_available);
+        let policy = ImdPolicyInput {
+            security_profile: snap.security_profile,
+            offline_session_enforced: snap.offline_session_enforced,
+            via_tor: self.imd_via_tor,
+            tor_socks_proxy: tor_proxy,
+        };
+        if let Err(err) = policy.to_network_policy().check_allowed() {
+            return self.fail(err.to_string(), cx);
+        }
+        let msg = format!("Loading live IMD {} snapshot…", route.cache_key());
+        self.spawn_private_cloud_fetch(
+            &snap,
+            msg,
+            async move {
+                ImdController::inspect_or_cached(&data_dir, &route, &policy, None)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            |this| this.imd_live_inspect = LiveLoadState::NotLoaded,
+            |this, res, cx| match res {
+                Ok(reply) => {
+                    let summary = reply.summary.clone();
+                    this.imd_live_inspect = LiveLoadState::Loaded(reply);
+                    this.load_imd_state(cx);
+                    this.status_notice = Some(format!("IMD synced: {summary}"));
+                    this.error_notice = None;
+                }
+                Err(reason) => {
+                    this.imd_live_inspect = LiveLoadState::Error {
+                        reason: reason.clone(),
+                    };
+                    this.error_notice = Some(format!("IMD live fetch failed: {reason}"));
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Strictly read-only Malibu status via `cloak_core::app_platform` MCP dispatchers & journal
+    /// (zero disk writes, zero shell execution).
+    pub(crate) fn load_malibu_state(&mut self, cx: &mut Context<Self>) {
+        let Some(data_dir) = self.data_dir() else {
+            self.malibu_state = LiveLoadState::Error {
+                reason: "Profile data directory is unavailable.".into(),
+            };
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let sess = self.session.read(cx).clone();
+        let home_dir = self.user_home_dir(&data_dir);
+        let ctx = self.antseed_mcp_ctx(&sess);
+        let load = || -> Result<MalibuLocalReadout, String> {
+            let desc = dispatch_domain_mcp_tool_sync(
+                &data_dir,
+                &home_dir,
+                "cloak_malibu_describe",
+                &serde_json::json!({}),
+                &ctx,
+            )
+            .map_err(|(_, _, msg)| msg)?;
+            let host = dispatch_domain_mcp_tool_sync(
+                &data_dir,
+                &home_dir,
+                "cloak_malibu_host_status",
+                &serde_json::json!({}),
+                &ctx,
+            )
+            .map_err(|(_, _, msg)| msg)?;
+            let journal: MalibuHostJournal = read_bounded_json(
+                &data_dir.join("malibu").join("journal.json"),
+                2 * 1024 * 1024,
+            )
+            .map_err(|e| format!("malibu/journal.json: {e}"))?
+            .unwrap_or_default();
+            let str_at = |v: &serde_json::Value, ptr: &str, fb: &str| {
+                v.pointer(ptr)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(fb)
+                    .to_owned()
+            };
+            let opt_str = |v: &serde_json::Value, ptr: &str| {
+                v.pointer(ptr)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
+            let bool_at = |v: &serde_json::Value, ptr: &str| {
+                v.pointer(ptr)
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            };
+            Ok(MalibuLocalReadout {
+                api_base: str_at(&desc, "/apiBase", "https://api.malibu.tech/v1"),
+                default_model: str_at(&desc, "/defaultModel", "glm-5.3-flash-uncensored"),
+                egress_allowed: bool_at(&desc, "/egress/allowed"),
+                egress_reason: opt_str(&desc, "/egress/reason"),
+                plaintext_boundary: str_at(&desc, "/disclosures/plaintextBoundary", ""),
+                verification_boundary: str_at(&desc, "/disclosures/verificationBoundary", ""),
+                app_attest_boundary: str_at(&desc, "/disclosures/appAttestBoundary", ""),
+                credits_notice: str_at(&desc, "/disclosures/creditsNotice", ""),
+                cli_present: bool_at(&host, "/localHost/cliBinaryPresent"),
+                launch_agent_present: bool_at(&host, "/localHost/launchAgentPresent"),
+                config_present: bool_at(&host, "/localHost/configPresent"),
+                install_manifest_present: bool_at(&host, "/localHost/installManifestPresent"),
+                last_cli_version: opt_str(&host, "/localHost/lastCliVersion"),
+                last_pool_status: opt_str(&host, "/localHost/lastPoolStatus"),
+                last_observed_at: opt_str(&host, "/localHost/lastObservedAt"),
+                proposals: journal.proposals,
+            })
+        };
+        match load() {
+            Ok(ro) => {
+                let props = ro.proposals.len();
+                self.malibu_state = LiveLoadState::Loaded(ro);
+                self.sync_tab_rows(WorkTabId::Malibu);
+                self.status_notice = Some(format!(
+                    "Loaded Malibu client & local host status ({}).",
+                    human_plural(props, "host proposal", "host proposals")
+                ));
+                self.error_notice = None;
+            }
+            Err(reason) => {
+                self.malibu_state = LiveLoadState::Error {
+                    reason: reason.clone(),
+                };
+                self.error_notice = Some(format!("Malibu status error: {reason}"));
+            }
+        }
         cx.notify();
     }
 
