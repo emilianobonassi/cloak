@@ -11,6 +11,7 @@ use super::schema::{
     LivePosture, WorkItemRow, WorkProposalDrawer, WorkTabId, arkhai_stage_label, build_work_rows,
     check_visa_tempo_collision, evaluate_action_graph, is_arkhai_deal_in_flight,
 };
+use crate::spheres::local::local_ui_entity;
 use crate::state::{AppSession, CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agents::{DetectedCodingTool, LocalToolDetector};
@@ -693,9 +694,10 @@ impl WorkWorkbenchView {
         service: DesktopService,
         session: Entity<AppSession>,
         host_readonly: Entity<HostReadOnlyStore>,
-        initial_sess: &AppSession,
+        initial_visible: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_sess = session.read(cx).clone();
         let rows_by_tab = WorkTabId::ALL
             .iter()
             .map(|&t| (t, build_work_rows(t, BreakUiMode::Normal)))
@@ -718,6 +720,22 @@ impl WorkWorkbenchView {
                 cx.notify();
             }
         });
+        let local_ui = local_ui_entity(&window_id, cx);
+        let initial_local_bench = local_ui
+            .read(cx)
+            .active_benchmark
+            .as_ref()
+            .map(|b| format!("{} on {}", b.suite.id(), b.endpoint));
+        let local_ui_sub = cx.observe(&local_ui, |this, ui, cx| {
+            this.darkbloom.active_local_benchmark = ui
+                .read(cx)
+                .active_benchmark
+                .as_ref()
+                .map(|b| format!("{} on {}", b.suite.id(), b.endpoint));
+            if this.is_visible && this.active_tab == WorkTabId::Darkbloom {
+                cx.notify();
+            }
+        });
 
         let mut view = Self {
             workspace: workspace.downgrade(),
@@ -727,7 +745,7 @@ impl WorkWorkbenchView {
             session,
             host_readonly,
             active_tab: WorkTabId::Overview,
-            is_visible: true,
+            is_visible: initial_visible,
             filter_query: String::new(),
             submitted_query: String::new(),
             active_facet: "All".into(),
@@ -743,7 +761,10 @@ impl WorkWorkbenchView {
             proposal_drawer: None,
             last_isolated_draft: None,
             visa_active_tempo_tasks: BTreeSet::new(),
-            darkbloom: DarkbloomState::default(),
+            darkbloom: DarkbloomState {
+                active_local_benchmark: initial_local_bench,
+                ..DarkbloomState::default()
+            },
             antseed_nav_by_project: BTreeMap::new(),
             arkhai_sub_tab: ArkhaiSubTab::Market,
             arkhai_snapshot: LiveLoadState::NotLoaded,
@@ -789,7 +810,7 @@ impl WorkWorkbenchView {
             scroll_handle: VirtualListScrollHandle::new(),
             search_input: None,
             mounted_window_id: None,
-            _subscriptions: vec![sess_sub, host_sub, ws_sub],
+            _subscriptions: vec![sess_sub, host_sub, ws_sub, local_ui_sub],
         };
         view.sync_deep_link(cx);
         view
@@ -853,11 +874,11 @@ impl WorkWorkbenchView {
         port.map(|p| format!("socks5h://127.0.0.1:{p}")).or(unix)
     }
 
-    fn data_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn data_dir(&self) -> Option<PathBuf> {
         self.service.db_path().parent().map(Path::to_path_buf)
     }
 
-    fn user_home_dir(&self, fallback: &Path) -> PathBuf {
+    pub(crate) fn user_home_dir(&self, fallback: &Path) -> PathBuf {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|s| !s.is_empty())
@@ -909,10 +930,10 @@ impl WorkWorkbenchView {
             self.pending_detail_retry = None;
             self.arkhai_confirming_clear_deals = false;
             self.darkbloom.pending_external_url = None;
-            if target == WorkTabId::Darkbloom {
-                self.darkbloom.needs_auto_refresh = true;
-            }
             self.reset_scroll();
+        }
+        if target == WorkTabId::Darkbloom {
+            self.darkbloom.needs_auto_refresh = true;
         }
         self.proposal_drawer = None;
     }
@@ -926,6 +947,7 @@ impl WorkWorkbenchView {
             return false;
         };
         self.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref());
+        self.maybe_auto_refresh_darkbloom_from_session(cx);
         true
     }
 
@@ -1270,11 +1292,7 @@ impl WorkWorkbenchView {
         match tab {
             WorkTabId::Darkbloom => {
                 if is_apple_silicon_host(self.service.platform_capabilities())
-                    && self
-                        .darkbloom
-                        .status
-                        .as_ref()
-                        .is_some_and(|s| s.daemon_running)
+                    && self.darkbloom.is_live_connected()
                 {
                     self.darkbloom
                         .models
@@ -1382,17 +1400,43 @@ impl WorkWorkbenchView {
             if let Some(reason) = &self.darkbloom.stale_reason {
                 return ("Darkbloom status stale", reason.clone());
             }
-            if !self
-                .darkbloom
-                .status
-                .as_ref()
-                .is_some_and(|s| s.daemon_running)
-            {
+            if let Some((_, code, detail)) = &self.darkbloom.connection_error {
+                let heading = if matches!(
+                    code.as_str(),
+                    "darkbloom_connection_unsafe" | "darkbloom_connection_invalid"
+                ) {
+                    "Darkbloom connection file rejected"
+                } else {
+                    "Darkbloom loopback unavailable"
+                };
+                return (heading, detail.clone());
+            }
+            if !self.darkbloom.has_completed_probe && self.darkbloom.status.is_none() {
                 return (
-                    "Darkbloom daemon not running",
-                    "Install Apple-signed Darkbloom or start the local control service, then click Check Again."
+                    "Local Darkbloom not checked yet",
+                    "Click Refresh Local Service to inspect ~/.darkbloom/desktop/connection.json."
                         .into(),
                 );
+            }
+            if !self.darkbloom.is_live_connected() {
+                let installed = self.darkbloom.status.as_ref().is_some_and(|s| s.installed);
+                return (
+                    if installed {
+                        "Darkbloom control service stopped"
+                    } else {
+                        "Darkbloom runtime not installed"
+                    },
+                    if installed {
+                        "Launch Darkbloom.app or run `darkbloom desktop ensure`, then click Check Again."
+                            .into()
+                    } else {
+                        "Install Apple-signed Darkbloom or start the local control service, then click Check Again."
+                            .into()
+                    },
+                );
+            }
+            if let Some(err) = &self.darkbloom.models_error {
+                return ("Could not load Darkbloom models", err.clone());
             }
             return (
                 "No serving models reported",
@@ -2197,7 +2241,7 @@ impl WorkWorkbenchView {
             );
         }
         if self.active_tab == WorkTabId::Darkbloom && self.break_ui_mode == BreakUiMode::Normal {
-            let lease = self.live_darkbloom_lease_state(cx);
+            let lease = self.live_darkbloom_lease_state();
             self.status_notice = Some(format!(
                 "Darkbloom: {} — {}",
                 lease.badge().0,

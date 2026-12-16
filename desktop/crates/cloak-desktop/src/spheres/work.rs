@@ -12,6 +12,7 @@ mod shell;
 mod state;
 mod yukon;
 
+use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::SphereViewRegistry;
@@ -26,7 +27,7 @@ impl WorkspaceWindow {
     fn work_view(&self, cx: &mut Context<Self>) -> Entity<WorkWorkbenchView> {
         let (ws_id, ws_entity, svc) = (cx.entity_id(), cx.entity(), self.service.clone());
         let (sess_ent, host_ent) = (self.session.clone(), self.host_readonly.clone());
-        let initial_sess = self.session.read(cx).clone();
+        let initial_visible = self.active_sphere == CloakSphere::Work && !self.help_open;
         let win_id = self.window_id.clone();
         SphereViewRegistry::get_or_insert(ws_id, cx, |cx| {
             WorkWorkbenchView::new(
@@ -35,7 +36,7 @@ impl WorkspaceWindow {
                 svc,
                 sess_ent,
                 host_ent,
-                &initial_sess,
+                initial_visible,
                 cx,
             )
         })
