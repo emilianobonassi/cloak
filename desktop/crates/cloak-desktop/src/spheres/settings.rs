@@ -4,7 +4,7 @@ mod schema;
 mod tabs_primary;
 mod tabs_system;
 
-pub(crate) use self::schema::ExternalConfirmOrigin;
+pub(crate) use self::schema::{ExternalConfirmOrigin, mirror_matches_any_shortcut};
 use self::schema::{
     PersistedSettings, SettingsGlobal, SettingsInputField, SettingsTab, SettingsUiState,
     search_settings,
@@ -13,10 +13,42 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::chrome::ExternalBrowserConfirmState;
+use cloak_platform::{GlobalHotkeyEvent, GlobalHotkeyScope};
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, agent_details_strip, human_plural, notice_banner, page_header,
     quiet_value, row_divider, settings_group, settings_row,
 };
+use std::path::Path;
+
+pub(crate) fn is_recording_shortcut(window_id: &str, cx: &App) -> bool {
+    SettingsGlobal::is_recording_shortcut(window_id, cx)
+}
+
+pub(crate) fn shortcut_display_for(
+    window_id: &str,
+    db_path: &Path,
+    action_id: &str,
+    cx: &mut App,
+) -> String {
+    SettingsGlobal::shortcut_display_for(window_id, db_path, action_id, cx)
+}
+
+pub(crate) fn match_shortcut_action(
+    window_id: &str,
+    db_path: &Path,
+    keystroke: &Keystroke,
+    cx: &mut App,
+) -> Option<String> {
+    SettingsGlobal::match_shortcut_action(window_id, db_path, keystroke, cx)
+}
+
+pub(crate) fn init_native_hotkeys(
+    window_id: &str,
+    db_path: &Path,
+    cx: &mut App,
+) -> Option<smol::channel::Receiver<GlobalHotkeyEvent>> {
+    SettingsGlobal::init_native_hotkeys(window_id, db_path, cx)
+}
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -89,6 +121,7 @@ impl WorkspaceWindow {
 
     pub(crate) fn on_settings_hard_lock(&self, cx: &mut Context<Self>) {
         SettingsGlobal::on_hard_lock(cx);
+        crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
     }
 
     pub(crate) fn open_shared_external_browser_confirm(
@@ -282,7 +315,10 @@ impl WorkspaceWindow {
                 SettingsTab::RemoteHosts => self.render_tab_remote_hosts(narrow, cx),
                 SettingsTab::Interface => self.render_tab_interface(narrow, cx),
                 SettingsTab::Themes => self.render_tab_themes(narrow, cx),
-                SettingsTab::Shortcuts => self.render_tab_shortcuts(narrow, cx),
+                SettingsTab::Shortcuts => {
+                    let base = self.render_tab_shortcuts(narrow, cx);
+                    self.augment_shortcuts_pane(base, narrow, cx)
+                }
                 SettingsTab::Notifications => self.render_tab_notifications(narrow, cx),
                 SettingsTab::StatusAndProofs => self.render_tab_status_proofs(narrow, cx),
                 SettingsTab::Advanced => self.render_tab_advanced(narrow, cx),
@@ -618,6 +654,83 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(group_rows("settings-search-results-group", rows, cx))
+    }
+
+    fn augment_shortcuts_pane(
+        &self,
+        base: Stateful<Div>,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let status = SettingsGlobal::hotkey_backend_status(cx);
+        let reg_errors = SettingsGlobal::hotkey_registration_errors(cx);
+        let status_tone = if status.scope == GlobalHotkeyScope::Global {
+            cx.theme().green
+        } else {
+            cx.theme().warning
+        };
+        let conflict_summary = (!reg_errors.is_empty()).then(|| {
+            reg_errors
+                .iter()
+                .map(|(act, msg)| format!("{act}: {msg}"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        });
+        base.when_some(conflict_summary, |el, msg| {
+            el.child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "OS Global Hotkey Conflict",
+                Some(msg.into()),
+                cx,
+            ))
+        })
+        .child(group_rows(
+            "settings-group-hotkey-backend",
+            [
+                row(
+                    narrow,
+                    "Global Hotkey Delivery",
+                    &status.detail,
+                    div()
+                        .id("settings-hotkey-backend-status")
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(status_tone)
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(status_tone)
+                        .child(status.status_label)
+                        .test_support(),
+                    cx,
+                ),
+                row(
+                    narrow,
+                    "Reset Global Shortcuts",
+                    "Restores Quick Bar, Command Wheel, and Pop-Out Chat to platform defaults.",
+                    self.action_btn(
+                        "shortcut-reset-defaults",
+                        "Reset Defaults",
+                        BtnStyle::Ghost,
+                        false,
+                        |this, _, cx| {
+                            let db = this.service.db_path();
+                            let _ = SettingsGlobal::reset_shortcuts_to_defaults(
+                                &this.window_id,
+                                &db,
+                                cx,
+                            );
+                            cx.notify();
+                        },
+                        cx,
+                    ),
+                    cx,
+                ),
+            ],
+            cx,
+        ))
     }
 
     pub(super) fn update_settings_ui(

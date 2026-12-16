@@ -524,6 +524,7 @@ pub struct ConversationThread {
     pub gate_store_epoch: u64,
     pub persistence_error: Option<String>,
     pub updated_at: String,
+    pub(crate) search_content_rev: u64,
 }
 
 impl ConversationThread {
@@ -601,16 +602,21 @@ impl ConversationThread {
             msg
         };
         self.messages = Arc::from(v);
+        self.search_content_rev = self.search_content_rev.wrapping_add(1);
         out
     }
 
     pub(crate) fn remove_messages_from(&mut self, from_id: u64) {
+        let before = self.messages.len();
         let v: Vec<WorkspaceMessage> = self
             .messages
             .iter()
             .filter(|m| m.id < from_id)
             .cloned()
             .collect();
+        if v.len() != before {
+            self.search_content_rev = self.search_content_rev.wrapping_add(1);
+        }
         self.messages = Arc::from(v);
     }
 
@@ -628,6 +634,7 @@ impl ConversationThread {
             v.push(copy);
         }
         self.messages = Arc::from(v);
+        self.search_content_rev = self.search_content_rev.wrapping_add(1);
     }
 
     pub(crate) fn sync_queued_summary(&mut self) {
@@ -700,6 +707,7 @@ impl ConversationThread {
     }
 
     pub(crate) fn apply_local_model(&mut self, model_id: Option<String>, display_name: String) {
+        let model_changed = self.selected_model != display_name;
         self.selected_route_id = "local".into();
         self.selected_model_id = model_id.clone();
         self.selected_model = display_name.clone();
@@ -710,6 +718,9 @@ impl ConversationThread {
         {
             locked.model_id = model_id;
             locked.model_name = display_name;
+        }
+        if model_changed {
+            self.search_content_rev = self.search_content_rev.wrapping_add(1);
         }
     }
 
@@ -1675,7 +1686,9 @@ impl WorkspaceAgentState {
         t.push_message(user_msg.clone());
         t.push_message(placeholder);
         t.updated_at = short_now();
-        Ok((t.active_run_generation, user_msg, asst_msg_id))
+        let run_gen = t.active_run_generation;
+        self.bump_search_revision();
+        Ok((run_gen, user_msg, asst_msg_id))
     }
 
     pub(crate) fn fail_pre_dispatch_with_draft(
@@ -1686,9 +1699,13 @@ impl WorkspaceAgentState {
         restore_draft: Option<&str>,
     ) {
         let msg = reason.into();
+        let mut draft_changed = false;
         if let Some(t) = self.thread_mut_by_id(thread_id) {
             if let Some(draft) = restore_draft {
-                t.draft = draft.to_owned();
+                if t.draft != draft {
+                    t.draft = draft.to_owned();
+                    draft_changed = true;
+                }
                 t.active_run_generation = t.active_run_generation.saturating_add(1);
             }
             t.last_submission_rejected = Some(msg.clone());
@@ -1699,6 +1716,9 @@ impl WorkspaceAgentState {
                 t.log_event(kind, msg);
             }
             t.updated_at = short_now();
+        }
+        if draft_changed {
+            self.bump_search_revision();
         }
     }
 
@@ -1718,16 +1738,21 @@ impl WorkspaceAgentState {
             .map(Arc::as_ref)
     }
 
+    pub(crate) fn bump_search_revision(&mut self) {
+        self.search_revision = self.search_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn effective_search_revision(&self) -> u64 {
+        self.threads.iter().fold(self.search_revision, |acc, t| {
+            acc.wrapping_add(t.search_content_rev)
+        })
+    }
+
     pub(crate) fn thread_mut_by_id(&mut self, thread_id: &str) -> Option<&mut ConversationThread> {
-        let found = self
-            .threads
+        self.threads
             .iter_mut()
             .find(|t| t.id == thread_id)
-            .map(Arc::make_mut);
-        if found.is_some() {
-            self.search_revision = self.search_revision.wrapping_add(1);
-        }
-        found
+            .map(Arc::make_mut)
     }
 
     pub(crate) fn active_thread(&self) -> Option<&ConversationThread> {
@@ -1867,7 +1892,7 @@ impl WorkspaceAgentState {
                 .map(|t| t.to_sidebar_summary())
                 .collect(),
             active_thread: active_arc,
-            search_revision: self.search_revision,
+            search_revision: self.effective_search_revision(),
             grants: self.grants.values().cloned().collect(),
             active_policy_epoch: policy_epoch,
             host_execution_backend: self.execution_guest.backend().display_name.to_owned(),
@@ -2066,6 +2091,7 @@ fn new_empty_thread(
         gate_store_epoch: 1,
         persistence_error: None,
         updated_at: short_now(),
+        search_content_rev: 0,
     }
 }
 
@@ -2076,8 +2102,10 @@ pub(crate) fn restore_unsent_draft(t: &mut ConversationThread, unsent: &str) {
     }
     if t.draft.trim().is_empty() {
         t.draft = trimmed.to_owned();
+        t.search_content_rev = t.search_content_rev.wrapping_add(1);
     } else if !t.draft.contains(trimmed) {
         t.draft = format!("{trimmed}\n{}", t.draft);
+        t.search_content_rev = t.search_content_rev.wrapping_add(1);
     }
 }
 
@@ -2823,27 +2851,58 @@ impl DesktopService {
     }
 
     pub fn workspace_save_thread_draft(&self, thread_id: &str, draft: &str) {
-        if let Some(t) = self
-            .lock_inner()
+        let mut g = self.lock_inner();
+        let changed = g
             .workspace_agent
             .thread_mut_by_id(thread_id)
-        {
-            t.draft = draft.to_owned();
+            .is_some_and(|t| {
+                if t.draft == draft {
+                    false
+                } else {
+                    t.draft = draft.to_owned();
+                    true
+                }
+            });
+        if changed {
+            g.workspace_agent.bump_search_revision();
         }
     }
 
     /// Searches whole canonical threads (`title`, `selected_model`, `draft`, all canonical
     /// `messages`, `compacted_summary`, and attachment filenames) with Unicode case-folding and
     /// whitespace normalization, returning matching stable thread IDs (zero plaintext disk index).
-    pub fn workspace_search_thread_ids(&self, raw_query: &str) -> BTreeSet<String> {
+    ///
+    /// Clones `Vec<Arc<ConversationThread>>` under the service lock and drops the lock before
+    /// scanning. When `active_draft_override` is `Some((thread_id, live_draft))`, `live_draft`
+    /// replaces persisted `t.draft` for that thread only so erasing a saved draft clears matches.
+    pub fn workspace_search_thread_ids_with_draft(
+        &self,
+        raw_query: &str,
+        active_draft_override: Option<(&str, &str)>,
+    ) -> BTreeSet<String> {
         let needle = normalize_search_text(raw_query);
-        let g = self.lock_inner();
-        g.workspace_agent
-            .threads
+        let threads: Vec<Arc<ConversationThread>> = {
+            let g = self.lock_inner();
+            g.workspace_agent.threads.clone()
+        };
+        threads
             .iter()
-            .filter(|t| needle.is_empty() || thread_matches_search(t, &needle))
+            .filter(|t| {
+                if needle.is_empty() {
+                    return true;
+                }
+                let draft_override = active_draft_override
+                    .filter(|(tid, _)| *tid == t.id)
+                    .map(|(_, d)| d);
+                thread_matches_search(t, &needle, draft_override)
+            })
             .map(|t| t.id.clone())
             .collect()
+    }
+
+    /// Searches whole canonical threads off-lock using persisted drafts.
+    pub fn workspace_search_thread_ids(&self, raw_query: &str) -> BTreeSet<String> {
+        self.workspace_search_thread_ids_with_draft(raw_query, None)
     }
 
     pub fn workspace_toggle_pin_thread(&self, thread_id: &str) -> WorkspaceAgentSnapshot {
@@ -2886,6 +2945,9 @@ impl DesktopService {
                 title: t.title.clone(),
                 updated_at: t.updated_at.clone(),
             });
+        }
+        if updated_title.is_some() {
+            g.workspace_agent.bump_search_revision();
         }
         if persist_full_meta {
             g.workspace_agent.persist_thread_meta(thread_id);
@@ -2950,6 +3012,7 @@ impl DesktopService {
         let mut g = self.lock_inner();
         let mut summary_to_log: Option<(String, PersistedSummaryEvent)> = None;
         let mut changed_tid: Option<String> = None;
+        let mut search_changed = false;
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             let completed_end = match t.messages.iter().position(|m| m.streaming) {
                 Some(idx) if idx > 0 && t.messages[idx - 1].role == "user" => idx - 1,
@@ -2959,10 +3022,11 @@ impl DesktopService {
             let completed = &t.messages[..completed_end];
             if completed.len() <= 4 {
                 if t.context_window_start_msg_id.is_none() {
-                    t.compacted_summary = Some(
-                        "Thread has 4 or fewer completed messages; full transcript stays in model context."
-                            .into(),
-                    );
+                    let note = "Thread has 4 or fewer completed messages; full transcript stays in model context.";
+                    if t.compacted_summary.as_deref() != Some(note) {
+                        t.compacted_summary = Some(note.into());
+                        search_changed = true;
+                    }
                 }
             } else {
                 let keep_from = completed.len() - 4;
@@ -3015,6 +3079,7 @@ impl DesktopService {
                     t.log_event("compact", summary.clone());
                     t.updated_at = short_now();
                     changed_tid = Some(t.id.clone());
+                    search_changed = true;
                     summary_to_log = Some((
                         t.id.clone(),
                         PersistedSummaryEvent {
@@ -3027,6 +3092,9 @@ impl DesktopService {
                 }
             }
             t.updated_at = short_now();
+        }
+        if search_changed {
+            g.workspace_agent.bump_search_revision();
         }
         if let Some((tid, ev)) = summary_to_log
             && let Ok(json) = serde_json::to_string(&ev)
@@ -3072,8 +3140,19 @@ impl DesktopService {
         g.workspace_agent
             .deleted_thread_ids
             .insert(thread_id.to_owned());
+        let removed_rev: u64 = g
+            .workspace_agent
+            .threads
+            .iter()
+            .filter(|t| t.id == thread_id)
+            .map(|t| t.search_content_rev)
+            .fold(0u64, u64::wrapping_add);
         g.workspace_agent.threads.retain(|t| t.id != thread_id);
-        g.workspace_agent.search_revision = g.workspace_agent.search_revision.wrapping_add(1);
+        g.workspace_agent.search_revision = g
+            .workspace_agent
+            .search_revision
+            .wrapping_add(removed_rev)
+            .wrapping_add(1);
         if g.workspace_agent.threads.is_empty() {
             let saved = g.workspace_agent.default_saved();
             let choice = g.workspace_agent.resolve_default_local_model_choice();
@@ -3349,6 +3428,7 @@ impl DesktopService {
         }
         if let Some(c) = new_contract {
             g.workspace_agent.worker_contract = c;
+            g.workspace_agent.bump_search_revision();
         }
         finish_ws_update(&mut g, None)
     }
@@ -3449,6 +3529,7 @@ impl DesktopService {
                 });
                 t.updated_at = short_now();
             }
+            g.workspace_agent.bump_search_revision();
             let payload = serde_json::json!({
                 "id": att_id,
                 "name": trimmed,
@@ -3481,6 +3562,7 @@ impl DesktopService {
             }
         }
         if removed {
+            g.workspace_agent.bump_search_revision();
             g.workspace_agent.persist_thread_snapshot(&active_id);
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
@@ -4023,6 +4105,7 @@ impl DesktopService {
                 );
                 t.updated_at = short_now();
             }
+            g.workspace_agent.bump_search_revision();
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(TurnSubmissionOutcome::Queued {
                 thread_id: thread_id.to_owned(),
@@ -4058,6 +4141,7 @@ impl DesktopService {
                 t.last_submission_rejected = Some(reason.clone());
                 t.run_state = AgentRunState::Stopped;
             }
+            g.workspace_agent.bump_search_revision();
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(TurnSubmissionOutcome::Rejected {
                 thread_id: thread_id.to_owned(),
@@ -4157,6 +4241,7 @@ impl DesktopService {
                 };
                 t.updated_at = short_now();
             }
+            g.workspace_agent.bump_search_revision();
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
             return Ok(TurnSubmissionOutcome::AwaitingDisclosure {
                 thread_id: thread_id.to_owned(),
@@ -4495,6 +4580,7 @@ impl DesktopService {
                     msg
                 };
                 t.updated_at = short_now();
+                g.workspace_agent.bump_search_revision();
                 g.workspace_agent.persist_completed_turn(
                     thread_id,
                     user_msg,
@@ -6070,7 +6156,9 @@ impl DesktopService {
     }
 }
 
-fn normalize_search_text(raw: &str) -> String {
+/// Shared Unicode search normalization (collapse whitespace + full Unicode case-folding)
+/// reused across `cloak-desktop-service` and `cloak-desktop` UI search views.
+pub fn normalize_search_text(raw: &str) -> String {
     raw.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -6112,11 +6200,16 @@ fn apply_execution_guest_probe_locked(
     next
 }
 
-fn thread_matches_search(t: &ConversationThread, needle: &str) -> bool {
+fn thread_matches_search(
+    t: &ConversationThread,
+    needle: &str,
+    draft_override: Option<&str>,
+) -> bool {
     let contains = |text: &str| !text.is_empty() && normalize_search_text(text).contains(needle);
+    let effective_draft = draft_override.unwrap_or(t.draft.as_str());
     contains(&t.title)
         || contains(&t.selected_model)
-        || contains(&t.draft)
+        || contains(effective_draft)
         || t.compacted_summary.as_deref().is_some_and(contains)
         || t.messages.iter().any(|m| contains(&m.content))
         || t.attachments.iter().any(|a| contains(&a.filename))

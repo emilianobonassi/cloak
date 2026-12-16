@@ -442,9 +442,37 @@ impl GlobalHotkeySpec {
     /// Canonical `(lowercase_key, sorted_lowercase_modifiers)` chord identity.
     pub fn canonical_chord(&self) -> (String, Vec<String>) {
         (
-            self.key.trim().to_ascii_lowercase(),
+            normalize_hotkey_key_name(&self.key),
             self.normalized_modifiers(),
         )
+    }
+
+    /// Matches a live keystroke `(raw_key, platform_cmd, ctrl, alt, shift)` against this spec.
+    pub fn matches_chord(
+        &self,
+        raw_key: &str,
+        platform_cmd: bool,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    ) -> bool {
+        let norm_key = normalize_hotkey_key_name(raw_key);
+        let spec_key = normalize_hotkey_key_name(&self.key);
+        if norm_key.is_empty() || norm_key != spec_key {
+            return false;
+        }
+        let (mut want_cmd, mut want_ctrl, mut want_alt, mut want_shift) =
+            (false, false, false, false);
+        for m in &self.modifiers {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "cmd" | "super" | "meta" => want_cmd = true,
+                "ctrl" => want_ctrl = true,
+                "alt" => want_alt = true,
+                "shift" => want_shift = true,
+                _ => return false,
+            }
+        }
+        platform_cmd == want_cmd && ctrl == want_ctrl && alt == want_alt && shift == want_shift
     }
 
     pub fn validate(&self) -> Result<(), PlatformError> {
@@ -493,10 +521,200 @@ impl GlobalHotkeySpec {
     }
 }
 
+/// Normalizes key names across GPUI, Carbon, Win32, and X11 (`" "` -> `"space"`, etc.).
+pub fn normalize_hotkey_key_name(raw: &str) -> String {
+    if raw == " " {
+        return "space".into();
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "space" | "spacebar" => "space".into(),
+        "return" | "enter" => "enter".into(),
+        "esc" | "escape" => "escape".into(),
+        "arrowup" | "up" => "up".into(),
+        "arrowdown" | "down" => "down".into(),
+        "arrowleft" | "left" => "left".into(),
+        "arrowright" | "right" => "right".into(),
+        other => other.to_owned(),
+    }
+}
+
+/// Scope of hotkey delivery supported by the live desktop session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlobalHotkeyScope {
+    /// OS-wide global hotkeys fire even when another application has focus.
+    Global,
+    /// Compositor or headless session restricts grabs; shortcuts work inside Cloak windows only.
+    InAppOnly,
+}
+
+/// Honest runtime report of the active host OS global hotkey backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalHotkeyBackendStatus {
+    pub scope: GlobalHotkeyScope,
+    pub backend_label: String,
+    pub status_label: String,
+    pub detail: String,
+}
+
+/// Event emitted when a registered native OS global hotkey fires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalHotkeyEvent {
+    pub action_id: String,
+}
+
+/// Thread-safe callback invoked by the native OS hotkey backend when a global chord fires.
+pub type HotkeyEventCallback = Arc<dyn Fn(GlobalHotkeyEvent) + Send + Sync>;
+
 pub trait GlobalHotkeyRegistry: Send + Sync {
     fn register(&self, spec: GlobalHotkeySpec) -> Result<(), PlatformError>;
     fn unregister(&self, action_id: &str) -> Result<bool, PlatformError>;
     fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec>;
+}
+
+/// Cross-platform native OS global hotkey manager (macOS Carbon `RegisterEventHotKey`,
+/// Windows Win32 `RegisterHotKey`, Linux X11 `XGrabKey` / honest Wayland `InAppOnly`).
+pub struct NativeGlobalHotkeyManager {
+    #[cfg(target_os = "macos")]
+    inner: macos::MacOsCarbonHotkeyBackend,
+    #[cfg(target_os = "windows")]
+    inner: windows::WindowsGlobalHotkeyBackend,
+    #[cfg(target_os = "linux")]
+    inner: linux::LinuxGlobalHotkeyBackend,
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    inner: InMemoryHotkeyRegistry,
+}
+
+impl NativeGlobalHotkeyManager {
+    pub fn new(callback: HotkeyEventCallback) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                inner: macos::MacOsCarbonHotkeyBackend::new(callback),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                inner: windows::WindowsGlobalHotkeyBackend::new(callback),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self {
+                inner: linux::LinuxGlobalHotkeyBackend::new(callback),
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = callback;
+            Self {
+                inner: InMemoryHotkeyRegistry::default(),
+            }
+        }
+    }
+
+    pub fn status(&self) -> GlobalHotkeyBackendStatus {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.status()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.status()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.status()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            GlobalHotkeyBackendStatus {
+                scope: GlobalHotkeyScope::InAppOnly,
+                backend_label: "In-app fallback".into(),
+                status_label: "In-app only".into(),
+                detail: "Global hotkeys are not implemented for this operating system.".into(),
+            }
+        }
+    }
+
+    /// Registers or rebinds `spec` atomically: if OS registration fails or conflicts, the
+    /// previously active binding for `spec.action_id` remains untouched.
+    pub fn rebind_atomic(&self, spec: GlobalHotkeySpec) -> Result<(), PlatformError> {
+        self.register(spec)
+    }
+
+    /// Synchronizes all active bindings to `desired`. Rolls back to previous bindings if any
+    /// new chord fails OS registration.
+    pub fn sync_bindings(&self, desired: &[GlobalHotkeySpec]) -> Result<(), PlatformError> {
+        let previous = self.active_hotkeys();
+        let desired_ids: BTreeSet<&str> = desired.iter().map(|s| s.action_id.as_str()).collect();
+        let mut seen_chords: BTreeMap<(String, Vec<String>), &str> = BTreeMap::new();
+        for spec in desired {
+            let mut norm = spec.clone();
+            norm.modifiers = norm.normalized_modifiers();
+            norm.validate()?;
+            let chord = norm.canonical_chord();
+            if let Some(other) = seen_chords.insert(chord, spec.action_id.as_str())
+                && other != spec.action_id
+            {
+                return Err(PlatformError::InvalidInput(format!(
+                    "shortcut '{}' is already bound to '{other}'",
+                    spec.display_keys
+                )));
+            }
+        }
+        // Unregister removed actions first, then register/update each desired binding.
+        for prev in &previous {
+            if !desired_ids.contains(prev.action_id.as_str()) {
+                let _ = self.unregister(&prev.action_id);
+            }
+        }
+        // Handle swaps between two actions (e.g. A<->B) by unregistering colliding targets first.
+        let mut temp_unregistered: Vec<GlobalHotkeySpec> = Vec::new();
+        for spec in desired {
+            let mut norm = spec.clone();
+            norm.modifiers = norm.normalized_modifiers();
+            let chord = norm.canonical_chord();
+            let colliding_prev: Vec<GlobalHotkeySpec> = self
+                .active_hotkeys()
+                .into_iter()
+                .filter(|cur| cur.action_id != norm.action_id && cur.canonical_chord() == chord)
+                .collect();
+            for c in colliding_prev {
+                if self.unregister(&c.action_id).is_ok() {
+                    temp_unregistered.push(c);
+                }
+            }
+            if let Err(err) = self.register(norm) {
+                for cur in self.active_hotkeys() {
+                    let _ = self.unregister(&cur.action_id);
+                }
+                for old in previous {
+                    let _ = self.register(old);
+                }
+                let _ = temp_unregistered;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl GlobalHotkeyRegistry for NativeGlobalHotkeyManager {
+    fn register(&self, spec: GlobalHotkeySpec) -> Result<(), PlatformError> {
+        self.inner.register(spec)
+    }
+
+    fn unregister(&self, action_id: &str) -> Result<bool, PlatformError> {
+        self.inner.unregister(action_id)
+    }
+
+    fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec> {
+        self.inner.active_hotkeys()
+    }
 }
 
 #[derive(Default)]

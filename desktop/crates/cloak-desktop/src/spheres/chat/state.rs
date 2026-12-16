@@ -102,6 +102,7 @@ pub(crate) struct ChatUiState {
     pub search_cache_query: String,
     pub search_cache_revision: u64,
     pub search_cache_live_draft: String,
+    pub search_cache_active_thread_id: String,
     pub search_cache_matched_ids: Option<BTreeSet<String>>,
     pub rename_input: Entity<InputState>,
     pub renaming_thread_id: Option<String>,
@@ -164,6 +165,7 @@ impl ChatUiState {
             search_cache_query: String::new(),
             search_cache_revision: 0,
             search_cache_live_draft: String::new(),
+            search_cache_active_thread_id: String::new(),
             search_cache_matched_ids: None,
             rename_input,
             renaming_thread_id: None,
@@ -198,9 +200,23 @@ impl ChatUiState {
         next_gen
     }
 
-    /// Synchronizes the virtualized `MessageScrollerState` across thread switches and
-    /// `/break-ui` modes while saving & restoring per-thread scroll positions.
-    pub fn sync_scroller(&mut self, thread_key: &str, item_count: usize, cx: &mut Context<Self>) {
+    /// Synchronizes the virtualized `MessageScrollerState` across thread switches,
+    /// pop-out dock returns, and `/break-ui` modes while saving & restoring per-thread scroll offsets.
+    pub fn sync_scroller(
+        &mut self,
+        thread_key: &str,
+        item_count: usize,
+        returned_scroll: Option<ListOffset>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(off) = returned_scroll {
+            self.saved_scroll_tops.insert(thread_key.to_owned(), off);
+            if self.scroller_thread_key == thread_key && off.item_ix < item_count {
+                self.scroller.update(cx, |sc, cx| {
+                    sc.scroll_to_offset(off, cx);
+                });
+            }
+        }
         if self.scroller_thread_key != thread_key {
             if !self.scroller_thread_key.is_empty() {
                 let prev_top = self.scroller.read(cx).logical_scroll_top();

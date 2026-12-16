@@ -21,19 +21,72 @@ use cloak_platform::migration::{
     LegacyMigrator, LegacySourcePlatform, MigrationExecutionConfig, MigrationRunReport,
 };
 use cloak_platform::windows::WindowsDpapiVault;
-use cloak_platform::{GlobalHotkeySpec, InMemorySecretVault, SecretVault};
+use cloak_platform::{
+    GlobalHotkeyBackendStatus, GlobalHotkeyEvent, GlobalHotkeyScope, GlobalHotkeySpec,
+    InMemorySecretVault, NativeGlobalHotkeyManager, SecretVault, normalize_hotkey_key_name,
+};
 use cloak_ui_kit::{AgentDetailsSpec, BreakUiMode, ElementTier};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, BorrowAppContext as _, Entity, FocusHandle, Global, KeyDownEvent,
-    Subscription, WeakEntity, Window, WindowId,
+    Keystroke, Subscription, WeakEntity, Window, WindowId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
 use uuid::Uuid;
+
+static ACTIVE_SHORTCUTS_MIRROR: OnceLock<RwLock<Vec<GlobalHotkeySpec>>> = OnceLock::new();
+
+fn default_shortcuts_list() -> Vec<GlobalHotkeySpec> {
+    vec![
+        GlobalHotkeySpec::default_quick_bar(),
+        GlobalHotkeySpec::default_command_wheel(),
+        GlobalHotkeySpec::default_pop_out_chat(),
+    ]
+}
+
+fn ensure_canonical_shortcuts(shortcuts: &mut Vec<GlobalHotkeySpec>) {
+    for def in default_shortcuts_list() {
+        if !shortcuts.iter().any(|s| s.action_id == def.action_id) {
+            shortcuts.push(def);
+        }
+    }
+    for s in shortcuts.iter_mut() {
+        s.modifiers = s.normalized_modifiers();
+        s.key = normalize_hotkey_key_name(&s.key);
+    }
+}
+
+fn shortcuts_mirror() -> &'static RwLock<Vec<GlobalHotkeySpec>> {
+    ACTIVE_SHORTCUTS_MIRROR.get_or_init(|| RwLock::new(default_shortcuts_list()))
+}
+
+fn sync_shortcuts_mirror(shortcuts: &[GlobalHotkeySpec]) {
+    if let Ok(mut guard) = shortcuts_mirror().write() {
+        *guard = shortcuts.to_vec();
+    }
+}
+
+/// Process-wide lightweight chord check used by capture-phase key handling so user-rebound
+/// shortcuts (Quick Bar, Command Wheel, Pop-Out Chat) are recognized even inside focused inputs.
+pub fn mirror_matches_any_shortcut(keystroke: &Keystroke) -> bool {
+    let Ok(guard) = shortcuts_mirror().read() else {
+        return false;
+    };
+    guard.iter().any(|spec| {
+        spec.matches_chord(
+            &keystroke.key,
+            keystroke.modifiers.platform,
+            keystroke.modifiers.control,
+            keystroke.modifiers.alt,
+            keystroke.modifiers.shift,
+        )
+    })
+}
 
 macro_rules! labeled_pref_enum {
     ($name:ident { $($var:ident => $lbl:literal),+ $(,)? }) => {
@@ -975,14 +1028,15 @@ impl SettingsUiState {
         let Some(action_id) = self.d.recording_shortcut_id.clone() else {
             return (false, false);
         };
-        let key = ev.keystroke.key.as_str();
-        if key == "escape" {
+        let raw_key = ev.keystroke.key.as_str();
+        let norm_key = normalize_hotkey_key_name(raw_key);
+        if norm_key == "escape" {
             self.d.recording_shortcut_id = None;
             self.d.shortcut_error = None;
             return (true, false);
         }
         if matches!(
-            key.to_ascii_lowercase().as_str(),
+            norm_key.as_str(),
             "shift" | "control" | "ctrl" | "alt" | "option" | "cmd" | "super" | "meta" | "platform"
         ) {
             return (true, false);
@@ -999,9 +1053,9 @@ impl SettingsUiState {
         .collect();
         let mut spec = GlobalHotkeySpec {
             action_id: action_id.clone(),
-            display_keys: format_shortcut_display(&mods, key),
+            display_keys: format_shortcut_display(&mods, &norm_key),
             modifiers: mods,
-            key: key.trim().to_owned(),
+            key: norm_key,
             hold_flick_supported: action_id == "command_wheel",
         };
         spec.modifiers = spec.normalized_modifiers();
@@ -1288,12 +1342,15 @@ impl SettingsUiState {
     }
 }
 
-/// Canonical DB-scoped preference store + per-window transient UI registry.
+/// Canonical DB-scoped preference store + per-window transient UI registry +
+/// native OS global hotkey backend.
 #[derive(Default)]
 pub struct SettingsGlobal {
     prefs_by_path: BTreeMap<PathBuf, PersistedSettings>,
     load_error_by_path: BTreeMap<PathBuf, String>,
     windows: BTreeMap<String, SettingsUiState>,
+    hotkey_manager: Option<Arc<NativeGlobalHotkeyManager>>,
+    hotkey_errors: BTreeMap<String, String>,
 }
 
 impl Global for SettingsGlobal {}
@@ -1304,6 +1361,183 @@ impl SettingsGlobal {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("settings-prefs.json")
+    }
+
+    /// Initializes the real native OS global hotkey backend once per GPUI `App` and registers
+    /// persisted bindings best-effort (recording any OS conflict honestly instead of hiding it).
+    pub fn init_native_hotkeys(
+        window_id: &str,
+        db_path: &Path,
+        cx: &mut App,
+    ) -> Option<smol::channel::Receiver<GlobalHotkeyEvent>> {
+        let pkey = Self::prefs_key(db_path);
+        Self::ensure_app(window_id, db_path, cx);
+        if cx.global::<Self>().hotkey_manager.is_some() {
+            return None;
+        }
+        let (tx, rx) = smol::channel::bounded::<GlobalHotkeyEvent>(32);
+        let mgr = Arc::new(NativeGlobalHotkeyManager::new(Arc::new(move |ev| {
+            let _ = tx.try_send(ev);
+        })));
+        let initial_shortcuts = cx
+            .global::<Self>()
+            .prefs_by_path
+            .get(&pkey)
+            .map(|p| p.shortcuts.clone())
+            .unwrap_or_else(default_shortcuts_list);
+        let mut errors = BTreeMap::new();
+        for spec in &initial_shortcuts {
+            if let Err(err) = mgr.rebind_atomic(spec.clone()) {
+                errors.insert(spec.action_id.clone(), err.to_string());
+            }
+        }
+        sync_shortcuts_mirror(&initial_shortcuts);
+        cx.update_global::<Self, _>(|g, _| {
+            g.hotkey_manager = Some(mgr);
+            g.hotkey_errors = errors;
+        });
+        Some(rx)
+    }
+
+    pub fn hotkey_backend_status(cx: &App) -> GlobalHotkeyBackendStatus {
+        if let Some(mgr) = cx
+            .try_global::<Self>()
+            .and_then(|g| g.hotkey_manager.as_ref())
+        {
+            return mgr.status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            GlobalHotkeyBackendStatus {
+                scope: GlobalHotkeyScope::Global,
+                backend_label: "macOS Carbon RegisterEventHotKey".into(),
+                status_label: "Global (macOS Carbon)".into(),
+                detail: "Active across all apps via Carbon RegisterEventHotKey.".into(),
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            GlobalHotkeyBackendStatus {
+                scope: GlobalHotkeyScope::Global,
+                backend_label: "Win32 RegisterHotKey".into(),
+                status_label: "Global (Windows Win32)".into(),
+                detail: "Active across all desktop windows via Win32 RegisterHotKey.".into(),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let xdg = std::env::var("XDG_SESSION_TYPE").ok();
+            let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+            let x11 = std::env::var("DISPLAY").ok();
+            cloak_platform::linux::detect_linux_hotkey_status_from_env(
+                xdg.as_deref(),
+                wayland.as_deref(),
+                x11.as_deref(),
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            GlobalHotkeyBackendStatus {
+                scope: GlobalHotkeyScope::InAppOnly,
+                backend_label: "In-app fallback".into(),
+                status_label: "In-app only".into(),
+                detail: "Global hotkeys are not implemented on this host OS.".into(),
+            }
+        }
+    }
+
+    pub fn hotkey_registration_errors(cx: &App) -> BTreeMap<String, String> {
+        cx.try_global::<Self>()
+            .map(|g| g.hotkey_errors.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_recording_shortcut(window_id: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .is_some_and(|ui| ui.d.recording_shortcut_id.is_some())
+    }
+
+    pub fn shortcut_display_for(
+        window_id: &str,
+        db_path: &Path,
+        action_id: &str,
+        cx: &mut App,
+    ) -> String {
+        let (_, prefs) = Self::ensure(window_id, db_path, cx);
+        prefs
+            .shortcuts
+            .iter()
+            .find(|s| s.action_id == action_id)
+            .map(|s| s.display_keys.clone())
+            .unwrap_or_else(|| match action_id {
+                "quick_bar" => GlobalHotkeySpec::default_quick_bar().display_keys,
+                "command_wheel" => GlobalHotkeySpec::default_command_wheel().display_keys,
+                "pop_out_chat" => GlobalHotkeySpec::default_pop_out_chat().display_keys,
+                _ => String::new(),
+            })
+    }
+
+    pub fn match_shortcut_action(
+        window_id: &str,
+        db_path: &Path,
+        keystroke: &Keystroke,
+        cx: &mut App,
+    ) -> Option<String> {
+        let (_, prefs) = Self::ensure(window_id, db_path, cx);
+        prefs
+            .shortcuts
+            .iter()
+            .find(|spec| {
+                spec.matches_chord(
+                    &keystroke.key,
+                    keystroke.modifiers.platform,
+                    keystroke.modifiers.control,
+                    keystroke.modifiers.alt,
+                    keystroke.modifiers.shift,
+                )
+            })
+            .map(|spec| spec.action_id.clone())
+    }
+
+    pub fn reset_shortcuts_to_defaults(window_id: &str, db_path: &Path, cx: &mut App) -> bool {
+        Self::mutate_both_checked(window_id, db_path, cx, |ui, prefs| {
+            prefs.shortcuts = default_shortcuts_list();
+            ui.d.recording_shortcut_id = None;
+            ui.d.shortcut_error = None;
+            ui.d.status_banner = Some("Global shortcuts restored to defaults.".into());
+            ((), true)
+        })
+        .1
+    }
+
+    fn apply_native_shortcut_update(
+        mgr: &NativeGlobalHotkeyManager,
+        prev: &[GlobalHotkeySpec],
+        next: &[GlobalHotkeySpec],
+        errors: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let changed: Vec<&GlobalHotkeySpec> = next
+            .iter()
+            .filter(|n| {
+                prev.iter()
+                    .find(|p| p.action_id == n.action_id)
+                    .is_none_or(|p| p.canonical_chord() != n.canonical_chord())
+            })
+            .collect();
+        let removed_any = prev
+            .iter()
+            .any(|p| !next.iter().any(|n| n.action_id == p.action_id));
+        if changed.len() == 1 && !removed_any {
+            let target = changed[0];
+            mgr.rebind_atomic(target.clone())
+                .map_err(|e| e.to_string())?;
+            errors.remove(&target.action_id);
+            return Ok(());
+        }
+        mgr.sync_bindings(next).map_err(|e| e.to_string())?;
+        errors.clear();
+        Ok(())
     }
 
     pub fn pending_external_for(
@@ -1352,13 +1586,16 @@ impl SettingsGlobal {
             cx.update_global::<Self, _>(|g, _| {
                 if !g.prefs_by_path.contains_key(&pkey) {
                     match load_persisted_settings(&pkey) {
-                        Ok(loaded) => {
+                        Ok(mut loaded) => {
+                            ensure_canonical_shortcuts(&mut loaded.shortcuts);
+                            sync_shortcuts_mirror(&loaded.shortcuts);
                             g.prefs_by_path.insert(pkey.clone(), loaded);
                             g.load_error_by_path.remove(&pkey);
                         }
                         Err(err) => {
-                            g.prefs_by_path
-                                .insert(pkey.clone(), PersistedSettings::default());
+                            let defaults = PersistedSettings::default();
+                            sync_shortcuts_mirror(&defaults.shortcuts);
+                            g.prefs_by_path.insert(pkey.clone(), defaults);
                             g.load_error_by_path.insert(pkey.clone(), err);
                         }
                     }
@@ -1670,10 +1907,36 @@ impl SettingsGlobal {
                 if !dirty {
                     return (out, true, Vec::new());
                 }
+                let shortcuts_changed = candidate.shortcuts != prev_prefs.shortcuts;
+                if shortcuts_changed {
+                    ensure_canonical_shortcuts(&mut candidate.shortcuts);
+                    if let Some(mgr) = g.hotkey_manager.clone() {
+                        let mut next_errors = g.hotkey_errors.clone();
+                        if let Err(err) = Self::apply_native_shortcut_update(
+                            &mgr,
+                            &prev_prefs.shortcuts,
+                            &candidate.shortcuts,
+                            &mut next_errors,
+                        ) {
+                            let ui = g.windows.get_mut(window_id).expect("ui");
+                            ui.d.status_banner = prev_banner;
+                            ui.d.drafts = prev_drafts;
+                            ui.d.sync_inputs_mask = prev_mask;
+                            ui.d.recording_shortcut_id = None;
+                            ui.d.shortcut_error =
+                                Some(format!("{err} Kept previous working shortcut binding."));
+                            return (out, false, Vec::new());
+                        }
+                        g.hotkey_errors = next_errors;
+                    }
+                }
                 match save_persisted_settings(&pkey, &candidate) {
                     Ok(()) => {
                         let old_fields = synced_pref_fields(&prev_prefs);
                         let new_fields = synced_pref_fields(&candidate);
+                        if shortcuts_changed {
+                            sync_shortcuts_mirror(&candidate.shortcuts);
+                        }
                         g.prefs_by_path.insert(pkey.clone(), candidate);
                         g.load_error_by_path.remove(&pkey);
                         let mut peer_parents = Vec::new();
@@ -1701,6 +1964,9 @@ impl SettingsGlobal {
                         (out, true, peer_parents)
                     }
                     Err(err) => {
+                        if shortcuts_changed && let Some(mgr) = g.hotkey_manager.clone() {
+                            let _ = mgr.sync_bindings(&prev_prefs.shortcuts);
+                        }
                         let ui = g.windows.get_mut(window_id).expect("ui");
                         ui.d.status_banner = prev_banner;
                         ui.d.drafts = prev_drafts;
@@ -1740,21 +2006,21 @@ impl SettingsGlobal {
     }
 
     pub fn on_hard_lock(cx: &mut App) {
-        if !cx.has_global::<Self>() {
-            return;
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|g, _| {
+                for ui in g.windows.values_mut() {
+                    ui.d.chrome_manager.hide_all_for_lock();
+                    ui.d.quick_bar.dismiss_and_purge(&mut ui.d.chrome_manager);
+                    ui.d.tripwire_hud
+                        .block_all_on_lock(&mut ui.d.chrome_manager);
+                    ui.d.popout_chat.close_on_lock(&mut ui.d.chrome_manager);
+                    ui.d.pending_external_browser = None;
+                    ui.d.recording_shortcut_id = None;
+                    ui.d.restore_confirm_open = false;
+                }
+            });
         }
-        cx.update_global::<Self, _>(|g, _| {
-            for ui in g.windows.values_mut() {
-                ui.d.chrome_manager.hide_all_for_lock();
-                ui.d.quick_bar.dismiss_and_purge(&mut ui.d.chrome_manager);
-                ui.d.tripwire_hud
-                    .block_all_on_lock(&mut ui.d.chrome_manager);
-                ui.d.popout_chat.close_on_lock(&mut ui.d.chrome_manager);
-                ui.d.pending_external_browser = None;
-                ui.d.recording_shortcut_id = None;
-                ui.d.restore_confirm_open = false;
-            }
-        });
+        crate::spheres::chat::popout::close_all_popouts_for_lock(cx);
     }
 }
 

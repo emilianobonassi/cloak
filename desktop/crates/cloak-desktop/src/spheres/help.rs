@@ -642,16 +642,38 @@ impl WorkspaceWindow {
                     .children(hits.into_iter().take(60).map(|hit| {
                         let selected = hit.key == self.help_active_key;
                         let key_clone = hit.key.clone();
+                        let anchor_clone = hit.matched_anchor.clone();
+                        let snippet_opt = (!query.trim().is_empty())
+                            .then_some(hit.matched_snippet)
+                            .flatten();
                         let btn_id = format!("help-page-{}", hit.key.replace('/', "-"));
                         let mut btn = Button::new(btn_id)
                             .xsmall()
                             .w_full()
                             .label(format!("[{}] {}", hit.group, hit.title))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate_help_page(&key_clone, cx);
+                                let _ = this.navigate_help_page_anchor(
+                                    &key_clone,
+                                    anchor_clone.clone(),
+                                    cx,
+                                );
                             }));
                         btn = if selected { btn.primary() } else { btn.ghost() };
-                        btn
+                        v_flex().w_full().min_w_0().gap_0p5().child(btn).when_some(
+                            snippet_opt,
+                            |row, snippet| {
+                                row.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px_2()
+                                        .pb_1()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(snippet),
+                                )
+                            },
+                        )
                     })),
             );
 
