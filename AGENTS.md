@@ -1,8 +1,8 @@
 # Regents Cloak: agent instructions
 
-Live desktop release line as of `2026-12-15`:
-- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.4` 3-OS release line superseding `0.11.3 (1474)` (adds the 6-sector Apps Radial Command Wheel, native virtualized POIDH/Pearl/Yukon lists with inline filters, `0.0px` `320px` flagship responsive layouts, Antseed/pack `WriteDrafts` + principal binding, `SandboxedLinePipe`/Tor teardown fixes, `-4,407` lines of structural deduplication, zero Rust `1.100.1` wallet warnings, tightened diff-mode guards, and `50` TLA+ models / `233` configs; Aztec/PQAI/SEAL/Tacit/Zama mainnet locks remain active).
-- **Windows 11 & Linux (`0.11.4` source / live prereleases):** Source manifests aligned at `0.11.4` for `windows-hyperv-boot.yml` and `linux-release.yml` (published prereleases remain on their live tags until `windows-0.11.4` / `linux-0.11.4` publish).
+Live desktop release line as of `2026-12-16`:
+- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.5` 3-OS release line superseding `0.11.4 (1496)` (ships Cloak Agent v1 with native `llama-worker` structured tool calling across all 10/10 `.llama` models + live `PolicyEpoch` sync + monotonic `(generation, revision)` snapshots, Taskmarket 10x Workbench with Action-Graph readiness + native virtualized scrolling + P0–P2 state-machine fixes, Privacy Shield / `mcp-proxy` / `mcp-bridge` / agent wirers P0–P1 hardening, split legacy + desktop GPUI LOC budgets, and `50` TLA+ models / `233` configs; Aztec/PQAI/SEAL/Tacit/Zama mainnet locks remain active).
+- **Windows 11 & Linux (`0.11.5` source / live prereleases):** Source manifests aligned at `0.11.5` for `windows-hyperv-boot.yml` and `linux-release.yml` (published prereleases remain on their live tags until `windows-0.11.5` / `linux-0.11.5` publish).
 
 Verify each platform's release record, signed artifact, and download independently before announcing availability. Never describe unshipped `main` commits as released.
 

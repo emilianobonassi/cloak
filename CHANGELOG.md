@@ -4,6 +4,17 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+## v0.11.5 (Stable + Beta · 3-OS Source Release) — 2026-12-16
+
+Synchronized Stable + Beta release (`origin/main` == `origin/beta`) bumping macOS, Windows, and Linux source manifests to `0.11.5` atop `0.11.4 (1496)`. Published Windows and Linux installers remain on their live prerelease tags until `windows-0.11.5` / `linux-0.11.5` publish, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, and Zama (Sepolia) mainnet locks remain active pending independent security audit.
+
+### Cloak Agent v1 & Taskmarket 10x Workbench
+- **Cloak Agent v1 (macOS, Windows & Linux):** Shipped Cloak Agent v1 with native `llama-worker` structured tool calling across all 10/10 built-in `.llama` models (`supportsTools: true`), live `PolicyEpochStore::observe` synchronization, monotonic `(generation, revision)` snapshot ordering, and Privacy Shield semver validation fixes.
+- **Taskmarket 10x Workbench (macOS, Windows & Linux):** Upgraded the Taskmarket workbench with a cleaner zero-badge-soup hierarchy, Action-Graph readiness guidance, native virtualized scrolling across long task and submission lists, and P0–P2 state-machine fixes.
+
+### Privacy Shield, MCP Bridge & Agent Wirer Hardening
+- **Privacy Shield, `mcp-proxy` / `mcp-bridge` & Agent Wirers Hardening:** Closed P0-1..7 and P1-8..12 hardening findings across secret scanning, remote MCP response scrubbing, explicit `--config` path validation in `cloak mcp-bridge` before falling back to defaults, YAML sequence indentation matching for Continue MCP configs, macOS Hermes active-model routing status (`Model not routed`), plain-English error messages, and split legacy + desktop GPUI LOC and public-copy guards (`50` Everystate TLA+ models / `233` configs).
+
 ## v0.11.4 (Stable + Beta · 3-OS Source Release) — 2026-12-16
 
 Synchronized Stable + Beta release (`origin/main` == `origin/beta`) bumping macOS, Windows, and Linux source manifests to `0.11.4` atop `0.11.3 (1474)`. Published Windows and Linux installers remain on their live prerelease tags until `windows-0.11.4` / `linux-0.11.4` publish, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, and Zama (Sepolia) mainnet locks remain active pending independent security audit.
