@@ -524,7 +524,7 @@ async function run(exe, proofDir) {
     async function ensureLocalModel() {
       await workspaceTools.ensureModelDownloaded(page(), starterModel);
       const start = button("Start " + starterModel);
-      const serving = page().getByText("Serving", {exact:true}).first();
+      const serving = page().getByText(/^(Serving|Running)$/).first();
       await start.or(serving).first().waitFor({timeout:35000});
       if (await start.isVisible()) await start.click();
       await serving.waitFor({timeout:120000});
@@ -559,7 +559,7 @@ async function run(exe, proofDir) {
     await workspaceTools.ensureModelDownloaded(page(), "Qwen3 4B");
     await button("Start Qwen3 4B").waitFor({timeout:35000});
     await button("Start Qwen3 4B").click();
-    await page().getByText("Serving",{exact:true}).waitFor({timeout:180000});
+    await page().getByText(/^(Serving|Running)$/).first().waitFor({timeout:180000});
     await openFilesSearch();
     await chooseAgreements();
     await button("Ask local model").click();

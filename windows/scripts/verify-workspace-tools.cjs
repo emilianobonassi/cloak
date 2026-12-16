@@ -37,7 +37,7 @@ async function ensureModelDownloaded(page, modelName) {
   };
   const start = button('Start ' + modelName);
   const download = button('Download ' + modelName).or(button('Continue ' + modelName)).first();
-  const serving = page.getByText('Serving', {exact: true}).first();
+  const serving = page.getByText(/^(Serving|Running)$/).first();
   const fastTab = page.locator('#local-models-tab-fastDecisions')
     .or(page.getByRole('tab', {name: /^Fast Decisions\b/})).first();
   const revealModel = async () => {
@@ -67,7 +67,7 @@ async function ensureModelDownloaded(page, modelName) {
 async function runTools({page, app, proofDir, record, chooseNative, assets = __dirname}) {
   const result={checks:[],limitations:[],errors:[]};
   const button = name=>page.getByRole('button',{name,exact:true});
-  const toolTab = name=>page.getByRole('radio',{name,exact:true}).or(button(name)).first();
+  const toolTab = name=>page.getByRole('tab',{name,exact:true}).or(page.getByRole('radio',{name,exact:true})).or(button(name)).first();
   const tools = async ()=>{await button('Local').click();await page.getByRole('radio',{name:'Voice & Media',exact:true}).click();};
   async function expectResult(success, section, timeout) {
     const error=page.getByRole('region',{name:section,exact:true}).getByRole('alert');
@@ -131,7 +131,7 @@ async function runTools({page, app, proofDir, record, chooseNative, assets = __d
     const start=button('Start '+name);
     await ensureModelDownloaded(page, name);
     if(await start.isVisible()) await start.click();
-    await page.getByText('Serving',{exact:true}).first().waitFor({timeout:120000});
+    await page.getByText(/^(Serving|Running)$/).first().waitFor({timeout:120000});
     await tools();await toolTab('Translate').click();
     await page.getByLabel('Text to translate').fill('Good morning. Thank you.');
     await button('Translate offline').click();
