@@ -9,6 +9,7 @@ use cloak_core::models::{
     DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, OFFLINE_DATASETS_JSON,
     TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
 };
+use cloak_desktop_service::domains::workspace_agent::execution_guest::current_host_supports_isolated_checks;
 use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry, OfflinePackStatus};
 use cloak_ui_kit::{format_bytes, human_plural};
 use serde::Deserialize;
@@ -461,7 +462,11 @@ impl OfflinePackGroup {
                 "Optional on-device engines and offline reference libraries searchable in Local chats."
             }
             Self::PrivateCloudSandbox => {
-                "Optional Linux guest and isolation runtimes. Execution-only Linux checks run offline once installed."
+                if current_host_supports_isolated_checks() {
+                    "Optional Linux guest and isolation runtimes. Execution-only Linux checks run offline once installed."
+                } else {
+                    "Isolated Linux checks require Apple Silicon macOS. File review, apply, and undo stay available everywhere."
+                }
             }
             Self::PrivateMoneyTor => {
                 "Opt-in — only needed if you use Private Funds. Downloads strictly over Tor so GitHub and your ISP do not log opt-in."

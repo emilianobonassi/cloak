@@ -80,28 +80,6 @@ impl CloakSphere {
     }
 }
 
-/// Profile-dependent Cloud & Credits tabs matching `WalletView.swift` & `navigation.ts`.
-pub fn cloud_tabs_for_profile(profile: SecurityProfile) -> &'static [&'static str] {
-    match profile {
-        SecurityProfile::LocalOnly => &[],
-        SecurityProfile::AnonCloud => &["Anon Inference (zkAPI)", "Activity"],
-        SecurityProfile::PrivateCloud => &[
-            "Overview",
-            "Anon Inference (zkAPI)",
-            "NEAR AI",
-            "Phala",
-            "Venice",
-            "Surplus",
-            "Boundless",
-            "Pearl",
-            "Prime",
-            "OpenRouter",
-            "Malibu Client",
-            "Activity",
-        ],
-    }
-}
-
 /// All 10 Work integrations from `MainWorkspaceView.swift:28` (`LocalWorkTab.integrations`)
 /// plus Overview, explicitly distinguishing shared vs. host-only operations.
 #[derive(Debug, Clone, Copy)]

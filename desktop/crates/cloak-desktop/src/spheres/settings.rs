@@ -9,14 +9,15 @@ use self::schema::{
     PersistedSettings, SettingsGlobal, SettingsInputField, SettingsTab, SettingsUiState,
     search_settings,
 };
+use self::tabs_primary::CROSS_SPHERE_SEARCH_TARGETS;
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_platform::chrome::ExternalBrowserConfirmState;
+use cloak_platform::chrome::{CloakDestination, ExternalBrowserConfirmState, SettingsSubRoute};
 use cloak_platform::{GlobalHotkeyEvent, GlobalHotkeyScope};
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, agent_details_strip, human_plural, notice_banner, page_header,
-    quiet_value, row_divider, settings_group, settings_row,
+    quiet_value, row_divider, settings_group, settings_row, settings_squircle_spec, squircle_icon,
 };
 use std::path::Path;
 
@@ -52,6 +53,10 @@ pub(crate) fn init_native_hotkeys(
 
 pub(crate) fn handle_native_hotkey_while_recording(action_id: &str, cx: &mut App) -> bool {
     SettingsGlobal::handle_native_hotkey_while_recording(action_id, cx)
+}
+
+pub(crate) fn evict_kv_toggle_state(window_id: &str, cx: &mut App) {
+    self::tabs_system::evict_kv_toggle_state(window_id, cx);
 }
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -579,18 +584,25 @@ impl WorkspaceWindow {
             for &tab in *group {
                 let meta = tab.meta();
                 let selected = search_query.trim().is_empty() && active_tab == tab;
-                let mut btn = self.action_btn(
-                    meta.id,
-                    meta.title,
-                    if selected {
-                        BtnStyle::Primary
-                    } else {
-                        BtnStyle::Ghost
-                    },
-                    false,
-                    move |this, _, cx| this.update_settings_ui(cx, |s| s.select_tab(tab)),
-                    cx,
-                );
+                let (sq_icon, top_rgb, bottom_rgb) = settings_squircle_spec(meta.id);
+                let sq_size = if compact { 16.0 } else { 18.0 };
+                let mut btn = Button::new(meta.id)
+                    .xsmall()
+                    .accessibility_label(meta.title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_settings_ui(cx, |s| s.select_tab(tab));
+                    }))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_start()
+                            .gap_2()
+                            .child(squircle_icon(sq_icon, top_rgb, bottom_rgb, sq_size))
+                            .child(div().min_w_0().truncate().text_xs().child(meta.title)),
+                    );
+                btn = if selected { btn.primary() } else { btn.ghost() };
                 if !compact {
                     btn = btn.w_full();
                 }
@@ -606,15 +618,29 @@ impl WorkspaceWindow {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let q = query.trim().to_ascii_lowercase();
         let hits = search_settings(query);
-        if hits.is_empty() {
+        let cross_hits: Vec<_> = if q.is_empty() {
+            Vec::new()
+        } else {
+            CROSS_SPHERE_SEARCH_TARGETS
+                .iter()
+                .filter(|entry| {
+                    entry.title.to_ascii_lowercase().contains(&q)
+                        || entry.subtitle.to_ascii_lowercase().contains(&q)
+                        || entry.sphere_label.to_ascii_lowercase().contains(&q)
+                })
+                .collect()
+        };
+        let total = hits.len() + cross_hits.len();
+        if total == 0 {
             return v_flex().id("settings-search-results-empty").w_full().child(
                 notice_banner(
                     NoticeTone::Neutral,
                     "No Matching Settings",
                     Some(
                         format!(
-                            "No settings matched \"{}\". Try Tor, updates, spend, shortcuts, migration, or proofs.",
+                            "No settings matched \"{}\". Try Tor, updates, spend, shortcuts, Swarm, zkAPI, Privacy Pools, or proofs.",
                             query.trim()
                         )
                         .into(),
@@ -623,9 +649,10 @@ impl WorkspaceWindow {
                 ),
             );
         }
-        let rows: Vec<AnyElement> = hits
+        let mut rows: Vec<AnyElement> = hits
             .iter()
             .map(|&&(id, title, sub, target, _)| {
+                let (sq_icon, top_rgb, bottom_rgb) = settings_squircle_spec(target.meta().id);
                 responsive_row(
                     narrow,
                     false,
@@ -634,6 +661,7 @@ impl WorkspaceWindow {
                     h_flex()
                         .gap_2()
                         .items_center()
+                        .child(squircle_icon(sq_icon, top_rgb, bottom_rgb, 18.0))
                         .child(quiet_value(target.meta().title, cx))
                         .child(self.action_btn(
                             id,
@@ -649,14 +677,49 @@ impl WorkspaceWindow {
                 )
             })
             .collect();
+        for entry in cross_hits {
+            let (sq_icon, top_rgb, bottom_rgb) = entry.squircle;
+            let dest_fn = entry.destination;
+            let btn_id = format!("settings-search-{}", entry.id);
+            rows.push(responsive_row(
+                narrow,
+                false,
+                entry.title,
+                Some(entry.subtitle.into()),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(squircle_icon(sq_icon, top_rgb, bottom_rgb, 18.0))
+                    .child(quiet_value(entry.sphere_label, cx))
+                    .child(self.action_btn(
+                        btn_id,
+                        "Open ›",
+                        BtnStyle::Ghost,
+                        false,
+                        move |this, window, cx| {
+                            this.update_settings_ui(cx, |s| {
+                                s.clear_draft(SettingsInputField::Search);
+                            });
+                            this.navigate_with_return(
+                                "Settings",
+                                CloakDestination::Settings {
+                                    sub: SettingsSubRoute::General,
+                                },
+                                dest_fn(),
+                                window,
+                                cx,
+                            );
+                        },
+                        cx,
+                    )),
+                cx,
+            ));
+        }
         v_flex()
             .id("settings-search-results")
             .w_full()
             .gap_2()
-            .child(quiet_value(
-                human_plural(hits.len(), "match", "matches"),
-                cx,
-            ))
+            .child(quiet_value(human_plural(total, "match", "matches"), cx))
             .child(group_rows("settings-search-results-group", rows, cx))
     }
 

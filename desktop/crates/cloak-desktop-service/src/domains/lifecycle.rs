@@ -548,11 +548,29 @@ impl DesktopService {
             }
         }
 
-        let seq = g.ledger.last_audit_seq().unwrap_or(0);
+        let mut seq = g.ledger.last_audit_seq().unwrap_or(0);
         let sgen = g.meta.service_generation;
         let locked = g.meta.locked;
         let lock_reason = g.meta.lock_reason.clone();
-        let os_auth = g.os_auth_in_progress;
+        let mut os_auth = g.os_auth_in_progress;
+        let cur_profile = wire_to_profile(&g.meta.security_profile);
+        let cur_offline = g.meta.offline_session_enforced;
+        let ack = TeardownAck {
+            hard_locked,
+            clipboard_cleared,
+            service_generation: sgen,
+            policy_epoch: g.meta.policy_epoch,
+            cancelled_unclaimed_proposals: cancelled_unclaimed,
+            preserved_claimed_attempts: preserved_claimed,
+            message,
+        };
+        if locked || cur_profile == SecurityProfile::LocalOnly || cur_offline {
+            drop(g);
+            let _ = self.secrets_broker_enforce_policy_or_lock(locked, cur_profile, cur_offline);
+            g = self.inner.lock().expect("service lock");
+            seq = g.ledger.last_audit_seq().unwrap_or(seq);
+            os_auth = g.os_auth_in_progress;
+        }
         broadcast_event(
             &mut g,
             ServiceEvent {
@@ -565,15 +583,7 @@ impl DesktopService {
                 },
             },
         );
-        Ok(TeardownAck {
-            hard_locked,
-            clipboard_cleared,
-            service_generation: g.meta.service_generation,
-            policy_epoch: g.meta.policy_epoch,
-            cancelled_unclaimed_proposals: cancelled_unclaimed,
-            preserved_claimed_attempts: preserved_claimed,
-            message,
-        })
+        Ok(ack)
     }
 
     /// §5 Resource pressure: acquires at most 1 active `WorkLeaseKind::Prover` job via `MemoryGovernor`.

@@ -21,6 +21,7 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::voice::{DictationState, PlaybackState, VoicePackState};
+use cloak_desktop_service::domains::workspace_agent::catalog::ROUTE_CATALOG;
 use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     CheckOutcome, CheckRecipe, CheckReport, format_command_line, is_javascript,
 };
@@ -34,8 +35,9 @@ use cloak_desktop_service::{
 };
 use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
-    format_usd_micros, middle_truncate, notice_banner, privacy_pill,
+    BrandLogo, BreakUiMode, LucideIcon, NoticeTone, PrivacyBadgeTone, brand_logo, end_truncate,
+    format_bytes, format_thousands, format_usd_micros, lucide_icon, middle_truncate, notice_banner,
+    privacy_pill, zk_api_circle_mark,
 };
 use gpui_kit::base::{SelectableText, StyledExt as _};
 use gpui_kit::component::{
@@ -101,6 +103,15 @@ impl RenderOnce for ChatSphereSurface {
         let ui = window.use_keyed_state("cloak-chat-ui-state", cx, |window, cx| {
             ChatUiState::new(window, cx)
         });
+        let live_toggle_seq = self.parent.read(cx).chat_sidebar_toggle_seq;
+        let last_toggle_seq =
+            window.use_keyed_state("cloak-chat-sidebar-toggle-seq", cx, |_, _| live_toggle_seq);
+        if *last_toggle_seq.read(cx) != live_toggle_seq {
+            last_toggle_seq.update(cx, |seq, _| *seq = live_toggle_seq);
+            ui.update(cx, |u, _| {
+                u.sidebar_open = !u.sidebar_open;
+            });
+        }
         let find_input = window.use_keyed_state("cloak-chat-guest-find-input", cx, |window, cx| {
             InputState::new(window, cx).placeholder("Text to find inside selected files...")
         });
@@ -474,6 +485,136 @@ impl RenderOnce for ChatSphereSurface {
     }
 }
 
+fn chat_route_brand_mark(route_id: &str, size_px: f32, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let logo = match route_id {
+        "zkapi" => return zk_api_circle_mark(size_px, cx),
+        "near" => Some(BrandLogo::Near),
+        "phala" => Some(BrandLogo::Phala),
+        "venice" => Some(BrandLogo::Venice),
+        "surplus" => Some(BrandLogo::Surplus),
+        "tempo" => Some(BrandLogo::Boundless),
+        "pearl" => Some(BrandLogo::Pearl),
+        "prime_inference" => Some(BrandLogo::Prime),
+        "openrouter" => Some(BrandLogo::OpenRouter),
+        "engy" => Some(BrandLogo::Engy),
+        "deepinfra" => Some(BrandLogo::DeepInfra),
+        "akashml" => Some(BrandLogo::AkashMl),
+        "malibu" => Some(BrandLogo::Malibu),
+        "antseed" => Some(BrandLogo::Antseed),
+        "chutes" => Some(BrandLogo::Chutes),
+        "orbio_incognito" | "orbio_gateway" => Some(BrandLogo::Orbio),
+        "opengradient_private" | "opengradient_verified" => Some(BrandLogo::OpenGradient),
+        _ => None,
+    };
+    if let Some(mark) = logo {
+        brand_logo(mark, size_px, is_dark)
+    } else {
+        let icon = if route_id == "blackthorn" {
+            LucideIcon::Cpu
+        } else {
+            LucideIcon::Laptop
+        };
+        lucide_icon(icon, size_px)
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element()
+    }
+}
+
+fn render_picker_brand_strip(
+    thread: &ConversationThread,
+    selected_group: &str,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &App,
+) -> Stateful<Div> {
+    let profile = view_ctx.sess.security_profile;
+    let offline = view_ctx.sess.offline_session_enforced;
+    let active_route = thread
+        .locked_route
+        .as_ref()
+        .map(|l| l.route_id.as_str())
+        .unwrap_or(thread.selected_route_id.as_str());
+    let first_local = view_ctx
+        .ws
+        .local_models
+        .iter()
+        .find(|m| m.running || (m.installed && m.runnable_on_host))
+        .or_else(|| view_ctx.ws.local_models.first());
+    h_flex()
+        .id("chat-picker-brand-strip")
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py_1p5()
+        .gap_1p5()
+        .flex_wrap()
+        .items_center()
+        .rounded(px(8.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(
+            ROUTE_CATALOG
+                .iter()
+                .filter(|r| r.provider_group == selected_group)
+                .map(|r| {
+                    let is_active = r.route_id == active_route;
+                    let allowed = r.is_allowed(profile, offline);
+                    let target_model: Option<(String, String)> = if r.route_id == "local" {
+                        first_local.map(|m| (m.model_id.clone(), m.display_name.clone()))
+                    } else {
+                        r.models
+                            .first()
+                            .map(|m| (m.id.to_owned(), m.display_name.to_owned()))
+                    };
+                    let can_select = allowed && target_model.is_some();
+                    let svc = view_ctx.service.clone();
+                    let par = view_ctx.parent.clone();
+                    let ui_c = view_ctx.ui.clone();
+                    let rid = r.route_id.to_owned();
+                    let is_cloud = r.is_cloud;
+                    let mut chip = Button::new(format!("chat-picker-brand-{}", r.route_id))
+                        .xsmall()
+                        .disabled(!can_select)
+                        .accessibility_label(r.display_name)
+                        .on_click(move |_, _, cx| {
+                            if let Some((mid, mname)) = target_model.as_ref() {
+                                let _ = svc.workspace_request_route_change_with_id(
+                                    &rid,
+                                    Some(mid),
+                                    mname,
+                                    is_cloud,
+                                );
+                                ui_c.update(cx, |u, cx| {
+                                    u.picker_open = false;
+                                    cx.notify();
+                                });
+                                par.update(cx, |_, cx| cx.notify());
+                            }
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(!allowed, |d| d.opacity(0.45))
+                                .child(chat_route_brand_mark(r.route_id, 14.0, cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .when(is_active, |d| d.font_semibold())
+                                        .child(r.display_name),
+                                ),
+                        );
+                    chip = if is_active {
+                        chip.primary()
+                    } else {
+                        chip.ghost()
+                    };
+                    chip
+                }),
+        )
+}
+
 fn build_live_announcement(thread: Option<&ConversationThread>) -> String {
     let Some(t) = thread else {
         return "No active conversation.".into();
@@ -597,10 +738,11 @@ fn render_top_workspace_bar(
                 .child({
                     let ui_c = ui.clone();
                     let svc_p = service.clone();
+                    let picker_label = format!("Model: {model_label}");
                     Button::new("chat-open-model-picker")
                         .xsmall()
                         .ghost()
-                        .label(format!("Model: {model_label}"))
+                        .accessibility_label(picker_label.clone())
                         .on_click(move |_, _, cx| {
                             let opening = !ui_c.read(cx).picker_open;
                             if opening {
@@ -611,6 +753,13 @@ fn render_top_workspace_bar(
                                 cx.notify();
                             });
                         })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(chat_route_brand_mark(&effective_route, 14.0, cx))
+                                .child(div().text_xs().child(picker_label)),
+                        )
                 }),
         )
         .child(
@@ -960,10 +1109,18 @@ fn render_center_column(
         .p_3()
         .gap_2p5()
         .overflow_hidden()
-        // Optional 2-part Cloud Provider / Model Picker
+        // Optional 2-part Cloud Provider / Model Picker with bundled provider brand marks
         .when(picker_open, |el| {
             if let Some(t) = thread {
-                el.child(render_two_part_route_picker(t, view_ctx, cx))
+                let selected_group = ui.read(cx).picker_group.clone();
+                el.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .child(render_picker_brand_strip(t, &selected_group, view_ctx, cx))
+                        .child(render_two_part_route_picker(t, view_ctx, cx)),
+                )
             } else {
                 el
             }
@@ -1336,6 +1493,14 @@ fn render_popped_out_placeholder_card(
     let par_focus = parent.clone();
     let par_dock = parent.clone();
     let title = end_truncate(&thread.title, 48);
+    let has_pending_review = thread.cloud_inspector.is_some()
+        || thread.pending_mode_upgrade_prompt.is_some()
+        || matches!(
+            thread.run_state,
+            AgentRunState::AwaitingApproval { .. }
+                | AgentRunState::NeedsReview { .. }
+                | AgentRunState::ReviewReady
+        );
 
     v_flex()
         .id("chat-center-column")
@@ -1346,6 +1511,18 @@ fn render_popped_out_placeholder_card(
         .gap_3()
         .items_center()
         .justify_center()
+        .when(has_pending_review, |el| {
+            el.child(div().max_w(px(460.)).w_full().child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Review required in Main Window",
+                Some(
+                    "Return this conversation to the Main Window to inspect, approve, or cancel \
+                     the pending request."
+                        .into(),
+                ),
+                cx,
+            )))
+        })
         .child(
             div()
                 .text_base()

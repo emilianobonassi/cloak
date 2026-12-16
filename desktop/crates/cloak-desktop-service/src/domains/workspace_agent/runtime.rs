@@ -77,7 +77,8 @@ use super::{
 };
 use crate::runtime_bridge::RuntimeBridge;
 use crate::service::{
-    ServiceInner, broadcast_workspace_update, build_policy_snapshot, wire_to_profile,
+    DesktopService, ServiceInner, broadcast_workspace_update, build_policy_snapshot,
+    wire_to_profile,
 };
 
 /// Level-triggered per-thread cooperative cancellation fence scoped strictly to
@@ -1929,7 +1930,36 @@ pub(crate) fn prepare_ask_dispatch(
     ))
 }
 
+/// Holds a `DesktopService` inside spawned Tokio tasks without risking a Tokio panic if the
+/// last external `DesktopService` (owning `Arc<tokio::runtime::Runtime>`) is dropped mid-turn.
+/// Dropping the handle inside a Tokio context hands the drop to a plain OS thread with no TOCTOU.
+#[derive(Clone)]
+pub(crate) struct OffRuntimeServiceHandle(Option<DesktopService>);
+
+impl OffRuntimeServiceHandle {
+    pub(crate) fn new(service: DesktopService) -> Self {
+        Self(Some(service))
+    }
+
+    pub(crate) fn get(&self) -> &DesktopService {
+        self.0.as_ref().expect("service handle active")
+    }
+}
+
+impl Drop for OffRuntimeServiceHandle {
+    fn drop(&mut self) {
+        if let Some(svc) = self.0.take()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let _ = std::thread::Builder::new()
+                .name("cloak-svc-drop".into())
+                .spawn(move || drop(svc));
+        }
+    }
+}
+
 pub(crate) struct AskTurnTask {
+    pub service: OffRuntimeServiceHandle,
     pub inner: Weak<Mutex<ServiceInner>>,
     pub data_dir: PathBuf,
     pub thread_id: String,
@@ -2040,6 +2070,7 @@ pub(crate) fn spawn_ask_turn(bridge: &RuntimeBridge, task: AskTurnTask) {
             return;
         }
         let res = execute_ask_async(
+            task.service.get(),
             &target,
             &task.data_dir,
             task.prepared,
@@ -2215,6 +2246,7 @@ async fn drain_stream_events(
 }
 
 async fn execute_ask_async(
+    service: &DesktopService,
     target: &StreamTarget,
     data_dir: &Path,
     prepared: PreparedAskDispatch,
@@ -2272,13 +2304,14 @@ async fn execute_ask_async(
 
             let upstream = LoopbackUpstreamAdapter::new(Some(resolved_url.clone()))
                 .map_err(|e| AskFailure::NotSent(format!("{e} Your draft was preserved.")))?;
-            let body = serde_json::to_vec(&json!({
+            let raw_body = serde_json::to_vec(&json!({
                 "model": model_id,
                 "messages": messages,
                 "stream": true,
                 "stream_options": { "include_usage": true },
             }))
             .map_err(|e| AskFailure::NotSent(e.to_string()))?;
+            let (body, _) = service.apply_local_inference_request_policy(&raw_body);
 
             set_thread_activity(target, format!("Streaming from {model_id}..."), 2);
             let rx = tokio::select! {
@@ -2300,6 +2333,13 @@ async fn execute_ask_async(
                 true,
             )
             .await?;
+            let guarded = service.guard_local_completion_text(&done.text);
+            if guarded.loop_detected {
+                if !guarded.cleaned_text.trim().is_empty() {
+                    done.text = guarded.cleaned_text;
+                }
+                log_repetition_guard(target, guarded.trimmed_tokens, guarded.reason.as_deref());
+            }
             done.served_host = Some(if is_external {
                 resolved_url
             } else {
@@ -3054,6 +3094,29 @@ async fn execute_ask_async(
     }
 }
 
+fn log_repetition_guard(target: &StreamTarget, trimmed_tokens: usize, reason: Option<&str>) {
+    let Some(arc) = target.inner.upgrade() else {
+        return;
+    };
+    let mut g = arc.lock().expect("service lock");
+    if g.meta.policy_epoch != target.policy_epoch
+        || g.workspace_agent
+            .gate_store
+            .is_tombstoned(&target.thread_id)
+    {
+        return;
+    }
+    if let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id)
+        && t.active_run_generation == target.run_gen
+    {
+        let detail = reason.map_or_else(
+            || format!("Repetition guard trimmed {trimmed_tokens} repeated token(s)."),
+            |r| format!("Repetition guard trimmed {trimmed_tokens} token(s) ({r})."),
+        );
+        t.log_event("repetition_guard", detail);
+    }
+}
+
 fn log_mask_if_any(target: &StreamTarget, masked_count: usize, label: &str) {
     if masked_count == 0 {
         return;
@@ -3200,6 +3263,11 @@ fn commit_ask_result(
             let final_asst = t.finish_streaming_message(target.asst_msg_id, done.text, Vec::new());
             t.run_state = AgentRunState::Ready;
             t.updated_at = short_now();
+            g.workspace_agent.completed_assistant_replies = g
+                .workspace_agent
+                .completed_assistant_replies
+                .saturating_add(1);
+            g.workspace_agent.last_completed_reply_thread_id = Some(target.thread_id.clone());
             g.workspace_agent.persist_completed_turn(
                 &target.thread_id,
                 user_msg,
@@ -3248,13 +3316,15 @@ struct ObservedAgentMeta {
 /// requested model ID.
 struct ObservingLocalUpstream {
     inner: LoopbackUpstreamAdapter,
+    service: OffRuntimeServiceHandle,
     meta: Mutex<ObservedAgentMeta>,
 }
 
 impl ObservingLocalUpstream {
-    fn new(inner: LoopbackUpstreamAdapter) -> Self {
+    fn new(inner: LoopbackUpstreamAdapter, service: OffRuntimeServiceHandle) -> Self {
         Self {
             inner,
+            service,
             meta: Mutex::new(ObservedAgentMeta::default()),
         }
     }
@@ -3313,7 +3383,11 @@ impl UpstreamAdapter for ObservingLocalUpstream {
         identity: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
         Box::pin(async move {
-            let bytes = self.inner.complete(route, openai_body, identity).await?;
+            let (body, _) = self
+                .service
+                .get()
+                .apply_local_inference_request_policy(&openai_body);
+            let bytes = self.inner.complete(route, body, identity).await?;
             self.record_completion_json(&bytes);
             Ok(bytes)
         })
@@ -3326,8 +3400,12 @@ impl UpstreamAdapter for ObservingLocalUpstream {
         identity: &'a str,
         redaction_map: Option<RedactionMap>,
     ) -> BoxFuture<'a, Result<mpsc::Receiver<StreamEvent>, DoorFailure>> {
+        let (body, _) = self
+            .service
+            .get()
+            .apply_local_inference_request_policy(&openai_body);
         self.inner
-            .complete_stream(route, openai_body, identity, redaction_map)
+            .complete_stream(route, body, identity, redaction_map)
     }
 }
 
@@ -3407,6 +3485,7 @@ pub(crate) fn prepare_agent_dispatch(
 }
 
 pub(crate) struct AgentTurnTask {
+    pub service: OffRuntimeServiceHandle,
     pub inner: Weak<Mutex<ServiceInner>>,
     pub thread_id: String,
     pub run_gen: u64,
@@ -3428,7 +3507,11 @@ enum AgentExecOutcome {
     Failed(String),
 }
 
-async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> AgentExecOutcome {
+async fn execute_agent_inner(
+    target: &StreamTarget,
+    task: &AgentTurnTask,
+    service: &OffRuntimeServiceHandle,
+) -> AgentExecOutcome {
     if task.cancel.is_cancelled() {
         return AgentExecOutcome::Stopped(Ok("Confined agent turn stopped before launch."));
     }
@@ -3499,7 +3582,7 @@ async fn execute_agent_inner(target: &StreamTarget, task: &AgentTurnTask) -> Age
             ));
         }
     };
-    let observing_upstream = Arc::new(ObservingLocalUpstream::new(loopback));
+    let observing_upstream = Arc::new(ObservingLocalUpstream::new(loopback, service.clone()));
     let door_cfg = CloakConfig {
         default_route: DoorRoute::Local,
         ..CloakConfig::default()
@@ -3635,7 +3718,7 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
             policy_epoch: task.policy_epoch,
             asst_msg_id: task.asst_msg_id,
         };
-        match execute_agent_inner(&target, &task).await {
+        match execute_agent_inner(&target, &task, &task.service).await {
             AgentExecOutcome::Stopped(stop_res) => {
                 confirm_run_stopped(&target, &task.cancel, stop_res);
             }
@@ -3756,6 +3839,27 @@ fn commit_agent_success(
     obs: ObservedAgentMeta,
     upstream_url: String,
 ) {
+    let raw_reply_text = snap
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "assistant")
+        .map(|m| m.text.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if snap.staged_proposal.is_some() {
+                "Prepared a staged diff for your review. Original files remain untouched until you click Apply changes."
+                    .into()
+            } else {
+                format!("Inspected {}. No file changes were proposed.", task.grant.name)
+            }
+        });
+    // Guard completion text BEFORE locking `self.inner` (guard reads service `data_dir()`).
+    let guarded = matches!(task.route_id.as_str(), "local" | "external_local").then(|| {
+        task.service
+            .get()
+            .guard_local_completion_text(&raw_reply_text)
+    });
     let Some(arc) = task.inner.upgrade() else {
         return;
     };
@@ -3779,21 +3883,31 @@ fn commit_agent_success(
     if t.active_run_generation != task.run_gen {
         return;
     }
-    let reply_text = snap
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "assistant")
-        .map(|m| m.text.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if snap.staged_proposal.is_some() {
-                "Prepared a staged diff for your review. Original files remain untouched until you click Apply changes."
-                    .into()
+    let reply_text = match guarded {
+        Some(rep) if rep.loop_detected => {
+            let detail = rep.reason.as_deref().map_or_else(
+                || {
+                    format!(
+                        "Repetition guard trimmed {} repeated token(s).",
+                        rep.trimmed_tokens
+                    )
+                },
+                |r| {
+                    format!(
+                        "Repetition guard trimmed {} token(s) ({r}).",
+                        rep.trimmed_tokens
+                    )
+                },
+            );
+            t.log_event("repetition_guard", detail);
+            if rep.cleaned_text.trim().is_empty() {
+                raw_reply_text
             } else {
-                format!("Inspected {}. No file changes were proposed.", task.grant.name)
+                rep.cleaned_text
             }
-        });
+        }
+        _ => raw_reply_text,
+    };
     let citations = snap.sources_read.clone();
     let usage_opt =
         (obs.input_tokens.is_some() || obs.output_tokens.is_some()).then(|| NormalizedTokenUsage {
@@ -3846,6 +3960,11 @@ fn commit_agent_success(
     }
     let asst_msg = t.finish_streaming_message(target.asst_msg_id, reply_text, citations);
     t.updated_at = short_now();
+    g.workspace_agent.completed_assistant_replies = g
+        .workspace_agent
+        .completed_assistant_replies
+        .saturating_add(1);
+    g.workspace_agent.last_completed_reply_thread_id = Some(task.thread_id.clone());
     g.workspace_agent.persist_completed_turn(
         &task.thread_id,
         task.user_msg.clone(),

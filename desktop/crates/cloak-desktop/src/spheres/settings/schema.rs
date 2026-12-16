@@ -22,8 +22,8 @@ use cloak_platform::migration::{
 };
 use cloak_platform::windows::WindowsDpapiVault;
 use cloak_platform::{
-    GlobalHotkeyBackendStatus, GlobalHotkeyEvent, GlobalHotkeyScope, GlobalHotkeySpec,
-    InMemorySecretVault, NativeGlobalHotkeyManager, SecretVault, normalize_hotkey_key_name,
+    GlobalHotkeyBackendStatus, GlobalHotkeyEvent, GlobalHotkeySpec, InMemorySecretVault,
+    NativeGlobalHotkeyManager, SecretVault, normalize_hotkey_key_name,
 };
 use cloak_ui_kit::{AgentDetailsSpec, BreakUiMode, ElementTier};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -583,7 +583,7 @@ pub enum RuntimePackGroup {
 
 impl RuntimePackGroup {
     pub const ALL: [Self; 3] = [Self::LocalAi, Self::PrivateCloudSandbox, Self::PrivateMoney];
-    pub const fn meta(self) -> (&'static str, &'static str) {
+    pub fn meta(self) -> (&'static str, &'static str) {
         match self {
             Self::LocalAi => (
                 "Local AI (Optional)",
@@ -591,7 +591,14 @@ impl RuntimePackGroup {
             ),
             Self::PrivateCloudSandbox => (
                 "Private Cloud & Sealed Sandbox (Optional)",
-                "Optional isolation runtimes for Sealed Agent Box, zkAPI, or Orbio.",
+                if cloak_desktop_service::domains::workspace_agent::execution_guest::current_host_supports_isolated_checks() {
+                    "Optional isolation runtimes for Sealed Agent Box, zkAPI, or Orbio."
+                } else {
+                    concat!(
+                        "Orbio runs on all hosts; Execution-Only Linux Guest Pack requires ",
+                        "Apple Silicon macOS (file review, apply, and undo stay available everywhere)."
+                    )
+                },
             ),
             Self::PrivateMoney => (
                 "Private Money (Opt-in · Over Tor)",
@@ -680,6 +687,10 @@ pub const RUNTIME_PACK_CATALOG: &[RuntimePackSpec] = &[
     ),
 ];
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Canonical persisted settings shared across all windows backed by the same DB directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -695,6 +706,8 @@ pub struct PersistedSettings {
     pub light_theme: SurfaceTheme,
     pub dark_theme: SurfaceTheme,
     pub pane_density: PaneDensityPref,
+    #[serde(default = "default_true")]
+    pub sidebar_auto_collapse: bool,
     pub hidden_spheres: BTreeSet<String>,
     pub allow_notifications: bool,
     pub play_notification_sound: bool,
@@ -729,6 +742,7 @@ impl Default for PersistedSettings {
             light_theme: SurfaceTheme::Neutral,
             dark_theme: SurfaceTheme::Neutral,
             pane_density: PaneDensityPref::Comfortable,
+            sidebar_auto_collapse: true,
             hidden_spheres: BTreeSet::new(),
             allow_notifications: true,
             play_notification_sound: true,
@@ -1409,7 +1423,7 @@ impl SettingsGlobal {
         #[cfg(target_os = "macos")]
         {
             GlobalHotkeyBackendStatus {
-                scope: GlobalHotkeyScope::Global,
+                scope: cloak_platform::GlobalHotkeyScope::Global,
                 backend_label: "macOS Carbon RegisterEventHotKey".into(),
                 status_label: "Global (macOS Carbon)".into(),
                 detail: "Active across all apps via Carbon RegisterEventHotKey.".into(),
@@ -1418,7 +1432,7 @@ impl SettingsGlobal {
         #[cfg(target_os = "windows")]
         {
             GlobalHotkeyBackendStatus {
-                scope: GlobalHotkeyScope::Global,
+                scope: cloak_platform::GlobalHotkeyScope::Global,
                 backend_label: "Win32 RegisterHotKey".into(),
                 status_label: "Global (Windows Win32)".into(),
                 detail: "Active across all desktop windows via Win32 RegisterHotKey.".into(),
@@ -1438,7 +1452,7 @@ impl SettingsGlobal {
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             GlobalHotkeyBackendStatus {
-                scope: GlobalHotkeyScope::InAppOnly,
+                scope: cloak_platform::GlobalHotkeyScope::InAppOnly,
                 backend_label: "In-app fallback".into(),
                 status_label: "In-app only".into(),
                 detail: "Global hotkeys are not implemented on this host OS.".into(),

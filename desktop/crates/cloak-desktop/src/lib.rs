@@ -13,10 +13,11 @@ pub mod router;
 pub(crate) mod runtime_packs;
 pub mod spheres;
 pub mod state;
+pub mod window_frame;
 pub mod workspace;
 
 pub use state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore, LocalSubTab,
-    LocalWorkIntegration, PreferencesStore, ReviewSession, cloud_tabs_for_profile,
+    LocalWorkIntegration, PreferencesStore, ReviewSession,
 };
 pub use workspace::WorkspaceWindow;
