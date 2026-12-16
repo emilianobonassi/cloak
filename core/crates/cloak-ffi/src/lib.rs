@@ -20,6 +20,7 @@ macro_rules! ffi_params {
     }};
 }
 
+mod blackthorn;
 mod dispatch;
 mod handles;
 mod pqc;
@@ -425,7 +426,57 @@ mod tests {
 
     #[test]
     fn provider_registry_prime_catalog_openrouter_and_grants_ffi_roundtrip() {
-        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 20);
+        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 21);
+        let bt_dir = tempfile::tempdir().unwrap();
+        let bt_status = call_ok(
+            "blackthorn.status",
+            json!({
+                "dataDir": bt_dir.path(),
+                "securityProfile": "privateCloud",
+                "hasApiKey": true,
+                "offlineSessionEnforced": false,
+                "torRunning": false
+            }),
+        );
+        assert_eq!(bt_status["provider"], "blackthorn");
+        assert_eq!(bt_status["cpuTeeInTrustChain"], false);
+        assert_eq!(
+            call_ok("blackthorn.mcp_tools", json!({}))["tools"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        let bt_saved = call_ok(
+            "blackthorn.save_config",
+            json!({
+                "dataDir": bt_dir.path(),
+                "bridgePort": 8123,
+                "selectedModel": "qwen4-35b-a3b-bllm",
+                "requireAttestation": true,
+                "viaTor": true,
+                "dailyCapMicroUsd": 2500000,
+                "perCallCapMicroUsd": 250000
+            }),
+        );
+        assert_eq!(bt_saved["config"]["bridgePort"], 8123);
+        let bt_rec = call_ok(
+            "blackthorn.record_receipt",
+            json!({
+                "dataDir": bt_dir.path(),
+                "model": "qwen4-35b-a3b-bllm",
+                "promptTokens": 1200,
+                "completionTokens": 300,
+                "cachedTokens": 800,
+                "estimatedCostMicroUsd": 4200,
+                "bridgePort": 8123,
+                "viaTor": false
+            }),
+        );
+        assert_eq!(bt_rec["receipts"].as_array().unwrap().len(), 1);
+        let bt_cleared = call_ok("blackthorn.clear_receipts", json!({ "dataDir": bt_dir.path() }));
+        assert!(bt_cleared["receipts"].as_array().unwrap().is_empty());
+        assert_eq!(bt_cleared["durableSpendLedger"]["spentTodayMicroUsd"], 4200);
         let prime_m = call_ok("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
         assert!(prime_m["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally") && !prime_m["modes"].as_array().unwrap().is_empty());
         assert_eq!(call_ok("providers.privacy_taxonomy", json!({ "torRunning": true, "openrouterRequireZdr": true }))["tags"].as_array().unwrap().len(), 6);

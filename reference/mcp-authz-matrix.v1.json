@@ -175,6 +175,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "aztec-action-graph"
+    },
+    {
+      "domainId": "blackthorn",
+      "prefixes": ["cloak_blackthorn_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": false,
+      "reviewedBy": "blackthorn-cloud-provider"
     }
   ]
 }

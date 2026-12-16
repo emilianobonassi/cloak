@@ -44,6 +44,7 @@ pub enum DoorRoute {
     OpenGradientVerified,
     Phala,
     Pearl,
+    Blackthorn,
 }
 
 type RouteMeta = (
@@ -65,11 +66,12 @@ const LOCAL_PROVIDER: (&str, &str) = match PlatformKind::current() {
 };
 
 impl DoorRoute {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Local, Self::Near, Self::Venice, Self::Tempo, Self::Surplus, Self::Zkapi,
         Self::PrimeInference, Self::OpenRouter, Self::Engy, Self::DeepInfra, Self::AkashMl, Self::Malibu, Self::Antseed, Self::Chutes,
         Self::OrbioIncognito, Self::OrbioGateway,
         Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala, Self::Pearl,
+        Self::Blackthorn,
     ];
 
     /// Parses any canonical route slug (`as_str`) or documented CLI alias into a [`DoorRoute`].
@@ -86,6 +88,7 @@ impl DoorRoute {
             "akash" | "akash_ml" => Some(Self::AkashMl),
             "orbio" => Some(Self::OrbioIncognito),
             "opengradient" => Some(Self::OpenGradientPrivate),
+            "arcium" | "arcium_blackthorn" => Some(Self::Blackthorn),
             _ => None,
         }
     }
@@ -186,6 +189,20 @@ impl DoorRoute {
                 "pearl", "Pearl", "Pearl", "Pearl Inference Platform · Prepaid USD Key", "Pearl Inference", "inference.pearlresearch.ai", true,
                 "Pearl prepaid USD key", "Billed to your Pearl prepaid USD credit balance (hard 402 when exhausted; Cloak local spend cap).",
             ),
+            Self::Blackthorn => (
+                "blackthorn",
+                "Arcium Blackthorn",
+                "Blackthorn",
+                "Arcium Blackthorn · GPU-Only MPC & CC",
+                "Arcium Blackthorn",
+                "bt-api.arcium.com",
+                false,
+                "Blackthorn API key",
+                concat!(
+                    "Billed to your Arcium Blackthorn portal credits via local sealing bridge ",
+                    "(127.0.0.1:8000 -> bt-api.arcium.com; hard HTTP 402 when exhausted)."
+                ),
+            ),
         }
     }
 
@@ -278,7 +295,11 @@ impl SecurityProfile {
             | DoorRoute::PrimeInference | DoorRoute::OpenRouter
             | DoorRoute::Engy | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Antseed | DoorRoute::Chutes
             | DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway
-            | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala | DoorRoute::Pearl => {
+            | DoorRoute::OpenGradientPrivate
+            | DoorRoute::OpenGradientVerified
+            | DoorRoute::Phala
+            | DoorRoute::Pearl
+            | DoorRoute::Blackthorn => {
                 self.allows_token_inference()
             }
         }
@@ -562,6 +583,7 @@ mod tests {
             DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Antseed, DoorRoute::Chutes,
             DoorRoute::OrbioIncognito, DoorRoute::OrbioGateway,
             DoorRoute::OpenGradientPrivate, DoorRoute::OpenGradientVerified, DoorRoute::Phala,
+            DoorRoute::Pearl, DoorRoute::Blackthorn,
         ] {
             assert!(!local.allows_route(blocked) && local.route_refusal(blocked).is_some(), "LocalOnly must block {blocked:?}");
             assert!(!anon.allows_route(blocked) && anon.route_refusal(blocked).is_some(), "AnonCloud must block {blocked:?}");

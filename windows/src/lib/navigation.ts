@@ -8,7 +8,7 @@ export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = ["darkbloom", "antseed",
 export type LocalPillar = "models" | "swarm" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
 export type LocalPage = "models" | "swarm" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
 export type CloudProviderTab =
-  | "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "pearl"
+  | "wallets" | "near" | "phala" | "blackthorn" | "boundless" | "venice" | "surplus" | "pearl"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
   | "malibu" | "chutes" | "orbio" | "opengradient" | "zkapi";
 export type SettingsTab = "preferences" | "status" | "advanced" | "feedback";
@@ -107,9 +107,11 @@ export const PROVIDER_CATALOG_REGISTRY: readonly ProviderCatalogBinding[] = [
   { catalogId: "orbio_gateway", doorRoute: "orbio_gateway", cloudTab: "orbio", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "opengradient_private", doorRoute: "opengradient_private", cloudTab: "opengradient", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "opengradient_verified", doorRoute: "opengradient_verified", cloudTab: "opengradient", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
+  { catalogId: "blackthorn", doorRoute: "blackthorn", cloudTab: "blackthorn", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
 ];
 const CLOUD_PROVIDERS: ReadonlyArray<readonly [CloudProviderId, string, string]> = [
   ["near", "NEAR AI", "https://cloud.near.ai"], ["phala", "Phala", "https://phala.com"],
+  ["blackthorn", "Blackthorn", "https://www.arcium.com/blackthorn"],
   ["boundless", "Boundless", "https://boundless.network"], ["venice", "Venice", "https://venice.ai"],
   ["surplus", "Surplus", "https://surplusintelligence.ai"], ["pearl", "Pearl", "https://platform.pearlresearch.ai"],
   ["prime_inference", "Prime", "https://www.primeintellect.ai"],
@@ -125,7 +127,7 @@ export const CLOUD_PROVIDER_TABS: ReadonlyArray<{ id: CloudProviderTab; label: s
 ];
 export const CLOUD_PROVIDER_GROUPS: ReadonlyArray<{ id: string; label: string; providers: ReadonlyArray<CloudProviderId> }> = [
   { id: "anonymous", label: "Anonymous & Unlinkable", providers: ["zkapi"] },
-  { id: "attested", label: "Encrypted & Attested", providers: ["near", "phala", "orbio"] },
+  { id: "attested", label: "Encrypted & Attested", providers: ["near", "phala", "blackthorn", "orbio"] },
   { id: "zdr", label: "Zero-Retention & Oblivious", providers: ["opengradient", "venice", "surplus"] },
   { id: "direct", label: "Direct & Gateway", providers: ["pearl", "boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml", "malibu"] },
 ];
@@ -155,6 +157,7 @@ const SCREEN_ROUTES = {
   inbox: { sphere: "local", localPage: "inbox" }, profile: { sphere: "local", localPage: "aiProfile" },
   projects: MEMORY_PROJ, memory: MEMORY_PROJ, "secrets-broker": { sphere: "local", localPage: "secretsBroker" }, offline: { sphere: "local", localPage: "datasets" },
   cloud: { sphere: "cloud", cloudTab: "wallets" }, zkapi: { sphere: "cloud", cloudTab: "zkapi" }, malibu: { sphere: "cloud", cloudTab: "malibu" },
+  blackthorn: { sphere: "cloud", cloudTab: "blackthorn" },
   apps: { sphere: "apps", appsTab: "apps" }, "agent-home": { sphere: "apps", appsTab: "agentHome" }, agentHome: { sphere: "apps", appsTab: "agentHome" }, proposals: { sphere: "apps", appsTab: "agentHome" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
   privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
   arkhai: { sphere: "localWork", localWorkTab: "arkhai" },

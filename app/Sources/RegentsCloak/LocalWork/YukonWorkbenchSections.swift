@@ -313,7 +313,8 @@ private struct YukonExperimentRow: View {
 /// Single source of truth for Yukon's live Cloak Incognito + funding readiness across Action Graph & Stack cards.
 struct YukonIncognitoReadiness {
     private static let stealthRoutes: Set<Door.MacRoute> = [
-        .phala, .near, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified, .venice, .surplus, .zkapi,
+        .phala, .near, .blackthorn, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified,
+        .venice, .surplus, .zkapi,
     ]
     let singleApp: AgentApp?
     let route: Door.MacRoute?

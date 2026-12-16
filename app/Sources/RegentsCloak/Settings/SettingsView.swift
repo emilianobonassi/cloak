@@ -109,11 +109,19 @@ struct SettingsView: View {
     enum CloudProviderGroup: String, CaseIterable, Identifiable {
         case anonymous = "Anonymous & Unlinkable", attested = "Encrypted & Attested", zdrAndOblivious = "Zero-Retention & Oblivious", directAndGateway = "Direct & Gateway"
         var id: Self { self }
-        var providers: [CloudProviderTab] { switch self { case .anonymous: [.zkapi]; case .attested: [.near, .phala, .orbio]; case .zdrAndOblivious: [.openGradient, .venice, .surplus]; case .directAndGateway: [.pearl, .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl, .malibu] } }
+        var providers: [CloudProviderTab] {
+            switch self {
+            case .anonymous: [.zkapi]
+            case .attested: [.near, .phala, .blackthorn, .orbio]
+            case .zdrAndOblivious: [.openGradient, .venice, .surplus]
+            case .directAndGateway: [.pearl, .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl, .malibu]
+            }
+        }
     }
 
     enum CloudProviderTab: String, CaseIterable, Identifiable {
-        case wallets, near, phala, boundless, venice, surplus, pearl, primeInference, openRouter, engy, deepInfra, akashMl, malibu, chutes, orbio, openGradient, zkapi
+        case wallets, near, phala, blackthorn, boundless, venice, surplus, pearl, primeInference
+        case openRouter, engy, deepInfra, akashMl, malibu, chutes, orbio, openGradient, zkapi
         var id: Self { self }
         private typealias Meta = (title: String, symbol: String, url: String?, tax: String)
         private var meta: Meta {
@@ -122,6 +130,7 @@ struct SettingsView: View {
             case .boundless: ("Boundless", "arrow.triangle.branch", "https://boundless.network", "boundless")
             case .near: ("NEAR AI", "cpu", "https://cloud.near.ai", "near")
             case .phala: ("Phala", "memorychip", "https://phala.com", "phala")
+            case .blackthorn: ("Blackthorn", "lock.shield", "https://www.arcium.com/blackthorn", "blackthorn")
             case .surplus: ("Surplus", "chart.line.downtrend.xyaxis", "https://surplusintelligence.ai", "surplus")
             case .venice: ("Venice", "bolt.shield", "https://venice.ai", "venice")
             case .zkapi: ("Anon Inference", "theatermasks", "https://zkapi.openanonymity.ai", "zkapi")
@@ -142,13 +151,14 @@ struct SettingsView: View {
         var websiteURL: URL? { meta.url.flatMap(URL.init(string:)) }
         var taxonomyID: String { meta.tax }
         static let allProviders: [CloudProviderTab] = [
-            .zkapi, .near, .venice, .orbio, .phala, .openGradient, .surplus,
+            .zkapi, .near, .venice, .orbio, .phala, .blackthorn, .openGradient, .surplus,
             .pearl, .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl, .malibu,
         ]
         func isAllowed(in profile: SecurityProfile) -> Bool {
             switch self {
             case .wallets: profile.allowsAnyCloud
-            case .boundless, .surplus, .venice, .phala, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes, .orbio, .openGradient:
+            case .boundless, .surplus, .venice, .phala, .blackthorn, .pearl, .primeInference, .openRouter, .engy,
+                 .deepInfra, .akashMl, .malibu, .chutes, .orbio, .openGradient:
                 profile.allowsTokenInference
             case .near: profile.allowsNear
             case .zkapi: profile.allowsZkAPI

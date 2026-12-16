@@ -54,6 +54,7 @@ final class AppSettings {
         case engyRequireZDR, engyAllowedRegions, engyRequestTOPLOC, chutesE2EEEnabled
         case lastIMDSection
         case pearlResidency, pearlCustomBaseURL, pearlStorePrompts, pearlTor
+        case blackthornPort, blackthornTor, blackthornRequireAttestation
         case preferredMlxEngine, configuredCloudModels
         case showAgentTooltips
         case paranoidModeEnabled, paranoidSavedProfile, paranoidSavedTokenTor, paranoidSavedCover
@@ -268,7 +269,7 @@ final class AppSettings {
         case .surplus: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Surplus")
         case .tempo: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Boundless")
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl:
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl, .blackthorn:
             profile.allowsTokenInference ? nil : profile.refusalMessage(for: route.providerName)
         }
     }
@@ -323,6 +324,26 @@ final class AppSettings {
     var pearlCustomBaseURL: String { get { string(\.pearlCustomBaseURL, .pearlCustomBaseURL) } set { write(\.pearlCustomBaseURL, .pearlCustomBaseURL, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) } }
     var pearlStorePrompts: String { get { string(\.pearlStorePrompts, .pearlStorePrompts, default: PearlStorePromptsPosture.unknownUserDeclared.rawValue) } set { write(\.pearlStorePrompts, .pearlStorePrompts, newValue) } }
     var pearlTor: Bool { get { bool(\.pearlTor, .pearlTor) } set { write(\.pearlTor, .pearlTor, newValue) } }
+    var blackthornPort: Int {
+        get {
+            read(\.blackthornPort) { d in
+                let v = d.integer(forKey: Key.blackthornPort.rawValue)
+                return v >= 1024 && v <= 65535 ? v : 8000
+            }
+        }
+        set {
+            let safe = (newValue >= 1024 && newValue <= 65535) ? newValue : 8000
+            write(\.blackthornPort, .blackthornPort, safe)
+        }
+    }
+    var blackthornTor: Bool {
+        get { bool(\.blackthornTor, .blackthornTor) }
+        set { write(\.blackthornTor, .blackthornTor, newValue) }
+    }
+    var blackthornRequireAttestation: Bool {
+        get { bool(\.blackthornRequireAttestation, .blackthornRequireAttestation, default: true) }
+        set { write(\.blackthornRequireAttestation, .blackthornRequireAttestation, newValue) }
+    }
     var boundlessAttribution: Bool {
         get { read(\.boundlessAttribution, Self.boundlessAttribution(in:)) }
         set { write(\.boundlessAttribution, .boundlessAttribution, securityProfile.allowsBoundlessAttribution ? newValue : false) }
@@ -856,7 +877,20 @@ final class AppSettings {
             case .primeTor: reset(key, \.primeTor); case .primeTeamID: reset(key, \.primeTeamID); case .primeShowGatewayModels: reset(key, \.primeShowGatewayModels)
             case .openrouterRequireZDR: reset(key, \.openrouterRequireZDR); case .openrouterAllowedHosts: reset(key, \.openrouterAllowedHosts); case .openrouterAttribution: reset(key, \.openrouterAttribution); case .malibuAttribution: reset(key, \.malibuAttribution)
             case .engyRequireZDR: reset(key, \.engyRequireZDR); case .engyAllowedRegions: reset(key, \.engyAllowedRegions); case .engyRequestTOPLOC: reset(key, \.engyRequestTOPLOC); case .chutesE2EEEnabled: reset(key, \.chutesE2EEEnabled)
-            case .pearlResidency: reset(key, \.pearlResidency); case .pearlCustomBaseURL: reset(key, \.pearlCustomBaseURL); case .pearlStorePrompts: reset(key, \.pearlStorePrompts); case .pearlTor: reset(key, \.pearlTor)
+            case .pearlResidency:
+                reset(key, \.pearlResidency)
+            case .pearlCustomBaseURL:
+                reset(key, \.pearlCustomBaseURL)
+            case .pearlStorePrompts:
+                reset(key, \.pearlStorePrompts)
+            case .pearlTor:
+                reset(key, \.pearlTor)
+            case .blackthornPort:
+                reset(key, \.blackthornPort)
+            case .blackthornTor:
+                reset(key, \.blackthornTor)
+            case .blackthornRequireAttestation:
+                reset(key, \.blackthornRequireAttestation)
             case .configuredCloudModels: reset(key, \.configuredCloudModels)
             case .paranoidModeEnabled: reset(key, \.paranoidModeEnabled)
             case .paranoidSavedProfile, .paranoidSavedTokenTor, .paranoidSavedCover, .paranoidSavedNeverReword, .paranoidSavedReview, .paranoidSavedBoundlessAttribution, .paranoidSavedDoorPayment:
@@ -886,7 +920,7 @@ enum DoorPayment: String, CaseIterable, Identifiable, Sendable {
 enum PayProvider: String, CaseIterable, Identifiable, Sendable {
     case venice, surplus, boundless, phala
     case orbioIncognito, orbioGateway, openGradientPrivate, openGradientVerified
-    case primeInference, openRouter, engy, deepInfra, akashMl, malibu, chutes, pearl
+    case primeInference, openRouter, engy, deepInfra, akashMl, malibu, chutes, pearl, blackthorn
     var id: Self { self }
     var isCompat: Bool { ![.venice, .surplus, .boundless, .phala].contains(self) }
     var usesOrbioTor: Bool { self == .orbioIncognito || self == .orbioGateway }
@@ -911,6 +945,16 @@ enum PayProvider: String, CaseIterable, Identifiable, Sendable {
         case .malibu: (.malibu, .malibu, .malibu, "glm-5.3-flash-uncensored", "Malibu", "Malibu", "1M free tokens/day · API key")
         case .chutes: (.chutes, .chutes, .chutes, "deepseek-ai/DeepSeek-V3-0324", "Chutes", "Chutes", "HTTPS serving · API key")
         case .pearl: (.pearl, .pearl, .pearl, "", "Pearl Inference", "Pearl", "Prepaid USD · Dynamic /models")
+        case .blackthorn:
+            (
+                .blackthorn,
+                .blackthorn,
+                .blackthorn,
+                "qwen4-35b-a3b-bllm",
+                "Arcium Blackthorn",
+                "Blackthorn",
+                "GPU-only CC + 3-party MPC · No CPU TEE"
+            )
         }
     }
     var macRoute: Door.MacRoute { meta.route }

@@ -109,6 +109,7 @@ pub trait ContextBackend: Send + Sync {
     fn taskmarket_gate(&self) -> Option<Arc<tokio::sync::Mutex<()>>> { None }
     fn on_taskmarket_proposal(&self, _operation: &Value) {}
     fn pearl_has_api_key(&self) -> bool { cloak_core::has_stored_pearl_api_key(&self.taskmarket_data_dir()) }
+    fn blackthorn_has_api_key(&self) -> bool { false }
     fn private_terms(&self) -> Vec<String> { Vec::new() }
     fn route_via_tor(&self) -> bool { false }
     fn dispatch_swarm_mcp_tool(
@@ -783,6 +784,36 @@ async fn dispatch_mcp_tool_call(
                 tor_running,
             };
             cloak_core::dispatch_pearl_mcp_tool(&p_ctx, n, args)
+                .map_err(|e| mcp_err((e.http_status(), e.code(), e.to_string()), StatusCode::BAD_REQUEST))
+        }
+        n if n.starts_with("cloak_blackthorn_") => {
+            auth(ContextPermissionScope::ReadProjects).await?;
+            let profile = if offline {
+                SecurityProfile::LocalOnly
+            } else {
+                rt.as_ref().map_or(SecurityProfile::LocalOnly, |c| c.0)
+            };
+            validate_remote_mcp(n, is_remote, Some(profile), offline)?;
+            if offline && is_remote {
+                return Err(DoorFailure::new(
+                    StatusCode::FORBIDDEN,
+                    "network_gate_blocked",
+                    "Strict Offline Session blocks remote MCP access to Blackthorn tools.",
+                ));
+            }
+            let data_dir = backend.taskmarket_data_dir();
+            let tor_running = rt.is_some_and(|(_, port, unix)| {
+                port.is_some() || unix.as_deref().is_some_and(|s| !s.is_empty())
+            });
+            let bt_ctx = cloak_core::BlackthornMcpDispatchContext {
+                data_dir: &data_dir,
+                security_profile: profile,
+                has_api_key: backend.blackthorn_has_api_key(),
+                is_remote_lease: is_remote,
+                offline_session_enforced: offline,
+                tor_running,
+            };
+            cloak_core::dispatch_blackthorn_mcp_tool(&bt_ctx, n, args)
                 .map_err(|e| mcp_err((e.http_status(), e.code(), e.to_string()), StatusCode::BAD_REQUEST))
         }
         _ => return Ok(None),

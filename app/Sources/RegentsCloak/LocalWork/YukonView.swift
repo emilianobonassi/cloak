@@ -17,7 +17,9 @@ struct YukonView: View {
     @State private var toolCheckToken = 0
 
     private static let agentNames = ["claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "pi": "Pi"]
-    private static let teeRoutes: Set<Door.MacRoute> = [.phala, .near, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified]
+    private static let teeRoutes: Set<Door.MacRoute> = [
+        .phala, .near, .blackthorn, .orbioIncognito, .chutes, .openGradientPrivate, .openGradientVerified,
+    ]
 
     private func actionSteps(at now: Date) -> [YukonActionStep] {
         let ready = YukonIncognitoReadiness(door: door, settings: settings, agentName: agentName)

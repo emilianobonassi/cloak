@@ -72,7 +72,7 @@ struct AgentsView: View {
             case .pearl: !settings.pearlTor
             case .primeInference: !settings.primeTor
             case .venice, .surplus, .phala, .openGradientPrivate, .openGradientVerified: !settings.tokenTor
-            case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes:
+            case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes, .blackthorn:
                 true
             case .tempo, .zkapi:
                 false

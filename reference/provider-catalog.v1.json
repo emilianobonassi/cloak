@@ -575,6 +575,57 @@
         "verificationStatus": "signatureVerified",
         "paymentVisibility": "onchainWallet"
       }
+    },
+    {
+      "id": "blackthorn",
+      "displayName": "Arcium Blackthorn",
+      "doorRoute": "blackthorn",
+      "protocol": "blackthornGpuMpcE2ee",
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "allowedOrigins": ["http://127.0.0.1:8000", "http://localhost:8000", "https://bt-api.arcium.com"],
+      "allowedPathPrefixes": [
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/v1/attestation/policy"
+      ],
+      "authType": "bearerApiKey",
+      "optionalHeaders": [],
+      "modelDiscovery": "liveOpenAiModels",
+      "requiredProfile": "privateCloud",
+      "torSupport": "optInExperimental",
+      "supportsLiveModels": true,
+      "capabilities": {
+        "streaming": true,
+        "tools": true,
+        "structuredOutputs": false,
+        "vision": false,
+        "promptCaching": true,
+        "zdrParameter": false,
+        "regionFilter": false,
+        "proofParameter": true,
+        "upstreamCancellation": false
+      },
+      "cancellationSemantics": "streamAbortBestEffort",
+      "supportedPlatforms": { "macos": true, "linux": true, "windows": true },
+      "privacyMatrix": {
+        "executionLocation": "externalLoopback",
+        "accountLinkage": "accountApiKey",
+        "retentionPolicy": {
+          "kind": "zeroRetentionContract",
+          "policySource": "https://docs.arcium.com/blackthorn/trust-model (Prompts and outputs are AES-256-GCM sealed on device to NVIDIA H100/B300 CC GPU memory with no CPU TEE; host sees ciphertext and traffic timing/size only; Arcium API counts tokens per key for billing)",
+          "checkedAt": "2026-12-16"
+        },
+        "plaintextAccess": "enclaveAfterAttestedE2ee",
+        "verificationStatus": "hardwareAttestedVerified",
+        "paymentVisibility": {
+          "accountBilled": {
+            "meteringDelayNote": "Prepaid credits at arcium.com/blackthorn/portal (HTTP 402 when exhausted); Cloak local daily cap."
+          }
+        }
+      }
     }
   ],
   "models": [
@@ -787,6 +838,36 @@
       "tools": true,
       "reasoning": false,
       "pricing": { "inputUsdPerMtok": 1.00, "outputUsdPerMtok": 5.00, "cachedInputUsdPerMtok": null }
+    },
+    {
+      "stableId": "blackthorn:qwen4-35b-a3b-bllm",
+      "upstreamModelId": "qwen4-35b-a3b-bllm",
+      "providerId": "blackthorn",
+      "servingProvider": "arcium_blackthorn_gpu_cc",
+      "gateway": null,
+      "hostClass": "nvidia_gpu_cc_mpc",
+      "displayName": "Qwen4-35B-A3B Abliterated (Blackthorn GPU-CC)",
+      "contextWindow": 262144,
+      "maxOutput": 4096,
+      "modalities": ["text"],
+      "tools": true,
+      "reasoning": true,
+      "pricing": { "inputUsdPerMtok": 0.40, "outputUsdPerMtok": 1.20, "cachedInputUsdPerMtok": 0.10 }
+    },
+    {
+      "stableId": "blackthorn:qwen3.8-27b-bllm",
+      "upstreamModelId": "qwen3.8-27b-bllm",
+      "providerId": "blackthorn",
+      "servingProvider": "arcium_blackthorn_gpu_cc",
+      "gateway": null,
+      "hostClass": "nvidia_gpu_cc_mpc",
+      "displayName": "Qwen 3.8 27B Abliterated (Blackthorn GPU-CC)",
+      "contextWindow": 262144,
+      "maxOutput": 4096,
+      "modalities": ["text"],
+      "tools": true,
+      "reasoning": false,
+      "pricing": { "inputUsdPerMtok": 0.30, "outputUsdPerMtok": 0.90, "cachedInputUsdPerMtok": 0.08 }
     }
   ],
   "privacyTaxonomy": {
@@ -920,6 +1001,22 @@
         "modes": [
           { "id": "global", "label": "Global HTTPS", "baseEnforcedTags": [], "upstreamTags": [], "torGate": "none", "runnableByDefault": true, "caveat": "Dynamic GET /models catalog on inference.pearlresearch.ai. Store prompts is Unknown / user declared; verify at platform.pearlresearch.ai." },
           { "id": "enterprise-eu", "label": "Enterprise EU", "baseEnforcedTags": [], "upstreamTags": [], "torGate": "none", "runnableByDefault": true, "caveat": "Strict EU host pinning on inference-eu.pearlresearch.ai — never falls back to Global." }
+        ]
+      },
+      {
+        "providerId": "blackthorn",
+        "catalogIds": ["blackthorn"],
+        "modes": [
+          {
+            "id": "gpu-mpc-e2ee",
+            "label": "GPU-Only CC + 3-Party MPC",
+            "baseEnforcedTags": ["e2ee", "attested"],
+            "upstreamTags": [],
+            "torGate": "none",
+            "runnableByDefault": true,
+            "nonPrivacyBadge": "No CPU TEE · Sigstore Rekor",
+            "caveat": "Removes CPU TEEs from the trust chain: prompts are AES-256-GCM sealed on device by blackthorn serve (127.0.0.1:8000) to NVIDIA H100/B300 GPU protected memory while 3 Arcium MPC parties hold SPDM channel key shares. Host sees ciphertext and traffic timing/size; API key remains account-linked."
+          }
         ]
       }
     ]

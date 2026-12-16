@@ -121,6 +121,11 @@ impl Parity070State {
             DoorRoute::Near => ("NEAR AI account", None, false),
             DoorRoute::Phala => ("Phala account", Some("Verified TEE gateway · zero retention".into()), false),
             DoorRoute::Pearl => ("Pearl prepaid USD key", Some("Dynamic catalog · Store prompts: Unknown / user declared".into()), false),
+            DoorRoute::Blackthorn => (
+                "Arcium Blackthorn key",
+                Some("GPU-only CC + 3-party MPC (no CPU TEE); sealed via local blackthorn serve".into()),
+                false,
+            ),
             DoorRoute::Venice => match cfg.venice_pays {
                 cloak_core::VenicePays::Key => ("Venice API key", (!has_venice_key).then(|| "No Venice key saved yet.".into()), !has_venice_key),
                 cloak_core::VenicePays::Wallet => ("Venice Base USDC wallet", Some("Paid per turn on Base".into()), false),

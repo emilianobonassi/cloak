@@ -125,8 +125,8 @@ pub fn classify_routing_outcome(
         "surplus_wallet_required", "surplus_cap_exceeded", "payment_required", "balance_depleted",
         "credit_exhausted", "pearl_credit_exhausted", "pearl_spend_cap_exceeded",
     ].iter().any(|k| low.contains(k)) || has_code_token(&low, "402") {
-        // Pearl hard 402 credit exhaustion and Antseed local P2P buyer must NEVER auto-failover to another provider.
-        let allows_fallback = !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed);
+        // Pearl, Antseed, and Blackthorn must NEVER auto-failover to another provider.
+        let allows_fallback = !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed | DoorRoute::Blackthorn);
         return mk(RoutingOutcomeKind::FundingRequired, NO_FUNDS_SECS, false, allows_fallback, false, false);
     }
     if [
@@ -143,7 +143,14 @@ pub fn classify_routing_outcome(
         .iter().any(|k| low.contains(k)) || has_code_token(&low, "429") || has_code_token(&low, "529")
     {
         let wait = retry_after_secs.map_or(DEFAULT_BUSY_SECS, |s| s.clamp(5, 180));
-        return mk(RoutingOutcomeKind::TemporarilyBusy, wait, true, !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed), false, false);
+        return mk(
+            RoutingOutcomeKind::TemporarilyBusy,
+            wait,
+            true,
+            !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed | DoorRoute::Blackthorn),
+            false,
+            false,
+        );
     }
     if [
         "attestation_failed", "phala_receipt_failed", "zdr_unavailable", "privacy_level_unavailable",
@@ -163,14 +170,21 @@ pub fn classify_routing_outcome(
             RoutingOutcomeKind::Unavailable,
             OUTAGE_SECS,
             false,
-            !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed),
+            !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed | DoorRoute::Blackthorn),
             true,
             false,
         );
     }
     // Conservative unknown vendor outcome: allow fallback only when caller permits
-    // (never Pearl or Antseed), do not fabricate a 120s outage.
-    mk(RoutingOutcomeKind::Unavailable, 0, false, !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed), false, false)
+    // (never Pearl, Antseed, or Blackthorn), do not fabricate a 120s outage.
+    mk(
+        RoutingOutcomeKind::Unavailable,
+        0,
+        false,
+        !matches!(route, DoorRoute::Pearl | DoorRoute::Antseed | DoorRoute::Blackthorn),
+        false,
+        false,
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -268,11 +282,11 @@ impl ProviderHealth {
     }
 
     pub fn failover(&self, primary: DoorRoute, preset: SmartPrivatePreset, profile: SecurityProfile, now: Instant) -> Vec<DoorRoute> {
-        // OrbioIncognito, Pearl, and Antseed must never silently fall over to another provider.
+        // OrbioIncognito, Pearl, Antseed, and Blackthorn must never silently fall over.
         if !primary.is_cloud()
             || matches!(
                 primary,
-                DoorRoute::OrbioIncognito | DoorRoute::Pearl | DoorRoute::Antseed
+                DoorRoute::OrbioIncognito | DoorRoute::Pearl | DoorRoute::Antseed | DoorRoute::Blackthorn
             )
         {
             return Vec::new();

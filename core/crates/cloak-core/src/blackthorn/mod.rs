@@ -1,0 +1,568 @@
+//! Arcium Blackthorn confidential GPU-only LLM inference domain module.
+//!
+//! Blackthorn removes the CPU TEE (Intel TDX / AMD SEV-SNP) and host operator
+//! from the trust chain by splitting trust across:
+//! 1. NVIDIA Confidential Computing GPUs (Hopper H100 / Blackwell B300), and
+//! 2. Arcium's 3-party MPC network (Ed25519 roster holding SPDM channel key shares).
+//!
+//! Architecture & honesty boundaries:
+//! - Remote `https://bt-api.arcium.com` serves public attestation policy at
+//!   `/v1/attestation/policy` and only accepts encrypted GPU-CC/MPC sessions.
+//! - Local `blackthorn serve` (`http://127.0.0.1:<port>/v1`, default `8000`)
+//!   performs AES-256-GCM sealing + 11-step hardware/OCSP/CoRIM/Rekor attestation
+//!   locally before relaying ciphertext to `bt-api.arcium.com`.
+//! - All reads (`load_blackthorn_state`, `blackthorn_active_spend_summary`) are
+//!   strictly side-effect free.
+//! - Durable spend accounting (`spend_ledger`) is stored independently from
+//!   clearable UI/audit receipt history (`receipts`).
+
+pub mod mcp;
+pub mod network;
+pub mod policy;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+
+use crate::security_profile::SecurityProfile;
+use crate::storage::{make_owner_only_dir, write_owner_only_atomically};
+
+pub use mcp::{
+    BLACKTHORN_MCP_READ_TOOLS, BLACKTHORN_MCP_TOOLS, BlackthornMcpDispatchContext,
+    blackthorn_mcp_tool_definitions, dispatch_blackthorn_mcp_tool, evaluate_blackthorn_readiness,
+};
+pub use network::{
+    BlackthornBridgeProbe, BlackthornCliInfo, detect_blackthorn_cli,
+    fetch_and_verify_blackthorn_attestation, probe_blackthorn_bridge, run_blackthorn_cli_verify,
+};
+pub use policy::{
+    BlackthornAttestationBundle, BlackthornPolicySummary, BlackthornTransparencyStatement,
+    BlackthornVerifyCheck, compute_policy_sha256, parse_blackthorn_cli_verify_json,
+    parse_gateway_policy, verify_policy_against_transparency,
+};
+
+pub const BLACKTHORN_DEFAULT_PORT: u16 = 8000;
+pub const BLACKTHORN_HOST: &str = "bt-api.arcium.com";
+pub const BLACKTHORN_POLICY_URL: &str = "https://bt-api.arcium.com/v1/attestation/policy";
+pub const BLACKTHORN_PORTAL_URL: &str = "https://www.arcium.com/blackthorn/portal";
+pub const BLACKTHORN_DOCS_URL: &str = "https://docs.arcium.com/blackthorn";
+pub const BLACKTHORN_TRANSPARENCY_REPO_URL: &str =
+    "https://github.com/arcium-hq/blackthorn-transparency";
+pub const BLACKTHORN_TRANSPARENCY_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/arcium-hq/blackthorn-transparency/main/policies";
+pub const BLACKTHORN_DEFAULT_MODEL: &str = "qwen4-35b-a3b-bllm";
+pub const BLACKTHORN_MAX_CONTEXT_TOKENS: u64 = 262_144;
+pub const BLACKTHORN_MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+pub const BLACKTHORN_MAX_RECEIPTS: usize = 250;
+
+/// Built-in 3-party Arcium MPC Ed25519 roster verified in `arcium-hq/blackthorn-transparency`.
+pub const BLACKTHORN_PINNED_MPC_PARTIES: [&str; 3] = [
+    "1b883e5e7630dbdaadf98b3e8af085b361fcdb9536be60766c483650e2fad6e1",
+    "3949a1c05ed361a648c28efa0e8d09584e413f25daa4589699a869dffeb7d58e",
+    "78f340eb309ceeac89bfadf8ba7395f944b99696c4da65df0fffcf3b110c1c3b",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlackthornModelSpec {
+    pub id: String,
+    pub display_name: String,
+    pub weights_sha256: String,
+    pub context_tokens: u64,
+    pub max_output_tokens: u64,
+    pub default_temperature: String,
+    pub hardware: String,
+    pub huggingface_url: Option<String>,
+    pub text_only: bool,
+    pub supports_tools: bool,
+    pub supports_streaming: bool,
+    pub supports_prefix_cache: bool,
+}
+
+/// Known published Blackthorn models from `docs.arcium.com/blackthorn/models`
+/// and `arcium-hq/blackthorn-transparency`.
+pub fn known_blackthorn_models() -> Vec<BlackthornModelSpec> {
+    vec![
+        BlackthornModelSpec {
+            id: "qwen4-35b-a3b-bllm".into(),
+            display_name: "Qwen4-35B-A3B Abliterated (FP8-Dense + MTP)".into(),
+            weights_sha256: "3692f52c127d8f4cfc768525f6bb5cba10eebfb20e3e2f75452388b98a3d6243"
+                .into(),
+            context_tokens: BLACKTHORN_MAX_CONTEXT_TOKENS,
+            max_output_tokens: 4_096,
+            default_temperature: "0 (greedy)".into(),
+            hardware: "NVIDIA H100 NVL / Blackwell CC GPU (No CPU TEE)".into(),
+            huggingface_url: Some("https://huggingface.co/arcium-hq/qwen4-35b-a3b-bllm".into()),
+            text_only: true,
+            supports_tools: true,
+            supports_streaming: true,
+            supports_prefix_cache: true,
+        },
+        BlackthornModelSpec {
+            id: "qwen3.8-27b-bllm".into(),
+            display_name: "Qwen 3.8 27B Abliterated (FP8)".into(),
+            weights_sha256: "34a1dde68b39bba474caceb334bedb57f2a6fdc8aff61e83096ca06622d12262"
+                .into(),
+            context_tokens: BLACKTHORN_MAX_CONTEXT_TOKENS,
+            max_output_tokens: 4_096,
+            default_temperature: "0 (greedy)".into(),
+            hardware: "NVIDIA H100 NVL / Blackwell CC GPU (No CPU TEE)".into(),
+            huggingface_url: Some("https://huggingface.co/arcium-hq/qwen3.8-27b-bllm".into()),
+            text_only: true,
+            supports_tools: true,
+            supports_streaming: true,
+            supports_prefix_cache: true,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BlackthornError {
+    #[error("{0}")]
+    ProfileBlocked(String),
+    #[error("{0}")]
+    OfflineBlocked(String),
+    #[error("{0}")]
+    InvalidConfig(String),
+    #[error("{0}")]
+    InvalidRequest(String),
+    #[error("{0}")]
+    PolicyParseError(String),
+    #[error("{0}")]
+    VerificationFailed(String),
+    #[error("{0}")]
+    NetworkError(String),
+    #[error("{0}")]
+    IoError(String),
+}
+
+impl BlackthornError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::ProfileBlocked(_) => "blackthorn_profile_blocked",
+            Self::OfflineBlocked(_) => "blackthorn_offline_blocked",
+            Self::InvalidConfig(_) => "blackthorn_invalid_config",
+            Self::InvalidRequest(_) => "blackthorn_invalid_request",
+            Self::PolicyParseError(_) => "blackthorn_policy_parse_error",
+            Self::VerificationFailed(_) => "blackthorn_verification_failed",
+            Self::NetworkError(_) => "blackthorn_network_error",
+            Self::IoError(_) => "blackthorn_io_error",
+        }
+    }
+
+    pub const fn http_status(&self) -> u16 {
+        match self {
+            Self::ProfileBlocked(_) | Self::OfflineBlocked(_) => 403,
+            Self::InvalidConfig(_) | Self::InvalidRequest(_) => 400,
+            Self::PolicyParseError(_) | Self::VerificationFailed(_) => 502,
+            Self::NetworkError(_) => 503,
+            Self::IoError(_) => 500,
+        }
+    }
+}
+
+pub fn enforce_blackthorn_network_allowed(
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+) -> Result<(), BlackthornError> {
+    if offline_session_enforced {
+        return Err(BlackthornError::OfflineBlocked(
+            "Offline Session is active — Arcium Blackthorn cloud and attestation requests are paused."
+                .into(),
+        ));
+    }
+    if profile != SecurityProfile::PrivateCloud {
+        return Err(BlackthornError::ProfileBlocked(format!(
+            "Arcium Blackthorn is blocked under '{}'. Switch Allowed connections to Cloud allowed in Settings -> General.",
+            profile.short_title()
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_blackthorn_port(port: u16) -> Result<u16, BlackthornError> {
+    if port < 1024 {
+        return Err(BlackthornError::InvalidConfig(
+            "Blackthorn local bridge port must be between 1024 and 65535.".into(),
+        ));
+    }
+    Ok(port)
+}
+
+pub fn blackthorn_bridge_base_url(port: u16) -> String {
+    let safe_port = if port >= 1024 {
+        port
+    } else {
+        BLACKTHORN_DEFAULT_PORT
+    };
+    format!("http://127.0.0.1:{safe_port}/v1")
+}
+
+/// Strictly validates loopback `blackthorn serve` URLs (`127.0.0.1` / `localhost`,
+/// HTTP only, no credentials, non-privileged port, pinned OpenAI/Anthropic API paths).
+pub fn validate_blackthorn_bridge_url(
+    raw_url: &str,
+    expected_port: u16,
+) -> Result<Url, BlackthornError> {
+    let port = validate_blackthorn_port(expected_port)?;
+    let parsed = Url::parse(raw_url).map_err(|_| {
+        BlackthornError::InvalidConfig("Blackthorn bridge URL is not a valid URL.".into())
+    })?;
+    let scheme_ok = parsed.scheme() == "http";
+    let host_ok = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"));
+    let port_ok = parsed.port() == Some(port);
+    let creds_ok = parsed.username().is_empty() && parsed.password().is_none();
+    let path_ok = matches!(
+        parsed.path(),
+        "/v1/models"
+            | "/v1/chat/completions"
+            | "/v1/responses"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens"
+    );
+    if !(scheme_ok && host_ok && port_ok && creds_ok && path_ok) {
+        return Err(BlackthornError::InvalidConfig(format!(
+            "Blackthorn inference is pinned strictly to loopback http://127.0.0.1:{port}/v1."
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Validates and sanitizes an OpenAI-compatible chat request for `blackthorn serve`.
+///
+/// Enforces Blackthorn's documented API rules:
+/// - Text-only (rejects `image_url` / `input_image` content parts instead of crashing)
+/// - `n == 1` only
+/// - Removes unsupported `frequency_penalty`, `presence_penalty`, `logprobs`, `top_logprobs`
+/// - Rejects payloads exceeding `BLACKTHORN_MAX_REQUEST_BYTES`
+pub fn sanitize_blackthorn_chat_body(body: &mut Value) -> Result<(), BlackthornError> {
+    let serialized_len = serde_json::to_vec(body).map(|v| v.len()).unwrap_or(0);
+    if serialized_len > BLACKTHORN_MAX_REQUEST_BYTES {
+        return Err(BlackthornError::InvalidRequest(
+            "Blackthorn request body exceeds Cloak's 2 MiB safety limit.".into(),
+        ));
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return Err(BlackthornError::InvalidRequest(
+            "Blackthorn request body must be a JSON object.".into(),
+        ));
+    };
+    match obj.get("n") {
+        None | Some(Value::Null) => {}
+        Some(v) if v.as_u64() == Some(1) => {}
+        Some(_) => {
+            return Err(BlackthornError::InvalidRequest(
+                "Arcium Blackthorn only supports n = 1 per completion request.".into(),
+            ));
+        }
+    }
+    if let Some(messages) = obj.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            if let Some(parts) = msg.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(kind, "image_url" | "input_image" | "image" | "input_audio") {
+                        return Err(BlackthornError::InvalidRequest(
+                            "Arcium Blackthorn models are text-only and do not accept image or audio inputs."
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for unsupported in [
+        "frequency_penalty",
+        "presence_penalty",
+        "logprobs",
+        "top_logprobs",
+    ] {
+        obj.remove(unsupported);
+    }
+    if obj
+        .get("model")
+        .and_then(Value::as_str)
+        .is_none_or(|m| m.trim().is_empty() || m == "cloak-local")
+    {
+        obj.insert("model".into(), json!(BLACKTHORN_DEFAULT_MODEL));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BlackthornConfig {
+    pub bridge_port: u16,
+    pub attestation_host: String,
+    pub selected_model_id: String,
+    pub via_tor_attestation: bool,
+    pub require_verified_attestation: bool,
+    pub daily_spend_cap_micro_usd: u64,
+    pub per_request_cap_micro_usd: u64,
+}
+
+impl Default for BlackthornConfig {
+    fn default() -> Self {
+        Self {
+            bridge_port: BLACKTHORN_DEFAULT_PORT,
+            attestation_host: BLACKTHORN_HOST.into(),
+            selected_model_id: BLACKTHORN_DEFAULT_MODEL.into(),
+            via_tor_attestation: false,
+            require_verified_attestation: true,
+            daily_spend_cap_micro_usd: 10_000_000,
+            per_request_cap_micro_usd: 1_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlackthornReceiptRecord {
+    pub id: String,
+    pub timestamp: String,
+    pub model: String,
+    pub prompt_tokens: u64,
+    pub cached_prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub estimated_micro_usd: u64,
+    pub policy_sha256: Option<String>,
+    pub weights_sha256: Option<String>,
+    pub gpu_hardware: String,
+    pub mpc_party_count: usize,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BlackthornSpendLedger {
+    /// Durable UTC date (`YYYY-MM-DD`) -> total settled spend in micro-USD.
+    /// Kept independent of clearable receipt presentation lists.
+    pub settled_by_day_micro_usd: BTreeMap<String, u64>,
+    pub total_requests: u64,
+    pub total_cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlackthornSpendSummary {
+    pub utc_day: String,
+    pub settled_today_micro_usd: u64,
+    pub daily_cap_micro_usd: u64,
+    pub remaining_today_micro_usd: Option<u64>,
+    pub total_requests: u64,
+    pub total_cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BlackthornPersistedState {
+    pub revision: u64,
+    pub config: BlackthornConfig,
+    pub last_attestation: Option<BlackthornAttestationBundle>,
+    pub last_bridge_models: Vec<String>,
+    pub last_bridge_checked_at: Option<String>,
+    pub spend_ledger: BlackthornSpendLedger,
+    pub receipts: Vec<BlackthornReceiptRecord>,
+}
+
+pub fn blackthorn_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("blackthorn.json")
+}
+
+/// Strictly side-effect-free read of persisted Blackthorn state.
+pub fn load_blackthorn_state(data_dir: &Path) -> BlackthornPersistedState {
+    let path = blackthorn_state_path(data_dir);
+    let Ok(bytes) = fs::read(&path) else {
+        return BlackthornPersistedState::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn save_blackthorn_state(
+    data_dir: &Path,
+    state: &BlackthornPersistedState,
+) -> Result<(), BlackthornError> {
+    make_owner_only_dir(data_dir).map_err(|e| BlackthornError::IoError(e.to_string()))?;
+    let path = blackthorn_state_path(data_dir);
+    let bytes =
+        serde_json::to_vec_pretty(state).map_err(|e| BlackthornError::IoError(e.to_string()))?;
+    write_owner_only_atomically(&path, &bytes).map_err(|e| BlackthornError::IoError(e.to_string()))
+}
+
+/// Field-scoped atomic state mutation that bumps `revision` against live disk state.
+pub fn mutate_blackthorn_state<F>(
+    data_dir: &Path,
+    mutator: F,
+) -> Result<BlackthornPersistedState, BlackthornError>
+where
+    F: FnOnce(&mut BlackthornPersistedState) -> Result<(), BlackthornError>,
+{
+    let mut live = load_blackthorn_state(data_dir);
+    mutator(&mut live)?;
+    live.revision = live.revision.saturating_add(1);
+    save_blackthorn_state(data_dir, &live)?;
+    Ok(live)
+}
+
+/// Clears UI receipt history WITHOUT touching durable spend accounting (`spend_ledger`).
+pub fn clear_blackthorn_receipts_preserving_spend(
+    data_dir: &Path,
+) -> Result<BlackthornPersistedState, BlackthornError> {
+    mutate_blackthorn_state(data_dir, |st| {
+        st.receipts.clear();
+        Ok(())
+    })
+}
+
+/// Records a completed Blackthorn inference receipt and updates durable daily spend accounting.
+pub fn record_blackthorn_receipt(
+    data_dir: &Path,
+    receipt: BlackthornReceiptRecord,
+    now: DateTime<Utc>,
+) -> Result<BlackthornPersistedState, BlackthornError> {
+    let day = now.format("%Y-%m-%d").to_string();
+    mutate_blackthorn_state(data_dir, |st| {
+        let entry = st
+            .spend_ledger
+            .settled_by_day_micro_usd
+            .entry(day)
+            .or_insert(0);
+        *entry = entry.saturating_add(receipt.estimated_micro_usd);
+        st.spend_ledger.total_requests = st.spend_ledger.total_requests.saturating_add(1);
+        st.spend_ledger.total_cached_tokens = st
+            .spend_ledger
+            .total_cached_tokens
+            .saturating_add(receipt.cached_prompt_tokens);
+        st.receipts.insert(0, receipt);
+        if st.receipts.len() > BLACKTHORN_MAX_RECEIPTS {
+            st.receipts.truncate(BLACKTHORN_MAX_RECEIPTS);
+        }
+        Ok(())
+    })
+}
+
+/// Side-effect-free summary of durable daily spend vs cap.
+pub fn blackthorn_active_spend_summary(
+    state: &BlackthornPersistedState,
+    now: DateTime<Utc>,
+) -> BlackthornSpendSummary {
+    let utc_day = now.format("%Y-%m-%d").to_string();
+    let settled = state
+        .spend_ledger
+        .settled_by_day_micro_usd
+        .get(&utc_day)
+        .copied()
+        .unwrap_or(0);
+    let cap = state.config.daily_spend_cap_micro_usd;
+    let rem = (cap > 0).then(|| cap.saturating_sub(settled));
+    BlackthornSpendSummary {
+        utc_day,
+        settled_today_micro_usd: settled,
+        daily_cap_micro_usd: cap,
+        remaining_today_micro_usd: rem,
+        total_requests: state.spend_ledger.total_requests,
+        total_cached_tokens: state.spend_ledger.total_cached_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_loopback_bridge_urls_and_rejects_external_or_privileged_ports() {
+        assert!(validate_blackthorn_bridge_url("http://127.0.0.1:8000/v1/models", 8000).is_ok());
+        assert!(
+            validate_blackthorn_bridge_url("http://localhost:8000/v1/chat/completions", 8000)
+                .is_ok()
+        );
+        assert!(validate_blackthorn_bridge_url("http://127.0.0.1:8123/v1/responses", 8123).is_ok());
+        for bad in [
+            "https://bt-api.arcium.com/v1/chat/completions",
+            "http://127.0.0.1:8001/v1/models",
+            "http://127.0.0.1:80/v1/models",
+            "http://user:pass@127.0.0.1:8000/v1/models",
+            "https://127.0.0.1:8000/v1/models",
+            "http://127.0.0.1:8000/v1/admin",
+        ] {
+            assert!(
+                validate_blackthorn_bridge_url(bad, 8000).is_err(),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitizes_unsupported_params_and_blocks_images_or_multi_choice() {
+        let mut ok_body = json!({
+            "model": "qwen4-35b-a3b-bllm",
+            "messages": [{"role": "user", "content": "hello"}],
+            "frequency_penalty": 0.5,
+            "presence_penalty": 0.2,
+            "logprobs": true,
+            "top_logprobs": 3,
+            "temperature": 0.2
+        });
+        sanitize_blackthorn_chat_body(&mut ok_body).unwrap();
+        assert!(ok_body.get("frequency_penalty").is_none());
+        assert!(ok_body.get("presence_penalty").is_none());
+        assert!(ok_body.get("logprobs").is_none());
+        assert_eq!(ok_body["temperature"], json!(0.2));
+
+        let mut bad_n = json!({"model": "qwen4-35b-a3b-bllm", "n": 2, "messages": []});
+        assert!(sanitize_blackthorn_chat_body(&mut bad_n).is_err());
+
+        let mut bad_img = json!({
+            "model": "qwen4-35b-a3b-bllm",
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}]
+        });
+        assert!(sanitize_blackthorn_chat_body(&mut bad_img).is_err());
+    }
+
+    #[test]
+    fn clearing_receipts_preserves_durable_daily_spend_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let receipt = BlackthornReceiptRecord {
+            id: "bt-1".into(),
+            timestamp: now.to_rfc3339(),
+            model: BLACKTHORN_DEFAULT_MODEL.into(),
+            prompt_tokens: 1_200,
+            cached_prompt_tokens: 900,
+            completion_tokens: 180,
+            estimated_micro_usd: 45_000,
+            policy_sha256: Some("538eff8b".into()),
+            weights_sha256: Some("3692f52c".into()),
+            gpu_hardware: "NVIDIA H100 NVL".into(),
+            mpc_party_count: 3,
+            verified: true,
+        };
+        let after = record_blackthorn_receipt(dir.path(), receipt, now).unwrap();
+        assert_eq!(after.receipts.len(), 1);
+        assert_eq!(
+            blackthorn_active_spend_summary(&after, now).settled_today_micro_usd,
+            45_000
+        );
+        let cleared = clear_blackthorn_receipts_preserving_spend(dir.path()).unwrap();
+        assert!(cleared.receipts.is_empty());
+        assert_eq!(
+            blackthorn_active_spend_summary(&cleared, now).settled_today_micro_usd,
+            45_000
+        );
+        assert_eq!(cleared.spend_ledger.total_cached_tokens, 900);
+    }
+
+    #[test]
+    fn enforces_local_only_anon_cloud_and_offline_session_blocks() {
+        assert!(enforce_blackthorn_network_allowed(SecurityProfile::LocalOnly, false).is_err());
+        assert!(enforce_blackthorn_network_allowed(SecurityProfile::AnonCloud, false).is_err());
+        assert!(enforce_blackthorn_network_allowed(SecurityProfile::PrivateCloud, true).is_err());
+        assert!(enforce_blackthorn_network_allowed(SecurityProfile::PrivateCloud, false).is_ok());
+    }
+}

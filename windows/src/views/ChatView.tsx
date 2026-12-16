@@ -57,7 +57,7 @@ export type ChatOpenRequest = { kind: "new"; route: DoorRoute | null } | { kind:
 type BoxBack = NonNullable<RewordStop["back"]>;
 type ReadyReview = Extract<ChatTurnReview, { state: "ready" }>;
 const COMPAT_ROUTES = [
-  "pearl", "prime_inference", "openrouter", "engy", "deepinfra", "akashml",
+  "pearl", "blackthorn", "prime_inference", "openrouter", "engy", "deepinfra", "akashml",
   "malibu", "antseed", "chutes", "orbio_incognito", "orbio_gateway",
   "opengradient_private", "opengradient_verified",
 ] as const;
@@ -83,6 +83,7 @@ const SUGGESTED_PROVIDER: Record<Exclude<CloudRoute, "venice">, string> = {
   deepinfra: "DeepInfra · Direct cloud with your API key",
   akashml: "AkashML · Direct cloud (30-day error log note)",
   malibu: "Malibu · Apple Silicon pool (1M free tokens/day, API key)",
+  blackthorn: "Arcium Blackthorn · GPU-only CC + 3-party MPC (no CPU TEE)",
   antseed: "Antseed P2P · Local buyer proxy (127.0.0.1:8377), Base USDC deposit",
   chutes: "Chutes · Cloud inference with your API key",
   orbio_incognito: "Orbio Incognito · Encrypted private chat", orbio_gateway: "Orbio Gateway · Standard cloud sign-in",
@@ -108,7 +109,9 @@ const compatSpec = (r: CompatRoute): CloudRouteSpec => ({
     l[r] ?? [],
     r === "antseed"
       ? "Start the local Antseed P2P buyer (127.0.0.1:8377) to load models."
-      : `Save your ${DOOR_ROUTE_META[r].label} key in Cloud AI to load models.`,
+      : r === "blackthorn"
+        ? "Start `blackthorn serve` on 127.0.0.1:8000 (Cloud AI -> Blackthorn) to load sealed models."
+        : `Save your ${DOOR_ROUTE_META[r].label} key in Cloud AI to load models.`,
   ),
   defaultModel: (l, s) => s ?? l[r]?.[0]?.id ?? "",
 });

@@ -55,6 +55,8 @@ extension Chat {
                     + (settings.surplusRequireZDR ? "ZDR required"
                         : (settings.surplusPrivacyLevel == .default ? "Trusted sellers" : settings.surplusPrivacyLevel.shortName))
             case .phala: "\(tokenRoute) · hardware-checked Phala gateway"
+            case .blackthorn:
+                "Localhost bridge (127.0.0.1:\(settings.blackthornPort)) · GPU-only CC + 3-party MPC"
             case .boundless: "\(tokenRoute) · Boundless\(settings.boundlessAttribution ? " · User-Agent: Cloak" : "")"
             default:
                 "\((activePay == .primeInference ? settings.primeTor : tokenUsesTor(for: conversation)) ? "Tor" : "Direct HTTPS") · \(activePay.title)"
@@ -79,6 +81,11 @@ extension Chat {
                 case .wallet: CloudSpendingSummary(method: "Base USDC x402 wallet (Surplus)", detail: "Paid per request via gasless EIP-3009 Base USDC (capped at \(Money.dollars(microUSD: surplusMode.effectiveTurnCapMicroUSD()))/turn).")
                 }
             case .phala: CloudSpendingSummary(method: "Phala API key", detail: "Billed to your Phala account.")
+            case .blackthorn:
+                CloudSpendingSummary(
+                    method: "Arcium Blackthorn API key",
+                    detail: "Billed to your Blackthorn account via local E2EE bridge (127.0.0.1:\(settings.blackthornPort))."
+                )
             case .boundless: CloudSpendingSummary(method: "Tempo USDC.e wallet (Boundless)", detail: "Paid per request from your local Tempo deposit.")
             default: CloudSpendingSummary(method: activePay.title, detail: activePay.pickerSubtitle)
             }

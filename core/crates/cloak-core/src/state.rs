@@ -420,6 +420,12 @@ pub struct CloakConfig {
     pub pearl_custom_base_url: Option<String>,
     #[serde(default)]
     pub pearl_tor: bool,
+    #[serde(default = "default_blackthorn_port")]
+    pub blackthorn_port: u16,
+    #[serde(default)]
+    pub blackthorn_tor: bool,
+    #[serde(default = "default_true_flag")]
+    pub blackthorn_require_attestation: bool,
     #[serde(default)]
     pub offline_session_enforced: bool,
     #[serde(default)]
@@ -481,6 +487,7 @@ pub enum SmartPrivatePreset {
 
 fn default_quick_bar_shortcut() -> Option<String> { Some("Alt+Space".to_string()) }
 fn default_true_flag() -> bool { true }
+fn default_blackthorn_port() -> u16 { crate::blackthorn::BLACKTHORN_DEFAULT_PORT }
 fn default_surplus_privacy_level() -> SurplusPrivacyLevel { SurplusPrivacyLevel::ZeroRetention }
 fn default_surplus_max_turn_micro_usd() -> u64 { SURPLUS_DEFAULT_MAX_TURN_MICRO_USD }
 
@@ -584,6 +591,9 @@ impl Default for CloakConfig {
             pearl_residency: crate::pearl::PearlResidency::Global,
             pearl_custom_base_url: None,
             pearl_tor: false,
+            blackthorn_port: default_blackthorn_port(),
+            blackthorn_tor: false,
+            blackthorn_require_attestation: true,
             offline_session_enforced: false,
             paranoid_mode_enabled: false,
             paranoid_saved_posture: None,

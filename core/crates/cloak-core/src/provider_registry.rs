@@ -28,6 +28,14 @@ pub const COMPILED_ALLOWED_ORIGINS: &[(&str, &[&str])] = &[
     ("opengradient_verified", &["https://ogevmdevnet.opengradient.ai", "https://base-rpc.publicnode.com", "https://llm.opengradient.ai"]),
     ("phala", &["https://inference.phala.com"]),
     ("pearl", &["https://inference.pearlresearch.ai", "https://inference-eu.pearlresearch.ai"]),
+    (
+        "blackthorn",
+        &[
+            "http://127.0.0.1:8000",
+            "http://localhost:8000",
+            "https://bt-api.arcium.com",
+        ],
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -36,7 +44,7 @@ pub enum ProviderId {
     Local, Near, Venice, Tempo, Surplus, Zkapi,
     PrimeInference, OpenRouter, Engy, DeepInfra, AkashMl, Malibu, Antseed, Chutes,
     OrbioIncognito, OrbioGateway,
-    OpenGradientPrivate, OpenGradientVerified, Phala, Pearl,
+    OpenGradientPrivate, OpenGradientVerified, Phala, Pearl, Blackthorn,
     #[serde(untagged)] Custom(String),
 }
 
@@ -50,6 +58,7 @@ impl ProviderId {
             Self::OrbioIncognito => "orbio_incognito", Self::OrbioGateway => "orbio_gateway",
             Self::OpenGradientPrivate => "opengradient_private",
             Self::OpenGradientVerified => "opengradient_verified", Self::Phala => "phala", Self::Pearl => "pearl",
+            Self::Blackthorn => "blackthorn",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -66,6 +75,7 @@ impl ProviderId {
             DoorRoute::OrbioIncognito => Self::OrbioIncognito, DoorRoute::OrbioGateway => Self::OrbioGateway,
             DoorRoute::OpenGradientPrivate => Self::OpenGradientPrivate,
             DoorRoute::OpenGradientVerified => Self::OpenGradientVerified, DoorRoute::Phala => Self::Phala, DoorRoute::Pearl => Self::Pearl,
+            DoorRoute::Blackthorn => Self::Blackthorn,
         }
     }
     pub fn door_route(&self) -> Option<DoorRoute> {
@@ -81,6 +91,7 @@ impl ProviderId {
             Self::OrbioIncognito => DoorRoute::OrbioIncognito, Self::OrbioGateway => DoorRoute::OrbioGateway,
             Self::OpenGradientPrivate => DoorRoute::OpenGradientPrivate,
             Self::OpenGradientVerified => DoorRoute::OpenGradientVerified, Self::Phala => DoorRoute::Phala, Self::Pearl => DoorRoute::Pearl,
+            Self::Blackthorn => DoorRoute::Blackthorn,
             Self::Custom(_) => return None,
         })
     }
@@ -95,13 +106,29 @@ impl ProviderId {
             "opengradient" | "opengradient_private" | "opengradientprivate" | "og_ohttp" => Self::OpenGradientPrivate,
             "opengradient_verified" | "opengradientverified" | "og_x402" => Self::OpenGradientVerified, "phala" => Self::Phala,
             "pearl" | "pearl_inference" => Self::Pearl,
+            "blackthorn" | "arcium" | "arcium_blackthorn" => Self::Blackthorn,
             other => Self::Custom(other.to_string()),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
-pub enum ProtocolFamily { LocalLoopback, OpenAiCompat, NearTeeE2ee, VeniceX402, TempoMpp, SurplusX402, ZkapiUnlinkable, ChutesAttestedE2ee, OrbioIncognitoV1, OpenGradientOhttp, OpenGradientX402, PhalaAciAttested }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProtocolFamily {
+    LocalLoopback,
+    OpenAiCompat,
+    NearTeeE2ee,
+    VeniceX402,
+    TempoMpp,
+    SurplusX402,
+    ZkapiUnlinkable,
+    ChutesAttestedE2ee,
+    OrbioIncognitoV1,
+    OpenGradientOhttp,
+    OpenGradientX402,
+    PhalaAciAttested,
+    BlackthornGpuMpcE2ee,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub enum ProviderAuthType { None, BearerApiKey, Wallet, KeyOrWallet, ZkTicket, OAuthPkceRotating }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
@@ -353,7 +380,11 @@ impl ProviderRegistry {
         for def in self.providers.values().filter(|d| d.id != "local") {
             let category = match def.protocol {
                 ProtocolFamily::ZkapiUnlinkable => "Anonymous & Unlinkable",
-                ProtocolFamily::NearTeeE2ee | ProtocolFamily::PhalaAciAttested | ProtocolFamily::OrbioIncognitoV1 | ProtocolFamily::ChutesAttestedE2ee => "Encrypted & Attested",
+                ProtocolFamily::NearTeeE2ee
+                | ProtocolFamily::PhalaAciAttested
+                | ProtocolFamily::OrbioIncognitoV1
+                | ProtocolFamily::ChutesAttestedE2ee
+                | ProtocolFamily::BlackthornGpuMpcE2ee => "Encrypted & Attested",
                 ProtocolFamily::OpenGradientOhttp | ProtocolFamily::VeniceX402 | ProtocolFamily::SurplusX402 => "Zero-Retention & Oblivious",
                 _ => "Direct & Gateway",
             };

@@ -61,12 +61,26 @@ struct PrivateCloudPane: View {
                         case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: BreakUIStore.shared.cloudVeniceMode(supervisor: supervisor, settings: settings) ?? veniceMode, settings: settings, running: tokenReady) }
                         case .near: nearSections(BreakUIStore.shared.cloudNearMode(near: nearMode.near, supervisor: supervisor, settings: settings) ?? nearMode)
                         case .phala: if let phala = BreakUIStore.shared.cloudPhalaMode(near: nearMode.near, supervisor: supervisor, settings: settings) ?? AppDelegate.current?.phalaMode { phalaSections(phala) }
+                        case .blackthorn:
+                            BlackthornPane(
+                                settings: settings,
+                                supervisor: supervisor,
+                                isVisible: activeProvider == .blackthorn,
+                                showFunds: showFunds
+                            )
                         #else
                         case .boundless: tokenRail(.boundless, ready: tokenReady) { WalletSections(wallet: wallet, running: tokenReady) }
                         case .surplus: tokenRail(.surplus, ready: tokenReady, requiresWalletTerms: false) { SurplusFundsSections(surplus: surplusMode, settings: settings, running: tokenReady) }
                         case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: veniceMode, settings: settings, running: tokenReady) }
                         case .near: nearSections(nearMode)
                         case .phala: if let phala = AppDelegate.current?.phalaMode { phalaSections(phala) }
+                        case .blackthorn:
+                            BlackthornPane(
+                                settings: settings,
+                                supervisor: supervisor,
+                                isVisible: activeProvider == .blackthorn,
+                                showFunds: showFunds
+                            )
                         #endif
                         case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
                             if let spec = Self.compatMeta[activeProvider] { compatSections(providerID: spec.id, keychain: spec.kc, route: spec.route, running: running, note: spec.note) }
@@ -283,7 +297,8 @@ struct PrivateCloudPane: View {
         guard settings.effectiveSecurityProfile.allowsAnyCloud else { return }
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         switch activeProvider {
-        case .wallets, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes: break
+        case .wallets, .blackthorn, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
+            break
         case .boundless: guard settings.walletTermsAccepted else { return }; Task { await wallet.ensureLoaded(); if tokenReady { await wallet.refresh() } }
         case .near: nearMode.traces.refreshAsync(); Task { await nearMode.refreshModels() }
         case .phala: if let phala = AppDelegate.current?.phalaMode { Task { await phala.refreshModels() } }

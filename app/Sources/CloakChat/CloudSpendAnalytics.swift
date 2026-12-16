@@ -222,6 +222,7 @@ public enum CloudSpendAnalytics {
         ("opengradient_verified", "OpenGradient Verified", ["opengradient_verified", "opengradientverified", "opengradient verified", "opg"]),
         ("opengradient_private", "OpenGradient Private", ["opengradient_private", "opengradientprivate", "opengradient private", "opengradient"]),
         ("phala", "Phala", ["phala"]),
+        ("blackthorn", "Blackthorn", ["blackthorn", "arcium"]),
         ("near", "NEAR AI", ["near"]),
         ("prime_inference", "Prime", ["prime_inference", "primeinference", "prime inference", "prime"]),
         ("openrouter", "OpenRouter", ["openrouter"]),

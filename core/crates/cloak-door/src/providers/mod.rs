@@ -2,6 +2,7 @@
 
 pub mod akashml;
 pub mod antseed;
+pub mod blackthorn;
 pub mod chutes;
 pub mod deepinfra;
 pub mod engy;
@@ -23,6 +24,7 @@ use crate::{
 
 pub use akashml::{AKASHML_API_BASE, AkashMlHooks};
 pub use antseed::{ANTSEED_BUYER_API_BASE, AntseedHooks};
+pub use blackthorn::BlackthornHooks;
 pub use chutes::{
     CHUTES_API_BASE, CHUTES_STANDARD_HTTPS_WARNING, CHUTES_WINDOWS_UNSUPPORTED_NOTE,
     ChutesStandardHttpsHooks,
@@ -54,6 +56,7 @@ enum CompatProviderHooks {
     Chutes(ChutesStandardHttpsHooks),
     OrbioGateway(OrbioGatewayHooks),
     Pearl(PearlHooks),
+    Blackthorn(BlackthornHooks),
 }
 
 impl CompatProviderHooks {
@@ -82,6 +85,7 @@ impl CompatProviderHooks {
             }
             DoorRoute::OrbioGateway => Self::OrbioGateway(OrbioGatewayHooks),
             DoorRoute::Pearl => Self::Pearl(PearlHooks { residency: s.pearl_residency, custom_base_url: s.pearl_custom_base_url.clone() }),
+            DoorRoute::Blackthorn => Self::Blackthorn(BlackthornHooks { bridge_port: s.blackthorn_port }),
             _ => return Err(DoorFailure::invalid_upstream()),
         })
     }
@@ -97,6 +101,7 @@ macro_rules! delegate_compat_hooks {
             Self::Antseed(h) => h.$method($($arg),*),
             Self::Chutes(h) => h.$method($($arg),*),
             Self::OrbioGateway(h) => h.$method($($arg),*), Self::Pearl(h) => h.$method($($arg),*),
+            Self::Blackthorn(h) => h.$method($($arg),*),
         }
     };
 }

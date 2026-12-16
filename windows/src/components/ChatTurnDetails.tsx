@@ -25,10 +25,14 @@ const PRE_SEND_RATES: Record<string, [number, number, string]> = {
   orbio_gateway: [0.8, 2.4, "Orbio account credits (Standard Cloud)"],
   opengradient_private: [0.5, 1.8, "OpenGradient account (no wallet)"],
   opengradient_verified: [0.5, 1.8, "OpenGradient Base $OPG wallet"],
+  blackthorn: [0.5, 1.5, "Arcium Blackthorn portal credits (GPU-only CC + 3-party MPC)"],
 };
 const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   near: "Encrypted to sealed, verified hardware. Uses your NEAR key.",
   phala: "Verified hardware. Phala promises not to keep your messages. Uses your Phala key.",
+  blackthorn:
+    "Sealed locally to NVIDIA H100/B300 GPU memory via your local Blackthorn bridge " +
+    "(3-party Arcium MPC, no CPU TEE).",
   pearl: "Prepaid USD cloud inference (Global or Enterprise EU residency; Store prompts verified in Pearl dashboard).",
   venice: "No-logging provider. Uses your Venice key or Base USDC wallet.",
   surplus: "Discounted no-logging routing across 500+ models via Base USDC or Surplus API key.",
@@ -125,6 +129,12 @@ function paranoidBoundaryNoteForRoute(route: string): string {
   }
   if (lower.includes("near")) {
     return "NEAR TEE encrypts requests to attested enclave hardware; Cloak reports only locally observed signatures and cannot independently audit host retention.";
+  }
+  if (lower.includes("blackthorn")) {
+    return (
+      "Routed via your local Blackthorn E2EE bridge (NVIDIA GPU-only CC + 3-party Arcium MPC; no CPU TEE). " +
+      "Cloak checks the public Sigstore policy and records local bridge receipts."
+    );
   }
   if (lower.includes("phala") || lower.includes("orbio") || lower.includes("opengradient")) {
     return "Routed to a TEE or gateway provider; Cloak reports only locally observed checks and cannot certify provider hardware or non-logging behavior.";

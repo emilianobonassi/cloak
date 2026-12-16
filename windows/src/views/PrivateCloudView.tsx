@@ -29,6 +29,7 @@ import { PRIVACY_TAG_FALLBACK, PrivacyFactMatrix, ProviderPrivacyModes } from ".
 import { CloudProviderLogo } from "../components/ProviderLogos";
 import { SurplusProviderSection } from "../components/SurplusProviderSection";
 import { OpenGradientSection } from "../components/OpenGradientSection";
+import { BlackthornCloudPanel } from "../components/BlackthornCloudPanel";
 import { VeniceAccountCreditSection } from "../components/VeniceAccountCreditSection";
 import { WalletTermsGateCard, WalletTermsModal } from "../components/TermsGate";
 
@@ -287,6 +288,10 @@ export function PrivateCloudView({
     venice: { rail: state.venicePays === "key" ? "Venice account — DIEM / USD credits" : "Pays in USDC on Base", status: state.venicePays === "key" ? (creds?.hasVeniceKey ? pill("green", "Key saved") : pill("amber", "Key missing")) : veniceCredit?.walletCreditUsd ? pill("green", `${dollarsToCents(veniceCredit.walletCreditUsd)} credit`) : mutedNote("Base USDC") },
     near: { rail: "Verified private enclave · API key", status: creds?.hasNearKey ? pill("green", "Key saved") : mutedNote("Not set") },
     phala: { rail: "Verified gateway · API key", status: creds?.configuredProviders?.includes("phala") ? pill("green", "Key saved") : mutedNote("Not set") },
+    blackthorn: {
+      rail: "GPU-only CC + 3-party MPC · No CPU TEE",
+      status: creds?.configuredProviders?.includes("blackthorn") ? pill("green", "Key saved") : mutedNote("Not set"),
+    },
     chutes: { rail: state.chutesE2eeEnabled ? "End-to-end encryption required (currently blocked)" : "Standard HTTPS · API key", status: state.chutesE2eeEnabled ? pill("amber", "Blocked", { title: "Blocked (HTTP 501) until encrypted sessions are supported." }) : compatStatus("chutes") },
     orbio: { rail: "Attested private AI · 737-model gateway · tools", status: mutedNote("OAuth Suite") },
     opengradient: { rail: "Oblivious relay & Base $OPG", status: creds?.configuredProviders?.includes("opengradient_private") || wallets.some((w) => w.kind === "opengradient") ? pill("green", "Configured") : mutedNote("Not set") },
@@ -506,6 +511,22 @@ export function PrivateCloudView({
           )}
 
           {activeTab === "opengradient" && <OpenGradientSection canReachCloud={profile === "privateCloud"} termsAccepted={termsAccepted} onOpenOverview={() => setSelectedTab("wallets")} onAnnounce={onAnnounce} />}
+
+          {activeTab === "blackthorn" && (
+            <BlackthornCloudPanel
+              state={state}
+              creds={creds}
+              torRunning={torRunning}
+              isVisible={activeTab === "blackthorn"}
+              modes={modesFor("blackthorn")}
+              onCredentialsUpdated={(u) => {
+                setCreds(u);
+                onCredentialsUpdated(u);
+              }}
+              onStateUpdated={onStateUpdated}
+              onAnnounce={onAnnounce}
+            />
+          )}
 
           {isCompatTab(activeTab) && (() => {
             const def = Array.isArray(providerDefs) ? providerDefs.find((d) => d.id === activeTab) : undefined, hasKey = Boolean(creds?.configuredProviders?.includes(activeTab));

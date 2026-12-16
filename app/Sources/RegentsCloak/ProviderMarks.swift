@@ -4,7 +4,9 @@ import SwiftUI
 
 /// Official bundled brand artwork loaded from `Contents/Resources/Logos` (with SwiftPM `Bundle.module` fallback).
 enum BrandLogoAsset: String, CaseIterable {
-    case near, phala, boundless, venice, surplus, chutes, orbio, openGradient = "opengradient", prime, openRouter = "openrouter", pearl, engy, deepInfra = "deepinfra", akashMl = "akashml", malibu
+    case near, phala, blackthorn, boundless, venice, surplus, chutes, orbio
+    case openGradient = "opengradient", prime, openRouter = "openrouter", pearl, engy
+    case deepInfra = "deepinfra", akashMl = "akashml", malibu
     case darkbloom, darkbloomWordmark = "darkbloom-wordmark", antseed, taskmarket, poidh, arkhai, yukon, bio, molecule, imd
     case privacyPools = "privacy-pools", railgun, zcash, aztec, techtree
     case tempo, base, qwen, thinkingMachines = "thinking-machines"
@@ -15,7 +17,7 @@ enum BrandLogoAsset: String, CaseIterable {
         .arkhai, .molecule, .privacyPools, .tempo, .base, .qwen, .thinkingMachines,
     ]
     private static let tiled: Set<Self> = [
-        .near, .phala, .venice, .surplus, .malibu, .taskmarket, .poidh, .yukon, .bio, .imd, .techtree,
+        .near, .phala, .blackthorn, .venice, .surplus, .malibu, .taskmarket, .poidh, .yukon, .bio, .imd, .techtree,
     ]
     var isTemplate: Bool { Self.templates.contains(self) }
     var clipsTile: Bool { Self.tiled.contains(self) }
@@ -30,7 +32,10 @@ enum BrandLogoAsset: String, CaseIterable {
         case .imd: "point.3.connected.trianglepath.dotted"
         case .privacyPools, .railgun, .aztec: "lock.shield.fill"
         case .zcash: "shield.lefthalf.filled"
-        case .pearl: "sparkles.rectangle.stack.fill"; case .openGradient: "checkmark.shield.fill"; case .techtree: "network"
+        case .pearl: "sparkles.rectangle.stack.fill"
+        case .blackthorn: "lock.shield.fill"
+        case .openGradient: "checkmark.shield.fill"
+        case .techtree: "network"
         default: "circle.grid.2x2"
         }
     }
@@ -144,12 +149,13 @@ struct CloudProviderLogo: View {
             case "openrouter": .openRouter; case "engy": .engy; case "deepinfra": .deepInfra
             case "akashml": .akashMl; case "malibu": .malibu; case "phala": .phala; case "chutes": .chutes
             case "pearl", "pearl inference": .pearl
+            case "blackthorn", "arcium", "arcium blackthorn": .blackthorn
             default: .boundless
             }
         }
     }
     private static let assetByProvider: [SettingsView.CloudProviderTab: BrandLogoAsset] = [
-        .near: .near, .phala: .phala, .boundless: .boundless, .venice: .venice, .surplus: .surplus,
+        .near: .near, .phala: .phala, .blackthorn: .blackthorn, .boundless: .boundless, .venice: .venice, .surplus: .surplus,
         .chutes: .chutes, .orbio: .orbio, .openGradient: .openGradient, .primeInference: .prime,
         .openRouter: .openRouter, .engy: .engy, .deepInfra: .deepInfra, .akashMl: .akashMl,
         .pearl: .pearl, .malibu: .malibu,
@@ -201,7 +207,9 @@ struct DarkbloomBrandHeader: View {
 }
 
 struct IntegrationCardSpec: Identifiable {
-    enum MarkKind { case thinkingMachinesWordmark, qwen, newmean, boundless, tempo, near, phala, surplus, venice, base, ethereum, darkbloom }
+    enum MarkKind {
+        case thinkingMachinesWordmark, qwen, newmean, boundless, tempo, near, phala, blackthorn, surplus, venice, base, ethereum, darkbloom
+    }
     struct Partner: Identifiable {
         let id, name: String; let mark: MarkKind; let url: URL; var hidesTextLabel = false
         init(_ id: String, name: String, mark: MarkKind, url: String, hidesTextLabel: Bool = false) { self.id = id; self.name = name; self.mark = mark; self.url = URL(string: url)!; self.hidesTextLabel = hidesTextLabel }
@@ -219,6 +227,19 @@ struct IntegrationCardSpec: Identifiable {
     static let boundless = IntegrationCardSpec(id: "boundless-tempo", eyebrow: "PRIVATE CLOUD", note: "Tempo USDC.e · MPP", summary: "Pay-per-prompt open-weight inference over HTTP 402 MPP sessions using Tempo USDC.e.", partners: [.init("boundless", name: "Boundless", mark: .boundless, url: "https://boundless.network"), .init("tempo", name: "Tempo", mark: .tempo, url: "https://tempo.xyz")], noteURL: URL(string: "https://mpp.dev"), pills: [.init("Boundless", "https://boundless.network"), .init("Tempo", "https://tempo.xyz")])
     static let near = IntegrationCardSpec(id: "near", eyebrow: "PRIVATE CLOUD", note: "Hardware TEE", summary: "Hardware-attested Intel TDX + NVIDIA GPU enclaves with end-to-end encryption and optional Trace Commons export.", partners: [.init("near", name: "NEAR AI", mark: .near, url: "https://cloud.near.ai")], noteURL: URL(string: "https://cloud.near.ai"), pills: [.init("NEAR AI Cloud", "https://cloud.near.ai"), .init("Gateway", "https://gateway.near.ai")])
     static let phala = IntegrationCardSpec(id: "phala", eyebrow: "PRIVATE CLOUD", note: "Hardware TEE", summary: "Open models behind Phala's hardware-checked gateway. Cloak checks the gateway's public code before it sends and keeps Phala's receipt for each reply.", partners: [.init("phala", name: "Phala", mark: .phala, url: "https://phala.com")], noteURL: URL(string: "https://phala.com"), pills: [.init("Phala Cloud", "https://cloud.phala.com")])
+    static let blackthorn = IntegrationCardSpec(
+        id: "blackthorn",
+        eyebrow: "PRIVATE CLOUD",
+        note: "GPU-Only CC + 3-Party MPC · No CPU TEE",
+        summary: "Prompts are AES-256-GCM sealed on this Mac to NVIDIA H100/B300 GPU memory "
+            + "while 3 Arcium MPC parties hold SPDM channel key shares.",
+        partners: [.init("blackthorn", name: "Arcium Blackthorn", mark: .blackthorn, url: "https://www.arcium.com/blackthorn")],
+        noteURL: URL(string: "https://docs.arcium.com/blackthorn"),
+        pills: [
+            .init("Portal", "https://www.arcium.com/blackthorn/portal"),
+            .init("Docs", "https://docs.arcium.com/blackthorn"),
+        ]
+    )
     static let surplus = IntegrationCardSpec(id: "surplus-base", eyebrow: "PRIVATE CLOUD", note: "Order-book · Base USDC x402", summary: "Order-book inference across 500+ models with Surplus model-integrity checks, paid per prompt via gasless Base USDC (x402) or your own Surplus API key. Cloak strips secrets/PII locally and hides your IP over Tor.", partners: [.init("surplus", name: "Surplus", mark: .surplus, url: "https://surplusintelligence.ai"), .init("base", name: "Base", mark: .base, url: "https://base.org")], noteURL: URL(string: "https://surplusintelligence.ai/docs/marketplace/provider-verification"), pills: [.init("Surplus Intelligence", "https://surplusintelligence.ai"), .init("Verification Docs", "https://surplusintelligence.ai/docs/marketplace/provider-verification"), .init("Base", "https://base.org")])
     static let venice = IntegrationCardSpec(id: "venice-base", eyebrow: "PRIVATE CLOUD", note: "DIEM / Credits · Base USDC", summary: "Zero-data-retention cloud inference using your Venice account (daily DIEM credits / account credits) or a local Base USDC wallet (x402).", partners: [.init("venice", name: "Venice", mark: .venice, url: "https://venice.ai"), .init("base", name: "Base", mark: .base, url: "https://base.org")], noteURL: URL(string: "https://venice.ai"), pills: [.init("Venice", "https://venice.ai"), .init("Base", "https://base.org")])
     static let zkapi = IntegrationCardSpec(id: "ethereum-zkapi", eyebrow: "PRIVATE CLOUD", note: "zkAPI · ETH", summary: "Unlinkable zero-knowledge ETH credentials minted freshly per prompt over Tor with Cover Traffic and local prompt rewriting.", partners: [.init("ethereum", name: "Ethereum", mark: .ethereum, url: "https://ethereum.org")], noteURL: URL(string: "https://zkapi.openanonymity.ai"), pills: [.init("zkAPI", "https://zkapi.openanonymity.ai"), .init("Ethereum", "https://ethereum.org")])
@@ -231,7 +252,7 @@ struct PartnerMarkGlyph: View {
     let kind: IntegrationCardSpec.MarkKind; var scale: CGFloat = 1.0
     private static let spec: [IntegrationCardSpec.MarkKind: (BrandLogoAsset, CGFloat)] = [
         .qwen: (.qwen, 17), .boundless: (.boundless, 18), .tempo: (.tempo, 14),
-        .near: (.near, 17), .phala: (.phala, 17), .surplus: (.surplus, 17),
+        .near: (.near, 17), .phala: (.phala, 17), .blackthorn: (.blackthorn, 17), .surplus: (.surplus, 17),
         .venice: (.venice, 18), .base: (.base, 16), .darkbloom: (.darkbloom, 17),
     ]
     var body: some View {

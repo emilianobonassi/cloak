@@ -63,7 +63,14 @@ macro_rules! rt_cmds {
 mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
-mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
+mod offline_data;
+mod orbio;
+mod parity_070;
+mod pearl;
+mod blackthorn;
+mod phone_companion;
+mod pins;
+mod platform_io;
 mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
@@ -747,7 +754,9 @@ impl CloakRuntime {
         let cfg = self.door_state.config();
         let (profile, sw) = (cfg.effective_security_profile(), &cfg.firewall_snapshot);
         let ok = |r: DoorRoute| profile.allows_route(r) && match r {
-            DoorRoute::Local | DoorRoute::Antseed => true, DoorRoute::Near => !sw.near_tor, DoorRoute::PrimeInference => !cfg.prime_tor,
+            DoorRoute::Local | DoorRoute::Antseed | DoorRoute::Blackthorn => true,
+            DoorRoute::Near => !sw.near_tor,
+            DoorRoute::PrimeInference => !cfg.prime_tor,
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => !cfg.orbio_tor,
             DoorRoute::Pearl => !cfg.pearl_tor,
             DoorRoute::Venice | DoorRoute::Surplus | DoorRoute::OpenRouter | DoorRoute::Engy
@@ -2256,7 +2265,7 @@ fn prepare_cloud_request(request: &ChatTurnRequest, cfg: &CloakConfig, turn: &Pr
         turn_id: request.turn_id.to_string(), sent_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         route: request.route, model: request.model.clone(), destination: request.route.destination_host().into(),
         via_tor: match request.route {
-            DoorRoute::Local | DoorRoute::Antseed => false,
+            DoorRoute::Local | DoorRoute::Antseed | DoorRoute::Blackthorn => false,
             DoorRoute::Near => fw.near_tor,
             DoorRoute::Zkapi => true,
             DoorRoute::PrimeInference => cfg.prime_tor,
@@ -2341,7 +2350,7 @@ async fn resolve_compat_route_auth(
     cfg: &CloakConfig,
     route: DoorRoute,
 ) -> Result<(bool, Option<String>), AppError> {
-    if route == DoorRoute::Antseed {
+    if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
         return Ok((false, Some(String::new())));
     }
     let via_tor = match route {
@@ -2694,7 +2703,8 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
         | DoorRoute::Antseed
         | DoorRoute::Chutes
         | DoorRoute::OrbioGateway
-        | DoorRoute::Pearl) => {
+        | DoorRoute::Pearl
+        | DoorRoute::Blackthorn) => {
             let pid = route.as_str();
             let (via_tor, key) = match resolve_compat_route_auth(rt, cfg, route).await {
                 Ok(v) => v,
@@ -2704,7 +2714,14 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                 }
                 Err(err) => return Err(err),
             };
-            let mut base = vec![if route == DoorRoute::Antseed { "Local P2P buyer (127.0.0.1:8377)" } else { transport_chip(via_tor) }];
+            let transport_label = if route == DoorRoute::Antseed {
+                "Local P2P buyer (127.0.0.1:8377)"
+            } else if route == DoorRoute::Blackthorn {
+                "Local Blackthorn GPU-CC bridge (127.0.0.1)"
+            } else {
+                transport_chip(via_tor)
+            };
+            let mut base = vec![transport_label];
             if route == DoorRoute::Chutes { base.push("Standard HTTPS (not client-encrypted)"); }
             if route == DoorRoute::OrbioGateway { base.push("Standard Cloud Gateway (not Incognito attested)"); }
             if route == DoorRoute::AkashMl { base.push("Transient · 30d error-log exception"); }
@@ -2728,7 +2745,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                     } else {
                         None
                     };
-                    match if route == DoorRoute::Antseed {
+                    match if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
                         cloak_door::CompatTransport::direct().map_err(|e| AppError::Runtime(e.message))
                     } else {
                         compat_transport(rt, via_tor, rt.chat_identity(&ctx.request.chat_id, route)?).await
@@ -2900,6 +2917,7 @@ fn record_cloud_usage_receipt(rt: &CloakRuntime, turn_id: &str, route: DoorRoute
         DoorRoute::Near => (FK::AccountCredit, CS::Unknown, None, "NEAR TEE"),
         DoorRoute::Phala => (FK::AccountCredit, CS::Unknown, nz, "Phala"),
         DoorRoute::Pearl => (FK::AccountCredit, CS::Unknown, nz, "Pearl Inference"),
+        DoorRoute::Blackthorn => (FK::AccountCredit, CS::Unknown, nz, "Arcium Blackthorn"),
         DoorRoute::PrimeInference => (FK::AccountCredit, CS::Unknown, nz, "Prime Inference"),
         DoorRoute::OpenRouter => (FK::AccountCredit, CS::Unknown, nz, "OpenRouter"),
         DoorRoute::Engy => (FK::AccountCredit, CS::Unknown, nz, "Engy (SN53)"),
@@ -3472,10 +3490,11 @@ rt_cmds! { async
             | DoorRoute::Antseed
             | DoorRoute::Chutes
             | DoorRoute::OrbioGateway
-            | DoorRoute::Pearl) => {
+            | DoorRoute::Pearl
+            | DoorRoute::Blackthorn) => {
                 let (via_tor, api_key) = resolve_compat_route_auth(rt, &cfg, route).await?;
                 if via_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(format!("Start Cloak to load {} models over Tor.", route.display_name()))); }
-                let tr = if route == DoorRoute::Antseed {
+                let tr = if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
                     cloak_door::CompatTransport::direct()
                         .map_err(|e| AppError::Runtime(e.message))?
                 } else {
@@ -5776,7 +5795,27 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer, regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan, yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action, fetch_antscan_marketplace, orbio::orbio_action, opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers,
+            phone_companion::pair_mesh_peer,
+            phone_companion::unpair_mesh_peer,
+            regents_work,
+            regents_agent,
+            regents_companion,
+            open_regents_url,
+            yukon_read,
+            yukon_preflight_scan,
+            yukon_inspect_checkout,
+            yukon_ops,
+            open_yukon_url,
+            taskmarket_action,
+            arkhai_action,
+            agent_home_action,
+            fetch_antscan_marketplace,
+            orbio::orbio_action,
+            opengradient::opengradient_action,
+            pearl::pearl_action,
+            blackthorn::blackthorn_action,
+            secrets_broker::secrets_broker_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

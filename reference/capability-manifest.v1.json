@@ -29,13 +29,14 @@
   "providerSummary": {
     "catalogSchemaVersion": 1,
     "catalogRevision": "2026-12-09.1",
-    "totalRouteDefinitions": 20,
+    "totalRouteDefinitions": 21,
     "localRouteCount": 1,
-    "cloudRouteCount": 19,
-    "cloudProviderGroupCount": 18,
+    "cloudRouteCount": 20,
+    "cloudProviderGroupCount": 19,
     "cloudProviderGroups": [
       "akashml",
       "antseed",
+      "blackthorn",
       "chutes",
       "deepinfra",
       "engy",
@@ -311,11 +312,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+        "liveFilesSha256": "sha256:36a5f131332f918e54ab678e90ec3c20057cc8b19aabe8bd08a817e2b1b82676",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+            "expectedFilesSha256": "sha256:36a5f131332f918e54ab678e90ec3c20057cc8b19aabe8bd08a817e2b1b82676",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -323,7 +324,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+            "expectedFilesSha256": "sha256:36a5f131332f918e54ab678e90ec3c20057cc8b19aabe8bd08a817e2b1b82676",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -565,11 +566,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+        "liveFilesSha256": "sha256:fbaa85d71cf33c2421fd805ec761459cbd8a9ac0a18e1586c2c33fd16c7ffd41",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fbaa85d71cf33c2421fd805ec761459cbd8a9ac0a18e1586c2c33fd16c7ffd41",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -577,7 +578,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fbaa85d71cf33c2421fd805ec761459cbd8a9ac0a18e1586c2c33fd16c7ffd41",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -585,7 +586,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fbaa85d71cf33c2421fd805ec761459cbd8a9ac0a18e1586c2c33fd16c7ffd41",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -593,7 +594,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fbaa85d71cf33c2421fd805ec761459cbd8a9ac0a18e1586c2c33fd16c7ffd41",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -995,6 +996,25 @@
       "accountLinkage": "singleWallet",
       "retentionKind": "providerStandard",
       "cancellationSemantics": "nonCancellableOnceAccepted",
+      "supportedPlatforms": {
+        "macos": true,
+        "linux": true,
+        "windows": true
+      }
+    },
+    {
+      "id": "blackthorn",
+      "displayName": "Arcium Blackthorn",
+      "doorRoute": "blackthorn",
+      "protocol": "blackthornGpuMpcE2ee",
+      "requiredProfile": "privateCloud",
+      "torSupport": "optInExperimental",
+      "plaintextAccess": "enclaveAfterAttestedE2ee",
+      "verificationStatus": "hardwareAttestedVerified",
+      "executionLocation": "externalLoopback",
+      "accountLinkage": "accountApiKey",
+      "retentionKind": "zeroRetentionContract",
+      "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {
         "macos": true,
         "linux": true,

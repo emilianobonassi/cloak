@@ -692,6 +692,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         "Direct HTTPS · \(route.providerName)"
                     case .antseed:
                         "Local P2P Buyer (127.0.0.1:8377) · Antseed (Base USDC; serving peer sees plaintext)"
+                    case .blackthorn:
+                        "Local GPU-CC sealing bridge · Arcium Blackthorn (NVIDIA CC + 3-party MPC, no CPU TEE)"
                     }
                 },
                 boundlessAttribution: { AppSettings.boundlessAttribution(in: .standard) },
@@ -702,6 +704,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           !primary.requiresStrictPrivacyBoundary,
                           primary != .pearl,
                           primary != .antseed,
+                          primary != .blackthorn,
                           !(primary == .chutes && UserDefaults.standard.bool(forKey: AppSettings.Key.chutesE2EEEnabled.rawValue)) else {
                         return []
                     }
@@ -746,6 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         securityProfile: liveProfile,
                         pearlHasAPIKey: pearlKeySaved,
                         pearlDataDir: tmDataDir,
+                        blackthornHasAPIKey: ProviderKeychain.blackthorn.hasSync(),
                         taskmarketTorSocketProvider: { [weak self] in self?.supervisor.torSocket },
                         onTaskmarketProposal: { [weak self] op in
                             guard let opID = op["opId"] as? String else { return }
@@ -1162,6 +1166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) async throws -> PreparedCompatURLRequest {
         let spec: (doorRoute: String, kc: ProviderKeychain?)? = switch route {
         case .pearl: ("pearl", .pearl)
+        case .blackthorn: ("blackthorn", .blackthorn)
         case .antseed: ("antseed", nil)
         case .primeInference: ("primeInference", .prime); case .openRouter: ("openRouter", .openrouter); case .engy: ("engy", .engy)
         case .deepInfra: ("deepInfra", .deepinfra); case .akashMl: ("akashMl", .akashml); case .malibu: ("malibu", .malibu); case .chutes: ("chutes", .chutes); default: nil
@@ -1172,9 +1177,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             throw CloakDoor.Failure(403, route == .pearl ? "pearl_profile_blocked" : "profile_blocked", effectiveProfile.refusalMessage(for: route.providerName))
         }
         struct CompatCfg: Sendable {
-            let primeTeamId, pearlResidency: String?; let pearlCustomBaseUrl: String?
-            let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, malibuAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled, pearlTor: Bool
-            let openrouterAllowedHosts, engyAllowedRegions: [String]; let torSocket: String?
+            let primeTeamId: String?
+            let pearlResidency: String?
+            let pearlCustomBaseUrl: String?
+            let primeTor: Bool
+            let primeShowGatewayModels: Bool
+            let openrouterRequireZdr: Bool
+            let openrouterAttribution: Bool
+            let malibuAttribution: Bool
+            let engyRequireZdr: Bool
+            let engyRequestToploc: Bool
+            let chutesE2eeEnabled: Bool
+            let pearlTor: Bool
+            let blackthornPort: Int
+            let openrouterAllowedHosts: [String]
+            let engyAllowedRegions: [String]
+            let torSocket: String?
             var dict: [String: Any] {
                 [
                     "primeTeamId": primeTeamId ?? NSNull(),
@@ -1190,6 +1208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "pearlResidency": pearlResidency ?? PearlResidency.global.rawValue,
                     "pearlCustomBaseUrl": pearlCustomBaseUrl ?? NSNull(),
                     "pearlTor": pearlTor,
+                    "blackthornPort": blackthornPort,
                 ]
             }
         }
@@ -1205,8 +1224,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 openrouterRequireZdr: s.openrouterRequireZDR, openrouterAttribution: s.openrouterAttribution,
                 malibuAttribution: s.malibuAttribution,
                 engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC,
-                chutesE2eeEnabled: s.chutesE2EEEnabled, pearlTor: s.pearlTor,
-                openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions,
+                chutesE2eeEnabled: s.chutesE2EEEnabled,
+                pearlTor: s.pearlTor,
+                blackthornPort: s.blackthornPort,
+                openrouterAllowedHosts: s.openrouterAllowedHosts,
+                engyAllowedRegions: s.engyAllowedRegions,
                 torSocket: Launch.supervisor.torSocket
             )
         }
@@ -1263,7 +1285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var req = URLRequest(url: url); req.httpMethod = method; req.httpBody = preparedBody; req.setValue(accept, forHTTPHeaderField: "Accept")
         if preparedBody != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         for (k, v) in (prepRes["headers"] as? [String: String]) ?? [:] { req.setValue(v, forHTTPHeaderField: k) }
-        let requiresKey = (route != .antseed) && ((method == "POST") || (route == .pearl))
+        let requiresKey = (route != .antseed && route != .blackthorn) && ((method == "POST") || (route == .pearl))
         if let kc = spec.kc {
             do {
                 let key = try kc.key().trimmingCharacters(in: .whitespacesAndNewlines)
