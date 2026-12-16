@@ -4,13 +4,11 @@
 
 use super::state::{OpenGradientTab, OrbioModeTab};
 use cloak_core::hyperv_guest::zkapi_supported_on_platform;
-use cloak_core::provider_catalog::{CatalogModelEntry, CatalogPricing, SignedCatalog};
+use cloak_core::provider_catalog::{CatalogModelEntry, SignedCatalog};
 use cloak_core::provider_registry::{
-    AccountLinkage, CancellationSemantics, CloudPrivacyTag, DiscoveryMode, EndpointCapabilities,
-    EvaluatedPrivacyTaxonomy, EvaluatedProviderMode, EvaluatedProviderTaxonomy, ExecutionLocation,
-    PaymentVisibility, PlaintextAccess, PlatformSupport, PrivacyFactMatrix, PrivacyTagMeta,
-    ProtocolFamily, ProviderAuthType, ProviderDefinition, ProviderRegistry, RetentionPolicyKind,
-    RetentionPolicyRecord, RuntimePrivacyContext, TorSupportPolicy, VerificationStatus,
+    AccountLinkage, CancellationSemantics, CloudPrivacyTag, EvaluatedPrivacyTaxonomy,
+    EvaluatedProviderMode, ExecutionLocation, PlaintextAccess, PrivacyTagMeta, ProviderDefinition,
+    ProviderRegistry, RuntimePrivacyContext, TorSupportPolicy, VerificationStatus,
 };
 use cloak_core::security_profile::{PlatformKind, SecurityProfile};
 use cloak_core::trust_bundle::sha256_hex;
@@ -280,47 +278,17 @@ pub fn visible_cloud_tabs(profile: SecurityProfile, offline: bool) -> Vec<CloudT
     tabs
 }
 
+/// Evaluates cloud privacy taxonomy strictly from `ProviderRegistry::bundled()`.
+/// Providers absent from the bundled registry receive no synthetic runnable modes or badges.
 pub fn evaluate_full_taxonomy(
     ctx: &RuntimePrivacyContext,
-    blackthorn_tor: bool,
+    _blackthorn_tor: bool,
 ) -> EvaluatedPrivacyTaxonomy {
-    let mut eval = ProviderRegistry::bundled().evaluate_taxonomy(ctx);
-    if !eval.providers.iter().any(|p| p.provider_id == "blackthorn") {
-        let runnable = !blackthorn_tor || ctx.tor_running;
-        let mut tags = if runnable {
-            vec![CloudPrivacyTag::E2ee, CloudPrivacyTag::Attested]
-        } else {
-            Vec::new()
-        };
-        if runnable && blackthorn_tor && ctx.tor_running {
-            tags.push(CloudPrivacyTag::AnonNet);
-        }
-        eval.providers.push(EvaluatedProviderTaxonomy {
-            provider_id: "blackthorn".into(),
-            modes: vec![EvaluatedProviderMode {
-                id: "gpu-mpc-e2ee".into(),
-                label: "GPU-Only CC + 3-Party MPC".into(),
-                runnable,
-                enforced_tags: tags,
-                upstream_tags: Vec::new(),
-                non_privacy_badge: Some("No CPU TEE · Sigstore Rekor".into()),
-                caveat: Some(
-                    concat!(
-                        "Removes CPU TEEs from the trust chain: prompts seal via AES-256-GCM on ",
-                        "device by blackthorn serve (127.0.0.1:8000) to NVIDIA H100/B300 GPU CC ",
-                        "memory while 3 Arcium MPC parties hold SPDM key shares. API key remains ",
-                        "account-linked."
-                    )
-                    .into(),
-                ),
-            }],
-        });
-    }
-    eval
+    ProviderRegistry::bundled().evaluate_taxonomy(ctx)
 }
 
-/// Builds all 18 provider schemas from `ProviderRegistry::bundled()` + `SignedCatalog::bundled()`
-/// with ZERO silent Blackthorn substitution when a route is absent.
+/// Builds all provider schemas strictly from `ProviderRegistry::bundled()` +
+/// `SignedCatalog::bundled()` with zero synthetic provider definitions or fallbacks.
 pub fn build_provider_schemas(
     ctx: &RuntimePrivacyContext,
     blackthorn_tor: bool,
@@ -333,9 +301,6 @@ pub fn build_provider_schemas(
     CloudProviderKey::ALL
         .iter()
         .map(|&key| {
-            if key == CloudProviderKey::Blackthorn {
-                return build_blackthorn_schema(&tax);
-            }
             let cids = key.catalog_ids();
             let route_defs: Vec<_> = cids.iter().filter_map(|c| reg.get(c).cloned()).collect();
             let modes = tax
@@ -361,7 +326,7 @@ pub fn build_provider_schemas(
             };
             let note = if route_defs.is_empty() {
                 Some(format!(
-                    "Provider route '{}' is unavailable in the bundled registry.",
+                    "Provider route '{}' is unconfigured or unavailable in the bundled registry.",
                     key.id()
                 ))
             } else if key == CloudProviderKey::Zkapi {
@@ -397,139 +362,6 @@ pub fn build_provider_schemas(
             }
         })
         .collect()
-}
-
-fn build_blackthorn_schema(tax: &EvaluatedPrivacyTaxonomy) -> CloudProviderSchema {
-    let modes = tax
-        .providers
-        .iter()
-        .find(|p| p.provider_id == "blackthorn")
-        .map(|p| p.modes.clone())
-        .unwrap_or_default();
-    let models = [
-        (
-            "qwen4-35b-a3b-bllm",
-            "Qwen4-35B-A3B Abliterated, FP8-Dense + MTP",
-            true,
-            0.40,
-            1.20,
-            0.10,
-        ),
-        (
-            "qwen3.8-27b-bllm",
-            "Qwen 3.8 27B Abliterated (Blackthorn GPU-CC)",
-            false,
-            0.30,
-            0.90,
-            0.08,
-        ),
-    ]
-    .into_iter()
-    .map(|(id, name, reasoning, i, o, c)| CatalogModelEntry {
-        stable_id: format!("blackthorn:{id}"),
-        upstream_model_id: id.into(),
-        provider_id: "blackthorn".into(),
-        serving_provider: "arcium_blackthorn_gpu_cc".into(),
-        gateway: None,
-        host_class: Some("nvidia_gpu_cc_mpc".into()),
-        display_name: name.into(),
-        context_window: 262_144,
-        max_output: 4_096,
-        modalities: vec!["text".into()],
-        tools: true,
-        reasoning,
-        pricing: Some(CatalogPricing {
-            input_usd_per_mtok: Some(i),
-            output_usd_per_mtok: Some(o),
-            cached_input_usd_per_mtok: Some(c),
-        }),
-    })
-    .collect();
-    CloudProviderSchema {
-        key: CloudProviderKey::Blackthorn,
-        display_name: "Arcium Blackthorn".into(),
-        subtitle: CloudProviderKey::Blackthorn.subtitle(),
-        route_defs: vec![blackthorn_definition()],
-        modes,
-        models,
-        platform_supported: true,
-        platform_note: Some(
-            "Local loopback bridge blackthorn serve (127.0.0.1:8000) · No CPU TEE in trust chain."
-                .into(),
-        ),
-    }
-}
-
-fn blackthorn_definition() -> ProviderDefinition {
-    let s = |v: &str| v.to_owned();
-    ProviderDefinition {
-        id: s("blackthorn"),
-        display_name: s("Arcium Blackthorn (GPU-CC + 3-Party MPC)"),
-        door_route: None,
-        protocol: ProtocolFamily::OpenAiCompat,
-        base_url: s("http://127.0.0.1:8000/v1"),
-        allowed_origins: [
-            "http://127.0.0.1:8000",
-            "http://localhost:8000",
-            "https://bt-api.arcium.com",
-        ]
-        .into_iter()
-        .map(s)
-        .collect(),
-        allowed_path_prefixes: [
-            "/v1/models",
-            "/v1/chat/completions",
-            "/v1/responses",
-            "/v1/messages",
-            "/v1/attestation/policy",
-        ]
-        .into_iter()
-        .map(s)
-        .collect(),
-        auth_type: ProviderAuthType::BearerApiKey,
-        optional_headers: Vec::new(),
-        model_discovery: DiscoveryMode::LiveOpenAiModels,
-        required_profile: SecurityProfile::PrivateCloud,
-        tor_support: TorSupportPolicy::OptInExperimental,
-        supports_live_models: true,
-        capabilities: EndpointCapabilities {
-            streaming: true,
-            tools: true,
-            structured_outputs: false,
-            vision: false,
-            prompt_caching: true,
-            zdr_parameter: false,
-            region_filter: false,
-            proof_parameter: true,
-            upstream_cancellation: false,
-        },
-        cancellation_semantics: CancellationSemantics::StreamAbortBestEffort,
-        supported_platforms: PlatformSupport {
-            macos: true,
-            linux: true,
-            windows: true,
-        },
-        privacy_matrix: PrivacyFactMatrix {
-            execution_location: ExecutionLocation::ExternalLoopback,
-            account_linkage: AccountLinkage::AccountApiKey,
-            retention_policy: RetentionPolicyRecord {
-                kind: RetentionPolicyKind::ZeroRetentionContract,
-                policy_source: concat!(
-                    "https://docs.arcium.com/blackthorn/trust-model ",
-                    "(AES-256-GCM sealed to NVIDIA H100/B300 GPU CC memory; no CPU TEE)"
-                )
-                .into(),
-                checked_at: s("2026-12-16"),
-            },
-            plaintext_access: PlaintextAccess::EnclaveAfterAttestedE2ee,
-            verification_status: VerificationStatus::HardwareAttestedVerified,
-            payment_visibility: PaymentVisibility::AccountBilled {
-                metering_delay_note: Some(s(
-                    "Prepaid credits at arcium.com/blackthorn/portal (HTTP 402 when exhausted).",
-                )),
-            },
-        },
-    }
 }
 
 pub fn tag_accent_hex(meta: &PrivacyTagMeta, dark: bool) -> u32 {
