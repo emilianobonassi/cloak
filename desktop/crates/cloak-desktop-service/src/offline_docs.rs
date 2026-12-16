@@ -301,9 +301,14 @@ impl OfflineGuideCatalog {
         strict_offline: bool,
     ) -> GuideLinkTarget {
         let trimmed = href.trim();
+        if has_disallowed_link_chars(trimmed) {
+            return GuideLinkTarget::Blocked {
+                reason: "Link contains disallowed control or bidi characters.".into(),
+            };
+        }
         if let Some(frag) = trimmed.strip_prefix('#') {
             let anchor = frag.trim();
-            if anchor.is_empty() || anchor.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            if anchor.is_empty() || anchor.chars().any(char::is_whitespace) {
                 return GuideLinkTarget::Blocked {
                     reason: "Invalid section anchor.".into(),
                 };
@@ -330,16 +335,15 @@ impl OfflineGuideCatalog {
                 reason: "Empty link target.".into(),
             };
         }
-        let has_bidi = trimmed
-            .chars()
-            .any(|c| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'));
-        if trimmed.chars().any(|c| c.is_control()) || has_bidi {
+        if has_disallowed_link_chars(trimmed) {
             return GuideLinkTarget::Blocked {
                 reason: "Link contains disallowed control or bidi characters.".into(),
             };
         }
         // Internal Cloak settings/sphere deep links (navigation & highlight only).
-        if trimmed.starts_with("cloak://") || trimmed.starts_with("cloak-dev://") {
+        if strip_ascii_prefix_ci(trimmed, "cloak://").is_some()
+            || strip_ascii_prefix_ci(trimmed, "cloak-dev://").is_some()
+        {
             return match CloakDestination::parse_cloak_url(trimmed) {
                 Ok(CloakDestination::OAuthCallbackRedacted { .. }) => GuideLinkTarget::Blocked {
                     reason: "OAuth callback links cannot be invoked from the offline guide.".into(),
@@ -350,30 +354,32 @@ impl OfflineGuideCatalog {
                 Err(err) => GuideLinkTarget::Blocked { reason: err },
             };
         }
-        // Internal manual routes (`/docs/cloak...`, `https://regents.sh/docs/cloak...`, `cloak-help://...`).
-        let is_help_scheme = trimmed.starts_with("cloak-help://");
-        let internal_raw = trimmed
-            .strip_prefix("https://regents.sh")
-            .or_else(|| trimmed.strip_prefix("cloak-help://"))
-            .unwrap_or(trimmed);
-        let is_internal_doc = is_help_scheme
-            || internal_raw == "/docs/cloak"
-            || internal_raw.starts_with("/docs/cloak/")
-            || internal_raw.starts_with("/docs/cloak#")
-            || internal_raw == "cloak"
-            || internal_raw.starts_with("cloak/")
-            || internal_raw.starts_with("cloak#");
-        if is_internal_doc {
-            let (path_part, anchor) = match internal_raw.split_once('#') {
+        // Internal manual routes (`/docs/cloak...`, `https://regents.sh/docs/cloak...`,
+        // `cloak-help://...`, bare `cloak/...`). Host boundary is strictly enforced so
+        // `https://regents.shcloak/...` is never mistaken for `https://regents.sh`!
+        let internal_candidate: Option<&str> =
+            if let Some(rest) = strip_ascii_prefix_ci(trimmed, "cloak-help://") {
+                Some(rest)
+            } else if let Some(rest) = strip_ascii_prefix_ci(trimmed, "https://regents.sh") {
+                is_docs_cloak_path(rest).then_some(rest)
+            } else if is_docs_cloak_path(trimmed) || is_bare_cloak_key(trimmed) {
+                Some(trimmed)
+            } else {
+                None
+            };
+        if let Some(internal_raw) = internal_candidate {
+            let (before_frag, anchor) = match internal_raw.split_once('#') {
                 Some((p, a)) => {
                     let a_trim = a.trim();
-                    (
-                        p.trim_end_matches('/'),
-                        (!a_trim.is_empty()).then(|| a_trim.to_owned()),
-                    )
+                    (p, (!a_trim.is_empty()).then(|| a_trim.to_owned()))
                 }
-                None => (internal_raw.trim_end_matches('/'), None),
+                None => (internal_raw, None),
             };
+            let path_part = before_frag
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/');
             if let Some(meta) = self.resolve_page_key(path_part) {
                 return GuideLinkTarget::InternalPage {
                     key: meta.key.clone(),
@@ -403,7 +409,9 @@ impl OfflineGuideCatalog {
                 Err(reason) => GuideLinkTarget::Blocked { reason },
             };
         }
-        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        if strip_ascii_prefix_ci(trimmed, "https://").is_some()
+            || strip_ascii_prefix_ci(trimmed, "http://").is_some()
+        {
             return match ExternalBrowserConfirmState::prepare(trimmed, strict_offline) {
                 Ok(_) if strict_offline => GuideLinkTarget::ExternalCopyOnly {
                     url: trimmed.to_owned(),
@@ -418,4 +426,29 @@ impl OfflineGuideCatalog {
             reason: format!("Disallowed link scheme: {trimmed}"),
         }
     }
+}
+
+fn has_disallowed_link_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+fn is_docs_cloak_path(s: &str) -> bool {
+    let Some(tail) = s.strip_prefix("/docs/cloak") else {
+        return false;
+    };
+    tail.is_empty() || tail.starts_with('/') || tail.starts_with('#') || tail.starts_with('?')
+}
+
+fn is_bare_cloak_key(s: &str) -> bool {
+    let Some(tail) = s.strip_prefix("cloak") else {
+        return false;
+    };
+    tail.is_empty() || tail.starts_with('/') || tail.starts_with('#') || tail.starts_with('?')
 }

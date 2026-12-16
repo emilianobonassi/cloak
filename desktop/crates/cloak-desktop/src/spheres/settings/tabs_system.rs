@@ -1,11 +1,11 @@
 //! System Settings tabs (7–10): Status & Proofs, Advanced, Developer, Feedback.
 
 use super::schema::{
-    RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal, SettingsInputField,
-    effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
+    ExternalConfirmOrigin, RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal,
+    SettingsInputField, effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
 };
 use super::{
-    BoolPrefRow, BtnStyle, InputSubmitSpec, group_rows, md_preview_row, row, seg_btns,
+    BtnStyle, InputSubmitSpec, enum_seg_btns, group_rows, md_preview_row, row, seg_btns,
     settings_pane, text_note_row, virtual_two_line_row, wide_row,
 };
 use crate::workspace::WorkspaceWindow;
@@ -32,24 +32,6 @@ use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
-
-const ADVANCED_AGENT_TOGGLE: &[BoolPrefRow] = &[BoolPrefRow {
-    id: "settings-show-agent-tooltips",
-    title: "Show Agent Tooltips",
-    subtitle: "Reveals copyable Element IDs, safety boundaries, and MCP tools for coding agents (off by default).",
-    a11y: "Show Agent Tooltips",
-    get: |p| p.show_agent_tooltips,
-    set: |p, v| p.show_agent_tooltips = v,
-}];
-
-const ADVANCED_KV_TOGGLE: &[BoolPrefRow] = &[BoolPrefRow {
-    id: "settings-persist-kv",
-    title: "Persist Encrypted KV Cache",
-    subtitle: "Off by default; ephemeral prefix key is shredded on quit and lock.",
-    a11y: "Persist encrypted KV cache",
-    get: |p| p.persist_kv_cache,
-    set: |p, v| p.persist_kv_cache = v,
-}];
 
 const SUPPORT_LINKS: &[(&str, &str, &str, &str, &str)] = &[
     (
@@ -224,7 +206,11 @@ impl WorkspaceWindow {
                 Some(catalog.scope_disclaimer.into()),
                 cx,
             ))
-            .child(settings_group("settings-group-formal-catalog", cx).child(specs_body))
+            .child(
+                settings_group("settings-group-formal-catalog", cx)
+                    .flex_shrink_0()
+                    .child(specs_body),
+            )
     }
 
     pub(super) fn render_tab_advanced(
@@ -408,33 +394,61 @@ impl WorkspaceWindow {
             cx,
         ));
 
-        let mut privacy_rows = self.toggle_rows(ADVANCED_AGENT_TOGGLE, &prefs, narrow, false, cx);
-        privacy_rows.push(row(
-            narrow,
-            "Tor Cover Traffic",
-            if offline {
-                "Off while Offline Session is active."
-            } else if sess.security_profile == SecurityProfile::LocalOnly {
-                "Off while Local only is active."
-            } else if sess.security_profile == SecurityProfile::AnonCloud {
-                "Locked on under Anonymous cloud."
-            } else {
-                "Periodically fetches public pages over isolated Tor circuits."
-            },
-            self.pref_switch(
-                "settings-cover-traffic",
-                !offline
-                    && (sess.security_profile == SecurityProfile::AnonCloud
-                        || (prefs.cover_traffic
-                            && sess.security_profile == SecurityProfile::PrivateCloud)),
-                sess.security_profile != SecurityProfile::PrivateCloud || offline,
-                "Tor cover traffic",
-                |p, v| p.cover_traffic = v,
+        let privacy_rows = vec![
+            row(
+                narrow,
+                "Show Agent Tooltips",
+                "Reveals copyable Element IDs, safety boundaries, and MCP tools for coding agents (off by default).",
+                self.pref_switch(
+                    "settings-show-agent-tooltips",
+                    prefs.show_agent_tooltips,
+                    false,
+                    "Show Agent Tooltips",
+                    |p, v| p.show_agent_tooltips = v,
+                    cx,
+                ),
                 cx,
             ),
-            cx,
-        ));
-        privacy_rows.extend(self.toggle_rows(ADVANCED_KV_TOGGLE, &prefs, narrow, false, cx));
+            row(
+                narrow,
+                "Tor Cover Traffic",
+                if offline {
+                    "Off while Offline Session is active."
+                } else if sess.security_profile == SecurityProfile::LocalOnly {
+                    "Off while Local only is active."
+                } else if sess.security_profile == SecurityProfile::AnonCloud {
+                    "Locked on under Anonymous cloud."
+                } else {
+                    "Periodically fetches public pages over isolated Tor circuits."
+                },
+                self.pref_switch(
+                    "settings-cover-traffic",
+                    !offline
+                        && (sess.security_profile == SecurityProfile::AnonCloud
+                            || (prefs.cover_traffic
+                                && sess.security_profile == SecurityProfile::PrivateCloud)),
+                    sess.security_profile != SecurityProfile::PrivateCloud || offline,
+                    "Tor cover traffic",
+                    |p, v| p.cover_traffic = v,
+                    cx,
+                ),
+                cx,
+            ),
+            row(
+                narrow,
+                "Persist Encrypted KV Cache",
+                "Off by default; ephemeral prefix key is shredded on quit and lock.",
+                self.pref_switch(
+                    "settings-persist-kv",
+                    prefs.persist_kv_cache,
+                    false,
+                    "Persist encrypted KV cache",
+                    |p, v| p.persist_kv_cache = v,
+                    cx,
+                ),
+                cx,
+            ),
+        ];
 
         settings_pane("settings-pane-advanced")
             .child(section_header("CloakDoor Port & Spend Guard", None, cx))
@@ -592,14 +606,14 @@ impl WorkspaceWindow {
             cx,
             |this, mode, _, cx| this.update_settings_ui(cx, |s| s.set_break_ui_mode(mode)),
         );
-        let mig_plat_btns = seg_btns(
-            [
+        let mig_plat_btns = enum_seg_btns(
+            &[
                 LegacySourcePlatform::MacOs,
                 LegacySourcePlatform::Windows,
                 LegacySourcePlatform::Linux,
-            ]
-            .into_iter()
-            .map(|p| (p, format!("mig-plat-{}", p.label()), p.label())),
+            ],
+            "mig-plat-",
+            LegacySourcePlatform::label,
             mig_platform,
             cx,
             |this, plat, _, cx| this.update_settings_ui(cx, |s| s.migration_platform = plat),
@@ -986,20 +1000,21 @@ impl WorkspaceWindow {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let offline = self.session.read(cx).offline_session_enforced;
         let db_path = self.service.db_path();
         let (st, _) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
         let break_mode = st.break_ui_mode;
         let inputs = st.inputs.clone();
-        let draft = match break_mode {
-            BreakUiMode::WorstCase => WORST_CASE_FEEDBACK.to_owned(),
-            BreakUiMode::Empty => String::new(),
-            BreakUiMode::One => "Single-line feedback check.".to_owned(),
-            _ => st.draft(SettingsInputField::FeedbackBody).to_owned(),
+        let fixture_draft: Option<&'static str> = match break_mode {
+            BreakUiMode::WorstCase => Some(WORST_CASE_FEEDBACK),
+            BreakUiMode::Empty => Some(""),
+            BreakUiMode::One => Some("Single-line feedback check."),
+            _ => None,
         };
+        let draft = fixture_draft
+            .map(str::to_owned)
+            .unwrap_or_else(|| st.draft(SettingsInputField::FeedbackBody).to_owned());
         let scrubbed = st.d.feedback_scrubbed.clone();
 
-        let draft_for_scrub = draft.clone();
         let input_el: AnyElement = if break_mode == BreakUiMode::Normal {
             self.native_input(SettingsInputField::FeedbackBody, inputs.as_ref(), true, cx)
         } else {
@@ -1030,8 +1045,14 @@ impl WorkspaceWindow {
                     BtnStyle::Primary,
                     false,
                     move |this, _, cx| {
-                        let raw = draft_for_scrub.clone();
-                        this.update_settings_ui(cx, |s| s.scrub_feedback_text(&raw));
+                        let db = this.service.db_path();
+                        SettingsGlobal::scrub_live_feedback(
+                            &this.window_id,
+                            &db,
+                            fixture_draft,
+                            cx,
+                        );
+                        cx.notify();
                     },
                     cx,
                 )),
@@ -1087,8 +1108,13 @@ impl WorkspaceWindow {
                         BtnStyle::Ghost,
                         false,
                         move |this, window, cx| {
+                            let off = this.session.read(cx).offline_session_enforced;
                             let _ = this.open_shared_external_browser_confirm(
-                                target_url, offline, window, cx,
+                                ExternalConfirmOrigin::Settings,
+                                target_url,
+                                off,
+                                window,
+                                cx,
                             );
                         },
                         cx,

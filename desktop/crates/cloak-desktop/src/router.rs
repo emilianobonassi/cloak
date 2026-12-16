@@ -1,6 +1,7 @@
 //! Sphere navigation router, single typed `CloakDestination` dispatch, keyboard shortcuts,
 //! Command Wheel dispatch, tray actions, and single-instance activation signal handling.
 
+use crate::spheres::settings::ExternalConfirmOrigin;
 use crate::state::{CloakSphere, HostReadOnlyStore, LocalSubTab};
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::{LifecycleEvent, TrayMenuAction, build_redacted_notification};
@@ -139,8 +140,11 @@ impl WorkspaceWindow {
             self.active_review = None;
             self.refresh_all_stores(cx);
         }
+        if self.help_open {
+            self.help_open = false;
+            self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
+        }
         self.active_sphere = target;
-        self.help_open = false;
         if target == CloakSphere::Local {
             self.refresh_preferences_store(cx);
             self.sync_candidate_input(window, cx);

@@ -661,6 +661,49 @@ def extract_ts_user_strings(text: str, *, is_tsx: bool) -> list[tuple[int, str]]
     return out
 
 
+def _skip_rust_char_literal(text: str, i: int) -> int:
+    """If `text[i:]` begins a valid Rust char/byte-char literal, return its end index; else -1."""
+    n = len(text)
+    ch = text[i]
+    is_byte = False
+    if ch == "'":
+        start = i + 1
+    elif ch == "b" and i + 1 < n and text[i + 1] == "'" and (
+        i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+    ):
+        is_byte = True
+        start = i + 2
+    else:
+        return -1
+    if start >= n:
+        return -1
+    c = text[start]
+    if c == "\\":
+        if start + 1 >= n:
+            return -1
+        esc = text[start + 1]
+        if esc in ("n", "r", "t", "\\", "0", "'", '"'):
+            return start + 3 if start + 2 < n and text[start + 2] == "'" else -1
+        if esc == "x" and start + 4 < n:
+            hx = text[start + 2 : start + 4]
+            if all(h in "0123456789abcdefABCDEF" for h in hx) and text[start + 4] == "'":
+                return start + 5
+            return -1
+        if not is_byte and esc == "u" and start + 2 < n and text[start + 2] == "{":
+            j = start + 3
+            digits = 0
+            while j < n and (text[j] in "0123456789abcdefABCDEF" or text[j] == "_"):
+                if text[j] != "_":
+                    digits += 1
+                j += 1
+            if 1 <= digits <= 6 and j + 1 < n and text[j] == "}" and text[j + 1] == "'":
+                return j + 2
+        return -1
+    if c not in ("'", "\n") and start + 1 < n and text[start + 1] == "'":
+        return start + 2
+    return -1
+
+
 def _skip_rust_non_code(text: str, i: int, line: int) -> tuple[int, int, bool]:
     """Skip Rust comments, strings, raw strings, and char literals."""
     n = len(text)
@@ -728,26 +771,9 @@ def _skip_rust_non_code(text: str, i: int, line: int) -> tuple[int, int, bool]:
             j += 1
         return n, line, True
 
-    char_start = -1
-    if ch == "'":
-        char_start = i + 1
-    elif ch == "b" and i + 1 < n and text[i + 1] == "'" and (
-        i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
-    ):
-        char_start = i + 2
-    if char_start != -1 and char_start < n:
-        if text[char_start] == "\\":
-            j = char_start + 2
-            while j < n and text[j] not in ("'", "\n"):
-                j += 1
-            if j < n and text[j] == "'":
-                return j + 1, line, True
-        elif (
-            char_start + 1 < n
-            and text[char_start] not in ("'", "\n")
-            and text[char_start + 1] == "'"
-        ):
-            return char_start + 2, line, True
+    char_end = _skip_rust_char_literal(text, i)
+    if char_end != -1:
+        return char_end, line, True
 
     return i, line, False
 
@@ -906,29 +932,11 @@ def extract_rust_string_literals(text: str) -> list[tuple[int, str]]:
             i = j
             continue
         # Character / byte-character literal: 'a', '"', '\'', '\"', '\x7f', '\u{1F600}', b'"'
-        # Preserves Rust lifetimes ('a, 'static) by requiring a matching closing quote.
-        char_start = -1
-        if ch == "'":
-            char_start = i + 1
-        elif ch == "b" and i + 1 < n and text[i + 1] == "'" and (
-            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
-        ):
-            char_start = i + 2
-        if char_start != -1 and char_start < n:
-            if text[char_start] == "\\":
-                j = char_start + 2
-                while j < n and text[j] not in ("'", "\n"):
-                    j += 1
-                if j < n and text[j] == "'":
-                    i = j + 1
-                    continue
-            elif (
-                char_start + 1 < n
-                and text[char_start] not in ("'", "\n")
-                and text[char_start + 1] == "'"
-            ):
-                i = char_start + 2
-                continue
+        # Preserves Rust lifetimes ('a, 'static) and rejects runaway escape scans.
+        char_end = _skip_rust_char_literal(text, i)
+        if char_end != -1:
+            i = char_end
+            continue
         # Raw string r"...", r#"..."#, br#"..."#, cr#"..."#
         raw_start = -1
         if ch == "r":

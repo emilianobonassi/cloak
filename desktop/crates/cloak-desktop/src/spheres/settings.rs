@@ -4,6 +4,7 @@ mod schema;
 mod tabs_primary;
 mod tabs_system;
 
+pub(crate) use self::schema::ExternalConfirmOrigin;
 use self::schema::{
     PersistedSettings, SettingsGlobal, SettingsInputField, SettingsTab, SettingsUiState,
     search_settings,
@@ -92,6 +93,7 @@ impl WorkspaceWindow {
 
     pub(crate) fn open_shared_external_browser_confirm(
         &mut self,
+        origin: ExternalConfirmOrigin,
         url: &str,
         offline: bool,
         window: &mut Window,
@@ -100,39 +102,42 @@ impl WorkspaceWindow {
         let db = self.service.db_path();
         SettingsGlobal::bind_window_close_eviction(&self.window_id, &db, window, cx);
         let res = SettingsGlobal::mutate_ui(&self.window_id, &db, cx, |s| {
-            s.open_external_link(url, offline)
+            s.open_external_link(origin, url, offline)
         });
         cx.notify();
         res
     }
 
-    pub(crate) fn clear_shared_external_browser_confirm(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn clear_shared_external_browser_confirm(
+        &mut self,
+        origin: ExternalConfirmOrigin,
+        cx: &mut Context<Self>,
+    ) {
         let db = self.service.db_path();
-        if SettingsGlobal::pending_external_for(&self.window_id, cx).is_some() {
-            SettingsGlobal::mutate_ui(&self.window_id, &db, cx, |s| {
-                s.d.pending_external_browser = None;
-            });
+        if SettingsGlobal::clear_external_for(&self.window_id, &db, origin, cx) {
             cx.notify();
         }
     }
 
     pub(crate) fn pending_shared_external_browser(
         &self,
+        origin: ExternalConfirmOrigin,
         cx: &App,
     ) -> Option<ExternalBrowserConfirmState> {
-        SettingsGlobal::pending_external_for(&self.window_id, cx)
+        SettingsGlobal::pending_external_for(&self.window_id, origin, cx)
     }
 
     /// Shared `ExternalBrowserConfirmState` dialog rendered identically across Settings and Help.
     pub(crate) fn render_external_browser_confirm_card(
         &self,
-        prefix: &'static str,
+        origin: ExternalConfirmOrigin,
         narrow: bool,
         sess: &AppSession,
         ext: &ExternalBrowserConfirmState,
         on_feedback: impl Fn(&mut Self, Option<String>, &mut Context<Self>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let prefix = origin.prefix();
         // Re-evaluate live Offline Session posture so a stale prompt never opens a browser offline.
         let open_allowed = ext.open_allowed && !sess.offline_session_enforced;
         let detail = if !open_allowed {
@@ -149,6 +154,7 @@ impl WorkspaceWindow {
         let fb_cancel = on_feedback;
 
         settings_group(format!("{prefix}-external-browser-confirm"), cx)
+            .flex_shrink_0()
             .child(responsive_row(
                 narrow,
                 true,
@@ -164,7 +170,7 @@ impl WorkspaceWindow {
                         false,
                         move |this, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
-                            this.clear_shared_external_browser_confirm(cx);
+                            this.clear_shared_external_browser_confirm(origin, cx);
                             fb_copy(
                                 this,
                                 Some(format!("Copied link to clipboard: {url_copy}")),
@@ -184,7 +190,7 @@ impl WorkspaceWindow {
                                     .service
                                     .snapshot()
                                     .is_ok_and(|s| !s.offline_session_enforced);
-                                this.clear_shared_external_browser_confirm(cx);
+                                this.clear_shared_external_browser_confirm(origin, cx);
                                 if !live_ok {
                                     fb_open(
                                         this,
@@ -216,7 +222,7 @@ impl WorkspaceWindow {
                         BtnStyle::Ghost,
                         false,
                         move |this, _, cx| {
-                            this.clear_shared_external_browser_confirm(cx);
+                            this.clear_shared_external_browser_confirm(origin, cx);
                             fb_cancel(this, None, cx);
                         },
                         cx,
@@ -244,7 +250,11 @@ impl WorkspaceWindow {
         let break_mode = st.break_ui_mode;
         let narrow_preview = st.d.narrow_preview_320;
         let narrow = narrow_preview || window.viewport_size().width < px(640.);
-        let pending_ext = st.d.pending_external_browser.clone();
+        let pending_ext =
+            st.d.pending_external_browser
+                .as_ref()
+                .filter(|(orig, _)| *orig == ExternalConfirmOrigin::Settings)
+                .map(|(_, ext)| ext.clone());
         let status_banner = st.d.status_banner.clone();
         let save_error = st.d.save_error.clone();
         let inputs = st.inputs.clone();
@@ -282,18 +292,16 @@ impl WorkspaceWindow {
         };
 
         let tab_meta = active_tab.meta();
-        let detail_pane = v_flex()
-            .id("settings-detail-scroll")
-            .flex_1()
+        let detail_inner = v_flex()
+            .w_full()
             .min_w_0()
-            .h_full()
-            .p_4()
+            .flex_shrink_0()
             .gap_3()
-            .overflow_y_scroll()
             .when(break_mode != BreakUiMode::Normal, |el| {
                 el.child(
                     h_flex()
                         .w_full()
+                        .flex_shrink_0()
                         .px_2p5()
                         .py_1p5()
                         .gap_2()
@@ -391,7 +399,7 @@ impl WorkspaceWindow {
             })
             .when_some(pending_ext, |el, ext| {
                 el.child(self.render_external_browser_confirm_card(
-                    "settings",
+                    ExternalConfirmOrigin::Settings,
                     narrow,
                     &sess,
                     &ext,
@@ -402,6 +410,16 @@ impl WorkspaceWindow {
                 ))
             })
             .child(detail_body);
+
+        let detail_pane = v_flex()
+            .id("settings-detail-scroll")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .when(!narrow, |el| el.h_full())
+            .p_4()
+            .overflow_y_scroll()
+            .child(detail_inner);
 
         let nav_items = self.render_tab_nav(active_tab, &search_query, narrow, cx);
         let root = div()
@@ -424,6 +442,7 @@ impl WorkspaceWindow {
             root.child(
                 col.child(
                     v_flex()
+                        .flex_shrink_0()
                         .p_2()
                         .gap_2()
                         .border_b_1()
@@ -732,6 +751,7 @@ impl WorkspaceWindow {
         h_flex()
             .id(ids.0)
             .w_full()
+            .flex_shrink_0()
             .gap_2()
             .items_start()
             .child(div().flex_1().min_w_0().child(notice_banner(
@@ -811,7 +831,7 @@ impl WorkspaceWindow {
 }
 
 pub(super) fn settings_pane(id: &'static str) -> Stateful<Div> {
-    v_flex().id(id).w_full().min_w_0().gap_4()
+    v_flex().id(id).w_full().min_w_0().flex_shrink_0().gap_4()
 }
 
 pub(super) fn text_note_row(id: &'static str, text: String, muted: bool, cx: &App) -> AnyElement {
@@ -942,7 +962,7 @@ pub(super) fn group_rows(
     rows: impl IntoIterator<Item = AnyElement>,
     cx: &App,
 ) -> Stateful<Div> {
-    let mut g = settings_group(id, cx);
+    let mut g = settings_group(id, cx).flex_shrink_0();
     for (idx, row) in rows.into_iter().enumerate() {
         if idx > 0 {
             g = g.child(row_divider(cx));
@@ -996,4 +1016,24 @@ pub(super) fn seg_btns<T: Copy + PartialEq + 'static>(
                 btn.ghost()
             }
         }))
+}
+
+pub(super) fn enum_seg_btns<T: Copy + PartialEq + 'static>(
+    all: &[T],
+    id_prefix: &'static str,
+    label_of: fn(T) -> &'static str,
+    active: T,
+    cx: &mut Context<WorkspaceWindow>,
+    on_pick: impl Fn(&mut WorkspaceWindow, T, &mut Window, &mut Context<WorkspaceWindow>)
+    + Copy
+    + 'static,
+) -> Div {
+    seg_btns(
+        all.iter()
+            .copied()
+            .map(|v| (v, format!("{id_prefix}{}", label_of(v)), label_of(v))),
+        active,
+        cx,
+        on_pick,
+    )
 }

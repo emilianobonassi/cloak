@@ -8,6 +8,7 @@
 //! - working `ExternalCopyOnly` clipboard copy + shared `ExternalBrowserConfirmState` dialog,
 //! - per-window state evicted cleanly via `cx.on_window_closed`, and responsive 320px layout.
 
+use crate::spheres::settings::ExternalConfirmOrigin;
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::GuideLinkTarget;
 use gpui_kit::base::StyledExt as _;
@@ -308,6 +309,8 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         HelpUiGlobal::bind_window_close(&self.window_id, window, cx);
+        let was_open = self.help_open;
+        let record_history = was_open || !self.help_back_stack.is_empty();
         self.help_open = true;
         if let Some(k) = key {
             let resolved = self
@@ -315,10 +318,10 @@ impl WorkspaceWindow {
                 .resolve_page_key(k)
                 .map(|m| m.key.clone())
                 .unwrap_or_else(|| k.to_owned());
-            let _ = self.navigate_help_page_anchor(&resolved, anchor, cx);
+            let _ = self.navigate_help_page_anchor_inner(&resolved, anchor, record_history, cx);
         } else if let Some(a) = anchor {
             let current = self.help_active_key.clone();
-            let _ = self.navigate_help_page_anchor(&current, Some(a), cx);
+            let _ = self.navigate_help_page_anchor_inner(&current, Some(a), record_history, cx);
         }
         let fh = self.help_search_input.focus_handle(cx);
         window.focus(&fh, cx);
@@ -327,7 +330,7 @@ impl WorkspaceWindow {
 
     pub fn close_help_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.help_open = false;
-        self.clear_shared_external_browser_confirm(cx);
+        self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
         window.focus(&self.window_focus, cx);
         cx.notify();
     }
@@ -354,6 +357,16 @@ impl WorkspaceWindow {
         anchor: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.navigate_help_page_anchor_inner(key, anchor, true, cx)
+    }
+
+    fn navigate_help_page_anchor_inner(
+        &mut self,
+        key: &str,
+        anchor: Option<String>,
+        record_history: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.help_catalog.page_meta(key).is_none() {
             return false;
         }
@@ -372,23 +385,27 @@ impl WorkspaceWindow {
         let prev_anchor = HelpUiGlobal::mutate(&self.window_id, cx, |st| st.active_anchor.clone());
         if !same_page || prev_anchor != norm_anchor {
             HelpUiGlobal::mutate(&self.window_id, cx, |st| {
-                let offset = st.scroll_handle.offset();
-                st.back_meta.push(HelpHistoryMeta {
-                    key: self.help_active_key.clone(),
-                    anchor: st.active_anchor.clone(),
-                    scroll_offset: offset,
-                });
-                st.forward_meta.clear();
+                if record_history {
+                    let offset = st.scroll_handle.offset();
+                    st.back_meta.push(HelpHistoryMeta {
+                        key: self.help_active_key.clone(),
+                        anchor: st.active_anchor.clone(),
+                        scroll_offset: offset,
+                    });
+                    st.forward_meta.clear();
+                }
                 st.active_anchor = norm_anchor.clone();
                 st.pending_scroll = Some(match section_ix {
                     Some(ix) => PendingHelpScroll::Section(ix),
                     None => PendingHelpScroll::Offset(Point::default()),
                 });
             });
-            self.help_back_stack.push(self.help_active_key.clone());
-            self.help_forward_stack.clear();
+            if record_history {
+                self.help_back_stack.push(self.help_active_key.clone());
+                self.help_forward_stack.clear();
+            }
             self.help_active_key = key.to_owned();
-            self.clear_shared_external_browser_confirm(cx);
+            self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
         } else if let Some(ix) = section_ix {
             HelpUiGlobal::mutate(&self.window_id, cx, |st| {
                 st.pending_scroll = Some(PendingHelpScroll::Section(ix));
@@ -466,7 +483,7 @@ impl WorkspaceWindow {
         }
         self.help_active_key = target;
         self.help_link_notice = None;
-        self.clear_shared_external_browser_confirm(cx);
+        self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
         cx.notify();
     }
 
@@ -489,7 +506,7 @@ impl WorkspaceWindow {
                 // Check `apply_deep_link` success BEFORE closing Help; on failure keep Help open.
                 let routed = self.apply_deep_link(&url, window, cx);
                 if routed {
-                    self.clear_shared_external_browser_confirm(cx);
+                    self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
                     if !self.help_open {
                         self.help_link_notice = None;
                     }
@@ -502,21 +519,33 @@ impl WorkspaceWindow {
                 }
             }
             GuideLinkTarget::ExternalCopyOnly { url } => {
-                let _ = self.open_shared_external_browser_confirm(&url, true, window, cx);
+                let _ = self.open_shared_external_browser_confirm(
+                    ExternalConfirmOrigin::Help,
+                    &url,
+                    true,
+                    window,
+                    cx,
+                );
                 self.help_link_notice = Some(format!(
                     "Strict Offline is active — external link not opened ({url}). Use Copy Link below."
                 ));
                 cx.notify();
             }
             GuideLinkTarget::ExternalConfirm { url } => {
-                match self.open_shared_external_browser_confirm(&url, false, window, cx) {
+                match self.open_shared_external_browser_confirm(
+                    ExternalConfirmOrigin::Help,
+                    &url,
+                    false,
+                    window,
+                    cx,
+                ) {
                     Ok(_) => self.help_link_notice = None,
                     Err(err) => self.help_link_notice = Some(format!("Blocked link: {err}")),
                 }
                 cx.notify();
             }
             GuideLinkTarget::Blocked { reason } => {
-                self.clear_shared_external_browser_confirm(cx);
+                self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
                 self.help_link_notice = Some(format!("Blocked link: {reason}"));
                 cx.notify();
             }
@@ -549,7 +578,7 @@ impl WorkspaceWindow {
             }
             (st.scroll_handle.clone(), st.active_anchor.clone())
         });
-        let pending_ext = self.pending_shared_external_browser(cx);
+        let pending_ext = self.pending_shared_external_browser(ExternalConfirmOrigin::Help, cx);
         let narrow = window.viewport_size().width < px(640.);
         let weak_self = cx.weak_entity();
         let can_back = !self.help_back_stack.is_empty();
@@ -663,6 +692,7 @@ impl WorkspaceWindow {
             .gap_2()
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .gap_2()
                     .items_center()
                     .justify_between()
@@ -718,6 +748,7 @@ impl WorkspaceWindow {
                         .id("help-section-jumps")
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .gap_1()
                         .flex_wrap()
                         .children(toc_buttons),
@@ -725,7 +756,7 @@ impl WorkspaceWindow {
             })
             .when_some(pending_ext, |el, ext| {
                 el.child(self.render_external_browser_confirm_card(
-                    "help",
+                    ExternalConfirmOrigin::Help,
                     narrow,
                     &sess,
                     &ext,
@@ -742,6 +773,7 @@ impl WorkspaceWindow {
                         .id("help-link-notice")
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .p_2()
                         .gap_2()
                         .items_center()

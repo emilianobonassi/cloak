@@ -92,12 +92,12 @@ sub_route_enum! {
         Voice => "voice" | ["translate", "voice-notes"],
         Media => "media" | ["photos"],
         Inbox => "inbox" | ["private-inbox"],
-        AiProfile => "ai-profile" | ["profile", "aiprofile", "onefold"],
-        MemoryProjects => "memory-projects" | ["projects", "memory"],
-        SecretsBroker => "secrets-broker" | ["secrets", "ssh", "pqc"],
+        AiProfile => "ai-profile" | ["profile", "aiprofile", "onefold", "default"],
+        MemoryProjects => "memory-projects" | ["projects", "memory", "memoryprojects"],
+        SecretsBroker => "secrets-broker" | ["secrets", "ssh", "pqc", "secretsbroker"],
         OfflinePacks => "datasets" | ["offline", "packs", "offline-packs"],
         Archive => "archive" | ["backup"],
-        LocalAccess => "local-access" | ["access"],
+        LocalAccess => "local-access" | ["access", "localaccess"],
     }
 }
 
@@ -140,19 +140,22 @@ sub_route_enum! {
 }
 
 sub_route_enum! {
+    /// Canonical slugs match `PrivateFundsRailId::key()` in `PRIVATE_RAIL_SPECS` 1:1 while
+    /// preserving short/legacy forms as aliases.
     pub enum PrivateFundsSubRoute {
         Overview => "overview",
-        PrivacyPools => "privacy-pools" | ["privacypools", "privacy-pools-v2", "ppv2"],
+        PrivacyPools => "privacy-pools-v2" | ["privacy-pools", "privacypools", "ppv2"],
         Railgun => "railgun",
         Zcash => "zcash" | ["zec"],
         PqaiEthereum => "pqai-ethereum" | ["pqai", "hegota"],
-        Aztec => "aztec" | ["zkmoney", "zk-money"],
+        Aztec => "aztec-zkmoney" | ["aztec", "zkmoney", "zk-money"],
         Tacit => "tacit" | ["starfish"],
-        Seal => "seal",
-        Zama => "zama" | ["fhevm"],
-        Monerium => "monerium" | ["eure"],
-        GnosisVpn => "gnosis-vpn" | ["gnosisvpn", "hopr"],
-        HardwareCustody => "hardware" | [
+        Seal => "seal-sepolia" | ["seal"],
+        Zama => "zama-sepolia" | ["zama", "fhevm"],
+        Monerium => "monerium-sepa" | ["monerium", "eure"],
+        GnosisVpn => "gnosis-vpn-hopr" | ["gnosis-vpn", "gnosisvpn", "hopr"],
+        HardwareCustody => "native-signer-defi" | [
+            "hardware",
             "hardware-custody",
             "native-signer",
             "signer",
@@ -165,7 +168,7 @@ sub_route_enum! {
 
 sub_route_enum! {
     pub enum WorkSubRoute {
-        Overview => "overview" | ["work", "local-work"],
+        Overview => "overview" | ["work", "local-work", "localwork"],
         Darkbloom => "darkbloom",
         Antseed => "antseed",
         Malibu => "malibu",
@@ -275,25 +278,25 @@ impl CloakDestination {
         match norm.as_str() {
             "quick_bar" | "quickbar" | "new_local_chat" | "newlocalchat" | "new_cloud_chat"
             | "newcloudchat" => Some(Self::Chat { item_id: None }),
-            "voice_note" | "local_voice_notes" => Some(Self::Local {
+            "voice_note" | "local_voice_notes" | "localvoicenotes" => Some(Self::Local {
                 sub: LocalSubRoute::Voice,
             }),
             "local_models" | "localmodels" => Some(Self::Local {
                 sub: LocalSubRoute::Models,
             }),
-            "local_files" | "locallibrary" => Some(Self::Local {
+            "local_files" | "local_library" | "locallibrary" => Some(Self::Local {
                 sub: LocalSubRoute::Files,
             }),
             "local_memory" | "localmemory" => Some(Self::Local {
                 sub: LocalSubRoute::MemoryProjects,
             }),
-            "local_profile" => Some(Self::Local {
+            "local_profile" | "localprofile" => Some(Self::Local {
                 sub: LocalSubRoute::AiProfile,
             }),
             "local_secrets" | "localsecrets" => Some(Self::Local {
                 sub: LocalSubRoute::SecretsBroker,
             }),
-            "cloud_overview" | "cloudproviders" => Some(Self::Cloud {
+            "cloud_overview" | "cloud_providers" | "cloudproviders" => Some(Self::Cloud {
                 sub: CloudSubRoute::Overview,
             }),
             "cloud_zkapi" => Some(Self::Cloud {
@@ -305,13 +308,13 @@ impl CloakDestination {
             "cloud_venice" => Some(Self::Cloud {
                 sub: CloudSubRoute::Venice,
             }),
-            "connectedapps" => Some(Self::Apps {
+            "connectedapps" | "connected_apps" => Some(Self::Apps {
                 sub: AppsSubRoute::AppsAndRules,
             }),
-            "liveactivity" => Some(Self::Apps {
+            "liveactivity" | "live_activity" => Some(Self::Apps {
                 sub: AppsSubRoute::LiveActivity,
             }),
-            "trustproofs" => Some(Self::Settings {
+            "trustproofs" | "trust_proofs" => Some(Self::Settings {
                 sub: SettingsSubRoute::StatusAndProofs,
             }),
             "settings" => Some(Self::Settings {
@@ -404,9 +407,8 @@ impl CloakDestination {
         {
             return Err("Invalid or oversized deep link URL.".into());
         }
-        let rest = trimmed
-            .strip_prefix("cloak://")
-            .or_else(|| trimmed.strip_prefix("cloak-dev://"))
+        let rest = strip_ascii_prefix_ci(trimmed, "cloak://")
+            .or_else(|| strip_ascii_prefix_ci(trimmed, "cloak-dev://"))
             .ok_or_else(|| "Only cloak:// and cloak-dev:// schemes are accepted.".to_owned())?;
         let (before_frag, anchor) = match rest.split_once('#') {
             Some((head, frag)) => {
@@ -427,10 +429,15 @@ impl CloakDestination {
             .unwrap_or_default();
         let sub = raw_parts.get(1).map(|s| s.to_ascii_lowercase());
         let third = raw_parts.get(2).map(|s| s.to_ascii_lowercase());
+        let tail_item = |start: usize| -> Option<String> {
+            (raw_parts.len() > start)
+                .then(|| raw_parts[start..].join("/"))
+                .and_then(normalize_item_id)
+        };
 
         match host.as_str() {
             "" | "chat" => Ok(Self::Chat {
-                item_id: (raw_parts.len() > 1).then(|| raw_parts[1..].join("/")),
+                item_id: tail_item(1),
             }),
             "help" | "guide" => {
                 let page_key = (raw_parts.len() > 1).then(|| {
@@ -490,22 +497,20 @@ impl CloakDestination {
                     .unwrap_or(PrivateFundsSubRoute::Overview);
                 Ok(Self::PrivateFunds { sub: parsed })
             }
-            "work" | "local-work" => {
+            "work" | "local-work" | "localwork" => {
                 let slug = sub.as_deref().unwrap_or("overview");
                 let parsed = WorkSubRoute::from_alias(slug).unwrap_or(WorkSubRoute::Overview);
-                let item_id = (raw_parts.len() > 2).then(|| raw_parts[2..].join("/"));
                 Ok(Self::Work {
                     sub: parsed,
-                    item_id,
+                    item_id: tail_item(2),
                 })
             }
             "regents" => {
                 let slug = sub.as_deref().unwrap_or("gallery");
                 let parsed = RegentsSubRoute::from_alias(slug).unwrap_or(RegentsSubRoute::Gallery);
-                let item_id = (raw_parts.len() > 2).then(|| raw_parts[2..].join("/"));
                 Ok(Self::Regents {
                     sub: parsed,
-                    item_id,
+                    item_id: tail_item(2),
                 })
             }
             "settings" | "updates" | "status" | "trust-proofs" | "advanced" | "feedback"
@@ -533,16 +538,15 @@ impl CloakDestination {
             "taskmarket" | "arkhai" | "arkhai-scm" | "antseed" | "darkbloom" | "yukon"
             | "pearl" | "poidh" | "imd" | "bio" | "molecule" | "visa" | "visa-cli" => {
                 let parsed = WorkSubRoute::from_alias(&host).unwrap_or(WorkSubRoute::Overview);
-                let item_id = (raw_parts.len() > 1).then(|| raw_parts[1..].join("/"));
                 Ok(Self::Work {
                     sub: parsed,
-                    item_id,
+                    item_id: tail_item(1),
                 })
             }
             other => {
                 // Top-level aliases across Local (all 17), Cloud (21 routes), Private Funds (11 rails),
-                // and Regents (11 slugs), excluding ambiguous generic words like "overview"/"summary".
-                if !matches!(other, "overview" | "summary" | "activity") {
+                // and Regents (11 slugs), excluding ambiguous generic words.
+                if !matches!(other, "overview" | "summary" | "activity" | "default") {
                     if let Some(sub) = LocalSubRoute::from_alias(other) {
                         return Ok(Self::Local { sub });
                     }
@@ -553,14 +557,22 @@ impl CloakDestination {
                         return Ok(Self::PrivateFunds { sub });
                     }
                     if let Some(sub) = RegentsSubRoute::from_alias(other) {
-                        let item_id = (raw_parts.len() > 1).then(|| raw_parts[1..].join("/"));
-                        return Ok(Self::Regents { sub, item_id });
+                        return Ok(Self::Regents {
+                            sub,
+                            item_id: tail_item(1),
+                        });
                     }
                 }
                 Err("Unsupported deep link route.".into())
             }
         }
     }
+}
+
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 fn normalize_item_id(raw: String) -> Option<String> {

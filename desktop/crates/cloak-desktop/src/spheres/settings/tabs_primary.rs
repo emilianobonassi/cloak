@@ -1,12 +1,13 @@
 //! Primary Settings tabs (1–6): General, Remote Hosts, Interface, Themes, Shortcuts, Notifications.
 
 use super::schema::{
-    ColorSchemePref, InterfaceStylePref, PaneDensityPref, RemoteHostProtocol, SettingsGlobal,
-    SettingsInputField, SurfaceTheme, effective_remote_hosts, profile_wire_str,
+    ColorSchemePref, ExternalConfirmOrigin, InterfaceStylePref, PaneDensityPref,
+    RemoteHostProtocol, SettingsGlobal, SettingsInputField, SurfaceTheme, effective_remote_hosts,
+    profile_wire_str,
 };
 use super::{
-    BoolPrefRow, BtnStyle, InputSubmitSpec, group_rows, kv_rows, responsive_row, row, seg_btns,
-    settings_pane, text_note_row, virtual_two_line_row, wide_row,
+    BoolPrefRow, BtnStyle, InputSubmitSpec, enum_seg_btns, group_rows, kv_rows, responsive_row,
+    row, seg_btns, settings_pane, text_note_row, virtual_two_line_row, wide_row,
 };
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
@@ -186,13 +187,19 @@ impl WorkspaceWindow {
             },
         );
 
+        let update_sub = gate
+            .paused_reason
+            .as_deref()
+            .unwrap_or(if gate.auto_check_effective {
+                "Signed update checks enabled (automatic)."
+            } else {
+                "Signed update checks allowed on request."
+            });
         let mut host_rows = vec![
             row(
                 narrow,
                 "Automatic Signed Update Checks",
-                gate.paused_reason
-                    .as_deref()
-                    .unwrap_or(store.host.update_channel.status_summary.as_str()),
+                update_sub,
                 self.pref_switch(
                     "settings-auto-updates",
                     gate.auto_check_effective,
@@ -457,6 +464,7 @@ impl WorkspaceWindow {
         let max_chars = if narrow { 24 } else { 52 };
         let hosts_panel: AnyElement = if host_count == 0 {
             settings_group("settings-group-remote-hosts", cx)
+                .flex_shrink_0()
                 .child(
                     v_flex()
                         .p_4()
@@ -475,6 +483,7 @@ impl WorkspaceWindow {
             let list_data = Rc::clone(&hosts_rc);
             let live_removable = break_mode == BreakUiMode::Normal;
             settings_group("settings-group-remote-hosts", cx)
+                .flex_shrink_0()
                 .child(
                     uniform_list(
                         "settings-remote-hosts-virtual",
@@ -488,11 +497,23 @@ impl WorkspaceWindow {
                                         .detected_models
                                         .map(|n| human_plural(n, "model", "models"))
                                         .unwrap_or_else(|| "Unchecked".into());
+                                    let blocked_tag = if !h.is_loopback() && !non_loopback_ok {
+                                        if offline {
+                                            " · Blocked (Offline)"
+                                        } else {
+                                            " · Private cloud only"
+                                        }
+                                    } else {
+                                        ""
+                                    };
                                     virtual_two_line_row(
                                         ("remote-host-vrow", ix),
                                         54.,
                                         middle_truncate(&h.name, max_chars),
-                                        middle_truncate(&h.address, max_chars),
+                                        format!(
+                                            "{}{blocked_tag}",
+                                            middle_truncate(&h.address, max_chars)
+                                        ),
                                         h_flex()
                                             .gap_2()
                                             .items_center()
@@ -501,17 +522,10 @@ impl WorkspaceWindow {
                                                 cx,
                                             ))
                                             .when(live_removable, |el| {
-                                                el.child(this.action_btn(
+                                                el.child(this.remove_host_btn(
                                                     format!("host-vremove-{host_id}"),
-                                                    "Remove",
-                                                    BtnStyle::Ghost,
+                                                    host_id,
                                                     false,
-                                                    move |this, _, cx| {
-                                                        let id = host_id.clone();
-                                                        this.update_settings_prefs(cx, |p| {
-                                                            p.remote_hosts.retain(|h| h.id != id);
-                                                        });
-                                                    },
                                                     cx,
                                                 ))
                                             }),
@@ -554,17 +568,10 @@ impl WorkspaceWindow {
                         narrow,
                         middle_truncate(&host.name, max_chars),
                         &subtitle,
-                        self.action_btn(
+                        self.remove_host_btn(
                             format!("host-remove-{host_id}"),
-                            "Remove",
-                            BtnStyle::Ghost,
+                            host_id,
                             !live_removable,
-                            move |this, _, cx| {
-                                let id = host_id.clone();
-                                this.update_settings_prefs(cx, |p| {
-                                    p.remote_hosts.retain(|h| h.id != id);
-                                });
-                            },
                             cx,
                         ),
                         cx,
@@ -574,11 +581,10 @@ impl WorkspaceWindow {
             group_rows("settings-group-remote-hosts", rows, cx).into_any_element()
         };
 
-        let proto_btns = seg_btns(
-            RemoteHostProtocol::ALL
-                .iter()
-                .copied()
-                .map(|p| (p, format!("host-proto-{}", p.label()), p.label())),
+        let proto_btns = enum_seg_btns(
+            RemoteHostProtocol::ALL,
+            "host-proto-",
+            RemoteHostProtocol::label,
             proto,
             cx,
             |this, p, _, cx| {
@@ -653,6 +659,7 @@ impl WorkspaceWindow {
                         |this, window, cx| {
                             let off = this.session.read(cx).offline_session_enforced;
                             let _ = this.open_shared_external_browser_confirm(
+                                ExternalConfirmOrigin::Settings,
                                 "https://regents.sh/cloak/download",
                                 off,
                                 window,
@@ -677,11 +684,10 @@ impl WorkspaceWindow {
         let prefs = prefs.clone();
         let narrow_preview = st.d.narrow_preview_320;
 
-        let scheme_btns = seg_btns(
-            ColorSchemePref::ALL
-                .iter()
-                .copied()
-                .map(|m| (m, format!("iface-scheme-{}", m.label()), m.label())),
+        let scheme_btns = enum_seg_btns(
+            ColorSchemePref::ALL,
+            "iface-scheme-",
+            ColorSchemePref::label,
             prefs.color_scheme,
             cx,
             |this, mode, window, cx| {
@@ -695,22 +701,20 @@ impl WorkspaceWindow {
                 }
             },
         );
-        let style_btns = seg_btns(
-            InterfaceStylePref::ALL
-                .iter()
-                .copied()
-                .map(|s| (s, format!("iface-style-{}", s.label()), s.label())),
+        let style_btns = enum_seg_btns(
+            InterfaceStylePref::ALL,
+            "iface-style-",
+            InterfaceStylePref::label,
             prefs.interface_style,
             cx,
             |this, style, _, cx| {
                 this.update_settings_prefs(cx, |p| p.interface_style = style);
             },
         );
-        let density_btns = seg_btns(
-            PaneDensityPref::ALL
-                .iter()
-                .copied()
-                .map(|d| (d, format!("iface-density-{}", d.label()), d.label())),
+        let density_btns = enum_seg_btns(
+            PaneDensityPref::ALL,
+            "iface-density-",
+            PaneDensityPref::label,
             prefs.pane_density,
             cx,
             |this, d, _, cx| {
@@ -873,63 +877,68 @@ impl WorkspaceWindow {
         } else {
             rgb(0x1C1C1E)
         };
-        settings_group(id, cx).child(h_flex().w_full().p_3().gap_2().flex_wrap().children(
-            options.iter().copied().map(|theme| {
-                let is_selected = theme == selected;
-                v_flex()
-                    .id(format!("theme-opt-{tag}-{}", theme.label()))
-                    .p_2()
-                    .gap_1p5()
-                    .w(px(124.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if is_selected {
-                        cx.theme().primary
-                    } else {
-                        cx.theme().border
-                    })
-                    .child(
-                        h_flex()
-                            .h(px(36.))
-                            .w_full()
-                            .px_2()
-                            .items_center()
-                            .justify_between()
-                            .rounded(px(6.))
-                            .bg(rgb(theme.preview_hex(dark_target)))
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(text_col)
-                                    .child("Aa"),
-                            )
-                            .child(div().text_xs().text_color(text_col).child("~/")),
-                    )
-                    .child(
-                        Button::new(format!("theme-pick-{tag}-{}", theme.label()))
-                            .xsmall()
-                            .w_full()
-                            .ghost()
-                            .label(if is_selected {
-                                format!("✓ {}", theme.label())
-                            } else {
-                                theme.label().to_owned()
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update_settings_prefs(cx, |p| {
-                                    if dark_target {
-                                        p.dark_theme = theme;
-                                    } else {
-                                        p.light_theme = theme;
-                                    }
-                                });
-                            })),
-                    )
-            }),
-        ))
+        settings_group(id, cx).flex_shrink_0().child(
+            h_flex()
+                .w_full()
+                .p_3()
+                .gap_2()
+                .flex_wrap()
+                .children(options.iter().copied().map(|theme| {
+                    let is_selected = theme == selected;
+                    v_flex()
+                        .id(format!("theme-opt-{tag}-{}", theme.label()))
+                        .p_2()
+                        .gap_1p5()
+                        .w(px(124.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if is_selected {
+                            cx.theme().primary
+                        } else {
+                            cx.theme().border
+                        })
+                        .child(
+                            h_flex()
+                                .h(px(36.))
+                                .w_full()
+                                .px_2()
+                                .items_center()
+                                .justify_between()
+                                .rounded(px(6.))
+                                .bg(rgb(theme.preview_hex(dark_target)))
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(text_col)
+                                        .child("Aa"),
+                                )
+                                .child(div().text_xs().text_color(text_col).child("~/")),
+                        )
+                        .child(
+                            Button::new(format!("theme-pick-{tag}-{}", theme.label()))
+                                .xsmall()
+                                .w_full()
+                                .ghost()
+                                .label(if is_selected {
+                                    format!("✓ {}", theme.label())
+                                } else {
+                                    theme.label().to_owned()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_settings_prefs(cx, |p| {
+                                        if dark_target {
+                                            p.dark_theme = theme;
+                                        } else {
+                                            p.light_theme = theme;
+                                        }
+                                    });
+                                })),
+                        )
+                })),
+        )
     }
 
     pub(super) fn render_tab_shortcuts(
@@ -1136,6 +1145,28 @@ impl WorkspaceWindow {
             ))
             .child(section_header("Categories", None, cx))
             .child(group_rows("settings-group-notif-cats", cat_rows, cx))
+    }
+
+    fn remove_host_btn(
+        &self,
+        btn_id: String,
+        host_id: String,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        self.action_btn(
+            btn_id,
+            "Remove",
+            BtnStyle::Ghost,
+            disabled,
+            move |this, _, cx| {
+                let id = host_id.clone();
+                this.update_settings_prefs(cx, |p| {
+                    p.remote_hosts.retain(|h| h.id != id);
+                });
+            },
+            cx,
+        )
     }
 }
 
