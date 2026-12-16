@@ -4,8 +4,10 @@ pub mod evm;
 pub mod mcp;
 pub mod registry;
 pub use evm::{
-    ArkhaiNetwork, ArkhaiWalletStatus, BASE_MAINNET_CHAIN_ID, BASE_SEPOLIA_CHAIN_ID,
-    BroadcastEscrowOutcome, BroadcastReclaimOutcome, ETH_MAINNET_CHAIN_ID, OnchainReceiptStatus,
+    ArkhaiClearSignField, ArkhaiClearSignPreview, ArkhaiClearSignStep, ArkhaiNetwork,
+    ArkhaiWalletStatus, BASE_MAINNET_CHAIN_ID, BASE_SEPOLIA_CHAIN_ID, BroadcastEscrowOutcome,
+    BroadcastReclaimOutcome, ETH_MAINNET_CHAIN_ID, OnchainReceiptStatus,
+    build_arkhai_clear_sign_preview,
 };
 pub use mcp::{ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context};
 pub use registry::{DEFAULT_ARKHAI_REGISTRY_URL, LiveOrderbookListing, LiveOrderbookSnapshot, LiveRegistryDescriptor};
@@ -21,7 +23,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::agent_home::{PolicyDimensions, PolicyEpochStore, PolicySnapshot};
 use crate::app_platform::{EgressTransport, OwnerOnlyJournal, evaluate_egress_policy};
+use crate::approval_contract::{
+    ApprovalBindingV3, ExecutionRevalidationInput, verify_approval_binding_for_execution,
+};
 use crate::jcs::{MAX_JS_SAFE_INTEGER, sha256_prefixed_jcs};
 use crate::models::detect_system_memory_gib;
 use crate::privacy_shield::PrivacyShield;
@@ -634,6 +640,8 @@ pub struct AlkahestDeal {
     pub reclaim_tx_hash: Option<String>,
     #[serde(default)]
     pub broadcast_status: Option<String>,
+    #[serde(default)]
+    pub last_reconciled_at_utc: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -650,6 +658,10 @@ pub struct AgentDealProposal {
     pub terms: DealTerms,
     pub rationale: String,
     pub status: ArkhaiProposalStatus,
+    #[serde(default)]
+    pub approval_binding_v3: Option<ApprovalBindingV3>,
+    #[serde(default)]
+    pub approval_binding_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1150,6 +1162,7 @@ impl ArkhaiJournal {
             escrow_tx_hash: None,
             reclaim_tx_hash: None,
             broadcast_status: Some(if live_broadcast { "stagedLive" } else { "simulated" }.into()),
+            last_reconciled_at_utc: None,
         };
         s.deals.insert(0, deal.clone());
         s.deals.truncate(128);
@@ -1361,11 +1374,33 @@ impl ArkhaiJournal {
             is_remote, terms,
             rationale: rationale.trim().chars().take(400).collect(),
             status: ArkhaiProposalStatus::PendingOwnerApproval,
+            approval_binding_v3: None,
+            approval_binding_sha256: None,
         };
         self.mutate(|s| {
             s.proposals.insert(0, prop.clone());
             s.proposals.truncate(64);
             Ok(prop)
+        })
+    }
+
+    pub fn attach_proposal_binding(
+        &self,
+        proposal_id: &str,
+        binding: ApprovalBindingV3,
+    ) -> Result<AgentDealProposal, ArkhaiError> {
+        let sha = binding
+            .canonical_sha256()
+            .map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))?;
+        self.mutate(|s| {
+            let p = s
+                .proposals
+                .iter_mut()
+                .find(|p| p.proposal_id == proposal_id)
+                .ok_or_else(|| ArkhaiError::coded("not_found", proposal_id))?;
+            p.approval_binding_v3 = Some(binding);
+            p.approval_binding_sha256 = Some(sha);
+            Ok(p.clone())
         })
     }
 
@@ -1450,6 +1485,7 @@ impl ArkhaiJournal {
                 d.hardware_report = None;
                 d.receipt = None;
             }
+            d.last_reconciled_at_utc = Some(now.to_rfc3339());
             Ok(d.clone())
         })
     }
@@ -1467,6 +1503,7 @@ impl ArkhaiJournal {
                 d.stage = AlkahestStage::Reclaimed;
                 d.evidence_state = ArkhaiEvidenceState::LiveVerified;
             }
+            d.last_reconciled_at_utc = Some(Utc::now().to_rfc3339());
             Ok(d.clone())
         })
     }
@@ -1475,6 +1512,15 @@ impl ArkhaiJournal {
         &self,
         deal_id: &str,
         status: &evm::OnchainReceiptStatus,
+    ) -> Result<AlkahestDeal, ArkhaiError> {
+        self.apply_onchain_reconcile_at(deal_id, status, Utc::now())
+    }
+
+    pub fn apply_onchain_reconcile_at(
+        &self,
+        deal_id: &str,
+        status: &evm::OnchainReceiptStatus,
+        now: DateTime<Utc>,
     ) -> Result<AlkahestDeal, ArkhaiError> {
         self.mutate(|s| {
             let d = Self::deal_mut(s, deal_id)?;
@@ -1519,6 +1565,7 @@ impl ArkhaiJournal {
             } else {
                 d.broadcast_status = Some(status.status.clone());
             }
+            d.last_reconciled_at_utc = Some(now.to_rfc3339());
             Ok(d.clone())
         })
     }
@@ -1564,6 +1611,110 @@ impl ArkhaiJournal {
             Ok(())
         })
     }
+
+    pub fn list_in_flight_live_deals(&self) -> Result<Vec<AlkahestDeal>, ArkhaiError> {
+        let s = self.journal.load_read_only().map_err(Self::map_io)?;
+        Ok(s.deals
+            .into_iter()
+            .filter(|d| {
+                d.live_broadcast
+                    && matches!(
+                        d.broadcast_status.as_deref(),
+                        Some(
+                            "approvePending"
+                                | "pendingReceipt"
+                                | "reclaimPending"
+                                | "lockSubmitting"
+                                | "reclaimSubmitting"
+                        )
+                    )
+                    && (d.reclaim_tx_hash.is_some()
+                        || d.escrow_tx_hash.is_some()
+                        || d.approve_tx_hash.is_some())
+            })
+            .take(12)
+            .collect())
+    }
+}
+
+/// Side-effect-free live `PolicySnapshot` lookup combining persisted `PolicyEpochStore`
+/// with live `(security_profile, offline_session_enforced)`.
+pub fn arkhai_live_policy_snapshot(
+    data_dir: &Path,
+    security_profile: SecurityProfile,
+    offline_session_enforced: bool,
+    now: DateTime<Utc>,
+) -> Result<PolicySnapshot, ArkhaiError> {
+    let persisted = PolicyEpochStore::open(data_dir)
+        .current(now)
+        .map_err(|e| ArkhaiError::coded("policy_error", e.to_string()))?;
+    let epoch = persisted.as_ref().map_or(0, |p| p.policy_epoch);
+    let mut dims = persisted
+        .map(|p| p.dimensions)
+        .unwrap_or_else(PolicyDimensions::default);
+    dims.security_profile = security_profile;
+    dims.offline_session_enforced = offline_session_enforced;
+    PolicySnapshot::build(epoch, dims, now)
+        .map_err(|e| ArkhaiError::coded("policy_error", e.to_string()))
+}
+
+fn verify_optional_clear_sign(
+    data_dir: &Path,
+    deal: &AlkahestDeal,
+    action_kind: &str,
+    wallet_address: Option<&str>,
+    params: &Value,
+    posture: &ArkhaiNetworkPosture,
+    now: DateTime<Utc>,
+) -> Result<(), ArkhaiError> {
+    let expected_digest = params
+        .get("expectedClearSigningDigest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let binding_val = params.get("approvalBindingV3").filter(|v| !v.is_null());
+    if expected_digest.is_none() && binding_val.is_none() {
+        return Ok(());
+    }
+    let live_policy = arkhai_live_policy_snapshot(
+        data_dir,
+        posture.security_profile,
+        posture.offline_session_enforced,
+        now,
+    )?;
+    let live_preview = evm::build_arkhai_clear_sign_preview(
+        deal,
+        action_kind,
+        wallet_address,
+        &live_policy,
+        now,
+    )?;
+    if let Some(exp) = expected_digest {
+        ensure(
+            exp == live_preview.clear_signing_digest_hex,
+            "artifact_digest_mismatch",
+            "Escrow terms or calldata changed since preview. Review again before signing.",
+        )?;
+    }
+    if let Some(raw_binding) = binding_val {
+        let binding: ApprovalBindingV3 = serde_json::from_value(raw_binding.clone())
+            .map_err(|e| ArkhaiError::coded("invalid_input", format!("invalid approvalBindingV3: {e}")))?;
+        verify_approval_binding_for_execution(
+            &binding,
+            &ExecutionRevalidationInput {
+                live_policy: &live_policy,
+                expected_operation_kind: &live_preview.approval_binding_v3.operation_kind,
+                expected_stage: live_preview.approval_binding_v3.stage,
+                expected_destination: &live_preview.approval_binding_v3.destination,
+                live_artifact_or_args_sha256: &live_preview.clear_signing_digest_hex,
+                actual_cost_micro_usd: live_preview.max_cost_micro_usd,
+                expected_currency: "USDC",
+                now,
+            },
+        )
+        .map_err(|e| ArkhaiError::coded(e.code(), e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Shared cross-platform JSON action dispatcher used by macOS (`cloak-ffi`) and Windows/Linux (`src-tauri`).
@@ -1608,7 +1759,42 @@ pub fn dispatch_arkhai_action(
         })),
         "create_deal" => to_val(j()?.create_deal(serde_json::from_value(params).map_err(|e| ArkhaiError::coded("invalid_input", format!("invalid parameters: {e}")))?, now)?),
         "approve_step_a" => to_val(j()?.approve_step_a(req("dealId")?, req("expectedDigestA")?, now)?),
-        "approve_step_b" => to_val(j()?.approve_step_b(req("dealId")?, req("expectedDigestB")?, b("ownerAuthVerified"), b("liveBroadcast"), now)?),
+        "approve_step_b" => {
+            let deal_id = req("dealId")?;
+            let deal = j()?.get_deal(deal_id)?;
+            verify_optional_clear_sign(
+                data_dir,
+                &deal,
+                "lock",
+                None,
+                &params,
+                &posture,
+                now,
+            )?;
+            to_val(j()?.approve_step_b(
+                deal_id,
+                req("expectedDigestB")?,
+                b("ownerAuthVerified"),
+                b("liveBroadcast"),
+                now,
+            )?)
+        }
+        "prepare_clear_sign" => {
+            let deal = j()?.get_deal(req("dealId")?)?;
+            let policy = arkhai_live_policy_snapshot(
+                data_dir,
+                security_profile,
+                offline_session_enforced,
+                now,
+            )?;
+            to_val(evm::build_arkhai_clear_sign_preview(
+                &deal,
+                opt("actionKind").unwrap_or("lock"),
+                opt("walletAddress"),
+                &policy,
+                now,
+            )?)
+        }
         "verify_hardware" => {
             let id = req("dealId")?.to_string();
             let probe: HardwareProbeInput = serde_json::from_value(params).map_err(|e| ArkhaiError::coded("invalid_input", format!("invalid parameters: {e}")))?;
@@ -1705,8 +1891,69 @@ pub async fn dispatch_arkhai_action_async(
                 .ok_or_else(|| ArkhaiError::coded("invalid_input", "No on-chain txHash recorded for this deal."))?;
             let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());
             let status = evm::reconcile_onchain_tx(deal.network, rpc, tx_hash, security_profile, offline_session_enforced, false).await?;
-            let updated = j.apply_onchain_reconcile(&deal_id, &status)?;
+            let updated = j.apply_onchain_reconcile_at(&deal_id, &status, now)?;
             json!({ "deal": updated, "receipt": status })
+        }
+        "reconcile_all_pending" => {
+            let deadline_transitioned = j.reconcile(now)?;
+            let pending = j.list_in_flight_live_deals()?;
+            let mut confirmed = 0usize;
+            let mut reverted = 0usize;
+            let mut still_pending = 0usize;
+            let mut failed = 0usize;
+            let mut results = Vec::with_capacity(pending.len());
+            if !pending.is_empty() {
+                evm::require_direct_https_posture(security_profile, offline_session_enforced)?;
+                let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());
+                for deal in pending {
+                    let Some(tx_hash) = deal
+                        .reclaim_tx_hash
+                        .as_deref()
+                        .or(deal.escrow_tx_hash.as_deref())
+                        .or(deal.approve_tx_hash.as_deref())
+                    else {
+                        continue;
+                    };
+                    match evm::reconcile_onchain_tx(
+                        deal.network, rpc, tx_hash, security_profile, offline_session_enforced, false,
+                    )
+                    .await
+                    {
+                        Ok(status) => {
+                            let _ = j.apply_onchain_reconcile_at(&deal.deal_id, &status, now)?;
+                            match status.status.as_str() {
+                                "confirmed" => confirmed += 1,
+                                "reverted" => reverted += 1,
+                                _ => still_pending += 1,
+                            }
+                            results.push(json!({
+                                "dealId": deal.deal_id,
+                                "txHash": status.tx_hash,
+                                "status": status.status,
+                                "escrowUid": status.escrow_uid,
+                            }));
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            results.push(json!({
+                                "dealId": deal.deal_id,
+                                "txHash": tx_hash,
+                                "status": "error",
+                                "error": e.to_string(),
+                            }));
+                        }
+                    }
+                }
+            }
+            json!({
+                "checked": results.len(),
+                "confirmed": confirmed,
+                "reverted": reverted,
+                "stillPending": still_pending,
+                "failed": failed,
+                "deadlineTransitioned": deadline_transitioned,
+                "results": results,
+            })
         }
         "fetch_live_listings" => {
             let reg_url = opt("registryUrl")
@@ -1789,6 +2036,15 @@ pub async fn dispatch_arkhai_live_wallet_action(
             let _in_flight = ArkhaiLiveDealGuard::acquire(data_dir, &deal_id)?;
             let (deal, amount_micro, exp_unix) =
                 j.validate_live_lock_ready(&deal_id, req("expectedDigestB")?, b("ownerAuthVerified"), now)?;
+            verify_optional_clear_sign(
+                data_dir,
+                &deal,
+                "lock",
+                Some(wallet_address),
+                &params,
+                &posture,
+                now,
+            )?;
             let demand = evm::build_demand_commitment_bytes(
                 &deal.deal_id, &deal.terms.approval_digest_a, &deal.terms.approval_digest_b, deal.arbiter_kind, wallet_address,
             )?;
@@ -1819,6 +2075,15 @@ pub async fn dispatch_arkhai_live_wallet_action(
                 now >= dl,
                 "invalid_transition",
                 format!("On-chain reclaim unlocks after {} UTC (reclaiming early reverts on-chain).", deal.terms.reclaim_deadline_utc),
+            )?;
+            verify_optional_clear_sign(
+                data_dir,
+                &deal,
+                "reclaim",
+                Some(wallet_address),
+                &params,
+                &posture,
+                now,
             )?;
             let uid = deal.escrow_uid.as_deref().ok_or_else(|| ArkhaiError::coded("invalid_transition", "Missing on-chain escrowUid. Select Check Status first."))?;
             let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());

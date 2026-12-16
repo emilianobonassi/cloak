@@ -68,7 +68,7 @@ private struct ArkhaiPlanner: View {
     @State private var confirmingClearDeals = false
     @State private var showRegistry = false
     @State private var showRawQuotes = false
-    @State private var listingsLimit = 20
+    @State private var listingsQuery = ""
     @State private var notice: Notice?
     @State private var noticeSeq = 0
     @State private var pasteRejected = false
@@ -234,6 +234,15 @@ private struct ArkhaiPlanner: View {
                 )
             ).sorted()
             : []
+        let hasInFlightLive = allDeals.contains {
+            ArkhaiDraft.isInFlightBroadcast($0.broadcastStatus, isLive: $0.isLive)
+        }
+        let reconcileTaskId = [
+            "\(parent.isVisible)",
+            parent.settings.effectiveSecurityProfile.rawValue,
+            "\(parent.settings.offlineSessionEnforced)",
+            "\(hasInFlightLive)",
+        ].joined(separator: "|")
         VStack(alignment: .leading, spacing: 0) {
             header(value)
             Divider()
@@ -304,30 +313,69 @@ private struct ArkhaiPlanner: View {
             }
         }
         .sheet(item: $store.signingDeal) { deal in
-            let readiness = liveLockReadiness(for: deal)
+            let actionKind = store.signingActionKind
+            let readiness = liveLockReadiness(for: deal, actionKind: actionKind)
+            let sheetKey = [
+                deal.dealId, actionKind, deal.broadcastStatus ?? "", activeWalletAddress ?? "",
+                parent.settings.effectiveSecurityProfile.rawValue, "\(parent.settings.offlineSessionEnforced)",
+            ].joined(separator: "|")
             ArkhaiEscrowSheet(
-                deal: deal, isBusy: store.isSubmittingEscrow, errorMessage: store.errorMessage,
-                liveBlockReason: readiness?.reason, liveBlockActionLabel: readiness?.label,
+                deal: deal,
+                actionKind: actionKind,
+                clearSignPreview: store.clearSignPreview,
+                isLoadingClearSign: store.isLoadingClearSign,
+                clearSignError: store.clearSignError,
+                isBusy: store.isSubmittingEscrow,
+                errorMessage: store.errorMessage,
+                liveBlockReason: readiness?.reason,
+                liveBlockActionLabel: readiness?.label,
                 onLiveBlockAction: readiness?.action,
-                onSwitchToSimulation: deal.isLive ? {
-                    store.signingDeal = nil
+                onSwitchToSimulation: (deal.isLive && actionKind != "reclaim") ? {
+                    store.closeSigningSheet()
                     Task {
                         await store.updateConfig(liveMode: false)
                         await store.restageDeal(deal, liveBroadcast: false)
                     }
                 } : nil,
+                onRetryClearSign: {
+                    store.errorMessage = nil
+                    Task { await store.loadClearSignPreview(deal: deal, actionKind: actionKind) }
+                },
                 onApproveStepA: { Task { await store.approveStepA(deal: deal) } },
                 onAuthenticateStepB: {
                     Task {
-                        await store.authenticateAndApproveStepB(deal: deal)
+                        if actionKind == "reclaim" {
+                            await store.authenticateAndReclaimLiveEscrow(deal: deal)
+                        } else {
+                            await store.authenticateAndApproveStepB(deal: deal)
+                        }
                         if store.signingDeal == nil && store.errorMessage == nil {
                             fields.tab.wrappedValue = .deals
                         }
                     }
                 },
-                onClose: { store.signingDeal = nil }
+                onClose: { store.closeSigningSheet() }
             )
+            .task(id: sheetKey) {
+                #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+                if resolvedOverride != nil {
+                    store.isLoadingClearSign = false
+                    return
+                }
+                #endif
+                await store.loadClearSignPreview(deal: deal, actionKind: actionKind)
+            }
             .applyBreakUILayoutDirection()
+        }
+        .task(id: reconcileTaskId) {
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            if resolvedOverride != nil { return }
+            #endif
+            guard parent.isVisible,
+                  hasInFlightLive,
+                  parent.settings.effectiveSecurityProfile == .privateCloud,
+                  !parent.settings.offlineSessionEnforced else { return }
+            await store.reconcileAllPending(silent: true)
         }
         .sheet(isPresented: $showWalletTermsSheet) {
             WalletTermsGateView(settings: parent.settings, readOnly: parent.settings.walletTermsAccepted) {
@@ -674,68 +722,99 @@ private struct ArkhaiPlanner: View {
                         if book.listings.isEmpty {
                             arkhaiVerbatimNote("No open GPU listings found on this registry.", font: .callout)
                         } else {
-                            let visibleListings = Array(book.listings.prefix(listingsLimit))
-                            ForEach(visibleListings) { item in
-                                let itemRef = ArkhaiDraft.cleanDisplay(item.reference) ?? "Provider"
-                                VStack(alignment: .leading, spacing: 5) {
-                                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
-                                        TMFlowLayout(spacing: 6) {
-                                            Text(verbatim: "\u{2068}\(itemRef)\u{2069} · \(ArkhaiDraft.grouped(Int(item.gpuCount))) × \(item.gpu)")
-                                                .font(.callout.weight(.semibold)).monospacedDigit().lineLimit(3)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                            if item.alkahestSupported { CalmStatusLabel("Alkahest Escrow", .ready, symbol: "checkmark.shield") }
-                                        }
-                                    } trailing: {
-                                        Text(verbatim: "\(ArkhaiDraft.usd(Int(clamping: item.hourlyVmCents)))/hr")
-                                            .font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
-                                    }
-                                    TMFlowLayout(spacing: 8) {
-                                        Button {
-                                            Task {
-                                                let live = store.liveModeEnabled && ArkhaiStore.liveEscrowSupported(for: store.selectedNetwork)
-                                                await store.stageDeal(
-                                                    reference: item.reference, gpu: item.gpu, count: Int(item.gpuCount),
-                                                    hours: min(value.hoursValue ?? 4, Int(item.maxHours)),
-                                                    hourlyVmCents: Int(clamping: item.hourlyVmCents), feesCents: Int(clamping: item.feesCents),
-                                                    liveBroadcast: live
-                                                )
-                                            }
-                                        } label: {
-                                            ArkhaiBusyLabel(title: "Start Escrow", busyTitle: "Preparing…", isBusy: store.stagingReference == item.reference)
-                                        }.buttonStyle(.cloakProminent).controlSize(.small).disabled(store.stagingReference != nil)
-                                        Button("Compare") {
-                                            var next = value
-                                            let hrs = min(value.hoursValue ?? 4, Int(item.maxHours))
-                                            let estCents = Int(clamping: item.hourlyVmCents) * max(1, hrs) + Int(clamping: item.feesCents)
-                                            let noQuotes = next.quotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                            if let g = ArkhaiDraft.GPU(rawValue: item.gpu), noQuotes {
-                                                next.gpu = g
-                                                next.count = "\(item.gpuCount)"
-                                                next.hours = "\(hrs)"
-                                            }
-                                            if next.hours.isEmpty { next.hours = "\(hrs)" }
-                                            if next.ceiling.isEmpty || (next.limit ?? 0) < estCents {
-                                                next.ceiling = String(format: "%.2f", Double(max(estCents, 2500)) / 100.0)
-                                            }
-                                            next.quotes = ArkhaiDraft.mergeListingQuote(
-                                                existing: next.quotes,
-                                                newLine: item.canonicalQuoteLine
-                                            )
-                                            fields.wrappedValue = next
-                                            store.compareFeedback = ArkhaiInlineFeedback(
-                                                text: "Added \(itemRef) to Offer Comparison below.",
-                                                tone: .ready
-                                            )
-                                            scrollTo("arkhai-offer-comparison")
-                                        }.buttonStyle(.cloakPush).controlSize(.small)
-                                    }
-                                    if !item.warnings.isEmpty {
-                                        let warningText = item.warnings.prefix(2).joined(separator: " · ")
-                                        arkhaiVerbatimNote(warningText, font: .caption2, color: .orange)
-                                    }
-                                }.padding(.vertical, 3)
+                            let filteredListings = book.listings.filter { item in
+                                ArkhaiDraft.matchesSearch(listingsQuery, fields: [item.reference, item.gpu])
                             }
-                            arkhaiPagedRow(shown: visibleListings.count, total: book.listings.count, limit: $listingsLimit, singular: "listing")
+                            YukonInlineFilterBar(
+                                prompt: "Filter listings by provider or GPU",
+                                query: $listingsQuery,
+                                shownCount: filteredListings.count,
+                                totalCount: book.listings.count
+                            )
+                            if filteredListings.isEmpty {
+                                arkhaiVerbatimNote("No listings match your filter.", font: .callout)
+                            } else {
+                                YukonBoundedList(count: filteredListings.count, threshold: 5, height: 320, spacing: 8) {
+                                    ForEach(filteredListings) { item in
+                                        let itemRef = ArkhaiDraft.cleanDisplay(item.reference) ?? "Provider"
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
+                                                TMFlowLayout(spacing: 6) {
+                                                    let listingTitle = "\u{2068}\(itemRef)\u{2069} · "
+                                                        + "\(ArkhaiDraft.grouped(Int(item.gpuCount))) × \(item.gpu)"
+                                                    Text(verbatim: listingTitle)
+                                                        .font(.callout.weight(.semibold))
+                                                        .monospacedDigit()
+                                                        .lineLimit(3)
+                                                        .fixedSize(horizontal: false, vertical: true)
+                                                    if item.alkahestSupported {
+                                                        CalmStatusLabel("Alkahest Escrow", .ready, symbol: "checkmark.shield")
+                                                    }
+                                                }
+                                            } trailing: {
+                                                Text(verbatim: "\(ArkhaiDraft.usd(Int(clamping: item.hourlyVmCents)))/hr")
+                                                    .font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
+                                            }
+                                            TMFlowLayout(spacing: 8) {
+                                                Button {
+                                                    Task {
+                                                        let live = store.liveModeEnabled
+                                                            && ArkhaiStore.liveEscrowSupported(for: store.selectedNetwork)
+                                                        await store.stageDeal(
+                                                            reference: item.reference, gpu: item.gpu,
+                                                            count: Int(item.gpuCount),
+                                                            hours: min(value.hoursValue ?? 4, Int(item.maxHours)),
+                                                            hourlyVmCents: Int(clamping: item.hourlyVmCents),
+                                                            feesCents: Int(clamping: item.feesCents),
+                                                            liveBroadcast: live
+                                                        )
+                                                    }
+                                                } label: {
+                                                    ArkhaiBusyLabel(
+                                                        title: "Start Escrow",
+                                                        busyTitle: "Preparing…",
+                                                        isBusy: store.stagingReference == item.reference
+                                                    )
+                                                }
+                                                .buttonStyle(.cloakProminent)
+                                                .controlSize(.small)
+                                                .disabled(store.stagingReference != nil)
+                                                Button("Compare") {
+                                                    var next = value
+                                                    let hrs = min(value.hoursValue ?? 4, Int(item.maxHours))
+                                                    let estCents = Int(clamping: item.hourlyVmCents) * max(1, hrs)
+                                                        + Int(clamping: item.feesCents)
+                                                    let noQuotes = next.quotes
+                                                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                                    if let g = ArkhaiDraft.GPU(rawValue: item.gpu), noQuotes {
+                                                        next.gpu = g
+                                                        next.count = "\(item.gpuCount)"
+                                                        next.hours = "\(hrs)"
+                                                    }
+                                                    if next.hours.isEmpty { next.hours = "\(hrs)" }
+                                                    if next.ceiling.isEmpty || (next.limit ?? 0) < estCents {
+                                                        next.ceiling = String(format: "%.2f", Double(max(estCents, 2500)) / 100.0)
+                                                    }
+                                                    next.quotes = ArkhaiDraft.mergeListingQuote(
+                                                        existing: next.quotes,
+                                                        newLine: item.canonicalQuoteLine
+                                                    )
+                                                    fields.wrappedValue = next
+                                                    store.compareFeedback = ArkhaiInlineFeedback(
+                                                        text: "Added \(itemRef) to Offer Comparison below.",
+                                                        tone: .ready
+                                                    )
+                                                    scrollTo("arkhai-offer-comparison")
+                                                }.buttonStyle(.cloakPush).controlSize(.small)
+                                            }
+                                            if !item.warnings.isEmpty {
+                                                let warningText = item.warnings.prefix(2).joined(separator: " · ")
+                                                arkhaiVerbatimNote(warningText, font: .caption2, color: .orange)
+                                            }
+                                        }.padding(.vertical, 3)
+                                    }
+                                }
+                            }
                         }
                     }
                 }.padding(.top, 6)
@@ -1090,14 +1169,18 @@ private struct ArkhaiPlanner: View {
         }
     }
 
-    private func liveLockReadiness(for deal: AlkahestDealDTO) -> (reason: String, label: String, action: () -> Void)? {
+    private func liveLockReadiness(
+        for deal: AlkahestDealDTO,
+        actionKind: String = "lock"
+    ) -> (reason: String, label: String, action: () -> Void)? {
         guard deal.isLive else { return nil }
+        let isReclaim = actionKind == "reclaim"
         if !parent.settings.walletTermsAccepted {
             return (
                 "Accept Wallet Terms before signing live on-chain escrow.",
                 "Review Wallet Terms…",
                 {
-                    store.signingDeal = nil
+                    store.closeSigningSheet()
                     showWalletTermsSheet = true
                 }
             )
@@ -1120,14 +1203,14 @@ private struct ArkhaiPlanner: View {
         }
         if activeWalletAddress == nil {
             return (
-                "Create your dedicated Arkhai Wallet before locking live USDC.",
+                "Create your dedicated Arkhai Wallet before signing live escrow.",
                 "Create Arkhai Wallet",
                 { Task { await store.createArkhaiWallet() } }
             )
         }
         guard let ws = activeWalletStatus, ws.network == dealNet else {
             return (
-                "Check Arkhai Wallet balances on \(netTitle) before locking live USDC.",
+                "Check Arkhai Wallet balances on \(netTitle) before signing.",
                 "Check \(netTitle) Balances",
                 {
                     Task {
@@ -1140,7 +1223,8 @@ private struct ArkhaiPlanner: View {
             )
         }
         let (needMicro, overflow) = deal.totalCents.multipliedReportingOverflow(by: 10_000)
-        if overflow || !ws.hasMinimumGas || ws.usdcBalanceMicro < needMicro {
+        let needUsdc = !isReclaim && (overflow || ws.usdcBalanceMicro < needMicro)
+        if !ws.hasMinimumGas || needUsdc {
             let needText = ArkhaiDraft.usdc(Int(clamping: deal.totalCents))
             let msg = !ws.hasMinimumGas
                 ? "Insufficient ETH gas on \(netTitle) (have \(ws.ethBalanceDisplay))."

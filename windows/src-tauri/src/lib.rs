@@ -3835,6 +3835,12 @@ pub(crate) async fn run_arkhai_action_with_app(
     }
     let cfg = rt.door_state.config();
     let has_tor = rt.tor_manager.socks_addr().is_some();
+    if op == "prepare_clear_sign"
+        && let Some((_, addr, _)) = resolve_arkhai_evm_wallet(rt, false)
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.entry("walletAddress").or_insert_with(|| json!(addr));
+    }
     if op == "create_wallet" {
         crate::funds::ensure_wallet_terms(&cfg)?;
         let existing = resolve_arkhai_evm_wallet(rt, false);

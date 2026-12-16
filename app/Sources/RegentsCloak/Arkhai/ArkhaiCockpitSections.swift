@@ -69,12 +69,26 @@ struct ArkhaiAlkahestDealsSection: View {
     @Binding var probeTextByDeal: [String: String]
     let onCopyText: (String, String) -> Void
     let onNotice: (String, Tone) -> Void
-    @State private var dealsLimit = 20
+    @State private var dealsQuery = ""
+    @State private var dealFilter: ArkhaiDraft.DealFilter = .all
     @State private var expandedDeals: Set<String> = []
     @State private var expandedProbes: Set<String> = []
 
     var body: some View {
-        let visibleDeals = Array(deals.prefix(dealsLimit))
+        let inFlightCount = deals.filter {
+            ArkhaiDraft.isInFlightBroadcast($0.broadcastStatus, isLive: $0.isLive)
+        }.count
+        let filteredDeals = deals.filter { deal in
+            ArkhaiDraft.dealMatchesFilter(
+                stage: deal.stage,
+                isLive: deal.isLive,
+                broadcastStatus: deal.broadcastStatus,
+                filter: dealFilter
+            ) && ArkhaiDraft.matchesSearch(
+                dealsQuery,
+                fields: [deal.reference, deal.dealId, deal.gpu, deal.stage, deal.escrowTxHash, deal.escrowUid]
+            )
+        }
         let activeSpec = ephemeralSpecOverride ?? store.ephemeralNodeSpec
         let activePlan = fundingPlanOverride ?? store.shieldedFundingPlan
         Section("Escrow Deals") {
@@ -86,8 +100,47 @@ struct ArkhaiAlkahestDealsSection: View {
             if deals.isEmpty {
                 arkhaiVerbatimNote("No deals yet. Compare an offer in Market and select Start Escrow.", font: .callout)
             } else {
-                ForEach(visibleDeals) { dealCard($0) }
-                arkhaiPagedRow(shown: visibleDeals.count, total: deals.count, limit: $dealsLimit, singular: "deal")
+                if deals.count > 1 || inFlightCount > 0 {
+                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4) {
+                        TMFlowLayout(spacing: 6) {
+                            ForEach(ArkhaiDraft.DealFilter.allCases, id: \.self) { f in
+                                if dealFilter == f {
+                                    Button(f.rawValue) { dealFilter = f }
+                                        .buttonStyle(.cloakProminent).controlSize(.small)
+                                } else {
+                                    Button(f.rawValue) { dealFilter = f }
+                                        .buttonStyle(.cloakPush).controlSize(.small)
+                                }
+                            }
+                        }
+                    } trailing: {
+                        if inFlightCount > 0 {
+                            Button { Task { await store.reconcileAllPending() } } label: {
+                                ArkhaiBusyLabel(
+                                    title: "Check All Pending (\(ArkhaiDraft.grouped(inFlightCount)))",
+                                    busyTitle: "Checking…",
+                                    symbol: "arrow.clockwise",
+                                    isBusy: store.isReconcilingAll
+                                )
+                            }
+                            .buttonStyle(.cloakProminent).controlSize(.small)
+                            .disabled(store.isReconcilingAll)
+                        }
+                    }
+                }
+                YukonInlineFilterBar(
+                    prompt: "Filter deals by provider, GPU, or tx hash",
+                    query: $dealsQuery,
+                    shownCount: filteredDeals.count,
+                    totalCount: deals.count
+                )
+                if filteredDeals.isEmpty {
+                    arkhaiVerbatimNote("No deals match your current filter.", font: .callout)
+                } else {
+                    YukonBoundedList(count: filteredDeals.count, threshold: 4, height: 420, spacing: 10) {
+                        ForEach(filteredDeals) { dealCard($0) }
+                    }
+                }
             }
             if let spec = activeSpec {
                 let engineTag = ArkhaiDraft.cleanDisplay(spec.engine).map { " (\($0.uppercased()))" } ?? ""
@@ -148,6 +201,7 @@ struct ArkhaiAlkahestDealsSection: View {
             "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu)",
             "\(ArkhaiDraft.grouped(Int(deal.hours))) h",
             CloakDateFormat.isoTimestamp(deal.reclaimDeadlineUtc).map { "Reclaim after \($0)" },
+            CloakDateFormat.isoTimestamp(deal.lastReconciledAtUtc).map { "Checked \($0)" },
         ].compactMap { $0 }
         let dealAction = ArkhaiDealActionState.evaluate(
             stage: deal.stage, isLive: deal.isLive, broadcastStatus: deal.broadcastStatus,
@@ -207,7 +261,7 @@ struct ArkhaiAlkahestDealsSection: View {
             TMFlowLayout(spacing: 8) {
                 switch dealAction {
                 case .readyToLock(let resume):
-                    Button { store.signingDeal = deal } label: {
+                    Button { store.beginSigning(deal: deal, actionKind: "lock") } label: {
                         Label(resume ? "Resume Lock USDC" : "Review & Lock", systemImage: "touchid")
                     }.buttonStyle(.cloakProminent).controlSize(.small)
                 case .demandExpired:
@@ -238,8 +292,13 @@ struct ArkhaiAlkahestDealsSection: View {
                     CalmStatusLabel("Reclaim unlocks \(remaining)", .attention, symbol: "clock")
                 case .readyToReclaim:
                     if deal.isLive {
-                        Button { Task { await store.authenticateAndReclaimLiveEscrow(deal: deal) } } label: {
-                            ArkhaiBusyLabel(title: "Reclaim USDC", busyTitle: "Reclaiming…", symbol: "touchid", isBusy: dealBusy)
+                        Button { store.beginSigning(deal: deal, actionKind: "reclaim") } label: {
+                            ArkhaiBusyLabel(
+                                title: "Review & Reclaim USDC",
+                                busyTitle: "Reclaiming…",
+                                symbol: "touchid",
+                                isBusy: dealBusy
+                            )
                         }.buttonStyle(.cloakProminent).controlSize(.small).disabled(dealBusy || deal.escrowUid == nil)
                     } else {
                         Button { Task { await store.settleOrReclaim(dealId: deal.dealId, action: "reclaim") } } label: {
@@ -350,7 +409,7 @@ struct ArkhaiAgentsFabricSection: View {
     let onNavigateSphere: ((CloakSphere) -> Void)?
     let onOpenWorkTab: ((LocalWorkTab) -> Void)?
     var door: Door? = nil
-    @State private var proposalsLimit = 20
+    @State private var proposalsQuery = ""
     @State private var expandedProposals: Set<String> = []
     @State private var showMcpDetails = false
     @State private var agentPromptCopiedAt: Date?
@@ -363,7 +422,12 @@ struct ArkhaiAgentsFabricSection: View {
 
     var body: some View {
         let pending = proposals.filter { $0.status == "pendingOwnerApproval" }
-        let visiblePending = Array(pending.prefix(proposalsLimit))
+        let filteredPending = pending.filter { prop in
+            ArkhaiDraft.matchesSearch(
+                proposalsQuery,
+                fields: [prop.callerLabel, prop.reference, prop.gpu, prop.rationale]
+            )
+        }
         let activeMargin = bountyMarginOverride ?? store.bountyMargin
         Section("Coding Agents") {
             arkhaiVerbatimNote("Claude Code, Codex, OpenCode, and Hermes can compare offers and draft escrow proposals. Every spend pauses for Touch ID.", font: .callout)
@@ -427,46 +491,77 @@ struct ArkhaiAgentsFabricSection: View {
                 arkhaiVerbatimNote("No pending proposals from connected agents.", font: .callout)
             } else {
                 let arrow = layoutDirection == .rightToLeft ? "←" : "→"
-                ForEach(visiblePending) { prop in
-                    let caller = ArkhaiDraft.cleanDisplay(prop.callerLabel) ?? "Connected Agent"
-                    let ref = ArkhaiDraft.cleanDisplay(prop.reference)
-                    let propTitle = ref.map { "\u{2068}\(caller)\u{2069} \(arrow) \u{2068}\($0)\u{2069}" } ?? "\u{2068}\(caller)\u{2069}"
-                    let rationale = ArkhaiDraft.cleanDisplay(prop.rationale)
-                    let isExpanded = expandedProposals.contains(prop.proposalId)
-                    let propExpired = ArkhaiDraft.isDeadlineExpired(prop.reclaimDeadlineUtc, at: now)
-                    let propMeta = ["\(ArkhaiDraft.grouped(Int(prop.gpuCount))) × \(prop.gpu)", "\(ArkhaiDraft.grouped(Int(prop.hours))) h", rationale].compactMap { $0 }.joined(separator: " · ")
-                    VStack(alignment: .leading, spacing: 6) {
-                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
-                            TMFlowLayout(spacing: 6) {
-                                Text(verbatim: propTitle).font(.callout.weight(.semibold)).monospacedDigit().textSelection(.enabled)
-                                    .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
-                                if prop.isRemote { CalmStatusLabel("Remote", .working) }
-                                if propExpired { CalmStatusLabel("Expired", .attention, symbol: "clock.badge.xmark") }
-                            }
-                        } trailing: {
-                            Text(verbatim: ArkhaiDraft.usd(Int(clamping: prop.totalCents))).font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
-                        }
-                        Text(verbatim: propMeta).font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                            .lineLimit(isExpanded ? nil : 4).fixedSize(horizontal: false, vertical: true)
-                        if (rationale?.count ?? 0) > 160 || (ref?.count ?? 0) > 160 {
-                            Button(isExpanded ? "Show less" : "Show more") { if isExpanded { expandedProposals.remove(prop.proposalId) } else { expandedProposals.insert(prop.proposalId) } }
-                                .buttonStyle(.link).font(.caption2)
-                        }
-                        TMFlowLayout(spacing: 8) {
-                            if !propExpired {
-                                Button("Review & Stage") {
-                                    Task { await store.resolveProposal(proposalId: prop.proposalId, approve: true) }
+                YukonInlineFilterBar(
+                    prompt: "Filter proposals by agent, reference, or GPU",
+                    query: $proposalsQuery,
+                    shownCount: filteredPending.count,
+                    totalCount: pending.count
+                )
+                if filteredPending.isEmpty {
+                    arkhaiVerbatimNote("No proposals match your filter.", font: .callout)
+                } else {
+                    YukonBoundedList(count: filteredPending.count, threshold: 5, height: 320, spacing: 8) {
+                        ForEach(filteredPending) { prop in
+                            let caller = ArkhaiDraft.cleanDisplay(prop.callerLabel) ?? "Connected Agent"
+                            let ref = ArkhaiDraft.cleanDisplay(prop.reference)
+                            let propTitle = ref.map { "\u{2068}\(caller)\u{2069} \(arrow) \u{2068}\($0)\u{2069}" }
+                                ?? "\u{2068}\(caller)\u{2069}"
+                            let rationale = ArkhaiDraft.cleanDisplay(prop.rationale)
+                            let isExpanded = expandedProposals.contains(prop.proposalId)
+                            let propExpired = ArkhaiDraft.isDeadlineExpired(prop.reclaimDeadlineUtc, at: now)
+                            let propMeta = [
+                                "\(ArkhaiDraft.grouped(Int(prop.gpuCount))) × \(prop.gpu)",
+                                "\(ArkhaiDraft.grouped(Int(prop.hours))) h",
+                                rationale,
+                            ].compactMap { $0 }.joined(separator: " · ")
+                            VStack(alignment: .leading, spacing: 6) {
+                                AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
+                                    TMFlowLayout(spacing: 6) {
+                                        Text(verbatim: propTitle)
+                                            .font(.callout.weight(.semibold))
+                                            .monospacedDigit()
+                                            .textSelection(.enabled)
+                                            .lineLimit(isExpanded ? nil : 4)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        if prop.isRemote { CalmStatusLabel("Remote", .working) }
+                                        if prop.approvalBindingSha256 != nil {
+                                            CalmStatusLabel("V3 Bound", .ready, symbol: "checkmark.seal")
+                                        }
+                                        if propExpired {
+                                            CalmStatusLabel("Expired", .attention, symbol: "clock.badge.xmark")
+                                        }
+                                    }
+                                } trailing: {
+                                    Text(verbatim: ArkhaiDraft.usd(Int(clamping: prop.totalCents)))
+                                        .font(.callout.weight(.semibold)).monospacedDigit().fixedSize()
                                 }
-                                .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
-                            }
-                            Button(propExpired ? "Dismiss Expired" : "Decline", role: .destructive) {
-                                Task { await store.resolveProposal(proposalId: prop.proposalId, approve: false) }
-                            }
-                            .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                                Text(verbatim: propMeta)
+                                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                    .lineLimit(isExpanded ? nil : 4)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if (rationale?.count ?? 0) > 160 || (ref?.count ?? 0) > 160 {
+                                    Button(isExpanded ? "Show less" : "Show more") {
+                                        if isExpanded { expandedProposals.remove(prop.proposalId) }
+                                        else { expandedProposals.insert(prop.proposalId) }
+                                    }
+                                    .buttonStyle(.link).font(.caption2)
+                                }
+                                TMFlowLayout(spacing: 8) {
+                                    if !propExpired {
+                                        Button("Review & Stage") {
+                                            Task { await store.resolveProposal(proposalId: prop.proposalId, approve: true) }
+                                        }
+                                        .buttonStyle(.cloakProminent).controlSize(.small).disabled(store.isBusy)
+                                    }
+                                    Button(propExpired ? "Dismiss Expired" : "Decline", role: .destructive) {
+                                        Task { await store.resolveProposal(proposalId: prop.proposalId, approve: false) }
+                                    }
+                                    .buttonStyle(.cloakPush).controlSize(.small).disabled(store.isBusy)
+                                }
+                            }.padding(.vertical, 3)
                         }
-                    }.padding(.vertical, 3)
+                    }
                 }
-                arkhaiPagedRow(shown: visiblePending.count, total: pending.count, limit: $proposalsLimit, singular: "proposal")
             }
         } header: {
             Text(verbatim: pending.isEmpty ? "Pending Proposals" : "Pending Proposals (\(ArkhaiDraft.grouped(pending.count)))").monospacedDigit()
@@ -501,20 +596,6 @@ struct ArkhaiAgentsFabricSection: View {
                     }
                     if let onOpenWorkTab { Button("Taskmarket") { onOpenWorkTab(.taskmarket) }.buttonStyle(.cloakPush).controlSize(.small) }
                 }
-            }
-        }
-    }
-}
-
-@MainActor @ViewBuilder
-func arkhaiPagedRow(shown: Int, total: Int, limit: Binding<Int>, singular: String) -> some View {
-    if total > 20 {
-        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4) {
-            arkhaiVerbatimNote("Showing \(ArkhaiDraft.grouped(shown)) of \(ArkhaiDraft.plural(total, singular: singular))")
-        } trailing: {
-            TMFlowLayout(spacing: 8) {
-                PagedListFooter(total: total, visible: limit, step: 20, style: .push)
-                if limit.wrappedValue > 20 { Button("Show fewer") { limit.wrappedValue = 20 }.buttonStyle(.cloakPush).controlSize(.small) }
             }
         }
     }

@@ -83,28 +83,83 @@ export function formatDealStage(stage: string): string {
   }
 }
 
-export type ArkhaiEpochDomain = "snapshot" | "wallet" | "orderbook" | "route";
+export type ArkhaiEpochDomain = "snapshot" | "wallet" | "orderbook" | "route" | "clearSign";
+
+export interface ArkhaiEpochToken {
+  generation: number;
+  revision: number;
+}
 
 export function createArkhaiEpochGate() {
-  const epochs: Record<ArkhaiEpochDomain, number> = { snapshot: 0, wallet: 0, orderbook: 0, route: 0 };
+  let generation = 0;
+  const epochs: Record<ArkhaiEpochDomain, number> = {
+    snapshot: 0,
+    wallet: 0,
+    orderbook: 0,
+    route: 0,
+    clearSign: 0,
+  };
   return {
+    generation(): number {
+      return generation;
+    },
     begin(domain: ArkhaiEpochDomain): number {
       epochs[domain] += 1;
       return epochs[domain];
     },
+    beginToken(domain: ArkhaiEpochDomain): ArkhaiEpochToken {
+      epochs[domain] += 1;
+      return { generation, revision: epochs[domain] };
+    },
     isCurrent(domain: ArkhaiEpochDomain, token: number): boolean {
       return epochs[domain] === token;
+    },
+    isCurrentToken(domain: ArkhaiEpochDomain, token: ArkhaiEpochToken): boolean {
+      return token.generation === generation && epochs[domain] === token.revision;
     },
     invalidateNetworkBound(): void {
       epochs.wallet += 1;
       epochs.orderbook += 1;
       epochs.route += 1;
+      epochs.clearSign += 1;
     },
     invalidateAll(): void {
+      generation += 1;
       epochs.snapshot += 1;
       this.invalidateNetworkBound();
     },
   };
+}
+
+export type ArkhaiDealFilter = "all" | "active" | "pendingTx" | "reclaimable" | "done";
+
+export const arkhaiDealFilters: ReadonlyArray<{ id: ArkhaiDealFilter; label: string }> = [
+  { id: "all", label: "All" },
+  { id: "active", label: "Active" },
+  { id: "pendingTx", label: "Pending Tx" },
+  { id: "reclaimable", label: "Reclaimable" },
+  { id: "done", label: "Done" },
+];
+
+export function isInFlightBroadcast(d: Pick<AlkahestDealDto, "liveBroadcast" | "broadcastStatus">): boolean {
+  return Boolean(d.liveBroadcast && d.broadcastStatus && IN_FLIGHT_STATUSES.has(d.broadcastStatus));
+}
+
+export function dealMatchesFilter(
+  d: Pick<AlkahestDealDto, "stage" | "liveBroadcast" | "broadcastStatus">,
+  filter: ArkhaiDealFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "active") return ["demand", "escrowLocked", "arbiterCheck", "fulfilled"].includes(d.stage);
+  if (filter === "pendingTx") return isInFlightBroadcast(d);
+  if (filter === "reclaimable") return d.stage === "reclaimable" || d.stage === "disputed";
+  return d.stage === "settled" || d.stage === "reclaimed";
+}
+
+export function matchesSearch(query: string, fields: ReadonlyArray<string | null | undefined>): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return fields.some((f) => Boolean(f && f.toLowerCase().includes(q)));
 }
 
 const IN_FLIGHT_STATUSES = new Set([
@@ -363,6 +418,7 @@ export interface AlkahestDealDto extends ArkhaiDealTerms {
   escrowTxHash?: string | null;
   reclaimTxHash?: string | null;
   broadcastStatus?: string | null;
+  lastReconciledAtUtc?: string | null;
 }
 
 export interface AgentDealProposalDto extends ArkhaiDealTerms {
@@ -371,6 +427,52 @@ export interface AgentDealProposalDto extends ArkhaiDealTerms {
   reclaimDeadlineUtc?: string | null;
   rationale: string;
   status: string;
+  approvalBindingSha256?: string | null;
+}
+
+export interface ArkhaiClearSignFieldDto {
+  label: string;
+  value: string;
+}
+
+export interface ArkhaiClearSignStepDto {
+  stepLabel: string;
+  contractName: string;
+  contractAddress: string;
+  methodSignature: string;
+  selectorHex: string;
+  calldataSha256: string;
+  estimatedGasLimit: number;
+  fields: ArkhaiClearSignFieldDto[];
+}
+
+export interface ArkhaiClearSignPreviewDto {
+  dealId: string;
+  actionKind: "lock" | "reclaim";
+  liveBroadcast: boolean;
+  walletBound: boolean;
+  network: ArkhaiNetworkId;
+  chainId: number;
+  escrowContract?: string | null;
+  tokenContract?: string | null;
+  arbiterContract?: string | null;
+  exactUsdcDisplay: string;
+  maxCostMicroUsd: number;
+  reclaimDeadlineUtc: string;
+  steps: ArkhaiClearSignStepDto[];
+  clearSigningDigestHex: string;
+  approvalBindingV3: Record<string, unknown>;
+  approvalBindingSha256: string;
+  warnings: string[];
+}
+
+export interface ArkhaiBatchReconcileDto {
+  checked: number;
+  confirmed: number;
+  reverted: number;
+  stillPending: number;
+  failed: number;
+  deadlineTransitioned: number;
 }
 
 export interface ArkhaiActionBlockerDto { code: string; summary: string; humanAction: string; }

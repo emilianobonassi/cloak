@@ -407,17 +407,23 @@ public struct ArkhaiDraft: Codable, Equatable, Sendable {
     }
 }
 
-/// Monotonic per-domain request epoch gate that discards stale post-`await` responses across
-/// rapid network switches, SecurityProfile/Offline toggles, VRAM clicks, and journal clears.
+/// Monotonic `(generation, revision)` request gate that discards stale post-`await` responses across
+/// rapid network switches, SecurityProfile/Offline toggles, VRAM clicks, clear-sign previews, and clears.
 public struct ArkhaiEpochGate: Equatable, Sendable {
     public enum Domain: Sendable {
-        case snapshot, wallet, orderbook, route
+        case snapshot, wallet, orderbook, route, clearSign
+    }
+
+    public struct Token: Equatable, Sendable {
+        public let generation: UInt64
+        public let revision: UInt64
     }
 
     public private(set) var snapshot: UInt64 = 0
     public private(set) var wallet: UInt64 = 0
     public private(set) var orderbook: UInt64 = 0
     public private(set) var route: UInt64 = 0
+    public private(set) var clearSign: UInt64 = 0
     public private(set) var env: UInt64 = 0
 
     public init() {}
@@ -436,7 +442,14 @@ public struct ArkhaiEpochGate: Equatable, Sendable {
         case .route:
             route &+= 1
             return route
+        case .clearSign:
+            clearSign &+= 1
+            return clearSign
         }
+    }
+
+    public mutating func beginToken(_ domain: Domain) -> Token {
+        Token(generation: env, revision: begin(domain))
     }
 
     public func isCurrent(_ token: UInt64, for domain: Domain) -> Bool {
@@ -445,7 +458,12 @@ public struct ArkhaiEpochGate: Equatable, Sendable {
         case .wallet: return token == wallet
         case .orderbook: return token == orderbook
         case .route: return token == route
+        case .clearSign: return token == clearSign
         }
+    }
+
+    public func isCurrent(_ token: Token, for domain: Domain) -> Bool {
+        token.generation == env && isCurrent(token.revision, for: domain)
     }
 
     public func isCurrentEnv(_ token: UInt64) -> Bool {
@@ -456,6 +474,7 @@ public struct ArkhaiEpochGate: Equatable, Sendable {
         wallet &+= 1
         orderbook &+= 1
         route &+= 1
+        clearSign &+= 1
     }
 
     public mutating func invalidateAll() {
@@ -596,6 +615,42 @@ public extension ArkhaiDraft {
     ) -> Bool {
         let supported = network == "ethereumMainnet" || network == "baseSepolia"
         return (requestedLive ?? liveModeEnabled) && supported
+    }
+
+    enum DealFilter: String, CaseIterable, Sendable {
+        case all = "All"
+        case active = "Active"
+        case pendingTx = "Pending Tx"
+        case reclaimable = "Reclaimable"
+        case done = "Done"
+    }
+
+    static func isInFlightBroadcast(_ status: String?, isLive: Bool) -> Bool {
+        guard isLive, let status else { return false }
+        return [
+            "lockSubmitting", "approvePending", "pendingReceipt", "reclaimPending", "reclaimSubmitting",
+        ].contains(status)
+    }
+
+    static func dealMatchesFilter(
+        stage: String,
+        isLive: Bool,
+        broadcastStatus: String?,
+        filter: DealFilter
+    ) -> Bool {
+        switch filter {
+        case .all: true
+        case .active: ["demand", "escrowLocked", "arbiterCheck", "fulfilled"].contains(stage)
+        case .pendingTx: isInFlightBroadcast(broadcastStatus, isLive: isLive)
+        case .reclaimable: stage == "reclaimable" || stage == "disputed"
+        case .done: stage == "settled" || stage == "reclaimed"
+        }
+    }
+
+    static func matchesSearch(_ query: String, fields: [String?]) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return true }
+        return fields.contains { $0?.localizedCaseInsensitiveContains(q) == true }
     }
 
     static func nextAction(

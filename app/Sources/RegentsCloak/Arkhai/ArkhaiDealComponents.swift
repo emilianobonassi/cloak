@@ -427,19 +427,25 @@ struct LocalVsBurstRouterCard: View {
 
 struct ArkhaiEscrowSheet: View {
     let deal: AlkahestDealDTO
+    var actionKind = "lock"
+    var clearSignPreview: ArkhaiClearSignPreviewDTO? = nil
+    var isLoadingClearSign = false
+    var clearSignError: String? = nil
     let isBusy: Bool
     let errorMessage: String?
     var liveBlockReason: String? = nil
     var liveBlockActionLabel: String? = nil
     var onLiveBlockAction: (() -> Void)? = nil
     var onSwitchToSimulation: (() -> Void)? = nil
+    var onRetryClearSign: (() -> Void)? = nil
     let onApproveStepA: () -> Void
     let onAuthenticateStepB: () -> Void
     let onClose: () -> Void
 
     @State private var showCryptoDetails = false
 
-    private var stepADone: Bool { deal.stepAApprovedAtUtc != nil }
+    private var isReclaim: Bool { actionKind == "reclaim" }
+    private var stepADone: Bool { isReclaim || deal.stepAApprovedAtUtc != nil }
     private var isLive: Bool { deal.isLive }
     private var amountText: String { ArkhaiDraft.usd(Int(clamping: deal.totalCents)) }
     private var usdcAmountText: String { ArkhaiDraft.usdc(Int(clamping: deal.totalCents)) }
@@ -452,60 +458,129 @@ struct ArkhaiEscrowSheet: View {
         }
     }
 
+    private var sheetTitle: String {
+        if isReclaim { return "Reclaim Alkahest Escrow" }
+        return isLive ? "Lock Alkahest Escrow" : "Simulate Alkahest Escrow"
+    }
+
+    private var confirmTitle: String {
+        if isReclaim { return "Reclaim \(usdcAmountText)" }
+        return isLive ? "Lock \(usdcAmountText)" : "Lock with Touch ID"
+    }
+
+    private var confirmBusyTitle: String {
+        if isReclaim { return "Reclaiming…" }
+        return isLive ? "Locking USDC…" : "Locking…"
+    }
+
+    private var canConfirm: Bool {
+        guard stepADone, !isBusy, !isLoadingClearSign, clearSignError == nil else { return false }
+        if onRetryClearSign != nil && clearSignPreview == nil { return false }
+        if isLive && liveBlockReason != nil { return false }
+        if let preview = clearSignPreview, isLive && !preview.walletBound { return false }
+        return true
+    }
+
     var body: some View {
         ActionSheetChrome(
-            title: isLive ? "Lock Alkahest Escrow" : "Simulate Alkahest Escrow",
-            subtitle: isLive ? "\(ArkhaiStore.networkTitle(deal.network)) · Direct HTTPS" : "Simulation · No funds leave your wallet",
-            symbol: "lock.shield.fill", symbolTint: isLive ? .accentColor : .secondary,
-            width: 540, maxHeight: 620, onDismissRequest: { if !isBusy { onClose() } }
+            title: sheetTitle,
+            subtitle: isLive
+                ? "\(ArkhaiStore.networkTitle(deal.network)) · Direct HTTPS · ERC-7730"
+                : "Simulation · No funds leave your wallet",
+            symbol: isReclaim ? "arrow.uturn.backward.circle.fill" : "lock.shield.fill",
+            symbolTint: isLive ? .accentColor : .secondary,
+            width: 560, maxHeight: 660, onDismissRequest: { if !isBusy { onClose() } }
         ) {
-            CalmStatusLabel(isLive ? ArkhaiStore.networkTitle(deal.network) : "Simulation", isLive ? .working : .off, symbol: isLive ? "network" : "shield")
+            CalmStatusLabel(
+                isLive ? ArkhaiStore.networkTitle(deal.network) : "Simulation",
+                isLive ? .working : .off,
+                symbol: isLive ? "network" : "shield"
+            )
         } content: {
             Form {
-                if let errorMessage { Section { arkhaiVerbatimBanner(errorMessage, color: .red, symbol: "xmark.octagon.fill") } }
+                if let errorMessage {
+                    Section {
+                        arkhaiVerbatimBanner(errorMessage, color: .red, symbol: "xmark.octagon.fill")
+                        if let onRetryClearSign, !isBusy, !isLoadingClearSign {
+                            Button("Refresh Clear-Sign Preview", action: onRetryClearSign)
+                                .buttonStyle(.cloakPush).controlSize(.small)
+                        }
+                    }
+                }
                 if isLive, let block = liveBlockReason {
-                    Section("Action Needed Before Locking") {
+                    Section("Action Needed Before Signing") {
                         arkhaiVerbatimBanner(block, color: .orange, symbol: "exclamationmark.triangle.fill")
                         TMFlowLayout(spacing: 8) {
                             if let lbl = liveBlockActionLabel, let act = onLiveBlockAction {
                                 Button(lbl, action: act).buttonStyle(.cloakProminent).controlSize(.small)
                             }
-                            if let sim = onSwitchToSimulation {
-                                Button("Use Simulation Instead", action: sim).buttonStyle(.cloakPush).controlSize(.small)
+                            if !isReclaim, let sim = onSwitchToSimulation {
+                                Button("Use Simulation Instead", action: sim)
+                                    .buttonStyle(.cloakPush).controlSize(.small)
                             }
                         }
                     }
                 }
-                Section("1. Compute Terms") {
-                    row("Provider", ArkhaiDraft.cleanDisplay(deal.reference).map { "\u{2068}\($0)\u{2069}" } ?? "Unspecified")
-                    let hwDesc = "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu)"
-                    let termDesc = ArkhaiDraft.plural(Int(deal.hours), singular: "hour")
-                    row("Hardware", "\(hwDesc) · \(termDesc) · Fixed term")
-                    row("Verification", arbiterLabel)
-                    AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
-                        Text(verbatim: "Terms confirmation").foregroundStyle(.secondary)
-                    } trailing: {
-                        if stepADone {
-                            CalmStatusLabel("Confirmed", .ready, symbol: "checkmark.circle.fill")
-                        } else {
-                            Button(action: onApproveStepA) {
-                                ArkhaiBusyLabel(title: "Confirm Terms", busyTitle: "Confirming…", isBusy: isBusy)
-                            }.buttonStyle(.cloakProminent).controlSize(.small).disabled(isBusy)
+                if !isReclaim {
+                    Section("1. Compute Terms") {
+                        let providerName = ArkhaiDraft.cleanDisplay(deal.reference)
+                            .map { "\u{2068}\($0)\u{2069}" } ?? "Unspecified"
+                        row("Provider", providerName)
+                        let hwDesc = "\(ArkhaiDraft.grouped(Int(deal.gpuCount))) × \(deal.gpu)"
+                        let termDesc = ArkhaiDraft.plural(Int(deal.hours), singular: "hour")
+                        row("Hardware", "\(hwDesc) · \(termDesc) · Fixed term")
+                        row("Verification", arbiterLabel)
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 4) {
+                            Text(verbatim: "Terms confirmation").foregroundStyle(.secondary)
+                        } trailing: {
+                            if stepADone {
+                                CalmStatusLabel("Confirmed", .ready, symbol: "checkmark.circle.fill")
+                            } else {
+                                Button(action: onApproveStepA) {
+                                    ArkhaiBusyLabel(title: "Confirm Terms", busyTitle: "Confirming…", isBusy: isBusy)
+                                }.buttonStyle(.cloakProminent).controlSize(.small).disabled(isBusy)
+                            }
                         }
                     }
                 }
-                Section("2. Escrow Protection") {
+                Section(isReclaim ? "1. ERC-7730 Clear-Sign Preview" : "2. ERC-7730 Clear-Sign & Escrow Protection") {
                     if isLive { row("Network", ArkhaiStore.networkTitle(deal.network)) }
-                    row("Maximum cost", isLive ? usdcAmountText : "\(amountText) (simulated)")
+                    row(
+                        isReclaim ? "Refund amount" : "Maximum cost",
+                        isLive ? usdcAmountText : "\(amountText) (simulated)"
+                    )
                     row("Reclaim deadline", CloakDateFormat.isoTimestamp(deal.reclaimDeadlineUtc) ?? "Unspecified")
+                    clearSignSectionBody
+                    let maxLoss = ArkhaiDraft.usd(Int(clamping: deal.maxExposureAfterReclaimCents))
+                    let protectionBody = if isReclaim {
+                        "Reclaiming recovers 100% of expired escrowed USDC back to your Arkhai Wallet."
+                    } else if isLive {
+                        "Live mode locks bounded USDC with 100% on-chain reclaim after the deadline. "
+                            + "Worst-case exposure after reclaim: \(maxLoss)."
+                    } else {
+                        "If verified hardware isn’t delivered before the deadline, you can reclaim 100%. "
+                            + "Worst-case exposure after reclaim: \(maxLoss)."
+                    }
                     InlineNoticeBanner(
-                        isLive
-                            ? "Live mode locks bounded USDC and supports 100% on-chain reclaim after the deadline (automated on-chain arbiter release is planned next). Worst-case exposure after reclaim: \(ArkhaiDraft.usd(Int(clamping: deal.maxExposureAfterReclaimCents)))."
-                            : "If verified hardware isn’t delivered before the deadline, you can reclaim 100% of the escrow. Worst-case exposure after reclaim: \(ArkhaiDraft.usd(Int(clamping: deal.maxExposureAfterReclaimCents))).",
-                        title: isLive ? "Bounded USDC Escrow" : "Local Simulation", tone: .ready, symbol: "checkmark.shield.fill"
+                        protectionBody,
+                        title: isReclaim
+                            ? "100% On-Chain Reclaim"
+                            : (isLive ? "Bounded USDC Escrow" : "Local Simulation"),
+                        tone: .ready, symbol: "checkmark.shield.fill"
                     )
                     DisclosureGroup("Cryptographic Details", isExpanded: $showCryptoDetails) {
                         VStack(alignment: .leading, spacing: 8) {
+                            if let preview = clearSignPreview {
+                                digest("ERC-7730 Clear-Sign Digest", preview.clearSigningDigestHex)
+                                digest("ApprovalBindingV3 Digest", preview.approvalBindingSha256)
+                                digest(
+                                    "Policy Epoch / Stage",
+                                    "Epoch \(preview.approvalBindingV3.policyEpoch) · \(preview.approvalBindingV3.stage)"
+                                )
+                                ForEach(preview.steps) { step in
+                                    digest("\(step.stepLabel) Calldata SHA-256", step.calldataSha256)
+                                }
+                            }
                             if let c = deal.escrowContract { digest("Alkahest Escrow Contract", c) }
                             if let t = deal.tokenAddress { digest("USDC Token Contract", t) }
                             digest("Exact U256 Cap", deal.capU256Hex)
@@ -517,30 +592,86 @@ struct ArkhaiEscrowSheet: View {
             }.formStyle(.grouped)
         } footer: {
             AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4, trailingWrap: .flow) {
-                if isBusy { ProgressView().controlSize(.small) } else { EmptyView() }
+                if isBusy || isLoadingClearSign { ProgressView().controlSize(.small) } else { EmptyView() }
             } trailing: {
                 TMFlowLayout(spacing: 8) {
-                    Button("Cancel") { if !isBusy { onClose() } }.keyboardShortcut(.cancelAction).disabled(isBusy).fixedSize()
+                    Button("Cancel") { if !isBusy { onClose() } }
+                        .keyboardShortcut(.cancelAction).disabled(isBusy).fixedSize()
                     Button(action: onAuthenticateStepB) {
                         ArkhaiBusyLabel(
-                            title: isLive ? "Lock \(usdcAmountText)" : "Lock with Touch ID",
-                            busyTitle: isLive ? "Locking USDC…" : "Locking…",
+                            title: confirmTitle,
+                            busyTitle: confirmBusyTitle,
                             symbol: "touchid",
                             isBusy: isBusy
                         )
                     }
                     .buttonStyle(.cloakProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!stepADone || isBusy || (isLive && liveBlockReason != nil))
+                    .disabled(!canConfirm)
                     .fixedSize()
                     .accessibilityLabel(
-                        isLive
-                            ? "Authenticate with Touch ID and lock \(usdcAmountText) in Alkahest escrow"
-                            : "Authenticate with Touch ID and lock simulated escrow"
+                        isReclaim
+                            ? "Authenticate with Touch ID and reclaim \(usdcAmountText) from Alkahest escrow"
+                            : (isLive
+                                ? "Authenticate with Touch ID and lock \(usdcAmountText) in Alkahest escrow"
+                                : "Authenticate with Touch ID and lock simulated escrow")
                     )
                 }
             }
         }.modalEditingGuard(isBusy)
+    }
+
+    @ViewBuilder
+    private var clearSignSectionBody: some View {
+        if isLoadingClearSign {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                arkhaiVerbatimNote("Decoding ERC-7730 calldata and binding policy posture…", font: .callout)
+            }
+        } else if let err = clearSignError {
+            VStack(alignment: .leading, spacing: 6) {
+                arkhaiVerbatimBanner(err, color: .red, symbol: "exclamationmark.triangle.fill")
+                if let onRetryClearSign {
+                    Button("Retry Preview", action: onRetryClearSign)
+                        .buttonStyle(.cloakPush).controlSize(.small)
+                }
+            }
+        } else if let preview = clearSignPreview {
+            VStack(alignment: .leading, spacing: 8) {
+                TMFlowLayout(spacing: 6) {
+                    CalmStatusLabel("ApprovalBindingV3 Verified", .ready, symbol: "checkmark.seal.fill")
+                    CalmStatusLabel(
+                        ArkhaiDraft.plural(preview.steps.count, singular: "decoded call"),
+                        .off, symbol: "doc.text.magnifyingglass"
+                    )
+                }
+                ForEach(preview.steps) { step in
+                    VStack(alignment: .leading, spacing: 5) {
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 2, minSpacer: 4) {
+                            arkhaiVerbatimNote(step.stepLabel, font: .callout.weight(.semibold), color: .primary)
+                        } trailing: {
+                            Text(verbatim: step.selectorHex)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .environment(\.layoutDirection, .leftToRight)
+                        }
+                        let gasNote = step.estimatedGasLimit > 0
+                            ? " · est. \(ArkhaiDraft.grouped(Int(clamping: step.estimatedGasLimit))) gas"
+                            : ""
+                        arkhaiVerbatimNote("\(step.contractName) · \(step.methodSignature)\(gasNote)")
+                        ForEach(Array(step.fields.enumerated()), id: \.offset) { _, field in
+                            row(field.label, field.value)
+                        }
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                ForEach(Array(preview.warnings.enumerated()), id: \.offset) { _, warn in
+                    arkhaiVerbatimNote("• \(warn)", font: .caption, color: .orange)
+                }
+            }
+        }
     }
 
     private func row(_ label: String, _ value: String) -> some View {

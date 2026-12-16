@@ -611,6 +611,7 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
       escrowUid: live && status !== "approvePending" ? "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" : null,
       reclaimTxHash: live && status === "reclaimPending" ? "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" : null,
       broadcastStatus: live ? status : "simulated",
+      lastReconciledAtUtc: live ? "2026-12-14T12:10:00Z" : null,
     };
   });
   const proposals = Array.from({ length: count }, (_, idx) => {
@@ -625,6 +626,7 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
       reclaimDeadlineUtc: isW && i === 3 ? "2020-01-01T00:00:00Z" : "2028-01-01T00:00:00Z",
       rationale: isW && i === 1 ? "Burst LoRA run for Q3 Board Deck — FINAL v12 [approved by legal]" : "Best all-in H200 offer under cap.",
       status: "pendingOwnerApproval",
+      approvalBindingSha256: "sha256:3333333333333333333333333333333333333333333333333333333333333333",
     };
   });
   const snap = {
@@ -694,6 +696,54 @@ function handleArkhai(action: string, p: Record<string, unknown>, dataset: strin
   if (action === "ephemeral_node_spec") return { engine: "vllm", transport: "WireGuard ephemeral tunnel", leaseExpiresUtc: "2028-01-01T00:00:00Z", allowed: true, blockReason: null, launchCommand: "vllm serve Qwen/Qwen3-32B-FP8 --host 127.0.0.1 --port 8000 --tensor-parallel-size 2" };
   if (action === "shielded_funding_plan") return { exactU256Hex: "0x0000000000000000000000000000000000000000000000000000000000d72760", privacyRail: "Privacy Pools v2 → Fresh Ephemeral Buyer Address", ephemeralBuyerNote: "Exact exit ($0.00 dust) breaks vault linkability." };
   if (action === "dismiss_deal") return wrap({ dismissed: true });
+  if (action === "prepare_clear_sign") {
+    const deal = deals.find((d) => d.dealId === p.dealId) ?? deals[0];
+    const kind = p.actionKind === "reclaim" ? "reclaim" : "lock";
+    const live = Boolean(deal?.liveBroadcast);
+    const stepDigest = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+    return {
+      dealId: deal?.dealId ?? "ark-preview-1",
+      actionKind: kind,
+      liveBroadcast: live,
+      walletBound: dataset !== "empty",
+      network: deal?.network ?? "ethereumMainnet",
+      chainId: deal?.network === "baseSepolia" ? 84532 : 1,
+      escrowContract: live ? "0xB2c808911E84E80156101983897Da7c80e13cB47" : null,
+      tokenContract: live ? "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" : null,
+      arbiterContract: live ? "0x3B2a812E3eb3B729D40d866Da16c2BB2b6cDd2f2" : null,
+      exactUsdcDisplay: `$${((deal?.totalCents ?? 1410) / 100).toFixed(2)} USDC`,
+      maxCostMicroUsd: live && kind === "lock" ? (deal?.totalCents ?? 1410) * 10_000 : 0,
+      reclaimDeadlineUtc: deal?.reclaimDeadlineUtc || "2028-01-01T00:00:00Z",
+      steps: kind === "reclaim"
+        ? [{
+            stepLabel: "1. Reclaim Expired Escrow",
+            contractName: "Alkahest ERC20EscrowObligation",
+            contractAddress: "0xB2c808911E84E80156101983897Da7c80e13cB47",
+            methodSignature: "reclaimExpired(bytes32)",
+            selectorHex: "0x7d2c2931",
+            calldataSha256: stepDigest,
+            estimatedGasLimit: 220_000,
+            fields: [{ label: "Escrow UID", value: deal?.escrowUid ?? "0xcdcd…cdcd" }],
+          }]
+        : [{
+            stepLabel: live ? "1. Bounded USDC Allowance" : "Simulated Alkahest Lock",
+            contractName: live ? "USDC (ERC-20)" : "Local Simulation",
+            contractAddress: live ? "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48" : "local-simulation",
+            methodSignature: live ? "approve(address,uint256)" : "simulateDoObligation(bytes32,uint256,uint64)",
+            selectorHex: live ? "0x095ea7b3" : "0x12345678",
+            calldataSha256: stepDigest,
+            estimatedGasLimit: live ? 90_000 : 0,
+            fields: [{ label: "Exact Cap", value: `$${((deal?.totalCents ?? 1410) / 100).toFixed(2)} USDC` }],
+          }],
+      clearSigningDigestHex: stepDigest,
+      approvalBindingV3: { schemaVersion: 3, operationKind: kind === "reclaim" ? "arkhai.live_reclaim_escrow" : "arkhai.live_lock_escrow", stage: kind === "reclaim" ? "execute" : "claimOrFund", policyEpoch: 1 },
+      approvalBindingSha256: "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      warnings: live ? [] : ["Simulation mode — zero funds leave your wallet."],
+    };
+  }
+  if (action === "reconcile_all_pending") {
+    return wrap({ checked: 2, confirmed: 1, reverted: 0, stillPending: 1, failed: 0, deadlineTransitioned: 0, results: [] });
+  }
   if (action === "reconcile_onchain") return wrap({ receipt: { txHash: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", status: "confirmed" } });
   return wrap(deals[0] ?? { cleared: true });
 }

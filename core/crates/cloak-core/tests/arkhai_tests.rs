@@ -1462,3 +1462,260 @@ fn action_graph_covers_user_states_and_dismiss_deal_invariants() {
     assert_eq!(prop_exp.action_graph.expired_proposal_count, 1);
     assert!(prop_exp.action_graph.blockers.iter().any(|b| b.code == "expired_proposal"));
 }
+
+#[tokio::test]
+async fn erc7730_clear_sign_approval_binding_v3_and_batch_reconcile() {
+    use cloak_core::arkhai::{
+        ArkhaiClearSignPreview, ArkhaiNetwork, BroadcastEscrowOutcome, OnchainReceiptStatus,
+        arkhai_live_policy_snapshot, build_arkhai_clear_sign_preview, dispatch_arkhai_action,
+        dispatch_arkhai_action_async, evm,
+    };
+    use serde_json::json;
+
+    let _cache_guard = orderbook_cache_test_lock().lock().await;
+    let dir = tempdir().unwrap();
+    let j = ArkhaiJournal::open(dir.path()).unwrap();
+    let now = Utc::now();
+    let buyer = "0x1111111111111111111111111111111111111111";
+
+    // 1. Live Ethereum Mainnet lock preview: 2 steps (ERC-20 approve + doObligation), exact selectors, V3 binding.
+    let live_deal = j.create_deal(CreateDealRequest {
+        reference: "eth-h200-node".into(),
+        gpu: ArkhaiGpu::H200,
+        gpu_count: 1,
+        hours: 4,
+        hourly_vm_cents: 315,
+        fees_cents: 150,
+        arbiter_kind: ArbiterKind::HardwareTruthProbe,
+        reclaim_deadline_utc: Some((now + Duration::hours(5)).to_rfc3339()),
+        contract_address: None,
+        chain_id: Some(evm::ETH_MAINNET_CHAIN_ID),
+        live_broadcast: true,
+        proposal_source: None,
+    }, now).unwrap();
+
+    let preview_val = dispatch_arkhai_action(
+        dir.path(),
+        "prepare_clear_sign",
+        json!({ "dealId": live_deal.deal_id, "actionKind": "lock", "walletAddress": buyer }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    ).unwrap();
+    let preview: ArkhaiClearSignPreview = serde_json::from_value(preview_val).unwrap();
+    assert!(preview.wallet_bound);
+    assert_eq!(preview.steps.len(), 2);
+    assert_eq!(preview.steps[0].selector_hex, "0x095ea7b3");
+    assert_eq!(preview.steps[0].contract_address, evm::ETH_MAINNET_USDC);
+    assert_eq!(preview.steps[1].contract_address, evm::ETH_MAINNET_ERC20_ESCROW);
+    assert_eq!(preview.max_cost_micro_usd, 14_100_000);
+    assert_eq!(preview.approval_binding_v3.schema_version, 3);
+    assert_eq!(preview.approval_binding_v3.operation_kind, "arkhai.live_lock_escrow");
+    assert_eq!(preview.approval_binding_v3.artifact_or_args_sha256, preview.clear_signing_digest_hex);
+    assert!(preview.approval_binding_sha256.starts_with("sha256:"));
+
+    // Unbound preview (no wallet yet) flags wallet_bound == false and warns, producing a distinct digest.
+    let policy = arkhai_live_policy_snapshot(dir.path(), SecurityProfile::PrivateCloud, false, now).unwrap();
+    let unbound = build_arkhai_clear_sign_preview(&live_deal, "lock", None, &policy, now).unwrap();
+    assert!(!unbound.wallet_bound);
+    assert!(!unbound.warnings.is_empty());
+    assert_ne!(unbound.clear_signing_digest_hex, preview.clear_signing_digest_hex);
+
+    // After approveConfirmed, lock preview collapses cleanly to 1 step (doObligation only).
+    let _ = j.record_live_escrow_outcome(&live_deal.deal_id, &BroadcastEscrowOutcome {
+        network: ArkhaiNetwork::EthereumMainnet,
+        chain_id: evm::ETH_MAINNET_CHAIN_ID,
+        escrow_contract: evm::ETH_MAINNET_ERC20_ESCROW.into(),
+        token_address: evm::ETH_MAINNET_USDC.into(),
+        arbiter_address: evm::ETH_MAINNET_ORACLE_ARBITER.into(),
+        approve_tx_hash: Some(format!("0x{}", "aa".repeat(32))),
+        escrow_tx_hash: None,
+        escrow_uid: None,
+        confirmed: false,
+        status: "approvePending".into(),
+    }, now).unwrap();
+    let reconciled = j.apply_onchain_reconcile_at(
+        &live_deal.deal_id,
+        &OnchainReceiptStatus { tx_hash: format!("0x{}", "aa".repeat(32)), status: "confirmed".into(), escrow_uid: None },
+        now + Duration::seconds(15),
+    ).unwrap();
+    assert_eq!(reconciled.broadcast_status.as_deref(), Some("approveConfirmed"));
+    assert!(reconciled.last_reconciled_at_utc.is_some());
+    let resume_preview = build_arkhai_clear_sign_preview(&reconciled, "lock", Some(buyer), &policy, now).unwrap();
+    assert_eq!(resume_preview.steps.len(), 1);
+    assert_eq!(resume_preview.steps[0].contract_address, evm::ETH_MAINNET_ERC20_ESCROW);
+
+    // Reclaim preview encodes exact per-network selector (Ethereum Mainnet reclaimExpired = 0x7d2c2931).
+    let confirmed_live = j.record_live_escrow_outcome(&live_deal.deal_id, &BroadcastEscrowOutcome {
+        network: ArkhaiNetwork::EthereumMainnet,
+        chain_id: evm::ETH_MAINNET_CHAIN_ID,
+        escrow_contract: evm::ETH_MAINNET_ERC20_ESCROW.into(),
+        token_address: evm::ETH_MAINNET_USDC.into(),
+        arbiter_address: evm::ETH_MAINNET_ORACLE_ARBITER.into(),
+        approve_tx_hash: Some(format!("0x{}", "aa".repeat(32))),
+        escrow_tx_hash: Some(format!("0x{}", "bb".repeat(32))),
+        escrow_uid: Some(format!("0x{}", "cd".repeat(32))),
+        confirmed: true,
+        status: "confirmed".into(),
+    }, now).unwrap();
+    let reclaim_preview = build_arkhai_clear_sign_preview(&confirmed_live, "reclaim", Some(buyer), &policy, now).unwrap();
+    assert_eq!(reclaim_preview.steps.len(), 1);
+    assert_eq!(reclaim_preview.steps[0].selector_hex, "0x7d2c2931");
+    assert_eq!(reclaim_preview.approval_binding_v3.operation_kind, "arkhai.live_reclaim_escrow");
+    assert_eq!(reclaim_preview.max_cost_micro_usd, 0);
+
+    // 2. Execution-time ApprovalBindingV3 revalidation on approve_step_b (simulation deal).
+    let sim_deal = j.create_deal(CreateDealRequest {
+        reference: "sim-bind-check".into(),
+        gpu: ArkhaiGpu::H200,
+        gpu_count: 1,
+        hours: 2,
+        hourly_vm_cents: 300,
+        fees_cents: 0,
+        arbiter_kind: ArbiterKind::HardwareTruthProbe,
+        reclaim_deadline_utc: Some((now + Duration::hours(3)).to_rfc3339()),
+        contract_address: None,
+        chain_id: None,
+        live_broadcast: false,
+        proposal_source: None,
+    }, now).unwrap();
+    let _ = j.approve_step_a(&sim_deal.deal_id, &sim_deal.terms.approval_digest_a, now).unwrap();
+    let sim_preview_val = dispatch_arkhai_action(
+        dir.path(),
+        "prepare_clear_sign",
+        json!({ "dealId": sim_deal.deal_id, "actionKind": "lock" }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    ).unwrap();
+    let sim_preview: ArkhaiClearSignPreview = serde_json::from_value(sim_preview_val).unwrap();
+
+    // Posture drift (PrivateCloud -> LocalOnly) MUST reject before mutating journal.
+    let drift_err = dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_b",
+        json!({
+            "dealId": sim_deal.deal_id,
+            "expectedDigestB": sim_deal.terms.approval_digest_b,
+            "ownerAuthVerified": true,
+            "liveBroadcast": false,
+            "expectedClearSigningDigest": sim_preview.clear_signing_digest_hex,
+            "approvalBindingV3": sim_preview.approval_binding_v3,
+        }),
+        SecurityProfile::LocalOnly,
+        false,
+        false,
+        now,
+    ).unwrap_err();
+    assert_eq!(drift_err.code(), "posture_hash_drift");
+
+    // Expired ApprovalBindingV3 MUST reject.
+    let exp_err = dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_b",
+        json!({
+            "dealId": sim_deal.deal_id,
+            "expectedDigestB": sim_deal.terms.approval_digest_b,
+            "ownerAuthVerified": true,
+            "liveBroadcast": false,
+            "expectedClearSigningDigest": sim_preview.clear_signing_digest_hex,
+            "approvalBindingV3": sim_preview.approval_binding_v3,
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now + Duration::minutes(15),
+    ).unwrap_err();
+    assert_eq!(exp_err.code(), "approval_expired");
+
+    // Tampered clear-sign digest MUST reject.
+    let digest_err = dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_b",
+        json!({
+            "dealId": sim_deal.deal_id,
+            "expectedDigestB": sim_deal.terms.approval_digest_b,
+            "ownerAuthVerified": true,
+            "liveBroadcast": false,
+            "expectedClearSigningDigest": format!("sha256:{}", "00".repeat(32)),
+            "approvalBindingV3": sim_preview.approval_binding_v3,
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    ).unwrap_err();
+    assert_eq!(digest_err.code(), "artifact_digest_mismatch");
+
+    // Valid matching ApprovalBindingV3 succeeds and locks simulation escrow cleanly.
+    let ok_lock = dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_b",
+        json!({
+            "dealId": sim_deal.deal_id,
+            "expectedDigestB": sim_deal.terms.approval_digest_b,
+            "ownerAuthVerified": true,
+            "liveBroadcast": false,
+            "expectedClearSigningDigest": sim_preview.clear_signing_digest_hex,
+            "approvalBindingV3": sim_preview.approval_binding_v3,
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now + Duration::minutes(1),
+    ).unwrap();
+    assert_eq!(ok_lock["stage"], json!("escrowLocked"));
+
+    // 3. Batch reconcile_all_pending transitions expired local deals offline with 0 in-flight live tx,
+    // and enforces PrivateCloud posture whenever in-flight live tx exist.
+    let batch_local = dispatch_arkhai_action_async(
+        dir.path(),
+        "reconcile_all_pending",
+        json!({}),
+        SecurityProfile::LocalOnly,
+        true,
+        false,
+        now + Duration::hours(4),
+    ).await.unwrap();
+    assert_eq!(batch_local["checked"], json!(0));
+    assert!(batch_local["deadlineTransitioned"].as_u64().unwrap_or(0) >= 1);
+
+    let pending_deal = j.create_deal(CreateDealRequest {
+        reference: "pending-batch-test".into(),
+        gpu: ArkhaiGpu::H200,
+        gpu_count: 1,
+        hours: 1,
+        hourly_vm_cents: 300,
+        fees_cents: 0,
+        arbiter_kind: ArbiterKind::HardwareTruthProbe,
+        reclaim_deadline_utc: Some((now + Duration::hours(5)).to_rfc3339()),
+        contract_address: None,
+        chain_id: Some(evm::ETH_MAINNET_CHAIN_ID),
+        live_broadcast: true,
+        proposal_source: None,
+    }, now).unwrap();
+    let _ = j.record_live_escrow_outcome(&pending_deal.deal_id, &BroadcastEscrowOutcome {
+        network: ArkhaiNetwork::EthereumMainnet,
+        chain_id: evm::ETH_MAINNET_CHAIN_ID,
+        escrow_contract: evm::ETH_MAINNET_ERC20_ESCROW.into(),
+        token_address: evm::ETH_MAINNET_USDC.into(),
+        arbiter_address: evm::ETH_MAINNET_ORACLE_ARBITER.into(),
+        approve_tx_hash: Some(format!("0x{}", "cc".repeat(32))),
+        escrow_tx_hash: None,
+        escrow_uid: None,
+        confirmed: false,
+        status: "approvePending".into(),
+    }, now).unwrap();
+    let blocked_batch = dispatch_arkhai_action_async(
+        dir.path(),
+        "reconcile_all_pending",
+        json!({}),
+        SecurityProfile::LocalOnly,
+        false,
+        false,
+        now,
+    ).await.unwrap_err();
+    assert_eq!(blocked_batch.code(), "network_gate_blocked");
+}

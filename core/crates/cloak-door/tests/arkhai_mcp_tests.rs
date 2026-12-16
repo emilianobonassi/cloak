@@ -187,6 +187,9 @@ async fn arkhai_mcp_tools_enforce_permissions_disclosure_remote_lease_and_no_aut
     assert_eq!(sc["ownerApprovalRequired"], json!(true));
     assert_eq!(sc["fundsAuthorized"], json!(false));
     assert_eq!(sc["proposal"]["status"], json!("pendingOwnerApproval"));
+    assert_eq!(sc["proposal"]["approvalBindingV3"]["schemaVersion"], json!(3));
+    assert_eq!(sc["proposal"]["approvalBindingV3"]["operationKind"], json!("arkhai.propose_deal"));
+    assert!(sc["proposal"]["approvalBindingSha256"].as_str().unwrap_or("").starts_with("sha256:"));
     assert!(sc["nextStep"].as_str().unwrap_or("").contains("Agents"));
 
     // 5. deal_status reflects pending proposal, exposes actionGraph guidance, and contains no wallet balance fields.

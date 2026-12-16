@@ -247,7 +247,13 @@ export function LocalWorkView({
       })()}
 
       {tab === "arkhai" && (
-        <ArkhaiView state={state} chatAvailable={chatAvailable} openChat={onOpenInChat} onAnnounce={onAnnounce} />
+        <ArkhaiView
+          state={state}
+          chatAvailable={chatAvailable}
+          isVisible={tab === "arkhai"}
+          openChat={onOpenInChat}
+          onAnnounce={onAnnounce}
+        />
       )}
 
       {tab === "yukon" && (

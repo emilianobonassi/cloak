@@ -4,11 +4,16 @@ use std::path::Path;
 
 use chrono::Utc;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use crate::approval_contract::{
+    APPROVAL_BINDING_SCHEMA_VERSION, ApprovalBindingV3, ApprovalStage,
+};
 use crate::arkhai::{
     ARKHAI_SIMULATION_HONESTY_NOTICE, ArbiterKind, ArkhaiError, ArkhaiGpu, ArkhaiJournal,
-    ComputeIntentRequest, CreateDealRequest, build_deal_receipt, evaluate_arkhai_network_posture,
-    evaluate_hardware_probe, extract_and_scrub_quotes, route_compute_intent,
+    ComputeIntentRequest, CreateDealRequest, arkhai_live_policy_snapshot, build_deal_receipt,
+    evaluate_arkhai_network_posture, evaluate_hardware_probe, extract_and_scrub_quotes,
+    route_compute_intent,
 };
 use crate::security_profile::SecurityProfile;
 use crate::taskmarket::{scan_brief_for_prompt_injection, scan_for_disclosure};
@@ -115,7 +120,31 @@ pub fn dispatch_arkhai_mcp_tool_with_context(
                 arbiter_kind: ArbiterKind::HardwareTruthProbe, reclaim_deadline_utc: None,
                 contract_address: None, chain_id: None, live_broadcast: false, proposal_source: Some(caller.into()),
             };
-            let proposal = ArkhaiJournal::open(data_dir).map_err(map_err)?.record_agent_proposal(caller, ctx.is_remote, &req, rationale, now).map_err(map_err)?;
+            let journal = ArkhaiJournal::open(data_dir).map_err(map_err)?;
+            let raw_proposal = journal
+                .record_agent_proposal(caller, ctx.is_remote, &req, rationale, now)
+                .map_err(map_err)?;
+            let policy = arkhai_live_policy_snapshot(data_dir, profile, offline, now).map_err(map_err)?;
+            let max_micro = raw_proposal.terms.total_cents.saturating_mul(10_000);
+            let binding = ApprovalBindingV3 {
+                schema_version: APPROVAL_BINDING_SCHEMA_VERSION,
+                approval_id: Uuid::new_v4(),
+                operation_kind: "arkhai.propose_deal".into(),
+                stage: ApprovalStage::ClaimOrFund,
+                destination: "arkhai:proposal-inbox".into(),
+                artifact_or_args_sha256: raw_proposal.terms.approval_digest_b.clone(),
+                max_cost_micro_usd: max_micro,
+                currency: "USDC".into(),
+                expires_at_rfc3339: raw_proposal.terms.reclaim_deadline_utc.clone(),
+                policy_epoch: policy.policy_epoch,
+                posture_hash: policy.posture_hash,
+                challenge_nonce: format!("ark-{}", raw_proposal.proposal_id),
+                approving_principal_id: Uuid::nil(),
+                approving_device_id: "pending-owner-approval".into(),
+            };
+            let proposal = journal
+                .attach_proposal_binding(&raw_proposal.proposal_id, binding)
+                .map_err(map_err)?;
             Ok(json!({
                 "proposal": proposal, "ownerApprovalRequired": true, "fundsAuthorized": false,
                 "honestyNotice": ARKHAI_SIMULATION_HONESTY_NOTICE,
