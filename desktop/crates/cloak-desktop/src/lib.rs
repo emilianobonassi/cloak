@@ -10,6 +10,7 @@ extern crate gpui_kit as gpui;
 
 pub mod preferences_ui;
 pub mod router;
+pub(crate) mod runtime_packs;
 pub mod spheres;
 pub mod state;
 pub mod workspace;

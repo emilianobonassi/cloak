@@ -46,6 +46,12 @@ pub const PINNED_SERVICE_SHA256: &str =
 pub const PINNED_NOTEBOOK_SHA256: &str =
     "61ca36981e2dce79c17c7ba78b2a864e24a7f7a8baf970054c0da7d2efd42b49";
 
+/// Returns `true` only on hosts with a real implemented isolated Linux guest launcher
+/// (Apple Silicon macOS `Virtualization.framework`).
+pub const fn current_host_supports_isolated_checks() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
 const MISSING_PACK_MSG: &str = concat!(
     "Install the matching ARM Linux execution pack and signed check host to run isolated checks. ",
     "No command ran — you can still review and apply files."
@@ -116,10 +122,7 @@ impl ExecutionBackendDescriptor {
             runs_offline_in_local_only: true,
             separate_from_sealed_guest: true,
             host_shell_fallback_allowed: false,
-            prerequisite_note: concat!(
-                "Requires Windows 11 x64 Pro/Enterprise with Hyper-V HCS enabled ",
-                "(offline setup guide in Cloak Guide)."
-            ),
+            prerequisite_note: "Requires Windows 11 x64 Pro/Enterprise with Hyper-V HCS enabled (offline setup guide in Cloak Guide).",
         },
         Self {
             kind: ExecutionHostBackendKind::LinuxKvmFirecracker,
@@ -605,42 +608,37 @@ impl CheckPlan {
         out
     }
 
-    pub fn unavailable_report(&self, reason: String) -> CheckReport {
+    fn empty_report(&self, outcome: CheckOutcome) -> CheckReport {
         CheckReport {
             binding: self.binding.clone(),
             recipe: self.recipe,
             scope: self.scope.clone(),
             original: None,
             proposed_argv: self.proposed_argv.clone(),
-            outcome: CheckOutcome::Unavailable(reason),
+            outcome,
             sources_changed: false,
             fingerprints: self.fingerprints(),
             completed_at: Utc::now().to_rfc3339(),
         }
     }
 
+    pub fn unavailable_report(&self, reason: String) -> CheckReport {
+        self.empty_report(CheckOutcome::Unavailable(reason))
+    }
+
     /// Executes `Original` (if enabled) and `Proposed` snapshots inside disposable networkless
     /// Linux guests, then verifies post-check whether any source files drifted on disk.
     pub async fn execute_with_progress(
         self,
+        data_dir: PathBuf,
         cancel_flag: Arc<AtomicBool>,
         cancel_rx: smol::channel::Receiver<()>,
         on_step: Arc<dyn Fn(String) + Send + Sync>,
     ) -> CheckReport {
-        let mut report = CheckReport {
-            binding: self.binding.clone(),
-            recipe: self.recipe,
-            scope: self.scope.clone(),
-            original: None,
-            proposed_argv: self.proposed_argv.clone(),
-            outcome: CheckOutcome::Stopped,
-            sources_changed: false,
-            fingerprints: self.fingerprints(),
-            completed_at: Utc::now().to_rfc3339(),
-        };
+        let mut report = self.empty_report(CheckOutcome::Stopped);
 
         let outcome = self
-            .run_stages(&mut report, &cancel_flag, &cancel_rx, &on_step)
+            .run_stages(&data_dir, &mut report, &cancel_flag, &cancel_rx, &on_step)
             .await
             .unwrap_or_else(|err| {
                 if cancel_flag.load(Ordering::Relaxed) {
@@ -653,15 +651,16 @@ impl CheckPlan {
         report.completed_at = Utc::now().to_rfc3339();
 
         if matches!(report.outcome, CheckOutcome::Complete(_)) {
-            let root = self.project_root.clone();
-            let ident = self.project_identity.clone();
-            let excluded = self.excluded.clone();
-            let changes = self.changes.clone();
+            let (root, ident, excluded, changes) = (
+                self.project_root.clone(),
+                self.project_identity.clone(),
+                self.excluded.clone(),
+                self.changes.clone(),
+            );
             report.sources_changed = tokio::task::spawn_blocking(move || {
-                let Ok(project) = ProjectRoot::open_verified(root, &ident, false, excluded) else {
-                    return true;
-                };
-                changes.iter().any(|c| project.preflight(c).is_err())
+                ProjectRoot::open_verified(root, &ident, false, excluded)
+                    .map(|project| changes.iter().any(|c| project.preflight(c).is_err()))
+                    .unwrap_or(true)
             })
             .await
             .unwrap_or(true);
@@ -669,8 +668,40 @@ impl CheckPlan {
         report
     }
 
+    async fn run_one_stage(
+        &self,
+        image: &PreparedGuestImage,
+        helper: &Path,
+        before: bool,
+        cancel: (&Arc<AtomicBool>, &smol::channel::Receiver<()>),
+        on_step: &Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Option<CheckReceipt>, String> {
+        if cancel.0.load(Ordering::Relaxed) || !cancel.1.is_empty() {
+            return Ok(None);
+        }
+        let (step, label, argv) = if before {
+            (
+                "Starting isolated Linux for original files",
+                "the original files",
+                self.original_argv.clone(),
+            )
+        } else {
+            (
+                "Starting isolated Linux for proposed files",
+                "the proposed files",
+                self.proposed_argv.clone(),
+            )
+        };
+        on_step(step.into());
+        let job = GuestJob::from_changes_for_recipe(self.recipe, &self.changes, before, argv)?;
+        image
+            .execute(job, helper, label, cancel.1, on_step.as_ref())
+            .await
+    }
+
     async fn run_stages(
         &self,
+        data_dir: &Path,
         report: &mut CheckReport,
         cancel_flag: &Arc<AtomicBool>,
         cancel_rx: &smol::channel::Receiver<()>,
@@ -680,72 +711,43 @@ impl CheckPlan {
             return Ok(CheckOutcome::Stopped);
         }
         self.validate()?;
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        if !current_host_supports_isolated_checks() {
             return Err(PLATFORM_UNSUPPORTED_MSG.to_owned());
         }
         on_step("Verifying files and pinned Linux guest image".into());
         let helper =
             locate_helper_binary("cloak-check-host").ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
-        let root = self.project_root.clone();
-        let ident = self.project_identity.clone();
-        let excluded = self.excluded.clone();
-        let changes = self.changes.clone();
-        let recipe = self.recipe;
-        let cancel_prep = Arc::clone(cancel_flag);
+        let (data_dir_prep, root, ident, excluded, changes, recipe, cancel_prep) = (
+            data_dir.to_path_buf(),
+            self.project_root.clone(),
+            self.project_identity.clone(),
+            self.excluded.clone(),
+            self.changes.clone(),
+            self.recipe,
+            Arc::clone(cancel_flag),
+        );
         let image = tokio::task::spawn_blocking(move || -> Result<PreparedGuestImage, String> {
             let project = ProjectRoot::open_verified(root, &ident, false, excluded)?;
             for c in &changes {
                 project.preflight(c)?;
             }
-            PreparedGuestImage::prepare(recipe, &cancel_prep)
+            PreparedGuestImage::prepare(&data_dir_prep, recipe, &cancel_prep)
         })
         .await
         .map_err(|_| "Could not prepare isolated Linux guest.".to_owned())??;
 
+        let cancel = (cancel_flag, cancel_rx);
         if self.compare_original {
-            if cancel_flag.load(Ordering::Relaxed) || !cancel_rx.is_empty() {
-                return Ok(CheckOutcome::Stopped);
-            }
-            on_step("Starting isolated Linux for original files".into());
-            let job = GuestJob::from_changes_for_recipe(
-                self.recipe,
-                &self.changes,
-                true,
-                self.original_argv.clone(),
-            )?;
-            let Some(baseline) = image
-                .execute(
-                    job,
-                    &helper,
-                    "the original files",
-                    cancel_rx,
-                    on_step.as_ref(),
-                )
+            let Some(baseline) = self
+                .run_one_stage(&image, &helper, true, cancel, on_step)
                 .await?
             else {
                 return Ok(CheckOutcome::Stopped);
             };
             report.original = Some((self.original_argv.clone(), baseline));
         }
-
-        if cancel_flag.load(Ordering::Relaxed) || !cancel_rx.is_empty() {
-            return Ok(CheckOutcome::Stopped);
-        }
-        on_step("Starting isolated Linux for proposed files".into());
-        let job = GuestJob::from_changes_for_recipe(
-            self.recipe,
-            &self.changes,
-            false,
-            self.proposed_argv.clone(),
-        )?;
-        match image
-            .execute(
-                job,
-                &helper,
-                "the proposed files",
-                cancel_rx,
-                on_step.as_ref(),
-            )
+        match self
+            .run_one_stage(&image, &helper, false, cancel, on_step)
             .await?
         {
             Some(receipt) => Ok(CheckOutcome::Complete(receipt)),
@@ -770,30 +772,39 @@ pub struct GuestJob {
     files: Vec<GuestJobFile>,
 }
 
+const SESSION_PY: &str = include_str!("../../../../../helpers/macos-check-host/session.py");
+
+fn make_job_file(path: String, text: String) -> GuestJobFile {
+    GuestJobFile {
+        hash: sha256_hex(text.as_bytes()),
+        path,
+        text,
+    }
+}
+
 impl GuestJob {
-    pub fn notebook(source: String, inputs: Vec<(String, String)>) -> Result<Self, String> {
-        let session_py = include_str!("../../../../../helpers/macos-check-host/session.py");
-        let files: Vec<GuestJobFile> = [
-            ("session.py".to_owned(), session_py.to_owned()),
-            ("notebook.py".to_owned(), source),
-        ]
-        .into_iter()
-        .chain(inputs)
-        .map(|(path, text)| GuestJobFile {
-            hash: sha256_hex(text.as_bytes()),
-            path,
-            text,
-        })
-        .collect();
-        let snapshot_bytes = serde_json::to_vec(&files)
-            .map_err(|e| format!("Could not hash notebook snapshot: {e}"))?;
+    fn from_files(argv: Vec<String>, files: Vec<GuestJobFile>) -> Result<Self, String> {
+        let snapshot_bytes =
+            serde_json::to_vec(&files).map_err(|e| format!("Could not hash snapshot: {e}"))?;
         Ok(Self {
             version: 1,
             run: Uuid::new_v4().simple().to_string(),
             snapshot: sha256_hex(&snapshot_bytes),
-            argv: CheckRecipe::Notebook.command("", &[]),
+            argv,
             files,
         })
+    }
+
+    pub fn notebook(source: String, inputs: Vec<(String, String)>) -> Result<Self, String> {
+        let files = [
+            ("session.py".to_owned(), SESSION_PY.to_owned()),
+            ("notebook.py".to_owned(), source),
+        ]
+        .into_iter()
+        .chain(inputs)
+        .map(|(p, t)| make_job_file(p, t))
+        .collect();
+        Self::from_files(CheckRecipe::Notebook.command("", &[]), files)
     }
 
     pub fn from_changes(
@@ -812,45 +823,22 @@ impl GuestJob {
     ) -> Result<Self, String> {
         let mut files: Vec<GuestJobFile> = changes
             .iter()
-            .filter_map(|change| {
+            .filter_map(|c| {
                 let (name, content) = if before {
-                    (&change.path, change.before.as_ref()?)
+                    (&c.path, c.before.as_ref()?)
                 } else {
-                    (
-                        change.destination.as_ref().unwrap_or(&change.path),
-                        change.after.as_ref()?,
-                    )
+                    (c.destination.as_ref().unwrap_or(&c.path), c.after.as_ref()?)
                 };
-                Some(GuestJobFile {
-                    path: name.clone(),
-                    hash: sha256_hex(content.text.as_bytes()),
-                    text: content.text.clone(),
-                })
+                Some(make_job_file(name.clone(), content.text.clone()))
             })
             .collect();
         if files.is_empty() {
             return Err("Select at least one file to copy into the isolated guest.".into());
         }
         if recipe == CheckRecipe::Notebook && !files.iter().any(|f| f.path == "session.py") {
-            let session_py = include_str!("../../../../../helpers/macos-check-host/session.py");
-            files.insert(
-                0,
-                GuestJobFile {
-                    path: "session.py".to_owned(),
-                    hash: sha256_hex(session_py.as_bytes()),
-                    text: session_py.to_owned(),
-                },
-            );
+            files.insert(0, make_job_file("session.py".into(), SESSION_PY.into()));
         }
-        let snapshot_bytes =
-            serde_json::to_vec(&files).map_err(|e| format!("Could not hash snapshot: {e}"))?;
-        Ok(Self {
-            version: 1,
-            run: Uuid::new_v4().simple().to_string(),
-            snapshot: sha256_hex(&snapshot_bytes),
-            argv,
-            files,
-        })
+        Self::from_files(argv, files)
     }
 }
 
@@ -883,11 +871,16 @@ impl PreparedGuestImage {
         self.folder.path()
     }
 
-    pub fn prepare(recipe: CheckRecipe, cancel: &AtomicBool) -> Result<Self, String> {
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    pub fn prepare(
+        data_dir: &Path,
+        recipe: CheckRecipe,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        if !current_host_supports_isolated_checks() {
             return Err(PLATFORM_UNSUPPORTED_MSG.to_owned());
         }
-        let pack_dir = locate_guest_pack_dir().ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
+        let pack_dir =
+            locate_guest_pack_dir(data_dir).ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
         let service_path = locate_helper_binary("cloak-check-linux-arm64")
             .ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
         let notebook_path = (recipe == CheckRecipe::Notebook)
@@ -1203,16 +1196,37 @@ async fn read_guest_packet(pipe: &mut tokio::process::ChildStdout) -> Result<Gue
     Ok(reply)
 }
 
+fn has_guest_pack_files(dir: &Path) -> bool {
+    ["Image", "initrd.gz"].into_iter().all(|name| {
+        let p = dir.join(name);
+        storage::reject_symlink_path(&p).is_ok()
+            && std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+    })
+}
+
 /// Locates the installed guest runtime pack directory containing `Image` and `initrd.gz`.
-pub fn locate_guest_pack_dir() -> Option<PathBuf> {
+///
+/// Search order:
+/// 1. Explicit `CLOAK_GUEST_PACK_DIR` env override.
+/// 2. Active service data directory `<data_dir>/runtimes/guest` (matching `runtime_packs.rs`
+///    `linux_vm` installs and keeping dev channels isolated).
+/// 3. Read-only fallback to shared `<app_data>/Regents Cloak/runtimes/guest`.
+pub fn locate_guest_pack_dir(data_dir: &Path) -> Option<PathBuf> {
     if let Ok(override_dir) = std::env::var("CLOAK_GUEST_PACK_DIR") {
-        let candidate = PathBuf::from(override_dir.trim());
-        if candidate.join("Image").is_file() && candidate.join("initrd.gz").is_file() {
-            return Some(candidate);
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if has_guest_pack_files(&candidate) {
+                return Some(candidate);
+            }
         }
     }
-    let base = platform_app_data_dir()?.join("Regents Cloak/runtimes/guest");
-    (base.join("Image").is_file() && base.join("initrd.gz").is_file()).then_some(base)
+    let active = data_dir.join("runtimes/guest");
+    if has_guest_pack_files(&active) {
+        return Some(active);
+    }
+    let shared = platform_app_data_dir()?.join("Regents Cloak/runtimes/guest");
+    (shared != active && has_guest_pack_files(&shared)).then_some(shared)
 }
 
 /// Locates a bundled helper (`cloak-check-host`, `cloak-check-linux-arm64`, etc.).
@@ -1307,17 +1321,62 @@ pub enum GuestLaunchOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuestRuntimeProbe {
+    pub has_pack: bool,
+    pub has_host: bool,
+    pub has_service: bool,
+}
+
+impl GuestRuntimeProbe {
+    pub(crate) fn probe(data_dir: &Path) -> Self {
+        if !current_host_supports_isolated_checks() {
+            return Self {
+                has_pack: false,
+                has_host: false,
+                has_service: false,
+            };
+        }
+        Self {
+            has_pack: locate_guest_pack_dir(data_dir).is_some(),
+            has_host: locate_helper_binary("cloak-check-host").is_some(),
+            has_service: locate_helper_binary("cloak-check-linux-arm64").is_some(),
+        }
+    }
+
+    pub(crate) const fn is_ready(self) -> bool {
+        self.has_pack && self.has_host && self.has_service
+    }
+
+    /// True only when the current host's signed check helpers are bundled, so installing or
+    /// reinstalling the `linux_vm` pack can genuinely unblock isolated checks.
+    pub(crate) const fn can_unblock_via_pack_install(self) -> bool {
+        current_host_supports_isolated_checks() && self.has_host && self.has_service
+    }
+
+    pub(crate) fn setup_link(self) -> String {
+        if self.can_unblock_via_pack_install() {
+            "cloak://local/offline".into()
+        } else {
+            String::new()
+        }
+    }
+}
+
+struct ActiveGuestSession {
+    id: String,
+    thread_id: String,
+    command: String,
+    candidate_digest: String,
+    operation_id: String,
+    requested_paths: BTreeSet<String>,
+}
+
 pub(crate) struct ExecutionGuestController {
     backend: &'static ExecutionBackendDescriptor,
     pack: ExecutionPackManifest,
-    active_session_id: Option<String>,
-    active_thread_id: Option<String>,
-    active_command: Option<String>,
-    active_candidate_digest: Option<String>,
-    active_operation_id: Option<String>,
-    active_requested_paths: BTreeSet<String>,
+    active: Option<ActiveGuestSession>,
     last_frames: Vec<String>,
-    reserved_ram_mib: u64,
     destroyed_sessions_count: u64,
 }
 
@@ -1326,14 +1385,8 @@ impl ExecutionGuestController {
         Self {
             backend: ExecutionBackendDescriptor::current(),
             pack: ExecutionPackManifest::current_uninstalled(),
-            active_session_id: None,
-            active_thread_id: None,
-            active_command: None,
-            active_candidate_digest: None,
-            active_operation_id: None,
-            active_requested_paths: BTreeSet::new(),
+            active: None,
             last_frames: Vec::new(),
-            reserved_ram_mib: 0,
             destroyed_sessions_count: 0,
         }
     }
@@ -1346,45 +1399,63 @@ impl ExecutionGuestController {
         self.pack.installed && self.pack.signature_verified
     }
 
-    /// Probes whether the Apple Silicon macOS Virtualization helper + pinned guest pack exist.
-    pub(crate) fn refresh_runtime_availability(&mut self) -> Result<(), String> {
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    pub(crate) fn apply_probe(&mut self, probe: GuestRuntimeProbe) -> Result<(), String> {
+        if !current_host_supports_isolated_checks() {
             self.pack.installed = false;
             self.pack.signature_verified = false;
             return Err(format!(
-                "{} {}",
+                "{} No Linux check ran — original files remain untouched. \
+                 Reading, diff review, applying changes, and undo remain available.",
                 self.backend.prerequisite_note,
-                "No Linux check ran — original files remain untouched. Reading, diff review, and applying changes remain available."
             ));
         }
-        let has_pack = locate_guest_pack_dir().is_some();
-        let has_host = locate_helper_binary("cloak-check-host").is_some();
-        let has_service = locate_helper_binary("cloak-check-linux-arm64").is_some();
-        self.pack.installed = has_pack && has_host && has_service;
+        self.pack.installed = probe.is_ready();
         if !self.pack.installed {
             self.pack.signature_verified = false;
-            return Err(format!(
-                concat!(
-                    "No verified execution-only Linux guest pack ({}) is installed yet. ",
-                    "No Linux check ran — original files remain untouched. ",
-                    "Reading, diff review, and applying changes remain available."
+            let lead = match (probe.has_pack, probe.has_host && probe.has_service) {
+                (true, false) => format!(
+                    "The Linux guest pack is installed, but the signed check helpers \
+                     ({} / cloak-check-linux-arm64) are missing from this build.",
+                    self.backend.helper_binary
                 ),
-                self.backend.display_name
+                (false, false) => format!(
+                    "The signed check helpers ({} / cloak-check-linux-arm64) and execution-only \
+                     Linux guest pack are missing from this build.",
+                    self.backend.helper_binary
+                ),
+                _ => format!(
+                    "No verified execution-only Linux guest pack ({}) is installed yet.",
+                    self.backend.display_name
+                ),
+            };
+            return Err(format!(
+                "{lead} No Linux check ran — original files remain untouched. \
+                 Reading, diff review, and applying changes remain available."
             ));
         }
         Ok(())
     }
 
+    /// Probes whether the Apple Silicon macOS Virtualization helper + pinned guest pack exist.
+    pub(crate) fn refresh_runtime_availability(&mut self, data_dir: &Path) -> Result<(), String> {
+        self.apply_probe(GuestRuntimeProbe::probe(data_dir))
+    }
+
     pub(crate) fn status(&self) -> ExecutionGuestStatus {
+        let a = self.active.as_ref();
         ExecutionGuestStatus {
             backend: self.backend.clone(),
             all_backends_count: ExecutionBackendDescriptor::ALL.len(),
             pack: self.pack.clone(),
-            active_session_id: self.active_session_id.clone(),
-            active_candidate_digest: self.active_candidate_digest.clone(),
-            active_operation_id: self.active_operation_id.clone(),
+            active_session_id: a.map(|s| s.id.clone()),
+            active_candidate_digest: a.map(|s| s.candidate_digest.clone()),
+            active_operation_id: a.map(|s| s.operation_id.clone()),
             last_protocol_frames: self.last_frames.clone(),
-            reserved_ram_mib: self.reserved_ram_mib,
+            reserved_ram_mib: if a.is_some() {
+                EXECUTION_GUEST_RAM_MIB
+            } else {
+                0
+            },
             sealed_vm_boot_floor_mib: SEALED_VM_BOOT_FLOOR_MIB,
             sealed_vm_idle_floor_mib: SEALED_VM_IDLE_FLOOR_MIB,
             windows_min_dynamic_mib: WINDOWS_MIN_DYNAMIC_MIB,
@@ -1422,14 +1493,14 @@ impl ExecutionGuestController {
 
     pub(crate) fn stage_and_launch(
         &mut self,
+        probe: GuestRuntimeProbe,
         thread_id: &str,
         candidate_digest: &str,
         operation_id: &str,
         display_command: &str,
         staged_files: &BTreeMap<String, String>,
     ) -> Result<GuestLaunchOutcome, String> {
-        let mut total_bytes = 0usize;
-        let mut hasher = Sha256::new();
+        let (mut total_bytes, mut hasher) = (0usize, Sha256::new());
         for (rel, body) in staged_files {
             Self::validate_guest_rel_path(rel)?;
             total_bytes = total_bytes.saturating_add(body.len());
@@ -1440,25 +1511,26 @@ impl ExecutionGuestController {
             hasher.update(b"\0");
             hasher.update(body.as_bytes());
         }
-        if let Err(reason) = self.refresh_runtime_availability() {
+        if let Err(reason) = self.apply_probe(probe) {
             return Ok(GuestLaunchOutcome::Unavailable {
                 host_os: self.backend.host_os.to_owned(),
                 reason,
-                setup_link: "cloak://local/offline".into(),
+                setup_link: probe.setup_link(),
             });
         }
-        if self.active_session_id.is_some() {
+        if self.active.is_some() {
             self.destroy_active_session("swept_before_reuse");
         }
         let session_id = format!("exec-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let manifest_sha = hex::encode(hasher.finalize());
-        self.active_session_id = Some(session_id.clone());
-        self.active_thread_id = Some(thread_id.to_owned());
-        self.active_command = Some(display_command.to_owned());
-        self.active_candidate_digest = Some(candidate_digest.to_owned());
-        self.active_operation_id = Some(operation_id.to_owned());
-        self.active_requested_paths = staged_files.keys().cloned().collect();
-        self.reserved_ram_mib = EXECUTION_GUEST_RAM_MIB;
+        self.active = Some(ActiveGuestSession {
+            id: session_id.clone(),
+            thread_id: thread_id.to_owned(),
+            command: display_command.to_owned(),
+            candidate_digest: candidate_digest.to_owned(),
+            operation_id: operation_id.to_owned(),
+            requested_paths: staged_files.keys().cloned().collect(),
+        });
         self.last_frames.clear();
         for tag in [
             "ready (v1, nic=off, vsock=41370)",
@@ -1474,7 +1546,7 @@ impl ExecutionGuestController {
     }
 
     pub(crate) fn finish_async_run(&mut self, session_id: &str, outcome: &CheckOutcome) {
-        if self.active_session_id.as_deref() != Some(session_id) {
+        if self.active.as_ref().map(|s| s.id.as_str()) != Some(session_id) {
             return;
         }
         match outcome {
@@ -1483,9 +1555,7 @@ impl ExecutionGuestController {
                 self.push_frame_tag("exit (receipt recorded)");
                 self.destroy_active_session("completed");
             }
-            CheckOutcome::Stopped => {
-                self.destroy_active_session("stopped");
-            }
+            CheckOutcome::Stopped => self.destroy_active_session("stopped"),
             CheckOutcome::Unavailable(_) => {
                 self.pack.signature_verified = false;
                 self.destroy_active_session("unavailable");
@@ -1500,20 +1570,20 @@ impl ExecutionGuestController {
         if !self.is_pack_ready() {
             return Err("Cannot accept guest exit without a verified installed pack.".into());
         }
-        let Some(owner_thread_id) = self.active_thread_id.clone() else {
+        let Some(sess) = &self.active else {
             return Err("No active execution-only guest session.".into());
         };
-        if self.active_session_id.as_deref() != Some(obs.session_id.as_str())
-            || self.active_candidate_digest.as_deref() != Some(obs.candidate_digest.as_str())
-            || self.active_operation_id.as_deref() != Some(obs.operation_id.as_str())
-            || self.active_command.as_deref() != Some(obs.command.as_str())
+        if sess.id != obs.session_id
+            || sess.candidate_digest != obs.candidate_digest
+            || sess.operation_id != obs.operation_id
+            || sess.command != obs.command
         {
             return Err("Stale or mismatched guest exit frame rejected.".into());
         }
         let mut collected_total = 0usize;
         for art in &obs.collected {
             Self::validate_guest_rel_path(&art.rel_path)?;
-            if !self.active_requested_paths.contains(&art.rel_path) {
+            if !sess.requested_paths.contains(&art.rel_path) {
                 return Err(format!(
                     "Unrequested guest artifact '{}' rejected.",
                     art.rel_path
@@ -1525,6 +1595,7 @@ impl ExecutionGuestController {
                 return Err("Collected guest artifacts exceed 4 MiB ceiling.".into());
             }
         }
+        let owner_thread_id = sess.thread_id.clone();
         let sanitized: String = obs
             .stdout
             .chars()
@@ -1534,28 +1605,29 @@ impl ExecutionGuestController {
             self.push_frame_tag(tag);
         }
         self.destroy_active_session("completed");
-        let passed = obs.exit_code == 0 && !obs.timed_out && obs.signal.is_none();
-        Ok((owner_thread_id, passed, sanitized))
+        Ok((
+            owner_thread_id,
+            obs.exit_code == 0 && !obs.timed_out && obs.signal.is_none(),
+            sanitized,
+        ))
     }
 
     pub(crate) fn destroy_session_for_thread(&mut self, thread_id: &str, reason: &str) {
-        if self.active_thread_id.as_deref() == Some(thread_id) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.thread_id == thread_id)
+        {
             self.destroy_active_session(reason);
         }
     }
 
     pub(crate) fn destroy_active_session(&mut self, reason: &str) {
-        if self.active_session_id.take().is_some() {
+        if self.active.take().is_some() {
             if reason != "completed" {
                 self.push_frame_tag("cancel");
             }
             self.push_frame_tag("destroy (writable layer wiped)");
-            self.active_thread_id = None;
-            self.active_command = None;
-            self.active_candidate_digest = None;
-            self.active_operation_id = None;
-            self.active_requested_paths.clear();
-            self.reserved_ram_mib = 0;
             self.destroyed_sessions_count = self.destroyed_sessions_count.saturating_add(1);
         }
     }
