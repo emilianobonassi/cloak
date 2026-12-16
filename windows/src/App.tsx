@@ -20,7 +20,10 @@ import { ClipboardGuardToast } from "./components/ClipboardGuardToast";
 import { AlertBanner, CopyButton } from "./components/primitives";
 import { NetworkTrafficSigil } from "./components/NetworkTrafficSigil";
 import { chatBlockedReason, shortcutFor, type ShortcutRoute } from "./lib/shortcuts";
-import { OPERATIONAL_SPHERES, SETTINGS_SPHERE_META, resolveScreenRoute, sphereFullTitle, type CloakSphere, type CloudProviderTab, type LocalPage, type LocalWorkTab, type ReturnLink, type SettingsTab } from "./lib/navigation";
+import {
+  OPERATIONAL_SPHERES, SETTINGS_SPHERE_META, resolveScreenRoute, sphereFullTitle, type CloakSphere,
+  type CloudProviderTab, type LocalPage, type LocalWorkTab, type RegentsSlug, type ReturnLink, type SettingsTab,
+} from "./lib/navigation";
 
 const named = <M, K extends keyof M>(load: () => Promise<M>, key: K) => lazy(() => load().then((m) => ({ default: m[key] as ComponentType<any> })));
 const GeneralView = named(() => import("./views/GeneralView"), "GeneralView"), AppsFirewallView = named(() => import("./views/AppsFirewallView"), "AppsFirewallView");
@@ -35,7 +38,18 @@ const LocalWorkView = named(() => import("./views/LocalWorkView"), "LocalWorkVie
 type BrowserPreviewKind = null | "quickbar" | "tripwire" | "permission" | "commandwheel";
 type ActiveOverlay = null | { kind: "agents"; id?: string } | { kind: "preview"; preview: Exclude<BrowserPreviewKind, null> } | { kind: "tour" } | { kind: "bugReport" };
 type ThemePref = "system" | "light" | "dark";
-interface TabReqs { apps: { tab: AppsViewTab; seq: number } | null; local: { page: LocalPage; seq: number } | null; cloud: { tab: CloudProviderTab; seq: number } | null; localWork: { tab: LocalWorkTab; seq: number } | null; settings: { tab: SettingsTab; focus?: string; seq: number } | null; }
+interface TabReqs {
+  apps: { tab: AppsViewTab; seq: number } | null;
+  local: { page: LocalPage; seq: number } | null;
+  cloud: { tab: CloudProviderTab; seq: number } | null;
+  localWork: { tab: LocalWorkTab; seq: number } | null;
+  regents: { slug: RegentsSlug; seq: number } | null;
+  settings: {
+    tab: SettingsTab;
+    focus?: string;
+    seq: number;
+  } | null;
+}
 const THEME_KEY = "sh.regents.cloak.theme", NARROW_MQ = "(max-width: 767px)";
 const SPHERE_ICONS: Record<CloakSphere, typeof MessageSquare> = { chat: MessageSquare, local: Laptop, cloud: Cloud, apps: Cable, privateFunds: Lock, localWork: Briefcase, regents: Crown, settings: Settings };
 const PROFILE_BADGE: Record<SecurityProfile, readonly [string, string]> = { localOnly: ["bg-ok", "Local"], anonCloud: ["bg-warn", "Anon"], privateCloud: ["bg-info", "All"] };
@@ -90,7 +104,7 @@ function MainShell() {
   const preview: BrowserPreviewKind = activeOverlay?.kind === "preview" ? activeOverlay.preview : null;
   const tourOpen = activeOverlay?.kind === "tour", bugReportOpen = activeOverlay?.kind === "bugReport";
   const [trustProofsRequestSeq, setTrustProofsRequestSeq] = useState(0), [phonePairRequestSeq, setPhonePairRequestSeq] = useState(0), [chatRequest, setChatRequest] = useState<ChatOpenRequest | null>(null);
-  const [tabReqs, setTabReqs] = useState<TabReqs>({ apps: null, local: null, cloud: null, localWork: null, settings: null });
+  const [tabReqs, setTabReqs] = useState<TabReqs>({ apps: null, local: null, cloud: null, localWork: null, regents: null, settings: null });
   const [privateFundsRail, setPrivateFundsRail] = useState<"evm" | "zcash" | null>(() =>
     import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).get("rail") === "zcash" ? "zcash" : null
   );
@@ -111,16 +125,32 @@ function MainShell() {
   const mainRef = useRef<HTMLElement | null>(null), toastTimerRef = useRef<number | null>(null), toastRafRef = useRef<number | null>(null), cloakStarts = useRef<Promise<unknown>>(Promise.resolve());
   const tourOfferedRef = useRef(false), dedupeCompose = useDedupedEvent<string>(600), dedupeNewChat = useDedupedEvent<DoorRoute>(600);
 
-  const navigateTo = useCallback((next: CloakSphere, opts?: { returnTo?: ReturnLink | null; localPage?: LocalPage; cloudTab?: CloudProviderTab; appsTab?: AppsViewTab; localWorkTab?: LocalWorkTab; settingsTab?: SettingsTab; settingsFocus?: string; ensureChatDrawer?: boolean }) => {
+  const navigateTo = useCallback((
+    next: CloakSphere,
+    opts?: {
+      returnTo?: ReturnLink | null;
+      localPage?: LocalPage;
+      cloudTab?: CloudProviderTab;
+      appsTab?: AppsViewTab;
+      localWorkTab?: LocalWorkTab;
+      regentsSlug?: RegentsSlug;
+      settingsTab?: SettingsTab;
+      settingsFocus?: string;
+      ensureChatDrawer?: boolean;
+    },
+  ) => {
     const enteringChat = next === "chat" && sphereRef.current !== "chat";
     if ((enteringChat || (next === "chat" && opts?.ensureChatDrawer)) && !isNarrowViewport) setChatDrawerOpen(true);
     if (next === "regents") setVisitedRegents(true);
     if (next !== "privateFunds" || sphereRef.current === "privateFunds") setPrivateFundsRail(null);
-    setSphere(next); setReturnLink(opts?.returnTo ?? null);
-    if (opts && (opts.localPage || opts.cloudTab || opts.appsTab || opts.localWorkTab || opts.settingsTab || opts.settingsFocus)) {
+    setSphere(next);
+    setReturnLink(opts?.returnTo ?? null);
+    if (opts && (opts.localPage || opts.cloudTab || opts.appsTab || opts.localWorkTab
+      || opts.regentsSlug || opts.settingsTab || opts.settingsFocus)) {
       setTabReqs((p) => ({
         apps: opts.appsTab ? { tab: opts.appsTab, seq: (p.apps?.seq ?? 0) + 1 } : p.apps, local: opts.localPage ? { page: opts.localPage, seq: (p.local?.seq ?? 0) + 1 } : p.local,
         cloud: opts.cloudTab ? { tab: opts.cloudTab, seq: (p.cloud?.seq ?? 0) + 1 } : p.cloud, localWork: opts.localWorkTab ? { tab: opts.localWorkTab, seq: (p.localWork?.seq ?? 0) + 1 } : p.localWork,
+        regents: opts.regentsSlug ? { slug: opts.regentsSlug, seq: (p.regents?.seq ?? 0) + 1 } : p.regents,
         settings: opts.settingsTab || opts.settingsFocus ? { tab: opts.settingsTab ?? "preferences", focus: opts.settingsFocus, seq: (p.settings?.seq ?? 0) + 1 } : p.settings,
       }));
     }
@@ -176,7 +206,10 @@ function MainShell() {
     const dest = resolveScreenRoute(screen);
     if (!dest) return;
     if (dest.openTour) { setActiveOverlay({ kind: "tour" }); return; }
-    navigateTo(dest.sphere, { localPage: dest.localPage, cloudTab: dest.cloudTab, appsTab: dest.appsTab, localWorkTab: dest.localWorkTab, settingsTab: dest.settingsTab });
+    navigateTo(dest.sphere, {
+      localPage: dest.localPage, cloudTab: dest.cloudTab, appsTab: dest.appsTab,
+      localWorkTab: dest.localWorkTab, regentsSlug: dest.regentsSlug, settingsTab: dest.settingsTab,
+    });
     if (dest.checkUpdates) setCheckUpdates(true);
     if (dest.openTrustProofs) setTrustProofsRequestSeq((n) => n + 1);
   }, [navigateTo]);
@@ -265,13 +298,15 @@ function MainShell() {
 
   const handleBrowserWheelAction = (actionId: CommandWheelActionId) => dispatchCommandWheelAction(
     actionId,
-    { profile: state?.securityProfile ?? "privateCloud", appsPaused: state?.doorPaused ?? false },
+    { profile: state?.securityProfile ?? "privateCloud", appsPaused: state?.doorPaused ?? false,
+      offline: state?.offlineSessionEnforced ?? false },
     {
       openScreen: openResolvedScreen, openQuickBar: handleOpenQuickBar, openNewChat: openChat,
-      onCloudChatBlocked: () => announce("Cloud Chat is disabled in Local only"), setProfile: handleSelectProfile,
+      onCloudChatBlocked: () => announce(state?.offlineSessionEnforced
+        ? "Cloud Chat is disabled while Offline Session is active" : "Cloud Chat is disabled in Local only"),
+      setProfile: handleSelectProfile,
       togglePauseApps: (doorPaused) => handleUpdateSettings({ doorPaused }, doorPaused ? "Connected apps paused" : "Connected apps resumed"),
       scrubClipboard: () => cloakIpc.scrubClipboardSecrets().then((r) => announce(r.scrubbedCount > 0 ? `Scrubbed ${r.scrubbedCount} secret${r.scrubbedCount === 1 ? "" : "s"} from clipboard.` : "Clipboard clean — no secrets detected."), (err) => announce(String(err))),
-      testSecretBlock: () => cloakIpc.runSecretFirewallDemo().then(() => { navigateTo("apps", { appsTab: "activity" }); announce("Test secret blocked locally."); }, (err) => announce(String(err))),
     },
   );
 
@@ -381,8 +416,13 @@ function MainShell() {
                 openCompose(text, "local", returnTo, source);
               }} onStartTor={() => { void handleStartAgain("tor"); }} onAnnounce={announce} />}
             {visitedRegents && <Activity mode={inRegents ? "visible" : "hidden"}>
-              <RegentsView key={state.activeProjectId} state={state} torRunning={phase3Status?.torState === "running"} agentsOpen={agentsOpen} onOpenAgents={openAgents} onOpenModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "regents", label: "Regents" } })}
-                onOpenPhone={openPhonePairing} onAsk={(text) => openCompose(text, "local", { sphere: "regents", label: "Regents" })} onAnnounce={announce} />
+              <RegentsView
+                key={state.activeProjectId} state={state} torRunning={phase3Status?.torState === "running"}
+                agentsOpen={agentsOpen} requestedSlug={tabReqs.regents} onOpenAgents={openAgents}
+                onOpenModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "regents", label: "Regents" } })}
+                onOpenPhone={openPhonePairing} onAsk={(text) => openCompose(text, "local", { sphere: "regents", label: "Regents" })}
+                onAnnounce={announce}
+              />
             </Activity>}
             {sphere === "cloud" && <PrivateCloudView state={state} chats={history.chats} phase3Status={phase3Status} requestedTab={tabReqs.cloud} onStateUpdated={setState} onPhase3StatusUpdated={setPhase3Status} onCredentialsUpdated={setCredentialsStatus} onUpdateRule={handleUpdateRule} onSetVeniceAllTiers={(veniceAllTiers: boolean) => handleUpdateSettings({ veniceAllTiers })} onSetProofFreshness={(proofFreshness: AppSettingsPatch["proofFreshness"]) => handleUpdateSettings({ proofFreshness })} onSelectProfile={handleSelectProfile} onOpenGeneral={() => goSettings("cloud", "Cloud AI")} onOpenSecretsBroker={() => navigateTo("local", { localPage: "secretsBroker", returnTo: { sphere: "cloud", label: "Cloud AI" } })} onOpenPearlWorkspace={() => navigateTo("localWork", { localWorkTab: "pearl", returnTo: { sphere: "cloud", label: "Cloud AI" } })} onOpenChat={(chatId: string) => { history.select(chatId); navigateTo("chat"); }} onAnnounce={announce} />}
           </Suspense>
@@ -399,7 +439,20 @@ function MainShell() {
       <ClipboardGuardToast onAnnounce={announce} />
       <div role="status" aria-live="polite" className="fixed bottom-14 end-4 z-50 max-w-[min(420px,calc(100vw-2rem))] pointer-events-none">{statusMessage && <div className="pointer-events-auto select-text rounded-[8px] bg-cta text-cta-text shadow-[var(--shadow-float)] px-3 py-1.5 text-[12px] font-medium [overflow-wrap:anywhere]">{statusMessage}</div>}</div>
       {tourOpen && <Suspense fallback={null}><WelcomeTour state={state} tools={tools} localServers={localServers} boundless={Boolean(credentialsStatus?.senderSidecarAvailable)} onSelectProfile={handleSelectProfile} onOpenLocalChat={() => { setActiveOverlay(null); openChat("local"); }} onOpenNearChat={() => { setActiveOverlay(null); openChat("near"); }} onOpen={(dest: CloakSphere) => { setActiveOverlay(null); navigateTo(dest); }} onOpenPhonePairing={() => { setActiveOverlay(null); openPhonePairing(); }} onOpenQuickBar={() => { setActiveOverlay(null); void handleOpenQuickBar(); }} onClose={() => setActiveOverlay(null)} /></Suspense>}
-      {(preview === "quickbar" || preview === "commandwheel") && <div className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${preview === "quickbar" ? "bg-black/35" : "bg-black/20"}`} onMouseDown={(e) => { if (e.target === e.currentTarget) setActiveOverlay(null); }}><div className={preview === "quickbar" ? "h-[420px] w-[640px] max-w-full" : "h-[464px] w-[464px] max-w-full"}><Suspense fallback={null}>{preview === "quickbar" ? <QuickBarWindow onCloseBrowserPreview={() => setActiveOverlay(null)} /> : <CommandWheelWindow onCloseBrowserPreview={() => setActiveOverlay(null)} onBrowserAction={handleBrowserWheelAction} />}</Suspense></div></div>}
+      {(preview === "quickbar" || preview === "commandwheel") && (
+        <div
+          className={`fixed inset-0 z-50 flex items-center justify-center p-4 ${preview === "quickbar" ? "bg-black/35" : "bg-black/20"}`}
+          onMouseDown={(e) => { if (e.target === e.currentTarget) setActiveOverlay(null); }}
+        >
+          <div className={preview === "quickbar" ? "h-[420px] w-[640px] max-w-full" : "h-[504px] w-[504px] max-w-full"}>
+            <Suspense fallback={null}>
+              {preview === "quickbar"
+                ? <QuickBarWindow onCloseBrowserPreview={() => setActiveOverlay(null)} />
+                : <CommandWheelWindow onCloseBrowserPreview={() => setActiveOverlay(null)} onBrowserAction={handleBrowserWheelAction} />}
+            </Suspense>
+          </div>
+        </div>
+      )}
       {(preview === "tripwire" || preview === "permission") && <div className="fixed end-4 bottom-4 z-50 w-[440px] max-w-[calc(100vw-2rem)] max-h-[calc(100vh-2rem)]"><Suspense fallback={null}>{preview === "tripwire" ? <TripwireHudWindow onResolvedBrowserPreview={handleTripwireResolved} /> : <PermissionPromptHudWindow onResolvedBrowserPreview={handlePermissionResolved} />}</Suspense></div>}
       <button type="button" onClick={() => setActiveOverlay({ kind: "bugReport" })} aria-label="Feedback & Bug Report" title="Feedback & Bug Report" className="cloak-icon-btn fixed end-4 bottom-4 z-40 inline-flex h-8 w-8 items-center justify-center rounded-full border border-strong bg-card/95 text-sec shadow-[var(--shadow-float)] backdrop-blur hover:border-ink/30 hover:text-ink cursor-pointer"><Bug aria-hidden="true" className="h-4 w-4" /></button>
       {bugReportOpen && <Suspense fallback={null}><FeedbackBugReportModal open={bugReportOpen} version="0.11.0" currentScreenLabel={sphereFullTitle(sphere)} onClose={() => setActiveOverlay(null)} onAnnounce={announce} /></Suspense>}

@@ -4,12 +4,12 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import type * as T from "../types/cloak";
 import type { ChatLink, ChatMessage, SavedChats } from "./chatHistory";
 import type { CloudRoute } from "./models";
-import type { ScreenRouteId } from "./navigation";
+import type { RegentsSlug, ScreenRouteId } from "./navigation";
 import { isTauriRuntime, onEvent, onSignal, r0, r1, r2, bind0With, bind1With, rpc } from "./rpc";
 
 export { isTauriRuntime };
 export { formatCount as plural } from "./format";
-export type TrayScreen = ScreenRouteId;
+export type TrayScreen = ScreenRouteId | `regents:${RegentsSlug}`;
 const RECORDING_EXT = ["m4a", "mp3", "wav", "flac", "aac", "ogg", "opus", "mp4", "mov", "m4v"];
 export const isRecording = (path: string) => RECORDING_EXT.includes(path.split(".").pop()?.toLowerCase() ?? "");
 const firstPicked = (v: string | string[] | null) => (typeof v === "string" ? v : Array.isArray(v) ? (v[0] ?? null) : null);

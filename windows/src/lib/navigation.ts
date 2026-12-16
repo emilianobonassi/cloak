@@ -12,12 +12,33 @@ export type CloudProviderTab =
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
   | "malibu" | "chutes" | "orbio" | "opengradient" | "zkapi";
 export type SettingsTab = "preferences" | "status" | "advanced" | "feedback";
+export const REGENTS_SLUGS = [
+  "gallery",
+  "today",
+  "keyfleet",
+  "patchbay",
+  "siwa",
+  "autolaunch",
+  "techtree",
+  "chainagent",
+  "defend",
+  "protocol",
+  "mobile",
+] as const;
+export type RegentsSlug = (typeof REGENTS_SLUGS)[number];
 export interface ReturnLink { sphere: CloakSphere; localPage?: LocalPage; localWorkTab?: LocalWorkTab; cloudTab?: CloudProviderTab; label: string; }
 export interface SphereMeta { id: CloakSphere; railLabel: string; fullTitle: string; shortcutHint: string; }
 export interface ScreenDestination {
-  sphere: CloakSphere; localPage?: LocalPage; cloudTab?: CloudProviderTab;
-  appsTab?: "apps" | "agentHome" | "activity" | "permissions"; localWorkTab?: LocalWorkTab; settingsTab?: SettingsTab;
-  openTrustProofs?: boolean; openTour?: boolean; checkUpdates?: boolean;
+  sphere: CloakSphere;
+  localPage?: LocalPage;
+  cloudTab?: CloudProviderTab;
+  appsTab?: "apps" | "agentHome" | "activity" | "permissions";
+  localWorkTab?: LocalWorkTab;
+  regentsSlug?: RegentsSlug;
+  settingsTab?: SettingsTab;
+  openTrustProofs?: boolean;
+  openTour?: boolean;
+  checkUpdates?: boolean;
 }
 
 export const OPERATIONAL_SPHERES: readonly SphereMeta[] = (
@@ -143,14 +164,21 @@ const SCREEN_ROUTES = {
   taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" },
   yukon: { sphere: "localWork", localWorkTab: "yukon" },
   pearl: { sphere: "localWork", localWorkTab: "pearl" },
-  regents: { sphere: "regents" },
+  regents: { sphere: "regents", regentsSlug: "gallery" },
   general: PREFS, settings: PREFS, updates: { sphere: "settings", settingsTab: "preferences", checkUpdates: true },
   status: { sphere: "settings", settingsTab: "status" }, "trust-proofs": { sphere: "settings", settingsTab: "status", openTrustProofs: true },
   advanced: { sphere: "settings", settingsTab: "advanced" }, feedback: { sphere: "settings", settingsTab: "feedback" },
 } as const satisfies Record<string, ScreenDestination>;
 export type ScreenRouteId = keyof typeof SCREEN_ROUTES;
 export const SCREEN_ROUTE_IDS = Object.keys(SCREEN_ROUTES) as ScreenRouteId[];
-export const resolveScreenRoute = (screen: string): ScreenDestination | null => (Object.hasOwn(SCREEN_ROUTES, screen) ? { ...SCREEN_ROUTES[screen as ScreenRouteId] } : null);
+export function resolveScreenRoute(screen: string): ScreenDestination | null {
+  if (Object.hasOwn(SCREEN_ROUTES, screen)) return { ...SCREEN_ROUTES[screen as ScreenRouteId] };
+  if (screen.startsWith("regents:")) {
+    const slug = screen.slice("regents:".length);
+    if ((REGENTS_SLUGS as readonly string[]).includes(slug)) return { sphere: "regents", regentsSlug: slug as RegentsSlug };
+  }
+  return null;
+}
 
 export function moveRovingFocus(
   event: ReactKeyboardEvent,

@@ -4993,7 +4993,11 @@ tauri_async_cmd!(open_chat_with_draft(app: AppHandle, text: String) -> Result<()
 tauri_async_cmd!(open_main_window(app: AppHandle, screen: String) -> Result<(), AppError> => match screen.as_str() {
     "chat" | "local" | "local-models" | "library" | "websites" | "voice" | "inbox" | "profile" | "projects" | "offline"
     | "cloud" | "zkapi" | "apps" | "agentHome" | "activity" | "permissions" | "secrets-broker" | "memory"
-    | "privateFunds" | "shieldedWallet" | "local-work" | "darkbloom" | "taskmarket" | "yukon" | "arkhai" | "antseed" | "malibu" | "regents"
+    | "privateFunds" | "shieldedWallet" | "local-work" | "darkbloom" | "taskmarket" | "yukon"
+    | "arkhai" | "antseed" | "malibu" | "pearl" | "regents" | "regents:gallery" | "regents:today"
+    | "regents:keyfleet" | "regents:patchbay" | "regents:siwa" | "regents:autolaunch"
+    | "regents:techtree" | "regents:chainagent" | "regents:defend" | "regents:protocol"
+    | "regents:mobile"
     | "general" | "settings" | "status" | "advanced" | "feedback" | "trust-proofs" | "tour" | "updates" => { open_screen(&app, &screen); Ok(()) }
     other => Err(AppError::InvalidInput(format!("No screen named {other}."))),
 });
@@ -5269,7 +5273,7 @@ fn ensure_utility_window(app: &AppHandle, label: &str) -> Option<(WebviewWindow,
         "traypanel" => ("Cloak", (360.0, 560.0), false, false, false),
         "tripwire" => ("Cloak Private Data Mask", (440.0, 170.0), false, true, false),
         "permission" => ("Cloak Permission Request", (440.0, 290.0), false, true, false),
-        "commandwheel" => ("Cloak Command Wheel", (464.0, 464.0), true, false, true),
+        "commandwheel" => ("Cloak Command Wheel", (504.0, 504.0), true, false, true),
         _ => return None,
     };
     cancel_window_hibernation(app, label);

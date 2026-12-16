@@ -94,7 +94,11 @@ test("resolveScreenRoute maps both canonical and legacy tray/IPC routes", () => 
   assert.deepEqual(resolveScreenRoute("arkhai"), { sphere: "localWork", localWorkTab: "arkhai" });
   assert.deepEqual(resolveScreenRoute("yukon"), { sphere: "localWork", localWorkTab: "yukon" });
   assert.deepEqual(resolveScreenRoute("malibu"), { sphere: "cloud", cloudTab: "malibu" });
-  assert.deepEqual(resolveScreenRoute("regents"), { sphere: "regents" });
+  assert.deepEqual(resolveScreenRoute("regents"), { sphere: "regents", regentsSlug: "gallery" });
+  assert.deepEqual(resolveScreenRoute("regents:gallery"), { sphere: "regents", regentsSlug: "gallery" });
+  assert.deepEqual(resolveScreenRoute("regents:today"), { sphere: "regents", regentsSlug: "today" });
+  assert.deepEqual(resolveScreenRoute("regents:keyfleet"), { sphere: "regents", regentsSlug: "keyfleet" });
+  assert.equal(resolveScreenRoute("regents:not-a-real-slug"), null);
   assert.deepEqual(resolveScreenRoute("unknown-xyz"), null);
 });
 
