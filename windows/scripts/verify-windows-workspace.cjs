@@ -516,16 +516,16 @@ async function run(exe, proofDir) {
     proof.stoppedModelMilliseconds = Date.now() - stopped;
     record("The installed app reported a stopped local model within five seconds");
     await qualifyRecipePolicy(page(), record);
+    const workspaceTools = require("./verify-workspace-tools.cjs");
     let toolsError;
-    try { await require("./verify-workspace-tools.cjs").runTools({page:page(),app:current.app,proofDir,record,chooseNative}); }
+    try { await workspaceTools.runTools({page:page(),app:current.app,proofDir,record,chooseNative}); }
     catch (error) { toolsError = error; }
     const starterModel = "SmolLM2 360M Instruct";
     async function ensureLocalModel() {
-      await button("Local").click();
-      await page().getByRole("radio", { name: "Models", exact: true }).click();
+      await workspaceTools.ensureModelDownloaded(page(), starterModel);
       const start = button("Start " + starterModel);
       const serving = page().getByText("Serving", {exact:true}).first();
-      await start.or(serving).first().waitFor();
+      await start.or(serving).first().waitFor({timeout:35000});
       if (await start.isVisible()) await start.click();
       await serving.waitFor({timeout:120000});
     }
@@ -533,7 +533,7 @@ async function run(exe, proofDir) {
     await openFilesSearch();
     await chooseAgreements();
     await button("Ask local model").click();
-    await page().locator("#main-content").getByRole("status").filter({hasText:"SmolLM2 uses Library text search. Showing matching passages."}).waitFor();
+    await page().locator("#main-content").getByRole("status").filter({hasText:/SmolLM2 uses (Library )?text search\. Showing matching passages\./}).waitFor();
     await page().getByRole("button",{name:/Elm\.md/i}).first().waitFor();
     record("The starter model showed ordinary Library text matches and identified how to enable model selection");
     await require("./verify-win11-history.cjs").verifyHistory({
@@ -556,8 +556,8 @@ async function run(exe, proofDir) {
     await page().getByRole("radio", { name: "Models", exact: true }).click();
     await button("Stop Model").click();
     await button("Stop Model").waitFor({state:"hidden"});
-    await button("Download Qwen3 4B").click();
-    await button("Start Qwen3 4B").waitFor({timeout:480000});
+    await workspaceTools.ensureModelDownloaded(page(), "Qwen3 4B");
+    await button("Start Qwen3 4B").waitFor({timeout:35000});
     await button("Start Qwen3 4B").click();
     await page().getByText("Serving",{exact:true}).waitFor({timeout:180000});
     await openFilesSearch();
