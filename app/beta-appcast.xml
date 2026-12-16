@@ -3,6 +3,28 @@
     <channel>
         <title>Cloak</title>
         <item>
+            <title>0.11.3</title>
+            <pubDate>Tue, 15 Dec 2026 19:51:44 -0500</pubDate>
+            <link>https://regents.sh/cloak</link>
+            <sparkle:fullReleaseNotesLink>https://github.com/regents-ai/cloak/releases</sparkle:fullReleaseNotesLink>
+            <sparkle:channel>beta</sparkle:channel>
+            <sparkle:version>1474</sparkle:version>
+            <sparkle:shortVersionString>0.11.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="plain-text"><![CDATA[Cloak 0.11.3 for Mac
+
+- 1-click Paranoid Mode (Tor, cover & rewriter), Aztec Private preview (zk.money), and live hegota-devnet-0 + EIP-8182.
+- Adds Nemotron-3.5-Decision-8B, 4-category Local Models tabs, OpenFace 10x Hub, Local PQC Audit, and Antseed Colony.
+- Upgrades virtualized IMD scrolling, Arkhai SCM, Darkbloom, Bio/Molecule/marimo, and Tacit/STARFISH reliability & UX.
+]]></description>
+            <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.3-1474/Regents-Cloak-0.11.3-1474.dmg" length="100089821" type="application/octet-stream" sparkle:edSignature="S0kQpo6iJfvtt9FSZS1JUtnMzc1fQu0kieR5J9p8Swy3eJ8Zo9/mAVqGp4KG7ptRhgvBvCjaMKYbzi0/RkeMBg=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.3-1474/Cloak1474-1414.delta" sparkle:deltaFrom="1414" length="19678894" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="r5SbwRrab5wK8yjbGtfOOHFckgmF0E2psNMAJGCFeUHO3TZWs+EXgX1ERhAC2jsBIo1cPWJtdPd8n5ycUUS0Dg=="/>
+                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.3-1474/Cloak1474-1398.delta" sparkle:deltaFrom="1398" length="22623977" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="PvrXoUoyRv3J9ToUJFpvG38OgsIxbSWoT3vrEbmuZ1GZF63opSQH6NgnZbiKlCsOfWsrY0Ej/Su9IsmIdkwcAA=="/>
+                <enclosure url="https://github.com/regents-ai/cloak/releases/download/0.11.3-1474/Cloak1474-1277.delta" sparkle:deltaFrom="1277" length="29517335" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="860528" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="86djXx10TQJSIDmUw21vkrE1gk0mXyObn/s3tiJrqWhXEfaN+6xM3PSphcEl4Z8EXwG8kQZyEI5IwFYZ9xNdCA=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>0.11.2</title>
             <pubDate>Tue, 15 Dec 2026 14:43:04 -0500</pubDate>
             <link>https://regents.sh/cloak</link>
