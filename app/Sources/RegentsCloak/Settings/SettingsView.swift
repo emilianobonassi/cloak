@@ -433,14 +433,14 @@ struct SettingsSubTabBar<Tab: Hashable & Identifiable>: View {
                 ViewThatFits(in: .horizontal) {
                     tabStrip(horizontalPadding: 10)
                     tabStrip(horizontalPadding: 6)
-                    ScrollView(.horizontal, showsIndicators: false) { tabStrip(horizontalPadding: 8).padding(.trailing, 18) }
-                        .mask(
-                            HStack(spacing: 0) {
-                                Rectangle().fill(.black)
-                                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                                    .frame(width: 18)
-                            }
-                        )
+                    Picker("Section", selection: $selection) {
+                        ForEach(tabs) { tab in
+                            Text(title(tab)).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .controlSize(.small)
                 }.frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 if showsTrafficSigil { RegentsAgentsButton(prominent: emphasizePairing); NetworkTrafficSigil() }
             }.padding(.horizontal, 16).padding(.vertical, 8).frame(minWidth: 0, maxWidth: .infinity).background(.bar)

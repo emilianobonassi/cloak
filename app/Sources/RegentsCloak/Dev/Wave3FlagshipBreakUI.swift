@@ -229,7 +229,16 @@ private final class Wave3SnapshotAuditor {
     }
 
     private func collectVisibleText(in view: NSView, into out: inout [String]) {
-        guard !view.isHidden else { return }
+        var visited: Set<ObjectIdentifier> = []
+        collectVisibleText(in: view, visited: &visited, into: &out)
+    }
+
+    private func collectVisibleText(
+        in view: NSView,
+        visited: inout Set<ObjectIdentifier>,
+        into out: inout [String]
+    ) {
+        guard !view.isHidden, out.count < 2_000 else { return }
         if let tf = view as? NSTextField, !tf.stringValue.isEmpty {
             out.append(tf.stringValue)
         } else if let tv = view as? NSTextView, !tv.string.isEmpty {
@@ -237,17 +246,34 @@ private final class Wave3SnapshotAuditor {
         } else if let btn = view as? NSButton, !btn.title.isEmpty {
             out.append(btn.title)
         }
-        if let label = view.accessibilityLabel(), !label.isEmpty {
+        collectAccessibilityText(from: view, visited: &visited, into: &out, depth: 0)
+        for sub in view.subviews {
+            collectVisibleText(in: sub, visited: &visited, into: &out)
+        }
+    }
+
+    private func collectAccessibilityText(
+        from element: AnyObject,
+        visited: inout Set<ObjectIdentifier>,
+        into out: inout [String],
+        depth: Int
+    ) {
+        guard depth < 14, out.count < 2_000 else { return }
+        guard visited.insert(ObjectIdentifier(element)).inserted else { return }
+        guard let ax = element as? NSAccessibilityProtocol else { return }
+        if let label = ax.accessibilityLabel(), !label.isEmpty {
             out.append(label)
         }
-        if let title = view.accessibilityTitle(), !title.isEmpty {
+        if let title = ax.accessibilityTitle(), !title.isEmpty {
             out.append(title)
         }
-        if let value = view.accessibilityValue() as? String, !value.isEmpty {
+        if let value = ax.accessibilityValue() as? String, !value.isEmpty {
             out.append(value)
         }
-        for sub in view.subviews {
-            collectVisibleText(in: sub, into: &out)
+        if let children = ax.accessibilityChildren() {
+            for child in children {
+                collectAccessibilityText(from: child as AnyObject, visited: &visited, into: &out, depth: depth + 1)
+            }
         }
     }
 

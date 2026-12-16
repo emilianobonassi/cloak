@@ -117,17 +117,15 @@ struct WalletAllowanceView: View {
             subtitle: "Clear-signed revokes, Safe v1.4.1 execution, and local DeFi over Tor.",
             symbol: "hand.raised.shield.fill",
             width: 640,
-            minWidth: 380,
+            minWidth: 300,
             height: 600,
             onDismissRequest: { dismiss() }
         ) {
-            Picker("Section", selection: $tab) {
+            AdaptiveSegmentedPicker(title: "Section", selection: $tab) {
                 ForEach(ToolTab.allCases) { item in
                     Text(item.rawValue).tag(item)
                 }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .frame(maxWidth: 280)
         } content: {
             Form {
@@ -168,7 +166,9 @@ struct WalletAllowanceView: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
-            Spacer()
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 8)
             Button("Done") { dismiss() }
                 .keyboardShortcut(.defaultAction)
                 .fixedSize()
@@ -223,12 +223,12 @@ struct WalletAllowanceView: View {
     @ViewBuilder
     private var allowancesSections: some View {
         Section {
-            HStack {
+            ResponsiveActionRow(alignment: .center, minWidth: 160, idealWidth: 200, hSpacing: 10, vSpacing: 6) {
                 Text("Check active ERC-20 spending approvals over Tor and broadcast exact zero-allowance revokes.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Spacer()
+            } actions: {
                 Button(scanning ? "Scanning…" : "Scan Allowances") {
                     Task { await scanAllowances() }
                 }
@@ -286,11 +286,11 @@ struct WalletAllowanceView: View {
         Section("Gnosis Safe v1.4.1 Vault") {
             TextField("Safe address (0x…)", text: $safeAddress)
                 .font(.callout.monospaced())
-            HStack {
+            ResponsiveActionRow(alignment: .center, minWidth: 160, idealWidth: 200, hSpacing: 10, vSpacing: 6) {
                 Toggle("Route DeFi plans through this Safe (atomic MultiSendCallOnly)", isOn: $safeUseMode)
                     .toggleStyle(.checkbox)
                     .disabled(safeAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Spacer()
+            } actions: {
                 Button(busyActionId == "safe-state" ? "Loading…" : "Inspect Safe") {
                     Task { await loadSafeState() }
                 }
@@ -332,12 +332,11 @@ struct WalletAllowanceView: View {
     @ViewBuilder
     private var defiSections: some View {
         Section("Local DeFi Module") {
-            Picker("Module", selection: $defiKind) {
+            AdaptiveSegmentedPicker(title: "Module", selection: $defiKind, labelsHidden: false) {
                 ForEach(DefiKind.allCases) { kind in
                     Text(kind.rawValue).tag(kind)
                 }
             }
-            .pickerStyle(.segmented)
 
             switch defiKind {
             case .morpho:
@@ -395,14 +394,14 @@ struct WalletAllowanceView: View {
                 InlineNoticeBanner(blocked, title: "Module unavailable on current setup", tone: .attention)
             }
 
-            HStack {
+            AdaptiveSplitRow(alignment: .center, verticalSpacing: 6, minSpacer: 8) {
                 Button(busyActionId == "defi-read" ? "Checking…" : "Check Live State") {
                     Task { await readDefiState() }
                 }
                 .controlSize(.small)
                 .disabled(!canRunNetworkChecks || busyActionId != nil)
                 .fixedSize()
-                Spacer()
+            } trailing: {
                 Button(busyActionId == "defi-build" ? "Building…" : "Review Clear-Sign Plan…") {
                     Task { await buildDefiPlan() }
                 }

@@ -680,31 +680,29 @@ struct ModelSwarmHubView: View {
                 }
                 VStack(alignment: .leading, spacing: 6) { sourceControls; syncControls }
             }
-            // 4-Tab Hub Switcher (scrolls gracefully on narrow widths / 200% text)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach(HubTab.allCases) { tab in
-                        let active = selectedTab == tab
-                        let badge = tabBadge(for: tab)
-                        Button { selectedTab = tab } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: tab.symbol).font(.caption)
-                                Text(tab.rawValue).font(.caption.weight(active ? .semibold : .medium)).fixedSize()
-                                if badge > 0 {
-                                    Text(badge.formatted()).font(.caption2.weight(.bold).monospacedDigit())
-                                        .padding(.horizontal, 5).padding(.vertical, 1)
-                                        .background(active ? Color.accentColor : Color.primary.opacity(0.12), in: Capsule())
-                                        .foregroundStyle(active ? .white : .primary)
-                                }
+            // 4-Tab Hub Switcher (wraps cleanly on narrow widths / 200% text)
+            TMFlowLayout(spacing: 6, lineSpacing: 6) {
+                ForEach(HubTab.allCases) { tab in
+                    let active = selectedTab == tab
+                    let badge = tabBadge(for: tab)
+                    Button { selectedTab = tab } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: tab.symbol).font(.caption)
+                            Text(tab.rawValue).font(.caption.weight(active ? .semibold : .medium)).fixedSize()
+                            if badge > 0 {
+                                Text(badge.formatted()).font(.caption2.weight(.bold).monospacedDigit())
+                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                    .background(active ? Color.accentColor : Color.primary.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(active ? .white : .primary)
                             }
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .background(active ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04), in: Capsule())
-                            .overlay(Capsule().strokeBorder(active ? Color.accentColor.opacity(0.4) : .clear, lineWidth: 0.75))
-                            .foregroundStyle(active ? Color.accentColor : .primary)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(active ? .isSelected : [])
+                        .padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(active ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.04), in: Capsule())
+                        .overlay(Capsule().strokeBorder(active ? Color.accentColor.opacity(0.4) : .clear, lineWidth: 0.75))
+                        .foregroundStyle(active ? Color.accentColor : .primary)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(active ? .isSelected : [])
                 }
             }
         }
@@ -722,7 +720,7 @@ struct ModelSwarmHubView: View {
 
     private var headerTitleBlock: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
+            TMFlowLayout(spacing: 8, lineSpacing: 4) {
                 Text("OpenFace Model Hub").font(.title3.weight(.semibold))
                 StatusPill(posture.p2pAllowed ? "Swarm Ready" : (offlineSnapshotOnly ? "Offline Catalog" : settings.securityProfile.title), posture.p2pAllowed ? .ready : .working)
                 if posture.effectiveControlPlaneTor {
@@ -735,14 +733,15 @@ struct ModelSwarmHubView: View {
     }
 
     private var headerStatsStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                statChip("Catalog", activeSnapshotInfo.map { $0.verifiedEntries.formatted() } ?? (activeBrowse?.stats.map { $0.verified_repos.formatted() } ?? "—"))
-                statChip("Bundles", sortedInstalls.count.formatted())
-                statChip("Mac RAM", "\(MacHardwareProfile.current.memoryGiB) GB")
-                if let free = freeDiskBytes {
-                    statChip("Free Disk", ByteCountFormatter.string(fromByteCount: Int64(free), countStyle: .file))
-                }
+        let catalogCount = activeSnapshotInfo.map { $0.verifiedEntries.formatted() }
+            ?? activeBrowse?.stats.map { $0.verified_repos.formatted() }
+            ?? "—"
+        return TMFlowLayout(spacing: 8, lineSpacing: 6) {
+            statChip("Catalog", catalogCount)
+            statChip("Bundles", sortedInstalls.count.formatted())
+            statChip("Mac RAM", "\(MacHardwareProfile.current.memoryGiB) GB")
+            if let free = freeDiskBytes {
+                statChip("Free Disk", ByteCountFormatter.string(fromByteCount: Int64(free), countStyle: .file))
             }
         }
     }
@@ -758,24 +757,25 @@ struct ModelSwarmHubView: View {
     }
 
     private var sourceControls: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                sourcePill("Local Snapshot", active: offlineSnapshotOnly) {
-                    offlineSnapshotOnly = true
-                    if isLiveFixtureMode { runBrowse(append: false) }
-                }
-                sourcePill("openface.co", active: !offlineSnapshotOnly && !mirrorIsOnion) {
-                    offlineSnapshotOnly = false; mirrorURL = "https://openface.co"
-                    if settings.securityProfile != .anonCloud { useTorControlPlane = false }
-                }
-                sourcePill("Tor .onion", active: !offlineSnapshotOnly && mirrorIsOnion) {
-                    offlineSnapshotOnly = false
-                    mirrorURL = Self.openFaceOnionURL
-                    useTorControlPlane = true
-                }
-                Toggle("Via Tor", isOn: $useTorControlPlane).toggleStyle(.checkbox).controlSize(.small)
-                    .disabled(offlineSnapshotOnly)
+        TMFlowLayout(spacing: 6, lineSpacing: 6) {
+            sourcePill("Local Snapshot", active: offlineSnapshotOnly) {
+                offlineSnapshotOnly = true
+                if isLiveFixtureMode { runBrowse(append: false) }
             }
+            sourcePill("openface.co", active: !offlineSnapshotOnly && !mirrorIsOnion) {
+                offlineSnapshotOnly = false
+                mirrorURL = "https://openface.co"
+                if settings.securityProfile != .anonCloud { useTorControlPlane = false }
+            }
+            sourcePill("Tor .onion", active: !offlineSnapshotOnly && mirrorIsOnion) {
+                offlineSnapshotOnly = false
+                mirrorURL = Self.openFaceOnionURL
+                useTorControlPlane = true
+            }
+            Toggle("Via Tor", isOn: $useTorControlPlane)
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .disabled(offlineSnapshotOnly)
         }
     }
 
@@ -789,7 +789,7 @@ struct ModelSwarmHubView: View {
     }
 
     private var syncControls: some View {
-        HStack(spacing: 8) {
+        TMFlowLayout(spacing: 8, lineSpacing: 4) {
             if let snap = activeSnapshotInfo {
                 Text("Snapshot: \(snap.verifiedEntries.formatted()) verified\(snap.viaTor ? " · Tor" : "")")
                     .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
@@ -821,22 +821,20 @@ struct ModelSwarmHubView: View {
                 }
 
                 // Task Category Chips
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(Self.categories, id: \.id) { cat in
-                            let on = categoryFilter == cat.id
-                            Button(cat.label) {
-                                categoryFilter = cat.id
-                                if isLiveFixtureMode && (activeSnapshotInfo != nil || !offlineSnapshotOnly) && posture.canBrowseCatalog {
-                                    runBrowse(append: false)
-                                }
+                TMFlowLayout(spacing: 6, lineSpacing: 6) {
+                    ForEach(Self.categories, id: \.id) { cat in
+                        let on = categoryFilter == cat.id
+                        Button(cat.label) {
+                            categoryFilter = cat.id
+                            if isLiveFixtureMode && (activeSnapshotInfo != nil || !offlineSnapshotOnly) && posture.canBrowseCatalog {
+                                runBrowse(append: false)
                             }
-                            .font(.caption.weight(on ? .semibold : .regular))
-                            .padding(.horizontal, 9).padding(.vertical, 3.5)
-                            .background(on ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05), in: Capsule())
-                            .foregroundStyle(on ? Color.accentColor : .secondary)
-                            .buttonStyle(.plain)
                         }
+                        .font(.caption.weight(on ? .semibold : .regular))
+                        .padding(.horizontal, 9).padding(.vertical, 3.5)
+                        .background(on ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05), in: Capsule())
+                        .foregroundStyle(on ? Color.accentColor : .secondary)
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -856,9 +854,9 @@ struct ModelSwarmHubView: View {
             .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 10))
 
             if let blocked = posture.catalogBlockedReason {
-                HStack(spacing: 8) {
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 6, trailingWrap: .flow) {
                     Text(blocked).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 6)
+                } trailing: {
                     if posture.canOfferLocalSnapshotSwitch {
                         Button("Use Local Snapshot") { offlineSnapshotOnly = true; runBrowse(append: false) }.controlSize(.small)
                     }
@@ -884,11 +882,12 @@ struct ModelSwarmHubView: View {
                          ? "Sync OpenFace's gzipped catalog snapshot once to search thousands of Ed25519-verified models locally in under 2 milliseconds with zero search queries sent over the network."
                          : "Your verified SQLite catalog is ready. Click Search Local or pick a category above.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 8) {
+                    TMFlowLayout(spacing: 8, lineSpacing: 6) {
                         Button(snapshotSyncing ? "Syncing…" : "Sync Local Verified Catalog") { syncSnapshot(forceRefresh: true, offlineOnly: false) }
                             .buttonStyle(.borderedProminent).disabled(snapshotSyncing || !posture.canQueryControlPlane)
                         Button("Browse openface.co Live") {
-                            offlineSnapshotOnly = false; mirrorURL = "https://openface.co"
+                            offlineSnapshotOnly = false
+                            mirrorURL = "https://openface.co"
                             if settings.securityProfile != .anonCloud { useTorControlPlane = false }
                             runBrowse(append: false)
                         }.disabled(!posture.canQueryControlPlane)
@@ -933,7 +932,7 @@ struct ModelSwarmHubView: View {
     }
 
     private var discoverSortAndSubmit: some View {
-        HStack(spacing: 8) {
+        TMFlowLayout(spacing: 8, lineSpacing: 6) {
             Picker("Sort", selection: $sortBy) {
                 ForEach(Self.sortModes, id: \.id) { Text($0.label).tag($0.id) }
             }.labelsHidden().frame(width: 132)
@@ -983,22 +982,21 @@ struct ModelSwarmHubView: View {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: item.repoId).font(.callout.weight(.semibold)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            if item.isOfficialOrg == true { StatusPill("Official", .ready) }
-                            if let sq = item.typosquatOf?.trimmingCharacters(in: .whitespacesAndNewlines), !sq.isEmpty {
-                                StatusPill("Looks like \(sq)", .attention)
-                            }
-                            if item.locallyVerifiedWitnesses > 0 {
-                                StatusPill("Verified (\(item.locallyVerifiedWitnesses.formatted()))", .ready)
-                            }
-                            if let cat = item.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty {
-                                Text(cat.capitalized).font(.caption2).foregroundStyle(.secondary)
-                                    .padding(.horizontal, 5).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule())
-                            }
+                    TMFlowLayout(spacing: 5, lineSpacing: 4) {
+                        if item.isOfficialOrg == true { StatusPill("Official", .ready) }
+                        if let sq = item.typosquatOf?.trimmingCharacters(in: .whitespacesAndNewlines), !sq.isEmpty {
+                            StatusPill("Looks like \(sq)", .attention)
+                        }
+                        if item.locallyVerifiedWitnesses > 0 {
+                            StatusPill("Verified (\(item.locallyVerifiedWitnesses.formatted()))", .ready)
+                        }
+                        if let cat = item.category?.trimmingCharacters(in: .whitespacesAndNewlines), !cat.isEmpty {
+                            Text(cat.capitalized).font(.caption2).foregroundStyle(.secondary)
+                                .padding(.horizontal, 5).padding(.vertical, 1).background(Color.primary.opacity(0.06), in: Capsule())
                         }
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(ByteCountFormatter.string(fromByteCount: Int64(targetBytes), countStyle: .file))
@@ -1048,7 +1046,7 @@ struct ModelSwarmHubView: View {
                     .font(.caption2).foregroundStyle(.orange)
             }
 
-            HStack(spacing: 8) {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 4) {
                 Button("Model Card & Files") {
                     previewState.reset()
                     detailItem = item
@@ -1056,7 +1054,7 @@ struct ModelSwarmHubView: View {
                         loadVerifiedPreview(item: item, file: readme)
                     }
                 }.controlSize(.small)
-                Spacer(minLength: 4)
+            } trailing: {
                 if let sel = item.selection, item.issue == nil {
                     Button(active ? "Downloading…" : "Download") {
                         let patterns = SwarmClientLogic.includePatterns(forSelectedOptionID: chosenQuant, in: quants)
