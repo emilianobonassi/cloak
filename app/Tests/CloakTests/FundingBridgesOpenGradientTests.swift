@@ -463,7 +463,9 @@ struct FundingBridgesOpenGradientTests {
 
         let bridgeSheet = try readSource("Sources/RegentsCloak/CrossRailBridgeSheet.swift")
         #expect(bridgeSheet.contains(".onChange(of: settings.effectiveSecurityProfile)"))
-        #expect(bridgeSheet.contains("validateBridgeSubmission(params: params, quote: quote)"))
+        #expect(bridgeSheet.components(separatedBy: "validateExecutionPosture(quote: quote, params: params)").count >= 3)
+        #expect(bridgeSheet.contains("bypassGrace: true"))
+        #expect(bridgeSheet.contains("saveRecordForPreBroadcast("))
         #expect(bridgeSheet.contains("guard currentParams == params"))
         #expect(bridgeSheet.contains("CopyButton(\"Copy transfer reference\""))
         #expect(bridgeSheet.contains("PagedListFooter(total: records.count, visible: $transfersLimit"))
@@ -471,8 +473,9 @@ struct FundingBridgesOpenGradientTests {
         let arcMode = try readSource("Sources/RegentsCloak/ArcMode.swift")
         #expect(arcMode.contains("guard isAllowedByProfile, settings.walletTermsAccepted else { return nil }"))
         #expect(arcMode.contains("if !transportReady {"))
-        #expect(arcMode.contains("(!requireCleanJournal || journalCorruption == nil)"))
-        #expect(arcMode.contains("(networks.isEmpty || checkSpendNetworks(networks))"))
+        #expect(arcMode.contains("OwnerAuth.authenticateForSigning(reason: authReason, bypassGrace: true)"))
+        #expect(arcMode.components(separatedBy: "if requireCleanJournal, journalCorruption != nil {").count >= 3)
+        #expect(arcMode.components(separatedBy: "guard networks.isEmpty || checkSpendNetworks(networks) else { return nil }").count >= 3)
 
         let arcSection = try readSource("Sources/RegentsCloak/ArcWalletSection.swift")
         #expect(arcSection.contains("if !arc.transportReady { Section { InlineStartTorBanner("))
