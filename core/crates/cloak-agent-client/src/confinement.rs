@@ -158,7 +158,10 @@ pub fn spawn_confined_worker(
             .env("LANG", "en_US.UTF-8")
             // Bypass CoreFoundation's `__CFInitialize -> getpwuid_r -> notifyd` XPC lookup
             // under our strict `(deny default)` Seatbelt profile (pure UTF-8 locale constant).
-            .env("__CF_USER_TEXT_ENCODING", format!("{euid:#x}:0x08000100:0x0"))
+            .env(
+                "__CF_USER_TEXT_ENCODING",
+                format!("{euid:#x}:0x08000100:0x0"),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
