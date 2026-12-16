@@ -800,12 +800,7 @@ fn fenced_text_markdown(body: &str) -> String {
 }
 
 fn toast_from_apply_outcome(snap: &cloak_desktop_service::WorkspaceAgentSnapshot) -> String {
-    match snap
-        .threads
-        .iter()
-        .find(|t| t.id == snap.active_thread_id)
-        .map(|t| &t.run_state)
-    {
+    match snap.active_thread.as_deref().map(|t| &t.run_state) {
         Some(AgentRunState::Verified { summary }) => summary.clone(),
         Some(AgentRunState::NeedsReview { reason }) => reason.clone(),
         Some(AgentRunState::Stopped) => "Operation stopped.".into(),

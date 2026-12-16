@@ -10,15 +10,27 @@ use cloak_core::models::{OFFLINE_DATASETS_JSON, scan_installed_models};
 use cloak_core::provider_catalog::SignedCatalog;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::state::CloakConfig;
+use cloak_core::storage::{make_owner_only_dir, set_owner_only_file_permissions};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+static ACTIVATION_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const MAX_DEEP_LINK_BYTES: usize = 2048;
+const MAX_ACTIVATION_IPC_BYTES: usize = 8192;
+const MAX_PENDING_ACTIVATION_SIGNALS: usize = 512;
+const ACTIVATION_SPOOL_BATCH_LIMIT: usize = 64;
+const ACTIVATION_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum HostReadOnlyError {
@@ -216,16 +228,21 @@ pub struct ActivationSignal {
     pub timestamp_rfc3339: String,
 }
 
-/// Exclusive non-blocking OS single-instance lock for the desktop shell.
+/// Exclusive non-blocking OS single-instance lock + owner-only IPC activation handoff.
 pub struct SingleInstanceLock {
     lock_file: File,
     lock_dir: PathBuf,
     pid: u32,
+    pending_signals: Arc<Mutex<VecDeque<ActivationSignal>>>,
+    failed_spool_files: Mutex<BTreeSet<String>>,
+    ipc_started: AtomicBool,
+    ipc_shutdown: Arc<tokio::sync::Notify>,
+    bound_socket_path: Mutex<Option<PathBuf>>,
 }
 
 impl SingleInstanceLock {
     pub fn acquire(lock_dir: &Path) -> Result<Self, HostReadOnlyError> {
-        fs::create_dir_all(lock_dir)?;
+        make_owner_only_dir(lock_dir)?;
         let path = lock_dir.join("cloak-desktop.instance.lock");
         let mut file = OpenOptions::new()
             .create(true)
@@ -240,15 +257,23 @@ impl SingleInstanceLock {
             let owner_pid = raw.trim().parse::<u32>().ok();
             return Err(HostReadOnlyError::AlreadyRunning { owner_pid });
         }
+        let _ = set_owner_only_file_permissions(&path);
         let pid = std::process::id();
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         writeln!(file, "{pid}")?;
         file.flush()?;
+        #[cfg(unix)]
+        activation_ipc::remove_stale_socket_if_present(lock_dir);
         Ok(Self {
             lock_file: file,
             lock_dir: lock_dir.to_path_buf(),
             pid,
+            pending_signals: Arc::new(Mutex::new(VecDeque::new())),
+            failed_spool_files: Mutex::new(BTreeSet::new()),
+            ipc_started: AtomicBool::new(false),
+            ipc_shutdown: Arc::new(tokio::sync::Notify::new()),
+            bound_socket_path: Mutex::new(None),
         })
     }
 
@@ -260,15 +285,138 @@ impl SingleInstanceLock {
         &self.lock_dir
     }
 
-    /// Consumes and deletes a pending single-instance activation signal if one arrived.
-    pub fn take_activation_signal(&self) -> Option<ActivationSignal> {
-        let sig_path = self.lock_dir.join("cloak-desktop.activate.json");
-        let bytes = fs::read(&sig_path).ok()?;
-        let _ = fs::remove_file(&sig_path);
-        serde_json::from_slice(&bytes).ok()
+    /// Starts ONE event-driven, owner-only IPC activation listener bound synchronously before
+    /// returning (zero idle polling). Idempotent across repeated calls / multiple windows.
+    pub fn start_ipc_listener(
+        &self,
+        handle: &tokio::runtime::Handle,
+        on_signal: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), HostReadOnlyError> {
+        if self.ipc_started.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        // Drain any signals spooled before the IPC listener came online into our FIFO queue.
+        let preloaded = self.drain_spool_batch_into_queue(ACTIVATION_SPOOL_BATCH_LIMIT);
+        let res = activation_ipc::start_listener(
+            &self.lock_dir,
+            handle,
+            Arc::clone(&self.pending_signals),
+            Arc::clone(&self.ipc_shutdown),
+            Arc::clone(&on_signal),
+        );
+        match res {
+            Ok(bound_path) => {
+                if let Ok(mut slot) = self.bound_socket_path.lock() {
+                    *slot = bound_path;
+                }
+                if preloaded > 0 {
+                    on_signal();
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.ipc_started.store(false, Ordering::Release);
+                Err(HostReadOnlyError::Io(err))
+            }
+        }
     }
 
-    /// Writes an activation handoff signal for an already-running owner instance.
+    /// Returns true if any activation signal is queued in memory or in a readable spool file.
+    pub fn has_pending_activation_signals(&self) -> bool {
+        if self.pending_signals.lock().is_ok_and(|q| !q.is_empty()) {
+            return true;
+        }
+        let failed = self
+            .failed_spool_files
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let Ok(rd) = fs::read_dir(&self.lock_dir) else {
+            return false;
+        };
+        rd.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_activation_spool_file(name) && !failed.contains(name))
+        })
+    }
+
+    /// Drains up to `max_items` activation spool files in a single directory scan into the
+    /// in-memory FIFO queue. NEVER queues a signal unless the spool file was genuinely removed;
+    /// any file that fails removal or read is quarantined once in `failed_spool_files` so an
+    /// unremovable file can never spin or loop the UI thread.
+    fn drain_spool_batch_into_queue(&self, max_items: usize) -> usize {
+        let Ok(rd) = fs::read_dir(&self.lock_dir) else {
+            return 0;
+        };
+        let failed_snapshot = self
+            .failed_spool_files
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut files: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                (is_activation_spool_file(&name) && !failed_snapshot.contains(&name))
+                    .then(|| (name, entry.path()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut added = 0usize;
+        for (name, path) in files.into_iter().take(max_items) {
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    if let Ok(mut failed) = self.failed_spool_files.lock() {
+                        failed.insert(name);
+                    }
+                    continue;
+                }
+            };
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    if let Ok(mut failed) = self.failed_spool_files.lock() {
+                        failed.insert(name);
+                    }
+                    continue;
+                }
+            }
+            if let Ok(sig) = serde_json::from_slice::<ActivationSignal>(&bytes)
+                && let Ok(mut q) = self.pending_signals.lock()
+                && q.len() < MAX_PENDING_ACTIVATION_SIGNALS
+            {
+                q.push_back(sig);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Consumes the oldest pending activation signal strictly once in FIFO order.
+    pub fn take_activation_signal(&self) -> Option<ActivationSignal> {
+        if let Ok(mut q) = self.pending_signals.lock()
+            && let Some(sig) = q.pop_front()
+        {
+            return Some(sig);
+        }
+        if self.drain_spool_batch_into_queue(ACTIVATION_SPOOL_BATCH_LIMIT) == 0 {
+            return None;
+        }
+        self.pending_signals
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
+    }
+
+    /// Sends an activation handoff signal to the owning instance over the owner-only IPC channel,
+    /// falling back to an atomic sequenced FIFO spool file ONLY when no IPC listener is bound yet
+    /// (for example standalone lock tests or early startup before listener bind).
     pub fn post_activation_signal(
         lock_dir: &Path,
         requested_url: Option<String>,
@@ -279,16 +427,543 @@ impl SingleInstanceLock {
             requested_sphere,
             timestamp_rfc3339: Utc::now().to_rfc3339(),
         };
-        let bytes = serde_json::to_vec_pretty(&sig)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(lock_dir.join("cloak-desktop.activate.json"), bytes)?;
-        Ok(())
+        match activation_ipc::try_send(lock_dir, &sig) {
+            Ok(true) => Ok(()),
+            Ok(false) => write_activation_spool_file(lock_dir, &sig),
+            Err(err) => Err(HostReadOnlyError::Io(err)),
+        }
     }
+}
+
+fn write_activation_spool_file(
+    lock_dir: &Path,
+    sig: &ActivationSignal,
+) -> Result<(), HostReadOnlyError> {
+    make_owner_only_dir(lock_dir)?;
+    let bytes = serde_json::to_vec_pretty(sig)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let ts_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let seq = ACTIVATION_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let final_name = format!("activate-{ts_nanos:020}-{seq:08}-{pid:08}.json");
+    let tmp_name = format!(".activate-tmp-{pid}-{seq}-{ts_nanos}.json");
+    let tmp_path = lock_dir.join(tmp_name);
+    let final_path = lock_dir.join(final_name);
+    if let Err(err) = fs::write(&tmp_path, &bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(HostReadOnlyError::Io(err));
+    }
+    let _ = set_owner_only_file_permissions(&tmp_path);
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(HostReadOnlyError::Io(err));
+    }
+    Ok(())
+}
+
+fn is_activation_spool_file(name: &str) -> bool {
+    name == "cloak-desktop.activate.json"
+        || (name.starts_with("activate-") && name.ends_with(".json"))
 }
 
 impl Drop for SingleInstanceLock {
     fn drop(&mut self) {
+        self.ipc_shutdown.notify_waiters();
+        if let Ok(mut slot) = self.bound_socket_path.lock()
+            && let Some(path) = slot.take()
+        {
+            let _ = fs::remove_file(path);
+        }
         let _ = self.lock_file.unlock();
+    }
+}
+
+async fn serve_activation_connection<S>(
+    stream: S,
+    pending_signals: Arc<Mutex<VecDeque<ActivationSignal>>>,
+    on_signal: Arc<dyn Fn() + Send + Sync>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half.take(MAX_ACTIVATION_IPC_BYTES as u64));
+    let mut line = String::new();
+    let read_res = tokio::time::timeout(ACTIVATION_IPC_TIMEOUT, reader.read_line(&mut line)).await;
+    let reply: &[u8] = match read_res {
+        Ok(Ok(n)) if n > 0 && line.ends_with('\n') => {
+            match serde_json::from_str::<ActivationSignal>(line.trim()) {
+                Ok(sig) => {
+                    let pushed = pending_signals.lock().is_ok_and(|mut q| {
+                        if q.len() < MAX_PENDING_ACTIVATION_SIGNALS {
+                            q.push_back(sig);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if pushed {
+                        on_signal();
+                        b"OK\n"
+                    } else {
+                        b"BUSY\n"
+                    }
+                }
+                Err(_) => b"ERR\n",
+            }
+        }
+        _ => b"ERR\n",
+    };
+    let _ = tokio::time::timeout(ACTIVATION_IPC_TIMEOUT, write_half.write_all(reply)).await;
+    let _ = tokio::time::timeout(ACTIVATION_IPC_TIMEOUT, write_half.flush()).await;
+}
+
+fn dir_fingerprint16(dir: &Path) -> String {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let digest = Sha256::digest(canon.to_string_lossy().as_bytes());
+    hex::encode(&digest[..8])
+}
+
+#[cfg(unix)]
+mod activation_ipc {
+    use super::{
+        ACTIVATION_IPC_TIMEOUT, ActivationSignal, dir_fingerprint16, serve_activation_connection,
+    };
+    use cloak_core::storage::make_owner_only_dir;
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::net::UnixListener;
+
+    fn current_euid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+
+    pub(super) fn socket_path(lock_dir: &Path) -> PathBuf {
+        let canon = fs::canonicalize(lock_dir).unwrap_or_else(|_| lock_dir.to_path_buf());
+        let direct = canon.join("activate.sock");
+        // Keep `sun_path` safely below macOS's 104-byte `sockaddr_un` limit including `.tmp.<pid>`.
+        if direct.as_os_str().len() <= 76 {
+            return direct;
+        }
+        let dir = std::env::temp_dir().join(format!("cloak-act-{}", current_euid()));
+        dir.join(format!("a-{}.sock", dir_fingerprint16(&canon)))
+    }
+
+    pub(super) fn remove_stale_socket_if_present(lock_dir: &Path) {
+        let path = socket_path(lock_dir);
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.uid() == current_euid()
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    fn verify_peer_uid(stream: &StdUnixStream, expected_uid: u32) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred = libc::ucred {
+                pid: 0,
+                uid: u32::MAX,
+                gid: u32::MAX,
+            };
+            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if cred.uid != expected_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "activation socket answered by another user account",
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "ios"
+        ))]
+        {
+            let mut uid: libc::uid_t = u32::MAX;
+            let mut gid: libc::gid_t = u32::MAX;
+            let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if uid != expected_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "activation socket answered by another user account",
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "ios"
+        )))]
+        {
+            let _ = (stream, expected_uid);
+            Ok(())
+        }
+    }
+
+    /// Returns `Ok(true)` if delivered over IPC, `Ok(false)` if no IPC listener socket exists yet.
+    pub(super) fn try_send(lock_dir: &Path, sig: &ActivationSignal) -> io::Result<bool> {
+        let path = socket_path(lock_dir);
+        let expected_uid = current_euid();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if meta.file_type().is_symlink() || meta.uid() != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "activation socket is not owned by this account",
+            ));
+        }
+        let mut stream = StdUnixStream::connect(&path)?;
+        stream.set_read_timeout(Some(ACTIVATION_IPC_TIMEOUT))?;
+        stream.set_write_timeout(Some(ACTIVATION_IPC_TIMEOUT))?;
+        verify_peer_uid(&stream, expected_uid)?;
+        let mut payload =
+            serde_json::to_vec(sig).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        payload.push(b'\n');
+        stream.write_all(&payload)?;
+        stream.flush()?;
+        let mut ack = String::new();
+        let mut reader = BufReader::new(stream);
+        reader.read_line(&mut ack)?;
+        if ack.trim() == "OK" {
+            Ok(true)
+        } else {
+            Err(io::Error::other(format!(
+                "activation handoff rejected by running instance: {}",
+                ack.trim()
+            )))
+        }
+    }
+
+    pub(super) fn start_listener(
+        lock_dir: &Path,
+        handle: &tokio::runtime::Handle,
+        pending_signals: Arc<Mutex<VecDeque<ActivationSignal>>>,
+        shutdown: Arc<tokio::sync::Notify>,
+        on_signal: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Option<PathBuf>> {
+        let expected_uid = current_euid();
+        let path = socket_path(lock_dir);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            make_owner_only_dir(parent)?;
+        }
+        if fs::symlink_metadata(&path).is_ok() {
+            let _ = fs::remove_file(&path);
+        }
+        let tmp = path.with_extension(format!("sock.tmp.{}", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let std_listener = StdUnixListener::bind(&tmp)?;
+        if let Err(err) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))
+            .and_then(|()| fs::rename(&tmp, &path))
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        std_listener.set_nonblocking(true)?;
+        let _enter = handle.enter();
+        let listener = UnixListener::from_std(std_listener)?;
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.notified() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            continue;
+                        };
+                        if stream.peer_cred().is_ok_and(|c| c.uid() == expected_uid) {
+                            tokio::spawn(serve_activation_connection(
+                                stream,
+                                Arc::clone(&pending_signals),
+                                Arc::clone(&on_signal),
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Some(path))
+    }
+}
+
+#[cfg(windows)]
+mod activation_ipc {
+    use super::{ActivationSignal, dir_fingerprint16, serve_activation_connection};
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidA, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct ProcessUser(Vec<usize>);
+    impl ProcessUser {
+        fn sid(&self) -> PSID {
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+    }
+
+    fn process_user(process: HANDLE) -> io::Result<ProcessUser> {
+        unsafe {
+            let mut token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _guard = HandleGuard(token);
+            let mut needed: u32 = 0;
+            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(ProcessUser(buf))
+        }
+    }
+
+    fn current_user_sid_string() -> io::Result<String> {
+        let user = process_user(unsafe { GetCurrentProcess() })?;
+        unsafe {
+            let mut text = ptr::null_mut();
+            if ConvertSidToStringSidA(user.sid(), &mut text) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let sid = std::ffi::CStr::from_ptr(text.cast())
+                .to_string_lossy()
+                .into_owned();
+            LocalFree(text.cast());
+            Ok(sid)
+        }
+    }
+
+    fn runs_as_this_account(pid: u32) -> io::Result<bool> {
+        let this = process_user(unsafe { GetCurrentProcess() })?;
+        let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = HandleGuard(proc);
+        Ok(unsafe { EqualSid(this.sid(), process_user(proc)?.sid()) } != 0)
+    }
+
+    fn pipe_name(lock_dir: &Path, sid: &str) -> String {
+        format!(
+            r"\\.\pipe\sh.regents.cloak.desktop.activate.{sid}.{}",
+            dir_fingerprint16(lock_dir)
+        )
+    }
+
+    struct OwnerOnly(PSECURITY_DESCRIPTOR);
+    impl OwnerOnly {
+        fn new(sid: &str) -> io::Result<Self> {
+            let text: Vec<u16> = format!("D:P(A;;GA;;;{sid})")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let made = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            };
+            if made == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(descriptor))
+        }
+    }
+    impl Drop for OwnerOnly {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    fn create_pipe(name: &str, sid: &str, first: bool) -> io::Result<NamedPipeServer> {
+        let descriptor = OwnerOnly::new(sid)?;
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        };
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(
+                    name,
+                    (&mut attrs as *mut SECURITY_ATTRIBUTES).cast::<c_void>(),
+                )
+        }
+    }
+
+    pub(super) fn try_send(lock_dir: &Path, sig: &ActivationSignal) -> io::Result<bool> {
+        let sid = current_user_sid_string()?;
+        let name = pipe_name(lock_dir, &sid);
+        let mut pipe = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(&name)
+        {
+            Ok(p) => p,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let mut server_pid = 0u32;
+        if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if !runs_as_this_account(server_pid)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "activation pipe answered by another user account",
+            ));
+        }
+        let mut payload =
+            serde_json::to_vec(sig).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        payload.push(b'\n');
+        pipe.write_all(&payload)?;
+        pipe.flush()?;
+        let mut ack = String::new();
+        let mut reader = BufReader::new(pipe);
+        reader.read_line(&mut ack)?;
+        if ack.trim() == "OK" {
+            Ok(true)
+        } else {
+            Err(io::Error::other(format!(
+                "activation handoff rejected by running instance: {}",
+                ack.trim()
+            )))
+        }
+    }
+
+    pub(super) fn start_listener(
+        lock_dir: &Path,
+        handle: &tokio::runtime::Handle,
+        pending_signals: Arc<Mutex<VecDeque<ActivationSignal>>>,
+        shutdown: Arc<tokio::sync::Notify>,
+        on_signal: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Option<PathBuf>> {
+        let sid = current_user_sid_string()?;
+        let name = pipe_name(lock_dir, &sid);
+        let _enter = handle.enter();
+        let mut waiting = create_pipe(&name, &sid, true)?;
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.notified() => break,
+                    connected = waiting.connect() => {
+                        let Ok(next) = create_pipe(&name, &sid, false) else {
+                            break;
+                        };
+                        let instance = std::mem::replace(&mut waiting, next);
+                        if connected.is_ok() {
+                            tokio::spawn(serve_activation_connection(
+                                instance,
+                                Arc::clone(&pending_signals),
+                                Arc::clone(&on_signal),
+                            ));
+                        }
+                    }
+                }
+            }
+        });
+        Ok(None)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod activation_ipc {
+    use super::ActivationSignal;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    pub(super) fn try_send(_lock_dir: &Path, _sig: &ActivationSignal) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub(super) fn start_listener(
+        _lock_dir: &Path,
+        _handle: &tokio::runtime::Handle,
+        _pending_signals: Arc<Mutex<VecDeque<ActivationSignal>>>,
+        _shutdown: Arc<tokio::sync::Notify>,
+        _on_signal: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Option<PathBuf>> {
+        Ok(None)
     }
 }
 

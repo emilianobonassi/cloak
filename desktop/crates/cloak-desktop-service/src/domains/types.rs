@@ -237,9 +237,24 @@ pub enum ServiceEventKind {
         percent: u8,
         generation: u64,
     },
+    WorkspaceUpdated {
+        thread_id: Option<String>,
+    },
     SnapshotResync {
         snapshot: Box<ServiceSnapshot>,
     },
+}
+
+impl ServiceEventKind {
+    /// Returns `true` for durable ledger-backed events whose sequence advances the subscriber
+    /// cursor. Coalesced UI wake events (`ProgressCoalesced`, `WorkspaceUpdated`) carry a shared
+    /// snapshot cursor and MUST NOT pollute durable sequence tracking.
+    pub fn is_durable(&self) -> bool {
+        !matches!(
+            self,
+            Self::ProgressCoalesced { .. } | Self::WorkspaceUpdated { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,70 +265,145 @@ pub struct ServiceEvent {
     pub kind: ServiceEventKind,
 }
 
+/// Lock-free drain outcome separating queue drain from snapshot resync so callers
+/// drop `EventSubscriber` locks BEFORE acquiring `DesktopService` locks (no AB-BA deadlock).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Events(Vec<ServiceEvent>),
+    ResyncNeeded { last_delivered_seq: u64 },
+}
+
 /// Bounded cursor-ordered event subscriber with separate coalesced progress & resnapshot fallback.
 #[derive(Debug)]
 pub struct EventSubscriber {
     capacity: usize,
     queue: VecDeque<ServiceEvent>,
     coalesced_progress: Option<ServiceEvent>,
+    coalesced_workspace: Option<ServiceEvent>,
     overflowed: bool,
     last_delivered_seq: u64,
+    wakeup_tx: smol::channel::Sender<()>,
+    wakeup_rx: smol::channel::Receiver<()>,
 }
 
 impl EventSubscriber {
     pub(crate) fn new(capacity: usize, initial_cursor: u64) -> Self {
+        let (wakeup_tx, wakeup_rx) = smol::channel::bounded(1);
         Self {
             capacity: capacity.max(2),
             queue: VecDeque::new(),
             coalesced_progress: None,
+            coalesced_workspace: None,
             overflowed: false,
             last_delivered_seq: initial_cursor,
+            wakeup_tx,
+            wakeup_rx,
         }
     }
 
+    /// Event-driven wakeup channel signaled (non-blocking, coalesced) whenever an event arrives.
+    pub fn wakeup_receiver(&self) -> smol::channel::Receiver<()> {
+        self.wakeup_rx.clone()
+    }
+
+    /// Re-signals the bounded wakeup channel (used for backoff retry after a transient resync error).
+    pub fn rearm_wakeup(&self) {
+        let _ = self.wakeup_tx.try_send(());
+    }
+
+    /// Highest durable ledger sequence delivered to this subscriber.
+    pub fn last_delivered_seq(&self) -> u64 {
+        self.last_delivered_seq
+    }
+
     pub(crate) fn push_event(&mut self, event: ServiceEvent) {
-        if matches!(event.kind, ServiceEventKind::ProgressCoalesced { .. }) {
-            // High-rate progress coalesces independently and never crowds out durable transitions.
-            self.coalesced_progress = Some(event);
-            return;
+        match event.kind {
+            ServiceEventKind::ProgressCoalesced { .. } => {
+                // High-rate progress coalesces independently and never crowds out durable events.
+                self.coalesced_progress = Some(event);
+            }
+            ServiceEventKind::WorkspaceUpdated { .. } => {
+                // High-rate chat/agent stream updates coalesce without crowding durable events.
+                self.coalesced_workspace = Some(event);
+            }
+            _ => {
+                if self.queue.len() >= self.capacity {
+                    self.queue.pop_front();
+                    self.overflowed = true;
+                }
+                self.queue.push_back(event);
+            }
         }
-        if self.queue.len() >= self.capacity {
-            self.queue.clear();
-            self.overflowed = true;
-            return;
-        }
-        self.queue.push_back(event);
+        let _ = self.wakeup_tx.try_send(());
     }
 
     pub fn needs_resync(&self) -> bool {
         self.overflowed
     }
 
-    pub fn drain(&mut self, snapshot_fn: impl FnOnce() -> ServiceSnapshot) -> Vec<ServiceEvent> {
+    /// Drains queued events without invoking any external callback while holding the subscriber lock.
+    /// When `DrainOutcome::ResyncNeeded` is returned, `overflowed` stays `true` until the caller
+    /// successfully builds a snapshot and commits [`Self::apply_snapshot_resync`].
+    pub fn drain_events(&mut self) -> DrainOutcome {
         if self.overflowed {
-            self.overflowed = false;
-            self.queue.clear();
-            self.coalesced_progress = None;
-            let snap = snapshot_fn();
-            let seq = snap.cursor_seq;
-            let sgen = snap.service_generation;
-            self.last_delivered_seq = seq;
-            return vec![ServiceEvent {
-                seq,
-                service_generation: sgen,
-                kind: ServiceEventKind::SnapshotResync {
-                    snapshot: Box::new(snap),
-                },
-            }];
+            return DrainOutcome::ResyncNeeded {
+                last_delivered_seq: self.last_delivered_seq,
+            };
         }
         let mut out: Vec<ServiceEvent> = self.queue.drain(..).collect();
+        for ev in &out {
+            if ev.kind.is_durable() {
+                self.last_delivered_seq = self.last_delivered_seq.max(ev.seq);
+            }
+        }
         if let Some(prog) = self.coalesced_progress.take() {
             out.push(prog);
         }
-        if let Some(last) = out.last() {
-            self.last_delivered_seq = self.last_delivered_seq.max(last.seq);
+        if let Some(ws) = self.coalesced_workspace.take() {
+            out.push(ws);
         }
-        out
+        DrainOutcome::Events(out)
+    }
+
+    /// Commits a successful snapshot resync at `snap_seq`: clears `overflowed`, advances durable
+    /// `last_delivered_seq`, prunes durable events `<= snap_seq` while retaining durable events
+    /// `> snap_seq` and independent coalesced UI wakes, and re-signals wakeup if work remains.
+    pub fn apply_snapshot_resync(&mut self, snap_seq: u64) {
+        self.overflowed = false;
+        self.last_delivered_seq = self.last_delivered_seq.max(snap_seq);
+        self.queue.retain(|ev| ev.seq > snap_seq);
+        if !self.queue.is_empty()
+            || self.coalesced_progress.is_some()
+            || self.coalesced_workspace.is_some()
+        {
+            let _ = self.wakeup_tx.try_send(());
+        }
+    }
+
+    /// Records the cursor sequence delivered by a snapshot resync (alias for [`Self::apply_snapshot_resync`]).
+    pub fn note_resync_seq(&mut self, seq: u64) {
+        self.apply_snapshot_resync(seq);
+    }
+
+    /// Legacy single-threaded drain helper kept for existing test compatibility.
+    /// Concurrent callers MUST use [`Self::drain_events`] or `DesktopService::drain_subscriber`.
+    pub fn drain(&mut self, snapshot_fn: impl FnOnce() -> ServiceSnapshot) -> Vec<ServiceEvent> {
+        match self.drain_events() {
+            DrainOutcome::Events(events) => events,
+            DrainOutcome::ResyncNeeded { .. } => {
+                let snap = snapshot_fn();
+                let seq = snap.cursor_seq;
+                let sgen = snap.service_generation;
+                self.apply_snapshot_resync(seq);
+                vec![ServiceEvent {
+                    seq,
+                    service_generation: sgen,
+                    kind: ServiceEventKind::SnapshotResync {
+                        snapshot: Box::new(snap),
+                    },
+                }]
+            }
+        }
     }
 }
 

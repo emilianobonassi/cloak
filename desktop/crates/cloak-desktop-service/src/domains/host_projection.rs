@@ -1,6 +1,8 @@
 //! Read-only host projections, deep-link routing, in-memory PKCE handoff, and tray posture.
 
+use cloak_core::models::scan_installed_models;
 use cloak_core::security_profile::SecurityProfile;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::domains::types::ServiceError;
@@ -19,15 +21,21 @@ impl DesktopService {
         host_dir: &Path,
     ) -> Result<ReadOnlyHostSnapshot, ServiceError> {
         let snap = inspect_readonly_host_dir(Some(host_dir));
-        let mut g = self.inner.lock().expect("service lock");
-        g.readonly_host_dir = Some(host_dir.to_path_buf());
-        if snap.config_found {
-            g.meta.security_profile = profile_to_wire(snap.security_profile).to_owned();
-            g.meta.apps_paused = snap.door_paused;
-            g.meta.offline_session_enforced = snap.offline_session_enforced;
-            g.ledger.save_meta(&g.meta)?;
+        {
+            let mut g = self.inner.lock().expect("service lock");
+            g.readonly_host_dir = Some(host_dir.to_path_buf());
+            g.workspace_agent.readonly_host_dir = Some(host_dir.to_path_buf());
+            g.workspace_agent.local_models_refresh_gen =
+                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+            if snap.config_found {
+                g.meta.security_profile = profile_to_wire(snap.security_profile).to_owned();
+                g.meta.apps_paused = snap.door_paused;
+                g.meta.offline_session_enforced = snap.offline_session_enforced;
+                g.ledger.save_meta(&g.meta)?;
+            }
+            g.readonly_host_snapshot = snap.clone();
         }
-        g.readonly_host_snapshot = snap.clone();
+        let _ = self.refresh_local_models_off_lock();
         Ok(snap)
     }
 
@@ -107,12 +115,28 @@ impl DesktopService {
             }
         }
         .to_owned();
-        let installed_model_count = g
+        let mut installed_ids: BTreeSet<String> = g
             .readonly_host_snapshot
             .local_models
             .iter()
             .filter(|m| m.installed)
-            .count();
+            .map(|m| m.id.clone())
+            .collect();
+        let service_models_dir = g
+            .db_path
+            .parent()
+            .map(|p| p.join("models"))
+            .unwrap_or_else(|| g.workspace_agent.workspace_root.join("models"));
+        if service_models_dir.is_dir()
+            && let Ok(statuses) = scan_installed_models(&service_models_dir, None)
+        {
+            for st in statuses {
+                if st.installed {
+                    installed_ids.insert(st.spec.id);
+                }
+            }
+        }
+        let installed_model_count = installed_ids.len();
         let installed_pack_count = g
             .readonly_host_snapshot
             .offline_packs

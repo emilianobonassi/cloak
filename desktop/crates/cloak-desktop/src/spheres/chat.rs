@@ -19,7 +19,8 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
-    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant, WorkspaceMessage,
+    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant,
+    TurnSubmissionOutcome, WorkspaceMessage,
 };
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
@@ -47,25 +48,12 @@ impl WorkspaceWindow {
         if draft.trim().is_empty() {
             return;
         }
-        let before = self.service.workspace_agent_snapshot();
-        let before_id = before.active_thread_id.clone();
-        let before_msg_len = before
-            .threads
-            .iter()
-            .find(|t| t.id == before_id)
-            .map_or(0, |t| t.messages.len());
-        let accepted = match self.service.workspace_submit_turn(&draft) {
-            Ok(after) => after
-                .threads
-                .iter()
-                .find(|t| t.id == before_id)
-                .is_some_and(|t| {
-                    t.messages.len() > before_msg_len
-                        || t.pending_cloud_prompt.is_some()
-                        || t.queued_followup.as_deref() == Some(draft.trim())
-                }),
-            Err(_) => false,
-        };
+        let accepted = matches!(
+            self.service.workspace_submit_turn_checked(&draft),
+            Ok(TurnSubmissionOutcome::Dispatched { .. }
+                | TurnSubmissionOutcome::Queued { .. }
+                | TurnSubmissionOutcome::AwaitingDisclosure { .. })
+        );
         // Preserve draft whenever a turn is blocked by offline/policy/missing-model/attachment.
         // `workspace_agent` is the single authoritative turn handler; `ChatReplayState` /
         // `append_chat_user_message` stay reserved for explicit perf/replay benchmarking.
@@ -113,49 +101,63 @@ impl RenderOnce for ChatSphereSurface {
         let show_prefs_strip = ui.read(cx).show_prefs_strip;
         let toast_text = ui.read(cx).status_toast.as_ref().map(|(_, t)| t.clone());
 
-        let render_data = build_worst_case_data(&ws.threads, break_mode).unwrap_or_else(|| {
-            let active = ws
-                .threads
-                .iter()
-                .find(|t| t.id == ws.active_thread_id)
-                .cloned();
-            let count = active.as_ref().map_or(0, |t| t.messages.len());
-            ChatRenderData {
-                thread_key: format!("live:{}", ws.active_thread_id),
-                threads: ws.threads.clone(),
-                active_thread: active,
-                virtual_message_count: count,
-                is_huge_virtual_10k: false,
-                huge_patch_override: None,
-            }
-        });
+        let render_data = build_worst_case_data(ws.active_thread.as_ref(), break_mode)
+            .unwrap_or_else(|| {
+                let active = ws.active_thread.clone();
+                let count = active.as_deref().map_or(0, |t| t.messages.len());
+                ChatRenderData {
+                    thread_key: format!("live:{}", ws.active_thread_id),
+                    thread_summaries: ws.thread_summaries.clone(),
+                    active_thread: active,
+                    virtual_message_count: count,
+                    is_huge_virtual_10k: false,
+                    huge_patch_override: None,
+                }
+            });
 
-        // Synchronize GPUI Kit virtualized scroller and DiffState cleanly outside row closures.
+        // Synchronize GPUI Kit virtualized scroller and cached DiffState (only recomputes diff
+        // string when `(patch_id, candidate_digest)` actually changes!).
         let active_patch_for_sync = render_data.huge_patch_override.as_ref().or_else(|| {
             render_data
                 .active_thread
-                .as_ref()
+                .as_deref()
                 .and_then(|t| t.staged_patch.as_ref())
         });
         let scroller_key = render_data.thread_key.clone();
         let scroller_count = render_data.virtual_message_count;
-        let diff_sync_args =
-            active_patch_for_sync.map(|p| (p.candidate_digest.clone(), p.combined_unified_diff()));
-        // If an external sphere (e.g. Work -> Chat isolated handoff) changed the active thread,
-        // save the prior thread's live draft and hydrate the newly activated thread's draft.
+        let diff_sync_args = active_patch_for_sync.and_then(|p| {
+            ui.read(cx)
+                .needs_diff_sync(&p.patch_id, &p.candidate_digest)
+                .then(|| {
+                    (
+                        p.patch_id.clone(),
+                        p.candidate_digest.clone(),
+                        p.combined_unified_diff(),
+                    )
+                })
+        });
+        // Preserve prior thread's draft on external thread switch (e.g. Work -> Chat handoff)
+        // AND restore any draft rolled back by an async `NotSent` runtime failure.
         if break_mode == BreakUiMode::Normal {
             let prev_draft_tid = ui.read(cx).active_draft_thread_id.clone();
+            let restored_gen = ui.read(cx).restored_draft_run_gen;
+            let live_draft = self.chat_input.read(cx).value().to_string();
+            let active_srv = ws.active_thread.as_deref();
             if prev_draft_tid != ws.active_thread_id {
-                let live_draft = self.chat_input.read(cx).value().to_string();
-                let next_draft = ws
-                    .threads
-                    .iter()
-                    .find(|t| t.id == ws.active_thread_id)
-                    .map(|t| t.draft.clone())
-                    .unwrap_or_default();
+                let next_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
                 if !prev_draft_tid.is_empty() {
                     self.service
                         .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(next_draft, window, cx);
+                    });
+                } else if let Some(prev_srv_tid) = ws.previous_active_thread_id.as_deref()
+                    && prev_srv_tid != ws.active_thread_id
+                {
+                    if !live_draft.is_empty() {
+                        self.service
+                            .workspace_save_thread_draft(prev_srv_tid, &live_draft);
+                    }
                     self.chat_input.update(cx, |inp, cx| {
                         inp.set_value(next_draft, window, cx);
                     });
@@ -166,24 +168,43 @@ impl RenderOnce for ChatSphereSurface {
                 }
                 ui.update(cx, |u, _| {
                     u.active_draft_thread_id = ws.active_thread_id.clone();
+                    u.restored_draft_run_gen = active_srv.map_or(0, |t| t.active_run_generation);
+                });
+            } else if let Some(t) = active_srv
+                && t.active_run_generation != restored_gen
+                && live_draft.is_empty()
+                && !t.draft.is_empty()
+                && matches!(
+                    t.run_state,
+                    AgentRunState::NeedsReview { .. } | AgentRunState::Ready
+                )
+            {
+                let restored = t.draft.clone();
+                let gen_now = t.active_run_generation;
+                self.chat_input.update(cx, |inp, cx| {
+                    inp.set_value(restored, window, cx);
+                });
+                ui.update(cx, |u, _| {
+                    u.restored_draft_run_gen = gen_now;
                 });
             }
         }
         ui.update(cx, |u, cx| {
             u.sync_scroller(&scroller_key, scroller_count, cx);
-            if let Some((dig, diff_txt)) = diff_sync_args {
-                u.sync_diff(&dig, &diff_txt, cx);
+            if let Some((pid, dig, diff_txt)) = diff_sync_args {
+                u.sync_diff(&pid, &dig, &diff_txt, cx);
             }
         });
 
-        let active_thread = render_data.active_thread.clone();
-        let active_grant = active_thread.as_ref().and_then(|t| {
+        let active_thread_arc = render_data.active_thread.clone();
+        let active_thread = active_thread_arc.as_deref();
+        let active_grant = active_thread.and_then(|t| {
             t.project_grant_id
                 .as_deref()
                 .and_then(|gid| ws.grants.iter().find(|g| g.id == gid))
         });
 
-        let live_announcement = build_live_announcement(active_thread.as_ref());
+        let live_announcement = build_live_announcement(active_thread);
         let view_ctx = ChatViewCtx {
             ws: &ws,
             sess: &sess,
@@ -208,7 +229,7 @@ impl RenderOnce for ChatSphereSurface {
             )
             // Top workspace bar: posture, model picker button, 1-Click Paranoid, Details, BreakUI
             .child(render_top_workspace_bar(
-                active_thread.as_ref(),
+                active_thread,
                 active_grant,
                 &view_ctx,
                 cx,
@@ -251,15 +272,15 @@ impl RenderOnce for ChatSphereSurface {
                     .overflow_hidden()
                     .when(sidebar_open, |el| {
                         el.child(render_thread_sidebar(
-                            &render_data.threads,
-                            active_thread.as_ref(),
+                            &render_data.thread_summaries,
+                            active_thread,
                             &view_ctx,
                             cx,
                         ))
                     })
                     .child(render_center_column(
                         &render_data,
-                        active_thread.as_ref(),
+                        active_thread,
                         active_grant,
                         picker_open,
                         folder_picker_open,
@@ -267,7 +288,7 @@ impl RenderOnce for ChatSphereSurface {
                         cx,
                     ))
                     .when(details_open, |el| {
-                        if let Some(t) = active_thread.as_ref() {
+                        if let Some(t) = active_thread {
                             el.child(render_details_drawer(t, active_grant, &view_ctx, cx))
                         } else {
                             el
@@ -332,8 +353,14 @@ fn render_top_workspace_bar(
     let (posture_text, posture_tone) =
         build_posture_summary(thread, grant, sess, ws.paranoid_mode, narrow_320);
     let model_label = thread
-        .map(|t| end_truncate(&t.selected_model, 26))
-        .unwrap_or_else(|| "Qwen3 8B (Local)".into());
+        .map(|t| {
+            if t.selected_model.trim().is_empty() {
+                "No local model".to_owned()
+            } else {
+                end_truncate(&t.selected_model, 26)
+            }
+        })
+        .unwrap_or_else(|| "No local model".into());
     let details_open = ui_read.details_open;
     let sidebar_open = ui_read.sidebar_open;
     let break_mode = ui_read.break_ui_mode;
@@ -373,11 +400,16 @@ fn render_top_workspace_bar(
                 .child(privacy_pill(posture_text, posture_tone, cx))
                 .child({
                     let ui_c = ui.clone();
+                    let svc_p = service.clone();
                     Button::new("chat-open-model-picker")
                         .xsmall()
                         .ghost()
                         .label(format!("Model: {model_label}"))
                         .on_click(move |_, _, cx| {
+                            let opening = !ui_c.read(cx).picker_open;
+                            if opening {
+                                svc_p.workspace_refresh_local_models_async();
+                            }
                             ui_c.update(cx, |u, cx| {
                                 u.picker_open = !u.picker_open;
                                 cx.notify();
@@ -604,6 +636,14 @@ fn render_center_column(
             |el, t| {
                 let dest = t.return_destination.clone();
                 let par = parent.clone();
+                let mut label =
+                    "Isolated Work thread · Local only · Personal AI Profile excluded".to_owned();
+                if let Some(ctx) = t.work_source_context.as_deref() {
+                    label.push_str(&format!(" · {ctx}"));
+                }
+                if let Some(task) = t.work_task_id.as_deref() {
+                    label.push_str(&format!(" ({task})"));
+                }
                 el.child(
                     h_flex()
                         .id("chat-isolated-work-banner")
@@ -625,9 +665,7 @@ fn render_center_column(
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "Isolated Work thread · Local only · Personal AI Profile excluded",
-                                ),
+                                .child(label),
                         )
                         .when_some(dest, |row, link| {
                             row.child(
@@ -741,17 +779,16 @@ fn render_center_column(
                                         .ghost()
                                         .label("Continue locally in new chat")
                                         .on_click(move |_, window, cx| {
-                                            let _ =
-                                                svc_loc.workspace_resolve_cloud_disclosure(false, false);
+                                            let _ = svc_loc
+                                                .workspace_resolve_cloud_disclosure(false, false);
                                             let next = svc_loc.workspace_start_new_chat_for_route(
                                                 "local",
-                                                "Qwen3 8B (Local)",
+                                                "",
                                                 pending_txt.as_deref(),
                                             );
                                             let next_draft = next
-                                                .threads
-                                                .iter()
-                                                .find(|t| t.id == next.active_thread_id)
+                                                .active_thread
+                                                .as_deref()
                                                 .map(|t| t.draft.clone())
                                                 .unwrap_or_default();
                                             inp_loc.update(cx, |s, cx| {
@@ -771,6 +808,78 @@ fn render_center_column(
         .when_some(thread.filter(|t| t.run_state.is_active()), |el, t| {
             el.child(render_running_activity_bar(t, ui, service, parent, cx))
         })
+        // Queued follow-up pill when run finished/stopped so queued text is never stranded invisibly
+        .when_some(
+            thread
+                .filter(|t| !t.run_state.is_active() && !t.queued_followups.is_empty())
+                .map(|t| (t.queued_followups[0].clone(), t.queued_followups.len())),
+            |el, (q_text, q_count)| {
+                let svc_clr = service.clone();
+                let par_clr = parent.clone();
+                let inp_load = view_ctx.chat_input.clone();
+                let svc_load = service.clone();
+                let par_load = parent.clone();
+                let badge = if q_count > 1 {
+                    format!("Queued follow-up ready (1 of {q_count}): \"{q_text}\"")
+                } else {
+                    format!("Queued follow-up ready: \"{q_text}\"")
+                };
+                el.child(
+                    h_flex()
+                        .id("chat-queued-followup-ready-bar")
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(badge),
+                        )
+                        .child(
+                            Button::new("chat-queued-load-composer")
+                                .xsmall()
+                                .primary()
+                                .label("Edit / Send")
+                                .on_click(move |_, window, cx| {
+                                    if let Some(popped) =
+                                        svc_load.workspace_take_next_queued_followup()
+                                    {
+                                        let cur = inp_load.read(cx).value().to_string();
+                                        let merged = if cur.trim().is_empty() {
+                                            popped
+                                        } else {
+                                            format!("{} {}", cur.trim_end(), popped)
+                                        };
+                                        inp_load
+                                            .update(cx, |s, cx| s.set_value(merged, window, cx));
+                                    }
+                                    par_load.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                        .child(
+                            Button::new("chat-queued-dismiss")
+                                .xsmall()
+                                .ghost()
+                                .label("Dismiss")
+                                .on_click(move |_, _, cx| {
+                                    let _ = svc_clr.workspace_dismiss_next_queued_followup();
+                                    par_clr.update(cx, |_, cx| cx.notify());
+                                }),
+                        ),
+                )
+            },
+        )
         // Compaction summary pill (user-visible retention summary, zero hidden reasoning)
         .when_some(
             thread.and_then(|t| t.compacted_summary.clone()),
@@ -783,10 +892,28 @@ fn render_center_column(
                 ))
             },
         )
-        // Missing-model inline guidance (when local model missing)
-        .when(ws.missing_local_model, |el| {
-            el.child(render_missing_model_card(view_ctx, cx))
-        })
+        // Honest runtime/policy notice when a turn could not run (always preserves user draft)
+        .when_some(
+            thread
+                .filter(|_| active_patch.is_none())
+                .and_then(|t| match &t.run_state {
+                    AgentRunState::NeedsReview { reason } => Some(reason.clone()),
+                    _ => None,
+                }),
+            |el, reason| {
+                el.child(notice_banner(
+                    NoticeTone::SecurityOrange,
+                    "Action needed before sending",
+                    Some(reason.into()),
+                    cx,
+                ))
+            },
+        )
+        // Missing-model inline guidance (when local route has no local model ready yet)
+        .when(
+            ws.missing_local_model && thread.is_none_or(|t| t.selected_route_id == "local"),
+            |el| el.child(render_missing_model_card(view_ctx, cx)),
+        )
         // Main Transcript Area: Empty state OR Virtualized `MessageScroller` (handles 10k rows!)
         .child(
             v_flex()
@@ -836,7 +963,14 @@ fn render_running_activity_bar(
         _ => "Working".into(),
     };
     let steer_inp = ui.read(cx).steer_input.clone();
-    let queued = thread.queued_followup.clone();
+    let queued = if thread.queued_followups.is_empty() {
+        None
+    } else {
+        Some((
+            thread.queued_followups[0].clone(),
+            thread.queued_followups.len(),
+        ))
+    };
 
     v_flex()
         .id("chat-running-activity-bar")
@@ -873,12 +1007,19 @@ fn render_running_activity_bar(
                         .label("Stop")
                         .on_click(move |_, _, cx| {
                             let t0 = Instant::now();
-                            let _ = svc.workspace_stop_active_run();
+                            let snap = svc.workspace_stop_active_run();
                             let elapsed_ms = t0.elapsed().as_millis();
+                            let is_stopping = snap
+                                .active_thread
+                                .as_deref()
+                                .is_some_and(|t| t.run_state == AgentRunState::Stopping);
+                            let msg = if is_stopping {
+                                format!("Stopping active run (requested in {elapsed_ms} ms)...")
+                            } else {
+                                format!("Stopped (acknowledged in {elapsed_ms} ms).")
+                            };
                             ui_c.update(cx, |u, cx| {
-                                u.bump_gen_and_toast(format!(
-                                    "Stopped cleanly (acknowledged in {elapsed_ms} ms)."
-                                ));
+                                u.bump_gen_and_toast(msg);
                                 cx.notify();
                             });
                             par.update(cx, |_, cx| cx.notify());
@@ -908,9 +1049,14 @@ fn render_running_activity_bar(
                         })
                 }),
         )
-        .when_some(queued, |el, q_text| {
+        .when_some(queued, |el, (q_text, q_count)| {
             let svc = service.clone();
             let par = parent.clone();
+            let label = if q_count > 1 {
+                format!("Queued next turns ({q_count}): \"{q_text}\"")
+            } else {
+                format!("Queued next turn: \"{q_text}\"")
+            };
             el.child(
                 h_flex()
                     .w_full()
@@ -924,7 +1070,7 @@ fn render_running_activity_bar(
                             .min_w_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("Queued next turn: \"{q_text}\"")),
+                            .child(label),
                     )
                     .child(
                         Button::new("chat-cancel-queued-followup")
@@ -932,7 +1078,7 @@ fn render_running_activity_bar(
                             .ghost()
                             .label("Cancel")
                             .on_click(move |_, _, cx| {
-                                let _ = svc.workspace_cancel_queued_followup();
+                                let _ = svc.workspace_dismiss_next_queued_followup();
                                 par.update(cx, |_, cx| cx.notify());
                             }),
                     ),
@@ -1039,8 +1185,9 @@ fn render_virtualized_transcript(
     let scroller_state = view_ctx.ui.read(cx).scroller.clone();
     let is_huge = data.is_huge_virtual_10k;
     let total = data.virtual_message_count;
-    let messages: Arc<Vec<WorkspaceMessage>> =
-        Arc::new(thread.map(|t| t.messages.clone()).unwrap_or_default());
+    let messages: Arc<[WorkspaceMessage]> = thread
+        .map(|t| Arc::clone(&t.messages))
+        .unwrap_or_else(|| Arc::from(Vec::new()));
     let thread_id = thread.map(|t| t.id.clone()).unwrap_or_default();
     let svc_row = view_ctx.service.clone();
     let par_row = view_ctx.parent.clone();

@@ -7,12 +7,32 @@ use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot};
 use cloak_ui_kit::BreakUiMode;
 use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
     diff::{DiffFile, DiffMode, DiffState},
     input::InputState,
     message_scroller::MessageScrollerState,
 };
 use gpui_kit::*;
 use std::collections::BTreeMap;
+
+/// Reusable small muted helper label across Chat submodules.
+pub(crate) fn muted_xs(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+/// Reusable active/inactive `xsmall` toggle button across Chat submodules.
+pub(crate) fn toggle_xsmall_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Button {
+    let btn = Button::new(id).xsmall().label(label);
+    if active { btn.primary() } else { btn.ghost() }
+}
 
 /// Shared immutable rendering context passed across Chat submodules (avoids long argument lists).
 pub(crate) struct ChatViewCtx<'a> {
@@ -70,7 +90,7 @@ pub(crate) struct ChatUiState {
     pub saved_scroll_tops: BTreeMap<String, ListOffset>,
 
     pub diff_state: Entity<DiffState>,
-    pub diff_digest: String,
+    pub diff_cache_key: Option<(String, String)>,
     pub diff_mode: DiffMode,
     pub diff_soft_wrap: bool,
     pub show_exact_diff: bool,
@@ -99,6 +119,7 @@ pub(crate) struct ChatUiState {
     pub ui_generation: u64,
     pub status_toast: Option<(u64, String)>,
     pub active_draft_thread_id: String,
+    pub restored_draft_run_gen: u64,
 }
 
 impl ChatUiState {
@@ -125,7 +146,7 @@ impl ChatUiState {
             scroller_count: 0,
             saved_scroll_tops: BTreeMap::new(),
             diff_state,
-            diff_digest: String::new(),
+            diff_cache_key: None,
             diff_mode: DiffMode::Unified,
             diff_soft_wrap: true,
             show_exact_diff: false,
@@ -150,6 +171,7 @@ impl ChatUiState {
             ui_generation: 1,
             status_toast: None,
             active_draft_thread_id: String::new(),
+            restored_draft_run_gen: 0,
         }
     }
 
@@ -195,12 +217,25 @@ impl ChatUiState {
         }
     }
 
-    /// Synchronizes `DiffState` ONLY when the candidate digest or diff mode changes.
-    pub fn sync_diff(&mut self, digest: &str, unified_diff: &str, cx: &mut Context<Self>) {
-        if self.diff_digest == digest {
+    /// Returns true only when `(patch_id, candidate_digest)` differs from the cached `DiffState`.
+    pub fn needs_diff_sync(&self, patch_id: &str, digest: &str) -> bool {
+        self.diff_cache_key
+            .as_ref()
+            .is_none_or(|(pid, dig)| pid != patch_id || dig != digest)
+    }
+
+    /// Synchronizes `DiffState` ONLY when `(patch_id, candidate_digest)` changes.
+    pub fn sync_diff(
+        &mut self,
+        patch_id: &str,
+        digest: &str,
+        unified_diff: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.needs_diff_sync(patch_id, digest) {
             return;
         }
-        self.diff_digest = digest.to_owned();
+        self.diff_cache_key = Some((patch_id.to_owned(), digest.to_owned()));
         let parsed = DiffFile::parse(unified_diff).unwrap_or_default();
         self.diff_state.update(cx, |ds, cx| {
             ds.set_files(parsed, cx);

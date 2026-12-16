@@ -18,8 +18,9 @@ use wallet_clear_sign_core::{project_for_inbox, sha256_prefixed_jcs};
 
 pub use crate::domains::types::{
     ChatMessage, ChatReplayState, DEFAULT_EVENT_QUEUE_CAPACITY, DispatchFaultInjector,
-    EventSubscriber, HostInterruptionPoint, LifecycleEvent, PresenceEvidence, ProverLeaseHandle,
-    STREAM_CHUNKS, ServiceError, ServiceEvent, ServiceEventKind, ServiceSnapshot, TeardownAck,
+    DrainOutcome, EventSubscriber, HostInterruptionPoint, LifecycleEvent, PresenceEvidence,
+    ProverLeaseHandle, STREAM_CHUNKS, ServiceError, ServiceEvent, ServiceEventKind,
+    ServiceSnapshot, TeardownAck,
 };
 use crate::domains::workspace_agent::WorkspaceAgentState;
 #[cfg(any(test, feature = "fixture-pilot"))]
@@ -116,7 +117,11 @@ impl DesktopService {
             readonly_host_dir: readonly_host_dir.map(Path::to_path_buf),
             readonly_host_snapshot,
             pending_oauth_callbacks: BTreeMap::new(),
-            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf()),
+            workspace_agent: WorkspaceAgentState::new(
+                dir.to_path_buf(),
+                readonly_host_dir.map(Path::to_path_buf),
+                false,
+            ),
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -210,7 +215,7 @@ impl DesktopService {
             readonly_host_dir: None,
             readonly_host_snapshot,
             pending_oauth_callbacks: BTreeMap::new(),
-            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf()),
+            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf(), None, true),
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -305,12 +310,77 @@ impl DesktopService {
         self.inner.lock().expect("service lock").db_path.clone()
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        let g = self.inner.lock().expect("service lock");
+        g.db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| g.workspace_agent.workspace_root.clone())
+    }
+
     pub fn subscribe(&self, capacity: usize) -> Arc<Mutex<EventSubscriber>> {
         let mut g = self.inner.lock().expect("service lock");
         let cursor = g.ledger.last_audit_seq().unwrap_or(0);
         let sub = Arc::new(Mutex::new(EventSubscriber::new(capacity, cursor)));
         g.subscribers.push(Arc::clone(&sub));
         sub
+    }
+
+    /// Lock-order-safe subscriber drain: releases `subscriber.lock()` on `ResyncNeeded`, then
+    /// acquires `self.inner` -> `build_snapshot_locked` -> `subscriber.lock()` (same lock order
+    /// as `broadcast_event`: zero AB-BA deadlock and zero snapshot-vs-push race). If snapshot
+    /// building fails, `subscriber.overflowed` remains `true` for automatic retry.
+    pub fn drain_subscriber(
+        &self,
+        subscriber: &Arc<Mutex<EventSubscriber>>,
+    ) -> Result<Vec<ServiceEvent>, ServiceError> {
+        let outcome = {
+            let mut sub = subscriber.lock().expect("subscriber lock");
+            sub.drain_events()
+        };
+        match outcome {
+            DrainOutcome::Events(events) => Ok(events),
+            DrainOutcome::ResyncNeeded { .. } => {
+                let g = self.inner.lock().expect("service lock");
+                let snap = build_snapshot_locked(&g)?;
+                let seq = snap.cursor_seq;
+                let sgen = snap.service_generation;
+                if let Ok(mut sub) = subscriber.lock() {
+                    sub.apply_snapshot_resync(seq);
+                }
+                drop(g);
+                Ok(vec![ServiceEvent {
+                    seq,
+                    service_generation: sgen,
+                    kind: ServiceEventKind::SnapshotResync {
+                        snapshot: Box::new(snap),
+                    },
+                }])
+            }
+        }
+    }
+
+    pub fn notify_workspace_updated(&self, thread_id: Option<String>) {
+        let mut g = self.inner.lock().expect("service lock");
+        broadcast_workspace_update(&mut g, thread_id);
+    }
+
+    /// Attaches ONE event-driven, owner-only IPC activation receiver to `lock` (idempotent across
+    /// windows; zero idle polling). Incoming activation signals immediately wake subscribers via
+    /// `Weak<Mutex<ServiceInner>>` without keeping `RuntimeBridge` alive.
+    pub fn attach_instance_lock(
+        &self,
+        lock: Arc<crate::host_readonly::SingleInstanceLock>,
+    ) -> Result<(), crate::host_readonly::HostReadOnlyError> {
+        let inner_weak = Arc::downgrade(&self.inner);
+        let on_signal: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(arc) = inner_weak.upgrade()
+                && let Ok(mut g) = arc.lock()
+            {
+                broadcast_workspace_update(&mut g, None);
+            }
+        });
+        lock.start_ipc_listener(&self.runtime_bridge.handle(), on_signal)
     }
 
     pub fn snapshot(&self) -> Result<ServiceSnapshot, ServiceError> {
@@ -388,4 +458,17 @@ pub(crate) fn broadcast_event(g: &mut ServiceInner, event: ServiceEvent) {
             s.push_event(event.clone());
         }
     }
+}
+
+pub(crate) fn broadcast_workspace_update(g: &mut ServiceInner, thread_id: Option<String>) {
+    let seq = g.ledger.last_audit_seq().unwrap_or(0);
+    let sgen = g.meta.service_generation;
+    broadcast_event(
+        g,
+        ServiceEvent {
+            seq,
+            service_generation: sgen,
+            kind: ServiceEventKind::WorkspaceUpdated { thread_id },
+        },
+    );
 }

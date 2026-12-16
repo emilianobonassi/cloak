@@ -1,7 +1,5 @@
-//! Main GPUI Kit 1.0 workspace shell, sidebar navigation, top status bar, and service event loop.
-//!
-//! Individual sphere views and routing live in file-disjoint modules under `crate::router` and
-//! `crate::spheres::*` (`WP-0C` / Wave 2 ready).
+//! Main GPUI Kit 1.0 workspace shell, sidebar navigation, top status bar, and event-driven
+//! service wakeup loop (zero 250ms polling timers, zero AB-BA subscriber/service lock inversions).
 
 use crate::state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore,
@@ -27,6 +25,8 @@ use gpui_kit::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wallet_clear_sign_core::ReviewSemantics;
+
+const MAX_ACTIVATIONS_PER_WAKE: usize = 64;
 
 pub struct WorkspaceWindow {
     pub(crate) service: DesktopService,
@@ -56,6 +56,8 @@ pub struct WorkspaceWindow {
     subscriber: Arc<Mutex<EventSubscriber>>,
     first_frame_probe: Option<(Instant, Arc<Mutex<Option<f64>>>)>,
     frame_count: u64,
+    pending_resync_retry: bool,
+    resync_retry_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
 }
@@ -80,6 +82,19 @@ impl WorkspaceWindow {
     ) -> Self {
         let snap = service.snapshot().expect("initial service snapshot");
         let subscriber = service.subscribe(64);
+        let wakeup_rx = subscriber
+            .lock()
+            .expect("subscriber lock")
+            .wakeup_receiver();
+        if let Some(lock) = &instance_lock {
+            let _ = service.attach_instance_lock(Arc::clone(lock));
+            if lock.has_pending_activation_signals()
+                && let Ok(sub) = subscriber.lock()
+            {
+                sub.rearm_wakeup();
+            }
+        }
+
         let session = cx.new(|_| AppSession::from_snapshot(&snap));
         let inbox = cx.new(|_| {
             let mut s = InboxStore::default();
@@ -154,20 +169,33 @@ impl WorkspaceWindow {
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, _| {
                         this._stream_task = None;
+                        this.resync_retry_task = None;
                     });
                 });
             }
         });
 
+        // Purely event-driven wakeup loop (zero 250ms/100ms idle polling!).
         let stream_task = cx.spawn(async move |weak_self, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
+            while wakeup_rx.recv().await.is_ok() {
                 let keep_going = cx.update_window(my_win_handle, |_, window, cx| {
                     weak_self.update(cx, |this, cx| {
-                        this.poll_service_and_chat(cx);
-                        let _ = this.poll_activation_signal(window, cx);
+                        this.drain_service_events(cx);
+                        let mut drained = 0usize;
+                        while drained < MAX_ACTIVATIONS_PER_WAKE
+                            && this.poll_activation_signal(window, cx)
+                        {
+                            drained += 1;
+                        }
+                        if drained == MAX_ACTIVATIONS_PER_WAKE
+                            && this
+                                .instance_lock
+                                .as_ref()
+                                .is_some_and(|lock| lock.has_pending_activation_signals())
+                            && let Ok(sub) = this.subscriber.lock()
+                        {
+                            sub.rearm_wakeup();
+                        }
                     })
                 });
                 if !matches!(keep_going, Ok(Ok(()))) {
@@ -207,6 +235,8 @@ impl WorkspaceWindow {
             subscriber,
             first_frame_probe,
             frame_count: 0,
+            pending_resync_retry: false,
+            resync_retry_task: None,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
         }
@@ -267,26 +297,56 @@ impl WorkspaceWindow {
         self.chat_input.clone()
     }
 
+    /// Lock-order-safe drain: preserves retry state if snapshot resync fails transiently
+    /// instead of silently dropping overflow recovery.
+    pub(crate) fn drain_service_events(&mut self, cx: &mut Context<Self>) {
+        match self.service.drain_subscriber(&self.subscriber) {
+            Ok(events) => {
+                let recovered = self.pending_resync_retry;
+                self.pending_resync_retry = false;
+                self.resync_retry_task = None;
+                if !events.is_empty() {
+                    for ev in events {
+                        self.apply_service_event(ev, cx);
+                    }
+                    cx.notify();
+                } else if recovered {
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.pending_resync_retry = true;
+                self.session.update(cx, |s, cx| {
+                    s.last_notice = Some(format!(
+                        "State resync temporarily unavailable ({err}); retrying automatically."
+                    ));
+                    cx.notify();
+                });
+                if self.resync_retry_task.is_none() {
+                    let sub = Arc::clone(&self.subscriber);
+                    self.resync_retry_task = Some(cx.spawn(async move |weak_self, cx| {
+                        smol::Timer::after(Duration::from_millis(250)).await;
+                        let _ = weak_self.update(cx, |this, _| {
+                            this.resync_retry_task = None;
+                        });
+                        if let Ok(s) = sub.lock() {
+                            s.rearm_wakeup();
+                        }
+                    }));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Callable directly by existing replay/acceptance tests and benchmarks.
     pub fn poll_service_and_chat(&mut self, cx: &mut Context<Self>) {
         let updated_chat = self.service.tick_chat_stream();
         self.chat.update(cx, |store, cx| {
             store.replay = updated_chat;
             cx.notify();
         });
-        let svc = self.service.clone();
-        let events = {
-            if let Ok(mut sub) = self.subscriber.lock() {
-                sub.drain(|| svc.snapshot().expect("resync snapshot"))
-            } else {
-                Vec::new()
-            }
-        };
-        if !events.is_empty() {
-            for ev in events {
-                self.apply_service_event(ev, cx);
-            }
-            cx.notify();
-        }
+        self.drain_service_events(cx);
     }
 
     pub(crate) fn refresh_all_stores(&mut self, cx: &mut Context<Self>) {
@@ -327,9 +387,8 @@ impl WorkspaceWindow {
                     f.apply_snapshot(&snapshot);
                     cx.notify();
                 });
-                if snapshot.locked {
-                    self.active_review = None;
-                }
+                self.reconcile_active_review_on_resync(&snapshot, cx);
+                self.refresh_host_readonly_store(cx);
             }
             ServiceEventKind::InboxUpdated { .. } => {
                 self.refresh_all_stores(cx);
@@ -390,7 +449,108 @@ impl WorkspaceWindow {
                     cx.notify();
                 });
             }
+            ServiceEventKind::WorkspaceUpdated { .. } => {
+                cx.notify();
+            }
             ServiceEventKind::ProgressCoalesced { .. } => {}
+        }
+    }
+
+    fn reconcile_active_review_on_resync(
+        &mut self,
+        snapshot: &cloak_desktop_service::ServiceSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if snapshot.locked {
+            self.active_review = None;
+            return;
+        }
+        let Some(review) = self.active_review.as_ref() else {
+            return;
+        };
+        let proposal_id = review.proposal_id.clone();
+        let prev_rev = review.revision;
+        let prev_gen = review.service_generation;
+        let prev_state = review.projection.review_state.clone();
+        let prev_digest = review.projection.plan_digest_sha256.clone();
+        let prev_op = review.projection.operation.clone();
+
+        let is_terminal = |st: &str| {
+            matches!(
+                st,
+                "declined"
+                    | "grant_revoked"
+                    | "caller_disconnected"
+                    | "cancelled"
+                    | "cancelled_before_dispatch"
+                    | "expired"
+                    | "confirmed"
+                    | "completed"
+                    | "reverted_with_fees"
+            )
+        };
+        let Some(entry) = snapshot
+            .inbox
+            .iter()
+            .find(|item| item.proposal_id == proposal_id)
+        else {
+            self.active_review = None;
+            self.session.update(cx, |s, cx| {
+                s.last_notice = Some(format!(
+                    "Closed review for {proposal_id}: proposal is no longer present."
+                ));
+                cx.notify();
+            });
+            return;
+        };
+        if is_terminal(&entry.state) {
+            self.active_review = None;
+            self.session.update(cx, |s, cx| {
+                s.last_notice = Some(format!(
+                    "Closed review for {proposal_id}: request is now '{}'.",
+                    entry.state
+                ));
+                cx.notify();
+            });
+            return;
+        }
+        match self.service.open_owner_review(&proposal_id) {
+            Ok(proj) => {
+                if is_terminal(&proj.review_state) {
+                    self.active_review = None;
+                    self.session.update(cx, |s, cx| {
+                        s.last_notice = Some(format!(
+                            "Closed review for {proposal_id}: request is now '{}'.",
+                            proj.review_state
+                        ));
+                        cx.notify();
+                    });
+                    return;
+                }
+                let live_gen = snapshot.service_generation;
+                let drifted = proj.plan.revision != prev_rev
+                    || live_gen != prev_gen
+                    || proj.plan_digest_sha256 != prev_digest
+                    || proj.review_state != prev_state;
+                let op_changed = proj.operation != prev_op;
+                if let Some(active) = self.active_review.as_mut()
+                    && (drifted || op_changed)
+                {
+                    let reason = if drifted {
+                        active.checked_acks.clear();
+                        Some(format!(
+                            "Proposal changed while resyncing (rev {}, state '{}'). Prior review acknowledgments were cleared.",
+                            proj.plan.revision, proj.review_state
+                        ))
+                    } else {
+                        None
+                    };
+                    active.replace_on_update(proj, live_gen, reason);
+                }
+            }
+            Err(_) => {
+                self.active_review = None;
+            }
         }
     }
 
@@ -516,12 +676,14 @@ impl WorkspaceWindow {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("Chat stream chunks: {chat_chunks}")),
-                    )
+                    .when(self.service.is_fixture_mode(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("Chat stream chunks: {chat_chunks}")),
+                        )
+                    })
                     .when(sess.locked, |el| {
                         el.child(
                             Button::new("topbar-unlock")

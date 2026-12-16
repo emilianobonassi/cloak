@@ -3,7 +3,7 @@
 //! tombstoned delete, and clear saved vs unsaved badges (`PRD §4.1, §11.1`).
 
 use super::state::ChatViewCtx;
-use cloak_desktop_service::{ChatMode, ConversationThread};
+use cloak_desktop_service::{ChatMode, ConversationThread, ThreadSidebarSummary};
 use cloak_ui_kit::{end_truncate, human_plural};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub(crate) fn render_thread_sidebar(
-    threads: &[ConversationThread],
+    threads: &[ThreadSidebarSummary],
     active_thread: Option<&ConversationThread>,
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
@@ -34,7 +34,7 @@ pub(crate) fn render_thread_sidebar(
     let search_input = ui_read.search_input.clone();
     let rename_input = ui_read.rename_input.clone();
 
-    let filtered: Vec<&ConversationThread> = threads
+    let filtered: Vec<&ThreadSidebarSummary> = threads
         .iter()
         .filter(|t| {
             if q_lower.is_empty() {
@@ -42,9 +42,7 @@ pub(crate) fn render_thread_sidebar(
             }
             t.title.to_ascii_lowercase().contains(&q_lower)
                 || t.selected_model.to_ascii_lowercase().contains(&q_lower)
-                || t.messages
-                    .iter()
-                    .any(|m| m.content.to_ascii_lowercase().contains(&q_lower))
+                || t.search_preview.to_ascii_lowercase().contains(&q_lower)
         })
         .collect();
 
@@ -244,9 +242,8 @@ pub(crate) fn render_thread_sidebar(
                                             svc.workspace_save_thread_draft(&prev_id, &cur_draft);
                                             let next = svc.workspace_select_thread(&tid);
                                             let fresh_draft = next
-                                                .threads
-                                                .iter()
-                                                .find(|t| t.id == next.active_thread_id)
+                                                .active_thread
+                                                .as_deref()
                                                 .map(|t| t.draft.clone())
                                                 .unwrap_or_default();
                                             inp.update(cx, |s, cx| {
@@ -283,7 +280,7 @@ pub(crate) fn render_thread_sidebar(
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!(
                                             "{badge} · {} · {}",
-                                            t.run_state.label(),
+                                            t.run_state_label,
                                             t.updated_at
                                         )),
                                 ),
@@ -424,7 +421,7 @@ pub(crate) fn render_thread_sidebar(
                                             .on_click(move |_, window, cx| {
                                                 let next = svc_d.workspace_delete_thread(&tid_del);
                                                 if let Some(failed) = next
-                                                    .threads
+                                                    .thread_summaries
                                                     .iter()
                                                     .find(|t| t.id == tid_del)
                                                 {
@@ -443,9 +440,8 @@ pub(crate) fn render_thread_sidebar(
                                                     });
                                                 } else {
                                                     let next_draft = next
-                                                        .threads
-                                                        .iter()
-                                                        .find(|t| t.id == next.active_thread_id)
+                                                        .active_thread
+                                                        .as_deref()
                                                         .map(|t| t.draft.clone())
                                                         .unwrap_or_default();
                                                     inp_d.update(cx, |s, cx| {
