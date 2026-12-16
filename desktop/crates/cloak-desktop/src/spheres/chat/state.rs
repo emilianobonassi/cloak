@@ -124,6 +124,7 @@ pub(crate) struct ChatUiState {
     pub restored_draft_run_gen: u64,
     pub dictation_generation: Option<u64>,
     pub last_synced_dictated_draft: String,
+    pub last_playback_error: Option<String>,
 }
 
 impl ChatUiState {
@@ -178,6 +179,7 @@ impl ChatUiState {
             restored_draft_run_gen: 0,
             dictation_generation: None,
             last_synced_dictated_draft: String::new(),
+            last_playback_error: None,
         }
     }
 

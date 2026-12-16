@@ -3,7 +3,7 @@
 //!   `MemoryGovernor` admission, 60-second idle unload, policy-downgrade download teardown,
 //!   and narrow per-OS audio playback adapter).
 //! - Capability B: On-Device Dictation (honest per-OS availability, `initial_prefix` draft
-//!   preservation, generation-token fencing, zero cloud speech).
+//!   preservation, live-edit sync, generation-token fencing, zero cloud speech).
 //! - Capability C: Encrypted Voice Notes (`voice-inbox.sqlite3` encrypted at rest with
 //!   `cloak_core::SecretStore` and `"regents-cloak/voice/v1/{id}"`, strictly `127.0.0.1`
 //!   loopback local summarization).
@@ -17,22 +17,23 @@ use cloak_core::models::{
 use cloak_core::security_profile::{DoorRoute, SecurityProfile, check_provisioning_allowed};
 use cloak_core::state::CloakConfig;
 use cloak_core::storage::{
-    PathKeyedCache, SecretStore, configure_child_death_signal, make_owner_only_dir,
-    open_regular_file_no_follow, reject_symlink_path, set_owner_only_file_permissions,
+    PathKeyedCache, ProcessJobObject, SecretStore, configure_child_death_signal,
+    make_owner_only_dir, open_regular_file_no_follow, reject_symlink_path,
+    set_owner_only_file_permissions,
 };
 use cloak_core::{DEFAULT_AUXILIARY_IDLE_TIMEOUT, sha256_file_hex};
 use cloak_door::{
     LoopbackUpstreamAdapter, StreamEvent, UpstreamAdapter, canonicalize_loopback_to_numeric,
     discover_loopback_servers, is_loopback_url,
 };
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -59,6 +60,8 @@ const VOICE_NOTES_DB_FILE: &str = "voice-inbox.sqlite3";
 const MAX_WAV_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TRANSCRIPT_BYTES: usize = 128_000;
 const MAX_TITLE_CHARS: usize = 256;
+const WAV_TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(240);
+const SYNTH_TIMEOUT: Duration = Duration::from_secs(120);
 
 const NO_LOCAL_MODEL_MSG: &str =
     "Download or start a local model on 127.0.0.1 to summarize offline.";
@@ -66,6 +69,8 @@ const NOTES_UNREADABLE_MSG: &str =
     "Cloak could not read your voice notes. Restart Cloak, then try again.";
 const NOTE_UNSAVED_MSG: &str = "Cloak could not save this voice note. Try again.";
 const SUMMARY_UNSAVED_MSG: &str = "Cloak could not save the summary. Try again.";
+const TAMPERED_PACK_MSG: &str = "The downloaded Supertonic 3 files changed or failed SHA-256 \
+    verification. Download Supertonic 3 again in Local -> Voice.";
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -228,6 +233,7 @@ pub struct SpeechOutputCapability {
     pub engine_label: String,
     pub audio_backend: Option<String>,
     pub synthesis_runtime_staged: bool,
+    pub unavailable_reason: Option<String>,
 }
 
 impl SpeechOutputCapability {
@@ -236,23 +242,45 @@ impl SpeechOutputCapability {
             "macos" => "Supertonic 3 (CoreML / ONNX · Apple Neural Engine · 60s idle unload)",
             "windows" => "Supertonic 3 ONNX (DirectML / CPU · offline · 60s idle unload)",
             _ => "Supertonic 3 ONNX (Vulkan / CPU · offline · 60s idle unload)",
-        }
-        .to_owned();
+        };
+        let audio_backend = detect_audio_playback_backend(os);
+        let synthesis_runtime_staged = locate_supertonic_runtime(data_dir).is_some();
+        let unavailable_reason = if audio_backend.is_none() {
+            Some(
+                "No local audio output backend was detected on this host \
+                 (macOS afplay, Windows SoundPlayer, or Linux paplay/aplay required)."
+                    .to_owned(),
+            )
+        } else if !synthesis_runtime_staged {
+            Some(
+                "Offline Supertonic 3 synthesis runtime (`cloak-supertonic`) is not bundled \
+                 in this GPUI build yet. Verified weights are stored safely on disk."
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         Self {
             os: os.to_owned(),
-            engine_label,
-            audio_backend: detect_audio_playback_backend(os),
-            synthesis_runtime_staged: locate_supertonic_runtime(data_dir).is_some(),
+            engine_label: engine_label.to_owned(),
+            audio_backend,
+            synthesis_runtime_staged,
+            unavailable_reason,
         }
     }
 }
 
 /// Capability B — Honest per-OS on-device dictation capability (never cloud speech).
+///
+/// Strictly separates OS support, live microphone helper readiness (`live_mic_available`),
+/// and offline local WAV import readiness (`local_wav_import_available`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DictationCapability {
     pub os: String,
-    pub available: bool,
+    pub os_supported: bool,
+    pub live_mic_available: bool,
+    pub local_wav_import_available: bool,
     pub engine_name: String,
     pub detail: String,
     pub unavailable_reason: Option<String>,
@@ -267,45 +295,67 @@ impl DictationCapability {
     pub fn for_os_with_data_dir(os: &str, data_dir: Option<&Path>) -> Self {
         let helper_staged = locate_dictation_helper(data_dir).is_some();
         match os {
-            "macos" => Self {
-                os: os.to_owned(),
-                available: true,
-                engine_name: "FluidAudio / Apple Speech".to_owned(),
-                detail: concat!(
-                    "On-device macOS dictation via FluidAudio / Apple Speech helper ",
-                    "(zero cloud audio upload)."
-                )
-                .to_owned(),
-                unavailable_reason: None,
-                helper_staged,
-            },
-            "windows" => Self {
-                os: os.to_owned(),
-                available: true,
-                engine_name: "Windows Speech (local helper)".to_owned(),
-                detail: concat!(
-                    "On-device Windows Speech local helper (voice-transcribe.ps1 · ",
-                    "zero cloud audio upload)."
-                )
-                .to_owned(),
-                unavailable_reason: None,
-                helper_staged,
-            },
+            "macos" => {
+                let unavailable_reason = (!helper_staged).then(|| {
+                    "On-device FluidAudio / Apple Speech dictation runtime is not bundled in \
+                     this GPUI build yet. Your active draft stays untouched."
+                        .to_owned()
+                });
+                Self {
+                    os: os.to_owned(),
+                    os_supported: true,
+                    live_mic_available: helper_staged,
+                    local_wav_import_available: helper_staged,
+                    engine_name: "FluidAudio / Apple Speech".to_owned(),
+                    detail: if helper_staged {
+                        "On-device macOS dictation via FluidAudio / Apple Speech helper \
+                         (zero cloud audio upload)."
+                    } else {
+                        "On-device macOS FluidAudio / Apple Speech runtime not bundled yet \
+                         (zero cloud speech)."
+                    }
+                    .to_owned(),
+                    unavailable_reason,
+                    helper_staged,
+                }
+            }
+            "windows" => {
+                let unavailable_reason = (!helper_staged).then(|| {
+                    "Live microphone dictation runtime is not bundled in this GPUI build yet \
+                     (offline local WAV import via Windows Speech is available in Local -> Voice)."
+                        .to_owned()
+                });
+                Self {
+                    os: os.to_owned(),
+                    os_supported: true,
+                    live_mic_available: helper_staged,
+                    local_wav_import_available: true,
+                    engine_name: "Windows Speech (local helper)".to_owned(),
+                    detail: if helper_staged {
+                        "On-device Windows Speech live mic + local WAV transcription \
+                         (voice-transcribe.ps1 · zero cloud audio upload)."
+                    } else {
+                        "Offline local WAV transcription via Windows Speech (voice-transcribe.ps1) \
+                         is ready; live microphone dictation runtime is not bundled yet."
+                    }
+                    .to_owned(),
+                    unavailable_reason,
+                    helper_staged,
+                }
+            }
             _ => Self {
                 os: os.to_owned(),
-                available: false,
+                os_supported: false,
+                live_mic_available: false,
+                local_wav_import_available: false,
                 engine_name: "Unavailable on Linux".to_owned(),
-                detail: concat!(
-                    "On-device offline speech-to-text is not yet available on Linux ",
-                    "(no local offline STT worker is staged)."
-                )
-                .to_owned(),
-                unavailable_reason: Some(
-                    concat!(
-                        "On-device dictation is not yet available on Linux. ",
-                        "Cloak waits for a local offline STT worker and never uses cloud speech."
-                    )
+                detail: "On-device offline speech-to-text is not yet available on Linux \
+                    (no local offline STT worker is staged)."
                     .to_owned(),
+                unavailable_reason: Some(
+                    "On-device dictation is not yet available on Linux. Cloak waits for a local \
+                     offline STT worker and never uses cloud speech."
+                        .to_owned(),
                 ),
                 helper_staged: false,
             },
@@ -364,19 +414,38 @@ pub struct VoiceNote {
     pub model_used: Option<String>,
 }
 
-/// Read-only snapshot of all 3 Local Voice capabilities for GPUI rendering.
+/// Output of on-device PCM WAV transcription including parsed audio duration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscribedWav {
+    pub transcript: String,
+    pub duration_seconds: f64,
+}
+
+/// Read-only, strictly side-effect-free snapshot of all 3 Local Voice capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceDomainSnapshot {
     pub pack_state: VoicePackState,
     pub playback_state: PlaybackState,
+    /// Verified 7-file Supertonic 3 weights present on disk.
+    pub pack_installed: bool,
+    /// True ONLY when verified weights, local synthesis runtime, and OS audio backend are all ready.
+    pub synthesis_available: bool,
+    /// True ONLY when an on-device live-microphone dictation helper is actually present on this host.
+    pub live_mic_available: bool,
+    /// True when offline local PCM WAV transcription is available (distinct from live microphone).
+    pub local_wav_import_available: bool,
     pub speech_output_capability: SpeechOutputCapability,
     pub dictation_capability: DictationCapability,
     pub dictation_state: DictationState,
+    /// Most recent cleanly completed dictation `(generation, composed_draft)` so fast
+    /// one-shot dictation helpers never drop their final transcript before the next UI frame.
+    pub dictation_last_completed: Option<(u64, String)>,
     pub pack_total_bytes: u64,
     pub pack_file_count: usize,
     pub idle_unload_secs: u64,
     pub voice_notes_db_path: PathBuf,
+    pub notes_revision: u64,
 }
 
 /// Appends dictated `transcript` cleanly onto `initial_prefix` without ever clobbering the user's
@@ -400,8 +469,7 @@ pub fn compose_dictated_draft(initial_prefix: &str, transcript: &str) -> String 
     }
 }
 
-/// Strips markdown, fenced code blocks, and `<think>` blocks for natural offline read-aloud
-/// (parity with `VoiceText.swift::spoken(from:)` without extra regex dependencies).
+/// Strips markdown, fenced code blocks, and `<think>` blocks for natural offline read-aloud.
 pub fn spoken_text_from_markdown(markdown: &str) -> String {
     let trimmed = markdown.trim();
     if trimmed.is_empty() {
@@ -411,22 +479,17 @@ pub fn spoken_text_from_markdown(markdown: &str) -> String {
     let no_fences = strip_fenced_code_blocks(&no_think);
     let mut lines_out = Vec::new();
     for raw_line in no_fences.lines() {
-        let mut line = raw_line.trim();
-        if line.is_empty() {
+        let line = raw_line.trim();
+        if line.is_empty() || is_horizontal_rule(line) {
             continue;
         }
-        if is_horizontal_rule(line) {
-            continue;
-        }
-        line = strip_heading_or_quote_or_bullet(line);
-        let inline = clean_inline_markdown(line);
+        let inline = clean_inline_markdown(strip_heading_or_quote_or_bullet(line));
         let collapsed = inline.split_whitespace().collect::<Vec<_>>().join(" ");
         if !collapsed.is_empty() && collapsed != "." {
             lines_out.push(collapsed);
         }
     }
-    let joined = lines_out.join(". ");
-    let normalized = joined.replace("..", ".").replace(". .", ".");
+    let normalized = lines_out.join(". ").replace("..", ".").replace(". .", ".");
     let final_txt = normalized.trim();
     if final_txt == "." {
         String::new()
@@ -440,10 +503,10 @@ fn strip_delimited_blocks(input: &str, open: &str, close: &str, replacement: &st
     let mut rest = input;
     while let Some(start) = rest.find(open) {
         out.push_str(&rest[..start]);
-        let after_open = &rest[start + open.len()..];
-        if let Some(end) = after_open.find(close) {
+        let after = &rest[start + open.len()..];
+        if let Some(end) = after.find(close) {
             out.push_str(replacement);
-            rest = &after_open[end + close.len()..];
+            rest = &after[end + close.len()..];
         } else {
             return out;
         }
@@ -457,11 +520,9 @@ fn strip_fenced_code_blocks(input: &str) -> String {
     let mut in_fence = false;
     for line in input.lines() {
         if line.trim_start().starts_with("```") {
-            if !in_fence {
-                in_fence = true;
+            in_fence = !in_fence;
+            if in_fence {
                 out.push_str("\nCode block omitted.\n");
-            } else {
-                in_fence = false;
             }
             continue;
         }
@@ -498,14 +559,13 @@ fn strip_heading_or_quote_or_bullet(mut line: &str) -> &str {
             line = rest.trim_start();
             continue;
         }
-        break;
+        return line;
     }
-    line
 }
 
 fn clean_inline_markdown(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
     let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '!' && chars.get(i + 1) == Some(&'[') {
@@ -518,24 +578,21 @@ fn clean_inline_markdown(line: &str) -> String {
             i = next_i;
             continue;
         }
-        if (chars[i] == 'h' || chars[i] == 'H')
+        if matches!(chars[i], 'h' | 'H')
             && let Some(next_i) = parse_http_url(&chars, i)
         {
             out.push_str("link");
             i = next_i;
             continue;
         }
-        if matches!(chars[i], '`' | '*' | '~') {
-            i += 1;
-            continue;
-        }
-        if chars[i] == '_'
-            && (chars.get(i + 1) == Some(&'_')
-                || i == 0
-                || chars
-                    .get(i.saturating_sub(1))
-                    .is_some_and(|c| !c.is_alphanumeric())
-                || chars.get(i + 1).is_none_or(|c| !c.is_alphanumeric()))
+        if matches!(chars[i], '`' | '*' | '~')
+            || (chars[i] == '_'
+                && (chars.get(i + 1) == Some(&'_')
+                    || i == 0
+                    || chars
+                        .get(i.saturating_sub(1))
+                        .is_some_and(|c| !c.is_alphanumeric())
+                    || chars.get(i + 1).is_none_or(|c| !c.is_alphanumeric())))
         {
             i += 1;
             continue;
@@ -547,22 +604,12 @@ fn clean_inline_markdown(line: &str) -> String {
 }
 
 fn parse_md_link(chars: &[char], start: usize) -> Option<(String, usize)> {
-    let mut j = start + 1;
-    while j < chars.len() && chars[j] != ']' {
-        j += 1;
-    }
-    if j >= chars.len() || chars.get(j + 1) != Some(&'(') {
+    let j = (start + 1..chars.len()).find(|&idx| chars[idx] == ']')?;
+    if chars.get(j + 1) != Some(&'(') {
         return None;
     }
-    let mut k = j + 2;
-    while k < chars.len() && chars[k] != ')' {
-        k += 1;
-    }
-    if k >= chars.len() {
-        return None;
-    }
-    let label: String = chars[start + 1..j].iter().collect();
-    Some((label, k + 1))
+    let k = (j + 2..chars.len()).find(|&idx| chars[idx] == ')')?;
+    Some((chars[start + 1..j].iter().collect(), k + 1))
 }
 
 fn parse_http_url(chars: &[char], start: usize) -> Option<usize> {
@@ -571,11 +618,43 @@ fn parse_http_url(chars: &[char], start: usize) -> Option<usize> {
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
         return None;
     }
-    let mut j = start;
-    while j < chars.len() && !chars[j].is_whitespace() {
-        j += 1;
+    Some(
+        (start..chars.len())
+            .find(|&idx| chars[idx].is_whitespace())
+            .unwrap_or(chars.len()),
+    )
+}
+
+/// Parses duration in seconds from a validated RIFF/WAVE PCM buffer.
+pub fn parse_pcm_wav_duration_secs(data: &[u8]) -> Option<f64> {
+    if data.len() < 44 || !data.starts_with(b"RIFF") || data.get(8..12) != Some(b"WAVE") {
+        return None;
     }
-    Some(j)
+    let mut pos = 12usize;
+    let (mut byte_rate, mut data_bytes) = (None::<u32>, None::<u32>);
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?);
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(size as usize);
+        if id == b"fmt " && body_start + 12 <= data.len() {
+            byte_rate = Some(u32::from_le_bytes(
+                data[body_start + 8..body_start + 12].try_into().ok()?,
+            ));
+        } else if id == b"data" {
+            let actual = (data.len().saturating_sub(body_start)).min(size as usize) as u32;
+            data_bytes = Some(actual);
+        }
+        let padded = (size as usize).saturating_add((size as usize) & 1);
+        pos = body_start.saturating_add(padded);
+        if body_end > data.len() {
+            break;
+        }
+    }
+    let rate = byte_rate.filter(|&r| r > 0)? as f64;
+    let bytes = data_bytes? as f64;
+    let secs = bytes / rate;
+    (secs.is_finite() && secs >= 0.0).then_some(secs)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,6 +666,7 @@ enum VoiceDownloadStop {
 struct PackRuntime {
     state: VoicePackState,
     download_gen: u64,
+    pending_stop: Option<VoiceDownloadStop>,
     loaded: bool,
     last_used: Option<Instant>,
     stop_tx: Option<oneshot::Sender<VoiceDownloadStop>>,
@@ -599,7 +679,9 @@ struct PackRuntime {
 struct PlaybackRuntime {
     state: PlaybackState,
     playback_gen: u64,
+    governor_in_flight: bool,
     child: Option<Child>,
+    child_job: Option<ProcessJobObject>,
     task_abort: Option<tokio::task::AbortHandle>,
     temp_wav: Option<PathBuf>,
 }
@@ -607,10 +689,13 @@ struct PlaybackRuntime {
 struct DictationRuntime {
     state: DictationState,
     dictation_gen: u64,
+    original_prefix: String,
     prefix_text: String,
     finalized_text: String,
     last_emitted_draft: String,
+    last_completed: Option<(u64, String)>,
     child: Option<Child>,
+    child_job: Option<ProcessJobObject>,
     task_abort: Option<tokio::task::AbortHandle>,
 }
 
@@ -621,6 +706,7 @@ struct VoiceDomainManager {
     playback: Mutex<PlaybackRuntime>,
     dictation: Mutex<DictationRuntime>,
     download_gate: Arc<tokio::sync::Mutex<()>>,
+    notes_revision: AtomicU64,
 }
 
 static VOICE_MANAGERS: PathKeyedCache<VoiceDomainManager> = PathKeyedCache::new();
@@ -637,6 +723,7 @@ impl VoiceDomainManager {
             pack: Mutex::new(PackRuntime {
                 state: initial_state,
                 download_gen: 1,
+                pending_stop: None,
                 loaded: false,
                 last_used: None,
                 stop_tx: None,
@@ -648,20 +735,26 @@ impl VoiceDomainManager {
             playback: Mutex::new(PlaybackRuntime {
                 state: PlaybackState::Idle,
                 playback_gen: 1,
+                governor_in_flight: false,
                 child: None,
+                child_job: None,
                 task_abort: None,
                 temp_wav: None,
             }),
             dictation: Mutex::new(DictationRuntime {
                 state: DictationState::Idle,
                 dictation_gen: 1,
+                original_prefix: String::new(),
                 prefix_text: String::new(),
                 finalized_text: String::new(),
                 last_emitted_draft: String::new(),
+                last_completed: None,
                 child: None,
+                child_job: None,
                 task_abort: None,
             }),
             download_gate: Arc::new(tokio::sync::Mutex::new(())),
+            notes_revision: AtomicU64::new(1),
         }
     }
 
@@ -679,10 +772,13 @@ impl VoiceDomainManager {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cancel_active_playback_locked(pb: &mut PlaybackRuntime) {
+    fn cancel_active_playback_locked(pb: &mut PlaybackRuntime) -> bool {
         pb.playback_gen = pb.playback_gen.saturating_add(1);
         if let Some(abort) = pb.task_abort.take() {
             abort.abort();
+        }
+        if let Some(job) = pb.child_job.take() {
+            job.terminate_all();
         }
         if let Some(mut child) = pb.child.take() {
             let _ = child.kill();
@@ -691,6 +787,7 @@ impl VoiceDomainManager {
         if let Some(wav) = pb.temp_wav.take() {
             let _ = fs::remove_file(wav);
         }
+        std::mem::take(&mut pb.governor_in_flight)
     }
 
     fn cancel_active_dictation_locked(dc: &mut DictationRuntime) {
@@ -698,32 +795,13 @@ impl VoiceDomainManager {
         if let Some(abort) = dc.task_abort.take() {
             abort.abort();
         }
+        if let Some(job) = dc.child_job.take() {
+            job.terminate_all();
+        }
         if let Some(mut child) = dc.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-    }
-
-    fn signal_download_stop(&self, stop: VoiceDownloadStop, hard_abort: bool) -> bool {
-        let mut g = self.lock_pack();
-        let mut signalled = false;
-        if let Some(flag) = g.cancel_flag.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-            signalled = true;
-        }
-        if let Some(tx) = g.stop_tx.take() {
-            let _ = tx.send(stop);
-            signalled = true;
-        }
-        if hard_abort {
-            g.download_gen = g.download_gen.saturating_add(1);
-            if let Some(abort) = g.abort_handle.take() {
-                abort.abort();
-                signalled = true;
-            }
-            g.cancel_flag = None;
-        }
-        signalled
     }
 }
 
@@ -739,22 +817,29 @@ fn ckpt_path_for(part: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn delete_partial_files(root: &Path, pins: &[SupertonicFilePin]) {
+/// Removes partial checkpoints and any incomplete pack artifacts (never deletes a complete pack).
+fn remove_incomplete_download_files(root: &Path, pins: &[SupertonicFilePin]) {
+    let all_present =
+        !pins.is_empty() && pins.iter().all(|p| file_matches_size_no_symlink(root, p));
     for p in pins {
-        let part = part_path_for(&root.join(&p.rel_path));
-        let ckpt = ckpt_path_for(&part);
+        let dest = root.join(&p.rel_path);
+        let part = part_path_for(&dest);
         let _ = fs::remove_file(&part);
-        let _ = fs::remove_file(&ckpt);
+        let _ = fs::remove_file(ckpt_path_for(&part));
+        if !all_present {
+            let _ = fs::remove_file(&dest);
+        }
+    }
+    if !all_present && root.is_dir() {
+        let _ = fs::remove_dir_all(root);
     }
 }
 
 fn file_matches_size_no_symlink(root: &Path, pin: &SupertonicFilePin) -> bool {
     let path = root.join(&pin.rel_path);
-    if reject_symlink_path(&path).is_err() {
-        return false;
-    }
-    fs::symlink_metadata(&path)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == pin.bytes)
+    reject_symlink_path(&path).is_ok()
+        && fs::symlink_metadata(&path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && m.len() == pin.bytes)
 }
 
 fn pins_total_bytes(pins: &[SupertonicFilePin]) -> u64 {
@@ -771,9 +856,7 @@ fn scan_disk_state_with_pins(
         return VoicePackState::NotInstalled;
     }
     let total = pins_total_bytes(pins);
-    let mut downloaded = 0u64;
-    let mut all_present = true;
-    let mut has_any = false;
+    let (mut downloaded, mut all_present, mut has_any) = (0u64, true, false);
     for p in pins {
         if file_matches_size_no_symlink(root, p) {
             downloaded = downloaded.saturating_add(p.bytes);
@@ -812,24 +895,27 @@ pub fn verify_supertonic_pins_in_dir(root: &Path, pins: &[SupertonicFilePin]) ->
 
 fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    std::env::split_paths(&path_var)
+        .map(|d| d.join(binary))
+        .find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+fn system_powershell() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
 }
 
 fn detect_audio_playback_backend(os: &str) -> Option<String> {
     match os {
-        "macos" => {
-            if Path::new("/usr/bin/afplay").is_file() || find_in_path("afplay").is_some() {
-                Some("afplay (CoreAudio)".to_owned())
-            } else {
-                None
-            }
-        }
+        "macos" => (Path::new("/usr/bin/afplay").is_file() || find_in_path("afplay").is_some())
+            .then(|| "afplay (CoreAudio)".to_owned()),
         "windows" => Some("PowerShell SoundPlayer (WAV)".to_owned()),
         _ => {
             if find_in_path("paplay").is_some() {
@@ -843,65 +929,41 @@ fn detect_audio_playback_backend(os: &str) -> Option<String> {
     }
 }
 
-fn locate_supertonic_runtime(data_dir: &Path) -> Option<PathBuf> {
-    if let Ok(env_bin) = std::env::var("CLOAK_SUPERTONIC_BIN") {
+fn locate_local_helper(env_var: &str, unix_name: &str, data_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var(env_var) {
         let p = PathBuf::from(env_bin.trim());
         if p.is_file() {
             return Some(p);
         }
     }
     let bin_name = if cfg!(windows) {
-        "cloak-supertonic.exe"
+        format!("{unix_name}.exe")
     } else {
-        "cloak-supertonic"
-    };
-    let in_data = data_dir.join("bin").join(bin_name);
-    if in_data.is_file() {
-        return Some(in_data);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    None
-}
-
-fn locate_dictation_helper(data_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Ok(env_bin) = std::env::var("CLOAK_DICTATION_BIN") {
-        let p = PathBuf::from(env_bin.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let bin_name = if cfg!(windows) {
-        "cloak-dictate.exe"
-    } else {
-        "cloak-dictate"
+        unix_name.to_owned()
     };
     if let Some(dir) = data_dir {
-        let in_data = dir.join("bin").join(bin_name);
+        let in_data = dir.join("bin").join(&bin_name);
         if in_data.is_file() {
             return Some(in_data);
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(bin_name);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    None
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(&bin_name)))
+        .filter(|p| p.is_file())
 }
 
-fn spawn_os_audio_player(wav_path: &Path) -> Result<Child, String> {
+fn locate_supertonic_runtime(data_dir: &Path) -> Option<PathBuf> {
+    locate_local_helper("CLOAK_SUPERTONIC_BIN", "cloak-supertonic", Some(data_dir))
+}
+
+fn locate_dictation_helper(data_dir: Option<&Path>) -> Option<PathBuf> {
+    locate_local_helper("CLOAK_DICTATION_BIN", "cloak-dictate", data_dir)
+}
+
+fn spawn_os_audio_player(wav_path: &Path) -> Result<(Child, Option<ProcessJobObject>), String> {
     #[cfg(target_os = "macos")]
-    {
+    let mut cmd = {
         let bin = if Path::new("/usr/bin/afplay").is_file() {
             PathBuf::from("/usr/bin/afplay")
         } else {
@@ -909,28 +971,18 @@ fn spawn_os_audio_player(wav_path: &Path) -> Result<Child, String> {
                 "macOS audio playback backend (`afplay`) was not found.".to_owned()
             })?
         };
-        let mut cmd = Command::new(bin);
-        cmd.arg(wav_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_child_death_signal(&mut cmd);
-        cmd.spawn()
-            .map_err(|e| format!("Could not start macOS audio playback (`afplay`): {e}"))
-    }
+        let mut c = Command::new(bin);
+        c.arg(wav_path);
+        c
+    };
     #[cfg(windows)]
-    {
+    let mut cmd = {
         use std::os::windows::process::CommandExt;
-        let ps = find_in_path("powershell.exe").unwrap_or_else(|| {
-            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        });
-        let script = concat!(
-            "$ErrorActionPreference='Stop';",
-            "$p=New-Object System.Media.SoundPlayer($args[0]);",
-            "$p.PlaySync();$p.Dispose();"
-        );
-        let mut cmd = Command::new(ps);
-        cmd.args([
+        let script = "$ErrorActionPreference='Stop';\
+            $p=New-Object System.Media.SoundPlayer($args[0]);\
+            $p.PlaySync();$p.Dispose();";
+        let mut c = Command::new(system_powershell());
+        c.args([
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
@@ -938,34 +990,112 @@ fn spawn_os_audio_player(wav_path: &Path) -> Result<Child, String> {
             script,
         ])
         .arg(wav_path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-        configure_child_death_signal(&mut cmd);
-        cmd.spawn()
-            .map_err(|e| format!("Could not start Windows WAV playback: {e}"))
-    }
+        .creation_flags(CREATE_NO_WINDOW);
+        c
+    };
     #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
+    let mut cmd = {
         let bin = find_in_path("paplay")
             .or_else(|| find_in_path("aplay"))
             .ok_or_else(|| {
-                concat!(
-                    "No local Linux audio playback backend found. ",
-                    "Install `paplay` (PulseAudio/PipeWire) or `aplay` (ALSA)."
-                )
-                .to_owned()
+                "No local Linux audio playback backend found. Install `paplay` \
+                 (PulseAudio/PipeWire) or `aplay` (ALSA)."
+                    .to_owned()
             })?;
-        let mut cmd = Command::new(bin);
-        cmd.arg(wav_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        configure_child_death_signal(&mut cmd);
-        cmd.spawn()
-            .map_err(|e| format!("Could not start Linux audio playback: {e}"))
+        let mut c = Command::new(bin);
+        c.arg(wav_path);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_child_death_signal(&mut cmd);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start local audio playback: {e}"))?;
+    let job = ProcessJobObject::attach_pid(child.id()).ok();
+    Ok((child, job))
+}
+
+/// Runs a local helper process with optional stdin payload, `ProcessJobObject` confinement,
+/// and a strict wall-clock kill timeout (preventing hung child processes on any OS).
+fn run_command_bounded(
+    mut cmd: Command,
+    stdin_payload: Option<&[u8]>,
+    timeout: Duration,
+    label: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), String> {
+    cmd.stdin(if stdin_payload.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    configure_child_death_signal(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("{label} failed: {e}"))?;
+    let job = ProcessJobObject::attach_pid(child.id()).ok();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thr = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(r) = stdout_pipe {
+            let _ = r.take(1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thr = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(r) = stderr_pipe {
+            let _ = r.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    if let Some(bytes) = stdin_payload
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let write_res = stdin.write_all(bytes);
+        drop(stdin);
+        if write_res.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(j) = job {
+                j.terminate_all();
+            }
+            return Err(format!("{label} did not accept input audio."));
+        }
     }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                if let Some(j) = job {
+                    j.terminate_all();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{label} timed out after {} seconds. Try a shorter recording.",
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                if let Some(j) = job {
+                    j.terminate_all();
+                }
+                let _ = child.kill();
+                return Err(format!("{label} stopped unexpectedly: {e}"));
+            }
+        }
+    };
+    let stdout = stdout_thr.join().unwrap_or_default();
+    let stderr = stderr_thr.join().unwrap_or_default();
+    Ok((status, stdout, stderr))
 }
 
 fn open_voice_notes_db_for_write(root: &Path) -> Result<Connection, String> {
@@ -993,10 +1123,23 @@ fn open_voice_notes_db_readonly(root: &Path) -> Result<Option<Connection>, Strin
         return Ok(None);
     }
     reject_symlink_path(&db_path).map_err(|_| NOTES_UNREADABLE_MSG.to_owned())?;
-    let db = Connection::open(&db_path).map_err(|_| NOTES_UNREADABLE_MSG.to_owned())?;
+    let db = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| NOTES_UNREADABLE_MSG.to_owned())?;
     db.busy_timeout(Duration::from_secs(5))
         .map_err(|_| NOTES_UNREADABLE_MSG.to_owned())?;
-    Ok(Some(db))
+    let has_table: bool = db
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='voice_notes'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|_| NOTES_UNREADABLE_MSG.to_owned())?
+        .unwrap_or(false);
+    Ok(has_table.then_some(db))
 }
 
 fn voice_note_aad(id: Uuid) -> String {
@@ -1137,37 +1280,45 @@ impl DesktopService {
         )
     }
 
-    /// Returns the live, side-effect-free snapshot across all 3 Local Voice capabilities.
+    /// Returns the live, strictly side-effect-free snapshot across all 3 Local Voice capabilities.
+    /// Never mutates pack state or performs filesystem scans during reads.
     pub fn voice_snapshot(&self) -> VoiceDomainSnapshot {
         let mgr = self.voice_manager();
         let os = self.platform_capabilities().os;
         let (pack_state, pack_total_bytes, pack_file_count) = {
-            let mut g = mgr.lock_pack();
-            if !matches!(g.state, VoicePackState::Downloading { .. }) {
-                let disk = scan_disk_state_with_pins(&mgr.supertonic_root, &g.pins, g.loaded);
-                if !matches!(g.state, VoicePackState::Failed { .. })
-                    || matches!(disk, VoicePackState::Ready { .. })
-                {
-                    g.state = disk;
-                }
-            }
+            let g = mgr.lock_pack();
             (g.state.clone(), pins_total_bytes(&g.pins), g.pins.len())
         };
         let playback_state = mgr.lock_playback().state.clone();
-        let dictation_state = mgr.lock_dictation().state.clone();
+        let (dictation_state, dictation_last_completed) = {
+            let dc = mgr.lock_dictation();
+            (dc.state.clone(), dc.last_completed.clone())
+        };
+        let speech_output_capability = SpeechOutputCapability::for_os(os, &mgr.data_dir);
+        let dictation_capability =
+            DictationCapability::for_os_with_data_dir(os, Some(&mgr.data_dir));
+        let pack_installed = matches!(pack_state, VoicePackState::Ready { .. });
+        let synthesis_available = pack_installed
+            && speech_output_capability.synthesis_runtime_staged
+            && speech_output_capability.audio_backend.is_some();
+        let live_mic_available = dictation_capability.live_mic_available;
+        let local_wav_import_available = dictation_capability.local_wav_import_available;
         VoiceDomainSnapshot {
             pack_state,
             playback_state,
-            speech_output_capability: SpeechOutputCapability::for_os(os, &mgr.data_dir),
-            dictation_capability: DictationCapability::for_os_with_data_dir(
-                os,
-                Some(&mgr.data_dir),
-            ),
+            pack_installed,
+            synthesis_available,
+            live_mic_available,
+            local_wav_import_available,
+            speech_output_capability,
+            dictation_capability,
             dictation_state,
+            dictation_last_completed,
             pack_total_bytes,
             pack_file_count,
             idle_unload_secs: SUPERTONIC_IDLE_UNLOAD_TIMEOUT.as_secs(),
             voice_notes_db_path: mgr.data_dir.join(VOICE_NOTES_DB_FILE),
+            notes_revision: mgr.notes_revision.load(Ordering::Relaxed),
         }
     }
 
@@ -1176,6 +1327,45 @@ impl DesktopService {
         let mgr = self.voice_manager();
         let pins = mgr.lock_pack().pins.clone();
         verify_supertonic_pins_in_dir(&mgr.supertonic_root, &pins)
+    }
+
+    /// Explicitly verifies installed Supertonic 3 SHA-256 digests and updates `VoicePackState`
+    /// honestly (`Failed` if tampered, `Ready` if valid, `NotInstalled`/`Paused` if absent).
+    pub fn voice_verify_and_update_pack_state(&self) -> bool {
+        let mgr = self.voice_manager();
+        let (pins, is_downloading) = {
+            let g = mgr.lock_pack();
+            (
+                g.pins.clone(),
+                matches!(g.state, VoicePackState::Downloading { .. }),
+            )
+        };
+        if is_downloading {
+            return false;
+        }
+        let verified = verify_supertonic_pins_in_dir(&mgr.supertonic_root, &pins);
+        if verified {
+            let mut g = mgr.lock_pack();
+            g.state = VoicePackState::Ready { loaded: g.loaded };
+        } else {
+            let disk = scan_disk_state_with_pins(&mgr.supertonic_root, &pins, false);
+            let mut g = mgr.lock_pack();
+            g.loaded = false;
+            g.last_used = None;
+            if let Some(abort) = g.idle_task_abort.take() {
+                abort.abort();
+            }
+            g.state = match disk {
+                VoicePackState::Ready { .. } => VoicePackState::Failed {
+                    reason: TAMPERED_PACK_MSG.to_owned(),
+                },
+                other => other,
+            };
+            drop(g);
+            self.zero_supertonic_governor_bytes();
+        }
+        self.notify_workspace_updated(None);
+        verified
     }
 
     /// Unconditionally cancels any active Supertonic download when posture disallows downloads.
@@ -1188,28 +1378,17 @@ impl DesktopService {
             return false;
         }
         let mgr = self.voice_manager();
-        let was_downloading = {
-            let g = mgr.lock_pack();
-            matches!(g.state, VoicePackState::Downloading { .. })
-        };
+        let was_downloading = matches!(mgr.lock_pack().state, VoicePackState::Downloading { .. });
         if !was_downloading {
             return false;
         }
-        mgr.signal_download_stop(VoiceDownloadStop::Cancel, true);
-        let pins = mgr.lock_pack().pins.clone();
-        delete_partial_files(&mgr.supertonic_root, &pins);
-        {
-            let mut g = mgr.lock_pack();
-            g.state = scan_disk_state_with_pins(&mgr.supertonic_root, &g.pins, g.loaded);
-        }
-        self.notify_workspace_updated(None);
+        let _ = self.voice_cancel_supertonic_download();
         true
     }
 
     /// Starts or resumes a verified SHA-256 download of the 7-file Supertonic 3 voice pack.
     pub fn voice_start_supertonic_download(&self) -> Result<VoiceDomainSnapshot, String> {
-        let pins: Vec<SupertonicFilePin> =
-            SUPERTONIC_PINS.iter().map(|p| p.to_owned_pin()).collect();
+        let pins = SUPERTONIC_PINS.iter().map(|p| p.to_owned_pin()).collect();
         self.voice_start_supertonic_download_with_pins_from_base(
             pins,
             DEFAULT_HUGGINGFACE_BASE_URL.to_owned(),
@@ -1241,6 +1420,7 @@ impl DesktopService {
                 return Err("Supertonic 3 is already downloading.".to_owned());
             }
             g.pins = pins.clone();
+            g.pending_stop = None;
             g.download_gen = g.download_gen.saturating_add(1);
             let existing_bytes =
                 match scan_disk_state_with_pins(&mgr.supertonic_root, &g.pins, g.loaded) {
@@ -1289,6 +1469,12 @@ impl DesktopService {
         let handle = self.runtime_bridge().spawn(async move {
             let _keep_sub = sub;
             let _gate = mgr_bg.download_gate.lock().await;
+            {
+                let g = mgr_bg.lock_pack();
+                if g.download_gen != next_gen || g.pending_stop.is_some() {
+                    return;
+                }
+            }
             let mut last_emit = Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap_or_else(Instant::now);
@@ -1305,7 +1491,7 @@ impl DesktopService {
                     let mut should_notify = false;
                     {
                         let mut g = mgr_bg.lock_pack();
-                        if g.download_gen == next_gen {
+                        if g.download_gen == next_gen && g.pending_stop.is_none() {
                             g.state = VoicePackState::Downloading {
                                 downloaded_bytes: prog.overall_bytes_downloaded.min(total_bytes),
                                 total_bytes,
@@ -1358,10 +1544,17 @@ impl DesktopService {
                 if g.download_gen != next_gen {
                     return;
                 }
+                let stop_intent = g.pending_stop.take();
                 g.stop_tx = None;
                 g.cancel_flag = None;
                 g.abort_handle = None;
-                match outcome {
+                let effective = match outcome {
+                    Ok(Err(ModelError::Cancelled)) => {
+                        Err(stop_intent.unwrap_or(VoiceDownloadStop::Pause))
+                    }
+                    other => other,
+                };
+                match effective {
                     Err(VoiceDownloadStop::Pause) => {
                         let disk =
                             scan_disk_state_with_pins(&mgr_bg.supertonic_root, &g.pins, g.loaded);
@@ -1381,26 +1574,21 @@ impl DesktopService {
                         };
                     }
                     Err(VoiceDownloadStop::Cancel) => {
-                        delete_partial_files(&mgr_bg.supertonic_root, &g.pins);
+                        remove_incomplete_download_files(&mgr_bg.supertonic_root, &g.pins);
                         g.state =
                             scan_disk_state_with_pins(&mgr_bg.supertonic_root, &g.pins, g.loaded);
                     }
                     Ok(Ok(())) => {
-                        if verify_supertonic_pins_in_dir(&mgr_bg.supertonic_root, &g.pins) {
-                            g.state = VoicePackState::Ready { loaded: g.loaded };
+                        g.state = if verify_supertonic_pins_in_dir(&mgr_bg.supertonic_root, &g.pins)
+                        {
+                            VoicePackState::Ready { loaded: g.loaded }
                         } else {
-                            g.state = VoicePackState::Failed {
-                                reason: concat!(
-                                    "Downloaded Supertonic 3 files did not match pinned ",
-                                    "SHA-256 checksums."
-                                )
-                                .to_owned(),
-                            };
-                        }
-                    }
-                    Ok(Err(ModelError::Cancelled)) => {
-                        g.state =
-                            scan_disk_state_with_pins(&mgr_bg.supertonic_root, &g.pins, g.loaded);
+                            VoicePackState::Failed {
+                                reason: "Downloaded Supertonic 3 files did not match pinned \
+                                         SHA-256 checksums."
+                                    .to_owned(),
+                            }
+                        };
                     }
                     Ok(Err(err)) => {
                         g.state = VoicePackState::Failed {
@@ -1422,10 +1610,9 @@ impl DesktopService {
         Ok(self.voice_snapshot())
     }
 
-    /// Pauses an active Supertonic 3 download, preserving partial files for resume.
+    /// Pauses an active Supertonic 3 download, preserving partial & completed files for resume.
     pub fn voice_pause_supertonic_download(&self) -> VoiceDomainSnapshot {
         let mgr = self.voice_manager();
-        mgr.signal_download_stop(VoiceDownloadStop::Pause, false);
         {
             let mut g = mgr.lock_pack();
             if let VoicePackState::Downloading {
@@ -1434,6 +1621,13 @@ impl DesktopService {
                 ..
             } = g.state
             {
+                g.pending_stop = Some(VoiceDownloadStop::Pause);
+                if let Some(flag) = g.cancel_flag.as_ref() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                if let Some(tx) = g.stop_tx.take() {
+                    let _ = tx.send(VoiceDownloadStop::Pause);
+                }
                 g.state = VoicePackState::Paused {
                     downloaded_bytes,
                     total_bytes,
@@ -1444,29 +1638,63 @@ impl DesktopService {
         self.voice_snapshot()
     }
 
-    /// Cancels an active or paused Supertonic 3 download and deletes partial `.part` files.
+    /// Cancels an active, paused, or failed Supertonic 3 download and cleans incomplete files.
+    /// Never deletes an already-complete `Ready` pack (use `voice_remove_supertonic_pack`).
     pub fn voice_cancel_supertonic_download(&self) -> VoiceDomainSnapshot {
         let mgr = self.voice_manager();
-        let signalled = mgr.signal_download_stop(VoiceDownloadStop::Cancel, true);
-        let pins = mgr.lock_pack().pins.clone();
-        delete_partial_files(&mgr.supertonic_root, &pins);
-        {
+        let (pins, cancel_gen, was_ready) = {
             let mut g = mgr.lock_pack();
-            if !signalled || !matches!(g.state, VoicePackState::Ready { .. }) {
-                g.state = scan_disk_state_with_pins(&mgr.supertonic_root, &g.pins, g.loaded);
+            let ready = matches!(g.state, VoicePackState::Ready { .. });
+            g.pending_stop = Some(VoiceDownloadStop::Cancel);
+            g.download_gen = g.download_gen.saturating_add(1);
+            if let Some(flag) = g.cancel_flag.take() {
+                flag.store(true, Ordering::SeqCst);
             }
+            if let Some(tx) = g.stop_tx.take() {
+                let _ = tx.send(VoiceDownloadStop::Cancel);
+            }
+            if let Some(abort) = g.abort_handle.take() {
+                abort.abort();
+            }
+            if !ready {
+                g.state = VoicePackState::NotInstalled;
+            }
+            (g.pins.clone(), g.download_gen, ready)
+        };
+        if !was_ready {
+            remove_incomplete_download_files(&mgr.supertonic_root, &pins);
+            // Post-gate sweep ensures no aborting parallel worker leaves straggling `.part` files.
+            let mgr_bg = Arc::clone(&mgr);
+            self.runtime_bridge().spawn(async move {
+                let _gate = mgr_bg.download_gate.lock().await;
+                let g = mgr_bg.lock_pack();
+                if g.download_gen == cancel_gen && !matches!(g.state, VoicePackState::Ready { .. })
+                {
+                    remove_incomplete_download_files(&mgr_bg.supertonic_root, &g.pins);
+                }
+            });
         }
         self.notify_workspace_updated(None);
         self.voice_snapshot()
     }
 
-    /// Stops playback, unloads Supertonic from RAM/MemoryGovernor, and removes installed files.
+    /// Stops playback, releases Supertonic from RAM/MemoryGovernor, and removes installed files.
     pub fn voice_remove_supertonic_pack(&self) -> VoiceDomainSnapshot {
         self.voice_stop_playback();
         let mgr = self.voice_manager();
-        mgr.signal_download_stop(VoiceDownloadStop::Cancel, true);
-        {
+        let remove_gen = {
             let mut g = mgr.lock_pack();
+            g.pending_stop = Some(VoiceDownloadStop::Cancel);
+            g.download_gen = g.download_gen.saturating_add(1);
+            if let Some(flag) = g.cancel_flag.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(tx) = g.stop_tx.take() {
+                let _ = tx.send(VoiceDownloadStop::Cancel);
+            }
+            if let Some(abort) = g.abort_handle.take() {
+                abort.abort();
+            }
             if let Some(idle_abort) = g.idle_task_abort.take() {
                 idle_abort.abort();
             }
@@ -1474,20 +1702,48 @@ impl DesktopService {
             g.last_used = None;
             let _ = fs::remove_dir_all(&mgr.supertonic_root);
             g.state = VoicePackState::NotInstalled;
-        }
-        self.evict_supertonic_governor_now();
+            g.download_gen
+        };
+        let mgr_bg = Arc::clone(&mgr);
+        self.runtime_bridge().spawn(async move {
+            let _gate = mgr_bg.download_gate.lock().await;
+            let g = mgr_bg.lock_pack();
+            if g.download_gen == remove_gen {
+                let _ = fs::remove_dir_all(&mgr_bg.supertonic_root);
+            }
+        });
+        self.zero_supertonic_governor_bytes();
         self.notify_workspace_updated(None);
         self.voice_snapshot()
     }
 
-    fn evict_supertonic_governor_now(&self) {
+    /// Releases ONLY `SupertonicVoice`'s byte reservation in `MemoryGovernor` without ever
+    /// calling `sweep_idle_all(future)` (so unrelated auxiliary runtimes stay untouched).
+    fn zero_supertonic_governor_bytes(&self) {
         let g = self.inner.lock().expect("service lock");
         let now = Instant::now();
+        if g.governor
+            .snapshot()
+            .active_auxiliaries
+            .contains(&AuxiliaryRuntimeKind::SupertonicVoice)
+        {
+            let _ = g.governor.try_acquire_auxiliary(
+                AuxiliaryRuntimeKind::SupertonicVoice,
+                0,
+                LeasePriority::ExplicitCompute,
+                now,
+            );
+            let _ = g
+                .governor
+                .release_auxiliary(AuxiliaryRuntimeKind::SupertonicVoice, now);
+        }
+    }
+
+    fn release_governor_in_flight(&self, now: Instant) {
+        let g = self.inner.lock().expect("service lock");
         let _ = g
             .governor
             .release_auxiliary(AuxiliaryRuntimeKind::SupertonicVoice, now);
-        let future = now + SUPERTONIC_IDLE_UNLOAD_TIMEOUT + Duration::from_secs(1);
-        let _ = g.governor.sweep_idle_all(future);
     }
 
     /// Releases Supertonic 3 buffers & `MemoryGovernor` reservation if idle for at least `max_idle`.
@@ -1498,22 +1754,18 @@ impl DesktopService {
     /// Deterministic clock-injected idle unload helper (for exact 60-second verification).
     pub fn voice_unload_if_idle_at(&self, now: Instant, max_idle: Duration) -> bool {
         let mgr = self.voice_manager();
-        let active_playback = matches!(
+        if matches!(
             mgr.lock_playback().state,
             PlaybackState::Synthesizing { .. } | PlaybackState::Playing { .. }
-        );
-        if active_playback {
+        ) {
             return false;
         }
         let unloaded = {
             let mut g = mgr.lock_pack();
-            if !g.loaded {
-                return false;
-            }
             let Some(used) = g.last_used else {
                 return false;
             };
-            if now.saturating_duration_since(used) < max_idle {
+            if !g.loaded || now.saturating_duration_since(used) < max_idle {
                 return false;
             }
             g.loaded = false;
@@ -1527,14 +1779,12 @@ impl DesktopService {
             true
         };
         if unloaded {
-            let svc_g = self.inner.lock().expect("service lock");
-            let sweep_at = if max_idle < SUPERTONIC_IDLE_UNLOAD_TIMEOUT {
-                now + SUPERTONIC_IDLE_UNLOAD_TIMEOUT + Duration::from_secs(1)
+            if max_idle >= SUPERTONIC_IDLE_UNLOAD_TIMEOUT {
+                let svc_g = self.inner.lock().expect("service lock");
+                let _ = svc_g.governor.sweep_idle_all(now);
             } else {
-                now
-            };
-            let _ = svc_g.governor.sweep_idle_all(sweep_at);
-            drop(svc_g);
+                self.zero_supertonic_governor_bytes();
+            }
             self.notify_workspace_updated(None);
         }
         unloaded
@@ -1546,8 +1796,7 @@ impl DesktopService {
         let mgr_bg = Arc::clone(&mgr);
         let handle = self.runtime_bridge().spawn(async move {
             tokio::time::sleep(SUPERTONIC_IDLE_UNLOAD_TIMEOUT).await;
-            let still_same_use = mgr_bg.lock_pack().last_used == Some(expected_last_used);
-            if still_same_use {
+            if mgr_bg.lock_pack().last_used == Some(expected_last_used) {
                 let _ = svc_bg.voice_unload_if_idle(SUPERTONIC_IDLE_UNLOAD_TIMEOUT);
             }
         });
@@ -1558,14 +1807,13 @@ impl DesktopService {
     }
 
     /// Toggles offline Supertonic read-aloud for `(turn_id, text)`.
-    /// Stops playback if `turn_id` is currently synthesizing or playing.
     pub fn voice_toggle_speak(&self, turn_id: &str, text: &str) -> Result<PlaybackState, String> {
         let mgr = self.voice_manager();
-        let same_active = match &mgr.lock_playback().state {
-            PlaybackState::Synthesizing { turn_id: cur }
-            | PlaybackState::Playing { turn_id: cur } => cur == turn_id,
-            _ => false,
-        };
+        let same_active = matches!(
+            &mgr.lock_playback().state,
+            PlaybackState::Synthesizing { turn_id: cur } | PlaybackState::Playing { turn_id: cur }
+            if cur == turn_id
+        );
         if same_active {
             return Ok(self.voice_stop_playback());
         }
@@ -1576,10 +1824,9 @@ impl DesktopService {
     ///
     /// Enforces:
     /// 1. Installed 7-file SHA-256 verification before loading.
-    /// 2. `MemoryGovernor` auxiliary admission (`AuxiliaryRuntimeKind::SupertonicVoice`).
-    /// 3. Honest error if no local synthesis runtime binary or OS audio backend is staged
-    ///    (never silently pretending audio played).
-    /// 4. 60-second idle unload after playback finishes.
+    /// 2. Honest per-OS audio backend & staged runtime binary checks BEFORE leasing memory.
+    /// 3. 1-to-1 `MemoryGovernor` auxiliary admission (`AuxiliaryRuntimeKind::SupertonicVoice`).
+    /// 4. Immediate child termination on stop/remove/replace & 60-second idle unload.
     pub fn voice_speak_text(&self, turn_id: &str, text: &str) -> Result<PlaybackState, String> {
         let spoken = spoken_text_from_markdown(text);
         if spoken.is_empty() {
@@ -1600,24 +1847,42 @@ impl DesktopService {
                 let mut g = mgr.lock_pack();
                 g.loaded = false;
                 g.last_used = None;
+                if let Some(abort) = g.idle_task_abort.take() {
+                    abort.abort();
+                }
                 g.state = VoicePackState::Failed {
-                    reason: concat!(
-                        "The downloaded Supertonic 3 files changed or failed SHA-256 ",
-                        "verification. Download Supertonic 3 again in Local -> Voice."
-                    )
-                    .to_owned(),
+                    reason: TAMPERED_PACK_MSG.to_owned(),
                 };
             }
-            self.evict_supertonic_governor_now();
-            let msg = concat!(
-                "The downloaded Supertonic 3 files changed or failed SHA-256 verification. ",
-                "Download Supertonic 3 again in Local -> Voice."
-            );
+            self.zero_supertonic_governor_bytes();
+            self.set_playback_error(TAMPERED_PACK_MSG);
+            return Err(TAMPERED_PACK_MSG.to_owned());
+        }
+
+        let os = self.platform_capabilities().os;
+        if detect_audio_playback_backend(os).is_none() {
+            let msg = "No local audio playback backend is available on this system \
+                (macOS afplay, Windows SoundPlayer, or Linux paplay/aplay required).";
             self.set_playback_error(msg);
             return Err(msg.to_owned());
         }
+        let Some(runtime_bin) = locate_supertonic_runtime(&mgr.data_dir) else {
+            let msg = "Supertonic 3 weights passed SHA-256 verification, but the local \
+                `cloak-supertonic` synthesis runtime binary is not staged yet.";
+            self.set_playback_error(msg);
+            return Err(msg.to_owned());
+        };
 
-        // Enforce MemoryGovernor auxiliary admission before loading/synthesizing.
+        // Cancel any prior active playback and release its in-flight lease BEFORE acquiring the
+        // new turn's lease so MemoryGovernor `in_flight` never leaks across turn replacement.
+        let prev_held_lease = {
+            let mut pb = mgr.lock_playback();
+            VoiceDomainManager::cancel_active_playback_locked(&mut pb)
+        };
+        if prev_held_lease {
+            self.release_governor_in_flight(Instant::now());
+        }
+
         let now = Instant::now();
         {
             let svc_g = self.inner.lock().expect("service lock");
@@ -1634,31 +1899,11 @@ impl DesktopService {
             }
         }
 
-        let os = self.platform_capabilities().os;
-        if detect_audio_playback_backend(os).is_none() {
-            self.evict_supertonic_governor_now();
-            let msg = concat!(
-                "No local audio playback backend is available on this system ",
-                "(macOS afplay, Windows SoundPlayer, or Linux paplay/aplay required)."
-            );
-            self.set_playback_error(msg);
-            return Err(msg.to_owned());
-        }
-
-        let Some(runtime_bin) = locate_supertonic_runtime(&mgr.data_dir) else {
-            self.evict_supertonic_governor_now();
-            let msg = concat!(
-                "Supertonic 3 weights passed SHA-256 verification, but the local ",
-                "`cloak-supertonic` synthesis runtime binary is not staged yet."
-            );
-            self.set_playback_error(msg);
-            return Err(msg.to_owned());
-        };
-
         let turn_owned = turn_id.to_owned();
         let next_gen = {
             let mut pb = mgr.lock_playback();
-            VoiceDomainManager::cancel_active_playback_locked(&mut pb);
+            pb.playback_gen = pb.playback_gen.saturating_add(1);
+            pb.governor_in_flight = true;
             pb.state = PlaybackState::Synthesizing {
                 turn_id: turn_owned.clone(),
             };
@@ -1681,82 +1926,49 @@ impl DesktopService {
             let tmp_dir = mgr_bg.data_dir.join("tmp");
             let _ = make_owner_only_dir(&tmp_dir);
             let wav_path = tmp_dir.join(format!("supertonic-{}.wav", Uuid::new_v4()));
-            let wav_for_synth = wav_path.clone();
-            let synth_res = tokio::task::spawn_blocking(move || {
-                let mut cmd = Command::new(&runtime_bin);
-                cmd.args([
-                    "--model-dir",
-                    &root_dir.to_string_lossy(),
-                    "--voice",
-                    SUPERTONIC_VOICE_NAME,
-                    "--out",
-                    &wav_for_synth.to_string_lossy(),
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped());
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                configure_child_death_signal(&mut cmd);
-                let mut child = cmd
-                    .spawn()
-                    .map_err(|e| format!("Failed to start Supertonic runtime: {e}"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(spoken.as_bytes());
-                }
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| format!("Supertonic runtime failed: {e}"))?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                    let detail = if stderr.is_empty() {
-                        format!("exit status {}", output.status)
-                    } else {
-                        stderr
-                    };
-                    return Err(format!("Supertonic synthesis failed: {detail}"));
-                }
-                let header = fs::read(&wav_for_synth)
-                    .map_err(|e| format!("Supertonic did not produce WAV audio: {e}"))?;
-                if header.len() < 44
-                    || !header.starts_with(b"RIFF")
-                    || header.get(8..12) != Some(b"WAVE")
-                {
-                    return Err("Supertonic runtime produced invalid WAV output.".to_owned());
-                }
-                Ok(())
-            })
+
+            // Spawn synthesis child and register it inside `pb.child` so Stop/Remove kills it!
+            let synth_res = run_cancellable_synthesis(
+                Arc::clone(&mgr_bg),
+                next_gen,
+                runtime_bin,
+                root_dir,
+                wav_path.clone(),
+                spoken,
+            )
             .await;
 
             match synth_res {
-                Ok(Ok(())) => {
+                Ok(true) => {
+                    // Verify generation AND that pack was not removed during synthesis.
+                    let pb_still_live = mgr_bg.lock_playback().playback_gen == next_gen;
+                    if !pb_still_live {
+                        let _ = fs::remove_file(&wav_path);
+                        return;
+                    }
                     let loaded_now = Instant::now();
                     let mut pk = mgr_bg.lock_pack();
+                    if !matches!(pk.state, VoicePackState::Ready { .. }) {
+                        drop(pk);
+                        let _ = fs::remove_file(&wav_path);
+                        svc_bg.finish_playback_with_error(
+                            next_gen,
+                            "Supertonic 3 pack was removed during synthesis.".to_owned(),
+                            false,
+                        );
+                        return;
+                    }
                     pk.loaded = true;
                     pk.last_used = Some(loaded_now);
                     pk.state = VoicePackState::Ready { loaded: true };
                 }
-                Ok(Err(err)) => {
+                Ok(false) => {
                     let _ = fs::remove_file(&wav_path);
-                    if !was_already_loaded {
-                        svc_bg.evict_supertonic_governor_now();
-                    }
-                    svc_bg.finish_playback_with_error(next_gen, err);
                     return;
                 }
                 Err(err) => {
                     let _ = fs::remove_file(&wav_path);
-                    if !was_already_loaded {
-                        svc_bg.evict_supertonic_governor_now();
-                    }
-                    svc_bg.finish_playback_with_error(
-                        next_gen,
-                        format!("Supertonic synthesis task interrupted: {err}"),
-                    );
+                    svc_bg.finish_playback_with_error(next_gen, err, !was_already_loaded);
                     return;
                 }
             }
@@ -1768,8 +1980,9 @@ impl DesktopService {
                     return;
                 }
                 match spawn_os_audio_player(&wav_path) {
-                    Ok(child) => {
+                    Ok((child, job)) => {
                         pb.child = Some(child);
+                        pb.child_job = job;
                         pb.temp_wav = Some(wav_path.clone());
                         pb.state = PlaybackState::Playing {
                             turn_id: turn_bg.clone(),
@@ -1777,76 +1990,33 @@ impl DesktopService {
                     }
                     Err(err) => {
                         let _ = fs::remove_file(&wav_path);
-                        pb.state = PlaybackState::Error { reason: err };
                         drop(pb);
-                        svc_bg.release_supertonic_after_playback();
-                        svc_bg.notify_workspace_updated(None);
+                        svc_bg.finish_playback_with_error(next_gen, err, false);
                         return;
                     }
                 }
             }
             svc_bg.notify_workspace_updated(None);
 
-            // Wait for audio playback process to complete without blocking Tokio worker threads.
-            let mgr_wait = Arc::clone(&mgr_bg);
-            let wait_res = tokio::task::spawn_blocking(move || {
-                loop {
-                    {
-                        let mut pb = mgr_wait.lock_playback();
-                        if pb.playback_gen != next_gen {
-                            return Ok(false);
-                        }
-                        let Some(child) = pb.child.as_mut() else {
-                            return Ok(true);
-                        };
-                        match child.try_wait() {
-                            Ok(Some(status)) => {
-                                pb.child = None;
-                                if let Some(wav) = pb.temp_wav.take() {
-                                    let _ = fs::remove_file(wav);
-                                }
-                                return if status.success() {
-                                    Ok(true)
-                                } else {
-                                    Err(format!("Local audio playback stopped ({status})."))
-                                };
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                pb.child = None;
-                                if let Some(wav) = pb.temp_wav.take() {
-                                    let _ = fs::remove_file(wav);
-                                }
-                                return Err(format!("Audio playback failed: {e}"));
-                            }
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            })
-            .await;
-
+            let wait_res = wait_playback_child(Arc::clone(&mgr_bg), next_gen).await;
             let _ = fs::remove_file(&wav_path);
             match wait_res {
-                Ok(Ok(true)) => {
-                    let mut pb = mgr_bg.lock_playback();
-                    if pb.playback_gen == next_gen {
+                Ok(true) => {
+                    let held = {
+                        let mut pb = mgr_bg.lock_playback();
+                        if pb.playback_gen != next_gen {
+                            return;
+                        }
                         pb.state = PlaybackState::Idle;
                         pb.task_abort = None;
-                    }
-                    drop(pb);
-                    svc_bg.release_supertonic_after_playback();
+                        std::mem::take(&mut pb.governor_in_flight)
+                    };
+                    svc_bg.finish_playback_release(held, false);
                     svc_bg.notify_workspace_updated(None);
                 }
-                Ok(Ok(false)) => {}
-                Ok(Err(err)) => {
-                    svc_bg.finish_playback_with_error(next_gen, err);
-                }
+                Ok(false) => {}
                 Err(err) => {
-                    svc_bg.finish_playback_with_error(
-                        next_gen,
-                        format!("Audio playback monitor interrupted: {err}"),
-                    );
+                    svc_bg.finish_playback_with_error(next_gen, err, false);
                 }
             }
         });
@@ -1864,61 +2034,62 @@ impl DesktopService {
 
     fn set_playback_error(&self, reason: &str) {
         let mgr = self.voice_manager();
-        let mut pb = mgr.lock_playback();
-        pb.state = PlaybackState::Error {
+        mgr.lock_playback().state = PlaybackState::Error {
             reason: reason.to_owned(),
         };
-        drop(pb);
         self.notify_workspace_updated(None);
     }
 
-    fn finish_playback_with_error(&self, expected_gen: u64, reason: String) {
+    fn finish_playback_with_error(&self, expected_gen: u64, reason: String, zero_bytes: bool) {
         let mgr = self.voice_manager();
-        {
+        let held = {
             let mut pb = mgr.lock_playback();
             if pb.playback_gen != expected_gen {
                 return;
             }
             pb.state = PlaybackState::Error { reason };
             pb.task_abort = None;
-        }
-        self.release_supertonic_after_playback();
+            std::mem::take(&mut pb.governor_in_flight)
+        };
+        self.finish_playback_release(held, zero_bytes);
         self.notify_workspace_updated(None);
     }
 
-    fn release_supertonic_after_playback(&self) {
+    fn finish_playback_release(&self, held_in_flight: bool, zero_bytes: bool) {
         let finished_at = Instant::now();
-        {
-            let svc_g = self.inner.lock().expect("service lock");
-            let _ = svc_g
-                .governor
-                .release_auxiliary(AuxiliaryRuntimeKind::SupertonicVoice, finished_at);
+        if held_in_flight {
+            self.release_governor_in_flight(finished_at);
         }
-        {
+        if zero_bytes {
+            self.zero_supertonic_governor_bytes();
+            return;
+        }
+        let should_schedule = {
             let mgr = self.voice_manager();
             let mut pk = mgr.lock_pack();
             if pk.loaded {
                 pk.last_used = Some(finished_at);
+                true
+            } else {
+                false
             }
+        };
+        if should_schedule {
+            self.schedule_supertonic_idle_unload(finished_at);
         }
-        self.schedule_supertonic_idle_unload(finished_at);
     }
 
     /// Stops any active Supertonic synthesis or playback immediately and starts the 60s idle timer.
     pub fn voice_stop_playback(&self) -> PlaybackState {
         let mgr = self.voice_manager();
-        let was_active = {
+        let held = {
             let mut pb = mgr.lock_playback();
-            let active = matches!(
-                pb.state,
-                PlaybackState::Synthesizing { .. } | PlaybackState::Playing { .. }
-            );
-            VoiceDomainManager::cancel_active_playback_locked(&mut pb);
+            let held = VoiceDomainManager::cancel_active_playback_locked(&mut pb);
             pb.state = PlaybackState::Idle;
-            active
+            held
         };
-        if was_active {
-            self.release_supertonic_after_playback();
+        if held {
+            self.finish_playback_release(true, false);
         }
         self.notify_workspace_updated(None);
         PlaybackState::Idle
@@ -1935,36 +2106,26 @@ impl DesktopService {
         self.notify_workspace_updated(None);
     }
 
+    // -------------------------------------------------------------------------
+    // Capability B — On-Device Dictation (zero cloud speech)
+    // -------------------------------------------------------------------------
+
     /// Starts on-device dictation while capturing `current_draft` as `initial_prefix`.
-    ///
-    /// Returns an honest error on Linux or when no local dictation helper binary is staged,
-    /// without clobbering `current_draft` or contacting any cloud service.
     pub fn voice_start_dictation(&self, current_draft: &str) -> Result<DictationState, String> {
         let mgr = self.voice_manager();
         let os = self.platform_capabilities().os;
         let cap = DictationCapability::for_os_with_data_dir(os, Some(&mgr.data_dir));
-        if !cap.available {
-            let reason = cap.unavailable_reason.unwrap_or_else(|| {
-                "On-device dictation is unavailable on this operating system.".to_owned()
-            });
+        if !cap.live_mic_available {
+            let reason = cap
+                .unavailable_reason
+                .unwrap_or_else(|| "On-device dictation is unavailable on this host.".to_owned());
             self.set_dictation_error(&reason);
             return Err(reason);
         }
         let Some(helper_bin) = locate_dictation_helper(Some(&mgr.data_dir)) else {
-            let reason = match os {
-                "macos" => concat!(
-                    "On-device FluidAudio / Apple Speech helper (`cloak-dictate`) is not ",
-                    "staged in this GPUI build yet. Your draft was preserved."
-                )
-                .to_owned(),
-                "windows" => concat!(
-                    "Live microphone dictation requires the staged `cloak-dictate` helper ",
-                    "(use Import Local WAV in Local -> Voice for Windows Speech offline ",
-                    "transcription). Your draft was preserved."
-                )
-                .to_owned(),
-                _ => "On-device dictation is unavailable on this platform.".to_owned(),
-            };
+            let reason = "On-device dictation runtime is not bundled in this build yet. \
+                          Your draft was preserved."
+                .to_owned();
             self.set_dictation_error(&reason);
             return Err(reason);
         };
@@ -1985,13 +2146,16 @@ impl DesktopService {
                     cmd.creation_flags(CREATE_NO_WINDOW);
                 }
                 configure_child_death_signal(&mut cmd);
-                cmd.spawn()
-                    .map_err(|e| format!("Could not start on-device dictation helper: {e}"))
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Could not start on-device dictation helper: {e}"))?;
+                let job = ProcessJobObject::attach_pid(child.id()).ok();
+                Ok::<_, String>((child, job))
             })
             .await;
 
-            let mut child = match spawn_res {
-                Ok(Ok(c)) => c,
+            let (mut child, job) = match spawn_res {
+                Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     svc_bg.set_dictation_error_if_gen(dict_gen, err);
                     return;
@@ -2006,22 +2170,34 @@ impl DesktopService {
             };
 
             let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
             {
                 let mut dc = mgr_bg.lock_dictation();
                 if dc.dictation_gen != dict_gen {
+                    if let Some(j) = job {
+                        j.terminate_all();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return;
                 }
                 dc.child = Some(child);
+                dc.child_job = job;
             }
+
+            let stderr_task = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                if let Some(r) = stderr {
+                    let _ = r.take(8 * 1024).read_to_end(&mut buf);
+                }
+                String::from_utf8_lossy(&buf).trim().to_owned()
+            });
 
             if let Some(out) = stdout {
                 let svc_stream = svc_bg.clone();
                 let mgr_stream = Arc::clone(&mgr_bg);
                 let _ = tokio::task::spawn_blocking(move || {
-                    let reader = BufReader::new(out);
-                    for line in reader.lines().map_while(Result::ok) {
+                    for line in BufReader::new(out).lines().map_while(Result::ok) {
                         let cleaned = line.trim();
                         if cleaned.is_empty() {
                             continue;
@@ -2045,11 +2221,41 @@ impl DesktopService {
                 .await;
             }
 
+            // Take child OUT of mutex before waiting so we never hold a lock across blocking I/O.
+            let taken_child = {
+                let mut dc = mgr_bg.lock_dictation();
+                if dc.dictation_gen != dict_gen {
+                    return;
+                }
+                dc.child_job = None;
+                dc.child.take()
+            };
+            let exit_status = if let Some(mut c) = taken_child {
+                tokio::task::spawn_blocking(move || c.wait())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            let stderr_msg = stderr_task.await.unwrap_or_default();
+
+            if let Some(status) = exit_status
+                && !status.success()
+            {
+                let detail = if stderr_msg.is_empty() {
+                    format!("On-device dictation helper stopped ({status}).")
+                } else {
+                    format!("On-device dictation failed: {stderr_msg}")
+                };
+                svc_bg.set_dictation_error_if_gen(dict_gen, detail);
+                return;
+            }
+
             let mut dc = mgr_bg.lock_dictation();
             if dc.dictation_gen == dict_gen {
-                if let Some(mut c) = dc.child.take() {
-                    let _ = c.wait();
-                }
+                let completed_draft = dc.last_emitted_draft.clone();
+                dc.last_completed = Some((dict_gen, completed_draft));
                 dc.state = DictationState::Idle;
                 dc.task_abort = None;
                 drop(dc);
@@ -2071,7 +2277,7 @@ impl DesktopService {
     pub fn voice_begin_dictation_session(&self, current_draft: &str) -> Result<u64, String> {
         let os = self.platform_capabilities().os;
         let cap = DictationCapability::for_os(os);
-        if !cap.available {
+        if !cap.os_supported {
             let reason = cap.unavailable_reason.unwrap_or_else(|| {
                 "On-device dictation is unavailable on this operating system.".to_owned()
             });
@@ -2083,9 +2289,11 @@ impl DesktopService {
             let mut dc = mgr.lock_dictation();
             VoiceDomainManager::cancel_active_dictation_locked(&mut dc);
             let next_gen = dc.dictation_gen;
+            dc.original_prefix = current_draft.to_owned();
             dc.prefix_text = current_draft.to_owned();
             dc.finalized_text.clear();
             dc.last_emitted_draft = current_draft.to_owned();
+            dc.last_completed = None;
             dc.state = DictationState::Listening {
                 initial_prefix: current_draft.to_owned(),
                 live_transcript: String::new(),
@@ -2098,8 +2306,30 @@ impl DesktopService {
         Ok(dict_gen)
     }
 
+    /// Syncs a live manual user edit from the active composer into an ongoing dictation session
+    /// so subsequent partial/final transcript chunks append cleanly without clobbering edits.
+    pub fn voice_sync_live_draft(&self, generation: u64, live_draft_now: &str) {
+        let mgr = self.voice_manager();
+        let mut dc = mgr.lock_dictation();
+        if dc.dictation_gen != generation || !matches!(dc.state, DictationState::Listening { .. }) {
+            return;
+        }
+        if live_draft_now == dc.last_emitted_draft {
+            return;
+        }
+        dc.prefix_text = live_draft_now.to_owned();
+        dc.finalized_text.clear();
+        dc.last_emitted_draft = live_draft_now.to_owned();
+        dc.state = DictationState::Listening {
+            initial_prefix: dc.original_prefix.clone(),
+            live_transcript: String::new(),
+            composed_draft: live_draft_now.to_owned(),
+            generation,
+        };
+    }
+
     /// Applies a partial or final on-device transcript chunk fenced by `generation`, preserving
-    /// `initial_prefix` and any live user edits made in the Chat composer while listening.
+    /// `initial_prefix` and any live user edits made while listening.
     pub fn voice_apply_dictation_update(
         &self,
         generation: u64,
@@ -2126,7 +2356,7 @@ impl DesktopService {
             let merged = compose_dictated_draft(&dc.prefix_text, &combined);
             dc.last_emitted_draft = merged.clone();
             dc.state = DictationState::Listening {
-                initial_prefix: dc.prefix_text.clone(),
+                initial_prefix: dc.original_prefix.clone(),
                 live_transcript: combined,
                 composed_draft: merged.clone(),
                 generation,
@@ -2142,11 +2372,13 @@ impl DesktopService {
         let mgr = self.voice_manager();
         let final_draft = {
             let mut dc = mgr.lock_dictation();
+            let active_gen = dc.dictation_gen;
             let draft = match &dc.state {
                 DictationState::Listening { composed_draft, .. } => composed_draft.clone(),
                 _ => dc.last_emitted_draft.clone(),
             };
             VoiceDomainManager::cancel_active_dictation_locked(&mut dc);
+            dc.last_completed = Some((active_gen, draft.clone()));
             dc.state = DictationState::Idle;
             draft
         };
@@ -2159,13 +2391,12 @@ impl DesktopService {
         let mgr = self.voice_manager();
         let preserved_prefix = {
             let mut dc = mgr.lock_dictation();
-            let prefix = match &dc.state {
-                DictationState::Listening { initial_prefix, .. } => initial_prefix.clone(),
-                _ => dc.prefix_text.clone(),
-            };
+            let prefix = dc.original_prefix.clone();
             VoiceDomainManager::cancel_active_dictation_locked(&mut dc);
+            dc.prefix_text = prefix.clone();
             dc.finalized_text.clear();
             dc.last_emitted_draft = prefix.clone();
+            dc.last_completed = None;
             dc.state = DictationState::Idle;
             prefix
         };
@@ -2209,6 +2440,15 @@ impl DesktopService {
 
     /// Transcribes a local PCM WAV file strictly on-device (rejecting symlinks & non-WAV input).
     pub fn voice_transcribe_local_wav(&self, wav_path: &Path) -> Result<String, String> {
+        self.voice_transcribe_local_wav_with_duration(wav_path)
+            .map(|r| r.transcript)
+    }
+
+    /// Transcribes a local PCM WAV file strictly on-device and returns both text and WAV duration.
+    pub fn voice_transcribe_local_wav_with_duration(
+        &self,
+        wav_path: &Path,
+    ) -> Result<TranscribedWav, String> {
         let invalid = || "Choose a local PCM WAV recording under 32 MB.".to_owned();
         let Some((mut file, meta)) =
             open_regular_file_no_follow(wav_path, "voice WAV recording").map_err(|_| invalid())?
@@ -2223,22 +2463,18 @@ impl DesktopService {
         if !data.starts_with(b"RIFF") || data.get(8..12) != Some(b"WAVE") {
             return Err(invalid());
         }
+        let duration_seconds = parse_pcm_wav_duration_secs(&data).unwrap_or(0.0);
+
         let os = self.platform_capabilities().os;
         if os == "linux" {
-            return Err(concat!(
-                "Offline WAV transcription is not yet available on Linux ",
-                "(no local offline STT worker is staged; cloud speech is never used)."
-            )
-            .to_owned());
+            return Err("Offline WAV transcription is not yet available on Linux \
+                 (no local offline STT worker is staged; cloud speech is never used)."
+                .to_owned());
         }
         #[cfg(windows)]
         {
-            use std::io::Write;
             use std::os::windows::process::CommandExt;
-            let ps = find_in_path("powershell.exe").unwrap_or_else(|| {
-                PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            });
-            let mut cmd = Command::new(ps);
+            let mut cmd = Command::new(system_powershell());
             cmd.args([
                 "-NoLogo",
                 "-NoProfile",
@@ -2246,72 +2482,64 @@ impl DesktopService {
                 "-Command",
                 WINDOWS_TRANSCRIBE_PS1,
             ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-            configure_child_death_signal(&mut cmd);
-            let mut child = cmd
-                .spawn()
-                .map_err(|_| "Windows Speech could not start.".to_owned())?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(&data)
-                    .map_err(|_| "Windows Speech did not accept this recording.".to_owned())?;
+            .creation_flags(CREATE_NO_WINDOW);
+            let (status, stdout, _) =
+                run_command_bounded(cmd, Some(&data), WAV_TRANSCRIBE_TIMEOUT, "Windows Speech")?;
+            if !status.success() {
+                return Err(
+                    "Offline recognition could not process this WAV. Install English \
+                     speech recognition in Windows language settings."
+                        .to_owned(),
+                );
             }
-            let out = child
-                .wait_with_output()
-                .map_err(|_| "Windows Speech stopped.".to_owned())?;
-            if !out.status.success() {
-                return Err(concat!(
-                    "Offline recognition could not process this WAV. ",
-                    "Install English speech recognition in Windows language settings."
-                )
-                .to_owned());
-            }
-            let text = String::from_utf8(out.stdout)
+            let text = String::from_utf8(stdout)
                 .map_err(|_| "Windows Speech returned unreadable text.".to_owned())?;
             let cleaned = text.trim().trim_start_matches('\u{feff}').trim();
             if cleaned.is_empty() {
                 return Err("Windows Speech found no words in this recording.".to_owned());
             }
-            Ok(cleaned.to_owned())
+            Ok(TranscribedWav {
+                transcript: cleaned.to_owned(),
+                duration_seconds,
+            })
         }
         #[cfg(not(windows))]
         {
             let mgr = self.voice_manager();
             let Some(helper_bin) = locate_dictation_helper(Some(&mgr.data_dir)) else {
-                return Err(concat!(
-                    "WAV file verified as valid PCM RIFF/WAVE, but no local FluidAudio / ",
-                    "Apple Speech helper (`cloak-dictate`) is staged yet. ",
-                    "Paste or type the transcript below to save an encrypted Voice Note."
-                )
-                .to_owned());
+                return Err(
+                    "WAV file verified as valid PCM RIFF/WAVE, but no local FluidAudio / \
+                     Apple Speech helper (`cloak-dictate`) is staged yet. Paste or type \
+                     the transcript below to save an encrypted Voice Note."
+                        .to_owned(),
+                );
             };
             let mut cmd = Command::new(helper_bin);
-            cmd.args(["--wav", &wav_path.to_string_lossy()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            configure_child_death_signal(&mut cmd);
-            let out = cmd
-                .output()
-                .map_err(|e| format!("Local speech helper failed to start: {e}"))?;
-            if !out.status.success() {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            cmd.args(["--wav", &wav_path.to_string_lossy()]);
+            let (status, stdout, stderr) = run_command_bounded(
+                cmd,
+                None,
+                WAV_TRANSCRIBE_TIMEOUT,
+                "Local speech transcription helper",
+            )?;
+            if !status.success() {
+                let err = String::from_utf8_lossy(&stderr).trim().to_owned();
                 return Err(if err.is_empty() {
                     "Local speech helper could not transcribe this WAV.".to_owned()
                 } else {
                     err
                 });
             }
-            let text = String::from_utf8(out.stdout)
+            let text = String::from_utf8(stdout)
                 .map_err(|_| "Local speech helper returned unreadable UTF-8.".to_owned())?;
             let cleaned = text.trim();
             if cleaned.is_empty() {
                 return Err("No speech was detected in this WAV recording.".to_owned());
             }
-            Ok(cleaned.to_owned())
+            Ok(TranscribedWav {
+                transcript: cleaned.to_owned(),
+                duration_seconds,
+            })
         }
     }
 
@@ -2319,7 +2547,7 @@ impl DesktopService {
     // Capability C — Encrypted Voice Notes (`voice-inbox.sqlite3`)
     // -------------------------------------------------------------------------
 
-    /// Lists all encrypted voice notes from `voice-inbox.sqlite3` (strictly side-effect free).
+    /// Lists all encrypted voice notes from `voice-inbox.sqlite3` (strictly read-only).
     pub fn voice_list_notes(&self) -> Result<Vec<VoiceNote>, String> {
         let root = self.data_dir();
         let Some(db) = open_voice_notes_db_readonly(&root)? else {
@@ -2402,6 +2630,9 @@ impl DesktopService {
             .map_err(|_| NOTE_UNSAVED_MSG.to_owned())?;
             Ok(note)
         })?;
+        self.voice_manager()
+            .notes_revision
+            .fetch_add(1, Ordering::Relaxed);
         self.notify_workspace_updated(None);
         Ok(saved)
     }
@@ -2430,6 +2661,9 @@ impl DesktopService {
                     .map_err(|_| "Cloak could not delete this voice note. Try again.".to_owned())
             },
         )?;
+        self.voice_manager()
+            .notes_revision
+            .fetch_add(1, Ordering::Relaxed);
         self.notify_workspace_updated(None);
         Ok(())
     }
@@ -2465,11 +2699,12 @@ impl DesktopService {
         let (raw_url, mut model_name) = if let Some(explicit) = explicit_loopback_url {
             if !is_loopback_url(&explicit) {
                 return Err(format!(
-                    "Refused non-loopback summary endpoint '{explicit}'. Voice Note summaries only run on 127.0.0.1."
+                    "Refused non-loopback summary endpoint '{explicit}'. \
+                     Voice Note summaries only run on 127.0.0.1."
                 ));
             }
             let m = model_override
-                .or_else(|| managed_model.clone())
+                .or(managed_model)
                 .unwrap_or_else(|| cfg.default_model.clone());
             (explicit, m)
         } else if let Some(url) = managed_url.filter(|u| is_loopback_url(u)) {
@@ -2555,7 +2790,6 @@ impl DesktopService {
         let root_w = root.clone();
         let updated = tokio::task::spawn_blocking(move || {
             with_voice_tx(&root_w, SUMMARY_UNSAVED_MSG, |tx| {
-                // Field-scoped update: re-read latest live note inside TX and commit summary fields only.
                 let mut live = read_saved_note(tx, &root_w, id)?;
                 live.local_summary = Some(summary);
                 live.action_items = action_items;
@@ -2571,12 +2805,14 @@ impl DesktopService {
         })
         .await
         .map_err(|_| "Cloak was interrupted. Try again.".to_owned())??;
+        self.voice_manager()
+            .notes_revision
+            .fetch_add(1, Ordering::Relaxed);
         self.notify_workspace_updated(None);
         Ok(updated)
     }
 
-    /// Spawns a local-loopback Voice Note summarization task on the shared `RuntimeBridge`
-    /// and delivers the outcome over a bounded `smol::channel`.
+    /// Spawns a local-loopback Voice Note summarization task on the shared `RuntimeBridge`.
     pub fn voice_spawn_summarize_note_loopback(
         &self,
         id: Uuid,
@@ -2594,21 +2830,183 @@ impl DesktopService {
         rx
     }
 
-    /// Spawns an off-UI-thread local WAV transcription job on the shared `RuntimeBridge`
-    /// and delivers the transcript over a bounded `smol::channel`.
+    /// Spawns an off-UI-thread local WAV transcription job returning text + WAV duration.
     pub fn voice_spawn_transcribe_local_wav(
         &self,
         wav_path: PathBuf,
-    ) -> smol::channel::Receiver<Result<String, String>> {
+    ) -> smol::channel::Receiver<Result<TranscribedWav, String>> {
         let (tx, rx) = smol::channel::bounded(1);
         let svc = self.clone();
         self.runtime_bridge().spawn(async move {
-            let res =
-                tokio::task::spawn_blocking(move || svc.voice_transcribe_local_wav(&wav_path))
-                    .await
-                    .unwrap_or_else(|_| Err("WAV transcription interrupted.".to_owned()));
+            let res = tokio::task::spawn_blocking(move || {
+                svc.voice_transcribe_local_wav_with_duration(&wav_path)
+            })
+            .await
+            .unwrap_or_else(|_| Err("WAV transcription interrupted.".to_owned()));
             let _ = tx.send(res).await;
         });
         rx
     }
+}
+
+async fn run_cancellable_synthesis(
+    mgr: Arc<VoiceDomainManager>,
+    expected_gen: u64,
+    runtime_bin: PathBuf,
+    root_dir: PathBuf,
+    wav_path: PathBuf,
+    spoken: String,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(&runtime_bin);
+        cmd.args([
+            "--model-dir",
+            &root_dir.to_string_lossy(),
+            "--voice",
+            SUPERTONIC_VOICE_NAME,
+            "--out",
+            &wav_path.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        configure_child_death_signal(&mut cmd);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start Supertonic runtime: {e}"))?;
+        let job = ProcessJobObject::attach_pid(child.id()).ok();
+        let stderr_pipe = child.stderr.take();
+        let stdin_pipe = child.stdin.take();
+
+        {
+            let mut pb = mgr.lock_playback();
+            if pb.playback_gen != expected_gen {
+                if let Some(j) = job {
+                    j.terminate_all();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(false);
+            }
+            pb.child = Some(child);
+            pb.child_job = job;
+            pb.temp_wav = Some(wav_path.clone());
+        }
+
+        let stderr_thr = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = stderr_pipe {
+                let _ = r.take(16 * 1024).read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).trim().to_owned()
+        });
+        if let Some(mut stdin) = stdin_pipe {
+            let _ = stdin.write_all(spoken.as_bytes());
+        }
+
+        let deadline = Instant::now() + SYNTH_TIMEOUT;
+        let status = loop {
+            {
+                let mut pb = mgr.lock_playback();
+                if pb.playback_gen != expected_gen {
+                    return Ok(false);
+                }
+                let Some(child) = pb.child.as_mut() else {
+                    return Ok(false);
+                };
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        pb.child = None;
+                        pb.child_job = None;
+                        break st;
+                    }
+                    Ok(None) if Instant::now() >= deadline => {
+                        if let Some(j) = pb.child_job.take() {
+                            j.terminate_all();
+                        }
+                        if let Some(mut c) = pb.child.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        return Err("Supertonic synthesis timed out.".to_owned());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        pb.child = None;
+                        pb.child_job = None;
+                        return Err(format!("Supertonic runtime failed: {e}"));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        let stderr = stderr_thr.join().unwrap_or_default();
+        if !status.success() {
+            let detail = if stderr.is_empty() {
+                format!("exit status {status}")
+            } else {
+                stderr
+            };
+            return Err(format!("Supertonic synthesis failed: {detail}"));
+        }
+        let header = fs::read(&wav_path)
+            .map_err(|e| format!("Supertonic did not produce WAV audio: {e}"))?;
+        if header.len() < 44 || !header.starts_with(b"RIFF") || header.get(8..12) != Some(b"WAVE") {
+            return Err("Supertonic runtime produced invalid WAV output.".to_owned());
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Supertonic synthesis task interrupted: {e}"))?
+}
+
+async fn wait_playback_child(
+    mgr: Arc<VoiceDomainManager>,
+    expected_gen: u64,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        loop {
+            {
+                let mut pb = mgr.lock_playback();
+                if pb.playback_gen != expected_gen {
+                    return Ok(false);
+                }
+                let Some(child) = pb.child.as_mut() else {
+                    return Ok(true);
+                };
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        pb.child = None;
+                        pb.child_job = None;
+                        if let Some(wav) = pb.temp_wav.take() {
+                            let _ = fs::remove_file(wav);
+                        }
+                        return if status.success() {
+                            Ok(true)
+                        } else {
+                            Err(format!("Local audio playback stopped ({status})."))
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        pb.child = None;
+                        pb.child_job = None;
+                        if let Some(wav) = pb.temp_wav.take() {
+                            let _ = fs::remove_file(wav);
+                        }
+                        return Err(format!("Audio playback failed: {e}"));
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })
+    .await
+    .map_err(|e| format!("Audio playback monitor interrupted: {e}"))?
 }
