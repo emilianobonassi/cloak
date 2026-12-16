@@ -4,8 +4,8 @@
   "evidenceSource": "reference/verification-evidence.v1.json",
   "sourceTargets": {
     "macos": "0.11.3",
-    "windows": "0.11.1",
-    "linux": "0.11.1"
+    "windows": "0.11.3",
+    "linux": "0.11.3"
   },
   "releases": {
     "macos": {
