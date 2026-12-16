@@ -7,7 +7,9 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::private_inbox::{PrivateInboxSource, PrivateInboxStore};
 use cloak_core::scrub_engine::ScrubEngine;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_desktop_service::{AgentRunState, ChatMode, build_redacted_notification};
+use cloak_desktop_service::{
+    AgentRunState, ChatMode, TurnSubmissionOutcome, build_redacted_notification,
+};
 use cloak_platform::chrome::{
     CloakDestination, CommandWheelContext, QuickBarModel, RadialCommandWheelGeometry,
     RadialCommandWheelSnapshot, SettingsSubRoute, ShellCommand, TransientSurfaceKind,
@@ -656,13 +658,12 @@ impl WorkspaceWindow {
         let new_id = created.active_thread_id;
         if route_id != "local" {
             let model_name = self.resolve_cloud_model_name(route_id);
-            let switched = self
+            let _ = self
                 .service
                 .workspace_request_route_change(route_id, &model_name, true);
-            let applied = switched
-                .threads
-                .iter()
-                .find(|t| t.id == new_id)
+            let applied = self
+                .service
+                .workspace_thread_by_id(&new_id)
                 .is_some_and(|t| t.selected_route_id == route_id);
             if !applied {
                 let _ = self.service.workspace_delete_thread(&new_id);
@@ -876,8 +877,7 @@ impl WorkspaceWindow {
         let Some((tid, run_gen)) = active_run else {
             return QuickBarRunView::default();
         };
-        let ws = self.service.workspace_agent_snapshot();
-        let Some(t) = ws.threads.iter().find(|t| t.id == *tid) else {
+        let Some(t) = self.service.workspace_thread_by_id(tid) else {
             return QuickBarRunView::default();
         };
         let gen_matches = t.active_run_generation == *run_gen;
@@ -951,21 +951,19 @@ impl WorkspaceWindow {
         let Some((qb_tid, expected_gen)) = active_run else {
             return false;
         };
-        let ws = self.service.workspace_agent_snapshot();
-        let prev_active_id = ws.active_thread_id.clone();
-        let still_in_flight = ws.threads.iter().find(|t| t.id == qb_tid).is_some_and(|t| {
-            t.active_run_generation == expected_gen
-                && (t.run_state.is_active() || t.messages.iter().any(|m| m.streaming))
-        });
+        let still_in_flight = self
+            .service
+            .workspace_thread_by_id(&qb_tid)
+            .is_some_and(|t| {
+                t.active_run_generation == expected_gen
+                    && (t.run_state.is_active() || t.messages.iter().any(|m| m.streaming))
+            });
         if !still_in_flight {
             return false;
         }
-        let _ = self.service.workspace_select_thread(&qb_tid);
-        let _ = self.service.workspace_stop_active_run();
-        if !prev_active_id.is_empty() && prev_active_id != qb_tid {
-            let _ = self.service.workspace_select_thread(&prev_active_id);
-        }
-        true
+        self.service
+            .workspace_stop_thread_run(&qb_tid, Some(expected_gen))
+            .is_ok()
     }
 
     fn spawn_quick_bar_poll_if_running(
@@ -1171,54 +1169,30 @@ impl WorkspaceWindow {
             cx.notify();
             return false;
         };
-        let before_run_gen = self
+        let submit_outcome = match self
             .service
-            .workspace_agent_snapshot()
-            .threads
-            .iter()
-            .find(|t| t.id == new_id)
-            .map_or(0, |t| t.active_run_generation);
-
-        let submit_outcome = match self.service.workspace_submit_turn(&live_prompt) {
-            Ok(after) => match after.threads.iter().find(|t| t.id == new_id) {
-                Some(t) => {
-                    let rejected_state = matches!(
-                        t.run_state,
-                        AgentRunState::NeedsReview { .. }
-                            | AgentRunState::Stopped
-                            | AgentRunState::Reconciling { .. }
-                            | AgentRunState::AwaitingApproval { .. }
-                    );
-                    let has_asst_reply = t
-                        .messages
-                        .iter()
-                        .any(|m| m.role == "assistant" && !m.content.trim().is_empty());
-                    let is_in_flight =
-                        t.run_state.is_active() || t.messages.iter().any(|m| m.streaming);
-                    let accepted = if is_in_flight || t.queued_followup.is_some() {
-                        true
-                    } else if rejected_state && !has_asst_reply {
-                        false
-                    } else {
-                        t.active_run_generation > before_run_gen && !t.messages.is_empty()
-                    };
-                    if accepted {
-                        Ok((t.active_run_generation, is_in_flight))
-                    } else {
-                        let reason = match &t.run_state {
-                            AgentRunState::NeedsReview { reason }
-                            | AgentRunState::Reconciling { reason }
-                            | AgentRunState::AwaitingApproval { reason } => Some(reason.clone()),
-                            _ => t
-                                .route_change_prompt
-                                .clone()
-                                .or_else(|| t.persistence_error.clone()),
-                        };
-                        Err(reason)
-                    }
-                }
-                None => Err(None),
-            },
+            .workspace_submit_turn_for_thread_checked(&new_id, &live_prompt)
+        {
+            Ok(TurnSubmissionOutcome::Dispatched { run_gen, .. }) => {
+                let is_in_flight = self
+                    .service
+                    .workspace_thread_by_id(&new_id)
+                    .is_some_and(|t| {
+                        t.run_state.is_active() || t.messages.iter().any(|m| m.streaming)
+                    });
+                Ok((run_gen, is_in_flight))
+            }
+            Ok(TurnSubmissionOutcome::Queued { .. }) => {
+                let run_gen = self
+                    .service
+                    .workspace_thread_by_id(&new_id)
+                    .map_or(0, |t| t.active_run_generation);
+                Ok((run_gen, true))
+            }
+            Ok(TurnSubmissionOutcome::AwaitingDisclosure { .. }) => Err(Some(
+                "Review cloud disclosure in Chat before sending.".to_owned(),
+            )),
+            Ok(TurnSubmissionOutcome::Rejected { reason, .. }) => Err(Some(reason)),
             Err(err) => Err(Some(err.to_string())),
         };
         let (run_gen, is_in_flight) = match submit_outcome {
