@@ -145,7 +145,18 @@ export interface ProviderDefinitionDto {
 export interface OpenRouterPkceDto { authUrl: string; callbackUrl: string; state: string; challenge: string; expiresAt: string; }
 export interface ProviderCredentialsStatusDto { hasNearKey: boolean; hasVeniceKey: boolean; hasSurplusKey?: boolean; configuredProviders?: string[]; providerKeyMeta?: Record<string, ProviderKeyMetadataDto>; nearSidecarAvailable: boolean; nearSidecarPath: string | null; senderSidecarAvailable: boolean; torSocksAvailable: boolean; torSocksAddr?: string | null; activeLocalServerUrl: string | null; secretBacking?: SecretBackingDto | null; credentialsLocked?: boolean; credentialsLockedReason?: string | null; }
 export interface SmartPrivateSuggestionDto { preset: SmartPrivatePreset; route: Exclude<DoorRoute, "local">; ready: boolean; }
-export interface NearAttestationResultDto { ok: boolean; model: string; modelServers: number; gpus: number; modelKeyFingerprint: string | null; tlsProtocol: string | null; tlsKeyExchange: string | null; hybridPqc: boolean; summary: string; }
+export interface NearAttestationResultDto {
+  ok: boolean;
+  model: string;
+  modelServers: number;
+  gpus: number;
+  modelKeyFingerprint: string | null;
+  gatewayTlsSha256?: string | null;
+  tlsProtocol: string | null;
+  tlsKeyExchange: string | null;
+  hybridPqc: boolean;
+  summary: string;
+}
 export interface PhalaCheckResultDto { ok: boolean; summary: string; proof: PhalaProof | null; }
 export interface VeniceConnectionCheckDto { ok: boolean; modelCount: number; sampleModels: string[]; viaTor: boolean; latencyMs: number; summary: string; }
 export interface VaultWalletDto { id: string; kind: VaultWalletKind; address: string; label: string; createdAt: string; }

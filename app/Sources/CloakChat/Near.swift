@@ -112,10 +112,53 @@ public struct NearResponseSignature: Codable, Sendable, Equatable {
     }
 }
 
-public struct NearProof: Sendable, Equatable, Decodable {
-    public let passedAt: Date, modelServers: Int, gpus: Int, tlsProtocol: String?, tlsCipherSuite: String?, tlsKeyExchange: String?
+public struct NearProof: Codable, Sendable, Equatable {
+    public let passedAt: Date
+    public let modelServers: Int
+    public let gpus: Int
+    public let modelKey: String?
+    public let gatewayTlsKeySha256: String?
+    public let tlsProtocol: String?
+    public let tlsCipherSuite: String?
+    public let tlsKeyExchange: String?
+
+    public init(
+        passedAt: Date,
+        modelServers: Int,
+        gpus: Int,
+        modelKey: String? = nil,
+        gatewayTlsKeySha256: String? = nil,
+        tlsProtocol: String? = nil,
+        tlsCipherSuite: String? = nil,
+        tlsKeyExchange: String? = nil
+    ) {
+        self.passedAt = passedAt
+        self.modelServers = modelServers
+        self.gpus = gpus
+        self.modelKey = modelKey
+        self.gatewayTlsKeySha256 = gatewayTlsKeySha256
+        self.tlsProtocol = tlsProtocol
+        self.tlsCipherSuite = tlsCipherSuite
+        self.tlsKeyExchange = tlsKeyExchange
+    }
+
     public var isHybridPostQuantumTLS: Bool { tlsKeyExchange?.uppercased().contains("MLKEM") ?? false }
-    public var tlsSummary: String? { switch (tlsProtocol, tlsKeyExchange) { case let (p?, k?): "\(p) · \(k)"; case let (nil, k?): k; case let (p?, nil): p; case (nil, nil): nil } }
+    public var modelKeyFingerprint: String? { modelKey.flatMap { $0.isEmpty ? nil : "\($0.prefix(16))…" } }
+    public var gatewayTlsFingerprint: String? { gatewayTlsKeySha256.flatMap { $0.isEmpty ? nil : "\($0.prefix(16))…" } }
+    public var tlsSummary: String? {
+        switch (tlsProtocol, tlsKeyExchange) {
+        case let (p?, k?): "\(p) · \(k)"
+        case let (nil, k?): k
+        case let (p?, nil): p
+        case (nil, nil): nil
+        }
+    }
+    public var hardwareSummary: String {
+        let servers = modelServers == 1 ? "1 server" : "\(modelServers) servers"
+        let gpuLabel = gpus == 1 ? "1 GPU" : "\(gpus) GPUs"
+        let pq = isHybridPostQuantumTLS ? " · PQ-TLS" : ""
+        return "Intel TDX + GPU · \(servers), \(gpuLabel) · \(Near.encryptionLabel)\(pq)"
+    }
 }
 
 public struct NearStop: Error, Sendable, Equatable {
@@ -252,7 +295,9 @@ public actor Near {
         if let rawTools = payload["tools"] as? [[String: Any]] {
             let cleanTools: [[String: Any]] = rawTools.compactMap { tool in
                 guard (tool["type"] as? String) == "function", let fn = tool["function"] as? [String: Any], let name = fn["name"] as? String else { return nil }
-                var cf: [String: Any] = ["name": name]; if let d = fn["description"] as? String { cf["description"] = d }; if let p = fn["parameters"], !(p is NSNull) { cf["parameters"] = p }
+                var cf: [String: Any] = ["name": name]
+                if let d = fn["description"] as? String { cf["description"] = d }
+                if let p = fn["parameters"], !(p is NSNull) { cf["parameters"] = p }
                 return ["type": "function", "function": cf]
             }
             if cleanTools.isEmpty { payload.removeValue(forKey: "tools"); payload.removeValue(forKey: "tool_choice") } else { payload["tools"] = cleanTools }
@@ -272,9 +317,29 @@ public actor Near {
         defaultModel: String = Near.model, allowedModels: Set<String> = Set(NearModel.defaultCatalog.map(\.id)),
         route: NearRoute, proofAge: ProofFreshness, key: Key, body: Data, requireSignature: Bool = false, requirePostQuantumTLS: Bool = false
     ) throws(NearStop) -> Data {
-        var allowed = allowedModels; if !defaultModel.isEmpty { allowed.insert(defaultModel) }
-        let payload = try Self.sanitizedChatPayload(from: body, defaultModel: defaultModel, allowedModels: allowed, stream: false)
-        return try askRaw(model: (payload["model"] as? String) ?? Self.model, body: payload, route: route, proofAge: proofAge, key: key, requireSignature: requireSignature, requirePostQuantumTLS: requirePostQuantumTLS).0
+        try completeWithEvidence(
+            defaultModel: defaultModel, allowedModels: allowedModels, route: route, proofAge: proofAge,
+            key: key, body: body, requireSignature: requireSignature, requirePostQuantumTLS: requirePostQuantumTLS
+        ).reply
+    }
+
+    public func completeWithEvidence(
+        defaultModel: String = Near.model,
+        allowedModels: Set<String> = Set(NearModel.defaultCatalog.map(\.id)),
+        route: NearRoute, proofAge: ProofFreshness, key: Key, body: Data,
+        requireSignature: Bool = false, requirePostQuantumTLS: Bool = false
+    ) throws(NearStop) -> (reply: Data, proof: NearProof, signature: NearResponseSignature?) {
+        var allowed = allowedModels
+        if !defaultModel.isEmpty { allowed.insert(defaultModel) }
+        let payload = try Self.sanitizedChatPayload(
+            from: body, defaultModel: defaultModel, allowedModels: allowed, stream: false
+        )
+        let targetModel = (payload["model"] as? String) ?? Self.model
+        let (reply, proof, sig) = try askRaw(
+            model: targetModel, body: payload, route: route, proofAge: proofAge,
+            key: key, requireSignature: requireSignature, requirePostQuantumTLS: requirePostQuantumTLS
+        )
+        return (reply, proof, sig)
     }
 
     private nonisolated static func buildAskStreamLine(

@@ -199,6 +199,9 @@ public final class Door {
     }
 
     public struct Parts: Sendable {
+        public typealias NearCompleteHandler = @Sendable (Data) async throws -> (
+            reply: Data, proof: NearProof, signature: NearResponseSignature?
+        )
         public typealias NearStreamHandler = @Sendable (
             _ body: Data,
             _ onChunk: @escaping @Sendable (Data) async throws -> Void
@@ -215,6 +218,7 @@ public final class Door {
         let macRoute: @Sendable () -> MacRoute, routeAllowed: @Sendable (MacRoute) -> String?
         let localModels, nearModels, veniceModels, surplusModels, phalaModels: @Sendable () async throws -> Data
         let localComplete, localEmbeddings, nearComplete: @Sendable (Data) async throws -> Data
+        let nearCompleteVerified: NearCompleteHandler?
         let nearStream: NearStreamHandler?
         let phalaComplete: @Sendable (Data) async throws -> (reply: Data, evidence: PhalaEvidence?)
         let veniceComplete, surplusComplete: @Sendable (Data, String) async throws -> Data
@@ -241,7 +245,9 @@ public final class Door {
             localComplete: (@Sendable (Data) async throws -> Data)? = nil, localEmbeddings: (@Sendable (Data) async throws -> Data)? = nil,
             decisionServerURL: @escaping @Sendable () -> String? = { nil },
             nearModels: @escaping @Sendable () async throws -> Data = { Data(#"{"object":"list","data":[{"id":"Qwen/Qwen3.8-27B","object":"model","owned_by":"near-ai"}]}"#.utf8) },
-            nearComplete: (@Sendable (Data) async throws -> Data)? = nil, nearStream: NearStreamHandler? = nil, veniceModels: (@Sendable () async throws -> Data)? = nil,
+            nearComplete: (@Sendable (Data) async throws -> Data)? = nil,
+            nearCompleteVerified: NearCompleteHandler? = nil,
+            nearStream: NearStreamHandler? = nil, veniceModels: (@Sendable () async throws -> Data)? = nil,
             veniceComplete: (@Sendable (Data, String) async throws -> Data)? = nil, venicePays: @escaping @Sendable () -> VeniceChat.Pays = { .wallet },
             preferredVeniceModel: @escaping @Sendable () -> String? = { nil }, surplusModels: (@Sendable () async throws -> Data)? = nil,
             surplusComplete: (@Sendable (Data, String) async throws -> Data)? = nil, surplusStream: SurplusStreamHandler? = nil, preferredSurplusModel: @escaping @Sendable () -> String? = { nil },
@@ -267,6 +273,7 @@ public final class Door {
             self.localComplete = localComplete ?? { _ in throw Failure(503, "local_unavailable", "Local inference is not configured for Connected Apps.") }
             self.localEmbeddings = localEmbeddings ?? { _ in throw Failure(503, "local_embeddings_unavailable", "No local embedding model or server is configured.") }
             self.nearComplete = nearComplete ?? { _ in throw Failure(503, "near_unavailable", "NEAR AI is not set up for Connected Apps.") }
+            self.nearCompleteVerified = nearCompleteVerified
             self.nearStream = nearStream
             self.veniceModels = veniceModels ?? { throw Failure(503, "venice_unavailable", "Venice AI is not configured for Connected Apps.") }
             self.veniceComplete = veniceComplete ?? { _, _ in throw Failure(503, "venice_unavailable", "Venice AI is not configured for Connected Apps.") }
@@ -1321,7 +1328,18 @@ public final class Door {
                 } catch { logger.error("door local completion failed: \(String(describing: error), privacy: .private)"); throw Failure(503, "local_failed", error.localizedDescription) }
             case .near:
                 dispatchedPaid = true
-                do { completion = try await parts.nearComplete(ready.body) }
+                do {
+                    if let verified = parts.nearCompleteVerified {
+                        let res = try await verified(ready.body)
+                        completion = res.reply
+                        note(ready.listed) {
+                            $0.sentReceipt?.nearProof = res.proof
+                            if let sig = res.signature { $0.sentReceipt?.nearSignature = sig }
+                        }
+                    } else {
+                        completion = try await parts.nearComplete(ready.body)
+                    }
+                }
                 catch let s as NearStop {
                     if !s.sent { definitePreCharge = true }; logger.error("door NEAR stopped: \(s.kind.rawValue, privacy: .public) \(s.text, privacy: .private)")
                     throw s.kind == .key ? Failure(401, "near_auth_failed", "NEAR AI rejected the configured API key.") : Failure(s.sent ? 502 : 503, "near_\(s.kind.rawValue)", s.text)
@@ -1533,7 +1551,10 @@ public final class Door {
             do { summary = try await sink.finishSuccess() }
             catch let f as Failure { throw f }
             catch { throw Failure(502, "near_stream_failed", error.localizedDescription) }
-            if let sig = result.signature { note(ready.listed) { $0.sentReceipt?.nearSignature = sig } }
+            note(ready.listed) {
+                $0.sentReceipt?.nearProof = result.proof
+                if let sig = result.signature { $0.sentReceipt?.nearSignature = sig }
+            }
             let usageData = summary.usageJSON ?? Data()
             applyStreamedCompletionAccounting(ready: ready, usageData: usageData, restoredCount: summary.restoredCount)
             if let resID = ready.reservationID {

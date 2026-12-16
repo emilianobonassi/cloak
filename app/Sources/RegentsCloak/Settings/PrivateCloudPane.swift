@@ -89,7 +89,7 @@ struct PrivateCloudPane: View {
                                 #endif
                             }
                         }
-                        if [.boundless, .surplus, .venice, .near, .orbio, .openGradient, .zkapi].contains(activeProvider) {
+                        if [.boundless, .surplus, .venice, .orbio, .openGradient, .zkapi].contains(activeProvider) {
                             let modes = SettingsView.CloudPrivacyTaxonomy.evaluate(settings: settings, torRunning: running).modes(for: activeProvider)
                             if !modes.isEmpty { Section { ProviderPrivacyModesView(modes: modes) } }
                         }
@@ -130,10 +130,12 @@ struct PrivateCloudPane: View {
 
     @ViewBuilder private func nearSections(_ activeNear: NearMode) -> some View {
         let traces = activeNear.traces
+        let ctx = SettingsView.CloudPrivacyTaxonomy.Context(settings: settings, torRunning: supervisor.phase == .running)
         PrivateCloudBrandHeader(spec: .near, showFunds: showFunds)
         if settings.nearTor && supervisor.torSocket == nil {
             Section { InlineStartTorBanner(message: "NEAR AI is configured to route through Tor. Start Tor or turn off Tor for NEAR below.", supervisor: supervisor, settings: settings) }
         }
+        Section { PrivacyFactMatrixView(providerID: "near", context: ctx) }
         Section { Row("Key", note: "Your API key from cloud.near.ai, kept in macOS Keychain. NEAR ties requests to your account.") { CloudAPIKeyRow(ops: .forMode(activeNear, id: "near", label: "NEAR AI")) } }
             footer: { if activeNear.hasKey != true { Text("Get a free or paid key at [cloud.near.ai](https://cloud.near.ai).") } }
         Section {
@@ -147,7 +149,12 @@ struct PrivateCloudPane: View {
                     HStack(spacing: 4) {
                         Text(traces.exportedCount == 0 ? "Empty" : "\(traces.exportedCount.formatted()) exported").foregroundStyle(.secondary).monospacedDigit()
                         SymbolButton(copiedTracesPath ? "Copied Path" : "Copy Path", symbol: copiedTracesPath ? "checkmark" : "doc.on.doc") {
-                            traces.copyFolderPath(); copiedTracesPath = true; Task { try? await Task.sleep(for: .seconds(1.5)); copiedTracesPath = false }
+                            traces.copyFolderPath()
+                            copiedTracesPath = true
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copiedTracesPath = false
+                            }
                         }.overhanging()
                         SymbolButton("Show in Finder", symbol: "folder") { traces.revealInFinder() }.overhanging()
                     }
@@ -186,22 +193,70 @@ struct PrivateCloudPane: View {
                 LabeledContent("Details") { Text(activeNear.selectedModel.compactSummary).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
             }
             if let err = activeNear.modelsError {
-                HStack(spacing: 8) {
-                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true); Spacer(minLength: 8)
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
+                    Text(verbatim: err).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } trailing: {
                     Button(activeNear.loadingModels ? "Retrying…" : "Try Again") { Task { await activeNear.refreshModels(force: true) } }
                         .controlSize(.small).fixedSize().disabled(activeNear.loadingModels || activeNear.route == nil)
-                        .tip(activeNear.route == nil ? "Start Tor to connect over Tor, or turn off Tor for NEAR below." : "Retry fetching the live NEAR AI model catalog.")
                 }
             }
-            SettingsDisclosureButton(title: "Connection · \(settings.nearTor ? "Tor" : "Direct")", isExpanded: $showProviderAdvanced)
+            Row(
+                "Hardware check",
+                note: activeNear.proof.map { "Checked \(CloakDateFormat.relative($0.passedAt))" }
+                    ?? "Verifies NEAR's Intel TDX + NVIDIA GPU quotes now."
+            ) {
+                HStack(spacing: 6) {
+                    if activeNear.checking != nil { ProgressView().controlSize(.small).accessibilityLabel("Checking") }
+                    else if activeNear.proof != nil {
+                        let stale = activeNear.isProofStale()
+                        CalmStatusLabel(stale ? "Stale" : "Verified", stale ? .attention : .ready, truncatable: false)
+                    } else if activeNear.checkStop != nil { CalmStatusLabel("Failed", .attention, truncatable: false) }
+                    Button("Verify Now") { Task { await activeNear.check(fresh: true) } }
+                        .controlSize(.small).fixedSize().disabled(activeNear.checking != nil || activeNear.route == nil)
+                }
+            }
+            if let proof = activeNear.proof {
+                let keyBits = [
+                    proof.modelKeyFingerprint.map { "key \($0)" },
+                    proof.gatewayTlsFingerprint.map { "tls \($0)" },
+                ].compactMap { $0 }.joined(separator: " · ")
+                Text(verbatim: keyBits.isEmpty ? proof.hardwareSummary : "\(proof.hardwareSummary) · \(keyBits)")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if let stop = activeNear.checkStop {
+                Text(verbatim: stop.words(viaTor: settings.nearTor))
+                    .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            SettingsDisclosureButton(
+                title: "Connection & Signatures · \(settings.nearTor ? "Tor" : "Direct")",
+                isExpanded: $showProviderAdvanced
+            )
             if showProviderAdvanced {
-                Row("Route through Tor", note: "Hides your IP from the cloud provider, but causes slower requests (~30s hardware check).") { Switch("Route through Tor", isOn: $settings.nearTor) }
-                Row("Require response signature", note: "Verifies NEAR's Ed25519 signature over every reply and withholds unsigned responses.") { Switch("Require response signature", isOn: $settings.nearRequireSignature) }
-                Row("Encryption", note: "Cloak encrypts your whole request on this Mac, including your messages and request settings. Only the protected NEAR model servers holding the verified key can open it. NEAR encrypts the whole reply, and Cloak checks and opens it on this Mac.") { Text(Near.encryptionLabel).foregroundStyle(.secondary) }
+                Row(
+                    "Route through Tor",
+                    note: "Hides your IP from the cloud provider, but causes slower requests (~30s hardware check)."
+                ) { Switch("Route through Tor", isOn: $settings.nearTor) }
+                Row(
+                    "Require response signature",
+                    note: "Verifies NEAR's Ed25519 signature over every reply and withholds unsigned responses."
+                ) { Switch("Require response signature", isOn: $settings.nearRequireSignature) }
+                SettingsMenuRow(
+                    "Proof freshness",
+                    value: settings.proofFreshness.title,
+                    selection: $settings.proofFreshness,
+                    note: "How long a verified hardware check stays fresh before re-checking."
+                ) {
+                    ForEach(ProofFreshness.allCases) { Text($0.title).tag($0) }
+                }
+                Row(
+                    "Encryption",
+                    note: "Cloak encrypts your whole request on this Mac. "
+                        + "Only the attested NEAR servers holding the verified key can open it."
+                ) { Text(Near.encryptionLabel).foregroundStyle(.secondary) }
             }
         } footer: {
             HStack(spacing: 4) {
-                Text("NEAR's hardware check proves the server and its key, not the model.").fixedSize(horizontal: false, vertical: true)
+                Text("NEAR's hardware check proves the server and its key, not model weights or host non-retention.")
+                    .fixedSize(horizontal: false, vertical: true)
                 InfoButton("About NEAR") { LinkNote(text: "Hardware attestation verifies the enclave server and its Ed25519 signing and encryption key, not model weights. Powered by [NEAR AI Cloud](https://cloud.near.ai), [NEAR AI Gateway](https://gateway.near.ai), [Trace Commons](https://github.com/TraceCommons/trace-commons) and [Dstack](https://github.com/Dstack-TEE/dstack).") }
             }
         }
@@ -495,44 +550,24 @@ private struct CloudAPIKeyRow: View {
 
         static func forMode<M: KeyMode>(_ mode: M, id: String, label: String) -> Ops {
             Ops(
-                id: id,
-                label: label,
-                inlineLabel: false,
-                confirmRemove: true,
-                route: nil,
-                allowNetwork: false,
-                torBlocked: false,
-                chutesE2EE: false,
+                id: id, label: label, inlineLabel: false, confirmRemove: true,
+                route: nil, allowNetwork: false, torBlocked: false, chutesE2EE: false,
                 load: {
                     try await mode.find()
                     return mode.hasKey == true
                 },
-                save: { try await mode.save($0) },
-                remove: { try await mode.remove() }
+                save: { try await mode.save($0) }, remove: { try await mode.remove() }
             )
         }
 
         static func forCompat(
-            id: String,
-            keychain: ProviderKeychain,
-            route: Door.MacRoute,
-            label: String,
-            allowNetwork: Bool,
-            torBlocked: Bool,
-            chutesE2EE: Bool
+            id: String, keychain: ProviderKeychain, route: Door.MacRoute, label: String,
+            allowNetwork: Bool, torBlocked: Bool, chutesE2EE: Bool
         ) -> Ops {
             Ops(
-                id: id,
-                label: label,
-                inlineLabel: true,
-                confirmRemove: false,
-                route: route,
-                allowNetwork: allowNetwork,
-                torBlocked: torBlocked,
-                chutesE2EE: chutesE2EE,
-                load: { try await keychain.has() },
-                save: { try await keychain.store($0) },
-                remove: { try await keychain.remove() }
+                id: id, label: label, inlineLabel: true, confirmRemove: false,
+                route: route, allowNetwork: allowNetwork, torBlocked: torBlocked, chutesE2EE: chutesE2EE,
+                load: { try await keychain.has() }, save: { try await keychain.store($0) }, remove: { try await keychain.remove() }
             )
         }
     }
@@ -571,10 +606,9 @@ private struct CloudAPIKeyRow: View {
         }
     }
 
-    private func saveKey() {
-        let k = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !k.isEmpty, !busy else { return }
-        let targetID = ops.id, route = ops.route
+    private func runKeyOp(failText: String, _ work: @escaping @MainActor () async throws -> Bool) {
+        let targetID = ops.id
+        let route = ops.route
         busy = true
         errorMessage = nil
         testStatus = nil
@@ -582,38 +616,33 @@ private struct CloudAPIKeyRow: View {
         activeTask = Task {
             defer { if self.ops.id == targetID { self.busy = false } }
             do {
-                try await ops.save(k)
+                let present = try await work()
                 guard !Task.isCancelled, self.ops.id == targetID else { return }
-                draft = ""
-                hasKey = true
+                if present { draft = "" }
+                hasKey = present
                 replacing = false
                 if let route { AppDelegate.current?.door.invalidateModelsCache(route: route) }
             } catch {
                 guard !Task.isCancelled, self.ops.id == targetID else { return }
-                errorMessage = "Couldn't save the key."
+                errorMessage = failText
             }
+        }
+    }
+
+    private func saveKey() {
+        let k = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty, !busy else { return }
+        runKeyOp(failText: "Couldn't save the key.") {
+            try await ops.save(k)
+            return true
         }
     }
 
     private func removeKey() {
         guard !busy, !testing else { return }
-        let targetID = ops.id, route = ops.route
-        busy = true
-        errorMessage = nil
-        testStatus = nil
-        activeTask?.cancel()
-        activeTask = Task {
-            defer { if self.ops.id == targetID { self.busy = false } }
-            do {
-                try await ops.remove()
-                guard !Task.isCancelled, self.ops.id == targetID else { return }
-                hasKey = false
-                replacing = false
-                if let route { AppDelegate.current?.door.invalidateModelsCache(route: route) }
-            } catch {
-                guard !Task.isCancelled, self.ops.id == targetID else { return }
-                errorMessage = "Couldn't remove the key."
-            }
+        runKeyOp(failText: "Couldn't remove the key.") {
+            try await ops.remove()
+            return false
         }
     }
 

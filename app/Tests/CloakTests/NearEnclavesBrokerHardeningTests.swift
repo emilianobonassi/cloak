@@ -48,6 +48,52 @@ struct NearEnclavesBrokerHardeningTests {
         #expect(ProofFreshness.oneHour.rawValue == 3600)
     }
 
+    @Test("NearProof decodes model_key and gateway_tls_key_sha256, formats hardwareSummary, and round-trips through Turn & SentCloudReceipt")
+    func nearProofProvenanceAndReceiptRoundTrip() throws {
+        let wireJSON = Data("""
+        {
+          "passed_at": 1795200000,
+          "model_servers": 2,
+          "gpus": 16,
+          "model_key": "0123456789abcdef0123456789abcdef",
+          "gateway_tls_key_sha256": "fedcba9876543210fedcba9876543210",
+          "tls_protocol": "TLSv1.3",
+          "tls_cipher_suite": "TLS_AES_256_GCM_SHA384",
+          "tls_key_exchange": "X25519MLKEM768"
+        }
+        """.utf8)
+        let dec = JSONDecoder()
+        dec.keyDecodingStrategy = .convertFromSnakeCase
+        dec.dateDecodingStrategy = .secondsSince1970
+        let proof = try dec.decode(NearProof.self, from: wireJSON)
+        #expect(proof.modelKey == "0123456789abcdef0123456789abcdef")
+        #expect(proof.gatewayTlsKeySha256 == "fedcba9876543210fedcba9876543210")
+        #expect(proof.modelKeyFingerprint == "0123456789abcdef…")
+        #expect(proof.gatewayTlsFingerprint == "fedcba9876543210…")
+        #expect(proof.hardwareSummary == "Intel TDX + GPU · 2 servers, 16 GPUs · E2EE v4 · PQ-TLS")
+
+        let turn = Turn(original: "hi", reworded: nil, answer: "hello", nearProof: proof)
+        let roundTripped = try JSONDecoder().decode(Turn.self, from: JSONEncoder().encode(turn))
+        #expect(roundTripped.nearProof == proof)
+
+        let prepared = PreparedCloudRequest(
+            conversationID: UUID(), turnID: turn.id, providerName: "NEAR AI", modelName: "Qwen/Qwen3.8-27B",
+            destination: "NEAR AI · Qwen/Qwen3.8-27B", transport: "Direct HTTPS · E2EE v4",
+            outgoingText: "hi", wireMessages: [CloudWireMessage(index: 0, role: "user", content: "hi")],
+            replacements: [], replacementCount: 0,
+            includedContext: CloudIncludedContext(priorTurnCount: 0, projectName: nil, privateTermsCount: 0, localContextExcludedNote: "None"),
+            spending: CloudSpendingSummary(method: "NEAR API key", detail: "Billed to NEAR"),
+            rewrittenLocally: false, restoresInReply: false
+        )
+        let sig = NearResponseSignature(status: .verified, kind: .providerTee, chatId: "cmpl-1", signingAlgo: "ed25519")
+        let receipt = SentCloudReceipt(from: prepared, nearSignature: sig, nearProof: proof)
+        #expect(receipt.nearProof == proof)
+        let entry = CloudReceiptBundle.Entry(from: receipt)
+        let scope = try #require(entry.observationBounds?.verifiedExecutionScope)
+        #expect(scope.contains("Intel TDX + NVIDIA GPU"))
+        #expect(scope.contains("not model weights or host non-retention"))
+    }
+
     @Test("NearStop distinguishes signature verification failures, HTTP 401/403 key rejection, and Keychain errors")
     func nearStopClassification() {
         let invalidSig = NearStop(
@@ -137,7 +183,7 @@ struct NearEnclavesBrokerHardeningTests {
             {"role": "user", "content": "hello", "extra_secret": "drop-me"}
           ],
           "tools": [
-            {"type": "function", "function": {"name": "search", "description": "Find docs", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "search", "description": "Find docs", "parameters": {"type": "object"}, "strict": true}},
             {"type": "code_interpreter"}
           ],
           "tool_choice": {"type": "function", "function": {"name": "search", "bogus": 1}}
@@ -157,6 +203,8 @@ struct NearEnclavesBrokerHardeningTests {
         #expect(msgs[0]["extra_secret"] == nil)
         let tools = try #require(clean["tools"] as? [[String: Any]])
         #expect(tools.count == 1)
+        let fn = try #require(tools[0]["function"] as? [String: Any])
+        #expect(fn["strict"] == nil)
 
         // Empty messages must fail closed with sent == false.
         let emptyMessages = Data(#"{"model":"Qwen/Qwen3.8-27B","messages":[]}"#.utf8)

@@ -1,14 +1,18 @@
 import CloakChat
 import SwiftUI
 
+private let nearVerificationScopeNote =
+    "Proves the attested enclave server, Ed25519 key, and request/response hashes — not model weights or host non-retention."
+
 private struct NearResponseSheetPayload: Identifiable {
     let id = UUID()
-    let answer: String
+    let answer: String?
 }
 
-/// Per-reply NEAR cryptographic signature verification border, popover, and full-response sheet.
+/// Per-reply NEAR hardware attestation + cryptographic signature verification border, popover, and proof sheet.
 struct NearReplyVerification<Content: View>: View {
     var signature: NearResponseSignature? = nil
+    var proof: NearProof? = nil
     var rejected: NearStop.SignatureFailure? = nil
     var answer: String? = nil
     @ViewBuilder let content: Content
@@ -28,7 +32,16 @@ struct NearReplyVerification<Content: View>: View {
         switch rejected {
         case .invalid: "Invalid signature · reply blocked"
         case .requiredButUnavailable: "Signature unavailable · reply blocked"
-        case nil: verified ? (signature?.kind == .providerTee ? "Model signature verified" : "Gateway signature verified") : "Signature unavailable"
+        case nil:
+            if verified {
+                if signature?.kind == .providerTee {
+                    proof != nil ? "Verified · Intel TDX + GPU + Ed25519" : "Model signature verified"
+                } else {
+                    "Gateway signed · Ed25519"
+                }
+            } else {
+                "Signature unavailable"
+            }
         }
     }
 
@@ -38,6 +51,20 @@ struct NearReplyVerification<Content: View>: View {
         case .requiredButUnavailable: "This firewall policy requires a verified NEAR signature. Cloak blocked the reply."
         case nil: signature?.tooltipDetail ?? "No signature was saved with this reply."
         }
+    }
+
+    private var proofRows: [(label: String, value: String, copyable: Bool)] {
+        guard let proof else { return [] }
+        var rows: [(String, String, Bool)] = [
+            ("Hardware", proof.hardwareSummary, false),
+            ("Checked", CloakDateFormat.timestamp(proof.passedAt), false),
+        ]
+        if let tls = proof.tlsSummary {
+            rows.append(("Connection", "\(tls) (\(proof.isHybridPostQuantumTLS ? "post-quantum" : "classical"))", false))
+        }
+        if let mk = proof.modelKey, !mk.isEmpty { rows.append(("Model key", mk, true)) }
+        if let gw = proof.gatewayTlsKeySha256, !gw.isEmpty { rows.append(("Gateway TLS", gw, true)) }
+        return rows
     }
 
     private var signatureRows: [(label: String, value: String)] {
@@ -62,19 +89,23 @@ struct NearReplyVerification<Content: View>: View {
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.borderless)
-            .accessibilityHint("Shows signature details")
+            .accessibilityHint("Shows hardware attestation and signature details")
             .popover(isPresented: $showingInfo, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(title).font(.headline).fixedSize(horizontal: false, vertical: true)
+                    if let proof {
+                        Text(proof.hardwareSummary).font(.caption.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                    }
                     Text(explanation).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    if let answer {
-                        Button("See full response") {
+                    Text(nearVerificationScopeNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if answer != nil || !proofRows.isEmpty || !signatureRows.isEmpty {
+                        Button("Inspect proof & response") {
                             showingInfo = false
                             presentedResponse = NearResponseSheetPayload(answer: answer)
                         }.buttonStyle(.link)
                     }
                 }
-                .font(.callout).padding(14).frame(minWidth: 260, idealWidth: 320, maxWidth: 360, alignment: .leading)
+                .font(.callout).padding(14).frame(minWidth: 260, idealWidth: 340, maxWidth: 380, alignment: .leading)
             }
             content
         }
@@ -104,12 +135,13 @@ struct NearReplyVerification<Content: View>: View {
         }
     }
 
-    private func responseSheet(_ answer: String) -> some View {
-        let rows = signatureRows
-        let trimmedAnswer = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func responseSheet(_ answer: String?) -> some View {
+        let pRows = proofRows
+        let sRows = signatureRows
+        let trimmedAnswer = answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Text("Full NEAR response").font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text("NEAR Attestation & Signature Proof").font(.headline).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
                 Button("Done") { presentedResponse = nil }.keyboardShortcut(.cancelAction).fixedSize().layoutPriority(1)
             }
@@ -122,34 +154,46 @@ struct NearReplyVerification<Content: View>: View {
                     }
                     .font(.subheadline.weight(.semibold))
                     Text(explanation).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Divider()
-                    if trimmedAnswer.isEmpty {
-                        Text("No response text.").foregroundStyle(.secondary)
-                    } else {
-                        Text(answer).fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    if !rows.isEmpty {
+                    Text(nearVerificationScopeNote).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if !pRows.isEmpty {
                         Divider()
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(rows, id: \.label) { row in
-                                if dynamicTypeSize.isAccessibilitySize {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(row.label).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                                        CopyableAddressRow(value: row.value, copyTitle: "Copy \(row.label.lowercased())", wrap: true)
-                                    }
-                                } else {
-                                    CopyableAddressRow(row.label, value: row.value, copyTitle: "Copy \(row.label.lowercased())", wrap: true, labelWidth: signatureLabelWidth)
-                                }
+                        Text("Hardware Attestation").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ForEach(pRows, id: \.label) { row in
+                            if row.copyable {
+                                proofField(row.label, value: row.value)
+                            } else {
+                                KeyValueRow(row.label, value: row.value, labelWidth: signatureLabelWidth)
                             }
                         }
+                    }
+                    if !sRows.isEmpty {
+                        Divider()
+                        Text("Response Signature").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        ForEach(sRows, id: \.label) { row in proofField(row.label, value: row.value) }
+                    }
+                    if !trimmedAnswer.isEmpty {
+                        Divider()
+                        Text("Full Response").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text(answer ?? "").fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
             }
         }
         .padding(20)
-        .frame(minWidth: 360, idealWidth: 560, minHeight: 320, idealHeight: 420)
+        .frame(minWidth: 360, idealWidth: 580, minHeight: 340, idealHeight: 480)
         .dismissOnSheetRequest { presentedResponse = nil }
+    }
+
+    @ViewBuilder private func proofField(_ label: String, value: String) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                CopyableAddressRow(value: value, copyTitle: "Copy \(label.lowercased())", wrap: true)
+            }
+        } else {
+            CopyableAddressRow(label, value: value, copyTitle: "Copy \(label.lowercased())", wrap: true, labelWidth: signatureLabelWidth)
+        }
     }
 }
 

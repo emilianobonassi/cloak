@@ -415,7 +415,25 @@ export function PrivateCloudView({
               advancedOpen={Boolean(openAdv.near)} onToggleAdvanced={() => toggleAdv("near")}
               advancedContent={<div className="space-y-3">
                 {creds?.nearSidecarPath && <CopyablePathRow label="Helper" path={creds.nearSidecarPath} onAnnounce={onAnnounce} />}
-                {nearProof && <KvList className="space-y-0.5 text-[11.5px]" rows={[{ label: "Model key", value: nearProof.modelKeyFingerprint ?? "Unavailable", mono: true }, { label: "Connection", value: [nearProof.tlsProtocol, nearProof.tlsKeyExchange].filter(Boolean).join(" · ") || "Verified", mono: true }]} />}
+                {nearProof && (
+                  <KvList
+                    className="space-y-0.5 text-[11.5px]"
+                    rows={[
+                      { label: "Model key", value: nearProof.modelKeyFingerprint ?? "Unavailable", mono: true },
+                      {
+                        label: "Gateway TLS",
+                        value: nearProof.gatewayTlsSha256 ?? "Unavailable",
+                        mono: true,
+                        show: Boolean(nearProof.gatewayTlsSha256),
+                      },
+                      {
+                        label: "Connection",
+                        value: [nearProof.tlsProtocol, nearProof.tlsKeyExchange].filter(Boolean).join(" · ") || "Verified",
+                        mono: true,
+                      },
+                    ]}
+                  />
+                )}
                 <ToggleRow title="Tor for NEAR AI" description={`Hides your IP from NEAR and hardware verification servers (${torRunning ? "Tor connected" : creds?.torSocksAvailable ? "Tor stopped" : "needs Tor"}).`} disabled={profile !== "privateCloud"} checked={fw.nearTor} onChange={(nearTor) => void onUpdateRule({ nearTor })} />
                 <ToggleRow title="Require NEAR response signature" description="Blocks NEAR replies that arrive unsigned. Replies with a bad signature are always blocked." disabled={profile !== "privateCloud"} checked={fw.nearRequireSignature} onChange={(nearRequireSignature) => void onUpdateRule({ nearRequireSignature })} />
                 <div className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><label htmlFor="near-proof-freshness" className="text-[12.5px] font-medium block">Hardware check</label><p className="text-[11.5px] text-sec">How long a passed check counts before NEAR is checked again.</p></div><select id="near-proof-freshness" value={state.proofFreshness} disabled={profile !== "privateCloud"} onChange={(e) => void onSetProofFreshness(e.target.value as ProofFreshness)} className="cloak-input min-w-[150px]">{PROOF_FRESHNESS_OPTS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}</select></div>
@@ -423,7 +441,12 @@ export function PrivateCloudView({
               <ProviderApiKeyForm id="near-api-key-input" label="NEAR AI API key" hasKey={Boolean(creds?.hasNearKey)} onSave={(k) => saveProviderKey("near", k)} onClear={() => saveProviderKey("near", null)} />
               {torGate(profile === "privateCloud" && fw.nearTor, "Tor for NEAR AI is enabled, but Tor is currently stopped.")}
               {modelVerifyBar("near-attest-model", nearModel, [...new Set([nearModel, ...routeModels.near.ids, ...NEAR_CATALOG.map((m) => m.id)])].map((id) => [id, NEAR_CATALOG.find((m) => m.id === id)?.name ?? id]), "near", fw.nearTor && !torRunning, "Start Tor or disable NEAR Tor routing first.", setNearModel, { busy: nearVerifyAct.busy, label: "Verify Now", busyLabel: "Verifying…", onClick: () => void nearVerifyAct.run() }, <button type="button" onClick={() => setModal("traces")} className="cloak-btn-secondary">Traces &amp; Usage…</button>)}
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted"><span title="Open-source Dstack TEE (Intel TDX + NVIDIA H100/H200 confidential compute).">Runs inside hardware-isolated enclaves verified before each request.</span><OutsideLink href={CLOUD_PROVIDER_URLS.near} label="NEAR AI Cloud" name="Open NEAR AI Cloud website" /></div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted">
+                <span title="Open-source Dstack TEE (Intel TDX + NVIDIA H100/H200 confidential compute).">
+                  Hardware attestation proves the enclave server and its Ed25519 key, not model weights or host non-retention.
+                </span>
+                <OutsideLink href={CLOUD_PROVIDER_URLS.near} label="NEAR AI Cloud" name="Open NEAR AI Cloud website" />
+              </div>
               {routeModels.near.error && <p role="alert" className="text-[12px] text-warn [overflow-wrap:anywhere]">Couldn&apos;t refresh live NEAR models: {routeModels.near.error}</p>}
               <StatusNote error={nearVerifyAct.error} />
               {nearProof && (

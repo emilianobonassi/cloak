@@ -181,10 +181,32 @@ private struct TurnCard: View {
             if let answer = turn.answer {
                 Pane(title: "Answer", count: nil, mark: .added) {
                     if near {
-                        NearReplyVerification(signature: turn.nearSignature ?? sentReceipt?.nearSignature, answer: answer) { AnswerText(text: answer) }
+                        NearReplyVerification(
+                            signature: turn.nearSignature ?? sentReceipt?.nearSignature,
+                            proof: turn.nearProof ?? sentReceipt?.nearProof,
+                            answer: answer
+                        ) { AnswerText(text: answer) }
                     } else { AnswerText(text: answer) }
                 } accessory: { answerAccessory(answer: answer) }
-            } else if let text = chat.veniceMode.partial[turn.id]?.text ?? chat.surplusMode.partial[turn.id]?.text ?? chat.nearMode.partial[turn.id]?.text, !text.isEmpty {
+            } else if near, let nearText = chat.nearMode.partial[turn.id]?.text, !nearText.isEmpty {
+                Pane(title: "Answer", count: nil, mark: .added) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.open.trianglebadge.exclamationmark")
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+                            Text("Streaming · \(Near.encryptionLabel) · Unverified until complete")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .tip(
+                            "Decrypted live from NEAR's attested enclave. "
+                                + "Ed25519 signature verification runs once the full reply finishes."
+                        )
+                        AnswerText(text: nearText)
+                    }
+                }
+            } else if let text = chat.veniceMode.partial[turn.id]?.text ?? chat.surplusMode.partial[turn.id]?.text, !text.isEmpty {
                 Pane(title: "Answer", count: nil, mark: .added) { AnswerText(text: text) }
             }
 
@@ -207,7 +229,8 @@ private struct TurnCard: View {
                     }
                     requestEye
                     if let sending {
-                        Busy(title: "Sending", started: sending.started)
+                        let waitingSig = near && chat.settings.nearRequireSignature && chat.nearMode.partial[turn.id] != nil
+                        Busy(title: waitingSig ? "Verifying Ed25519 signature before display" : "Sending", started: sending.started)
                         if chat.veniceMode.partial[turn.id] != nil { Button("Stop") { chat.veniceMode.stop(turn.id) }.controlSize(.small) }
                         else if chat.nearMode.partial[turn.id] != nil { Button("Stop") { chat.nearMode.stop(turn.id) }.controlSize(.small) }
                     } else if let autoStart = chat.autoStarting, isStarting {

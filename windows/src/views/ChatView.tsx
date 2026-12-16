@@ -200,7 +200,7 @@ const ChatMessageCard = memo(function ChatMessageCard({ msg, index, canContinueC
       </div>
       {!isUser ? <AnswerText text={msg.text} /> : msg.reworded !== undefined ? <WordingPanes original={msg.text} rewritten={<MessageText text={msg.reworded} />} /> : <MessageText text={msg.text} />}
       {msg.attachments && <AttachmentChips files={msg.attachments} resolveHeld />}
-      {msg.nearSignature && <SignatureLine signature={msg.nearSignature} answer={msg.text} />}
+      {msg.nearSignature && <SignatureLine signature={msg.nearSignature} attestationSummary={msg.attestationSummary} answer={msg.text} />}
       {msg.surplusReceipt && <SurplusReceiptLine receipt={msg.surplusReceipt} onAnnounce={onAnnounce} />}
       {msg.attestationSummary && <div className="cloak-tone-ok flex items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-[11.5px] text-ok"><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span className="font-medium [overflow-wrap:anywhere]">{msg.attestationSummary}</span></div>}
       {msg.citations && msg.citations.length > 0 && (
@@ -815,13 +815,31 @@ export function ChatView({
                     : windowedMessages.map((msg, idx) => { const i = hiddenCount + idx; return msg.failure ? <FailedReply key={msg.id} msg={msg} failure={msg.failure} retryHint={retryHint} retryModel={retryModel} newest={i === messages.length - 1} busy={busy} onRetry={(f) => void retry(msg.id, f)} onDismiss={() => history.dismiss(chat.id, msg.id)} onShowSent={() => setSentFor(msg.sentRequest?.turnId ?? null)} /> : <ChatMessageCard key={msg.id} msg={msg} index={i} canContinueCloud={continueOptions.length > 0} reading={readingId === msg.id} onTryCloud={tryCloud} onShowSent={setSentFor} onToggleRead={handleToggleRead} onAnnounce={onAnnounce} />; })}
                   {chat.pending && !chat.pending.steps && deferredPendingText !== "" && (
                     <article aria-label="Assistant reply" aria-busy="true" className="me-2 sm:me-6 rounded-[9px] border border-hairline bg-card p-3.5 space-y-2">
-                      <div className="min-w-0 truncate text-[11.5px] font-semibold" title={routeModelLabel(chat.pending.route, chat.pending.model)}>
-                        {routeModelLabel(chat.pending.route, chat.pending.model)}
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                        <span className="min-w-0 truncate font-semibold" title={routeModelLabel(chat.pending.route, chat.pending.model)}>
+                          {routeModelLabel(chat.pending.route, chat.pending.model)}
+                        </span>
+                        {chat.pending.route === "near" && (
+                          <span
+                            title="Decrypted live from NEAR's enclave. Ed25519 signature check runs once complete."
+                            className="inline-flex items-center gap-1 rounded-full bg-warn-bg px-2 py-0.5 text-[11px] font-medium text-warn"
+                          >
+                            Streaming · E2EE v4 · Unverified until complete
+                          </span>
+                        )}
                       </div>
                       <AnswerText text={deferredPendingText} />
                     </article>
                   )}
-                  {chat.pending && !chat.pending.steps && <PendingTurnRow key={chat.pending.turnId} pending={chat.pending} cloakStarted={cloakStart?.started ?? null} onShowSent={() => setSentFor(chat.pending?.turnId ?? null)} />}
+                  {chat.pending && !chat.pending.steps && (
+                    <PendingTurnRow
+                      key={chat.pending.turnId}
+                      pending={chat.pending}
+                      cloakStarted={cloakStart?.started ?? null}
+                      requireNearSignature={state.firewallSnapshot.nearRequireSignature}
+                      onShowSent={() => setSentFor(chat.pending?.turnId ?? null)}
+                    />
+                  )}
                   {chat.rewording && !chat.rewording.again && <article aria-label="Your message" aria-busy="true" className="ms-4 sm:ms-10 rounded-[9px] border border-strong bg-subtle p-3.5 space-y-2"><div className="text-[11.5px] font-semibold">You</div><Pane title="Original"><MessageText text={chat.rewording.original} /></Pane><RewritingRow started={chat.rewording.started} onCancel={() => cancelRewrite(chat.rewording?.id)} /></article>}
                   {chat.unsent && (
                     <article aria-label="Your message, not sent" className="ms-4 sm:ms-10 rounded-[9px] border border-strong bg-subtle p-3.5 space-y-3">
@@ -955,7 +973,18 @@ export function ChatView({
         onClose={() => setConsultOpen(false)}
       />
       <ContinueDialog source={continuing} options={continueOptions} nearKey={Boolean(credentialsStatus?.hasNearKey)} onAddNearKey={() => { setContinuing(null); onOpenPrivateCloud(); }} onContinue={continueInCloud} onClose={() => setContinuing(null)} />
-      <SentDialog key={sentFor} request={sentShown} signature={sentReply?.nearSignature} surplusReceipt={sentReply?.surplusReceipt} phalaReceipt={sentReply?.phalaReceipt} phalaProof={sentReply?.phalaProof} restoredCount={sentReply?.restoredCount} waiting={sentReply === undefined} onClose={() => setSentFor(null)} />
+      <SentDialog
+        key={sentFor}
+        request={sentShown}
+        signature={sentReply?.nearSignature}
+        attestationSummary={sentReply?.attestationSummary}
+        surplusReceipt={sentReply?.surplusReceipt}
+        phalaReceipt={sentReply?.phalaReceipt}
+        phalaProof={sentReply?.phalaProof}
+        restoredCount={sentReply?.restoredCount}
+        waiting={sentReply === undefined}
+        onClose={() => setSentFor(null)}
+      />
       {modal === "projects" && <Suspense fallback={null}><ProjectsModal open state={state} ragFolders={ragFolders} onStateUpdated={onStateUpdated} onAnnounce={onAnnounce} onClose={() => setModal(null)} /></Suspense>}
       {modal === "quickstart" && <Suspense fallback={null}><CodingAgentQuickstartModal open state={state} onStateUpdated={onStateUpdated} onOpenConnectedApps={onOpenConnectedApps} onOpenLiveTraffic={onOpenLiveTraffic} onAnnounce={onAnnounce} onClose={() => setModal(null)} /></Suspense>}
     </div>

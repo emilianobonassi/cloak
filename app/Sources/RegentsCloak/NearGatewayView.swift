@@ -41,9 +41,10 @@ struct NearGatewayTabBar: View {
 }
 
 struct NearGatewayTracesView: View {
-    @Bindable var chat: Chat; let showNearSettings: () -> Void; let openChat: (UUID?) -> Void
+    @Bindable var chat: Chat
+    let showNearSettings: () -> Void
+    let openChat: (UUID?) -> Void
     @State private var confirmingDisable = false
-    @State private var displayLimit = 50
     @State private var confirmExternalURL: URL?
     private var traces: NearTraces { chat.nearMode.traces }
     private var nearCandidates: [Conversation] {
@@ -127,30 +128,25 @@ struct NearGatewayTracesView: View {
             InfoButton("Traces Folder", note: "The NEAR AI Gateway app removes secrets from each trace, shows a before and after review, and pays NEAR AI credit for uploads. Cloak itself uploads nothing.")
         } content: {
             Text("Add this folder under **Exported traces** in the NEAR AI Gateway app. You review each trace there before it uploads.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    handoffLeadingButtons
-                    Spacer(minLength: 8)
-                    handoffGatewayButton(installed: installed)
-                }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8, trailingWrap: .leading) {
                 TMFlowLayout(spacing: 8) {
-                    handoffLeadingButtons
-                    handoffGatewayButton(installed: installed)
+                    Button { traces.revealInFinder() } label: {
+                        Label("Show in Finder", systemImage: "folder").fixedSize()
+                    }
+                    .controlSize(.small).fixedSize()
+                    CopyActionButton("Copy Path", copiedTitle: "Copied", copy: { traces.copyFolderPath() })
+                        .controlSize(.small).fixedSize()
+                        .tip("Paste with ⇧⌘G inside NEAR AI Gateway's folder picker.")
                 }
+            } trailing: {
+                Button { traces.openGatewayAppOrWebsite { confirmExternalURL = $0 } } label: {
+                    Label(
+                        installed ? "Open NEAR AI Gateway" : "Get NEAR AI Gateway",
+                        systemImage: installed ? "arrow.up.forward.app" : "arrow.up.right.square"
+                    ).fixedSize()
+                }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
             }
         }
-    }
-
-    @ViewBuilder private var handoffLeadingButtons: some View {
-        Button { traces.revealInFinder() } label: { Label("Show in Finder", systemImage: "folder").fixedSize() }.controlSize(.small).fixedSize()
-        CopyActionButton("Copy Path", copiedTitle: "Copied", copy: { traces.copyFolderPath() })
-            .controlSize(.small).fixedSize().tip("Paste with ⇧⌘G inside NEAR AI Gateway's folder picker.")
-    }
-
-    private func handoffGatewayButton(installed: Bool) -> some View {
-        Button { traces.openGatewayAppOrWebsite { confirmExternalURL = $0 } } label: {
-            Label(installed ? "Open NEAR AI Gateway" : "Get NEAR AI Gateway", systemImage: installed ? "arrow.up.forward.app" : "arrow.up.right.square").fixedSize()
-        }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
     }
 
     private var chatsSection: some View {
@@ -181,7 +177,7 @@ struct NearGatewayTracesView: View {
             } else {
                 LazyVStack(spacing: 0) {
                     Divider()
-                    ForEach(nearChats.prefix(displayLimit)) { conv in
+                    ForEach(nearChats) { conv in
                         TraceChatRow(
                             conversation: conv,
                             turnCount: traces.eligibleTurnCount(for: conv),
@@ -194,14 +190,6 @@ struct NearGatewayTracesView: View {
                             onRemove: { traces.remove(conv.id) })
                         Divider()
                     }
-                }
-                if nearChats.count > displayLimit {
-                    HStack(spacing: 10) {
-                        Text("Showing \(min(displayLimit, nearChats.count).formatted()) of \(nearChats.count.formatted())")
-                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                        Spacer(minLength: 8)
-                        PagedListFooter(total: nearChats.count, visible: $displayLimit)
-                    }.padding(.top, 8)
                 }
             }
         }
@@ -231,18 +219,10 @@ private struct TraceChatRow: View {
     }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                rowInfo.frame(minWidth: 160, maxWidth: .infinity, alignment: .leading)
-                rowActions
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                rowInfo
-                HStack {
-                    Spacer(minLength: 0)
-                    rowActions
-                }
-            }
+        AdaptiveSplitRow(spacing: 12, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+            rowInfo
+        } trailing: {
+            rowActions
         }
         .padding(.vertical, 9).padding(.horizontal, 6)
         .background(hovering ? Color.primary.opacity(0.035) : .clear)
@@ -320,7 +300,7 @@ struct NearGatewayInsightsView: View {
             }
         } content: {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 14) {
+                TMFlowLayout(spacing: 12) {
                     Text("\(Text("Calls ").foregroundStyle(.secondary))\(Text(totalCalls.formatted()).fontWeight(.semibold))")
                     Text("\(Text("Model ").foregroundStyle(.secondary))\(Text(mode.selectedModel.name).fontWeight(.semibold))")
                     Text("\(Text("Route ").foregroundStyle(.secondary))\(Text(chat.settings.nearTor ? "Tor" : "Direct").fontWeight(.semibold))")
@@ -336,20 +316,25 @@ struct NearGatewayInsightsView: View {
                     let conn = p.tlsSummary.map { " Connection: \($0) (\(p.isHybridPostQuantumTLS ? "hybrid post-quantum" : "classical ECC"))\(p.tlsCipherSuite.map { " · \($0)" } ?? "")." } ?? ""
                     HStack(spacing: 6) {
                         CalmStatusLabel("Verified", .ready, truncatable: false)
-                        Text("· \(p.modelServers == 1 ? "1 server" : "\(p.modelServers) servers"), \(p.gpus == 1 ? "1 GPU" : "\(p.gpus) GPUs") · checked \(p.passedAt.formatted(.relative(presentation: .named)))\(p.isHybridPostQuantumTLS ? " · post-quantum" : "")").font(.caption).foregroundStyle(.secondary)
+                        Text("· \(p.hardwareSummary) · checked \(p.passedAt.formatted(.relative(presentation: .named)))")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         InfoButton("Hardware", note: "Intel TDX and NVIDIA GPU enclaves (TEEs) verified.\(conn)")
                     }
-                } else if let stop = mode.checkStop { HStack(spacing: 6) { CalmStatusLabel("Stopped", .attention, truncatable: false); Text("· \(stop.title)").font(.caption).foregroundStyle(.secondary) } }
-                else {
-                    let freshness = switch chat.settings.proofFreshness {
-                    case .everyMessage: "Checked before every message."
-                    case .tenMinutes: "Checks hardware unless verified within 10 minutes."
-                    case .oneHour: "Checks hardware unless verified within 1 hour."
+                } else if let stop = mode.checkStop {
+                    HStack(spacing: 6) {
+                        CalmStatusLabel("Stopped", .attention, truncatable: false)
+                        Text("· \(stop.title)").font(.caption).foregroundStyle(.secondary)
                     }
-                    if mode.route == nil && chat.settings.nearTor {
-                        InlineStartTorBanner(message: "Start Tor to check hardware over Tor, or turn off Tor for NEAR in Settings.", settings: chat.settings)
-                    } else {
-                        HStack(spacing: 6) { CalmStatusLabel("Not checked", .off, truncatable: false); Text("· \(mode.route == nil ? "Start Tor to check over Tor, or turn off Tor for NEAR in Settings." : freshness)").font(.caption).foregroundStyle(.secondary) }
+                } else if mode.route == nil && chat.settings.nearTor {
+                    InlineStartTorBanner(
+                        message: "Start Tor to check hardware over Tor, or turn off Tor for NEAR in Settings.",
+                        settings: chat.settings
+                    )
+                } else {
+                    HStack(spacing: 6) {
+                        CalmStatusLabel("Not checked", .off, truncatable: false)
+                        Text("· Checks hardware per \(chat.settings.proofFreshness.title.lowercased()).")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -365,9 +350,9 @@ struct NearGatewayInsightsView: View {
                     Button("Start Chatting") { openChat(nil) }.controlSize(.small)
                 }.padding(.vertical, 6)
             } else {
-                VStack(spacing: 0) {
+                LazyVStack(spacing: 0) {
                     Divider()
-                    ForEach(nearChats.prefix(12)) { conv in
+                    ForEach(nearChats) { conv in
                         let turns = conv.turns.filter { $0.answer != nil }.count
                         Button { openChat(conv.id) } label: {
                             HStack(spacing: 12) {
@@ -396,7 +381,7 @@ struct NearGatewayInsightsView: View {
             InfoButton("Gateway App", note: "NEAR AI Gateway v1.0.19. NEAR AI Red runs abliterated DeepSeek V4.1 Flash and Qwen 3.8 in NEAR AI's enclaves. Trace capture covers Codex, Claude Code, OpenCode, Cline, Gemini CLI and Antigravity.")
         } content: {
             Text("NEAR's Gateway app adds NEAR AI Red models for security work, trace capture from coding agents, and NEAR AI credit.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
+            TMFlowLayout(spacing: 8) {
                 Button { chat.nearMode.traces.openGatewayAppOrWebsite { confirmExternalURL = $0 } } label: { Label(installed ? "Open NEAR AI Gateway" : "Visit gateway.near.ai", systemImage: installed ? "arrow.up.forward.app" : "arrow.up.right.square") }.controlSize(.small)
                 Button { confirmExternalURL = NearTraces.traceCommonsGitHubURL } label: { Label("Trace Commons GitHub", systemImage: "arrow.up.right.square") }.controlSize(.small)
                 Button("Open Traces", action: openTraces).controlSize(.small)

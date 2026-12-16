@@ -244,6 +244,28 @@ struct SentCloudReceiptSheet: View {
                         }
                     }
 
+                    if let nearProof = receipt.nearProof {
+                        InspectorCard("Hardware (NEAR TEE)", symbol: "memorychip") {
+                            CalmStatusLabel("Verified", .ready).fixedSize()
+                            KeyValueRow("Enclave", value: nearProof.hardwareSummary, labelWidth: 86)
+                            KeyValueRow("Checked", value: CloakDateFormat.timestamp(nearProof.passedAt), labelWidth: 86)
+                            if let tls = nearProof.tlsSummary { KeyValueRow("Connection", value: tls, monospaced: true, labelWidth: 86) }
+                            if let mk = nearProof.modelKey, !mk.isEmpty {
+                                CopyableAddressRow("Model key", value: mk, labelWidth: 86)
+                            }
+                            if let gw = nearProof.gatewayTlsKeySha256, !gw.isEmpty {
+                                CopyableAddressRow("Gateway TLS", value: gw, labelWidth: 86)
+                            }
+                            Text(
+                                "Hardware attestation proves the enclave server and its Ed25519 key, "
+                                    + "not model weights or host non-retention."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
                     if let phala = receipt.phala {
                         InspectorCard("Hardware", symbol: "memorychip") {
                             CalmStatusLabel("Verified", .ready).fixedSize()
@@ -327,11 +349,18 @@ struct SentCloudReceiptSheet: View {
                 name: "cloak-receipt-\(receipt.turnID.uuidString.prefix(8).lowercased()).json",
                 types: [.json]
             )) else { return }
+            let tee = receipt.nearProof.map {
+                CloudReceiptBundle.AttestationSummary(
+                    modelID: receipt.modelName, checkedAt: $0.passedAt, tlsProtocol: $0.tlsProtocol,
+                    tlsKeyExchange: $0.tlsKeyExchange, isHybridPostQuantumTLS: $0.isHybridPostQuantumTLS
+                )
+            }
             let bundle = CloudReceiptBundleExporter.makeBundle(
                 receipts: [receipt],
                 build: CloudReceiptBundle.BuildPosture(
                     release: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
-                    securityProfile: AppSettings.standard.securityProfile.title))
+                    securityProfile: AppSettings.standard.securityProfile.title),
+                teeAttestation: tee)
             do {
                 try CloudReceiptBundleExporter.saveOwnerOnly(bundle, to: url)
                 exportFailed = false; exportedStatus = "Saved. Fingerprint \(bundle.bundleSHA256.prefix(10))…"
@@ -504,7 +533,6 @@ private struct InspectorReplacementsCard: View {
     let disclaimer: String?
     let memoryNote: String?
     @Binding var isExpanded: Bool
-    @State private var displayLimit = 50
 
     var body: some View {
         InspectorCard("Replacements", symbol: "shield.lefthalf.filled") {
@@ -516,7 +544,7 @@ private struct InspectorReplacementsCard: View {
             if !replacements.isEmpty {
                 DisclosureGroup("Masked details", isExpanded: $isExpanded) {
                     LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(replacements.prefix(displayLimit)) { item in
+                        ForEach(replacements) { item in
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
                                 Text(item.alias).font(.system(.caption, design: .monospaced).weight(.semibold)).lineLimit(1).fixedSize()
                                     .padding(.horizontal, 6).padding(.vertical, 2)
@@ -526,7 +554,6 @@ private struct InspectorReplacementsCard: View {
                                 Spacer(minLength: 0)
                             }
                         }
-                        PagedListFooter(total: replacements.count, visible: $displayLimit).padding(.top, 2)
                         if let memoryNote { Text(memoryNote).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 2) }
                     }.padding(.top, 6)
                 }.font(.caption.weight(.medium))
@@ -540,7 +567,6 @@ private struct InspectorContextCard: View {
     let wireMessages: [CloudWireMessage]
     let showPrivateTerms: Bool
     @Binding var isExpanded: Bool
-    @State private var displayLimit = 50
 
     var body: some View {
         InspectorCard("Included context", symbol: "text.alignleft") {
@@ -554,21 +580,17 @@ private struct InspectorContextCard: View {
             if !prior.isEmpty {
                 DisclosureGroup("\(prior.count.formatted()) earlier \(prior.count == 1 ? "message" : "messages")", isExpanded: $isExpanded) {
                     LazyVStack(alignment: .leading, spacing: 8) {
-                        ForEach(prior.prefix(displayLimit)) { msg in PriorWireMessageRow(msg: msg) }
-                        PagedListFooter(total: prior.count, visible: $displayLimit).padding(.top, 2)
+                        ForEach(prior) { msg in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(msg.role == "user" ? "Earlier message" : "Earlier reply")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                OutgoingMessageBox(text: msg.content, compact: true)
+                            }
+                        }
                     }.padding(.top, 6)
                 }.font(.caption.weight(.medium))
             }
-        }
-    }
-}
-
-private struct PriorWireMessageRow: View {
-    let msg: CloudWireMessage
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(msg.role == "user" ? "Earlier message" : "Earlier reply").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-            OutgoingMessageBox(text: msg.content, compact: true)
         }
     }
 }

@@ -286,7 +286,7 @@ extension Chat {
         let copiedTurns = source.turns[...cutIndex].map { t in
             Turn(
                 original: t.original, reworded: t.reworded, answer: t.answer, thinking: t.thinking,
-                steps: t.steps, nearSignature: t.nearSignature, surplusReceipt: t.surplusReceipt,
+                steps: t.steps, nearSignature: t.nearSignature, nearProof: t.nearProof, surplusReceipt: t.surplusReceipt,
                 attachments: t.attachments, cloudUsage: t.cloudUsage, answeredAt: t.answeredAt
             )
         }
