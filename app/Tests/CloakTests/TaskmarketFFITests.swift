@@ -331,22 +331,31 @@ struct TaskmarketFFITests {
         #expect(String(stripped.characters).contains("Calc") && String(stripped.characters).contains("bold"))
     }
 
-    @Test("Zero StatusPill, zero decorative Capsule, and zero banned public copy in Taskmarket Swift views")
+    @Test("Zero StatusPill, zero PagedListFooter, zero decorative Capsule, and zero banned public copy in Taskmarket Swift views")
     func zeroStatusPillsCapsulesAndBannedCopyInTaskmarketViews() throws {
         let testFileURL = URL(fileURLWithPath: #filePath)
         let appRoot = testFileURL
             .deletingLastPathComponent() // CloakTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // app
-        let viewFiles = [
-            "Sources/RegentsCloak/LocalWork/TaskmarketWorkbenchView.swift",
-            "Sources/RegentsCloak/LocalWork/TaskmarketOnboardingSheets.swift",
+        let modularDir = appRoot.appendingPathComponent("Sources/RegentsCloak/LocalWork/Taskmarket")
+        let modularFiles = try FileManager.default.contentsOfDirectory(
+            at: modularDir,
+            includingPropertiesForKeys: nil
+        )
+            .filter { $0.pathExtension == "swift" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        #expect(modularFiles.count >= 5, "Expected >= 5 modular Swift files under LocalWork/Taskmarket/")
+        let staticViewURLs = [
+            appRoot.appendingPathComponent("Sources/RegentsCloak/LocalWork/TaskmarketOnboardingSheets.swift"),
+            appRoot.appendingPathComponent("Sources/RegentsCloak/LocalWork/LocalWorkWorkspaceView.swift"),
         ]
         let bannedCopy = ["fail-closed", "fail closed", "failing closed"]
-        for rel in viewFiles {
-            let url = appRoot.appendingPathComponent(rel)
+        for url in modularFiles + staticViewURLs {
+            let rel = url.path.replacingOccurrences(of: appRoot.path + "/", with: "")
             let content = try String(contentsOf: url, encoding: .utf8)
             #expect(!content.contains("StatusPill("), "Found StatusPill in \(rel)")
+            #expect(!content.contains("PagedListFooter"), "Found PagedListFooter in \(rel)")
             #expect(!content.contains("Capsule("), "Found decorative Capsule() in \(rel)")
             let lower = content.lowercased()
             for term in bannedCopy {

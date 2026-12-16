@@ -10,8 +10,11 @@ import {
   type PreviewConfig,
   type PreviewOs,
 } from "./breakUiFixtures";
-<<<<<<< HEAD
-import { buildTaskmarketFixtureBundle } from "./taskmarketBreakUiFixtures";
+import {
+  buildTaskmarketFixtureBundle,
+  parseTaskmarketBlockedScenario,
+  type TaskmarketBlockedScenario,
+} from "./taskmarketBreakUiFixtures";
 import {
   YUKON_CACHE_KEY,
   type YukonCache,
@@ -205,13 +208,6 @@ function seedYukonPreviewStorage(bundle: YukonPreviewBundle) {
   if (typeof localStorage === "undefined") return;
   try { localStorage.setItem(YUKON_CACHE_KEY, JSON.stringify(bundle.cache)); } catch { /* ignore */ }
 }
-=======
-import {
-  buildTaskmarketFixtureBundle,
-  parseTaskmarketBlockedScenario,
-  type TaskmarketBlockedScenario,
-} from "./taskmarketBreakUiFixtures";
->>>>>>> 4ca795cd7 (feat(taskmarket): 10x workbench, zero-badge-soup polish, state-machine P0-P2 fixes, native virtualized scrolling, and Action-Graph readiness UX)
 
 export {
   getPreviewConfig as getUnifiedPreviewConfig,
