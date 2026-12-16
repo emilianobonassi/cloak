@@ -378,19 +378,18 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn request_private_funds_unlock(&mut self, cx: &mut Context<Self>) {
-        let _ = self
-            .service
-            .handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
-        self.refresh_all_stores(cx);
+        self.request_verified_unlock(cx);
         let sess = self.session.read(cx).clone();
-        self.funds.update(cx, |f, _| f.deactivated_message = None);
-        self.pf_update(cx, |s| {
-            s.clear_sign_acks.clear();
-            s.staged_effect = None;
-            s.status_banner = None;
-            s.error_banner = None;
-            s.mark_session_synced(&sess);
-        });
+        if !sess.locked {
+            self.funds.update(cx, |f, _| f.deactivated_message = None);
+            self.pf_update(cx, |s| {
+                s.clear_sign_acks.clear();
+                s.staged_effect = None;
+                s.status_banner = None;
+                s.error_banner = None;
+                s.mark_session_synced(&sess);
+            });
+        }
     }
 
     pub(super) fn probe_private_funds_tor_circuit(&mut self, cx: &mut Context<Self>) {
@@ -510,10 +509,15 @@ impl WorkspaceWindow {
             .when(sess.locked, |el| {
                 el.child(
                     wrap_bar()
-                        .child(act_btn(
+                        .child(btn(
                             "private-unlock-fresh",
-                            "Unlock with Fresh Owner Presence",
+                            pick(
+                                sess.os_auth_in_progress,
+                                "Waiting for Owner Presence…",
+                                "Unlock with Fresh Owner Presence",
+                            ),
                             Btn::Primary,
+                            sess.os_auth_in_progress,
                             cx.listener(|this, _, _, cx| {
                                 this.request_private_funds_unlock(cx);
                             }),
