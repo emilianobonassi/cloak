@@ -19,19 +19,49 @@ fn malibu_provider_origin_allowlist_and_honest_privacy_matrix() {
     let def = reg.get("malibu").expect("malibu provider definition");
     assert_eq!(def.door_route, Some(DoorRoute::Malibu));
     assert_eq!(def.required_profile, SecurityProfile::PrivateCloud);
-    assert_eq!(def.privacy_matrix.plaintext_access, PlaintextAccess::GatewayAndServingHost);
-    assert_eq!(def.privacy_matrix.verification_status, VerificationStatus::None);
+    assert_eq!(
+        def.privacy_matrix.plaintext_access,
+        PlaintextAccess::GatewayAndServingHost
+    );
+    assert_eq!(
+        def.privacy_matrix.verification_status,
+        VerificationStatus::None
+    );
     assert_eq!(ProviderId::parse("malibu"), ProviderId::Malibu);
-    assert_eq!(ProviderId::from_route(DoorRoute::Malibu), ProviderId::Malibu);
+    assert_eq!(
+        ProviderId::from_route(DoorRoute::Malibu),
+        ProviderId::Malibu
+    );
 
     // Allowed paths on pinned origin pass; path prefix smuggling & foreign origins fail closed.
-    assert!(reg.validate_url("malibu", "https://api.malibu.tech/v1/models").is_ok());
-    assert!(reg.validate_url("malibu", "https://api.malibu.tech/v1/chat/completions").is_ok());
-    assert!(reg.validate_url("malibu", "https://api.malibu.tech/v1/status").is_ok());
-    assert!(reg.validate_url("malibu", "https://api.malibu.tech/v1/stats/models").is_ok());
-    assert!(reg.validate_url("malibu", "https://api.malibu.tech/v1/models_evil").is_err());
-    assert!(reg.validate_url("malibu", "https://evil.malibu.tech/v1/models").is_err());
-    assert!(reg.validate_url("malibu", "https://api.malibu.tech/auth/github/start").is_err());
+    assert!(
+        reg.validate_url("malibu", "https://api.malibu.tech/v1/models")
+            .is_ok()
+    );
+    assert!(
+        reg.validate_url("malibu", "https://api.malibu.tech/v1/chat/completions")
+            .is_ok()
+    );
+    assert!(
+        reg.validate_url("malibu", "https://api.malibu.tech/v1/status")
+            .is_ok()
+    );
+    assert!(
+        reg.validate_url("malibu", "https://api.malibu.tech/v1/stats/models")
+            .is_ok()
+    );
+    assert!(
+        reg.validate_url("malibu", "https://api.malibu.tech/v1/models_evil")
+            .is_err()
+    );
+    assert!(
+        reg.validate_url("malibu", "https://evil.malibu.tech/v1/models")
+            .is_err()
+    );
+    assert!(
+        reg.validate_url("malibu", "https://api.malibu.tech/auth/github/start")
+            .is_err()
+    );
 
     // Posture gates: blocked in LocalOnly and AnonCloud, allowed in PrivateCloud.
     assert!(!SecurityProfile::LocalOnly.allows_route(DoorRoute::Malibu));
@@ -52,13 +82,14 @@ fn malibu_appears_uniquely_in_cloud_and_work_integration_catalog() {
     let all = reg.integration_catalog(None);
     let mut seen = BTreeSet::new();
     for item in &all {
-        assert!(seen.insert(item.id.clone()), "duplicate integration id {}", item.id);
+        assert!(
+            seen.insert(item.id.clone()),
+            "duplicate integration id {}",
+            item.id
+        );
     }
     let cloud_catalog = reg.integration_catalog(Some(IntegrationSphere::Cloud));
-    let cloud_ids: BTreeSet<&str> = cloud_catalog
-        .iter()
-        .map(|d| d.id.as_str())
-        .collect();
+    let cloud_ids: BTreeSet<&str> = cloud_catalog.iter().map(|d| d.id.as_str()).collect();
     assert!(cloud_ids.contains("malibu"));
 
     let work_catalog = reg.integration_catalog(Some(IntegrationSphere::Work));
@@ -72,10 +103,17 @@ fn malibu_appears_uniquely_in_cloud_and_work_integration_catalog() {
 
 #[test]
 fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
-    assert!(domain_mcp_registry().iter().any(|d| d.domain_id == "malibu" && d.posture_support == "privateCloudOnly" && !d.remote_safe));
+    assert!(domain_mcp_registry().iter().any(|d| d.domain_id == "malibu"
+        && d.posture_support == "privateCloudOnly"
+        && !d.remote_safe));
     let defs = all_domain_mcp_tool_definitions();
     assert!(defs.iter().any(|t| t["name"] == "cloak_malibu_describe"));
     assert!(defs.iter().any(|t| t["name"] == "cloak_malibu_host_status"));
+    assert!(defs.iter().any(|t| t["name"] == "cloak_malibu_pool_status"));
+    assert!(
+        defs.iter()
+            .any(|t| t["name"] == "cloak_malibu_agent_route_plan")
+    );
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_dir = tmp.path().join("data");
@@ -155,13 +193,20 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
         &anon_ctx,
     )
     .unwrap();
-    assert_eq!(status_with_cli["localHost"]["homeCliBinaryPresent"], json!(true));
-    assert_eq!(status_with_cli["localHost"]["cliBinaryPresent"], json!(true));
+    assert_eq!(
+        status_with_cli["localHost"]["homeCliBinaryPresent"],
+        json!(true)
+    );
+    assert_eq!(
+        status_with_cli["localHost"]["cliBinaryPresent"],
+        json!(true)
+    );
     std::fs::remove_file(&canonical_cli).unwrap();
 
     // Verified installer proposal stored via OwnerOnlyJournal flows into collect_pending_proposals
     // and marks Stale whenever posture is not PrivateCloud or offline is enforced.
-    let journal = OwnerOnlyJournal::<MalibuHostJournal>::new(data_dir.join("malibu").join("journal.json"));
+    let journal =
+        OwnerOnlyJournal::<MalibuHostJournal>::new(data_dir.join("malibu").join("journal.json"));
     journal
         .mutate(|j| {
             j.schema_version = 1;
@@ -181,16 +226,28 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
         .unwrap();
 
     let snap_anon = collect_pending_proposals(&data_dir, SecurityProfile::AnonCloud, false, 7);
-    let item_anon = snap_anon.items.iter().find(|i| i.id == "malibu-install-1").expect("malibu proposal");
+    let item_anon = snap_anon
+        .items
+        .iter()
+        .find(|i| i.id == "malibu-install-1")
+        .expect("malibu proposal");
     assert_eq!(item_anon.status, PendingProposalStatus::Stale);
 
     let snap_cloud = collect_pending_proposals(&data_dir, SecurityProfile::PrivateCloud, false, 7);
-    let item_cloud = snap_cloud.items.iter().find(|i| i.id == "malibu-install-1").expect("malibu proposal");
+    let item_cloud = snap_cloud
+        .items
+        .iter()
+        .find(|i| i.id == "malibu-install-1")
+        .expect("malibu proposal");
     assert_eq!(item_cloud.status, PendingProposalStatus::Pending);
 
     // Epoch drift marks proposal Stale even in PrivateCloud.
     let snap_drift = collect_pending_proposals(&data_dir, SecurityProfile::PrivateCloud, false, 8);
-    let item_drift = snap_drift.items.iter().find(|i| i.id == "malibu-install-1").expect("malibu proposal");
+    let item_drift = snap_drift
+        .items
+        .iter()
+        .find(|i| i.id == "malibu-install-1")
+        .expect("malibu proposal");
     assert_eq!(item_drift.status, PendingProposalStatus::Stale);
 
     // Malibu-specific credential prefixes (synthetic) are blocked fail-closed from MCP inputs.
@@ -204,4 +261,66 @@ fn malibu_app_platform_mcp_tools_and_proposal_queue_fail_closed() {
     .unwrap_err();
     assert_eq!(secret_err.0, 400);
     assert_eq!(secret_err.1, "disclosure_guard_blocked");
+
+    // cloak_malibu_pool_status reads cached snapshot side-effect-free and blocks remote MCP.
+    let pool_empty = dispatch_domain_mcp_tool_sync(
+        &data_dir,
+        &home_dir,
+        "cloak_malibu_pool_status",
+        &json!({}),
+        &anon_ctx,
+    )
+    .unwrap();
+    assert_eq!(pool_empty["cachedSnapshotPresent"], json!(false));
+    assert!(!data_dir.join("malibu").join("pool_cache.json").exists());
+    assert_eq!(
+        pool_empty["clientPlatforms"],
+        json!(["macos", "windows", "linux"])
+    );
+    assert_eq!(
+        pool_empty["hostingPlatforms"],
+        json!(["macos-apple-silicon"])
+    );
+
+    // cloak_malibu_agent_route_plan blocks raw mp_ keys and builds a 127.0.0.1:8742 recipe.
+    let key_err = dispatch_domain_mcp_tool_sync(
+        &data_dir,
+        &home_dir,
+        "cloak_malibu_agent_route_plan",
+        &json!({ "model": "mp_secret_should_never_pass" }),
+        &anon_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(key_err.0, 400);
+    assert_eq!(key_err.1, "disclosure_guard_blocked");
+
+    let cloud_ctx = DomainMcpCallContext {
+        security_profile: Some(SecurityProfile::PrivateCloud),
+        ..anon_ctx.clone()
+    };
+    let plan = dispatch_domain_mcp_tool_sync(
+        &data_dir,
+        &home_dir,
+        "cloak_malibu_agent_route_plan",
+        &json!({ "model": "glm-5.3-flash-uncensored", "harness": "codex", "doorPort": 8742 }),
+        &cloud_ctx,
+    )
+    .unwrap();
+    assert_eq!(plan["plan"]["allowedByPosture"], json!(true));
+    assert_eq!(
+        plan["plan"]["cloakBaseUrl"],
+        json!("http://127.0.0.1:8742/v1")
+    );
+    assert_eq!(plan["plan"]["recipes"][0]["id"], json!("codex"));
+
+    let remote_pool_err = dispatch_domain_mcp_tool_sync(
+        &data_dir,
+        &home_dir,
+        "cloak_malibu_pool_status",
+        &json!({}),
+        &remote_ctx,
+    )
+    .unwrap_err();
+    assert_eq!(remote_pool_err.0, 403);
+    assert_eq!(remote_pool_err.1, "remote_mcp_tool_forbidden");
 }

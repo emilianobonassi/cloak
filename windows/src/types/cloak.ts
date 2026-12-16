@@ -80,6 +80,7 @@ export interface AppStateSnapshot {
   trayCreditGlance?: { kind: "zkapiExpiry" | "veniceDiem" | "veniceKey" | "ready" | string; tone: "green" | "amber" | "red" | "neutral"; headline: string; detail: string; actionLabel: string | null } | null;
   primeTor?: boolean; primeTeamId?: string | null; primeShowGatewayModels?: boolean;
   openrouterRequireZdr?: boolean; openrouterAllowedHosts?: string[]; openrouterAttribution?: boolean;
+  malibuAttribution?: boolean;
   engyRequireZdr?: boolean; engyAllowedRegions?: string[]; engyRequestToploc?: boolean;
   chutesE2eeEnabled?: boolean;
   offlineSessionEnforced?: boolean;
@@ -305,7 +306,107 @@ export interface SurplusTurnReceipt { requestedModel: string | null; actualModel
 export interface SurplusProviderCatalog { providers: Array<{ id: string; name: string; trusted: boolean; zdr: boolean; privacyLevel: string | null }>; }
 export interface SurplusPermit2Status { address: string; usdcBalanceMicroUsd: number; allowanceMicroUsd: number; approved: boolean; }
 export interface SurplusRouteProbeResult { ok: boolean; model: string; latencyMs: number; receipt: SurplusTurnReceipt | null; summary: string; }
-export type AppSettingsPatch = Partial<Pick<AppStateSnapshot, "doorPaused" | "localVoiceAutoSpeak" | "localUseDownloadedVoice" | "responseEffort" | "freeMemory" | "unfilteredLocal" | "doorModel" | "veniceAllTiers" | "venicePays" | "proofFreshness" | "welcomed" | "completedCodingAgentQuickstart" | "quickBarShortcut" | "checkUpdatesAutomatically" | "autoWithdrawBeforeExpiry" | "localUseMemory" | "localSyncHermesMemory" | "localShareMachineInfo" | "localUseAiProfile" | "surplusPrivacyLevel" | "surplusRequireZdr" | "surplusTrustedOnly" | "surplusRouteObjective" | "surplusMinDiscountPct" | "surplusProviderPin" | "surplusMaxTurnMicroUSD" | "surplusPreferPermit2Upto" | "primeTor" | "primeTeamId" | "primeShowGatewayModels" | "openrouterRequireZdr" | "openrouterAllowedHosts" | "openrouterAttribution" | "engyRequireZdr" | "engyAllowedRegions" | "engyRequestToploc" | "chutesE2eeEnabled" | "offlineSessionEnforced" | "orbioTor" | "pearlTor">> & { smartPrivatePreset?: SmartPrivatePreset; acceptWalletTerms?: boolean; acceptAnonFundsTerms?: boolean; clearVeniceUncertainTopUp?: boolean; clearSurplusUncertainPayment?: boolean };
+export type AppSettingsPatch = Partial<
+  Pick<
+    AppStateSnapshot,
+    | "doorPaused" | "localVoiceAutoSpeak" | "localUseDownloadedVoice" | "responseEffort" | "freeMemory"
+    | "unfilteredLocal" | "doorModel" | "veniceAllTiers" | "venicePays" | "proofFreshness" | "welcomed"
+    | "completedCodingAgentQuickstart" | "quickBarShortcut" | "checkUpdatesAutomatically"
+    | "autoWithdrawBeforeExpiry" | "localUseMemory" | "localSyncHermesMemory" | "localShareMachineInfo"
+    | "localUseAiProfile" | "surplusPrivacyLevel" | "surplusRequireZdr" | "surplusTrustedOnly"
+    | "surplusRouteObjective" | "surplusMinDiscountPct" | "surplusProviderPin" | "surplusMaxTurnMicroUSD"
+    | "surplusPreferPermit2Upto" | "primeTor" | "primeTeamId" | "primeShowGatewayModels"
+    | "openrouterRequireZdr" | "openrouterAllowedHosts" | "openrouterAttribution" | "malibuAttribution"
+    | "engyRequireZdr" | "engyAllowedRegions" | "engyRequestToploc" | "chutesE2eeEnabled"
+    | "offlineSessionEnforced" | "orbioTor" | "pearlTor"
+  >
+> & {
+  smartPrivatePreset?: SmartPrivatePreset;
+  acceptWalletTerms?: boolean;
+  acceptAnonFundsTerms?: boolean;
+  clearVeniceUncertainTopUp?: boolean;
+  clearSurplusUncertainPayment?: boolean;
+};
+
+export interface MalibuPoolCountsDto {
+  totalProviders: number;
+  ready: number;
+  busy: number;
+  degraded: number;
+  draining: number;
+  unavailable: number;
+}
+
+export interface MalibuMergedModelDto {
+  id: string;
+  statusId?: string | null;
+  aliases: string[];
+  available: boolean;
+  providerCount: number;
+  readyProviderCount: number;
+  totalSlots: number;
+  slotsFree: number;
+  maxContextTokens?: number | null;
+  maxOutputTokens?: number | null;
+  tools: boolean;
+  reasoning: boolean;
+  responseFormat: boolean;
+  vision: boolean;
+  hashVerificationStatus?: string | null;
+  verifiedProviderCount?: number | null;
+  ttftP50Ms?: number | null;
+  ttftP95Ms?: number | null;
+  decodeTokPerSP50?: number | null;
+  uptime24hPct?: number | null;
+  cacheHitRatePct?: number | null;
+  sampleCount24h?: number | null;
+}
+
+export interface MalibuDisclosureFactsDto {
+  isHardwareTeeVerified: boolean;
+  weightHashStatus: string;
+  computeIntegrityStatus: string;
+  plaintextBoundaryStatus: string;
+  appAttestBoundary: string;
+  usdcEarningsNotice: string;
+  malibuPointsNotice: string;
+}
+
+export interface MalibuPoolSnapshotDto {
+  status: string;
+  degraded: boolean;
+  checkedAt?: string | null;
+  pool: MalibuPoolCountsDto;
+  models: MalibuMergedModelDto[];
+  disclosures: MalibuDisclosureFactsDto;
+  rateLimitRetryAfterSecs?: number | null;
+  warnings: string[];
+  fetchedAt: string;
+}
+
+export interface MalibuHarnessRecipeDto {
+  id: string;
+  label: string;
+  snippet: string;
+  note: string;
+}
+
+export interface MalibuAgentRoutePlanDto {
+  route: string;
+  modelId: string;
+  cloakBaseUrl: string;
+  apiKeyPolicy: string;
+  allowedByPosture: boolean;
+  blockReason?: string | null;
+  apiKeyConfigured: boolean;
+  privacyShieldEnabled: boolean;
+  torRequested: boolean;
+  torRunning: boolean;
+  hostingPlatformNote: string;
+  plaintextDisclosure: string;
+  envSnippet: string;
+  recipes: MalibuHarnessRecipeDto[];
+}
 export interface CloudCostEstimate { route: DoorRoute; model: string; approxInputTokens: number; typicalReplyMinTokens: number; typicalReplyMaxTokens: number; fundingSourceLabel: string; availableCapacityNote: string | null; isCapacityWarning: boolean; displayRange: string; }
 export interface CloudActivityExportDto { filename: string; mimeType: string; content: string; }
 export interface PrivateInboxItem extends Timestamped { title: string; content: string; source: "note" | "clipboard" | "file" | "pdf" | "image_ocr" | "audio_transcript"; sourceLabel: string | null; status: PrivateInboxStatus; promotedTo: string[]; }

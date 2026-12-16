@@ -17,29 +17,29 @@ public enum MalibuEndpoints {
 }
 
 public struct MalibuPoolSummary: Codable, Equatable, Sendable {
-    public var totalProviders: Int = 0
-    public var ready: Int = 0
-    public var busy: Int = 0
-    public var degraded: Int = 0
-    public var draining: Int = 0
-    public var unavailable: Int = 0
+    public var totalProviders = 0
+    public var ready = 0
+    public var busy = 0
+    public var degraded = 0
+    public var draining = 0
+    public var unavailable = 0
 
     enum CodingKeys: String, CodingKey {
         case totalProviders = "total_providers"
         case ready, busy, degraded, draining, unavailable
     }
-}
 
-public extension MalibuPoolSummary {
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.totalProviders = try c.decodeIfPresent(Int.self, forKey: .totalProviders) ?? 0
-        self.ready = try c.decodeIfPresent(Int.self, forKey: .ready) ?? 0
-        self.busy = try c.decodeIfPresent(Int.self, forKey: .busy) ?? 0
-        self.degraded = try c.decodeIfPresent(Int.self, forKey: .degraded) ?? 0
-        self.draining = try c.decodeIfPresent(Int.self, forKey: .draining) ?? 0
-        self.unavailable = try c.decodeIfPresent(Int.self, forKey: .unavailable) ?? 0
+        totalProviders = try c.decodeIfPresent(Int.self, forKey: .totalProviders) ?? 0
+        ready = try c.decodeIfPresent(Int.self, forKey: .ready) ?? 0
+        busy = try c.decodeIfPresent(Int.self, forKey: .busy) ?? 0
+        degraded = try c.decodeIfPresent(Int.self, forKey: .degraded) ?? 0
+        draining = try c.decodeIfPresent(Int.self, forKey: .draining) ?? 0
+        unavailable = try c.decodeIfPresent(Int.self, forKey: .unavailable) ?? 0
     }
+
+    public init() {}
 }
 
 public struct MalibuStatusModel: Codable, Equatable, Identifiable, Sendable {
@@ -52,24 +52,23 @@ public struct MalibuStatusModel: Codable, Equatable, Identifiable, Sendable {
     public let available: Bool
 
     enum CodingKeys: String, CodingKey {
-        case id
+        case id, available
         case providerCount = "provider_count"
         case readyProviderCount = "ready_provider_count"
         case totalSlots = "total_slots"
         case slotsFree = "slots_free"
         case maxContextTokens = "max_context_tokens"
-        case available
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
-        self.providerCount = try c.decodeIfPresent(Int.self, forKey: .providerCount) ?? 0
-        self.readyProviderCount = try c.decodeIfPresent(Int.self, forKey: .readyProviderCount) ?? 0
-        self.totalSlots = try c.decodeIfPresent(Int.self, forKey: .totalSlots) ?? 0
-        self.slotsFree = try c.decodeIfPresent(Int.self, forKey: .slotsFree) ?? 0
-        self.maxContextTokens = try c.decodeIfPresent(Int.self, forKey: .maxContextTokens)
-        self.available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? (self.readyProviderCount > 0)
+        id = try c.decode(String.self, forKey: .id)
+        providerCount = try c.decodeIfPresent(Int.self, forKey: .providerCount) ?? 0
+        readyProviderCount = try c.decodeIfPresent(Int.self, forKey: .readyProviderCount) ?? 0
+        totalSlots = try c.decodeIfPresent(Int.self, forKey: .totalSlots) ?? 0
+        slotsFree = try c.decodeIfPresent(Int.self, forKey: .slotsFree) ?? 0
+        maxContextTokens = try c.decodeIfPresent(Int.self, forKey: .maxContextTokens)
+        available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? (readyProviderCount > 0)
     }
 }
 
@@ -79,20 +78,18 @@ public struct MalibuStatusResponse: Codable, Equatable, Sendable {
     public let pool: MalibuPoolSummary
     public let models: [MalibuStatusModel]
 
-    enum CodingKeys: String, CodingKey {
-        case status, degraded, pool, models
-    }
+    enum CodingKeys: String, CodingKey { case status, degraded, pool, models }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unknown"
-        self.degraded = try c.decodeIfPresent(Bool.self, forKey: .degraded) ?? false
-        self.pool = try c.decodeIfPresent(MalibuPoolSummary.self, forKey: .pool) ?? MalibuPoolSummary()
-        self.models = try c.decodeIfPresent([MalibuStatusModel].self, forKey: .models) ?? []
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unknown"
+        degraded = try c.decodeIfPresent(Bool.self, forKey: .degraded) ?? false
+        pool = try c.decodeIfPresent(MalibuPoolSummary.self, forKey: .pool) ?? MalibuPoolSummary()
+        models = try c.decodeIfPresent([MalibuStatusModel].self, forKey: .models) ?? []
     }
 }
 
-public struct MalibuModelStatRow: Codable, Equatable, Identifiable, Sendable {
+public struct MalibuModelStatRow: Decodable, Equatable, Identifiable, Sendable {
     public let model: String
     public let ttftP50Ms: Double?
     public let ttftP95Ms: Double?
@@ -100,7 +97,6 @@ public struct MalibuModelStatRow: Codable, Equatable, Identifiable, Sendable {
     public let uptime24hPct: Double?
     public let cacheHitRatePct: Double?
     public let sampleCount24h: Int?
-
     public var id: String { model }
 
     enum CodingKeys: String, CodingKey {
@@ -113,63 +109,80 @@ public struct MalibuModelStatRow: Codable, Equatable, Identifiable, Sendable {
         case sampleCount24h = "sample_count_24h"
     }
 
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.model = try c.decodeIfPresent(String.self, forKey: .model)
-            ?? c.decode(String.self, forKey: .id)
-        self.ttftP50Ms = try c.decodeIfPresent(Double.self, forKey: .ttftP50Ms)
-        self.ttftP95Ms = try c.decodeIfPresent(Double.self, forKey: .ttftP95Ms)
-        self.decodeTokPerSP50 = try c.decodeIfPresent(Double.self, forKey: .decodeTokPerSP50)
-        self.uptime24hPct = try c.decodeIfPresent(Double.self, forKey: .uptime24hPct)
-        self.cacheHitRatePct = try c.decodeIfPresent(Double.self, forKey: .cacheHitRatePct)
-        self.sampleCount24h = try c.decodeIfPresent(Int.self, forKey: .sampleCount24h)
+    fileprivate init(model: String, raw: MalibuRawStatPayload) {
+        self.model = model
+        self.ttftP50Ms = raw.ttftP50Ms
+        self.ttftP95Ms = raw.ttftP95Ms
+        self.decodeTokPerSP50 = raw.decodeTokPerSP50
+        self.uptime24hPct = raw.uptime24hPct
+        self.cacheHitRatePct = raw.cacheHitRatePct
+        self.sampleCount24h = raw.sampleCount24h
     }
 
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(model, forKey: .model)
-        try c.encodeIfPresent(ttftP50Ms, forKey: .ttftP50Ms)
-        try c.encodeIfPresent(ttftP95Ms, forKey: .ttftP95Ms)
-        try c.encodeIfPresent(decodeTokPerSP50, forKey: .decodeTokPerSP50)
-        try c.encodeIfPresent(uptime24hPct, forKey: .uptime24hPct)
-        try c.encodeIfPresent(cacheHitRatePct, forKey: .cacheHitRatePct)
-        try c.encodeIfPresent(sampleCount24h, forKey: .sampleCount24h)
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? c.decode(String.self, forKey: .id)
+        ttftP50Ms = try c.decodeIfPresent(Double.self, forKey: .ttftP50Ms)
+        ttftP95Ms = try c.decodeIfPresent(Double.self, forKey: .ttftP95Ms)
+        decodeTokPerSP50 = try c.decodeIfPresent(Double.self, forKey: .decodeTokPerSP50)
+        uptime24hPct = try c.decodeIfPresent(Double.self, forKey: .uptime24hPct)
+        cacheHitRatePct = try c.decodeIfPresent(Double.self, forKey: .cacheHitRatePct)
+        sampleCount24h = try c.decodeIfPresent(Int.self, forKey: .sampleCount24h)
     }
 }
 
-public struct MalibuModelStatsResponse: Codable, Equatable, Sendable {
-    public let models: [MalibuModelStatRow]
-
+private struct MalibuRawStatPayload: Decodable {
+    let ttftP50Ms: Double?
+    let ttftP95Ms: Double?
+    let decodeTokPerSP50: Double?
+    let uptime24hPct: Double?
+    let cacheHitRatePct: Double?
+    let sampleCount24h: Int?
     enum CodingKeys: String, CodingKey {
-        case models, data
+        case ttftP50Ms = "ttft_p50_ms"
+        case ttftP95Ms = "ttft_p95_ms"
+        case decodeTokPerSP50 = "decode_tok_per_s_p50"
+        case uptime24hPct = "uptime_24h_pct"
+        case cacheHitRatePct = "cache_hit_rate_pct"
+        case sampleCount24h = "sample_count_24h"
     }
+}
+
+/// Decodes both live `api.malibu.tech/v1/stats/models` map format and legacy array format.
+public struct MalibuModelStatsResponse: Decodable, Equatable, Sendable {
+    public let models: [MalibuModelStatRow]
+    enum CodingKeys: String, CodingKey { case models, data }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        if let m = try c.decodeIfPresent([MalibuModelStatRow].self, forKey: .models) {
-            self.models = m
-        } else if let d = try c.decodeIfPresent([MalibuModelStatRow].self, forKey: .data) {
-            self.models = d
+        if let map = try? c.decodeIfPresent([String: MalibuRawStatPayload].self, forKey: .models) {
+            models = map.keys.sorted().compactMap { k in map[k].map { MalibuModelStatRow(model: k, raw: $0) } }
+        } else if let m = try? c.decodeIfPresent([MalibuModelStatRow].self, forKey: .models) {
+            models = m
+        } else if let d = try? c.decodeIfPresent([MalibuModelStatRow].self, forKey: .data) {
+            models = d
         } else {
-            self.models = []
+            models = []
         }
     }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(models, forKey: .models)
-    }
 }
 
-public struct MalibuHashVerification: Codable, Equatable, Sendable {
+public struct MalibuHashVerification: Decodable, Equatable, Sendable {
     public let status: String?
     public let verifiedCount: Int?
     public let totalCount: Int?
-
     enum CodingKeys: String, CodingKey {
         case status
         case verifiedCount = "verified_count"
+        case verifiedProviderCount = "verified_provider_count"
         case totalCount = "total_count"
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        verifiedCount = try c.decodeIfPresent(Int.self, forKey: .verifiedProviderCount)
+            ?? c.decodeIfPresent(Int.self, forKey: .verifiedCount)
+        totalCount = try c.decodeIfPresent(Int.self, forKey: .totalCount)
     }
 }
 
@@ -178,69 +191,174 @@ public struct MalibuComputeIntegrity: Codable, Equatable, Sendable {
     public let note: String?
 }
 
-public struct MalibuRelayBlindEncryption: Codable, Equatable, Sendable {
+public struct MalibuRelayBlindEncryption: Decodable, Equatable, Sendable {
     public let status: String?
     public let scope: String?
+    private struct EndpointFamilies: Decodable {
+        struct ChatFamily: Decodable {
+            let requiredMode: String?
+            enum CodingKeys: String, CodingKey { case requiredMode = "required_mode" }
+        }
+        let chatCompletions: ChatFamily?
+        enum CodingKeys: String, CodingKey { case chatCompletions = "chat_completions" }
+    }
+    enum CodingKeys: String, CodingKey {
+        case status, scope
+        case endpointFamilies = "endpoint_families"
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        scope = try c.decodeIfPresent(String.self, forKey: .scope)
+        let direct = try c.decodeIfPresent(String.self, forKey: .status)
+        let nested = try c.decodeIfPresent(EndpointFamilies.self, forKey: .endpointFamilies)?
+            .chatCompletions?.requiredMode
+        status = direct ?? nested
+    }
 }
 
-public struct MalibuModelEntry: Codable, Equatable, Identifiable, Sendable {
+public struct MalibuModelCapabilities: Decodable, Equatable, Sendable {
+    public let tools: Bool
+    public let reasoning: Bool
+    public let responseFormat: Bool
+    public let vision: Bool
+    enum CodingKeys: String, CodingKey {
+        case tools, reasoning, vision
+        case responseFormat = "response_format"
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tools = try c.decodeIfPresent(Bool.self, forKey: .tools) ?? false
+        reasoning = try c.decodeIfPresent(Bool.self, forKey: .reasoning) ?? false
+        responseFormat = try c.decodeIfPresent(Bool.self, forKey: .responseFormat) ?? false
+        vision = try c.decodeIfPresent(Bool.self, forKey: .vision) ?? false
+    }
+}
+
+public struct MalibuModelEntry: Decodable, Equatable, Identifiable, Sendable {
     public let id: String
+    public let aliases: [String]
     public let ownedBy: String?
+    public let capabilities: MalibuModelCapabilities?
     public let hashVerification: MalibuHashVerification?
     public let computeIntegrity: MalibuComputeIntegrity?
     public let relayBlindEncryption: MalibuRelayBlindEncryption?
-
     enum CodingKeys: String, CodingKey {
-        case id
+        case id, aliases, capabilities
         case ownedBy = "owned_by"
         case hashVerification = "hash_verification"
         case computeIntegrity = "compute_integrity"
         case relayBlindEncryption = "relay_blind_request_encryption"
     }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        aliases = try c.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        ownedBy = try c.decodeIfPresent(String.self, forKey: .ownedBy)
+        capabilities = try c.decodeIfPresent(MalibuModelCapabilities.self, forKey: .capabilities)
+        hashVerification = try c.decodeIfPresent(MalibuHashVerification.self, forKey: .hashVerification)
+        computeIntegrity = try c.decodeIfPresent(MalibuComputeIntegrity.self, forKey: .computeIntegrity)
+        relayBlindEncryption = try c.decodeIfPresent(MalibuRelayBlindEncryption.self, forKey: .relayBlindEncryption)
+    }
 }
 
-public struct MalibuModelsResponse: Codable, Equatable, Sendable {
+public struct MalibuModelsResponse: Decodable, Equatable, Sendable {
     public let data: [MalibuModelEntry]
     public let hashVerification: MalibuHashVerification?
     public let computeIntegrity: MalibuComputeIntegrity?
     public let relayBlindEncryption: MalibuRelayBlindEncryption?
-
     enum CodingKeys: String, CodingKey {
         case data
         case hashVerification = "hash_verification"
         case computeIntegrity = "compute_integrity"
         case relayBlindEncryption = "relay_blind_request_encryption"
     }
-
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.data = try c.decodeIfPresent([MalibuModelEntry].self, forKey: .data) ?? []
-        self.hashVerification = try c.decodeIfPresent(MalibuHashVerification.self, forKey: .hashVerification)
-        self.computeIntegrity = try c.decodeIfPresent(MalibuComputeIntegrity.self, forKey: .computeIntegrity)
-        self.relayBlindEncryption = try c.decodeIfPresent(MalibuRelayBlindEncryption.self, forKey: .relayBlindEncryption)
+        data = try c.decodeIfPresent([MalibuModelEntry].self, forKey: .data) ?? []
+        hashVerification = try c.decodeIfPresent(MalibuHashVerification.self, forKey: .hashVerification)
+        computeIntegrity = try c.decodeIfPresent(MalibuComputeIntegrity.self, forKey: .computeIntegrity)
+        relayBlindEncryption = try c.decodeIfPresent(MalibuRelayBlindEncryption.self, forKey: .relayBlindEncryption)
     }
 }
 
-// MARK: - Honest Integrity & Dual-Axis Economics Disclosures (Uses WorkHostDisclosureContract)
+/// Joins HF repo IDs from `/v1/status` to canonical buyer IDs from `/v1/models` and 24h stats.
+public enum MalibuCatalogBridge {
+    public struct JoinedModel: Equatable, Sendable {
+        public let canonicalID: String
+        public let entry: MalibuModelEntry?
+        public let stats: MalibuModelStatRow?
+    }
+
+    public static func resolve(
+        statusModelID: String,
+        catalog: MalibuModelsResponse?,
+        statsByModel: [String: MalibuModelStatRow]
+    ) -> JoinedModel {
+        let normStatus = statusModelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tail = normStatus.split(separator: "/").last.map(String.init) ?? normStatus
+        let entry = catalog?.data.first { m in
+            let nid = m.id.lowercased()
+            return nid == normStatus || m.aliases.contains { $0.lowercased() == normStatus }
+                || (!nid.isEmpty && tail.hasPrefix(nid))
+        }
+        let canonical = entry?.id ?? statusModelID
+        let stats = statsByModel[canonical] ?? statsByModel[statusModelID]
+            ?? statsByModel.first { $0.key.lowercased() == canonical.lowercased() }?.value
+            ?? statsByModel.first { tail.hasPrefix($0.key.lowercased()) }?.value
+        return JoinedModel(canonicalID: canonical, entry: entry, stats: stats)
+    }
+}
+
+/// Structured summary extracted from read-only `macprovider-cli` JSON diagnostics.
+public struct MalibuHostCLISummary: Equatable, Sendable {
+    public let running: Bool
+    public let providerState: String?
+    public let servedModel: String?
+    public let recommendedModel: String?
+    public let tier: String?
+    public let activeSlots: Int?
+    public let discoveredModelCount: Int?
+
+    public static func parse(action: MalibuCLIAction, output: String) -> Self? {
+        guard let data = output.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data)
+        else { return nil }
+        let dict = raw as? [String: Any] ?? [:]
+        func str(_ keys: [String]) -> String? {
+            keys.compactMap { (dict[$0] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty }
+        }
+        let state = str(["status", "state", "admission_status"])
+        let running = (dict["running"] as? Bool)
+            ?? state.map { ["ready", "running", "serving", "admitted"].contains($0.lowercased()) } ?? false
+        let rec = str(["recommended_model", "recommendation", "best_model"])
+            ?? ((dict["recommended"] as? [String: Any])?["id"] as? String)
+        let discovered = action == .modelsDiscoverJSON
+            ? ((dict["models"] as? [Any])?.count ?? (raw as? [Any])?.count) : nil
+        return MalibuHostCLISummary(
+            running: running,
+            providerState: state,
+            servedModel: str(["model", "active_model", "served_model", "selected_model"]),
+            recommendedModel: rec,
+            tier: str(["tier", "trust_tier", "provider_tier"]),
+            activeSlots: (dict["active_slots"] as? Int) ?? (dict["slots_in_use"] as? Int),
+            discoveredModelCount: discovered
+        )
+    }
+}
+
+// MARK: - Honest Integrity & Dual-Axis Economics Disclosures
 
 public struct MalibuDisclosureSummary: Equatable, Sendable {
     public let contract: WorkHostDisclosureContract
-
     public var weightHashStatus: String { contract.trustBoundary.weightIntegrityStatus }
     public var computeIntegrityStatus: String { contract.trustBoundary.computeIntegrityStatus }
     public var relayBlindStatus: String { contract.trustBoundary.plaintextBoundaryStatus }
-    public var attestationBoundaryNote: String {
-        contract.trustBoundary.attestationBoundaryNote ?? Self.defaultAppAttestNote
-    }
+    public var attestationBoundaryNote: String { contract.trustBoundary.attestationBoundaryNote ?? Self.defaultAppAttestNote }
     public var isTEEVerified: Bool { contract.trustBoundary.isHardwareTEEVerified }
     public var usdcEarningsNotice: String { contract.economics.currencyAxisNotice }
-    public var malibuPointsNotice: String {
-        contract.economics.pointsAxisNotice ?? Self.defaultMalibuPointsNotice
-    }
-    /// Combined economics summary retained for compact single-line views.
-    public var creditsNotice: String {
-        "\(usdcEarningsNotice) \(malibuPointsNotice)"
-    }
+    public var malibuPointsNotice: String { contract.economics.pointsAxisNotice ?? Self.defaultMalibuPointsNotice }
+    public var creditsNotice: String { "\(usdcEarningsNotice) \(malibuPointsNotice)" }
 
     public static let defaultUSDCEarningsNotice =
         "USDC earnings are recorded per served work on Base Mainnet (chain 8453); payouts remain gated by coordinator beta flag (payoutsEnabled)."
@@ -272,26 +390,18 @@ public struct MalibuDisclosureSummary: Equatable, Sendable {
 
     public static func evaluate(from models: MalibuModelsResponse?) -> Self {
         guard let models else { return .defaultOffline }
-        let hashRaw = models.hashVerification?.status
-            ?? models.data.compactMap { $0.hashVerification?.status }.first
-            ?? "unreported"
-        let computeRaw = models.computeIntegrity?.status
-            ?? models.data.compactMap { $0.computeIntegrity?.status }.first
-            ?? "unavailable"
+        let hashRaw = models.hashVerification?.status ?? models.data.compactMap { $0.hashVerification?.status }.first ?? "unreported"
+        let computeRaw = models.computeIntegrity?.status ?? models.data.compactMap { $0.computeIntegrity?.status }.first ?? "unavailable"
         let relayRaw = models.relayBlindEncryption?.status
             ?? models.data.compactMap { $0.relayBlindEncryption?.status }.first
             ?? "required_unavailable"
-
-        let weightLabel = hashRaw == "all_verified"
-            ? "Weight hashes verified (model files only)"
-            : "Weight hash status: \(hashRaw)"
+        let weightLabel = hashRaw == "all_verified" ? "Weight hashes verified (model files only)" : "Weight hash status: \(hashRaw)"
         let computeLabel = computeRaw == "unavailable"
             ? "Unavailable (weight hashes do not prove honest compute)"
             : "Compute integrity: \(computeRaw) (unverified by Cloak)"
         let relayLabel = relayRaw.contains("unavailable")
-            ? "Relay-blind unavailable on direct API (serving hosts see plaintext; Cloak Privacy Shield scrubs prompts before egress)"
-            : "Relay-blind: \(relayRaw) (serving hosts still see plaintext; Cloak Privacy Shield scrubs prompts before egress)"
-
+            ? "Relay-blind unavailable on direct API (serving hosts see plaintext; Cloak Privacy Shield scrubs prompts before sending)"
+            : "Relay-blind: \(relayRaw) (serving hosts still see plaintext; Cloak Privacy Shield scrubs prompts before sending)"
         return MalibuDisclosureSummary(
             contract: WorkHostDisclosureContract(
                 networkId: "malibu",
@@ -300,7 +410,6 @@ public struct MalibuDisclosureSummary: Equatable, Sendable {
                     computeIntegrityStatus: computeLabel,
                     plaintextBoundaryStatus: relayLabel,
                     attestationBoundaryNote: defaultAppAttestNote,
-                    // Cloak NEVER sets TEE-verified without local cryptographic hardware attestation verification.
                     isHardwareTEEVerified: false
                 ),
                 economics: defaultEconomics
@@ -309,48 +418,38 @@ public struct MalibuDisclosureSummary: Equatable, Sendable {
     }
 }
 
-// MARK: - Redacting Invite Parser (Zero Secret Echoing)
+// MARK: - Redacting Invite Parser & CLI / Installer Contracts
 
 public struct MalibuParsedInvite: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     public let normalizedKey: String
-
     public var description: String { "[REDACTED_MALIBU_INVITE]" }
     public var debugDescription: String { "[REDACTED_MALIBU_INVITE]" }
 
     public static func parse(_ rawInput: String) -> Result<MalibuParsedInvite, MalibuInviteError> {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failure(.empty) }
-        guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0) }) else {
-            return .failure(.invalidFormat)
+        let bad = trimmed.unicodeScalars.contains {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.whitespacesAndNewlines.contains($0)
         }
+        guard !bad else { return .failure(.invalidFormat) }
 
+        let lower = trimmed.lowercased()
         let candidate: String
-        if trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("malibu.tech/") {
-            let withScheme = trimmed.lowercased().hasPrefix("http") ? trimmed : "https://\(trimmed)"
-            guard let url = URL(string: withScheme),
-                  let host = url.host()?.lowercased(),
-                  host == "malibu.tech" || host == "www.malibu.tech"
-            else {
-                return .failure(.wrongHost)
-            }
-            guard let fragment = url.fragment, !fragment.isEmpty else {
-                return .failure(.missingInviteFragment)
-            }
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("malibu.tech/") {
+            let withScheme = lower.hasPrefix("http") ? trimmed : "https://\(trimmed)"
+            guard let url = URL(string: withScheme), let host = url.host()?.lowercased(),
+                  host == "malibu.tech" || host == "www.malibu.tech" else { return .failure(.wrongHost) }
+            guard let fragment = url.fragment, !fragment.isEmpty else { return .failure(.missingInviteFragment) }
             candidate = fragment.hasPrefix("/") ? String(fragment.dropFirst()) : fragment
         } else {
             candidate = trimmed
         }
 
-        guard candidate.hasPrefix("MAL1-"),
-              candidate.count >= 20,
-              candidate.count <= 160,
-              candidate.unicodeScalars.allSatisfy({
-                  ($0.value >= 48 && $0.value <= 57) // 0-9
-                      || ($0.value >= 65 && $0.value <= 90) // A-Z
-                      || ($0.value >= 97 && $0.value <= 122) // a-z
-                      || $0 == "-" || $0 == "_"
-              })
-        else {
+        let okChars = candidate.unicodeScalars.allSatisfy {
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 90)
+                || ($0.value >= 97 && $0.value <= 122) || $0 == "-" || $0 == "_"
+        }
+        guard candidate.hasPrefix("MAL1-"), candidate.count >= 20, candidate.count <= 160, okChars else {
             return .failure(.invalidFormat)
         }
         return .success(MalibuParsedInvite(normalizedKey: candidate))
@@ -358,12 +457,7 @@ public struct MalibuParsedInvite: Equatable, Sendable, CustomStringConvertible, 
 }
 
 public enum MalibuInviteError: Error, Equatable, Sendable, LocalizedError {
-    case empty
-    case wrongHost
-    case missingInviteFragment
-    case invalidFormat
-    case keychainFailure(String)
-
+    case empty, wrongHost, missingInviteFragment, invalidFormat, keychainFailure(String)
     public var errorDescription: String? {
         switch self {
         case .empty: "Paste a Malibu provider invite link (malibu.tech/j#/MAL1-...) or MAL1-... key."
@@ -375,19 +469,10 @@ public enum MalibuInviteError: Error, Equatable, Sendable, LocalizedError {
     }
 }
 
-// MARK: - Strict Argv-Only CLI Diagnostics & Verified Installer Envelope (Primitive S3)
-
 public enum MalibuCLIAction: String, CaseIterable, Identifiable, Sendable {
-    case version
-    case statusJSON
-    case doctorOffline
-    case doctorReportJSON
-    case modelsDiscoverJSON
-    case autotuneCheckJSON
-    case updateCheck
-
+    case version, statusJSON, doctorOffline, doctorReportJSON, modelsDiscoverJSON, autotuneCheckJSON, updateCheck
     public var id: String { rawValue }
-
+    public var isOfflineSafe: Bool { self == .version || self == .doctorOffline }
     public var title: String {
         switch self {
         case .version: "CLI Version"
@@ -399,19 +484,6 @@ public enum MalibuCLIAction: String, CaseIterable, Identifiable, Sendable {
         case .updateCheck: "Check Update"
         }
     }
-
-    /// Fail-closed: ONLY guaranteed-offline flags (`--version`, `doctor --offline`) are offline-safe.
-    /// All other CLI actions require `MalibuPostureGate.canUseNetwork` (`All modes`, Offline Session off).
-    public var isOfflineSafe: Bool {
-        switch self {
-        case .version, .doctorOffline:
-            true
-        case .statusJSON, .doctorReportJSON, .modelsDiscoverJSON, .autotuneCheckJSON, .updateCheck:
-            false
-        }
-    }
-
-    /// Strict fixed argv array — never interpolated through a shell (`sh -c`).
     public var arguments: [String] {
         switch self {
         case .version: ["--version"]
@@ -426,40 +498,13 @@ public enum MalibuCLIAction: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum MalibuScriptKind: String, CaseIterable, Identifiable, Sendable {
-    case install
-    case uninstall
-
+    case install, uninstall
     public var id: String { rawValue }
-
-    public var title: String {
-        switch self {
-        case .install: "Install Malibu Host"
-        case .uninstall: "Uninstall Malibu Host"
-        }
-    }
-
-    public var pinnedURL: URL {
-        switch self {
-        case .install: MalibuEndpoints.installScriptURL
-        case .uninstall: MalibuEndpoints.uninstallScriptURL
-        }
-    }
-
-    public var stagedFilename: String {
-        switch self {
-        case .install: "malibu-install.sh"
-        case .uninstall: "malibu-uninstall.sh"
-        }
-    }
-
+    public var title: String { self == .install ? "Install Malibu Host" : "Uninstall Malibu Host" }
+    public var pinnedURL: URL { self == .install ? MalibuEndpoints.installScriptURL : MalibuEndpoints.uninstallScriptURL }
+    public var stagedFilename: String { self == .install ? "malibu-install.sh" : "malibu-uninstall.sh" }
     public var dryRunArguments: [String] { ["--dry-run"] }
-
-    public var dryRunEnvironment: [String: String] {
-        switch self {
-        case .install: [:]
-        case .uninstall: ["MACPROVIDER_NO_PROMPT": "1"]
-        }
-    }
+    public var dryRunEnvironment: [String: String] { self == .install ? [:] : ["MACPROVIDER_NO_PROMPT": "1"] }
 }
 
 public struct MalibuStagedScript: Equatable, Sendable {
@@ -475,16 +520,9 @@ public struct MalibuStagedScript: Equatable, Sendable {
     public let fetchedAt: Date
 
     public init(
-        kind: MalibuScriptKind,
-        sourceURL: URL,
-        stagedPath: String,
-        byteCount: Int,
-        sha256Hex: String,
-        syntaxCheckPassed: Bool,
-        syntaxCheckOutput: String,
-        dryRunOutput: String? = nil,
-        previewLines: String,
-        fetchedAt: Date = .now
+        kind: MalibuScriptKind, sourceURL: URL, stagedPath: String, byteCount: Int, sha256Hex: String,
+        syntaxCheckPassed: Bool, syntaxCheckOutput: String, dryRunOutput: String? = nil,
+        previewLines: String, fetchedAt: Date = .now
     ) {
         self.kind = kind
         self.sourceURL = sourceURL
@@ -498,15 +536,9 @@ public struct MalibuStagedScript: Equatable, Sendable {
         self.fetchedAt = fetchedAt
     }
 
-    public var canExecuteVerified: Bool {
-        syntaxCheckPassed && byteCount > 0 && sha256Hex.count == 64
-    }
+    public var canExecuteVerified: Bool { syntaxCheckPassed && byteCount > 0 && sha256Hex.count == 64 }
 }
 
-// MARK: - Canonical Malibu Binary Resolver & Exit-Code Classifier (Uses WorkHostPrimitives)
-
-/// Resolves Malibu's `macprovider-cli` using canonical `MalibuAI/malibu-apple` precedence
-/// (`~/macprovider/macprovider-cli` first) and strict Apple Developer ID + Hardened Runtime verification.
 public enum MalibuHostResolver {
     public static let developerIDPolicy = DeveloperIDTrustPolicy(
         teamIdentifier: "YF7XNRJUG4",
@@ -523,20 +555,14 @@ public enum MalibuHostResolver {
         .absolutePath("/usr/local/bin/malibu-cli"),
     ]
 
-    public static func controlSocketURL(
-        temporaryDirectory: URL = FileManager.default.temporaryDirectory
-    ) -> URL {
-        temporaryDirectory
-            .appendingPathComponent("macprovider-cli", isDirectory: true)
-            .appendingPathComponent("ctl.sock")
+    public static func controlSocketURL(temporaryDirectory: URL = FileManager.default.temporaryDirectory) -> URL {
+        temporaryDirectory.appendingPathComponent("macprovider-cli/ctl.sock")
     }
 
     public static func resolve(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         expectedUID: uid_t = geteuid(),
-        codesignValidator: VerifiedBinaryResolver.CodesignValidator = { url, policy in
-            policy.validateBinary(at: url)
-        }
+        codesignValidator: VerifiedBinaryResolver.CodesignValidator = { url, policy in policy.validateBinary(at: url) }
     ) -> WorkBinaryProbeResult {
         VerifiedBinaryResolver.resolve(
             candidates: candidates,
@@ -548,7 +574,6 @@ public enum MalibuHostResolver {
     }
 }
 
-/// Maps `install.sh` exit codes to structured recovery guidance matching `MalibuAI/malibu-apple` `CLIInstallRunner`.
 public enum MalibuInstallExitClassifier {
     private static let exitCatalog: [Int32: (category: String, retryable: Bool, message: String, nextAction: String)] = [
         8: ("developer_tools_required", true, "This Mac needs a working python3 or Apple Command Line Developer Tools to finish Malibu setup.", "Check network connectivity or install Apple Command Line Tools (`xcode-select --install`), then retry."),
@@ -564,25 +589,17 @@ public enum MalibuInstallExitClassifier {
         30: ("no_paid_model_available", true, "Couldn't confirm a paid MLX model on this Mac after several tries — nothing was changed.", "Retry after freeing memory, or run as a donor node via Malibu's host portal."),
     ]
 
-    public static func classify(
-        exitCode: Int32,
-        repairExistingInstall: Bool = false
-    ) -> WorkInstallExitClassification? {
+    public static func classify(exitCode: Int32, repairExistingInstall: Bool = false) -> WorkInstallExitClassification? {
         guard exitCode != 0 else { return nil }
         let lookupCode: Int32 = (repairExistingInstall && exitCode == 20) ? 28 : exitCode
-        if let entry = exitCatalog[lookupCode] {
+        if let e = exitCatalog[lookupCode] {
             return WorkInstallExitClassification(
-                exitCode: exitCode,
-                category: entry.category,
-                retryable: entry.retryable,
-                userMessage: entry.message,
-                nextAction: entry.nextAction
+                exitCode: exitCode, category: e.category, retryable: e.retryable,
+                userMessage: e.message, nextAction: e.nextAction
             )
         }
         return WorkInstallExitClassification(
-            exitCode: exitCode,
-            category: "non_zero_exit",
-            retryable: true,
+            exitCode: exitCode, category: "non_zero_exit", retryable: true,
             userMessage: "Provider installer exited with status \(exitCode). Your existing identity was not changed.",
             nextAction: "Review the command output below for details."
         )
@@ -596,50 +613,28 @@ public enum MalibuVerifiedInstaller {
         allowedPaths: ["/install.sh", "/uninstall.sh"],
         maxBytes: maxScriptBytes
     )
-
-    public static func validateSourceURL(_ url: URL) -> Bool {
-        originPolicy.validate(url)
-    }
-
-    public static func sha256Hex(of data: Data) -> String {
-        VerifiedScriptEnvelope.sha256Hex(of: data)
-    }
-
-    /// Atomically stages verified script bytes with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW`)
-    /// inside an owner-only `0700` non-symlink directory, avoiding any `0644 -> 0600` window.
+    public static func validateSourceURL(_ url: URL) -> Bool { originPolicy.validate(url) }
+    public static func sha256Hex(of data: Data) -> String { VerifiedScriptEnvelope.sha256Hex(of: data) }
     public static func writeOwnerOnlyAtomic(data: Data, toDirectory dirURL: URL, filename: String) throws -> URL {
         try VerifiedScriptEnvelope.writeOwnerOnlyAtomic(
-            data: data,
-            toDirectory: dirURL,
-            filename: filename,
-            maxBytes: maxScriptBytes
+            data: data, toDirectory: dirURL, filename: filename, maxBytes: maxScriptBytes
         )
     }
-
-    /// Reads and verifies exact staged bytes into memory via `O_NOFOLLOW` + `fstat` so callers
-    /// can pipe verified bytes directly to `bash -s` on `standardInput` without verify->close->exec path TOCTOU.
     public static func readVerifiedStagedBytes(path: String, expectedSHA256Hex: String) -> Data? {
         VerifiedScriptEnvelope.readVerifiedStagedBytes(
-            path: path,
-            expectedSHA256Hex: expectedSHA256Hex,
-            maxBytes: maxScriptBytes
+            path: path, expectedSHA256Hex: expectedSHA256Hex, maxBytes: maxScriptBytes
         )
     }
-
     public static func boundedPreview(of data: Data, maxLines: Int = 40, maxChars: Int = 4000) -> String {
         VerifiedScriptEnvelope.boundedPreview(of: data, maxLines: maxLines, maxChars: maxChars)
     }
 }
 
-// MARK: - Posture & RateLimitGate Evaluator (Reuses AppPlatformPrimitives)
-
 public enum MalibuPostureGate {
     public static let support: AppPostureSupport = .privateCloudOnly
-
     public static func canUseNetwork(profileRaw: String, offline: Bool) -> Bool {
         support.isRunnable(profileRaw: profileRaw, offline: offline)
     }
-
     public static func blockReason(profileRaw: String, offline: Bool) -> String? {
         if offline {
             return "Strict Offline Session is active — all Malibu network reads and host connections are blocked."
@@ -649,18 +644,11 @@ public enum MalibuPostureGate {
         }
         return nil
     }
-
-    /// Parses HTTP `Retry-After` (delta seconds) or falls back to 60s for `429 quota_exhausted`.
     public static func applyRateLimitIfNeeded(
-        statusCode: Int,
-        retryAfterHeader: String?,
-        gate: inout RateLimitGate,
-        now: Date = .now
+        statusCode: Int, retryAfterHeader: String?, gate: inout RateLimitGate, now: Date = .now
     ) -> Bool {
         guard statusCode == 429 else { return false }
-        let parsed = retryAfterHeader
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .flatMap(TimeInterval.init)
+        let parsed = retryAfterHeader.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(TimeInterval.init)
         gate.apply(retryAfterSeconds: parsed ?? 60, at: now)
         return true
     }

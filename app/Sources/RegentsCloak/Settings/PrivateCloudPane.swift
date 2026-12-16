@@ -398,13 +398,52 @@ struct PrivateCloudPane: View {
                 }
             }
         case "malibu":
+            let store = AppDelegate.current?.malibuStore
+            let currentModel = settings.compatModel(for: .malibu)
+            let choices = store?.availableModelIDs() ?? [currentModel]
+            let allChoices = choices.contains(currentModel) ? choices : [currentModel] + choices
             Section {
-                LabeledContent("Chat model") {
-                    Text(verbatim: settings.compatModel(for: .malibu))
-                        .font(.callout.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                Picker("Chat model", selection: Binding(
+                    get: { settings.compatModel(for: .malibu) },
+                    set: { settings.setCompatModel($0, for: .malibu) }
+                )) {
+                    ForEach(allChoices, id: \.self) { id in
+                        Text(verbatim: id).tag(id)
+                    }
+                }
+                LabeledContent("Agent routing") {
+                    HStack(spacing: 8) {
+                        if settings.doorPayment == .malibu {
+                            CalmStatusLabel("Active Default", .ready, truncatable: false)
+                        } else {
+                            Button("Route Agents via Malibu") {
+                                settings.doorPayment = .malibu
+                            }
+                            .controlSize(.small)
+                            .disabled(!settings.effectiveSecurityProfile.allowsTokenInference || settings.offlineSessionEnforced)
+                        }
+                        if let store {
+                            Button(store.isRefreshing ? "Refreshing…" : "Refresh Pool") {
+                                store.refreshPublicTelemetry(settings: settings)
+                            }
+                            .controlSize(.small)
+                            .disabled(!store.canUseNetwork(settings: settings) || store.isRefreshing)
+                        }
+                    }
+                }
+                if let st = store?.status {
+                    LabeledContent("Live pool") {
+                        Text(verbatim: "\(st.pool.ready)/\(st.pool.totalProviders) Apple Silicon hosts ready")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("Apple Silicon MLX Host") {
+                    Button("Open Host Workbench…") {
+                        AppDelegate.current?.mainSelection.localWorkTab = .malibu
+                        AppDelegate.current?.showMain(sphere: .localWork)
+                    }
+                    .controlSize(.small)
                 }
                 if let signupURL = URL(string: "https://api.malibu.tech/auth/github/start") {
                     LabeledContent("Free API key") {
@@ -416,9 +455,12 @@ struct PrivateCloudPane: View {
                 }
                 Toggle("Send Cloak attribution headers (optional)", isOn: $settings.malibuAttribution)
             } header: {
-                Text("Default Model & Attribution")
+                Text("Default Model, Routing & Attribution")
             } footer: {
-                Text("New Malibu accounts include 1M free tokens/day on GLM 5.3 Flash Uncensored. Attribution headers are off by default and disabled outside All modes.")
+                Text(
+                    "New Malibu accounts include 1M free tokens/day on GLM 5.3 Flash Uncensored. "
+                        + "Attribution headers are off by default and disabled outside All modes."
+                )
             }
         case "chutes":
             Section {

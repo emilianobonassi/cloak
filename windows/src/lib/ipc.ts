@@ -171,6 +171,9 @@ export const cloakIpc = {
     onQuickBarHidden: "cloak://quickbar-hidden", onCommandWheelReleased: "cloak://commandwheel-released", onCommandWheelHidden: "cloak://commandwheel-hidden", onPhoneCompanionUpdated: "cloak://phone-companion-updated", onTaskmarketProposal: "taskmarket-proposal", onPearlStateUpdated: "cloak://pearl-state-updated",
   }),
   probeConnectedApp: (appId?: string | null, toolId?: string | null): Promise<T.DoorConnectionCheck> => rpc("probe_connected_app", { appId: appId ?? null, toolId: toolId ?? null }),
+  getMalibuPoolSnapshot: (): Promise<T.MalibuPoolSnapshotDto> => rpc("get_malibu_pool_snapshot"),
+  getMalibuAgentRoutePlan: (model?: string | null, harness?: string | null): Promise<T.MalibuAgentRoutePlanDto> =>
+    rpc("get_malibu_agent_route_plan", { model: model ?? null, harness: harness ?? null }),
   setDefaultRoute: (route: T.DoorRoute, smartAutoFailover?: boolean): Promise<T.AppStateSnapshot> => rpc("set_default_route", { route, smartAutoFailover }),
   setPinnedAppCloud: (appId: string, cloud: boolean, provider: T.DoorRoute | null): Promise<void> => rpc("set_pinned_app_cloud", { appId, cloud, provider }),
   readClipboardText: (): Promise<string | null> => (isTauriRuntime() ? invoke<string>("plugin:clipboard-manager|read_text") : navigator.clipboard.readText()).catch(() => null),

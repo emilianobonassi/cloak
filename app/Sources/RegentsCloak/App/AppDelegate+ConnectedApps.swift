@@ -53,7 +53,8 @@ extension AppDelegate {
             return .resolve(routeTitle: route.providerName, isLocal: false, isNear: true, modelID: mid, nearModel: m)
         case .venice: return .resolve(routeTitle: route.providerName, isLocal: false, isNear: false, modelID: ov ?? dm ?? s.veniceModel?.id)
         case .surplus: return .resolve(routeTitle: route.providerName, isLocal: false, isNear: false, modelID: ov ?? dm ?? s.surplusModel?.id)
-        case .pearl, .phala, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified:
+        case .pearl, .phala, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes,
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified:
             let compatID = PayProvider.allCases.first(where: { $0.macRoute == route }).map { s.compatModel(for: $0) }
             let resolved = (compatID?.isEmpty == false) ? compatID : nil
             return .resolve(routeTitle: route.providerName, isLocal: false, isNear: false, modelID: ov ?? dm ?? resolved)

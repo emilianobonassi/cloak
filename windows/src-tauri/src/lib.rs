@@ -63,6 +63,7 @@ macro_rules! rt_cmds {
 mod agent; mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
+mod malibu;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
 mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
@@ -828,6 +829,7 @@ impl CloakRuntime {
             local_use_ai_profile: cfg.local_use_ai_profile, tray_credit_glance: self.parity.compute_tray_glance(cfg.deposit_expires),
             prime_tor: cfg.prime_tor, prime_team_id: cfg.prime_team_id, prime_show_gateway_models: cfg.prime_show_gateway_models,
             openrouter_require_zdr: cfg.openrouter_require_zdr, openrouter_allowed_hosts: cfg.openrouter_allowed_hosts, openrouter_attribution: cfg.openrouter_attribution,
+            malibu_attribution: cfg.malibu_attribution,
             engy_require_zdr: cfg.engy_require_zdr, engy_allowed_regions: cfg.engy_allowed_regions, engy_request_toploc: cfg.engy_request_toploc,
             chutes_e2ee_enabled: cfg.chutes_e2ee_enabled,
             offline_session_enforced: cfg.offline_session_enforced,
@@ -1670,7 +1672,10 @@ fn enforce_core_profile_invariants(cfg: &mut CloakConfig) {
     {
         cfg.firewall_snapshot.rewrite_mode = FirewallRewriteMode::Review;
     }
-    if !profile.allows_boundless_attribution() { cfg.firewall_snapshot.boundless_attribution = false; }
+    if !profile.allows_boundless_attribution() {
+        cfg.firewall_snapshot.boundless_attribution = false;
+        cfg.malibu_attribution = false;
+    }
     if !profile.allows_route(cfg.default_route) { cfg.default_route = DoorRoute::Local; }
 }
 
@@ -1945,6 +1950,7 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
             surplus_require_zdr, surplus_trusted_only, surplus_route_objective, surplus_min_discount_pct,
             surplus_max_turn_micro_usd, surplus_prefer_permit2_upto, prime_tor, prime_show_gateway_models,
             openrouter_require_zdr, openrouter_allowed_hosts, openrouter_attribution,
+            malibu_attribution,
             engy_require_zdr, engy_allowed_regions, engy_request_toploc, chutes_e2ee_enabled, offline_session_enforced, orbio_tor, pearl_tor
         );
         if let Some(m) = patch.door_model { cfg.door_model = m.trim().into(); }
@@ -2878,7 +2884,10 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
                                     let had_partial = !partial_txt.is_empty();
                                     let pre_charge = !had_partial
                                         && (matches!(err.code, "provider_unreachable" | "engy_no_eligible_worker" | "chutes_attestation_failed" | "chutes_e2ee_not_configured")
-                                            || (route == DoorRoute::Pearl && crate::pearl::is_pearl_pre_charge_code(err.code)));
+                                            || (route == DoorRoute::Pearl
+                                                && crate::pearl::is_pearl_pre_charge_code(err.code))
+                                            || (route == DoorRoute::Malibu
+                                                && crate::malibu::is_malibu_pre_charge_code(err.code)));
                                     if route == DoorRoute::Pearl {
                                         if pre_charge {
                                             crate::pearl::release_pearl_chat_turn_pre_charge(&mut pearl_guard);
@@ -5834,6 +5843,8 @@ pub fn run() {
             list_rag_folders, add_rag_folder, remove_rag_folder, reindex_rag_folder, search_rag, get_rag_index_size, clear_rag_index,
             get_provider_credentials_status, retry_unlock_credentials, set_near_api_key, verify_near_tee, verify_phala, set_venice_api_key, test_venice_connection, list_provider_models,
             set_provider_api_key, list_provider_definitions, get_provider_privacy_taxonomy, start_openrouter_pkce,
+            malibu::get_malibu_pool_snapshot,
+            malibu::get_malibu_agent_route_plan,
             list_vault_wallets, create_local_wallet, export_cloakvault, inspect_cloakvault, import_cloakvault, get_wallet_balances, quote_chain_bridge, execute_chain_bridge, list_bridge_transfers, refresh_bridge_transfer_status,
             list_gguf_catalog, get_local_models_enhanced, check_local_model_updates, resolve_model_matrix, refresh_model_matrix, toggle_pin_local_model, open_user_model_overrides, get_kv_cache_status, shred_kv_cache, set_kv_cache_persistent,
             list_pinned_model_artifacts, pin_model_artifact, remove_pinned_model_artifact, set_active_pinned_model_artifact, inspect_local_gguf, inspect_hf_gguf_repo, search_hf_gguf_repos, run_local_model_smoke_check, install_hf_model_artifact,

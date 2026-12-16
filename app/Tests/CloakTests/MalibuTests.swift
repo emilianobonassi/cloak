@@ -436,5 +436,83 @@ struct MalibuTests {
         let remoteObj = try #require(try JSONSerialization.jsonObject(with: remoteRes.body) as? [String: Any])
         let remoteErr = try #require(remoteObj["error"] as? [String: Any])
         #expect(remoteErr["code"] as? Int == -32003)
+
+        // 4. New cloak_malibu_agent_route_plan routes locally and blocks remote MCP (-32003).
+        let planBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": ["name": "cloak_malibu_agent_route_plan", "arguments": ["harness": "codex"]],
+        ])
+        let localPlanRes = await LocalContextAPI.handle(localReq, body: Array(planBody), app: app, permissionCenter: pc, snapshot: remoteSnap)
+        let localPlanObj = try #require(try JSONSerialization.jsonObject(with: localPlanRes.body) as? [String: Any])
+        let localPlanSC = try #require((localPlanObj["result"] as? [String: Any])?["structuredContent"] as? [String: Any])
+        #expect((localPlanSC["plan"] as? [String: Any])?["cloakBaseUrl"] as? String == "http://127.0.0.1:8742/v1")
+
+        let remotePlanRes = await LocalContextAPI.handleRemoteBridge(
+            localReq, body: Array(planBody), lease: validated, dataDir: dir.path, permissionCenter: pc, snapshot: remoteSnap
+        )
+        let remotePlanObj = try #require(try JSONSerialization.jsonObject(with: remotePlanRes.body) as? [String: Any])
+        #expect((remotePlanObj["error"] as? [String: Any])?["code"] as? Int == -32003)
+    }
+
+    @Test("Live map /v1/stats/models, alias bridge, nested relay-blind disclosure, and CLI JSON summary decode accurately")
+    func liveMapStatsAliasBridgeAndCliSummary() throws {
+        let mapStatsJSON = Data("""
+        {
+          "window_seconds": 86400,
+          "models": {
+            "glm-5.3-flash-uncensored": {
+              "ttft_p50_ms": 5990,
+              "decode_tok_per_s_p50": 1000,
+              "uptime_24h_pct": 78.29,
+              "cache_hit_rate_pct": 73.76,
+              "sample_count_24h": 129
+            }
+          }
+        }
+        """.utf8)
+        let statsResp = try JSONDecoder().decode(MalibuModelStatsResponse.self, from: mapStatsJSON)
+        #expect(statsResp.models.count == 1)
+        #expect(statsResp.models[0].model == "glm-5.3-flash-uncensored")
+        #expect(statsResp.models[0].cacheHitRatePct == 73.76)
+
+        let liveModelsJSON = Data("""
+        {
+          "data": [
+            {
+              "id": "glm-5.3-flash-uncensored",
+              "aliases": ["Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"],
+              "capabilities": { "tools": true, "reasoning": true, "response_format": true, "vision": false },
+              "hash_verification": { "status": "all_verified", "verified_provider_count": 1 },
+              "compute_integrity": { "status": "unavailable" },
+              "relay_blind_request_encryption": {
+                "endpoint_families": { "chat_completions": { "required_mode": "required_unavailable" } }
+              }
+            }
+          ]
+        }
+        """.utf8)
+        let catalog = try JSONDecoder().decode(MalibuModelsResponse.self, from: liveModelsJSON)
+        #expect(catalog.data[0].hashVerification?.verifiedCount == 1)
+        #expect(catalog.data[0].relayBlindEncryption?.status == "required_unavailable")
+        let statsMap = Dictionary(uniqueKeysWithValues: statsResp.models.map { ($0.model, $0) })
+        let joined = MalibuCatalogBridge.resolve(
+            statusModelID: "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2",
+            catalog: catalog,
+            statsByModel: statsMap
+        )
+        #expect(joined.canonicalID == "glm-5.3-flash-uncensored")
+        #expect(joined.stats?.ttftP50Ms == 5990)
+        #expect(joined.entry?.capabilities?.tools == true)
+
+        let summary = try #require(MalibuHostCLISummary.parse(
+            action: .statusJSON,
+            output: #"{"running":true,"status":"ready","served_model":"glm-5.3-flash-uncensored","tier":"Trusted","active_slots":2}"#
+        ))
+        #expect(summary.running)
+        #expect(summary.servedModel == "glm-5.3-flash-uncensored")
+        #expect(summary.tier == "Trusted")
+        #expect(summary.activeSlots == 2)
     }
 }

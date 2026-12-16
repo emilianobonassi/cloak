@@ -496,7 +496,12 @@ const LOCAL_AI_PROPOSE_TOOLS: &[&str] = &[
     "cloak_routines_manage",
 ];
 const REGENTS_READ_TOOLS: &[&str] = &["cloak_regents_describe", "cloak_regents_prepare"];
-const MALIBU_READ_TOOLS: &[&str] = &["cloak_malibu_describe", "cloak_malibu_host_status"];
+const MALIBU_READ_TOOLS: &[&str] = &[
+    "cloak_malibu_describe",
+    "cloak_malibu_host_status",
+    "cloak_malibu_pool_status",
+    "cloak_malibu_agent_route_plan",
+];
 
 const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
     DomainMcpDescriptor {
@@ -944,6 +949,30 @@ pub fn malibu_mcp_tool_definitions() -> Vec<Value> {
             &[],
             true,
         ),
+        mcp_tool_def(
+            "cloak_malibu_pool_status",
+            concat!(
+                "Read-only Malibu pool capacity, model catalog, and honest disclosures ",
+                "from Cloak's local cache plus cross-OS platform boundaries."
+            ),
+            json!({ "model": { "type": "string", "description": "Optional model ID filter." } }),
+            &[],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_malibu_agent_route_plan",
+            concat!(
+                "Build a secret-free Cloak Incognito (127.0.0.1:8742) coding-agent routing ",
+                "plan targeting Malibu with Privacy Shield active."
+            ),
+            json!({
+                "model": { "type": "string", "description": "Optional Malibu model ID." },
+                "harness": { "type": "string", "description": "Optional harness filter (codex, cline, cursor, openai)." },
+                "doorPort": { "type": "integer", "description": "Optional local Cloak Incognito port (default 8742)." }
+            }),
+            &[],
+            true,
+        ),
     ]
 }
 
@@ -981,6 +1010,29 @@ pub struct MalibuHostJournal {
     pub proposals: Vec<MalibuHostProposal>,
 }
 
+fn guard_malibu_mcp_text(raw: &str) -> Result<(), (u16, &'static str, String)> {
+    if raw.contains("MAL1-") || raw.contains("mp_") {
+        return Err((
+            400,
+            "disclosure_guard_blocked",
+            "Malibu credentials (MAL1- / mp_) are blocked from MCP tool inputs.".into(),
+        ));
+    }
+    let verdict = guard_untrusted_text(raw, DEFAULT_GUARD_MAX_BYTES, &[], &[]);
+    if !verdict.allowed {
+        return Err((
+            400,
+            "disclosure_guard_blocked",
+            verdict
+                .findings
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Input blocked by Cloak disclosure guard.".into()),
+        ));
+    }
+    Ok(())
+}
+
 fn dispatch_malibu_mcp_tool(
     data_dir: &Path,
     home_dir: &Path,
@@ -998,31 +1050,12 @@ fn dispatch_malibu_mcp_tool(
     );
     match name {
         "cloak_malibu_describe" => {
-            if let Some(raw) = args.get("note").and_then(Value::as_str)
-                && (raw.contains("MAL1-") || raw.contains("mp_"))
-            {
-                return Err((
-                    400,
-                    "disclosure_guard_blocked",
-                    "Malibu credentials (MAL1- / mp_) are blocked from MCP tool inputs.".into(),
-                ));
-            }
-            let note_verdict = args
-                .get("note")
-                .and_then(Value::as_str)
-                .map(|raw| guard_untrusted_text(raw, DEFAULT_GUARD_MAX_BYTES, &[], &[]));
-            if let Some(ref v) = note_verdict
-                && !v.allowed
-            {
-                return Err((
-                    400,
-                    "disclosure_guard_blocked",
-                    v.findings
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "Input blocked by Cloak disclosure guard.".into()),
-                ));
-            }
+            let note_checked = if let Some(raw) = args.get("note").and_then(Value::as_str) {
+                guard_malibu_mcp_text(raw)?;
+                true
+            } else {
+                false
+            };
             Ok(json!({
                 "domain": "malibu",
                 "postureSupport": "privateCloudOnly",
@@ -1039,7 +1072,7 @@ fn dispatch_malibu_mcp_tool(
                     "verificationBoundary": "Weight hashes are verified (all_verified), which is NOT cryptographic compute-integrity proof or hardware TEE attestation.",
                     "appAttestBoundary": "macOS 27+ Apple App Attest binds to Malibu.app's bundle ID; Cloak never forges another app's attestation."
                 },
-                "noteChecked": note_verdict.is_some(),
+                "noteChecked": note_checked,
             }))
         }
         "cloak_malibu_host_status" => {
@@ -1088,6 +1121,90 @@ fn dispatch_malibu_mcp_tool(
                     "lastObservedAt": journal.last_observed_at,
                 },
                 "pendingProposalCount": pending_proposals,
+            }))
+        }
+        "cloak_malibu_pool_status" => {
+            if let Some(raw) = args.get("model").and_then(Value::as_str) {
+                guard_malibu_mcp_text(raw)?;
+            }
+            let cached = crate::malibu::load_cached_malibu_pool_snapshot(data_dir);
+            let filter = args
+                .get("model")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let filtered_models = cached.as_ref().map(|snap| {
+                snap.models
+                    .iter()
+                    .filter(|m| {
+                        filter.as_ref().is_none_or(|f| {
+                            m.id.to_ascii_lowercase().contains(f)
+                                || m.status_id
+                                    .as_deref()
+                                    .is_some_and(|s| s.to_ascii_lowercase().contains(f))
+                                || m.aliases.iter().any(|a| a.to_ascii_lowercase().contains(f))
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            Ok(json!({
+                "domain": "malibu",
+                "postureSupport": "privateCloudOnly",
+                "egress": egress,
+                "clientPlatforms": ["macos", "windows", "linux"],
+                "hostingPlatforms": ["macos-apple-silicon"],
+                "endpoints": {
+                    "status": crate::malibu::MALIBU_STATUS_URL,
+                    "stats": crate::malibu::MALIBU_MODEL_STATS_URL,
+                    "models": crate::malibu::MALIBU_MODELS_URL,
+                },
+                "cachedSnapshotPresent": cached.is_some(),
+                "fetchedAt": cached.as_ref().map(|s| s.fetched_at.clone()),
+                "pool": cached.as_ref().map(|s| s.pool.clone()),
+                "models": filtered_models.unwrap_or_default(),
+                "disclosures": cached
+                    .as_ref()
+                    .map(|s| s.disclosures.clone())
+                    .unwrap_or_default(),
+            }))
+        }
+        "cloak_malibu_agent_route_plan" => {
+            for field in ["model", "harness"] {
+                if let Some(raw) = args.get(field).and_then(Value::as_str) {
+                    guard_malibu_mcp_text(raw)?;
+                }
+            }
+            let port = args
+                .get("doorPort")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p >= 1024)
+                .unwrap_or(8742);
+            let via_tor = ctx.require_tor.unwrap_or(false);
+            let tor_running = ctx.tor_socks_port.is_some()
+                || ctx
+                    .tor_socks_unix_path
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            let plan = crate::malibu::build_malibu_agent_route_plan(
+                crate::malibu::MalibuRoutePlanInput {
+                    door_port: port,
+                    model_id: args.get("model").and_then(Value::as_str),
+                    profile: eff_profile,
+                    offline_session_enforced: ctx.offline_session_enforced,
+                    via_tor,
+                    tor_running,
+                    privacy_shield_enabled: true,
+                    api_key_configured: false,
+                    harness_filter: args.get("harness").and_then(Value::as_str),
+                },
+            );
+            Ok(json!({
+                "domain": "malibu",
+                "postureSupport": "privateCloudOnly",
+                "egress": egress,
+                "plan": plan,
             }))
         }
         _ => Err((404, "unknown_tool", format!("Unknown Malibu MCP tool '{name}'."))),

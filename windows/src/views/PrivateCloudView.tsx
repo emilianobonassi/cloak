@@ -24,6 +24,7 @@ import { AlertBanner, ConfirmActionBar, CopyButton, CopyablePathRow, DaemonToggl
 import { OperatingWalletCard } from "../components/WalletPrimitives";
 import { CloudSpendActivitySection } from "../components/CloudSpendActivitySection";
 import { InlineTorBanner } from "../components/NetworkTrafficSigil";
+import { MalibuCloudPanel } from "../components/MalibuCloudPanel";
 import { OrbioSection } from "../components/OrbioSection";
 import { PRIVACY_TAG_FALLBACK, PrivacyFactMatrix, ProviderPrivacyModes } from "../components/PrivacyFactMatrix";
 import { CloudProviderLogo } from "../components/ProviderLogos";
@@ -550,10 +551,13 @@ export function PrivateCloudView({
                   {activeTab === "chutes" && boolRow("chutesE2eeEnabled", "Require attested end-to-end encryption", <span title="Requires ML-KEM-768 E2EE; blocks Standard HTTPS fallback with HTTP 501.">{state.platform === "windows" ? "End-to-end encryption for Chutes is unavailable on Windows. Standard HTTPS only." : "Encrypted sessions are not supported yet; turning this on blocks Chutes chat so Cloak never falls back to standard HTTPS."}</span>, Boolean(state.chutesE2eeEnabled), { disabled: state.platform === "windows" })}
                   {activeTab === "akashml" && <p className="text-[12px] text-sec">Default chat model: <code className="font-mono-cloak">{state.chatModels.akashml ?? "Configured after catalog check"}</code>. Redirects are blocked so your API key can&apos;t be sent elsewhere.</p>}
                   {activeTab === "malibu" && (
-                    <p className="text-[12px] text-sec">
-                      Malibu Client works on Windows, Linux, and macOS with a Malibu API key (<code className="font-mono-cloak">mp_…</code>).
-                      Hosting compute on the Malibu network requires Apple Silicon macOS. Redirects are blocked so your API key can&apos;t be sent elsewhere.
-                    </p>
+                    <div className="space-y-2.5 text-[12px] text-sec">
+                      {tokenTorToggle}
+                      <p>
+                        Redirects are blocked so your Malibu API key (<code className="font-mono-cloak">mp_…</code>)
+                        cannot be forwarded elsewhere.
+                      </p>
+                    </div>
                   )}
                   {activeTab === "deepinfra" && <p className="text-[12px] text-sec">Zero-data-retention mode excludes third-party models. Redirects are blocked so your API key can&apos;t be sent elsewhere.</p>}
                 </div>
@@ -564,6 +568,16 @@ export function PrivateCloudView({
                   extra={hasKey ? <span title={profile !== "privateCloud" ? "Switch Allowed connections to Cloud allowed to test this provider." : compatTor && !torRunning ? "Start Tor or disable Tor routing first." : "Check live API key and model catalog."}><RefreshButton busy={compatTestAct.busy} disabled={compatSaving || profile !== "privateCloud" || (compatTor && !torRunning)} label="Test" busyLabel="Testing…" onClick={() => void compatTestAct.run(activeTab)} /></span> : undefined} />
                 {compatTest && <p role={compatTest.ok ? undefined : "alert"} className={`flex items-start gap-1.5 text-[12px] [overflow-wrap:anywhere] ${compatTest.ok ? "text-ok" : "text-warn"}`}>{compatTest.ok ? <CheckCircle2 aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" /> : <AlertCircle aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0" />}<span>{compatTest.text}</span></p>}
                 {compatNote && <p className="text-[12px] text-sec break-all">{compatNote}</p>}
+                {activeTab === "malibu" && (
+                  <MalibuCloudPanel
+                    state={state}
+                    hasKey={hasKey}
+                    torRunning={torRunning}
+                    onStateUpdated={onStateUpdated}
+                    onPatchSettings={(p, msg) => patchSettings(p, msg)}
+                    onAnnounce={onAnnounce}
+                  />
+                )}
               </ProviderCard>
             );
           })()}
