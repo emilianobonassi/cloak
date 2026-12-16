@@ -482,10 +482,7 @@ impl WorkspaceWindow {
                         .as_ref()
                         .map(|u| format!("{} USDC", format_exact_decimal(*u, 6, true)))
                         .unwrap_or_else(|e| e.clone()),
-                    addr_res
-                        .as_ref()
-                        .map(|a| middle_truncate(a, 18))
-                        .unwrap_or_else(|e| e.clone()),
+                    addr_res.as_ref().cloned().unwrap_or_else(|e| e.clone()),
                 )
             };
         let ens_sub = st
@@ -2025,6 +2022,8 @@ impl WorkspaceWindow {
                         format!("Target invalid: {e}")
                     } else if let Err(ref e) = amt_res {
                         format!("Amount invalid: {e}")
+                    } else if let Ok(ref addr) = target_res {
+                        format!("{addr} · {}", st.defi_module.description())
                     } else {
                         st.defi_module.description().to_owned()
                     };
@@ -2051,9 +2050,11 @@ impl WorkspaceWindow {
                         "signer-defi-card",
                         [
                             inp_row,
-                            pf_row(
+                            selectable_row(
+                                "signer-defi-target-diag",
                                 lbl,
                                 defi_sub,
+                                target_res.is_ok(),
                                 self.cs_btn(
                                     "signer-defi-plan",
                                     "Review Clear-Sign Plan…",

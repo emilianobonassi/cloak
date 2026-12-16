@@ -8,8 +8,10 @@ use crate::spheres::local::registry::{
 };
 use crate::spheres::local::state::{
     ActiveWebsiteImportHandle, OpenedWebsiteView, RecipePreviewResult, SavedWebsiteRecord,
-    WebsiteImportPhase, WebsiteImportScope, WebsitePage, WebsitePreview, local_ui_entity,
+    WebsiteImportPhase, WebsiteImportScope, WebsitePage, WebsitePreview, WebsiteSearchHit,
+    local_ui_entity,
 };
+use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use chrono::{SecondsFormat, Utc};
 use cloak_core::notebooks::{
@@ -21,6 +23,7 @@ use cloak_core::notebooks::{
 use cloak_core::privacy_shield::PrivacyShield;
 use cloak_core::rag::media::{MediaCollection, digest as media_sha256_digest};
 use cloak_core::rag::{LocalFolderRagIndex, RagError, RagFolderSummary, verify_passage};
+use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::{
     make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path, with_file_lock,
     write_owner_only_atomically,
@@ -38,7 +41,7 @@ use gpui_kit::component::{
     ActiveTheme as _,
     diff::{Diff, DiffChangeIndicator, DiffMode},
     h_flex,
-    input::Input,
+    input::{Input, InputEvent},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -170,6 +173,9 @@ struct ScannedFolderResult {
 struct LibraryRagState {
     bound_window_id: Option<WindowId>,
     _window_close_sub: Option<Subscription>,
+    _session_sub: Option<Subscription>,
+    _rag_input_sub: Option<Subscription>,
+    _website_search_input_sub: Option<Subscription>,
     scan_gen: u64,
     search_gen: u64,
     verify_gen: u64,
@@ -194,6 +200,9 @@ impl Default for LibraryRagState {
         Self {
             bound_window_id: None,
             _window_close_sub: None,
+            _session_sub: None,
+            _rag_input_sub: None,
+            _website_search_input_sub: None,
             scan_gen: 1,
             search_gen: 1,
             verify_gen: 1,
@@ -379,22 +388,33 @@ fn bind_library_rag_window_close(window_id: &str, window: &mut Window, cx: &mut 
     });
 }
 
-/// Validates that an approved folder exists, is a regular directory, and is not a symlink/reparse point.
+/// Validates that an approved folder exists, is a regular directory, and has no symlink/reparse components.
 pub(crate) fn inspect_approved_folder_safe(root: &Path) -> Result<PathBuf, String> {
     if !root.is_absolute() {
         return Err("Approved folder path must be an absolute directory path.".into());
+    }
+    reject_symlink_path(root).map_err(|_| {
+        "Approved folder contains a symbolic link or parent traversal and was skipped.".to_owned()
+    })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        let mut acc = PathBuf::new();
+        for comp in root.components() {
+            acc.push(comp.as_os_str());
+            if matches!(comp, std::path::Component::Normal(_))
+                && fs::symlink_metadata(&acc).is_ok_and(|m| m.file_attributes() & 0x400 != 0)
+            {
+                return Err(
+                    "Approved folder contains a reparse point and was skipped for safety.".into(),
+                );
+            }
+        }
     }
     let meta = fs::symlink_metadata(root)
         .map_err(|_| format!("Approved folder is unavailable ({}).", root.display()))?;
     if meta.file_type().is_symlink() {
         return Err("Approved folder is a symbolic link and was skipped for safety.".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err("Approved folder is a reparse point and was skipped for safety.".into());
-        }
     }
     if !meta.is_dir() {
         return Err("Approved path is not a regular directory.".into());
@@ -675,59 +695,33 @@ fn run_renewal_audit_off_thread(
     ))
 }
 
-#[derive(IntoElement)]
-struct VerifiedExcerptCard {
+fn render_verified_excerpt_card(
     excerpt: VerifiedExcerpt,
     on_dismiss: ClickCallback,
-}
-
-impl RenderOnce for VerifiedExcerptCard {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let dismiss_lbl = compact_label(window, "Close Preview", "Close");
-        let heading = if self.excerpt.is_media {
-            format!("Verified Media Digest · {}", self.excerpt.title)
-        } else {
-            format!("Verified Passage · {}", self.excerpt.title)
-        };
-        card_box("rag-verified-excerpt-card", cx)
-            .child(
-                wrap_bar()
-                    .justify_between()
-                    .child(section_heading_xs(heading))
-                    .child(act_btn(
-                        "rag-excerpt-dismiss-btn",
-                        dismiss_lbl,
-                        Btn::Ghost,
-                        self.on_dismiss,
-                    )),
-            )
-            .child(quiet_value(
-                format!(
-                    "Verified fresh on disk · Folder: {}",
-                    self.excerpt.folder_label
-                ),
-                cx,
-            ))
-            .child(selectable_mono(
-                "rag-verified-citation-mono",
-                self.excerpt.citation_or_digest,
-                cx,
-            ))
-            .when(!self.excerpt.body.is_empty(), |card| {
-                card.child(
-                    clamped_sheet("rag-verified-excerpt-sheet", window)
-                        .p_2()
-                        .rounded(px(6.))
-                        .bg(cx.theme().background)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .child(selectable_text(
-                            "rag-verified-excerpt-body",
-                            self.excerpt.body,
-                            cx,
-                        )),
-                )
-            })
+) -> ClampedPreviewCard {
+    let heading = if excerpt.is_media {
+        format!("Verified Media Digest · {}", excerpt.title)
+    } else {
+        format!("Verified Passage · {}", excerpt.title)
+    };
+    ClampedPreviewCard {
+        card_id: "rag-verified-excerpt-card",
+        sheet_id: "rag-verified-excerpt-sheet",
+        mono_id: "rag-verified-citation-mono",
+        body_id: "rag-verified-excerpt-body",
+        heading,
+        subtitle: format!("Verified fresh on disk · Folder: {}", excerpt.folder_label),
+        mono_line: excerpt.citation_or_digest,
+        body: excerpt.body,
+        mono_body: false,
+        primary_btn: None,
+        secondary_btn: None,
+        dismiss_btn: (
+            "rag-excerpt-dismiss-btn",
+            "Close Preview",
+            "Close",
+            on_dismiss,
+        ),
     }
 }
 
@@ -751,6 +745,69 @@ impl RenderOnce for ResponsiveRescanButton {
 }
 
 impl WorkspaceWindow {
+    fn ensure_content_tools_observers(&self, cx: &mut Context<Self>) {
+        self.ensure_local_session_policy_observer(cx);
+        let rag_ent = library_rag_entity(&self.window_id, cx);
+        let need_session_sub = rag_ent.read(cx)._session_sub.is_none();
+        if need_session_sub {
+            let sub = cx.observe(&self.session, |this, session, cx| {
+                let live = session.read(cx).clone();
+                let rag = library_rag_entity(&this.window_id, cx);
+                let svc_changed = rag.read(cx).last_service_gen != 0
+                    && rag.read(cx).last_service_gen != live.service_generation;
+                if live.locked || svc_changed {
+                    rag.update(cx, |st, _| {
+                        st.cancel_all(true);
+                        st.last_locked = live.locked;
+                        st.last_service_gen = live.service_generation;
+                    });
+                }
+                if live.locked {
+                    local_ui_entity(&this.window_id, cx).update(cx, |s, cx| {
+                        s.on_session_locked();
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            });
+            rag_ent.update(cx, |st, _| {
+                if st._session_sub.is_none() {
+                    st._session_sub = Some(sub);
+                }
+            });
+        }
+        let (need_rag_inp, need_web_inp) = {
+            let st = rag_ent.read(cx);
+            (
+                st._rag_input_sub.is_none(),
+                st._website_search_input_sub.is_none(),
+            )
+        };
+        if need_rag_inp || need_web_inp {
+            let ui_ent = local_ui_entity(&self.window_id, cx);
+            let (rag_inp, web_inp) = {
+                let ui = ui_ent.read(cx);
+                (ui.rag_filter_input.clone(), ui.website_search_input.clone())
+            };
+            if need_rag_inp && let Some(inp) = rag_inp {
+                let sub = cx.subscribe(&inp, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                rag_ent.update(cx, |st, _| st._rag_input_sub = Some(sub));
+            }
+            if need_web_inp && let Some(inp) = web_inp {
+                let sub = cx.subscribe(&inp, |_, _, ev: &InputEvent, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                rag_ent.update(cx, |st, _| st._website_search_input_sub = Some(sub));
+            }
+        }
+    }
+
     fn active_project_grants(&self) -> Vec<ProjectGrant> {
         self.service
             .workspace_agent_snapshot()
@@ -1033,6 +1090,15 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    fn grant_still_active_for_root(&self, folder_root: &Path) -> bool {
+        let Ok(target_canon) = fs::canonicalize(folder_root) else {
+            return false;
+        };
+        self.active_project_grants().into_iter().any(|g| {
+            fs::canonicalize(&g.root_path).is_ok_and(|grant_canon| grant_canon == target_canon)
+        })
+    }
+
     fn verify_and_use_citation(
         &self,
         target: CitationTarget,
@@ -1044,7 +1110,24 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked {
             return;
         }
+        let target_root = match &target {
+            CitationTarget::Passage { folder_root, .. }
+            | CitationTarget::Media { folder_root, .. } => folder_root.clone(),
+        };
         let rag_ent = library_rag_entity(&self.window_id, cx);
+        if !self.grant_still_active_for_root(&target_root) {
+            let msg = "Approved folder access was revoked. Re-grant the folder and rescan before using this citation.".to_owned();
+            rag_ent.update(cx, |st, _| {
+                st.verified_excerpt = None;
+                st.freshness_error = Some(msg.clone());
+            });
+            local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+                s.status_notice = Some(msg);
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
         let expected_svc_gen = self.session.read(cx).service_generation;
         let (expected_gen, active) = rag_ent.update(cx, |st, _| {
             cancel_flag(&mut st.verify_cancel);
@@ -1078,6 +1161,16 @@ impl WorkspaceWindow {
                 }
                 let current_gen = rag_ent_done.read(cx).verify_gen == expected_gen;
                 if !current_gen {
+                    return;
+                }
+                if !this.grant_still_active_for_root(&target_root) {
+                    let msg = "Approved folder access was revoked while verifying. Re-grant and rescan first.".to_owned();
+                    rag_ent_done.update(cx, |st, _| {
+                        st.verified_excerpt = None;
+                        st.freshness_error = Some(msg.clone());
+                    });
+                    this.set_local_status_notice(msg, cx);
+                    cx.notify();
                     return;
                 }
                 match res {
@@ -1117,11 +1210,19 @@ impl WorkspaceWindow {
                                 } else {
                                     format!("{} ({})", excerpt.title, excerpt.citation_or_digest)
                                 };
-                                let _ = this.service.workspace_attach_file(&label, attach_bytes);
-                                this.set_local_status_notice(
-                                    format!("Verified fresh and attached {label} to active Chat."),
-                                    cx,
-                                );
+                                let snap = this.service.workspace_attach_file(&label, attach_bytes);
+                                let attached = snap.active_thread.as_deref().is_some_and(|t| {
+                                    t.attachments.iter().any(|a| a.filename == label)
+                                });
+                                let notice = if attached {
+                                    format!("Verified fresh and attached {label} to active Chat.")
+                                } else {
+                                    format!(
+                                        "Verified fresh on disk, but could not attach {label} to Chat \
+                                         (open or create an active thread first)."
+                                    )
+                                };
+                                this.set_local_status_notice(notice, cx);
                             }
                         }
                     }
@@ -1140,6 +1241,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn render_local_library_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
@@ -1332,13 +1434,13 @@ impl WorkspaceWindow {
             })
             .when_some(verified_excerpt, |el, excerpt| {
                 let rag_dismiss = rag_ent.clone();
-                el.child(VerifiedExcerptCard {
+                el.child(render_verified_excerpt_card(
                     excerpt,
-                    on_dismiss: Box::new(cx.listener(move |_, _, _, cx| {
+                    Box::new(cx.listener(move |_, _, _, cx| {
                         rag_dismiss.update(cx, |st, _| st.verified_excerpt = None);
                         cx.notify();
                     })),
-                })
+                ))
             })
             .when_some(filter_input, |el, inp| {
                 el.child(Input::new(&inp).id("library-rag-search-input").w_full())
@@ -1373,10 +1475,11 @@ impl WorkspaceWindow {
                     ),
                 ),
                 "library-rag-virtual",
-                (if narrow_320 { 142.0 } else { 112.0 }, 380.0),
+                (if narrow_320 { 150.0 } else { 118.0 }, 380.0),
                 &rag_scroll,
                 cx,
-                |_this, hit, _ix, _win, cx| {
+                move |_this, hit, _ix, _win, cx| {
+                    let row_h = if narrow_320 { 150.0 } else { 118.0 };
                     let hit_view = hit.clone();
                     let hit_copy = hit.clone();
                     let hit_attach = hit.clone();
@@ -1385,7 +1488,7 @@ impl WorkspaceWindow {
                     } else {
                         format!(" · {}", end_truncate(&hit.tags, 36))
                     };
-                    let snippet_preview = end_truncate(&hit.snippet.replace('\n', " "), 160);
+                    let snippet_preview = end_truncate(&hit.snippet.replace('\n', " "), 120);
                     let controls = row_wrap()
                         .child(act_btn(
                             format!("rag-verify-open-{}", hit.id),
@@ -1414,7 +1517,9 @@ impl WorkspaceWindow {
                     v_flex()
                         .id(format!("rag-row-{}", hit.id))
                         .w_full()
+                        .h(px(row_h))
                         .min_w_0()
+                        .overflow_hidden()
                         .px_3()
                         .py_2()
                         .gap_1()
@@ -1507,15 +1612,18 @@ impl WorkspaceWindow {
 
     fn sync_websites_readonly(&self, force: bool, cx: &mut Context<Self>) {
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let needs_load = force || !ui_ent.read(cx).website_library_loaded;
-        if !needs_load {
+        let should_run = {
+            let st = ui_ent.read(cx);
+            force || (!st.website_library_loaded && !st.website_library_loading)
+        };
+        if !should_run {
             return;
         }
         let data_dir = self.service.data_dir();
         let expected_gen = ui_ent.update(cx, |s, _| {
-            s.website_library_loaded = true;
-            s.website_gen = s.website_gen.saturating_add(1);
-            s.website_gen
+            s.website_library_loading = true;
+            s.website_load_gen = s.website_load_gen.saturating_add(1);
+            s.website_load_gen
         });
         let expected_svc_gen = self.session.read(cx).service_generation;
         let ui_done = ui_ent.clone();
@@ -1529,9 +1637,11 @@ impl WorkspaceWindow {
                     return;
                 }
                 ui_done.update(cx, |s, _| {
-                    if s.website_gen != expected_gen {
+                    if s.website_load_gen != expected_gen {
                         return;
                     }
+                    s.website_library_loading = false;
+                    s.website_library_loaded = true;
                     s.website_records = loaded.0;
                     s.website_store_notice = loaded.1;
                 });
@@ -1547,6 +1657,7 @@ impl WorkspaceWindow {
         scope: WebsiteImportScope,
         cx: &mut Context<Self>,
     ) {
+        self.ensure_content_tools_observers(cx);
         if !self.require_local_downloads_allowed(cx) {
             return;
         }
@@ -1567,7 +1678,7 @@ impl WorkspaceWindow {
         let cancel = Arc::new(AtomicBool::new(false));
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let expected_gen = ui_ent.update(cx, |s, _| {
-            s.website_gen = s.website_gen.saturating_add(1);
+            s.website_import_gen = s.website_import_gen.saturating_add(1);
             s.website_import_phase = WebsiteImportPhase::InProgress {
                 handle: ActiveWebsiteImportHandle {
                     url: trimmed.clone(),
@@ -1579,7 +1690,7 @@ impl WorkspaceWindow {
                 "Capturing {} preview via cloak-web…",
                 middle_truncate(&trimmed, 52)
             ));
-            s.website_gen
+            s.website_import_gen
         });
         cx.notify();
         let url_bg = trimmed.clone();
@@ -1591,13 +1702,19 @@ impl WorkspaceWindow {
                 .spawn(async move { run_cloak_web_import(&data_dir, &url_bg, scope, cancel_bg) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.session.read(cx).service_generation != expected_svc_gen
+                let sess = this.session.read(cx);
+                if sess.locked
+                    || sess.service_generation != expected_svc_gen
+                    || !direct_downloads_allowed(
+                        sess.security_profile,
+                        sess.offline_session_enforced,
+                    )
                     || cancel.load(Ordering::Acquire)
                 {
                     return;
                 }
                 ui_done.update(cx, |s, _| {
-                    if s.website_gen != expected_gen {
+                    if s.website_import_gen != expected_gen {
                         return;
                     }
                     match outcome {
@@ -1635,7 +1752,7 @@ impl WorkspaceWindow {
 
     fn cancel_website_import(&self, cx: &mut Context<Self>) {
         self.update_local_ui(cx, |s| {
-            s.website_gen = s.website_gen.saturating_add(1);
+            s.website_import_gen = s.website_import_gen.saturating_add(1);
             s.website_import_phase = WebsiteImportPhase::Idle;
             s.status_notice = Some("Cancelled website capture.".into());
         });
@@ -1655,10 +1772,10 @@ impl WorkspaceWindow {
                     && !*saving
                 {
                     *saving = true;
-                    s.website_gen = s.website_gen.saturating_add(1);
+                    s.website_save_gen = s.website_save_gen.saturating_add(1);
                     extracted = Some((url.clone(), preview.clone()));
                 }
-                s.website_gen
+                s.website_save_gen
             });
             let Some((url, preview)) = extracted else {
                 return;
@@ -1678,9 +1795,9 @@ impl WorkspaceWindow {
                 if this.session.read(cx).service_generation != expected_svc_gen {
                     return;
                 }
-                ui_done.update(cx, |s, _| {
-                    if s.website_gen != expected_gen {
-                        return;
+                let requery = ui_done.update(cx, |s, _| {
+                    if s.website_save_gen != expected_gen {
+                        return None;
                     }
                     match saved {
                         Ok((rec, all)) => {
@@ -1690,6 +1807,7 @@ impl WorkspaceWindow {
                                 "stored offline (search indexing failed)"
                             };
                             s.website_records = all;
+                            s.website_library_loaded = true;
                             s.website_import_phase = WebsiteImportPhase::Idle;
                             s.website_opened = None;
                             s.status_notice = Some(format!(
@@ -1697,6 +1815,8 @@ impl WorkspaceWindow {
                                 rec.title,
                                 human_plural(rec.page_count, "page", "pages")
                             ));
+                            (!s.website_search_query.trim().is_empty())
+                                .then(|| s.website_search_query.clone())
                         }
                         Err(err) => {
                             if let WebsiteImportPhase::Preview { saving, .. } =
@@ -1706,22 +1826,31 @@ impl WorkspaceWindow {
                             }
                             s.status_notice =
                                 Some(format!("Could not save website snapshot: {err}"));
+                            None
                         }
                     }
                 });
+                if let Some(q) = requery {
+                    this.launch_website_search(q, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn open_saved_website(&self, rec: SavedWebsiteRecord, cx: &mut Context<Self>) {
+    fn open_saved_website(
+        &self,
+        rec: SavedWebsiteRecord,
+        initial_page_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
         let data_dir = self.service.data_dir();
         let expected_svc_gen = self.session.read(cx).service_generation;
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let expected_gen = ui_ent.update(cx, |s, _| {
-            s.website_gen = s.website_gen.saturating_add(1);
-            s.website_gen
+            s.website_open_gen = s.website_open_gen.saturating_add(1);
+            s.website_open_gen
         });
         let id = rec.id.clone();
         let ui_done = ui_ent.clone();
@@ -1735,15 +1864,17 @@ impl WorkspaceWindow {
                     return;
                 }
                 ui_done.update(cx, |s, _| {
-                    if s.website_gen != expected_gen {
+                    if s.website_open_gen != expected_gen {
                         return;
                     }
                     match loaded {
                         Ok(pages) => {
+                            let selected_page_ix =
+                                initial_page_ix.min(pages.len().saturating_sub(1));
                             s.website_opened = Some(OpenedWebsiteView {
                                 record: rec,
                                 pages,
-                                selected_page_ix: 0,
+                                selected_page_ix,
                             });
                         }
                         Err(err) => {
@@ -1763,8 +1894,8 @@ impl WorkspaceWindow {
         let expected_svc_gen = self.session.read(cx).service_generation;
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let expected_gen = ui_ent.update(cx, |s, _| {
-            s.website_gen = s.website_gen.saturating_add(1);
-            s.website_gen
+            s.website_delete_gen = s.website_delete_gen.saturating_add(1);
+            s.website_delete_gen
         });
         let id_bg = id.clone();
         let ui_done = ui_ent.clone();
@@ -1777,9 +1908,9 @@ impl WorkspaceWindow {
                 if this.session.read(cx).service_generation != expected_svc_gen {
                     return;
                 }
-                ui_done.update(cx, |s, _| {
-                    if s.website_gen != expected_gen {
-                        return;
+                let requery = ui_done.update(cx, |s, _| {
+                    if s.website_delete_gen != expected_gen {
+                        return None;
                     }
                     match removed {
                         Ok(all) => {
@@ -1787,12 +1918,68 @@ impl WorkspaceWindow {
                             if s.website_opened.as_ref().is_some_and(|v| v.record.id == id) {
                                 s.website_opened = None;
                             }
+                            s.website_search_hits.retain(|h| h.record_id != id);
                             s.status_notice =
-                                Some("Removed saved offline website from disk.".into());
+                                Some("Removed saved offline website from disk and index.".into());
+                            (!s.website_search_query.trim().is_empty())
+                                .then(|| s.website_search_query.clone())
                         }
                         Err(err) => {
-                            s.status_notice =
-                                Some(format!("Could not remove saved website: {err}"));
+                            s.status_notice = Some(format!(
+                                "Could not fully remove saved website (kept so you can retry): {err}"
+                            ));
+                            None
+                        }
+                    }
+                });
+                if let Some(q) = requery {
+                    this.launch_website_search(q, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn launch_website_search(&self, query: String, cx: &mut Context<Self>) {
+        let ui_ent = local_ui_entity(&self.window_id, cx);
+        let trimmed = query.trim().to_owned();
+        let (expected_gen, records) = ui_ent.update(cx, |s, _| {
+            s.website_search_query = query;
+            s.website_search_gen = s.website_search_gen.saturating_add(1);
+            if trimmed.is_empty() {
+                s.website_searching = false;
+                s.website_search_hits.clear();
+                return (s.website_search_gen, Vec::new());
+            }
+            s.website_searching = true;
+            (s.website_search_gen, s.website_records.clone())
+        });
+        if trimmed.is_empty() {
+            return;
+        }
+        let data_dir = self.service.data_dir();
+        let expected_svc_gen = self.session.read(cx).service_generation;
+        let ui_done = ui_ent.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { search_saved_websites_offline(&data_dir, &records, &trimmed) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.session.read(cx).service_generation != expected_svc_gen {
+                    return;
+                }
+                ui_done.update(cx, |s, _| {
+                    if s.website_search_gen != expected_gen {
+                        return;
+                    }
+                    s.website_searching = false;
+                    match res {
+                        Ok(hits) => s.website_search_hits = hits,
+                        Err(err) => {
+                            s.website_search_hits.clear();
+                            s.status_notice = Some(format!("Offline website search failed: {err}"));
                         }
                     }
                 });
@@ -1802,22 +1989,83 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    fn ask_local_ai_about_website_page(
+        &mut self,
+        title: String,
+        url: String,
+        page_text: String,
+        question: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let q = question.trim();
+        let ask = if q.is_empty() {
+            "Summarize the key points from this saved page."
+        } else {
+            q
+        };
+        let excerpt = end_truncate(page_text.trim(), 12_000);
+        let prompt = format!(
+            "Answer the question using this saved page as reference material.\n\n\
+             Question: {ask}\n\n\
+             Saved page: {title} ({url})\n{excerpt}"
+        );
+        self.chat_input.update(cx, |inp, cx| {
+            inp.set_value(prompt, window, cx);
+        });
+        let attach_label = format!("saved-page: {}", end_truncate(&title, 48));
+        let _ = self
+            .service
+            .workspace_attach_file(&attach_label, page_text.len() as u64);
+        self.set_local_status_notice(
+            format!("Prepared Local AI prompt from saved page '{title}' in Chat."),
+            cx,
+        );
+        self.select_sphere(CloakSphere::Chat, window, cx);
+    }
+
     pub(crate) fn render_local_websites_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let break_mode = ui_ent.read(cx).break_ui_mode;
         if break_mode == BreakUiMode::Normal {
             self.sync_websites_readonly(false, cx);
         }
+        let raw_search = ui_ent
+            .read(cx)
+            .website_search_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().to_string())
+            .unwrap_or_default();
+        if break_mode == BreakUiMode::Normal && ui_ent.read(cx).website_search_query != raw_search {
+            self.launch_website_search(raw_search.clone(), cx);
+        }
         let ui = ui_ent.read(cx);
-        let (narrow_320, websites_scroll, url_input, scope, records, store_notice, opened) = (
+        let (
+            narrow_320,
+            websites_scroll,
+            url_input,
+            search_input,
+            question_input,
+            scope,
+            records,
+            store_notice,
+            opened,
+            searching,
+            search_hits,
+        ) = (
             ui.narrow_320_preview,
             ui.websites_scroll.clone(),
             ui.website_url_input.clone(),
+            ui.website_search_input.clone(),
+            ui.website_question_input.clone(),
             ui.website_scope,
             ui.website_records.clone(),
             ui.website_store_notice.clone(),
             ui.website_opened.clone(),
+            ui.website_searching,
+            ui.website_search_hits.clone(),
         );
         let phase_summary = match &ui.website_import_phase {
             WebsiteImportPhase::Idle => WebsitePhaseView::Idle,
@@ -2015,6 +2263,7 @@ impl WorkspaceWindow {
                                 this.commit_website_preview(cx);
                             })),
                         )),
+                        secondary_btn: None,
                         dismiss_btn: (
                             "website-discard-preview-btn",
                             "Discard Preview",
@@ -2038,11 +2287,18 @@ impl WorkspaceWindow {
                 .selected_page_ix
                 .min(view.pages.len().saturating_sub(1));
             let page = view.pages.get(page_ix);
+            let page_title = page
+                .map(|p| p.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| view.record.title.clone());
             let page_url = page
                 .map(|p| p.url.clone())
                 .unwrap_or_else(|| view.record.url.clone());
             let page_body = page.map(|p| p.text.clone()).unwrap_or_default();
             let copy_md = page_body.clone();
+            let (ask_title, ask_url, ask_body) =
+                (page_title.clone(), page_url.clone(), page_body.clone());
+            let q_input_click = question_input.clone();
             let total_pages = view.pages.len();
             let page_heading = if total_pages > 1 {
                 format!(
@@ -2069,6 +2325,18 @@ impl WorkspaceWindow {
                     })) as ClickCallback,
                 )
             });
+            let copy_btn = Some((
+                "website-reader-copy-btn",
+                "Copy Markdown",
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
+                    this.set_local_status_notice(
+                        "Copied saved website Markdown to clipboard.".into(),
+                        cx,
+                    );
+                })) as ClickCallback,
+            ));
             v_flex()
                 .w_full()
                 .min_w_0()
@@ -2087,20 +2355,8 @@ impl WorkspaceWindow {
                     mono_line: page_url,
                     body: page_body,
                     mono_body: false,
-                    primary_btn: next_btn.or_else(|| {
-                        Some((
-                            "website-reader-copy-btn",
-                            "Copy Markdown",
-                            false,
-                            Box::new(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
-                                this.set_local_status_notice(
-                                    "Copied saved website Markdown to clipboard.".into(),
-                                    cx,
-                                );
-                            })),
-                        ))
-                    }),
+                    primary_btn: next_btn,
+                    secondary_btn: copy_btn,
                     dismiss_btn: (
                         "website-reader-close-btn",
                         "Close Reader",
@@ -2110,8 +2366,91 @@ impl WorkspaceWindow {
                         })),
                     ),
                 })
+                .child(input_bar(
+                    "website-ask-ai-input",
+                    question_input.as_ref(),
+                    btn(
+                        "website-ask-ai-btn",
+                        "Ask Local AI",
+                        Btn::Primary,
+                        sess.locked,
+                        cx.listener(move |this, _, window, cx| {
+                            let q = q_input_click
+                                .as_ref()
+                                .map(|i| i.read(cx).value().to_string())
+                                .unwrap_or_default();
+                            this.ask_local_ai_about_website_page(
+                                ask_title.clone(),
+                                ask_url.clone(),
+                                ask_body.clone(),
+                                q,
+                                window,
+                                cx,
+                            );
+                        }),
+                    ),
+                ))
                 .into_any_element()
         });
+
+        let search_results_card: Option<AnyElement> =
+            if break_mode == BreakUiMode::Normal && !raw_search.trim().is_empty() {
+                let rec_lookup: BTreeMap<String, SavedWebsiteRecord> =
+                    records.iter().map(|r| (r.id.clone(), r.clone())).collect();
+                if searching {
+                    Some(quiet_value("Searching indexed offline websites…", cx).into_any_element())
+                } else if search_hits.is_empty() {
+                    Some(
+                        banner(
+                            NoticeTone::Neutral,
+                            "No Offline Website Matches",
+                            format!(
+                                "No indexed offline pages matched '{}'.",
+                                end_truncate(raw_search.trim(), 48)
+                            ),
+                            cx,
+                        )
+                        .into_any_element(),
+                    )
+                } else {
+                    let rows = search_hits.into_iter().enumerate().map(|(ix, hit)| {
+                        let rec_opt = rec_lookup.get(&hit.record_id).cloned();
+                        let page_ix = hit.page_ix;
+                        let title = format!(
+                            "{} · page {} [{}]",
+                            end_truncate(&hit.site_title, 44),
+                            page_ix + 1,
+                            hit.citation
+                        );
+                        let open_btn = btn(
+                            format!("website-search-open-{ix}"),
+                            "Open Page",
+                            Btn::Ghost,
+                            rec_opt.is_none(),
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(rec) = rec_opt.clone() {
+                                    this.open_saved_website(rec, page_ix, cx);
+                                }
+                            }),
+                        );
+                        selectable_row(
+                            format!("website-search-hit-{ix}"),
+                            title,
+                            format!(
+                                "{}\n{}",
+                                hit.site_url,
+                                end_truncate(&hit.snippet.replace('\n', " "), 220)
+                            ),
+                            false,
+                            open_btn,
+                            cx,
+                        )
+                    });
+                    Some(grouped_rows("websites-search-hits-group", rows, cx).into_any_element())
+                }
+            } else {
+                None
+            };
 
         let list_body: AnyElement = if break_mode == BreakUiMode::Normal {
             if records.is_empty() {
@@ -2152,7 +2491,7 @@ impl WorkspaceWindow {
                                     "Open",
                                     Btn::Ghost,
                                     cx.listener(move |this, _, _, cx| {
-                                        this.open_saved_website(rec_open.clone(), cx);
+                                        this.open_saved_website(rec_open.clone(), 0, cx);
                                     }),
                                 ),
                                 act_btn(
@@ -2186,7 +2525,7 @@ impl WorkspaceWindow {
                                 "Open",
                                 Btn::Ghost,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.open_saved_website(rec_open.clone(), cx);
+                                    this.open_saved_website(rec_open.clone(), 0, cx);
                                 }),
                             ),
                             act_btn(
@@ -2303,6 +2642,10 @@ impl WorkspaceWindow {
             ))
             .when_some(phase_card, |el, card| el.child(card))
             .when_some(reader_card, |el, card| el.child(card))
+            .when_some(search_input, |el, inp| {
+                el.child(Input::new(&inp).id("websites-offline-search-input").w_full())
+            })
+            .when_some(search_results_card, |el, card| el.child(card))
             .child(section_sub(
                 format!(
                     "Saved Offline Websites ({})",
@@ -2374,15 +2717,18 @@ impl WorkspaceWindow {
 
     fn sync_notebooks_readonly(&self, force: bool, cx: &mut Context<Self>) {
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let needs_load = force || !ui_ent.read(cx).notebook_library_loaded;
-        if !needs_load {
+        let should_run = {
+            let st = ui_ent.read(cx);
+            force || (!st.notebook_library_loaded && !st.notebook_library_loading)
+        };
+        if !should_run {
             return;
         }
         let data_dir = self.service.data_dir();
         let expected_gen = ui_ent.update(cx, |s, _| {
-            s.notebook_library_loaded = true;
-            s.notebook_gen = s.notebook_gen.saturating_add(1);
-            s.notebook_gen
+            s.notebook_library_loading = true;
+            s.notebook_load_gen = s.notebook_load_gen.saturating_add(1);
+            s.notebook_load_gen
         });
         let expected_svc_gen = self.session.read(cx).service_generation;
         let ui_done = ui_ent.clone();
@@ -2401,9 +2747,11 @@ impl WorkspaceWindow {
                     return;
                 }
                 ui_done.update(cx, |s, cx| {
-                    if s.notebook_gen != expected_gen {
+                    if s.notebook_load_gen != expected_gen {
                         return;
                     }
+                    s.notebook_library_loading = false;
+                    s.notebook_library_loaded = true;
                     match loaded {
                         Ok(snap) => {
                             s.notebook_error_notice = None;
@@ -2441,9 +2789,9 @@ impl WorkspaceWindow {
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let data_dir = self.service.data_dir();
         let expected_gen = ui_ent.update(cx, |s, _| {
-            s.notebook_gen = s.notebook_gen.saturating_add(1);
+            s.notebook_mutate_gen = s.notebook_mutate_gen.saturating_add(1);
             s.notebook_error_notice = None;
-            s.notebook_gen
+            s.notebook_mutate_gen
         });
         let expected_svc_gen = self.session.read(cx).service_generation;
         let ui_done = ui_ent.clone();
@@ -2458,11 +2806,12 @@ impl WorkspaceWindow {
                     return;
                 }
                 ui_done.update(cx, |s, cx| {
-                    if s.notebook_gen != expected_gen {
+                    if s.notebook_mutate_gen != expected_gen {
                         return;
                     }
                     match res {
                         Ok((snap, doc, notice)) => {
+                            s.notebook_library_loaded = true;
                             s.notebook_error_notice = None;
                             s.notebook_launch_notice = Some(notice);
                             apply_notebook_snapshot(s, snap, Some(doc.document_id), cx);
@@ -2631,25 +2980,30 @@ impl WorkspaceWindow {
                 );
             });
         };
+        let sess_snap = self.session.read(cx).clone();
         let data_dir = self.service.data_dir();
         let expected_gen = ui_ent.update(cx, |s, _| {
-            s.notebook_gen = s.notebook_gen.saturating_add(1);
+            s.notebook_launch_gen = s.notebook_launch_gen.saturating_add(1);
             s.notebook_error_notice = None;
-            s.notebook_gen
+            s.notebook_launch_gen
         });
-        let expected_svc_gen = self.session.read(cx).service_generation;
+        let expected_svc_gen = sess_snap.service_generation;
+        let profile = sess_snap.security_profile;
+        let offline = sess_snap.offline_session_enforced;
         let ui_done = ui_ent.clone();
         cx.spawn(async move |weak, cx| {
             let check = cx
                 .background_executor()
-                .spawn(async move { check_notebook_external_launch_readiness(&data_dir, &doc) })
+                .spawn(async move {
+                    check_notebook_external_launch_readiness(&data_dir, &doc, profile, offline)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let sess = this.session.read(cx);
                 if sess.locked || sess.service_generation != expected_svc_gen {
                     return;
                 }
-                let is_current = ui_done.read(cx).notebook_gen == expected_gen;
+                let is_current = ui_done.read(cx).notebook_launch_gen == expected_gen;
                 if !is_current {
                     return;
                 }
@@ -2679,9 +3033,13 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn render_local_notebooks_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_notebooks_readonly(false, cx);
-        let sess = self.session.read(cx).clone();
+        self.ensure_content_tools_observers(cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
+        let break_mode = ui_ent.read(cx).break_ui_mode;
+        if break_mode == BreakUiMode::Normal {
+            self.sync_notebooks_readonly(false, cx);
+        }
+        let sess = self.session.read(cx).clone();
         let (
             selected_template,
             selected_doc,
@@ -2694,14 +3052,19 @@ impl WorkspaceWindow {
             diff_state,
         ) = ui_ent.update(cx, |st, cx| {
             let ds = st.ensure_notebook_diff(cx);
-            let docs = st
-                .notebook_library_snapshot
-                .as_ref()
-                .map(|snap| snap.notebooks.clone())
-                .unwrap_or_default();
+            let docs = if break_mode == BreakUiMode::Empty {
+                Vec::new()
+            } else {
+                st.notebook_library_snapshot
+                    .as_ref()
+                    .map(|snap| snap.notebooks.clone())
+                    .unwrap_or_default()
+            };
             (
                 st.notebook_selected_id.clone(),
-                st.selected_notebook_doc().cloned(),
+                (break_mode != BreakUiMode::Empty)
+                    .then(|| st.selected_notebook_doc().cloned())
+                    .flatten(),
                 docs,
                 st.notebook_diff_mode,
                 st.notebook_diff_label.clone(),
@@ -3047,11 +3410,78 @@ impl WorkspaceWindow {
             )
     }
 
-    pub(crate) fn render_local_recipes_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn trigger_recipe_preview(&self, fmt: &'static str, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return;
+        }
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (fmt, preview) = {
+        let expected_gen = ui_ent.update(cx, |s, _| {
+            s.recipe_gen = s.recipe_gen.saturating_add(1);
+            s.recipe_running = true;
+            s.recipe_gen
+        });
+        let expected_svc_gen = self.session.read(cx).service_generation;
+        let snap = self.service.workspace_agent_snapshot();
+        let threads: Vec<Arc<ConversationThread>> = snap
+            .thread_summaries
+            .iter()
+            .filter_map(|s| self.service.workspace_thread_by_id(&s.id))
+            .collect();
+        let ui_done = ui_ent.clone();
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { build_scrubbed_recipe_preview(fmt, &threads) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let sess = this.session.read(cx);
+                if sess.locked || sess.service_generation != expected_svc_gen {
+                    return;
+                }
+                ui_done.update(cx, |s, _| {
+                    if s.recipe_gen != expected_gen {
+                        return;
+                    }
+                    s.recipe_running = false;
+                    let notice = if result.raw_turn_count == 0 {
+                        format!(
+                            "No local conversation turns available for {fmt} preview \
+                             (0 threads with messages). Start a local chat first."
+                        )
+                    } else {
+                        format!(
+                            "Built {fmt} preview from {} ({}, {} unique, {} deduped): \
+                             {} redacted, {} (~{}).",
+                            human_plural(result.thread_count, "thread", "threads"),
+                            human_plural(result.raw_turn_count, "turn", "turns"),
+                            result.included_record_count,
+                            result.deduped_count,
+                            human_plural(result.secrets_redacted, "secret", "secrets"),
+                            format_bytes(result.output_bytes as u64),
+                            human_plural(result.approx_tokens, "token", "tokens"),
+                        )
+                    };
+                    s.recipe_preview = Some(result);
+                    s.status_notice = Some(notice);
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_local_recipes_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_content_tools_observers(cx);
+        let sess = self.session.read(cx).clone();
+        let ui_ent = local_ui_entity(&self.window_id, cx);
+        let (fmt, running, preview) = {
             let ui = ui_ent.read(cx);
-            (ui.recipe_format, ui.recipe_preview.clone())
+            (
+                ui.recipe_format,
+                ui.recipe_running,
+                ui.recipe_preview.clone(),
+            )
         };
         let ws = self.service.workspace_agent_snapshot();
         let available_threads = ws.thread_summaries.len();
@@ -3071,9 +3501,9 @@ impl WorkspaceWindow {
                 )
                 .into_any_element()
             } else {
-                let copy_jsonl = res.preview_excerpt.clone();
+                let copy_jsonl = res.full_jsonl.clone();
                 let trunc_note = if res.truncated_preview {
-                    " Showing first lines of scrubbed JSONL."
+                    " Preview shows complete leading JSONL lines; Copy copies full scrubbed JSONL."
                 } else {
                     ""
                 };
@@ -3132,18 +3562,19 @@ impl WorkspaceWindow {
                         mono_body: true,
                         primary_btn: Some((
                             "recipe-preview-copy-btn",
-                            "Copy Preview JSONL",
+                            "Copy Scrubbed JSONL",
                             false,
                             Box::new(cx.listener(move |this, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     copy_jsonl.clone(),
                                 ));
                                 this.set_local_status_notice(
-                                    "Copied scrubbed recipe preview JSONL to clipboard.".into(),
+                                    "Copied full scrubbed recipe JSONL to clipboard.".into(),
                                     cx,
                                 );
                             })),
                         )),
+                        secondary_btn: None,
                         dismiss_btn: (
                             "recipe-preview-clear-btn",
                             "Clear Preview",
@@ -3166,12 +3597,8 @@ impl WorkspaceWindow {
                         .into(),
                 ),
                 Some(
-                    local_boundary_pill(
-                        "Automatic secret & PII scrub",
-                        PrivacyBadgeTone::LocalOnly,
-                        cx,
-                    )
-                    .into_any_element(),
+                    local_boundary_pill("Automatic secret scrub", PrivacyBadgeTone::LocalOnly, cx)
+                        .into_any_element(),
                 ),
                 cx,
             ))
@@ -3206,37 +3633,14 @@ impl WorkspaceWindow {
                             human_plural(available_threads, "thread", "threads"),
                             human_plural(available_msgs, "message", "messages"),
                         ),
-                        ("recipe-preview-run", "Preview Recipe", Btn::Primary, false),
+                        (
+                            "recipe-preview-run",
+                            pick(running, "Scrubbing…", "Preview Recipe"),
+                            Btn::Primary,
+                            sess.locked || running,
+                        ),
                         cx.listener(move |this, _, _, cx| {
-                            let snap = this.service.workspace_agent_snapshot();
-                            let threads: Vec<Arc<ConversationThread>> = snap
-                                .thread_summaries
-                                .iter()
-                                .filter_map(|s| this.service.workspace_thread_by_id(&s.id))
-                                .collect();
-                            let result = build_scrubbed_recipe_preview(fmt, &threads);
-                            let notice = if result.raw_turn_count == 0 {
-                                format!(
-                                    "No local conversation turns available for {fmt} preview \
-                                     (0 threads with messages). Start a local chat first."
-                                )
-                            } else {
-                                format!(
-                                    "Built {fmt} preview from {} ({}, {} unique, {} deduped): \
-                                     {} redacted, {} (~{}).",
-                                    human_plural(result.thread_count, "thread", "threads"),
-                                    human_plural(result.raw_turn_count, "turn", "turns"),
-                                    result.included_record_count,
-                                    result.deduped_count,
-                                    human_plural(result.secrets_redacted, "secret", "secrets"),
-                                    format_bytes(result.output_bytes as u64),
-                                    human_plural(result.approx_tokens, "token", "tokens"),
-                                )
-                            };
-                            this.update_local_ui(cx, |s| {
-                                s.recipe_preview = Some(result);
-                                s.status_notice = Some(notice);
-                            });
+                            this.trigger_recipe_preview(fmt, cx);
                         }),
                         cx,
                     ),
@@ -3247,6 +3651,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn render_local_media_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
         let caps = self.service.platform_capabilities();
         let ui_ent = local_ui_entity(&self.window_id, cx);
@@ -3399,13 +3804,13 @@ impl WorkspaceWindow {
             })
             .when_some(verified_excerpt, |el, excerpt| {
                 let rag_dismiss = rag_ent.clone();
-                el.child(VerifiedExcerptCard {
+                el.child(render_verified_excerpt_card(
                     excerpt,
-                    on_dismiss: Box::new(cx.listener(move |_, _, _, cx| {
+                    Box::new(cx.listener(move |_, _, _, cx| {
                         rag_dismiss.update(cx, |st, _| st.verified_excerpt = None);
                         cx.notify();
                     })),
-                })
+                ))
             })
             .child(list_body)
     }
@@ -3442,6 +3847,7 @@ struct ClampedPreviewCard {
     body: String,
     mono_body: bool,
     primary_btn: Option<(&'static str, &'static str, bool, ClickCallback)>,
+    secondary_btn: Option<(&'static str, &'static str, bool, ClickCallback)>,
     dismiss_btn: (&'static str, &'static str, &'static str, ClickCallback),
 }
 
@@ -3453,6 +3859,12 @@ impl RenderOnce for ClampedPreviewCard {
             .when_some(self.primary_btn, |bar, (id, label, disabled, on_click)| {
                 bar.child(btn(id, label, Btn::Primary, disabled, on_click))
             })
+            .when_some(
+                self.secondary_btn,
+                |bar, (id, label, disabled, on_click)| {
+                    bar.child(btn(id, label, Btn::Ghost, disabled, on_click))
+                },
+            )
             .child(act_btn(dismiss_id, dismiss_lbl, Btn::Ghost, on_dismiss));
         card_box(self.card_id, cx)
             .child(
@@ -3523,16 +3935,18 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         return is_blocked_ipv4(v4);
     }
     let segs = ip.segments();
-    if segs[0..6] == [0; 6] && ip != Ipv6Addr::LOCALHOST && ip != Ipv6Addr::UNSPECIFIED {
-        let v4 = Ipv4Addr::new(
-            (segs[6] >> 8) as u8,
-            (segs[6] & 0xff) as u8,
-            (segs[7] >> 8) as u8,
-            (segs[7] & 0xff) as u8,
-        );
-        if is_blocked_ipv4(v4) {
-            return true;
-        }
+    let embedded_v4 = Ipv4Addr::new(
+        (segs[6] >> 8) as u8,
+        (segs[6] & 0xff) as u8,
+        (segs[7] >> 8) as u8,
+        (segs[7] & 0xff) as u8,
+    );
+    // IPv4-compatible `::/96` and NAT64 well-known `64:ff9b::/96`
+    if ((segs[0..6] == [0; 6] && ip != Ipv6Addr::LOCALHOST && ip != Ipv6Addr::UNSPECIFIED)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4]))
+        && is_blocked_ipv4(embedded_v4)
+    {
+        return true;
     }
     let s0 = segs[0];
     ip.is_loopback()
@@ -3541,6 +3955,12 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         || (s0 & 0xfe00) == 0xfc00
         || (s0 & 0xffc0) == 0xfe80
         || (s0 & 0xffc0) == 0xfec0
+        || (s0 == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        || (s0 == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        || s0 == 0x2002
+        || (s0 == 0x2001 && segs[1] == 0x0000)
+        || (s0 == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
+        || (s0 == 0x2001 && (0x0010..=0x002f).contains(&segs[1]))
         || (s0 == 0x2001 && segs[1] == 0x0db8)
 }
 
@@ -3602,6 +4022,7 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
     if host.is_empty() {
         return Err("Enter a full http:// or https:// website address.".into());
     }
+    let normalized = format!("{scheme}://{rest}");
     if bracketed {
         let Ok(v6) = host.parse::<Ipv6Addr>() else {
             return Err("Website URL contains an invalid IPv6 address.".into());
@@ -3610,7 +4031,7 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
             return Err(WEBSITE_SSRF_BLOCKED_MSG.into());
         }
         return Ok(ParsedWebsiteUrl {
-            normalized: trimmed.to_owned(),
+            normalized,
             host,
             port,
             is_ip_literal: true,
@@ -3628,7 +4049,7 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
             return Err(WEBSITE_SSRF_BLOCKED_MSG.into());
         }
         return Ok(ParsedWebsiteUrl {
-            normalized: trimmed.to_owned(),
+            normalized,
             host,
             port,
             is_ip_literal: true,
@@ -3642,14 +4063,17 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
     if !host.contains('.') || looks_numeric_ip {
         return Err(WEBSITE_SSRF_BLOCKED_MSG.into());
     }
-    if !host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-    {
-        return Err("Website URL contains invalid host characters.".into());
+    if host.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        return Err("Website URL contains an invalid hostname.".into());
     }
     Ok(ParsedWebsiteUrl {
-        normalized: trimmed.to_owned(),
+        normalized,
         host,
         port,
         is_ip_literal: false,
@@ -3999,8 +4423,10 @@ pub(crate) fn save_website_snapshot(
     write_owner_only_atomically(&site_dir.join("pages.json"), &pages_json)
         .map_err(|e| format!("write website pages.json: {e}"))?;
 
+    let md_dir = site_dir.join("md");
+    make_owner_only_dir(&md_dir).map_err(|e| format!("create snapshot markdown dir: {e}"))?;
     for (ix, page) in preview.pages.iter().enumerate() {
-        let md_path = site_dir.join(format!("page-{:03}.md", ix + 1));
+        let md_path = md_dir.join(format!("page-{:03}.md", ix + 1));
         let md = format!(
             "# {}\n\nSource: {}\n\n{}\n",
             page.title.trim(),
@@ -4012,7 +4438,7 @@ pub(crate) fn save_website_snapshot(
     }
 
     let (indexed, rag_folder_id, index_error) = match LocalFolderRagIndex::open(&rag_db)
-        .and_then(|mut idx| idx.add_and_index_folder(&site_dir))
+        .and_then(|mut idx| idx.add_and_index_folder(&md_dir))
     {
         Ok(summary) if summary.file_count > 0 && summary.chunk_count > 0 => {
             (true, Some(summary.id), None)
@@ -4044,7 +4470,7 @@ pub(crate) fn save_website_snapshot(
         index_error,
     };
 
-    let updated = with_file_lock(&lib_path, || -> std::io::Result<Vec<SavedWebsiteRecord>> {
+    let updated = match with_file_lock(&lib_path, || -> std::io::Result<Vec<SavedWebsiteRecord>> {
         let mut records = match read_bounded_regular_file_if_present(
             &lib_path,
             MAX_WEBSITE_LIBRARY_BYTES,
@@ -4060,8 +4486,18 @@ pub(crate) fn save_website_snapshot(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_owner_only_atomically(&lib_path, &encoded)?;
         Ok(records)
-    })
-    .map_err(|e| format!("persist websites library: {e}"))?;
+    }) {
+        Ok(records) => records,
+        Err(e) => {
+            if let Some(fid) = record.rag_folder_id.as_deref()
+                && let Ok(mut idx) = LocalFolderRagIndex::open(&rag_db)
+            {
+                let _ = idx.remove_folder(fid);
+            }
+            let _ = fs::remove_dir_all(&site_dir);
+            return Err(format!("persist websites library: {e}"));
+        }
+    };
 
     Ok((record, updated))
 }
@@ -4089,7 +4525,66 @@ pub(crate) fn read_saved_website_pages(
     Ok(pages)
 }
 
-/// Deletes a persisted website snapshot from disk and its local RAG index entry.
+fn parse_website_page_ix(relative_path: &str) -> usize {
+    Path::new(relative_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|stem| stem.strip_prefix("page-"))
+        .and_then(|num| num.parse::<usize>().ok())
+        .map(|n| n.saturating_sub(1))
+        .unwrap_or(0)
+}
+
+/// Strictly side-effect-free offline search across indexed saved websites (`websites/index.sqlite3`).
+pub(crate) fn search_saved_websites_offline(
+    data_dir: &Path,
+    records: &[SavedWebsiteRecord],
+    query: &str,
+) -> Result<Vec<WebsiteSearchHit>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rag_db = websites_rag_db_path(data_dir);
+    reject_symlink_path(&rag_db).map_err(|e| e.to_string())?;
+    match fs::symlink_metadata(&rag_db) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        Ok(_) => return Err("Website search index path is not a regular file.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("inspect website search index: {e}")),
+    }
+    let by_folder_id: BTreeMap<&str, &SavedWebsiteRecord> = records
+        .iter()
+        .filter_map(|r| r.rag_folder_id.as_deref().map(|fid| (fid, r)))
+        .collect();
+    let idx = LocalFolderRagIndex::open(&rag_db)
+        .map_err(|e| format!("open website search index: {e}"))?;
+    let hits = idx
+        .scoped_search(None, trimmed, 40)
+        .map_err(|e| format!("search website index: {e}"))?;
+    let mut out = Vec::new();
+    for hit in hits {
+        if !hit.relative_path.to_ascii_lowercase().ends_with(".md") {
+            continue;
+        }
+        let Some(rec) = by_folder_id.get(hit.folder_id.as_str()) else {
+            continue;
+        };
+        out.push(WebsiteSearchHit {
+            record_id: rec.id.clone(),
+            site_title: rec.title.clone(),
+            site_url: rec.url.clone(),
+            page_ix: parse_website_page_ix(&hit.relative_path),
+            citation: hit.citation,
+            snippet: hit.snippet,
+        });
+    }
+    Ok(out)
+}
+
+/// Deletes a persisted website snapshot cleanly: removes its local RAG index entry AND page
+/// files FIRST (propagating real SQLite/I/O failures), and ONLY removes the library record once
+/// both succeed so partial failures remain visible and retriable.
 pub(crate) fn remove_saved_website(
     data_dir: &Path,
     id: &str,
@@ -4102,9 +4597,63 @@ pub(crate) fn remove_saved_website(
     let rag_db = websites_rag_db_path(data_dir);
     reject_symlink_path(&lib_path).map_err(|e| e.to_string())?;
     reject_symlink_path(&site_dir).map_err(|e| e.to_string())?;
+    reject_symlink_path(&rag_db).map_err(|e| e.to_string())?;
 
-    let mut removed_rag_id = None;
-    let updated = with_file_lock(&lib_path, || -> std::io::Result<Vec<SavedWebsiteRecord>> {
+    let existing_records = match read_bounded_regular_file_if_present(
+        &lib_path,
+        MAX_WEBSITE_LIBRARY_BYTES,
+        "websites library",
+    )
+    .map_err(|e| format!("read websites library: {e}"))?
+    {
+        Some(bytes) => serde_json::from_slice::<Vec<SavedWebsiteRecord>>(&bytes)
+            .map_err(|e| format!("parse websites library: {e}"))?,
+        None => Vec::new(),
+    };
+    let removed_rag_id = existing_records
+        .iter()
+        .find(|r| r.id == id)
+        .and_then(|r| r.rag_folder_id.clone());
+
+    if let Some(fid) = removed_rag_id.as_deref() {
+        match fs::symlink_metadata(&rag_db) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                let mut idx = LocalFolderRagIndex::open(&rag_db)
+                    .map_err(|e| format!("open website search index for cleanup: {e}"))?;
+                idx.remove_folder(fid)
+                    .map_err(|e| format!("remove indexed website entries ({fid}): {e}"))?;
+            }
+            Ok(_) => {
+                return Err(
+                    "Website search index path is not a regular file; refused cleanup.".into(),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!("inspect website search index before removal: {e}"));
+            }
+        }
+    }
+
+    match fs::symlink_metadata(&site_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("Website snapshot directory is a symlink; refused deletion.".into());
+        }
+        Ok(meta) if meta.is_dir() => {
+            fs::remove_dir_all(&site_dir)
+                .map_err(|e| format!("remove saved website pages ({}): {e}", site_dir.display()))?;
+        }
+        Ok(_) => {
+            fs::remove_file(&site_dir)
+                .map_err(|e| format!("remove saved website entry ({}): {e}", site_dir.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!("inspect saved website pages before removal: {e}"));
+        }
+    }
+
+    with_file_lock(&lib_path, || -> std::io::Result<Vec<SavedWebsiteRecord>> {
         let mut records = match read_bounded_regular_file_if_present(
             &lib_path,
             MAX_WEBSITE_LIBRARY_BYTES,
@@ -4114,31 +4663,13 @@ pub(crate) fn remove_saved_website(
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
             None => Vec::new(),
         };
-        if let Some(found) = records.iter().find(|r| r.id == id) {
-            removed_rag_id = found.rag_folder_id.clone();
-        }
-        records.retain(|r| r.id != id);
+        records.retain(|r| r.id != id && is_safe_website_id(&r.id));
         let encoded = serde_json::to_vec_pretty(&records)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_owner_only_atomically(&lib_path, &encoded)?;
         Ok(records)
     })
-    .map_err(|e| format!("update websites library: {e}"))?;
-
-    if let Some(fid) = removed_rag_id
-        && reject_symlink_path(&rag_db).is_ok()
-        && fs::symlink_metadata(&rag_db).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-        && let Ok(mut idx) = LocalFolderRagIndex::open(&rag_db)
-    {
-        let _ = idx.remove_folder(&fid);
-    }
-    if let Ok(meta) = fs::symlink_metadata(&site_dir)
-        && !meta.file_type().is_symlink()
-        && meta.is_dir()
-    {
-        let _ = fs::remove_dir_all(&site_dir);
-    }
-    Ok(updated)
+    .map_err(|e| format!("update websites library: {e}"))
 }
 
 /// Computes a real Privacy-Shield-scrubbed JSONL preview across actual local workspace turns.
@@ -4183,35 +4714,63 @@ pub(crate) fn build_scrubbed_recipe_preview(
         thread_count += 1;
         raw_turn_count += scrubbed_msgs.len();
 
+        let mut pending_system: Option<String> = None;
         let mut ix = 0usize;
         while ix < scrubbed_msgs.len() {
             let (role, content) = &scrubbed_msgs[ix];
+            if role == "system" {
+                pending_system = Some(match pending_system.take() {
+                    Some(prev) => format!("{prev}\n{content}"),
+                    None => content.clone(),
+                });
+                ix += 1;
+                continue;
+            }
             if role == "user" {
                 let next_asst = scrubbed_msgs
                     .get(ix + 1)
                     .filter(|(r, _)| r == "assistant")
                     .map(|(_, c)| c.as_str());
+                let sys = pending_system.take();
                 let record = match format {
                     "ShareGPT JSONL" => {
-                        let mut convs =
-                            vec![serde_json::json!({ "from": "human", "value": content })];
+                        let mut convs = Vec::new();
+                        if let Some(s) = sys {
+                            convs.push(serde_json::json!({ "from": "system", "value": s }));
+                        }
+                        convs.push(serde_json::json!({ "from": "human", "value": content }));
                         if let Some(reply) = next_asst {
                             convs.push(serde_json::json!({ "from": "gpt", "value": reply }));
                         }
                         serde_json::json!({ "conversations": convs })
                     }
-                    "DPO JSONL" => serde_json::json!({
-                        "prompt": content,
-                        "chosen": next_asst.unwrap_or(""),
-                        "rejected": ""
-                    }),
-                    "GRPO JSONL" => serde_json::json!({
-                        "prompt": content,
-                        "reference_answer": next_asst.unwrap_or("")
-                    }),
+                    "DPO JSONL" => {
+                        let prompt = match sys {
+                            Some(s) => format!("[System]\n{s}\n\n{content}"),
+                            None => content.clone(),
+                        };
+                        serde_json::json!({
+                            "prompt": prompt,
+                            "chosen": next_asst.unwrap_or(""),
+                            "rejected": ""
+                        })
+                    }
+                    "GRPO JSONL" => {
+                        let prompt = match sys {
+                            Some(s) => format!("[System]\n{s}\n\n{content}"),
+                            None => content.clone(),
+                        };
+                        serde_json::json!({
+                            "prompt": prompt,
+                            "reference_answer": next_asst.unwrap_or("")
+                        })
+                    }
                     _ => {
-                        let mut msgs =
-                            vec![serde_json::json!({ "role": "user", "content": content })];
+                        let mut msgs = Vec::new();
+                        if let Some(s) = sys {
+                            msgs.push(serde_json::json!({ "role": "system", "content": s }));
+                        }
+                        msgs.push(serde_json::json!({ "role": "user", "content": content }));
                         if let Some(reply) = next_asst {
                             msgs.push(serde_json::json!({ "role": "assistant", "content": reply }));
                         }
@@ -4221,28 +4780,49 @@ pub(crate) fn build_scrubbed_recipe_preview(
                 push_record(record);
                 ix += if next_asst.is_some() { 2 } else { 1 };
             } else {
-                let record = match format {
+                // Non-user standalone message (e.g. unpaired assistant): include in chat formats,
+                // skip in DPO/GRPO which require an explicit user prompt.
+                let sys = pending_system.take();
+                match format {
                     "ShareGPT JSONL" => {
                         let from = if role == "assistant" {
                             "gpt"
                         } else {
                             role.as_str()
                         };
-                        serde_json::json!({ "conversations": [{ "from": from, "value": content }] })
+                        let mut convs = Vec::new();
+                        if let Some(s) = sys {
+                            convs.push(serde_json::json!({ "from": "system", "value": s }));
+                        }
+                        convs.push(serde_json::json!({ "from": from, "value": content }));
+                        push_record(serde_json::json!({ "conversations": convs }));
                     }
-                    "DPO JSONL" => serde_json::json!({
-                        "prompt": "",
-                        "chosen": content,
-                        "rejected": ""
-                    }),
-                    "GRPO JSONL" => serde_json::json!({
-                        "prompt": "",
-                        "reference_answer": content
-                    }),
-                    _ => serde_json::json!({ "messages": [{ "role": role, "content": content }] }),
-                };
-                push_record(record);
+                    "DPO JSONL" | "GRPO JSONL" => {}
+                    _ => {
+                        let mut msgs = Vec::new();
+                        if let Some(s) = sys {
+                            msgs.push(serde_json::json!({ "role": "system", "content": s }));
+                        }
+                        msgs.push(serde_json::json!({ "role": role, "content": content }));
+                        push_record(serde_json::json!({ "messages": msgs }));
+                    }
+                }
                 ix += 1;
+            }
+        }
+        if let Some(sys) = pending_system {
+            match format {
+                "ShareGPT JSONL" => {
+                    push_record(
+                        serde_json::json!({ "conversations": [{ "from": "system", "value": sys }] }),
+                    );
+                }
+                "DPO JSONL" | "GRPO JSONL" => {}
+                _ => {
+                    push_record(
+                        serde_json::json!({ "messages": [{ "role": "system", "content": sys }] }),
+                    );
+                }
             }
         }
     }
@@ -4265,11 +4845,7 @@ pub(crate) fn build_scrubbed_recipe_preview(
             break;
         }
         let lc = line.chars().count();
-        if used_chars + lc > MAX_PREVIEW_CHARS {
-            let rem = MAX_PREVIEW_CHARS.saturating_sub(used_chars);
-            if rem > 32 {
-                excerpt_lines.push(end_truncate(line, rem));
-            }
+        if !excerpt_lines.is_empty() && used_chars + lc > MAX_PREVIEW_CHARS {
             truncated_preview = true;
             break;
         }
@@ -4286,6 +4862,7 @@ pub(crate) fn build_scrubbed_recipe_preview(
         secrets_redacted,
         output_bytes,
         approx_tokens,
+        full_jsonl,
         preview_excerpt: excerpt_lines.join("\n"),
         truncated_preview,
     }
@@ -4328,14 +4905,6 @@ pub(crate) fn import_local_notebook_file(
     if !path.is_absolute() {
         return Err("Enter an absolute local path to a .ipynb or .py file.".into());
     }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|_| format!("File not found or unreadable ({}).", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("Symbolic links and non-regular files are refused for notebook import.".into());
-    }
-    if meta.len() == 0 || meta.len() > MAX_NOTEBOOK_IMPORT_BYTES {
-        return Err("Notebook import file must be non-empty and under 4 MB.".into());
-    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -4344,12 +4913,34 @@ pub(crate) fn import_local_notebook_file(
     if ext != "ipynb" && ext != "py" {
         return Err("Only .ipynb and .py files can be imported as local notebooks.".into());
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
+            return Err("Reparse points are refused for notebook import.".into());
+        }
+    }
+    let Some(bytes) =
+        read_bounded_regular_file_if_present(path, MAX_NOTEBOOK_IMPORT_BYTES, "notebook import")
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    "Symbolic links and parent traversal paths are refused for notebook import."
+                        .to_owned()
+                } else {
+                    format!("Could not read notebook file: {e}")
+                }
+            })?
+    else {
+        return Err(format!("File not found ({}).", path.display()));
+    };
+    if bytes.is_empty() {
+        return Err("Notebook import file must be non-empty and under 4 MB.".into());
+    }
     let title = path
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("Imported Notebook");
-    let bytes = fs::read(path).map_err(|e| format!("Could not read notebook file: {e}"))?;
     let mut svc = NotebookService::open_live(data_dir).map_err(|e| e.to_string())?;
     let doc = if ext == "ipynb" {
         svc.import_ipynb(title, &bytes)
@@ -4358,6 +4949,32 @@ pub(crate) fn import_local_notebook_file(
     }
     .map_err(|e| e.to_string())?;
     Ok((svc.snapshot(), doc))
+}
+
+fn is_executable_file(path: &Path, reject_symlinks: bool) -> bool {
+    if reject_symlinks && reject_symlink_path(path).is_err() {
+        return false;
+    }
+    let meta = if reject_symlinks {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    };
+    let Ok(m) = meta else {
+        return false;
+    };
+    if (reject_symlinks && m.file_type().is_symlink()) || !m.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        (m.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn find_local_executable_on_path(bin_names: &[&str], data_dir: &Path) -> Option<PathBuf> {
@@ -4369,8 +4986,7 @@ fn find_local_executable_on_path(bin_names: &[&str], data_dir: &Path) -> Option<
     for dir in &pack_dirs {
         for name in bin_names {
             let cand = dir.join(name);
-            if fs::symlink_metadata(&cand).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            {
+            if is_executable_file(&cand, true) {
                 return Some(cand);
             }
         }
@@ -4379,7 +4995,7 @@ fn find_local_executable_on_path(bin_names: &[&str], data_dir: &Path) -> Option<
     for dir in std::env::split_paths(&path_var) {
         for name in bin_names {
             let cand = dir.join(name);
-            if cand.is_file() {
+            if is_executable_file(&cand, false) {
                 return Some(cand);
             }
         }
@@ -4402,19 +5018,44 @@ fn probe_loopback_marimo_ready(port: u16) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
-    let req = format!("HEAD / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
         return false;
     }
-    let mut head = [0u8; 16];
-    matches!(stream.read(&mut head), Ok(n) if n >= 5 && &head[..5] == b"HTTP/")
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    let line = std::str::from_utf8(&buf[..n])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let Some(proto) = parts.next() else {
+        return false;
+    };
+    if !proto.starts_with("HTTP/1.") {
+        return false;
+    }
+    parts
+        .next()
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (200..400).contains(&code))
 }
 
-/// Checks real trust policy, runtime pack / binary presence, and live 127.0.0.1 readiness
-/// before allowing an external browser launch (never fabricates a ready loopback URL).
+fn has_non_symlink_pack(path: &Path) -> bool {
+    reject_symlink_path(path).is_ok()
+        && fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink())
+}
+
+/// Checks real trust policy, runtime pack / binary presence, disk source integrity, and live
+/// 127.0.0.1 HTTP 2xx/3xx readiness before allowing an external browser launch.
 pub(crate) fn check_notebook_external_launch_readiness(
     data_dir: &Path,
     doc: &NotebookDocument,
+    security_profile: SecurityProfile,
+    offline_enforced: bool,
 ) -> Result<String, String> {
     if doc.trust_state == NotebookTrustLevel::SourceOnly {
         return Err(format!(
@@ -4431,11 +5072,28 @@ pub(crate) fn check_notebook_external_launch_readiness(
             runtime_kind_label(doc.runtime_kind)
         ));
     }
+    doc.network_policy
+        .validate_for_profile(security_profile, offline_enforced)
+        .map_err(|e| e.to_string())?;
+    let svc = NotebookService::open_live(data_dir)
+        .map_err(|e| format!("Could not verify saved notebook library on disk: {e}"))?;
+    let live_doc = svc.get(&doc.document_id).map_err(|_| {
+        format!(
+            "Saved notebook '{}' no longer exists on disk. Reload the notebook library.",
+            doc.title
+        )
+    })?;
+    if !is_regular_non_symlink(&live_doc.source_path) {
+        return Err(format!(
+            "Notebook source file is missing or not a regular file ({}).",
+            live_doc.source_path.display()
+        ));
+    }
     let port = configured_marimo_loopback_port();
     match doc.runtime_kind {
         NotebookRuntimeKind::SealedVm => {
             let pack = data_dir.join("packs").join("notebooks").join("sealed-vm");
-            if !pack.exists() {
+            if !has_non_symlink_pack(&pack) {
                 return Err(
                     "Sealed VM notebook runtime pack is not installed on disk. Install the \
                      offline Sealed Notebook pack before opening in an external browser."
@@ -4445,11 +5103,12 @@ pub(crate) fn check_notebook_external_launch_readiness(
         }
         NotebookRuntimeKind::Wasm => {
             let wasm_bundle = data_dir.join("packs").join("notebooks").join("wasm");
-            if !wasm_bundle.exists() && !probe_loopback_marimo_ready(port) {
-                return Err(format!(
-                    "Offline marimo WASM viewer pack is not installed and no loopback marimo \
-                     session is reachable on http://127.0.0.1:{port}."
-                ));
+            if !has_non_symlink_pack(&wasm_bundle) {
+                return Err(
+                    "Offline marimo WASM viewer pack is not installed on disk. Install the \
+                     WASM Notebook pack before opening in an external browser."
+                        .into(),
+                );
             }
         }
         NotebookRuntimeKind::LocalPython => {
@@ -4482,7 +5141,7 @@ pub(crate) fn check_notebook_external_launch_readiness(
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "marimo".into());
                 return Err(format!(
-                    "Found local marimo ({bin_disp}), but no live loopback session is listening \
+                    "Found local marimo ({bin_disp}), but no healthy loopback session is listening \
                      on http://127.0.0.1:{port}. Start a local loopback marimo server for '{}' first.",
                     doc.title
                 ));
@@ -4494,7 +5153,7 @@ pub(crate) fn check_notebook_external_launch_readiness(
         Ok(format!("http://127.0.0.1:{port}/"))
     } else {
         Err(format!(
-            "No live loopback marimo session is listening on http://127.0.0.1:{port}. \
+            "No healthy loopback marimo session is listening on http://127.0.0.1:{port}. \
              Start a loopback session for '{}' before opening in an external browser.",
             doc.title
         ))

@@ -190,6 +190,17 @@ pub(crate) struct OpenedWebsiteView {
     pub selected_page_ix: usize,
 }
 
+/// Offline search hit returned from `websites/index.sqlite3`.
+#[derive(Debug, Clone)]
+pub(crate) struct WebsiteSearchHit {
+    pub record_id: String,
+    pub site_title: String,
+    pub site_url: String,
+    pub page_ix: usize,
+    pub citation: String,
+    pub snippet: String,
+}
+
 /// Real Privacy-Shield-scrubbed recipe preview over actual local workspace turns.
 #[derive(Debug, Clone)]
 pub(crate) struct RecipePreviewResult {
@@ -201,6 +212,7 @@ pub(crate) struct RecipePreviewResult {
     pub secrets_redacted: usize,
     pub output_bytes: usize,
     pub approx_tokens: usize,
+    pub full_jsonl: String,
     pub preview_excerpt: String,
     pub truncated_preview: bool,
 }
@@ -230,8 +242,16 @@ pub(crate) struct LocalUiState {
     pub bench_submit_gen: u64,
     pub legacy_import_gen: u64,
     pub pqc_audit_gen: u64,
-    pub notebook_gen: u64,
-    pub website_gen: u64,
+    pub notebook_load_gen: u64,
+    pub notebook_mutate_gen: u64,
+    pub notebook_launch_gen: u64,
+    pub website_load_gen: u64,
+    pub website_import_gen: u64,
+    pub website_save_gen: u64,
+    pub website_open_gen: u64,
+    pub website_delete_gen: u64,
+    pub website_search_gen: u64,
+    pub recipe_gen: u64,
 
     // Transient notices & cross-sphere return link
     pub status_notice: Option<String>,
@@ -279,16 +299,21 @@ pub(crate) struct LocalUiState {
     // Files / Websites / Notebooks / Recipes
     pub rag_scroll: VirtualListScrollHandle,
     pub rag_renewal_notice: Option<String>,
+    pub website_library_loading: bool,
     pub website_library_loaded: bool,
     pub website_scope: WebsiteImportScope,
     pub website_records: Vec<SavedWebsiteRecord>,
     pub website_import_phase: WebsiteImportPhase,
     pub website_opened: Option<OpenedWebsiteView>,
     pub website_store_notice: Option<String>,
+    pub website_search_query: String,
+    pub website_searching: bool,
+    pub website_search_hits: Vec<WebsiteSearchHit>,
     pub websites_scroll: VirtualListScrollHandle,
     pub notebook_selected_id: String,
     pub notebook_selected_doc_id: Option<String>,
     pub notebook_selected_revision: u64,
+    pub notebook_library_loading: bool,
     pub notebook_library_loaded: bool,
     pub notebook_library_snapshot: Option<NotebookLibrarySnapshot>,
     pub notebook_diff_mode: DiffMode,
@@ -297,6 +322,7 @@ pub(crate) struct LocalUiState {
     pub notebook_launch_notice: Option<String>,
     pub notebook_error_notice: Option<String>,
     pub recipe_format: &'static str,
+    pub recipe_running: bool,
     pub recipe_preview: Option<RecipePreviewResult>,
 
     // Voice & Media
@@ -330,6 +356,8 @@ pub(crate) struct LocalUiState {
     pub swarm_filter_input: Option<Entity<InputState>>,
     pub rag_filter_input: Option<Entity<InputState>>,
     pub website_url_input: Option<Entity<InputState>>,
+    pub website_search_input: Option<Entity<InputState>>,
+    pub website_question_input: Option<Entity<InputState>>,
     pub bench_endpoint_input: Option<Entity<InputState>>,
     pub bench_model_input: Option<Entity<InputState>>,
     pub inbox_note_input: Option<Entity<InputState>>,
@@ -377,8 +405,16 @@ impl Default for LocalUiState {
             bench_submit_gen: 1,
             legacy_import_gen: 1,
             pqc_audit_gen: 1,
-            notebook_gen: 1,
-            website_gen: 1,
+            notebook_load_gen: 1,
+            notebook_mutate_gen: 1,
+            notebook_launch_gen: 1,
+            website_load_gen: 1,
+            website_import_gen: 1,
+            website_save_gen: 1,
+            website_open_gen: 1,
+            website_delete_gen: 1,
+            website_search_gen: 1,
+            recipe_gen: 1,
             status_notice: None,
             return_deep_link: None,
             model_category: ModelCategoryTab::EverydayAgentic,
@@ -418,16 +454,21 @@ impl Default for LocalUiState {
             swarm_scroll: VirtualListScrollHandle::new(),
             rag_scroll: VirtualListScrollHandle::new(),
             rag_renewal_notice: None,
+            website_library_loading: false,
             website_library_loaded: false,
             website_scope: WebsiteImportScope::Page,
             website_records: Vec::new(),
             website_import_phase: WebsiteImportPhase::Idle,
             website_opened: None,
             website_store_notice: None,
+            website_search_query: String::new(),
+            website_searching: false,
+            website_search_hits: Vec::new(),
             websites_scroll: VirtualListScrollHandle::new(),
             notebook_selected_id: "bioemu2-mlx".into(),
             notebook_selected_doc_id: None,
             notebook_selected_revision: 0,
+            notebook_library_loading: false,
             notebook_library_loaded: false,
             notebook_library_snapshot: None,
             notebook_diff_mode: DiffMode::Unified,
@@ -436,6 +477,7 @@ impl Default for LocalUiState {
             notebook_launch_notice: None,
             notebook_error_notice: None,
             recipe_format: "ChatML JSONL",
+            recipe_running: false,
             recipe_preview: None,
             voice_translate_pair: "English -> Spanish (offline)",
             media_scroll: VirtualListScrollHandle::new(),
@@ -463,6 +505,8 @@ impl Default for LocalUiState {
             swarm_filter_input: None,
             rag_filter_input: None,
             website_url_input: None,
+            website_search_input: None,
+            website_question_input: None,
             bench_endpoint_input: None,
             bench_model_input: None,
             inbox_note_input: None,
@@ -502,7 +546,21 @@ impl LocalUiState {
         ) {
             self.website_import_phase = WebsiteImportPhase::Idle;
         }
-        self.website_gen = self.website_gen.saturating_add(1);
+        self.website_import_gen = self.website_import_gen.saturating_add(1);
+    }
+
+    pub fn on_session_locked(&mut self) {
+        self.cancel_online_jobs();
+        self.website_open_gen = self.website_open_gen.saturating_add(1);
+        self.website_search_gen = self.website_search_gen.saturating_add(1);
+        self.notebook_launch_gen = self.notebook_launch_gen.saturating_add(1);
+        self.recipe_gen = self.recipe_gen.saturating_add(1);
+        self.recipe_running = false;
+        self.recipe_preview = None;
+        self.website_opened = None;
+        self.website_searching = false;
+        self.website_search_hits.clear();
+        self.notebook_launch_notice = None;
     }
 
     fn cancel_all_jobs(&mut self) {
@@ -515,8 +573,25 @@ impl LocalUiState {
         self.bench_progress = None;
         self.legacy_import_gen = self.legacy_import_gen.saturating_add(1);
         self.legacy_import_running = false;
-        self.notebook_gen = self.notebook_gen.saturating_add(1);
+        self.notebook_load_gen = self.notebook_load_gen.saturating_add(1);
+        self.notebook_mutate_gen = self.notebook_mutate_gen.saturating_add(1);
+        self.notebook_launch_gen = self.notebook_launch_gen.saturating_add(1);
+        self.notebook_library_loading = false;
+        self.notebook_library_loaded = false;
+        self.website_load_gen = self.website_load_gen.saturating_add(1);
+        self.website_save_gen = self.website_save_gen.saturating_add(1);
+        self.website_open_gen = self.website_open_gen.saturating_add(1);
+        self.website_delete_gen = self.website_delete_gen.saturating_add(1);
+        self.website_search_gen = self.website_search_gen.saturating_add(1);
+        self.website_library_loading = false;
+        self.website_library_loaded = false;
         self.website_import_phase = WebsiteImportPhase::Idle;
+        self.website_opened = None;
+        self.website_searching = false;
+        self.website_search_hits.clear();
+        self.recipe_gen = self.recipe_gen.saturating_add(1);
+        self.recipe_running = false;
+        self.recipe_preview = None;
     }
 
     pub fn enforce_policy_teardown(
@@ -563,7 +638,7 @@ impl LocalUiState {
             if has_website {
                 self.website_import_phase = WebsiteImportPhase::Idle;
             }
-            self.website_gen = self.website_gen.saturating_add(1);
+            self.website_import_gen = self.website_import_gen.saturating_add(1);
             self.status_notice = match (had_dl, had_swarm, had_submit, has_website) {
                 (true, true, _, _) => Some(
                     "Privacy mode tightened: cancelled model download and stopped P2P seeding."
@@ -802,6 +877,12 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         window,
         cx,
     );
+    let website_search_input = mk("Search saved offline website snapshots...", window, cx);
+    let website_question_input = mk(
+        "Ask Local AI about this saved page (e.g. What are the main points?)...",
+        window,
+        cx,
+    );
     let bench_endpoint_input = mk(
         "Loopback endpoint (default http://127.0.0.1:8742, localhost, or [::1])",
         window,
@@ -856,6 +937,8 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
             st.swarm_filter_input = Some(swarm_filter_input);
             st.rag_filter_input = Some(rag_filter_input);
             st.website_url_input = Some(website_url_input);
+            st.website_search_input = Some(website_search_input);
+            st.website_question_input = Some(website_question_input);
             st.bench_endpoint_input = Some(bench_endpoint_input);
             st.bench_model_input = Some(bench_model_input);
             st.inbox_note_input = Some(inbox_note_input);
