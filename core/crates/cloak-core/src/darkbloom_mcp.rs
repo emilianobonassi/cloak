@@ -7,7 +7,6 @@
 //! `autopilot_models`) are strictly blocked unless Security Profile is `PrivateCloud` and
 //! `offline_session_enforced` is `false`.
 
-use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -19,7 +18,6 @@ use uuid::Uuid;
 
 use crate::app_platform::{
     DomainMcpCallContext, EgressTransport, evaluate_egress_policy, mcp_tool_def,
-    reject_symlink_path,
 };
 use crate::security_profile::SecurityProfile;
 
@@ -542,41 +540,34 @@ fn build_action_graph(
 
 fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static str, String)> {
     let path = connection_file_path(home_dir);
-    reject_symlink_path(&path).map_err(|e| {
-        (403, "darkbloom_connection_unsafe", format!("Refusing Darkbloom connection file: {e}"))
-    })?;
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let file = opts.open(&path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            (
-                503,
-                "darkbloom_not_running",
-                concat!(
-                    "Darkbloom desktop control service is not running on this Mac. ",
-                    "Open Cloak -> Work -> Darkbloom to Install or Connect, ",
-                    "or call cloak_darkbloom_status for the full actionGraph."
-                )
-                .into(),
+    let Some((file, meta)) = crate::storage::open_regular_file_no_follow(
+        &path,
+        "Darkbloom connection file",
+    )
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput => (
+            403,
+            "darkbloom_connection_unsafe",
+            format!("Refusing Darkbloom connection file: {e}"),
+        ),
+        _ => (
+            500,
+            "darkbloom_connection_read_failed",
+            format!("Could not open Darkbloom connection file: {e}"),
+        ),
+    })?
+    else {
+        return Err((
+            503,
+            "darkbloom_not_running",
+            concat!(
+                "Darkbloom desktop control service is not running on this Mac. ",
+                "Open Cloak -> Work -> Darkbloom to Install or Connect, ",
+                "or call cloak_darkbloom_status for the full actionGraph."
             )
-        } else {
-            (500, "darkbloom_connection_read_failed", format!("Could not open Darkbloom connection file: {e}"))
-        }
-    })?;
-
-    let meta = file.metadata().map_err(|e| {
-        (500, "darkbloom_connection_read_failed", format!("Could not stat Darkbloom connection file: {e}"))
-    })?;
-    if !meta.file_type().is_file() {
-        return Err((403, "darkbloom_connection_unsafe", "Darkbloom connection path must be a regular file.".into()));
-    }
+            .into(),
+        ));
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

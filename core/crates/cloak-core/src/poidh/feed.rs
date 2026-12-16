@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -15,10 +14,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::poidh::{
-    PoidhCanonicalId, PoidhError, PoidhNetwork, PoidhRpcPolicy, evaluate_poidh_egress,
-    format_wei_exact,
+    PoidhCanonicalId, PoidhError, PoidhNetwork, PoidhRpcPolicy, format_wei_exact,
 };
-use crate::taskmarket_tempo::TorSocksResolver;
 use crate::vault::is_valid_evm_address;
 use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
@@ -131,17 +128,7 @@ async fn fetch_poidh_json_bytes(
     url_str: &str,
     policy: &PoidhRpcPolicy,
 ) -> Result<(Vec<u8>, bool, bool), PoidhError> {
-    let decision = evaluate_poidh_egress(
-        policy.profile,
-        policy.offline,
-        policy.prefer_tor,
-        policy.tor_socks_proxy.as_deref(),
-    );
-    if !decision.allowed {
-        return Err(PoidhError::Blocked(decision.reason.unwrap_or_else(|| {
-            "POIDH network reads are blocked by security policy.".into()
-        })));
-    }
+    let use_tor = policy.enforce_egress("POIDH network reads are blocked by security policy.")?;
     let parsed = Url::parse(url_str)
         .map_err(|_| PoidhError::Blocked("Invalid POIDH endpoint URL.".into()))?;
     if !policy.allow_loopback_rpc_for_test
@@ -152,20 +139,17 @@ async fn fetch_poidh_json_bytes(
         ));
     }
 
-    let cache_key = (url_str.to_string(), decision.use_tor);
+    let cache_key = (url_str.to_string(), use_tor);
     let cached = etag_cache()
         .lock()
         .ok()
         .and_then(|g| g.get(&cache_key).cloned());
 
-    let resolver = TorSocksResolver::new(policy.tor_socks_proxy.clone());
-    let client = resolver.build_http_client(
-        decision.use_tor,
-        Duration::from_secs(15),
-        Some("Regents-Cloak-POIDH/3"),
+    let client = policy.build_http_client(
+        use_tor,
+        15,
+        "Regents-Cloak-POIDH/3",
         "Start Tor before reading public POIDH data.",
-        PoidhError::Blocked,
-        PoidhError::RpcUnavailable,
     )?;
 
     let mut req = client.get(url_str).header("Accept", "application/json");
@@ -182,7 +166,7 @@ async fn fetch_poidh_json_bytes(
     if status == 304
         && let Some(entry) = cached
     {
-        return Ok((entry.body, decision.use_tor, true));
+        return Ok((entry.body, use_tor, true));
     }
     if status == 404 {
         return Err(PoidhError::RpcDecode(
@@ -239,7 +223,7 @@ async fn fetch_poidh_json_bytes(
         );
     }
 
-    Ok((body, decision.use_tor, false))
+    Ok((body, use_tor, false))
 }
 
 fn parse_optional_unix(val: Option<&Value>) -> Option<i64> {

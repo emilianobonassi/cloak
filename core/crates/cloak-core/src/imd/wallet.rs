@@ -6,14 +6,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use k256::ecdsa::SigningKey;
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
-use zeroize::Zeroizing;
 
-use crate::credentials::{WalletSigningKey, derive_eip55_address, to_eip55_checksum};
+use crate::credentials::{
+    SealedEvmWalletSpec, SealedWalletError, WalletSigningKey, to_eip55_checksum,
+};
 use crate::imd::client::{BoxFuture, ImdClientError, ImdNetworkPolicy};
 use crate::imd::eip712::{
     IMD_MAINNET_CHAIN_ID, IMD_MAINNET_TOKEN, IMD_MAINNET_TOKEN_DECIMALS, IMD_MAINNET_TOKEN_SYMBOL,
@@ -27,10 +26,7 @@ use crate::imd::journal::{
 };
 use crate::imd::models::MAX_RESPONSE_BODY_BYTES;
 use crate::jcs::parse_strict_json_no_dups;
-use crate::storage::{
-    SecretBacking, SecretBackingStatus, SecretStore, StorageError, with_file_lock,
-    write_owner_only_atomically,
-};
+use crate::storage::{SecretBackingStatus, SecretStore, StorageError, with_file_lock};
 use crate::surplus::decimal_uint256_from_bytes;
 use crate::taskmarket::{EvmSecp256k1Signer, PaymentSigner as _, encode_signed_eip1559_tx};
 use crate::taskmarket_tempo::TorSocksResolver;
@@ -98,60 +94,33 @@ pub struct ImdLocalWalletStatus {
 /// Enforces formal invariant `NoOverwriteExistingSealedWallet`.
 pub struct ImdWalletCustody;
 
+const MAX_IMD_WALLET_SEAL_BYTES: u64 = 64 * 1024;
+
+impl From<SealedWalletError> for ImdWalletError {
+    fn from(value: SealedWalletError) -> Self {
+        match value {
+            SealedWalletError::AlreadyExists | SealedWalletError::DifferentWalletExists => {
+                Self::WalletAlreadyExists
+            }
+            SealedWalletError::Corrupted(m) => Self::CorruptedWallet(m),
+            SealedWalletError::InvalidKey(m) => Self::InvalidPrivateKey(m),
+            SealedWalletError::Storage(m) => Self::Storage(m),
+        }
+    }
+}
+
 impl ImdWalletCustody {
     pub fn wallet_seal_path(data_dir: &Path) -> PathBuf {
         data_dir.join("imd").join("wallet.seal")
     }
 
-    fn normalize_key_and_address(
-        raw_hex: &str,
-    ) -> Result<(Zeroizing<String>, String), ImdWalletError> {
-        let trimmed = raw_hex.trim();
-        let body = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-            .unwrap_or(trimmed);
-        if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(ImdWalletError::InvalidPrivateKey(
-                "expected 32-byte hex private key".into(),
-            ));
+    fn spec<'a>(path: &'a Path, store: &'a SecretStore) -> SealedEvmWalletSpec<'a> {
+        SealedEvmWalletSpec {
+            seal_path: path,
+            store,
+            aad: IMD_WALLET_AAD,
+            max_bytes: MAX_IMD_WALLET_SEAL_BYTES,
         }
-        let clean = Zeroizing::new(body.to_ascii_lowercase());
-        let decoded = Zeroizing::new(
-            hex::decode(clean.as_str())
-                .map_err(|e| ImdWalletError::InvalidPrivateKey(e.to_string()))?,
-        );
-        let sk = SigningKey::from_slice(decoded.as_slice())
-            .map_err(|e| ImdWalletError::InvalidPrivateKey(e.to_string()))?;
-        Ok((clean, derive_eip55_address(&sk)))
-    }
-
-    fn unseal_key_unlocked(
-        path: &Path,
-        store: &SecretStore,
-    ) -> Result<Option<(Zeroizing<String>, String)>, ImdWalletError> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let ct = std::fs::read(path)?;
-        let pt = Zeroizing::new(
-            store
-                .unprotect(&ct, IMD_WALLET_AAD)
-                .map_err(|e| ImdWalletError::CorruptedWallet(e.to_string()))?,
-        );
-        let text = Zeroizing::new(
-            String::from_utf8(pt.to_vec())
-                .map_err(|e| ImdWalletError::CorruptedWallet(e.to_string()))?,
-        );
-        let (clean, addr) = Self::normalize_key_and_address(&text)
-            .map_err(|e| ImdWalletError::CorruptedWallet(e.to_string()))?;
-        if SecretStore::envelope_backing(&ct) == Some(SecretBacking::LocalKeyFile)
-            && store.backing().is_os_managed()
-            && let Ok(re_sealed) = store.protect(clean.as_bytes(), IMD_WALLET_AAD)
-        {
-            let _ = write_owner_only_atomically(path, &re_sealed);
-        }
-        Ok(Some((clean, addr)))
     }
 
     fn status_for(addr: Option<String>, store: &SecretStore) -> ImdLocalWalletStatus {
@@ -163,20 +132,14 @@ impl ImdWalletCustody {
     }
 
     /// Idempotent creation: if `wallet.seal` already exists, returns its address WITHOUT
-    /// overwriting; if unreadable, fails closed instead of clobbering existing funds.
+    /// overwriting; if unreadable, stops instead of clobbering existing funds.
     pub fn create_dedicated_wallet(
         data_dir: &Path,
         store: &SecretStore,
     ) -> Result<ImdLocalWalletStatus, ImdWalletError> {
         let path = Self::wallet_seal_path(data_dir);
         with_file_lock::<ImdLocalWalletStatus, ImdWalletError>(&path, || {
-            if let Some((_, existing_addr)) = Self::unseal_key_unlocked(&path, store)? {
-                return Ok(Self::status_for(Some(existing_addr), store));
-            }
-            let raw = Zeroizing::new(SigningKey::random(&mut OsRng).to_bytes());
-            let clean = Zeroizing::new(hex::encode(*raw));
-            let (_, addr) = Self::normalize_key_and_address(&clean)?;
-            write_owner_only_atomically(&path, &store.protect(clean.as_bytes(), IMD_WALLET_AAD)?)?;
+            let addr = Self::spec(&path, store).create_idempotent()?;
             Ok(Self::status_for(Some(addr), store))
         })
     }
@@ -189,13 +152,13 @@ impl ImdWalletCustody {
         private_key_hex: &str,
         overwrite_existing: bool,
     ) -> Result<ImdLocalWalletStatus, ImdWalletError> {
-        let (clean, addr) = Self::normalize_key_and_address(private_key_hex)?;
         let path = Self::wallet_seal_path(data_dir);
         with_file_lock::<ImdLocalWalletStatus, ImdWalletError>(&path, || {
-            if path.exists() && !overwrite_existing {
-                return Err(ImdWalletError::WalletAlreadyExists);
-            }
-            write_owner_only_atomically(&path, &store.protect(clean.as_bytes(), IMD_WALLET_AAD)?)?;
+            let addr = Self::spec(&path, store).import_key(
+                private_key_hex,
+                overwrite_existing,
+                false,
+            )?;
             Ok(Self::status_for(Some(addr), store))
         })
     }
@@ -206,7 +169,9 @@ impl ImdWalletCustody {
     ) -> Result<Option<(String, WalletSigningKey)>, ImdWalletError> {
         let path = Self::wallet_seal_path(data_dir);
         with_file_lock::<Option<(String, WalletSigningKey)>, ImdWalletError>(&path, || {
-            Ok(Self::unseal_key_unlocked(&path, store)?.map(|(clean, addr)| (addr, clean)))
+            Ok(Self::spec(&path, store)
+                .unseal(false)?
+                .map(|(clean, addr, _)| (addr, clean)))
         })
     }
 
@@ -222,23 +187,14 @@ impl ImdWalletCustody {
 
     /// Exports `<data_dir>/imd/wallet.seal` as a `.cloakvault` `WalletKind::Imd` entry when present.
     pub fn export_wallet_entry_in(data_dir: &Path) -> Result<Option<VaultEntry>, ImdWalletError> {
-        if !Self::wallet_seal_path(data_dir).is_file() {
+        let path = Self::wallet_seal_path(data_dir);
+        if !path.is_file() {
             return Ok(None);
         }
         let store = SecretStore::new(data_dir);
-        let Some((address, key)) = Self::load_signing_key(data_dir, &store)? else {
-            return Ok(None);
-        };
-        let pk = format!(
-            "0x{}",
-            key.trim().trim_start_matches("0x").trim_start_matches("0X")
-        );
-        Ok(Some(VaultEntry {
-            kind: WalletKind::Imd,
-            address,
-            private_key_hex: pk,
-            chain_id: IMD_MAINNET_CHAIN_ID,
-        }))
+        with_file_lock::<Option<VaultEntry>, ImdWalletError>(&path, || {
+            Ok(Self::spec(&path, &store).export_vault_entry(WalletKind::Imd, IMD_MAINNET_CHAIN_ID)?)
+        })
     }
 
     /// Restores a `.cloakvault` `WalletKind::Imd` entry without overwriting an existing sealed wallet.

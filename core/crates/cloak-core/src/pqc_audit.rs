@@ -4,7 +4,7 @@
 //! (MIT License, Copyright (c) 2026 IndyDevDan) and Regents Patchbay ECC/PQC guidance.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -18,11 +18,10 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::app_platform::{
-    EgressTransport, evaluate_egress_policy_with_proxy, reject_symlink_path,
-};
+use crate::app_platform::{EgressTransport, evaluate_egress_policy_with_proxy};
 use crate::poidh::is_private_or_loopback_host;
 use crate::security_profile::SecurityProfile;
+use crate::storage::reject_symlink_path;
 
 pub const PQC_AUDIT_SCHEMA_VERSION: &str = "cloak.pqc-audit.v1";
 const CATALOG_JSON: &str = include_str!("../../../../reference/pqc-audit-catalog.v1.json");
@@ -516,39 +515,21 @@ pub fn classify_tool_version(tech: &str, raw_line: &str) -> Option<PqcFinding> {
 }
 
 fn read_regular_bounded(path: &Path, max_bytes: u64) -> BoundedRead {
-    if let Err(e) = reject_symlink_path(path) {
-        return if e.to_string().contains("symlink") {
-            BoundedRead::Symlink
-        } else {
-            BoundedRead::Unreadable
-        };
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return BoundedRead::Missing,
+    let (file, meta) = match crate::storage::open_regular_file_no_follow(path, "audit file") {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return BoundedRead::Missing,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && e.to_string().contains("symlink") => {
+            return BoundedRead::Symlink;
+        }
         Err(e) => {
             #[cfg(unix)]
             if e.raw_os_error() == Some(libc::ELOOP) {
                 return BoundedRead::Symlink;
             }
-            #[cfg(not(unix))]
             let _ = e;
             return BoundedRead::Unreadable;
         }
     };
-    let Ok(meta) = file.metadata() else {
-        return BoundedRead::Unreadable;
-    };
-    if !meta.file_type().is_file() {
-        return BoundedRead::Unreadable;
-    }
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     match file.take(max_bytes).read_to_end(&mut buf) {
         Ok(_) => BoundedRead::Bytes(buf),

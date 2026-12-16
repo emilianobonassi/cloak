@@ -37,62 +37,77 @@ pub const ZAMA_MCP_READ_TOOLS: &[&str] = &[
 pub const ZAMA_MCP_PROPOSE_TOOLS: &[&str] = &["cloak_zama_propose_payment"];
 
 pub fn zama_mcp_tool_definitions() -> Vec<Value> {
+    use crate::app_platform::mcp_tool_def as td;
     vec![
-        json!({
-            "name": "cloak_zama_status",
-            "description": "Inspect supported Zama confidential token deployments, public observer policies, and live Cloak egress posture (read-only; NEVER reveals decrypted balances or signs transactions).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "network": { "type": "string", "description": "Optional network: sepolia (default), ethereumMainnet, or polygonMainnet." }
+        td(
+            "cloak_zama_status",
+            concat!(
+                "Inspect supported Zama confidential token deployments, public observer policies, ",
+                "and live Cloak egress posture (read-only; NEVER reveals decrypted balances or signs transactions)."
+            ),
+            json!({
+                "network": {
+                    "type": "string",
+                    "description": "Optional network: sepolia (default), ethereumMainnet, or polygonMainnet."
+                }
+            }),
+            &[],
+            true,
+        ),
+        td(
+            "cloak_zama_list_activity",
+            concat!(
+                "List persisted Zama confidential-token operations and pending owner-approval proposals ",
+                "without exposing decrypted balances."
+            ),
+            json!({
+                "limit": {
+                    "type": "integer", "minimum": 1, "maximum": 50,
+                    "description": "Maximum number of operations to return (default 20)."
+                }
+            }),
+            &[],
+            true,
+        ),
+        td(
+            "cloak_zama_propose_payment",
+            concat!(
+                "Prepare a confidential Zama token payment proposal for native owner Touch ID review ",
+                "in Cloak (propose-only; NEVER signs, broadcasts, or modifies permissions)."
+            ),
+            json!({
+                "network": { "type": "string", "description": "Target network (default sepolia)." },
+                "assetSymbol": { "type": "string", "description": "Confidential asset symbol (e.g. cUSDC)." },
+                "wrapperAddress": { "type": "string", "description": "Verified ERC-7984 confidential wrapper contract address (0x...)." },
+                "recipient": { "type": "string", "description": "Recipient EVM address (0x...)." },
+                "amountAtomic": { "type": "string", "description": "Positive integer token amount in atomic units." },
+                "maxFeeWei": { "type": "string", "description": "Positive integer max network fee ceiling in wei." },
+                "maxCostMicroUsd": {
+                    "type": "integer", "minimum": 0,
+                    "description": "Optional max cost ceiling in micro-USD for ApprovalBindingV3."
                 },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_zama_list_activity",
-            "description": "List persisted Zama confidential-token operations and pending owner-approval proposals without exposing decrypted balances.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum number of operations to return (default 20)." }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_zama_propose_payment",
-            "description": "Prepare a confidential Zama token payment proposal for native owner Touch ID review in Cloak (propose-only; NEVER signs, broadcasts, or modifies permissions).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "network": { "type": "string", "description": "Target network (default sepolia)." },
-                    "assetSymbol": { "type": "string", "description": "Confidential asset symbol (e.g. cUSDC)." },
-                    "wrapperAddress": { "type": "string", "description": "Verified ERC-7984 confidential wrapper contract address (0x...)." },
-                    "recipient": { "type": "string", "description": "Recipient EVM address (0x...)." },
-                    "amountAtomic": { "type": "string", "description": "Positive integer token amount in atomic units." },
-                    "maxFeeWei": { "type": "string", "description": "Positive integer max network fee ceiling in wei." },
-                    "maxCostMicroUsd": { "type": "integer", "minimum": 0, "description": "Optional max cost ceiling in micro-USD for ApprovalBindingV3." },
-                    "rationale": { "type": "string", "description": "Short human-readable purpose shown in the native Cloak review." },
-                    "ttlSeconds": { "type": "integer", "minimum": 60, "maximum": 3600, "description": "Proposal expiry window in seconds (default 600)." }
-                },
-                "required": ["assetSymbol", "wrapperAddress", "recipient", "amountAtomic", "maxFeeWei"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "cloak_zama_read_balance_status",
-            "description": "Check whether an explicit, non-expired owner data-access grant authorizes balance disclosure for a Zama wrapper. Blocked without an explicit grant; never reads wallet keys.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "network": { "type": "string", "description": "Target network (default sepolia)." },
-                    "wrapperAddress": { "type": "string", "description": "Confidential wrapper contract address (0x...)." }
-                },
-                "required": ["wrapperAddress"],
-                "additionalProperties": false
-            }
-        }),
+                "rationale": { "type": "string", "description": "Short human-readable purpose shown in the native Cloak review." },
+                "ttlSeconds": {
+                    "type": "integer", "minimum": 60, "maximum": 3600,
+                    "description": "Proposal expiry window in seconds (default 600)."
+                }
+            }),
+            &["assetSymbol", "wrapperAddress", "recipient", "amountAtomic", "maxFeeWei"],
+            true,
+        ),
+        td(
+            "cloak_zama_read_balance_status",
+            concat!(
+                "Check whether an explicit, non-expired owner data-access grant authorizes balance disclosure ",
+                "for a Zama wrapper. Blocked without an explicit grant; never reads wallet keys."
+            ),
+            json!({
+                "network": { "type": "string", "description": "Target network (default sepolia)." },
+                "wrapperAddress": { "type": "string", "description": "Confidential wrapper contract address (0x...)." }
+            }),
+            &["wrapperAddress"],
+            true,
+        ),
     ]
 }
 

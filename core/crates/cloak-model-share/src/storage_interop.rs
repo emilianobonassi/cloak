@@ -12,13 +12,15 @@
 //! - NEVER auto-scans personal folders (`~/Documents`, `~/Downloads`) on macOS.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
-use cloak_core::storage::{make_owner_only_dir, write_owner_only_atomically};
+use cloak_core::storage::{
+    create_new_owner_only_file, make_owner_only_dir, write_owner_only_atomically,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -117,6 +119,60 @@ fn set_file_mode(_path: &Path, _mode: u32) -> Result<(), OpenFaceError> {
     Ok(())
 }
 
+/// Attempts an OS Copy-on-Write clone (`clonefile` on macOS APFS, `FICLONE` on Linux Btrfs/XFS)
+/// from `src` into fresh sibling path `tmp`, leaving `tmp` on disk on `Ok(Some(mode))`.
+fn try_os_cow_clone(src: &Path, tmp: &Path) -> Result<Option<CowTransferMode>, OpenFaceError> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        const CLONE_NOFOLLOW: u32 = 0x0001; // <sys/clonefile.h>
+        if let (Ok(c_src), Ok(c_tmp)) = (
+            CString::new(src.as_os_str().as_bytes()),
+            CString::new(tmp.as_os_str().as_bytes()),
+        ) {
+            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), CLONE_NOFOLLOW) };
+            if rc == 0 {
+                let tmp_meta = fs::symlink_metadata(tmp).map_err(|e| {
+                    let _ = fs::remove_file(tmp);
+                    OpenFaceError::Io(e.to_string())
+                })?;
+                if tmp_meta.file_type().is_symlink() || !tmp_meta.is_file() {
+                    let _ = fs::remove_file(tmp);
+                    return Err(OpenFaceError::VerificationFailed(format!(
+                        "refusing symlinked or non-regular clone source '{}'",
+                        src.display()
+                    )));
+                }
+                return Ok(Some(CowTransferMode::ApfsClonefile));
+            }
+            let _ = fs::remove_file(tmp);
+        }
+        Ok(None)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
+        if let (Ok(in_file), Ok(out_file)) = (open_regular_nofollow(src), File::create(tmp)) {
+            let _ = set_file_mode(tmp, 0o600);
+            let rc = unsafe { libc::ioctl(out_file.as_raw_fd(), FICLONE, in_file.as_raw_fd()) };
+            drop(out_file);
+            drop(in_file);
+            if rc == 0 {
+                return Ok(Some(CowTransferMode::LinuxFiclone));
+            }
+            let _ = fs::remove_file(tmp);
+        }
+        Ok(None)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, tmp);
+        Ok(None)
+    }
+}
+
 /// Copies `src` to `dst` with an independent inode (never a symlink or hard-link to `src`):
 /// attempts OS CoW clone (`clonefile` on macOS APFS, `FICLONE` on Linux Btrfs/XFS) into a
 /// sibling temp file followed by atomic rename, falling back to streaming atomic copy.
@@ -144,61 +200,14 @@ pub fn cow_clone_or_atomic_copy(
     fs::create_dir_all(parent).map_err(|e| OpenFaceError::Io(e.to_string()))?;
     let tmp = parent.join(format!(".cloak-cow-{}", Uuid::new_v4().simple()));
 
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt as _;
-        const CLONE_NOFOLLOW: u32 = 0x0001; // <sys/clonefile.h>
-        if let (Ok(c_src), Ok(c_tmp)) = (
-            CString::new(src.as_os_str().as_bytes()),
-            CString::new(tmp.as_os_str().as_bytes()),
-        ) {
-            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), CLONE_NOFOLLOW) };
-            if rc == 0 {
-                let tmp_meta = fs::symlink_metadata(&tmp).map_err(|e| {
-                    let _ = fs::remove_file(&tmp);
-                    OpenFaceError::Io(e.to_string())
-                })?;
-                if tmp_meta.file_type().is_symlink() || !tmp_meta.is_file() {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(OpenFaceError::VerificationFailed(format!(
-                        "refusing symlinked or non-regular clone source '{}'",
-                        src.display()
-                    )));
-                }
-                if let Err(e) = set_file_mode(&tmp, final_mode)
-                    .and_then(|()| fs::rename(&tmp, dst).map_err(|err| OpenFaceError::Io(err.to_string())))
-                {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                return Ok(CowTransferMode::ApfsClonefile);
-            }
+    if let Some(mode) = try_os_cow_clone(src, &tmp)? {
+        if let Err(e) = set_file_mode(&tmp, final_mode)
+            .and_then(|()| fs::rename(&tmp, dst).map_err(|err| OpenFaceError::Io(err.to_string())))
+        {
             let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd as _;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
-        if let (Ok(in_file), Ok(out_file)) = (open_regular_nofollow(src), File::create(&tmp)) {
-            let _ = set_file_mode(&tmp, 0o600);
-            #[allow(clippy::unnecessary_cast)]
-            let rc = unsafe { libc::ioctl(out_file.as_raw_fd(), FICLONE as _, in_file.as_raw_fd()) };
-            drop(out_file);
-            drop(in_file);
-            if rc == 0 {
-                if let Err(e) = set_file_mode(&tmp, final_mode)
-                    .and_then(|()| fs::rename(&tmp, dst).map_err(|err| OpenFaceError::Io(err.to_string())))
-                {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(e);
-                }
-                return Ok(CowTransferMode::LinuxFiclone);
-            }
-            let _ = fs::remove_file(&tmp);
-        }
+        return Ok(mode);
     }
 
     // Atomic temp-file streaming copy fallback (ext4, exFAT, NTFS, SMB, cross-volume).
@@ -336,6 +345,51 @@ fn create_snapshot_link(dst_link: &Path, rel_blob: &Path, abs_blob: &Path) -> Re
     }
 }
 
+fn load_committed_install(
+    data_dir: &Path,
+    install_id: &str,
+) -> Result<(crate::coordinator::CommittedInstallRecord, crate::coordinator::SharePermissionRecord), OpenFaceError> {
+    let journal = ModelDistributionCoordinator::read_journal(data_dir)
+        .map_err(|e| OpenFaceError::Io(e.to_string()))?;
+    let inst = journal
+        .installs
+        .get(install_id)
+        .cloned()
+        .ok_or_else(|| OpenFaceError::InvalidPayload(format!("Committed install '{install_id}' not found.")))?;
+    let share_root = data_dir.join("model-share");
+    let perm = ModelDistributionCoordinator::read_share_permission(&share_root, &inst)
+        .map_err(|e| OpenFaceError::VerificationFailed(format!("missing verified artifact record: {e}")))?;
+    Ok((inst, perm))
+}
+
+fn verify_pinned_payload(
+    payload_dir: &Path,
+    pin: &crate::contracts::ArtifactFilePin,
+    context: &str,
+) -> Result<(PathBuf, String, u64), OpenFaceError> {
+    validate_safe_relative_path(&pin.path)
+        .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
+    let sha = pin.sha256.trim().to_ascii_lowercase();
+    if !is_hex_lower(&sha, 64) {
+        return Err(OpenFaceError::VerificationFailed(format!(
+            "invalid SHA-256 pin for '{}'",
+            pin.path
+        )));
+    }
+    let expected_size: u64 = pin.size_decimal.parse().map_err(|_| {
+        OpenFaceError::VerificationFailed(format!("invalid pinned size for '{}'", pin.path))
+    })?;
+    let src_path = payload_dir.join(&pin.path);
+    let (actual_sha, actual_size) = sha256_regular_file(&src_path)?;
+    if actual_size != expected_size || actual_sha != sha {
+        return Err(OpenFaceError::VerificationFailed(format!(
+            "payload integrity check failed for '{}' before {context}",
+            pin.path
+        )));
+    }
+    Ok((src_path, sha, expected_size))
+}
+
 /// Exports a committed, SHA-256-verified Cloak Swarm install into the native Hugging Face Hub
 /// cache layout (`blobs/<sha256>` + relative `snapshots/<rev>/<path>` symlinks + atomic
 /// `refs/main`) using D10-safe CoW clones (APFS `clonefile` / Linux `FICLONE`) or atomic copies.
@@ -345,14 +399,7 @@ pub fn export_install_to_hf_cache(
     hub_dir_override: Option<&Path>,
     preserve_existing_ref: bool,
 ) -> Result<HfCacheExportResult, OpenFaceError> {
-    let journal = ModelDistributionCoordinator::read_journal(data_dir)
-        .map_err(|e| OpenFaceError::Io(e.to_string()))?;
-    let inst = journal.installs.get(install_id).ok_or_else(|| {
-        OpenFaceError::InvalidPayload(format!("Committed install '{install_id}' not found."))
-    })?;
-    let share_root = data_dir.join("model-share");
-    let perm = ModelDistributionCoordinator::read_share_permission(&share_root, inst)
-        .map_err(|e| OpenFaceError::VerificationFailed(format!("missing verified artifact record: {e}")))?;
+    let (inst, perm) = load_committed_install(data_dir, install_id)?;
 
     let src_pin = perm.artifact.immutable_sources.first().ok_or_else(|| {
         OpenFaceError::VerificationFailed("artifact record lacks immutable Hugging Face source pin".into())
@@ -397,26 +444,8 @@ pub fn export_install_to_hf_cache(
     let mut atomic_copies = 0usize;
 
     for pin in &perm.artifact.files {
-        validate_safe_relative_path(&pin.path)
-            .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
-        let sha = pin.sha256.trim().to_ascii_lowercase();
-        if !is_hex_lower(&sha, 64) {
-            return Err(OpenFaceError::VerificationFailed(format!(
-                "invalid SHA-256 pin for '{}'",
-                pin.path
-            )));
-        }
-        let expected_size: u64 = pin.size_decimal.parse().map_err(|_| {
-            OpenFaceError::VerificationFailed(format!("invalid pinned size for '{}'", pin.path))
-        })?;
-        let src_path = inst.payload_dir.join(&pin.path);
-        let (actual_sha, actual_size) = sha256_regular_file(&src_path)?;
-        if actual_size != expected_size || actual_sha != sha {
-            return Err(OpenFaceError::VerificationFailed(format!(
-                "payload integrity check failed for '{}' before HF cache export",
-                pin.path
-            )));
-        }
+        let (src_path, sha, expected_size) =
+            verify_pinned_payload(&inst.payload_dir, pin, "HF cache export")?;
 
         let blob_path = blobs_dir.join(&sha);
         let already_valid_blob = match fs::symlink_metadata(&blob_path) {
@@ -445,7 +474,7 @@ pub fn export_install_to_hf_cache(
         let rel_blob = relative_blob_link(&pin.path, &sha);
         create_snapshot_link(&dst_link, &rel_blob, &blob_path)?;
         files_written += 1;
-        total_bytes = total_bytes.saturating_add(actual_size);
+        total_bytes = total_bytes.saturating_add(expected_size);
     }
 
     let ref_main = refs_dir.join("main");
@@ -785,6 +814,40 @@ fn walk_regular_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn lookup_or_hash_cached(
+    cache: &mut HashMap<String, CachedFileHash>,
+    path: &Path,
+    size: u64,
+    fm: &fs::Metadata,
+) -> Option<(String, bool, u64)> {
+    let mod_nanos = fm
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = path.to_string_lossy().into_owned();
+    if let Some(cached) = cache.get(&key)
+        && cached.size == size
+        && cached.mod_nanos == mod_nanos
+        && is_hex_lower(&cached.sha256, 64)
+    {
+        return Some((cached.sha256.clone(), true, 0));
+    }
+    let (digest, hashed_bytes) = sha256_regular_file(path).ok()?;
+    cache.insert(key, CachedFileHash { size, mod_nanos, sha256: digest.clone() });
+    Some((digest, false, hashed_bytes))
+}
+
+fn persist_hash_cache(cache_file: &Path, cache: &HashMap<String, CachedFileHash>) {
+    if let Some(parent) = cache_file.parent()
+        && make_owner_only_dir(parent).is_ok()
+        && let Ok(bytes) = serde_json::to_vec(cache)
+    {
+        let _ = write_owner_only_atomically(cache_file, &bytes);
+    }
+}
+
 /// Scans opt-in local model directories by exact byte-size pre-filter -> SHA-256 against Cloak's
 /// locally verified OpenFace snapshot, enforcing the 1 MiB + shared-tokenizer anchor guard.
 pub fn scan_local_dirs_for_cross_seed(
@@ -843,40 +906,26 @@ pub fn scan_local_dirs_for_cross_seed(
                 continue;
             }
             stats.size_candidates += 1;
-            let mod_nanos = fm
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let key = file_path.to_string_lossy().into_owned();
-            let sha = if let Some(cached) = hash_cache.get(&key)
-                && cached.size == size
-                && cached.mod_nanos == mod_nanos
-                && is_hex_lower(&cached.sha256, 64)
-            {
+            let Some((sha, hit, hashed_bytes)) =
+                lookup_or_hash_cached(&mut hash_cache, &file_path, size, &fm)
+            else {
+                continue;
+            };
+            if hit {
                 stats.cache_hits += 1;
-                cached.sha256.clone()
             } else {
-                let Ok((digest, hashed_bytes)) = sha256_regular_file(&file_path) else { continue };
                 stats.files_hashed += 1;
                 stats.bytes_hashed = stats.bytes_hashed.saturating_add(hashed_bytes);
-                hash_cache.insert(key, CachedFileHash { size, mod_nanos, sha256: digest.clone() });
                 cache_dirty = true;
-                digest
-            };
+            }
             if by_sha.contains_key(&sha) {
                 matched_local.push((file_path, size, sha));
             }
         }
     }
 
-    if cache_dirty
-        && let Some(parent) = cache_file.parent()
-        && make_owner_only_dir(parent).is_ok()
-        && let Ok(bytes) = serde_json::to_vec(&hash_cache)
-    {
-        let _ = write_owner_only_atomically(&cache_file, &bytes);
+    if cache_dirty {
+        persist_hash_cache(&cache_file, &hash_cache);
     }
 
     struct RepoAcc {
@@ -1188,66 +1237,27 @@ fn cow_replace_only_independent_inode(
     }
     let parent = dst.parent().ok_or_else(|| OpenFaceError::Io("dedupe target lacks parent".into()))?;
     let tmp = parent.join(format!(".cloak-dedupe-{}", Uuid::new_v4().simple()));
-
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt as _;
-        const CLONE_NOFOLLOW: u32 = 0x0001;
-        let orig_mode = {
-            use std::os::unix::fs::PermissionsExt as _;
-            dst_meta.permissions().mode() & 0o777
-        };
-        if let (Ok(c_src), Ok(c_tmp)) = (
-            CString::new(src.as_os_str().as_bytes()),
-            CString::new(tmp.as_os_str().as_bytes()),
-        ) {
-            let rc = unsafe { libc::clonefile(c_src.as_ptr(), c_tmp.as_ptr(), CLONE_NOFOLLOW) };
-            if rc == 0 {
-                if let Ok((tmp_sha, tmp_sz)) = sha256_regular_file(&tmp)
-                    && tmp_sz == expected_size
-                    && tmp_sha.eq_ignore_ascii_case(expected_sha256)
-                {
-                    let _ = set_file_mode(&tmp, orig_mode);
-                    if fs::rename(&tmp, dst).is_ok() {
-                        return Ok(true);
-                    }
-                }
-            }
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(false)
-    }
-    #[cfg(target_os = "linux")]
-    {
+    #[cfg(unix)]
+    let orig_mode = {
         use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::io::AsRawFd as _;
-        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
-        let orig_mode = dst_meta.permissions().mode() & 0o777;
-        if let (Ok(in_f), Ok(out_f)) = (open_regular_nofollow(src), File::create(&tmp)) {
-            let rc = unsafe { libc::ioctl(out_f.as_raw_fd(), FICLONE, in_f.as_raw_fd()) };
-            drop(out_f);
-            drop(in_f);
-            if rc == 0 {
-                if let Ok((tmp_sha, tmp_sz)) = sha256_regular_file(&tmp)
-                    && tmp_sz == expected_size
-                    && tmp_sha.eq_ignore_ascii_case(expected_sha256)
-                {
-                    let _ = set_file_mode(&tmp, orig_mode);
-                    if fs::rename(&tmp, dst).is_ok() {
-                        return Ok(true);
-                    }
-                }
+        dst_meta.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let orig_mode = 0o600u32;
+
+    if try_os_cow_clone(src, &tmp)?.is_some() {
+        if let Ok((tmp_sha, tmp_sz)) = sha256_regular_file(&tmp)
+            && tmp_sz == expected_size
+            && tmp_sha.eq_ignore_ascii_case(expected_sha256)
+        {
+            let _ = set_file_mode(&tmp, orig_mode);
+            if fs::rename(&tmp, dst).is_ok() {
+                return Ok(true);
             }
-            let _ = fs::remove_file(&tmp);
         }
-        Ok(false)
+        let _ = fs::remove_file(&tmp);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (src, dst, tmp, expected_sha256, expected_size);
-        Ok(false)
-    }
+    Ok(false)
 }
 
 /// Scans opt-in AI model cache directories for byte-identical duplicate weights (`>= 64 KiB`)
@@ -1334,36 +1344,19 @@ pub fn scan_and_dedupe_local_weights(
             if fm.file_type().is_symlink() || !fm.is_file() || fm.len() != sz {
                 continue;
             }
-            let mod_nanos = fm
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let key = path.to_string_lossy().into_owned();
-            let sha = if let Some(cached) = hash_cache.get(&key)
-                && cached.size == sz
-                && cached.mod_nanos == mod_nanos
-                && is_hex_lower(&cached.sha256, 64)
-            {
-                cached.sha256.clone()
-            } else {
-                let Ok((digest, _)) = sha256_regular_file(&path) else { continue };
-                files_hashed += 1;
-                hash_cache.insert(key, CachedFileHash { size: sz, mod_nanos, sha256: digest.clone() });
-                cache_dirty = true;
-                digest
+            let Some((sha, hit, _)) = lookup_or_hash_cached(&mut hash_cache, &path, sz, &fm) else {
+                continue;
             };
+            if !hit {
+                files_hashed += 1;
+                cache_dirty = true;
+            }
             by_sha.entry((sha, sz)).or_default().push(path);
         }
     }
 
-    if cache_dirty
-        && let Some(parent) = cache_file.parent()
-        && make_owner_only_dir(parent).is_ok()
-        && let Ok(bytes) = serde_json::to_vec(&hash_cache)
-    {
-        let _ = write_owner_only_atomically(&cache_file, &bytes);
+    if cache_dirty {
+        persist_hash_cache(&cache_file, &hash_cache);
     }
 
     let mut duplicate_groups = Vec::new();
@@ -1515,14 +1508,7 @@ pub fn export_install_to_ollama(
     model_name_override: Option<&str>,
     invoke_cli: bool,
 ) -> Result<OllamaExportResult, OpenFaceError> {
-    let journal = ModelDistributionCoordinator::read_journal(data_dir)
-        .map_err(|e| OpenFaceError::Io(e.to_string()))?;
-    let inst = journal.installs.get(install_id).ok_or_else(|| {
-        OpenFaceError::InvalidPayload(format!("Committed install '{install_id}' not found."))
-    })?;
-    let share_root = data_dir.join("model-share");
-    let perm = ModelDistributionCoordinator::read_share_permission(&share_root, inst)
-        .map_err(|e| OpenFaceError::VerificationFailed(format!("missing verified artifact record: {e}")))?;
+    let (inst, perm) = load_committed_install(data_dir, install_id)?;
 
     let gguf_pins: Vec<_> = perm
         .artifact
@@ -1549,21 +1535,7 @@ pub fn export_install_to_ollama(
         ));
     }
     let pin = gguf_pins[0];
-    validate_safe_relative_path(&pin.path)
-        .map_err(|e| OpenFaceError::VerificationFailed(e.to_string()))?;
-    let expected_size: u64 = pin
-        .size_decimal
-        .parse()
-        .map_err(|_| OpenFaceError::VerificationFailed("invalid pinned GGUF size".into()))?;
-    let expected_sha = pin.sha256.trim().to_ascii_lowercase();
-    let src_path = inst.payload_dir.join(&pin.path);
-    let (actual_sha, actual_size) = sha256_regular_file(&src_path)?;
-    if actual_size != expected_size || actual_sha != expected_sha {
-        return Err(OpenFaceError::VerificationFailed(format!(
-            "SHA-256 verification failed on '{}' before Ollama export.",
-            pin.path
-        )));
-    }
+    let (src_path, _, _) = verify_pinned_payload(&inst.payload_dir, pin, "Ollama export")?;
 
     let model_name = match model_name_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => validate_ollama_model_name(custom)?,
@@ -1586,17 +1558,8 @@ pub fn export_install_to_ollama(
     let safe_gguf_str = validate_ollama_modelfile_path(&dst_gguf)?;
 
     let modelfile_path = export_dir.join("Modelfile");
-    let mut mf = {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        opts.open(&modelfile_path)
-            .map_err(|e| OpenFaceError::Io(format!("failed to create Modelfile: {e}")))?
-    };
+    let mut mf = create_new_owner_only_file(&modelfile_path)
+        .map_err(|e| OpenFaceError::Io(format!("failed to create Modelfile: {e}")))?;
     writeln!(mf, "FROM {safe_gguf_str}")
         .map_err(|e| OpenFaceError::Io(format!("failed to write Modelfile: {e}")))?;
     mf.flush().map_err(|e| OpenFaceError::Io(e.to_string()))?;

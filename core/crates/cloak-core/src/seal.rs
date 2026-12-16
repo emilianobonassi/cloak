@@ -4,7 +4,7 @@
 //! and fail-closed on `LocalOnly`, offline sessions, missing Tor, SSRF, redirects, and symlinks.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -1385,14 +1385,7 @@ pub(crate) fn write_atomic_owner_file(dest: &Path, bytes: &[u8]) -> Result<(), S
         SealError::new("seal_unsafe_path", "Target path has no parent directory.")
     })?;
     let tmp = parent.join(format!(".cloak-seal-atomic-{}.tmp", uuid::Uuid::new_v4()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(&tmp).map_err(|e| {
+    let mut file = crate::storage::create_new_owner_only_file(&tmp).map_err(|e| {
         SealError::new(
             "seal_backup_io",
             format!("Cannot create atomic temp file: {e}"),

@@ -1469,14 +1469,15 @@ fn normalize_origin(raw: &str) -> String {
 const MAX_SIWA_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 async fn read_bounded_siwa_body(resp: &mut reqwest::Response, url: &str) -> Result<Vec<u8>, SiwaError> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| SiwaError::Protocol(url.to_string(), e.to_string()))? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_SIWA_HTTP_BODY_BYTES {
-            return Err(SiwaError::Protocol(url.to_string(), "response body exceeded 2 MiB limit".into()));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    crate::work_http::read_bounded_bytes(resp, MAX_SIWA_HTTP_BODY_BYTES)
+        .await
+        .map_err(|e| {
+            let msg = match e {
+                crate::work_http::BoundedReadError::Oversized => "response body exceeded 2 MiB limit",
+                crate::work_http::BoundedReadError::Transport => "response stream interrupted",
+            };
+            SiwaError::Protocol(url.to_string(), msg.into())
+        })
 }
 
 async fn post_json_checked(client: &Client, url: &str, payload: &Value) -> Result<Value, SiwaError> {
@@ -1504,14 +1505,8 @@ pub fn eip191_digest(message: &str) -> [u8; 32] {
 
 /// Signs `message` with EIP-191 `personal_sign`, returning a 65-byte `(r || s || v)` signature (`v` = 27 or 28).
 pub fn sign_eip191(signing_key: &SigningKey, message: &str) -> Result<[u8; 65], SiwaError> {
-    let digest = eip191_digest(message);
-    let (sig, recid) = signing_key
-        .sign_prehash_recoverable(&digest)
-        .map_err(|e| SiwaError::Crypto(format!("EIP-191 signing failed: {e}")))?;
-    let mut out = [0u8; 65];
-    out[..64].copy_from_slice(&sig.to_bytes());
-    out[64] = recid.to_byte() + 27;
-    Ok(out)
+    crate::credentials::sign_secp256k1_digest_65(signing_key, &eip191_digest(message))
+        .map_err(|e| SiwaError::Crypto(format!("EIP-191 signing failed: {e}")))
 }
 
 /// Recovers the lowercase `0x...` address from an EIP-191 65-byte signature.

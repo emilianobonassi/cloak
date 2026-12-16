@@ -1294,13 +1294,35 @@ pub fn dispatch_yukon_mcp_tool(
             }))
         }
         "cloak_yukon_ledger" => {
-            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+            let opt = |k: &str| args.get(k).and_then(Value::as_str);
+            let req_entry_id = || {
+                opt("entryId")
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or_else(|| (400u16, "invalid_params", "Valid entryId UUID is required.".into()))
+            };
+            let guard = |k: &str, max: usize| {
+                guard_ledger_text(data_dir, opt(k).unwrap_or(""), max, &ctx.private_terms, &ctx.private_corpus)
+            };
             let journal = OwnerOnlyJournal::<YukonMcpLedger>::new(data_dir.join("yukon").join("ledger.json"));
-            match action {
+            let mutate_entry = |entry_id: Uuid, f: Box<dyn FnOnce(&mut YukonLedgerEntry)>| {
+                journal
+                    .mutate(|ledger| {
+                        let item = ledger.entries.iter_mut().find(|e| e.id == entry_id).ok_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::NotFound, "Ledger entry not found.")
+                        })?;
+                        f(item);
+                        Ok(item.clone())
+                    })
+                    .map_err(|e| {
+                        let st = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 500 };
+                        (st, "yukon_ledger_error", e.to_string())
+                    })
+            };
+            match opt("action").unwrap_or("") {
                 "list" => {
                     let ledger = journal.load_read_only().map_err(|e| (500, "yukon_ledger_error", e.to_string()))?;
-                    let track_filter = args.get("trackId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                    let status_filter = args.get("status").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let track_filter = opt("trackId").map(str::trim).filter(|s| !s.is_empty());
+                    let status_filter = opt("status").map(str::trim).filter(|s| !s.is_empty());
                     let items: Vec<Value> = ledger.entries.iter()
                         .filter(|e| track_filter.is_none_or(|t| e.track_id.eq_ignore_ascii_case(t)))
                         .filter(|e| status_filter.is_none_or(|s| e.status == s))
@@ -1315,17 +1337,15 @@ pub fn dispatch_yukon_mcp_tool(
                     Ok(json!({ "count": items.len(), "entries": items }))
                 }
                 "add_hypothesis" => {
-                    let track_id = guard_ledger_text(data_dir, args.get("trackId").and_then(Value::as_str).unwrap_or(""), 128, &ctx.private_terms, &ctx.private_corpus)?;
-                    let hypothesis = guard_ledger_text(data_dir, args.get("hypothesis").and_then(Value::as_str).unwrap_or(""), 240, &ctx.private_terms, &ctx.private_corpus)?;
+                    let (track_id, hypothesis) = (guard("trackId", 128)?, guard("hypothesis", 240)?);
                     if track_id.is_empty() || hypothesis.is_empty() {
                         return Err((400, "invalid_params", "trackId and hypothesis are required.".into()));
                     }
-                    let lens = match args.get("lens").and_then(Value::as_str).unwrap_or("profiler") {
+                    let lens = match opt("lens").unwrap_or("profiler") {
                         l @ ("profiler" | "transfer" | "systems" | "contrarian") => l.to_owned(),
                         _ => return Err((400, "invalid_params", "Unsupported lens.".into())),
                     };
-                    let target_file = guard_ledger_text(data_dir, args.get("targetFile").and_then(Value::as_str).unwrap_or(""), 160, &ctx.private_terms, &ctx.private_corpus)?;
-                    let notes = guard_ledger_text(data_dir, args.get("notes").and_then(Value::as_str).unwrap_or(""), 600, &ctx.private_terms, &ctx.private_corpus)?;
+                    let (target_file, notes) = (guard("targetFile", 160)?, guard("notes", 600)?);
                     let baseline_ms = args.get("baselineMs").and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0);
                     let entry = YukonLedgerEntry {
                         id: Uuid::new_v4(), track_id,
@@ -1341,46 +1361,27 @@ pub fn dispatch_yukon_mcp_tool(
                     Ok(json!({ "entry": created, "unverifiedLocalEstimate": true }))
                 }
                 "record_trial" => {
-                    let entry_id = args.get("entryId").and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .ok_or_else(|| (400, "invalid_params", "Valid entryId UUID is required.".into()))?;
+                    let entry_id = req_entry_id()?;
                     let trial = args.get("trialMs").and_then(Value::as_f64)
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .ok_or_else(|| (400, "invalid_params", "Positive finite trialMs is required.".into()))?;
-                    let updated = journal.mutate(|ledger| {
-                        let item = ledger.entries.iter_mut().find(|e| e.id == entry_id)
-                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Ledger entry not found."))?;
+                    let updated = mutate_entry(entry_id, Box::new(move |item| {
                         if item.trials_ms.len() >= 20 { item.trials_ms.remove(0); }
                         item.trials_ms.push(trial);
-                        Ok(item.clone())
-                    }).map_err(|e| {
-                        let st = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 500 };
-                        (st, "yukon_ledger_error", e.to_string())
-                    })?;
+                    }))?;
                     Ok(json!({ "entry": updated, "medianMs": updated.median_ms(), "unverifiedLocalEstimate": true }))
                 }
                 "set_status" => {
-                    let entry_id = args.get("entryId").and_then(Value::as_str)
-                        .and_then(|s| Uuid::parse_str(s).ok())
-                        .ok_or_else(|| (400, "invalid_params", "Valid entryId UUID is required.".into()))?;
-                    let status = match args.get("status").and_then(Value::as_str).unwrap_or("") {
+                    let entry_id = req_entry_id()?;
+                    let status = match opt("status").unwrap_or("") {
                         s @ ("planned" | "running" | "deadEnd" | "win" | "promoted") => s.to_owned(),
                         _ => return Err((400, "invalid_params", "Valid status is required.".into())),
                     };
-                    let notes = match args.get("notes").and_then(Value::as_str) {
-                        Some(raw) => Some(guard_ledger_text(data_dir, raw, 600, &ctx.private_terms, &ctx.private_corpus)?),
-                        None => None,
-                    };
-                    let updated = journal.mutate(|ledger| {
-                        let item = ledger.entries.iter_mut().find(|e| e.id == entry_id)
-                            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Ledger entry not found."))?;
+                    let notes = opt("notes").map(|_| guard("notes", 600)).transpose()?;
+                    let updated = mutate_entry(entry_id, Box::new(move |item| {
                         item.status = status;
                         if let Some(n) = notes { item.notes = n; }
-                        Ok(item.clone())
-                    }).map_err(|e| {
-                        let st = if e.kind() == std::io::ErrorKind::NotFound { 404 } else { 500 };
-                        (st, "yukon_ledger_error", e.to_string())
-                    })?;
+                    }))?;
                     Ok(json!({ "entry": updated }))
                 }
                 _ => Err((400, "invalid_params", "action must be one of list, add_hypothesis, record_trial, set_status.".into())),

@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions}; use std::io::{self, Write}; use std::path::{Path, PathBuf}; use std::process::Command;
+use std::fs::{self, OpenOptions}; use std::io::{self, Read, Write}; use std::path::{Component, Path, PathBuf}; use std::process::Command;
 #[cfg(not(windows))] use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
 #[cfg(not(windows))] use chacha20poly1305::{ChaCha20Poly1305, Nonce}; use chrono::Utc;
 #[cfg(not(windows))] use pbkdf2::pbkdf2_hmac;
@@ -33,6 +33,134 @@ pub(crate) fn write_json_pretty_atomically<T: Serialize + ?Sized>(
     let bytes = serde_json::to_vec_pretty(val)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_owner_only_atomically(path, &bytes)
+}
+
+/// Rejects `..` traversal and symlinks on `path` and every existing component
+/// (allowing only macOS's standard `/var -> private/var` and `/tmp -> private/tmp` system links).
+pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing parent traversal in path: {}", path.display()),
+            ));
+        }
+        acc.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        match fs::symlink_metadata(&acc) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                #[cfg(target_os = "macos")]
+                if matches!(acc.to_str(), Some("/var") | Some("/tmp"))
+                    && fs::read_link(&acc)
+                        .ok()
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .is_some_and(|t| t == "private/var" || t == "private/tmp")
+                {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink path: {}", acc.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Opens an existing regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on Unix),
+/// returning `Ok(None)` when absent.
+pub fn open_regular_file_no_follow(
+    path: &Path,
+    label: &str,
+) -> io::Result<Option<(fs::File, fs::Metadata)>> {
+    reject_symlink_path(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(lmeta) if lmeta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("refusing symlink {label}"),
+            ));
+        }
+        Ok(lmeta) if !lmeta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{label} is not a regular file"),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} is not a regular file"),
+        ));
+    }
+    Ok(Some((file, meta)))
+}
+
+/// Opens a regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK` on Unix)
+/// and reads at most `max_bytes`, returning `Ok(None)` when absent.
+pub fn read_bounded_regular_file_if_present(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some((file, meta)) = open_regular_file_no_follow(path, label)? else {
+        return Ok(None);
+    };
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds {max_bytes}-byte safety limit cap ({} bytes)", meta.len()),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeded {max_bytes}-byte safety limit cap during read"),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Atomically creates a brand-new owner-only file (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600` on Unix).
+pub fn create_new_owner_only_file(path: &Path) -> io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 /// Removes `path` if it exists, treating `NotFound` as success.
@@ -230,8 +358,10 @@ pub fn with_file_lock<T, E: From<io::Error>>(path: &Path, f: impl FnOnce() -> Re
     let key = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf()).join(path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("cloak")));
     let m = Arc::clone(INPROC.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert_with(|| Arc::new(Mutex::new(()))));
     let _inproc_guard = m.lock().unwrap_or_else(|e| e.into_inner()); let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cloak");
-    let lock_path = parent.join(format!(".{name}.lock")); let start = std::time::Instant::now(); loop { let mut opts = OpenOptions::new(); opts.write(true).create_new(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); } match opts.open(&lock_path) {
+    let lock_path = parent.join(format!(".{name}.lock"));
+    let start = std::time::Instant::now();
+    loop {
+        match create_new_owner_only_file(&lock_path) {
             Ok(mut lf) => { let _ = write!(lf, "{}", std::process::id()); break; } Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 if fs::metadata(&lock_path).and_then(|md| md.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > std::time::Duration::from_secs(30))
                 { let _ = fs::remove_file(&lock_path); continue; }
@@ -244,6 +374,35 @@ fn parent_or_dot(path: &Path) -> &Path { path.parent().filter(|p| !p.as_os_str()
 pub fn make_owner_only_dir(dir: &Path) -> io::Result<()> { fs::create_dir_all(dir)?;
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?; }
     #[cfg(windows)] windows_impl::set_owner_only_dacl(dir, true)?; Ok(()) }
+
+fn boot_recovery_key(data_dir: &Path) -> PathBuf {
+    fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
+}
+
+/// Records `data_dir` as recovered for the current process boot.
+pub fn mark_boot_recovered(
+    recovered: &std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    data_dir: &Path,
+) {
+    let key = boot_recovery_key(data_dir);
+    let set = recovered.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+}
+
+/// Runs `recover` at most once per process boot per canonicalized `data_dir`.
+pub fn recover_once_per_boot<E>(
+    recovered: &std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    data_dir: &Path,
+    recover: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    let key = boot_recovery_key(data_dir);
+    let set = recovered.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if !set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        recover()?;
+        set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    }
+    Ok(())
+}
 #[cfg(windows)]
 pub(crate) fn set_hyperv_boot_directory_permissions(dir: &Path) -> io::Result<()> { windows_impl::set_private_dacl(dir, true, true) }
 /// Applies owner-only permissions to an existing file (`0o600` on Unix, owner-only DACL on Windows).
@@ -253,8 +412,7 @@ pub fn set_owner_only_file_permissions(path: &Path) -> io::Result<()> {
 /// Atomically writes `data` to `path` with owner-only permissions (`sync_all` + atomic replace).
 pub fn write_owner_only_atomically(path: &Path, data: &[u8]) -> io::Result<()> { let parent = parent_or_dot(path); make_owner_only_dir(parent)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cloak-data"); let tmp = parent.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
-    let res = (|| -> io::Result<()> { let mut opts = OpenOptions::new(); opts.write(true).create_new(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); } let mut f = opts.open(&tmp)?; f.write_all(data)?; f.sync_all()?; drop(f);
+    let res = (|| -> io::Result<()> { let mut f = create_new_owner_only_file(&tmp)?; f.write_all(data)?; f.sync_all()?; drop(f);
         set_owner_only_file_permissions(&tmp)?; atomic_replace(&tmp, path)?;
         #[cfg(windows)] let _ = set_owner_only_file_permissions(path); Ok(()) })(); if res.is_err() { let _ = fs::remove_file(&tmp); } res }
 /// Appends a single UTF-8/binary line plus trailing `\n` to an owner-only file.

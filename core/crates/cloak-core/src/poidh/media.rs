@@ -16,10 +16,8 @@ use serde_json::Value;
 use url::{Host, Url};
 
 use crate::poidh::{
-    PoidhError, PoidhRpcPolicy, evaluate_poidh_egress, is_private_or_loopback_host,
-    validate_proof_url,
+    PoidhError, PoidhRpcPolicy, is_private_or_loopback_host, validate_proof_url,
 };
-use crate::taskmarket_tempo::TorSocksResolver;
 use crate::work_http::{BoundedReadError, read_bounded_bytes};
 
 pub const MAX_CLAIM_METADATA_BYTES: usize = 128 * 1024;
@@ -273,17 +271,7 @@ pub async fn fetch_poidh_claim_media(
     raw_uri: &str,
     policy: &PoidhRpcPolicy,
 ) -> Result<PoidhClaimMedia, PoidhError> {
-    let decision = evaluate_poidh_egress(
-        policy.profile,
-        policy.offline,
-        policy.prefer_tor,
-        policy.tor_socks_proxy.as_deref(),
-    );
-    if !decision.allowed {
-        return Err(PoidhError::Blocked(decision.reason.unwrap_or_else(|| {
-            "Claim media loading is blocked by security policy.".into()
-        })));
-    }
+    let use_tor = policy.enforce_egress("Claim media loading is blocked by security policy.")?;
     let trimmed = raw_uri.trim();
     let normalized_source = if policy.allow_loopback_rpc_for_test {
         validate_fetch_target(trimmed, true)?.as_str().to_string()
@@ -291,7 +279,7 @@ pub async fn fetch_poidh_claim_media(
         validate_proof_url(trimmed)?.normalized_url
     };
 
-    let cache_key = (normalized_source.clone(), decision.use_tor);
+    let cache_key = (normalized_source.clone(), use_tor);
     if let Some(hit) = media_cache()
         .lock()
         .ok()
@@ -300,14 +288,11 @@ pub async fn fetch_poidh_claim_media(
         return Ok(hit);
     }
 
-    let resolver = TorSocksResolver::new(policy.tor_socks_proxy.clone());
-    let client = resolver.build_http_client(
-        decision.use_tor,
-        Duration::from_secs(15),
-        Some("Regents-Cloak-POIDH-Media/1"),
+    let client = policy.build_http_client(
+        use_tor,
+        15,
+        "Regents-Cloak-POIDH-Media/1",
         "Start Tor before loading claim images.",
-        PoidhError::Blocked,
-        PoidhError::RpcUnavailable,
     )?;
 
     let first_candidates = ipfs_gateway_candidates(&normalized_source)?;
@@ -315,7 +300,7 @@ pub async fn fetch_poidh_claim_media(
         &client,
         &first_candidates,
         MAX_CLAIM_IMAGE_BYTES,
-        decision.use_tor,
+        use_tor,
         policy.allow_loopback_rpc_for_test,
     )
     .await?;
@@ -355,7 +340,7 @@ pub async fn fetch_poidh_claim_media(
                 &client,
                 &img_candidates,
                 MAX_CLAIM_IMAGE_BYTES,
-                decision.use_tor,
+                use_tor,
                 policy.allow_loopback_rpc_for_test,
             )
             .await?;
@@ -391,7 +376,7 @@ pub async fn fetch_poidh_claim_media(
         image_base64: BASE64.encode(&image_bytes),
         metadata_name,
         metadata_description,
-        verified_via_tor: decision.use_tor,
+        verified_via_tor: use_tor,
     };
 
     if let Ok(mut guard) = media_cache().lock() {

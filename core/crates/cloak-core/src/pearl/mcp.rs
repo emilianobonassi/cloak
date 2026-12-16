@@ -41,16 +41,7 @@ pub struct PearlMcpDispatchContext<'a> {
 }
 
 fn tool_def(name: &str, desc: &str, required: &[&str], props: Value) -> Value {
-    json!({
-        "name": name,
-        "description": desc,
-        "inputSchema": {
-            "type": "object",
-            "properties": props,
-            "required": required,
-            "additionalProperties": false
-        }
-    })
+    crate::app_platform::mcp_tool_def(name, desc, props, required, true)
 }
 
 pub fn pearl_mcp_tool_definitions() -> Vec<Value> {

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tiny_keccak::{Hasher, Keccak};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -263,11 +262,7 @@ fn is_non_public_ip(ip: IpAddr) -> bool {
 }
 
 pub fn keccak256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut k = Keccak::v256();
-    let mut out = [0u8; 32];
-    k.update(data);
-    k.finalize(&mut out);
-    out
+    crate::credentials::keccak256(data)
 }
 
 pub fn abi_selector(signature: &str) -> [u8; 4] {
@@ -734,6 +729,86 @@ async fn send_raw_and_poll(
     Ok((tx_hash, TxPollOutcome::Pending))
 }
 
+struct RpcTxContext {
+    rpc_url: String,
+    client: reqwest::Client,
+    signer: EvmSecp256k1Signer,
+    nonce: u64,
+    gas_price: u128,
+    priority_fee: u128,
+    eth_wei: u128,
+    batch_items: Vec<Value>,
+}
+
+async fn prepare_arkhai_rpc_tx(
+    network: ArkhaiNetwork,
+    custom_rpc: Option<&str>,
+    private_key_hex: &mut Zeroizing<String>,
+    expected_address: &str,
+    allow_loopback_http: bool,
+    extra_calls: &[Value],
+    rpc_label: &str,
+) -> Result<RpcTxContext, ArkhaiError> {
+    let rpc_url = resolve_rpc_url(network, custom_rpc, allow_loopback_http)?;
+    let rpc_parsed = validate_https_endpoint(&rpc_url, allow_loopback_http)?;
+    let signer = EvmSecp256k1Signer::from_private_key_hex(std::mem::take(&mut **private_key_hex))
+        .map_err(|_| ArkhaiError::coded("invalid_input", "invalid secp256k1 wallet key"))?;
+    if !signer.payer_address().eq_ignore_ascii_case(expected_address.trim()) {
+        return Err(ArkhaiError::coded(
+            "wallet_mismatch",
+            "Wallet private key does not match the authorized signing address.",
+        ));
+    }
+    let client = build_pinned_https_client(&rpc_parsed, allow_loopback_http, 15).await?;
+    let mut batch = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}),
+        json!({"jsonrpc":"2.0","id":2,"method":"eth_getTransactionCount","params":[expected_address,"pending"]}),
+        json!({"jsonrpc":"2.0","id":3,"method":"eth_gasPrice","params":[]}),
+        json!({"jsonrpc":"2.0","id":4,"method":"eth_getBalance","params":[expected_address,"latest"]}),
+    ];
+    batch.extend_from_slice(extra_calls);
+    let val = post_rpc_json(&client, &rpc_url, &Value::Array(batch), rpc_label).await?;
+    let batch_items = val
+        .as_array()
+        .cloned()
+        .ok_or_else(|| ArkhaiError::coded("transport_error", "RPC did not return batch array"))?;
+    let observed_chain = parse_hex_u128(rpc_item_hex(&batch_items, 1, "eth_chainId")?, "eth_chainId")? as u64;
+    if observed_chain != network.chain_id() {
+        return Err(ArkhaiError::coded(
+            "chain_mismatch",
+            format!("RPC chain {observed_chain} != expected {}", network.chain_id()),
+        ));
+    }
+    let nonce = parse_hex_u128(rpc_item_hex(&batch_items, 2, "eth_getTransactionCount")?, "nonce")? as u64;
+    let gas_price = parse_hex_u128(rpc_item_hex(&batch_items, 3, "eth_gasPrice")?, "gasPrice")?
+        .saturating_mul(12)
+        .saturating_div(10)
+        .max(1_000_000);
+    let priority_fee = (gas_price / 10).max(100_000);
+    let eth_wei = parse_hex_u128(rpc_item_hex(&batch_items, 4, "eth_getBalance")?, "eth_getBalance")?;
+    Ok(RpcTxContext { rpc_url, client, signer, nonce, gas_price, priority_fee, eth_wei, batch_items })
+}
+
+fn check_eth_gas_balance(
+    network: ArkhaiNetwork,
+    eth_wei: u128,
+    min_needed_wei: u128,
+    purpose: &str,
+) -> Result<(), ArkhaiError> {
+    if eth_wei < min_needed_wei {
+        return Err(ArkhaiError::coded(
+            "insufficient_gas",
+            format!(
+                "Insufficient ETH gas on {}{purpose}: need ~{}, have {}.",
+                network.label(),
+                format_wei_eth(min_needed_wei),
+                format_wei_eth(eth_wei)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Signs and broadcasts bounded `USDC.approve` (only if needed) + `ERC20EscrowObligation.doObligation`
 /// over direct HTTPS (`PrivateCloud` only). Caller must verify Step A, Step B digest, and OS biometric auth first.
 #[allow(clippy::too_many_arguments)]
@@ -763,66 +838,37 @@ pub async fn broadcast_create_escrow(
     let escrow_contract = network.escrow_contract().ok_or_else(|| {
         ArkhaiError::coded(
             "unpinned_contract",
-            format!("{} has no deployed Alkahest escrow contract pinned yet. Choose Base Sepolia (Testnet) or Ethereum Mainnet.", network.label()),
+            format!(
+                "{} has no deployed Alkahest escrow contract pinned yet. Choose Base Sepolia (Testnet) or Ethereum Mainnet.",
+                network.label()
+            ),
         )
     })?;
     let arbiter_addr = network.arbiter_address(arbiter_kind).ok_or_else(|| {
         ArkhaiError::coded("unpinned_contract", "Arbiter contract is not pinned for this network")
     })?;
-    let rpc_url = resolve_rpc_url(network, custom_rpc, allow_loopback_http)?;
-    let rpc_parsed = validate_https_endpoint(&rpc_url, allow_loopback_http)?;
-    let signer = EvmSecp256k1Signer::from_private_key_hex(std::mem::take(&mut *private_key_hex))
-        .map_err(|_| ArkhaiError::coded("invalid_input", "invalid secp256k1 wallet key"))?;
-    if !signer.payer_address().eq_ignore_ascii_case(expected_address.trim()) {
-        return Err(ArkhaiError::coded(
-            "wallet_mismatch",
-            "Wallet private key does not match the authorized signing address.",
-        ));
-    }
-    let client = build_pinned_https_client(&rpc_parsed, allow_loopback_http, 15).await?;
     let usdc = network.usdc_address();
     let bal_hex = format!("0x{}", hex::encode(encode_erc20_balance_of(expected_address)?));
     let allow_hex = format!("0x{}", hex::encode(encode_erc20_allowance(expected_address, escrow_contract)?));
-    let batch = json!([
-        {"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},
-        {"jsonrpc":"2.0","id":2,"method":"eth_getTransactionCount","params":[expected_address,"pending"]},
-        {"jsonrpc":"2.0","id":3,"method":"eth_gasPrice","params":[]},
-        {"jsonrpc":"2.0","id":4,"method":"eth_getBalance","params":[expected_address,"latest"]},
-        {"jsonrpc":"2.0","id":5,"method":"eth_call","params":[{"to":usdc,"data":bal_hex},"latest"]},
-        {"jsonrpc":"2.0","id":6,"method":"eth_call","params":[{"to":usdc,"data":allow_hex},"latest"]}
-    ]);
-    let val = post_rpc_json(&client, &rpc_url, &batch, "Arkhai pre-flight RPC").await?;
-    let arr = val.as_array().ok_or_else(|| ArkhaiError::coded("transport_error", "RPC did not return batch array"))?;
-    let observed_chain = parse_hex_u128(rpc_item_hex(arr, 1, "eth_chainId")?, "eth_chainId")? as u64;
-    if observed_chain != network.chain_id() {
-        return Err(ArkhaiError::coded(
-            "chain_mismatch",
-            format!("RPC chain {observed_chain} != expected {}", network.chain_id()),
-        ));
-    }
-    let mut nonce = parse_hex_u128(rpc_item_hex(arr, 2, "eth_getTransactionCount")?, "nonce")? as u64;
-    let gas_price = parse_hex_u128(rpc_item_hex(arr, 3, "eth_gasPrice")?, "gasPrice")?
-        .saturating_mul(12)
-        .saturating_div(10)
-        .max(1_000_000);
-    let priority_fee = (gas_price / 10).max(100_000);
-    let eth_wei = parse_hex_u128(rpc_item_hex(arr, 4, "eth_getBalance")?, "eth_getBalance")?;
-    let usdc_bal = parse_hex_u128(rpc_item_hex(arr, 5, "USDC.balanceOf")?, "USDC.balanceOf")?;
-    let usdc_allow = parse_hex_u128(rpc_item_hex(arr, 6, "USDC.allowance")?, "USDC.allowance")?;
+    let mut tx = prepare_arkhai_rpc_tx(
+        network,
+        custom_rpc,
+        &mut private_key_hex,
+        expected_address,
+        allow_loopback_http,
+        &[
+            json!({"jsonrpc":"2.0","id":5,"method":"eth_call","params":[{"to":usdc,"data":bal_hex},"latest"]}),
+            json!({"jsonrpc":"2.0","id":6,"method":"eth_call","params":[{"to":usdc,"data":allow_hex},"latest"]}),
+        ],
+        "Arkhai pre-flight RPC",
+    )
+    .await?;
+    let usdc_bal = parse_hex_u128(rpc_item_hex(&tx.batch_items, 5, "USDC.balanceOf")?, "USDC.balanceOf")?;
+    let usdc_allow = parse_hex_u128(rpc_item_hex(&tx.batch_items, 6, "USDC.allowance")?, "USDC.allowance")?;
     let needs_approve = usdc_allow < u128::from(amount_micro_usd);
     let required_gas = u128::from(ESCROW_GAS_LIMIT + if needs_approve { APPROVE_GAS_LIMIT } else { 0 });
-    let min_needed_wei = gas_price.saturating_mul(required_gas).max(network.min_gas_wei());
-    if eth_wei < min_needed_wei {
-        return Err(ArkhaiError::coded(
-            "insufficient_gas",
-            format!(
-                "Insufficient ETH gas on {}: need ~{}, have {}.",
-                network.label(),
-                format_wei_eth(min_needed_wei),
-                format_wei_eth(eth_wei)
-            ),
-        ));
-    }
+    let min_needed_wei = tx.gas_price.saturating_mul(required_gas).max(network.min_gas_wei());
+    check_eth_gas_balance(network, tx.eth_wei, min_needed_wei, "")?;
     if usdc_bal < u128::from(amount_micro_usd) {
         return Err(ArkhaiError::coded(
             "insufficient_balance",
@@ -835,6 +881,20 @@ pub async fn broadcast_create_escrow(
         ));
     }
 
+    let make_outcome = |approve_tx_hash, escrow_tx_hash, escrow_uid, confirmed, status: &str| {
+        BroadcastEscrowOutcome {
+            network,
+            chain_id: network.chain_id(),
+            escrow_contract: escrow_contract.into(),
+            token_address: usdc.into(),
+            arbiter_address: arbiter_addr.into(),
+            approve_tx_hash,
+            escrow_tx_hash,
+            escrow_uid,
+            confirmed,
+            status: status.into(),
+        }
+    };
     let mut amount_be32 = [0u8; 32];
     amount_be32[24..].copy_from_slice(&amount_micro_usd.to_be_bytes());
     let poll_ms = if allow_loopback_http { 25 } else { 1500 };
@@ -843,69 +903,30 @@ pub async fn broadcast_create_escrow(
     if needs_approve {
         let approve_cd = encode_erc20_approve(escrow_contract, &amount_be32)?;
         let raw_approve = encode_signed_eip1559_tx(
-            &signer, network.chain_id(), nonce, priority_fee, gas_price, APPROVE_GAS_LIMIT, usdc, 0, &approve_cd,
+            &tx.signer, network.chain_id(), tx.nonce, tx.priority_fee, tx.gas_price, APPROVE_GAS_LIMIT, usdc, 0, &approve_cd,
         )
         .map_err(|e| ArkhaiError::coded("signing_error", e.to_string()))?;
-        let (txh, poll) = send_raw_and_poll(&client, &rpc_url, &raw_approve, "USDC approve", 8, poll_ms).await?;
+        let (txh, poll) = send_raw_and_poll(&tx.client, &tx.rpc_url, &raw_approve, "USDC approve", 8, poll_ms).await?;
         approve_tx_hash = Some(txh);
         match poll {
-            TxPollOutcome::Confirmed(_) => {
-                nonce = nonce.saturating_add(1);
-            }
-            TxPollOutcome::Pending => {
-                return Ok(BroadcastEscrowOutcome {
-                    network,
-                    chain_id: network.chain_id(),
-                    escrow_contract: escrow_contract.into(),
-                    token_address: usdc.into(),
-                    arbiter_address: arbiter_addr.into(),
-                    approve_tx_hash,
-                    escrow_tx_hash: None,
-                    escrow_uid: None,
-                    confirmed: false,
-                    status: "approvePending".into(),
-                });
-            }
-            TxPollOutcome::Reverted => {
-                return Ok(BroadcastEscrowOutcome {
-                    network,
-                    chain_id: network.chain_id(),
-                    escrow_contract: escrow_contract.into(),
-                    token_address: usdc.into(),
-                    arbiter_address: arbiter_addr.into(),
-                    approve_tx_hash,
-                    escrow_tx_hash: None,
-                    escrow_uid: None,
-                    confirmed: false,
-                    status: "approveReverted".into(),
-                });
-            }
+            TxPollOutcome::Confirmed(_) => tx.nonce = tx.nonce.saturating_add(1),
+            TxPollOutcome::Pending => return Ok(make_outcome(approve_tx_hash, None, None, false, "approvePending")),
+            TxPollOutcome::Reverted => return Ok(make_outcome(approve_tx_hash, None, None, false, "approveReverted")),
         }
     }
 
     let escrow_cd = encode_do_obligation(arbiter_addr, demand_bytes, usdc, &amount_be32, expiration_unix)?;
     let raw_escrow = encode_signed_eip1559_tx(
-        &signer, network.chain_id(), nonce, priority_fee, gas_price, ESCROW_GAS_LIMIT, escrow_contract, 0, &escrow_cd,
+        &tx.signer, network.chain_id(), tx.nonce, tx.priority_fee, tx.gas_price, ESCROW_GAS_LIMIT, escrow_contract, 0, &escrow_cd,
     )
     .map_err(|e| ArkhaiError::coded("signing_error", e.to_string()))?;
-    let (escrow_tx, poll) = send_raw_and_poll(&client, &rpc_url, &raw_escrow, "Alkahest doObligation", 8, poll_ms).await?;
+    let (escrow_tx, poll) = send_raw_and_poll(&tx.client, &tx.rpc_url, &raw_escrow, "Alkahest doObligation", 8, poll_ms).await?;
     let (escrow_uid, confirmed, status) = match poll {
         TxPollOutcome::Confirmed(r) => (extract_escrow_made_uid(&r, escrow_contract), true, "confirmed"),
         TxPollOutcome::Reverted => (None, false, "reverted"),
         TxPollOutcome::Pending => (None, false, "pendingReceipt"),
     };
-    Ok(BroadcastEscrowOutcome {
-        network,
-        chain_id: network.chain_id(),
-        escrow_contract: escrow_contract.into(),
-        token_address: usdc.into(),
-        arbiter_address: arbiter_addr.into(),
-        approve_tx_hash,
-        escrow_tx_hash: Some(escrow_tx),
-        escrow_uid,
-        confirmed,
-        status: status.into(),
-    })
+    Ok(make_outcome(approve_tx_hash, Some(escrow_tx), escrow_uid, confirmed, status))
 }
 
 /// Signs and broadcasts network-specific Alkahest reclaim (`reclaimExpired` on Ethereum Mainnet,
@@ -925,52 +946,25 @@ pub async fn broadcast_reclaim_escrow(
     let escrow_contract = network.escrow_contract().ok_or_else(|| {
         ArkhaiError::coded("unpinned_contract", "No live Alkahest escrow contract pinned for this network")
     })?;
-    let rpc_url = resolve_rpc_url(network, custom_rpc, allow_loopback_http)?;
-    let rpc_parsed = validate_https_endpoint(&rpc_url, allow_loopback_http)?;
-    let signer = EvmSecp256k1Signer::from_private_key_hex(std::mem::take(&mut *private_key_hex))
-        .map_err(|_| ArkhaiError::coded("invalid_input", "invalid secp256k1 wallet key"))?;
-    if !signer.payer_address().eq_ignore_ascii_case(expected_address.trim()) {
-        return Err(ArkhaiError::coded("wallet_mismatch", "Wallet private key does not match signing address"));
-    }
     let calldata = encode_reclaim(network, escrow_uid)?;
-    let client = build_pinned_https_client(&rpc_parsed, allow_loopback_http, 15).await?;
-    let batch = json!([
-        {"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},
-        {"jsonrpc":"2.0","id":2,"method":"eth_getTransactionCount","params":[expected_address,"pending"]},
-        {"jsonrpc":"2.0","id":3,"method":"eth_gasPrice","params":[]},
-        {"jsonrpc":"2.0","id":4,"method":"eth_getBalance","params":[expected_address,"latest"]}
-    ]);
-    let val = post_rpc_json(&client, &rpc_url, &batch, "Arkhai reclaim RPC").await?;
-    let arr = val.as_array().ok_or_else(|| ArkhaiError::coded("transport_error", "RPC did not return batch array"))?;
-    let observed_chain = parse_hex_u128(rpc_item_hex(arr, 1, "eth_chainId")?, "eth_chainId")? as u64;
-    if observed_chain != network.chain_id() {
-        return Err(ArkhaiError::coded("chain_mismatch", format!("RPC chain {observed_chain} != expected {}", network.chain_id())));
-    }
-    let nonce = parse_hex_u128(rpc_item_hex(arr, 2, "eth_getTransactionCount")?, "nonce")? as u64;
-    let gas_price = parse_hex_u128(rpc_item_hex(arr, 3, "eth_gasPrice")?, "gasPrice")?
-        .saturating_mul(12)
-        .saturating_div(10)
-        .max(1_000_000);
-    let priority_fee = (gas_price / 10).max(100_000);
-    let eth_wei = parse_hex_u128(rpc_item_hex(arr, 4, "eth_getBalance")?, "eth_getBalance")?;
-    let min_needed_wei = gas_price.saturating_mul(u128::from(RECLAIM_GAS_LIMIT)).max(network.min_gas_wei());
-    if eth_wei < min_needed_wei {
-        return Err(ArkhaiError::coded(
-            "insufficient_gas",
-            format!(
-                "Insufficient ETH gas on {} to reclaim: need ~{}, have {}.",
-                network.label(),
-                format_wei_eth(min_needed_wei),
-                format_wei_eth(eth_wei)
-            ),
-        ));
-    }
+    let tx = prepare_arkhai_rpc_tx(
+        network,
+        custom_rpc,
+        &mut private_key_hex,
+        expected_address,
+        allow_loopback_http,
+        &[],
+        "Arkhai reclaim RPC",
+    )
+    .await?;
+    let min_needed_wei = tx.gas_price.saturating_mul(u128::from(RECLAIM_GAS_LIMIT)).max(network.min_gas_wei());
+    check_eth_gas_balance(network, tx.eth_wei, min_needed_wei, " to reclaim")?;
     let raw = encode_signed_eip1559_tx(
-        &signer, network.chain_id(), nonce, priority_fee, gas_price, RECLAIM_GAS_LIMIT, escrow_contract, 0, &calldata,
+        &tx.signer, network.chain_id(), tx.nonce, tx.priority_fee, tx.gas_price, RECLAIM_GAS_LIMIT, escrow_contract, 0, &calldata,
     )
     .map_err(|e| ArkhaiError::coded("signing_error", e.to_string()))?;
     let poll_ms = if allow_loopback_http { 25 } else { 1500 };
-    let (tx_hash, poll) = send_raw_and_poll(&client, &rpc_url, &raw, "Alkahest reclaim", 8, poll_ms).await?;
+    let (tx_hash, poll) = send_raw_and_poll(&tx.client, &tx.rpc_url, &raw, "Alkahest reclaim", 8, poll_ms).await?;
     let (confirmed, status) = match poll {
         TxPollOutcome::Confirmed(_) => (true, "reclaimed"),
         TxPollOutcome::Reverted => (false, "reclaimReverted"),

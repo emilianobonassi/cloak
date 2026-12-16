@@ -87,125 +87,62 @@ pub fn dispatch_swarm_mcp_tool(
     args: &Value,
     ctx: &DomainMcpCallContext,
 ) -> Result<Value, (u16, &'static str, String)> {
+    fn to_json<T: Serialize>(v: T) -> Result<Value, (u16, &'static str, String)> {
+        serde_json::to_value(v).map_err(|e| (500, "serialize_error", e.to_string()))
+    }
+    let opt = |k: &str| args.get(k).and_then(Value::as_str);
+    let opt_trimmed = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty());
+    let req = |k: &str, msg: &str| opt_trimmed(k).ok_or_else(|| (400u16, "invalid_request", msg.to_string()));
+    let flag = |k: &str, default: bool| args.get(k).and_then(Value::as_bool).unwrap_or(default);
+
     validate_remote_domain_mcp_call(
-        name,
-        ctx.is_remote,
-        ctx.security_profile,
-        ctx.offline_session_enforced,
+        name, ctx.is_remote, ctx.security_profile, ctx.offline_session_enforced,
     )?;
 
     match name {
         "cloak_swarm_search" => {
-            let query = args
-                .get("query")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let category = args
-                .get("category")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let sort_by = args
-                .get("sortBy")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let max_size_bytes = args.get("maxSizeBytes").and_then(Value::as_u64);
-            let safe_only = args
-                .get("safeOnly")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let official_only = args
-                .get("officialOnly")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(15)
-                .clamp(1, 50) as u32;
             let q = OpenFaceBrowseQuery {
                 mirror_url: None,
-                query,
+                query: opt("query").unwrap_or("").to_string(),
                 repo_type: Some("all".into()),
-                category,
+                category: opt("category").map(str::to_owned),
                 health: None,
-                sort_by,
-                limit: Some(limit),
+                sort_by: opt("sortBy").map(str::to_owned),
+                limit: Some(args.get("limit").and_then(Value::as_u64).unwrap_or(15).clamp(1, 50) as u32),
                 offset: Some(0),
-                max_size_bytes,
-                safe_only,
-                official_only,
+                max_size_bytes: args.get("maxSizeBytes").and_then(Value::as_u64),
+                safe_only: flag("safeOnly", true),
+                official_only: flag("officialOnly", false),
             };
-            let res = search_local_snapshot(data_dir, &q)
-                .map_err(|e| (400, "swarm_search_error", e.to_string()))?;
-            serde_json::to_value(res).map_err(|e| (500, "serialize_error", e.to_string()))
+            let res = search_local_snapshot(data_dir, &q).map_err(|e| (400, "swarm_search_error", e.to_string()))?;
+            to_json(res)
         }
         "cloak_swarm_status" => {
-            let snap = global_share_runtime()
-                .snapshot(data_dir)
-                .map_err(|e| (500, "swarm_status_error", e))?;
-            serde_json::to_value(snap).map_err(|e| (500, "serialize_error", e.to_string()))
+            let snap = global_share_runtime().snapshot(data_dir).map_err(|e| (500, "swarm_status_error", e))?;
+            to_json(snap)
         }
         "cloak_swarm_inspect_sha256" => {
-            let sha = args
-                .get("sha256")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    (
-                        400,
-                        "invalid_request",
-                        "Missing required 'sha256' parameter.".into(),
-                    )
-                })?;
+            let sha = req("sha256", "Missing required 'sha256' parameter.")?;
             let hits = find_in_local_snapshot_by_sha256(data_dir, sha)
                 .map_err(|e| (400, "swarm_inspect_error", e.to_string()))?;
-            Ok(json!({
-                "sha256": sha.to_ascii_lowercase(),
-                "source": "local-verified-snapshot",
-                "hits": hits,
-            }))
+            Ok(json!({ "sha256": sha.to_ascii_lowercase(), "source": "local-verified-snapshot", "hits": hits }))
         }
         "cloak_swarm_propose_download" => {
-            let repo_id = args
-                .get("repoId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    (
-                        400,
-                        "invalid_request",
-                        "Missing required 'repoId' (org/name).".into(),
-                    )
-                })?;
+            let repo_id = req("repoId", "Missing required 'repoId' (org/name).")?;
             let mut parts = repo_id.split('/');
-            if !matches!((parts.next(), parts.next(), parts.next()), (Some(o), Some(r), None) if !o.is_empty() && !r.is_empty())
-                || repo_id.contains("..")
-                || !repo_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-            {
-                return Err((
-                    400,
-                    "invalid_request",
-                    format!("Invalid repository identifier '{repo_id}'."),
-                ));
+            let valid_repo = matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(o), Some(r), None) if !o.is_empty() && !r.is_empty()
+            ) && !repo_id.contains("..")
+                && repo_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
+            if !valid_repo {
+                return Err((400, "invalid_request", format!("Invalid repository identifier '{repo_id}'.")));
             }
-            let infohash_v2 = args
-                .get("infohashV2")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
+            let infohash_v2 = opt_trimmed("infohashV2").map(str::to_ascii_lowercase);
             if let Some(ref ih) = infohash_v2
                 && (ih.len() != 64 || !ih.bytes().all(|b| b.is_ascii_hexdigit()))
             {
-                return Err((
-                    400,
-                    "invalid_request",
-                    "infohashV2 must be a 64-character hex digest.".into(),
-                ));
+                return Err((400, "invalid_request", "infohashV2 must be a 64-character hex digest.".into()));
             }
             let include_patterns: Vec<String> = args
                 .get("includePatterns")
@@ -219,40 +156,29 @@ pub fn dispatch_swarm_mcp_tool(
                         .collect()
                 })
                 .unwrap_or_default();
-            let rationale = args
-                .get("rationale")
-                .and_then(Value::as_str)
+            let rationale: String = opt("rationale")
                 .unwrap_or("Proposed for owner review via OpenFace Swarm MCP.")
                 .trim()
                 .chars()
                 .take(400)
-                .collect::<String>();
+                .collect();
             let verdict = guard_untrusted_text(&rationale, DEFAULT_GUARD_MAX_BYTES, &[], &[]);
             if !verdict.allowed {
-                return Err((
-                    400,
-                    "disclosure_guard_blocked",
-                    verdict.findings.first().cloned().unwrap_or_else(|| {
-                        "Proposal rationale blocked by Cloak disclosure guard.".into()
-                    }),
-                ));
+                let msg = verdict.findings.first().cloned()
+                    .unwrap_or_else(|| "Proposal rationale blocked by Cloak disclosure guard.".into());
+                return Err((400, "disclosure_guard_blocked", msg));
             }
             let verified_in_local_snapshot = search_local_snapshot(
                 data_dir,
                 &OpenFaceBrowseQuery {
-                    query: repo_id.to_string(),
-                    repo_type: Some("all".into()),
-                    limit: Some(10),
-                    ..Default::default()
+                    query: repo_id.to_string(), repo_type: Some("all".into()), limit: Some(10), ..Default::default()
                 },
             )
             .ok()
             .is_some_and(|resp| {
                 resp.items.iter().any(|r| {
                     r.item.repo_id.eq_ignore_ascii_case(repo_id)
-                        && infohash_v2
-                            .as_deref()
-                            .is_none_or(|ih| r.item.infohash_v2.eq_ignore_ascii_case(ih))
+                        && infohash_v2.as_deref().is_none_or(|ih| r.item.infohash_v2.eq_ignore_ascii_case(ih))
                 })
             });
 
@@ -262,10 +188,7 @@ pub fn dispatch_swarm_mcp_tool(
                 infohash_v2,
                 include_patterns,
                 rationale,
-                proposed_by: ctx
-                    .caller_label
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
+                proposed_by: ctx.caller_label.clone().filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Connected Agent".into()),
                 status: "pending".into(),
                 created_at: Utc::now().to_rfc3339(),
@@ -292,25 +215,10 @@ pub fn dispatch_swarm_mcp_tool(
             }))
         }
         "cloak_swarm_export_hf_cache" => {
-            let install_id = args
-                .get("installId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    (
-                        400,
-                        "invalid_request",
-                        "Missing required 'installId'.".into(),
-                    )
-                })?;
-            let preserve_ref = args
-                .get("preserveExistingRef")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let res = export_install_to_hf_cache(data_dir, install_id, None, preserve_ref)
+            let install_id = req("installId", "Missing required 'installId'.")?;
+            let res = export_install_to_hf_cache(data_dir, install_id, None, flag("preserveExistingRef", false))
                 .map_err(|e| (400, "hf_cache_export_error", e.to_string()))?;
-            serde_json::to_value(res).map_err(|e| (500, "serialize_error", e.to_string()))
+            to_json(res)
         }
         "cloak_swarm_dedupe_scan" => {
             let requested: Vec<PathBuf> = args
@@ -332,53 +240,38 @@ pub fn dispatch_swarm_mcp_tool(
                 .and_then(|h| std::fs::canonicalize(h).ok())
                 .zip(std::fs::canonicalize(home).ok())
                 .is_some_and(|(a, b)| a == b);
-            let allowed_roots: Vec<PathBuf> =
-                discover_default_model_dirs_for_home(Some(home), include_env)
-                    .into_iter()
-                    .filter_map(|r| std::fs::canonicalize(PathBuf::from(r.path)).ok())
-                    .filter(|p| !is_protected_dedupe_path(p, protected_data_root.as_deref()))
-                    .collect();
+            let allowed_roots: Vec<PathBuf> = discover_default_model_dirs_for_home(Some(home), include_env)
+                .into_iter()
+                .filter_map(|r| std::fs::canonicalize(PathBuf::from(r.path)).ok())
+                .filter(|p| !is_protected_dedupe_path(p, protected_data_root.as_deref()))
+                .collect();
             let scan_dirs: Vec<PathBuf> = if requested.is_empty() {
                 if allowed_roots.is_empty() {
-                    return serde_json::to_value(crate::storage_interop::WeightDedupeReport {
+                    return to_json(crate::storage_interop::WeightDedupeReport {
                         dry_run: true,
-                        scanned_dirs: Vec::new(),
-                        files_scanned: 0,
-                        prehash_candidates: 0,
-                        files_hashed: 0,
-                        duplicate_groups: Vec::new(),
-                        duplicate_files: 0,
-                        reclaimable_bytes: 0,
-                        files_deduped: 0,
-                        reclaimed_bytes: 0,
-                        cow_unsupported_skipped: 0,
-                        note: "No discovered local AI model cache directories found on disk."
-                            .into(),
-                    })
-                    .map_err(|e| (500, "serialize_error", e.to_string()));
+                        scanned_dirs: Vec::new(), files_scanned: 0, prehash_candidates: 0, files_hashed: 0,
+                        duplicate_groups: Vec::new(), duplicate_files: 0, reclaimable_bytes: 0,
+                        files_deduped: 0, reclaimed_bytes: 0, cow_unsupported_skipped: 0,
+                        note: "No discovered local AI model cache directories found on disk.".into(),
+                    });
                 }
                 allowed_roots
             } else {
                 let mut validated = Vec::with_capacity(requested.len());
                 for raw in requested {
-                    let canon = std::fs::canonicalize(&raw).map_err(|_| {
-                        (
-                            403,
-                            "forbidden_dedupe_dir",
-                            "MCP dedupe scan only permits existing discovered AI model cache directories.".into(),
-                        )
-                    })?;
+                    let canon = std::fs::canonicalize(&raw).map_err(|_| (
+                        403, "forbidden_dedupe_dir",
+                        "MCP dedupe scan only permits existing discovered AI model cache directories.".into(),
+                    ))?;
                     if is_protected_dedupe_path(&canon, protected_data_root.as_deref())
                         || !allowed_roots.iter().any(|root| canon.starts_with(root))
                     {
                         return Err((
-                            403,
-                            "forbidden_dedupe_dir",
+                            403, "forbidden_dedupe_dir",
                             concat!(
                                 "MCP dedupe scan is restricted to discovered AI model cache directories; ",
                                 "Cloak data and sensitive host paths are blocked."
-                            )
-                            .into(),
+                            ).into(),
                         ));
                     }
                     validated.push(canon);
@@ -388,12 +281,8 @@ pub fn dispatch_swarm_mcp_tool(
             // Always dry-run from MCP so an agent can never modify user files without explicit click.
             let report = scan_and_dedupe_local_weights(data_dir, &scan_dirs, false)
                 .map_err(|e| (400, "swarm_dedupe_error", e.to_string()))?;
-            serde_json::to_value(report).map_err(|e| (500, "serialize_error", e.to_string()))
+            to_json(report)
         }
-        _ => Err((
-            404,
-            "unknown_tool",
-            format!("Unknown Swarm MCP tool '{name}'."),
-        )),
+        _ => Err((404, "unknown_tool", format!("Unknown Swarm MCP tool '{name}'."))),
     }
 }

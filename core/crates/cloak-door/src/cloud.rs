@@ -802,14 +802,41 @@ fn map_venice_http_error(status: u16) -> DoorFailure { let (http, code, msg) = m
         429 => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", VeniceStopKind::RateLimit.words(false)),
         _ => (StatusCode::BAD_GATEWAY, "venice_upstream_error", "Venice couldn't answer right now. Try again in a moment."), };
     DoorFailure::new(http, code, msg).with_detail(format!("Venice answered status {status}")) }
-#[derive(Debug, Clone, PartialEq, Eq)] pub struct CloudRouteSettings { pub near_tor: bool, pub near_require_signature: bool, pub proof_age_secs: u64,
-    pub near_require_pq: bool, pub token_tor: bool, pub venice_all_tiers: bool, pub venice_pays: VenicePays, pub surplus_require_zdr: bool,
-    pub surplus_privacy_level: SurplusPrivacyLevel, pub surplus_route_objective: SurplusRouteObjective, pub surplus_min_discount_pct: Option<u8>,
-    pub surplus_provider_pin: Option<String>, pub surplus_max_turn_micro_usd: u64, pub surplus_prefer_permit2_upto: bool, pub prime_tor: bool, pub prime_team_id: Option<String>,
-    pub prime_show_gateway_models: bool, pub openrouter_require_zdr: bool, pub openrouter_allowed_hosts: Vec<String>, pub openrouter_attribution: bool, pub malibu_attribution: bool, pub engy_require_zdr: bool,
-    pub engy_allowed_regions: Vec<String>, pub engy_request_toploc: bool, pub chutes_e2ee_enabled: bool, pub orbio_tor: bool, pub pearl_residency: cloak_core::PearlResidency,
-    pub pearl_custom_base_url: Option<String>, pub pearl_tor: bool, pub spend_policy: SpendPolicy,
-    pub security_profile: cloak_core::SecurityProfile, }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CloudRouteSettings {
+    pub near_tor: bool,
+    pub near_require_signature: bool,
+    pub proof_age_secs: u64,
+    pub near_require_pq: bool,
+    pub token_tor: bool,
+    pub venice_all_tiers: bool,
+    pub venice_pays: VenicePays,
+    pub surplus_require_zdr: bool,
+    pub surplus_privacy_level: SurplusPrivacyLevel,
+    pub surplus_route_objective: SurplusRouteObjective,
+    pub surplus_min_discount_pct: Option<u8>,
+    pub surplus_provider_pin: Option<String>,
+    pub surplus_max_turn_micro_usd: u64,
+    pub surplus_prefer_permit2_upto: bool,
+    pub prime_tor: bool,
+    pub prime_team_id: Option<String>,
+    pub prime_show_gateway_models: bool,
+    pub openrouter_require_zdr: bool,
+    pub openrouter_allowed_hosts: Vec<String>,
+    pub openrouter_attribution: bool,
+    pub malibu_attribution: bool,
+    pub engy_require_zdr: bool,
+    pub engy_allowed_regions: Vec<String>,
+    pub engy_request_toploc: bool,
+    pub chutes_e2ee_enabled: bool,
+    pub orbio_tor: bool,
+    pub pearl_residency: cloak_core::PearlResidency,
+    pub pearl_custom_base_url: Option<String>,
+    pub pearl_tor: bool,
+    pub spend_policy: SpendPolicy,
+    pub security_profile: cloak_core::SecurityProfile,
+}
 impl Default for CloudRouteSettings {
     fn default() -> Self { Self { near_tor: false, near_require_signature: false, proof_age_secs: 600, near_require_pq: false,
             token_tor: true, venice_all_tiers: false, venice_pays: VenicePays::default(), surplus_require_zdr: true, surplus_privacy_level: SurplusPrivacyLevel::ZeroRetention,
@@ -896,7 +923,7 @@ impl CompositeUpstreamAdapter {
     fn opengradient_service(&self) -> Arc<cloak_core::OpenGradientService> {
         crate::providers::shared_opengradient_service(self.data_dir.clone().unwrap_or_else(cloak_core::default_data_dir), self.tor_socks_proxy())
     }
-    fn is_compat_route(route: DoorRoute) -> bool {
+    pub(crate) fn is_compat_route(route: DoorRoute) -> bool {
         matches!(
             route,
             DoorRoute::PrimeInference
@@ -949,17 +976,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     Ok(client.fetch_catalog(api_key.as_deref()).await?.0) } DoorRoute::Zkapi => { let zk = self.zkapi_client.lock().ok().and_then(|g| g.clone()); match zk {
                         Some(zk) => zk.list_models().await, None => Err(DoorFailure::new(StatusCode::SERVICE_UNAVAILABLE, "zkapi_requires_sealed_vm", SEALED_VM_WORDS)), } }
                 DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => { Ok(crate::providers::opengradient_models_openai_json()) }
-                route
-                @ (DoorRoute::PrimeInference
-                | DoorRoute::OpenRouter
-                | DoorRoute::Engy
-                | DoorRoute::DeepInfra
-                | DoorRoute::AkashMl
-                | DoorRoute::Malibu
-                | DoorRoute::Antseed
-                | DoorRoute::Chutes
-                | DoorRoute::OrbioGateway
-                | DoorRoute::Pearl) => {
+                route if Self::is_compat_route(route) => {
                     let s = self.current_settings();
                     let key = self.resolve_compat_key(route, &s, route == DoorRoute::Pearl).await?;
                     let transport = self.compat_transport(route, &s, &fresh_64_hex_identity()).await?;
@@ -970,7 +987,13 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     let models = self.orbio_service().list_private_models(cloak_core::SecurityProfile::PrivateCloud, s.orbio_tor).await.map_err(Self::map_orbio_err)?;
                     let data: Vec<Value> = models.into_iter().map(|m| json!({ "id": cloak_core::orbio::qualified_incognito_model_id(m.provider, &m.id), "object": "model",
                         "owned_by": format!("orbio-incognito:{}", m.provider.as_str()), })).collect();
-                    serde_json::to_vec(&json!({ "object": "list", "data": data })).map_err(|_| DoorFailure::invalid_upstream()) } } }) }
+                    serde_json::to_vec(&json!({ "object": "list", "data": data }))
+                        .map_err(|_| DoorFailure::invalid_upstream())
+                }
+                _ => Err(DoorFailure::invalid_upstream()),
+            }
+        })
+    }
     fn complete<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { Box::pin(async move { match route {
                 DoorRoute::Local => self.local.complete(route, openai_body, identity).await, DoorRoute::Near => { let s = self.current_settings();
                     let via = self.proof_route(route, s.near_tor)?; let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
@@ -1031,17 +1054,7 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     }.map_err(crate::providers::map_opengradient_error)?;
                     serde_json::to_vec(&res.body).map_err(|_| DoorFailure::invalid_upstream())
                 }
-                route
-                @ (DoorRoute::PrimeInference
-                | DoorRoute::OpenRouter
-                | DoorRoute::Engy
-                | DoorRoute::DeepInfra
-                | DoorRoute::AkashMl
-                | DoorRoute::Malibu
-                | DoorRoute::Antseed
-                | DoorRoute::Chutes
-                | DoorRoute::OrbioGateway
-                | DoorRoute::Pearl) => {
+                route if Self::is_compat_route(route) => {
                     let s = self.current_settings();
                     let key = self.resolve_compat_key(route, &s, route != DoorRoute::Antseed).await?.unwrap_or_default();
                     let transport = self.compat_transport(route, &s, identity).await?;
@@ -1061,7 +1074,12 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                             "message": { "role": "assistant", "content": res.text }, "finish_reason": "stop" }], "usage": { "prompt_tokens": res.receipt.prompt_tokens.unwrap_or(0),
                             "completion_tokens": res.receipt.completion_tokens.unwrap_or(0),
                             "total_tokens": res.receipt.prompt_tokens.unwrap_or(0) + res.receipt.completion_tokens.unwrap_or(0), }, "x_cloak_orbio_receipt": res.receipt, });
-                    serde_json::to_vec(&body).map_err(|_| DoorFailure::invalid_upstream()) } } }) }
+                    serde_json::to_vec(&body).map_err(|_| DoorFailure::invalid_upstream())
+                }
+                _ => Err(DoorFailure::invalid_upstream()),
+            }
+        })
+    }
     fn complete_stream<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str, redaction_map: Option<cloak_core::RedactionMap>) -> BoxFuture<'a, Result<tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>, DoorFailure>> {
         Box::pin(async move {
             if route == DoorRoute::Local { return self.local.complete_stream(route, openai_body, identity, redaction_map).await; }

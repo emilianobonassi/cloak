@@ -9,7 +9,6 @@
 
 use std::{
     fmt,
-    fs::OpenOptions,
     io::Write as _,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, atomic::{AtomicU64, Ordering}},
@@ -473,14 +472,7 @@ fn create_unique_owner_only_temp(
     for _ in 0..16 {
         let suffix = random_hex_16()?;
         let tmp_path = dest_dir.join(format!(".{filename}.{suffix}.tmp"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        match opts.open(&tmp_path) {
+        match crate::storage::create_new_owner_only_file(&tmp_path) {
             Ok(file) => return Ok((TempFileGuard::new(tmp_path), file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
@@ -695,13 +687,16 @@ fn validate_same_origin(candidate: &Url, base: &Url) -> Result<(), RegentsAccoun
 }
 
 async fn read_bounded_json<T: DeserializeOwned>(mut resp: reqwest::Response) -> Result<T, RegentsAccountError> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| RegentsAccountError::Protocol(e.to_string()))? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_REGENTS_HTTP_BODY_BYTES {
-            return Err(RegentsAccountError::Protocol("Regents response exceeded 2 MiB size limit.".into()));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::work_http::read_bounded_bytes(&mut resp, MAX_REGENTS_HTTP_BODY_BYTES)
+        .await
+        .map_err(|e| match e {
+            crate::work_http::BoundedReadError::Oversized => {
+                RegentsAccountError::Protocol("Regents response exceeded 2 MiB size limit.".into())
+            }
+            crate::work_http::BoundedReadError::Transport => {
+                RegentsAccountError::Protocol("Regents response stream interrupted.".into())
+            }
+        })?;
     serde_json::from_slice(&bytes).map_err(|e| RegentsAccountError::Protocol(e.to_string()))
 }
 

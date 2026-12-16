@@ -194,8 +194,9 @@ pub fn permit2_signing_digest(t: &SurplusPermit2Transfer) -> Result<[u8; 32], Su
 fn sign_for_from(wallet_key: &WalletSigningKey, expected_from: &str, label: &str, digest: [u8; 32]) -> Result<String, SurplusError> {
     let sk = parse_wallet_signing_key(wallet_key)?; if !expected_from.eq_ignore_ascii_case(&derive_eip55_address(&sk)) {
         return Err(SurplusError::SigningFailed(format!("{label} transfer.from does not match local signing wallet"))); }
-    let (sig, recid) = sk.sign_prehash_recoverable(&digest).map_err(|e| SurplusError::SigningFailed(format!("secp256k1 sign failed: {e}")))?; let mut bytes = [0u8; 65];
-    bytes[..64].copy_from_slice(&sig.to_bytes()); bytes[64] = 27 + recid.to_byte(); Ok(format!("0x{}", hex::encode(bytes))) }
+    let bytes = crate::credentials::sign_secp256k1_digest_65(&sk, &digest)
+        .map_err(|e| SurplusError::SigningFailed(format!("secp256k1 sign failed: {e}")))?;
+    Ok(format!("0x{}", hex::encode(bytes))) }
 pub fn sign_eip3009_exact(wallet_key: &WalletSigningKey, transfer: &SurplusEip3009Transfer, token_name: &str, token_version: &str) -> Result<String, SurplusError> {
     sign_for_from(wallet_key, &transfer.from, "EIP-3009", eip3009_signing_digest(transfer, token_name, token_version)?) }
 pub fn sign_permit2_upto(wallet_key: &WalletSigningKey, transfer: &SurplusPermit2Transfer) -> Result<String, SurplusError> {

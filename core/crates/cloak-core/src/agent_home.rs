@@ -10,8 +10,8 @@
 //!   SHA-256 + `PrivacyShield` re-verification.
 
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
@@ -1369,14 +1369,17 @@ impl ProjectContextPackStore {
         }
     }
 
+    fn find_proposal(&self, proposal_id: Uuid) -> Result<Proposal, AgentHomeError> {
+        self.list_proposals()?
+            .into_iter()
+            .find(|p| p.proposal_id == proposal_id)
+            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))
+    }
+
     /// Read-only verified inspection of a staged handoff draft bound to `proposal_id`.
     /// Fails closed on symlink, missing draft, hash tamper, or secret injection.
     pub fn inspect_staged_handoff(&self, proposal_id: Uuid) -> Result<StagedHandoffPreview, AgentHomeError> {
-        let proposal = self
-            .list_proposals()?
-            .into_iter()
-            .find(|p| p.proposal_id == proposal_id)
-            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        let proposal = self.find_proposal(proposal_id)?;
         let draft_path = self.staged_draft_path(proposal_id);
         check_no_symlinks(&draft_path)?;
         let bytes = read_file_no_follow(&draft_path, MAX_HANDOFF_BYTES.saturating_mul(2))?;
@@ -1418,11 +1421,7 @@ impl ProjectContextPackStore {
         live_policy: &PolicySnapshot,
         now: DateTime<Utc>,
     ) -> Result<HandoffCommitOutcome, AgentHomeError> {
-        let pre_proposal = self
-            .list_proposals()?
-            .into_iter()
-            .find(|p| p.proposal_id == proposal_id)
-            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        let pre_proposal = self.find_proposal(proposal_id)?;
         ensure(pre_proposal.status == ProposalStatus::Pending, || {
             AgentHomeError::integrity(
                 "proposal_not_pending",
@@ -1482,11 +1481,7 @@ impl ProjectContextPackStore {
         live_policy: &PolicySnapshot,
         now: DateTime<Utc>,
     ) -> Result<Proposal, AgentHomeError> {
-        let existing = self
-            .list_proposals()?
-            .into_iter()
-            .find(|p| p.proposal_id == proposal_id)
-            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        let existing = self.find_proposal(proposal_id)?;
         ensure(existing.status == ProposalStatus::Pending, || {
             AgentHomeError::denied("proposal_not_pending", format!("Legacy proposal is {:?}, not pending.", existing.status))
         })?;
@@ -1615,11 +1610,7 @@ impl ProjectContextPackStore {
                 )
             },
         )?;
-        let proposal = self
-            .list_proposals()?
-            .into_iter()
-            .find(|p| p.proposal_id == proposal_id)
-            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        let proposal = self.find_proposal(proposal_id)?;
         ensure(proposal.status == ProposalStatus::Approved, || {
             AgentHomeError::integrity(
                 "proposal_not_approved",
@@ -1687,54 +1678,52 @@ impl ProjectContextPackStore {
         make_owner_only_dir(&target_dir)?;
         check_no_symlinks(&target_dir)?;
 
+        let save_cp = |journal: &mut JobJournal,
+                       job: DurableJob,
+                       cp: &HandoffCommitCheckpoint|
+         -> Result<DurableJob, AgentHomeError> {
+            let mut next = job;
+            next.checkpoint_json =
+                Some(serde_json::to_value(cp).map_err(|e| AgentHomeError::Storage(e.to_string()))?);
+            next.updated_at = now;
+            journal.upsert(next)
+        };
+
         // Step 1: Allocate or verify planned filename durably BEFORE creating the artifact file.
-        let file_name = if let Some(planned) = checkpoint.planned_file_name.clone() {
+        let planned = if let Some(planned) = checkpoint.planned_file_name.clone() {
             ensure_single_normal_filename(&planned)?;
-            let candidate = target_dir.join(&planned);
-            if candidate.exists() {
-                check_no_symlinks(&candidate)?;
-                let existing_bytes = read_file_no_follow(&candidate, MAX_HANDOFF_BYTES)?;
-                if sha256_hex(&existing_bytes) == checkpoint.content_sha256 {
-                    planned
-                } else {
-                    let fresh = write_unique_owner_only_handoff(&target_dir, &checkpoint.slug, clean_content.as_bytes())?;
-                    checkpoint.planned_file_name = Some(fresh.clone());
-                    fresh
-                }
-            } else {
-                write_exact_owner_only_handoff(&candidate, clean_content.as_bytes())?;
-                planned
-            }
+            planned
         } else {
             let planned = allocate_unique_handoff_filename(&target_dir, &checkpoint.slug)?;
             checkpoint.planned_file_name = Some(planned.clone());
             job.state = JobState::Running;
-            job.checkpoint_json = Some(serde_json::to_value(&checkpoint).map_err(|e| AgentHomeError::Storage(e.to_string()))?);
-            job.updated_at = now;
-            job = journal.upsert(job)?;
-            let candidate = target_dir.join(&planned);
-            if candidate.exists() {
-                check_no_symlinks(&candidate)?;
-                let existing_bytes = read_file_no_follow(&candidate, MAX_HANDOFF_BYTES)?;
-                if sha256_hex(&existing_bytes) == checkpoint.content_sha256 {
-                    planned
-                } else {
-                    let fresh = write_unique_owner_only_handoff(&target_dir, &checkpoint.slug, clean_content.as_bytes())?;
-                    checkpoint.planned_file_name = Some(fresh.clone());
-                    fresh
-                }
-            } else {
-                write_exact_owner_only_handoff(&candidate, clean_content.as_bytes())?;
+            job = save_cp(journal, job, &checkpoint)?;
+            planned
+        };
+        let candidate = target_dir.join(&planned);
+        let file_name = if candidate.exists() {
+            check_no_symlinks(&candidate)?;
+            let existing_bytes = read_file_no_follow(&candidate, MAX_HANDOFF_BYTES)?;
+            if sha256_hex(&existing_bytes) == checkpoint.content_sha256 {
                 planned
+            } else {
+                let fresh = write_unique_owner_only_handoff(
+                    &target_dir,
+                    &checkpoint.slug,
+                    clean_content.as_bytes(),
+                )?;
+                checkpoint.planned_file_name = Some(fresh.clone());
+                fresh
             }
+        } else {
+            write_exact_owner_only_handoff(&candidate, clean_content.as_bytes())?;
+            planned
         };
         if !checkpoint.artifact_written {
             checkpoint.artifact_written = true;
             job.state = JobState::PartialCompleted;
             job.output_resource_ids = vec![format!("handoff:{}", checkpoint.artifact_id)];
-            job.checkpoint_json = Some(serde_json::to_value(&checkpoint).map_err(|e| AgentHomeError::Storage(e.to_string()))?);
-            job.updated_at = now;
-            job = journal.upsert(job)?;
+            job = save_cp(journal, job, &checkpoint)?;
         }
 
         let artifact = HandoffArtifactRecord {
@@ -1778,9 +1767,7 @@ impl ProjectContextPackStore {
         };
         if !checkpoint.receipt_sealed {
             checkpoint.receipt_sealed = true;
-            job.checkpoint_json = Some(serde_json::to_value(&checkpoint).map_err(|e| AgentHomeError::Storage(e.to_string()))?);
-            job.updated_at = now;
-            job = journal.upsert(job)?;
+            job = save_cp(journal, job, &checkpoint)?;
         }
 
         // Step 3: Idempotently update ProjectContextPack metadata (zero duplicate artifacts).
@@ -1803,9 +1790,7 @@ impl ProjectContextPackStore {
         checkpoint.pack_updated = true;
         job.state = JobState::Completed;
         job.output_resource_ids = vec![format!("handoff:{}", checkpoint.artifact_id)];
-        job.checkpoint_json = Some(serde_json::to_value(&checkpoint).map_err(|e| AgentHomeError::Storage(e.to_string()))?);
-        job.updated_at = now;
-        job = journal.upsert(job)?;
+        job = save_cp(journal, job, &checkpoint)?;
 
         let _ = fs::remove_file(self.staged_draft_path(checkpoint.proposal_id));
         Ok(HandoffCommitOutcome { pack: updated_pack, artifact, job, receipt })
@@ -1838,11 +1823,7 @@ impl ProjectContextPackStore {
 
         // Check Pending status BEFORE writing any durable intent to JobJournal so non-pending calls
         // never create duplicate or orphaned jobs.
-        let pre_proposal = self
-            .list_proposals()?
-            .into_iter()
-            .find(|p| p.proposal_id == proposal_id)
-            .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
+        let pre_proposal = self.find_proposal(proposal_id)?;
         ensure(pre_proposal.status == ProposalStatus::Pending, || {
             AgentHomeError::integrity("proposal_not_pending", format!("Proposal is {:?}, not pending.", pre_proposal.status))
         })?;
@@ -2148,15 +2129,8 @@ fn allocate_unique_handoff_filename(dir: &Path, base_slug: &str) -> Result<Strin
     Err(AgentHomeError::Storage("Could not allocate unique non-overwriting handoff filename.".into()))
 }
 
-fn write_exact_owner_only_handoff(candidate: &Path, bytes: &[u8]) -> Result<(), AgentHomeError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(candidate)?;
+fn write_exact_owner_only_handoff(candidate: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = crate::storage::create_new_owner_only_file(candidate)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -2171,20 +2145,9 @@ fn write_unique_owner_only_handoff(dir: &Path, base_slug: &str, bytes: &[u8]) ->
         if fs::symlink_metadata(&candidate).is_ok() {
             continue;
         }
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        match opts.open(&candidate) {
-            Ok(mut file) => {
-                file.write_all(bytes)?;
-                file.sync_all()?;
-                return Ok(name);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+        match write_exact_owner_only_handoff(&candidate, bytes) {
+            Ok(()) => return Ok(name),
+            Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
     }
@@ -2192,19 +2155,26 @@ fn write_unique_owner_only_handoff(dir: &Path, base_slug: &str, bytes: &[u8]) ->
 }
 
 fn read_file_no_follow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, AgentHomeError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).map_err(|e| AgentHomeError::integrity("handoff_unreadable_or_symlink", format!("Could not safely open handoff '{}': {e}", path.display())))?;
-    ensure(file.metadata()?.is_file(), || AgentHomeError::integrity("handoff_not_regular_file", format!("Refused non-regular handoff file '{}'.", path.display())))?;
-    let mut buf = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf)?;
-    ensure(buf.len() <= max_bytes, || AgentHomeError::integrity("handoff_too_large", "Handoff artifact exceeds maximum size limit."))?;
-    Ok(buf)
+    crate::storage::read_bounded_regular_file_if_present(path, max_bytes as u64, "handoff")
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => {
+                AgentHomeError::integrity("handoff_too_large", "Handoff artifact exceeds maximum size limit.")
+            }
+            std::io::ErrorKind::InvalidInput => AgentHomeError::integrity(
+                "handoff_not_regular_file",
+                format!("Refused non-regular handoff file '{}'.", path.display()),
+            ),
+            _ => AgentHomeError::integrity(
+                "handoff_unreadable_or_symlink",
+                format!("Could not safely open handoff '{}': {e}", path.display()),
+            ),
+        })?
+        .ok_or_else(|| {
+            AgentHomeError::integrity(
+                "handoff_unreadable_or_symlink",
+                format!("Could not safely open handoff '{}': file not found", path.display()),
+            )
+        })
 }
 
 #[cfg(test)]

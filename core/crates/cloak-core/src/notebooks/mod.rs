@@ -33,7 +33,7 @@ pub use templates::{
     NotebookTemplateInfo, NotebookTemplateKind, build_template_cells, notebook_template_catalog,
 };
 
-use crate::app_platform::{OwnerOnlyJournal, read_bounded_json, reject_symlink_path};
+use crate::app_platform::OwnerOnlyJournal;
 use crate::science::{
     ScienceError, build_string_props, extend_unique_terms, mcp_req_str, mcp_tool_def,
     reject_any_symlink_in_path, sanitize_mcp_json,
@@ -875,6 +875,32 @@ impl NotebookDocument {
         storage::write_owner_only_atomically(&self.source_path, rendered.as_bytes())
             .map_err(|e| ScienceError::JournalPersistence(e.to_string()))
     }
+    fn end_active_run(&mut self, exit_status: &str, now: DateTime<Utc>) -> bool {
+        let Some(run_id) = self.active_run_id.take() else {
+            return false;
+        };
+        if let Some(rec) = self.execution_history.iter_mut().find(|r| r.record_id == run_id) {
+            rec.ended_at = Some(now);
+            rec.exit_status = exit_status.into();
+        }
+        true
+    }
+
+    fn start_run_record(&mut self, now: DateTime<Utc>) -> NotebookExecutionRecord {
+        let rec_id = format!("run-{}", Uuid::new_v4().simple());
+        let rec = NotebookExecutionRecord {
+            record_id: rec_id.clone(),
+            source_sha256: self.source_sha256.clone(),
+            runtime_mode: format!("{:?}", self.runtime_kind),
+            started_at: now,
+            ended_at: None,
+            exit_status: "running".into(),
+        };
+        self.active_run_id = Some(rec_id);
+        self.dirty_transient_outputs_lost = false;
+        self.execution_history.insert(0, rec.clone());
+        rec
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -928,35 +954,17 @@ impl NotebookService {
         let now = Utc::now();
         let mut changed = false;
         for doc in docs.iter_mut() {
-            if let Some(run_id) = doc.active_run_id.take() {
+            if doc.end_active_run("interrupted_recovered", now) {
                 doc.dirty_transient_outputs_lost = true;
-                if let Some(rec) = doc
-                    .execution_history
-                    .iter_mut()
-                    .find(|r| r.record_id == run_id)
-                {
-                    rec.ended_at = Some(now);
-                    rec.exit_status = "interrupted_recovered".into();
-                }
                 changed = true;
             }
         }
         changed
     }
 
-    fn boot_key(data_dir: &Path) -> PathBuf {
-        fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf())
-    }
-
     /// Runs file-locked crash recovery at most once per process boot per `data_dir`.
     pub fn recover_once_per_boot(data_dir: &Path) -> Result<(), ScienceError> {
-        let key = Self::boot_key(data_dir);
-        let set = NOTEBOOK_BOOT_RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
-        let already = set.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
-        if !already {
-            let _ = Self::open(data_dir)?;
-        }
-        Ok(())
+        storage::recover_once_per_boot(&NOTEBOOK_BOOT_RECOVERED, data_dir, || Self::open(data_dir).map(|_| ()))
     }
 
     /// Explicit restart/boot open: atomically recovers interrupted runs under file lock.
@@ -964,13 +972,8 @@ impl NotebookService {
         let (docs, _) = Self::index_journal(data_dir)
             .read_or_reconcile(|docs| Self::recover_interrupted_docs(docs))
             .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        let key = Self::boot_key(data_dir);
-        let set = NOTEBOOK_BOOT_RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
-        set.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
-        Ok(Self {
-            data_dir: data_dir.to_path_buf(),
-            docs,
-        })
+        storage::mark_boot_recovered(&NOTEBOOK_BOOT_RECOVERED, data_dir);
+        Ok(Self { data_dir: data_dir.to_path_buf(), docs })
     }
 
     /// Pure read-only live open: never corrupts active runs on snapshot/list/get calls.
@@ -978,10 +981,7 @@ impl NotebookService {
         let docs = Self::index_journal(data_dir)
             .load_read_only()
             .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        Ok(Self {
-            data_dir: data_dir.to_path_buf(),
-            docs,
-        })
+        Ok(Self { data_dir: data_dir.to_path_buf(), docs })
     }
 
     /// Atomically reloads `notebooks/index.json` under file lock, executes `f`, persists `0600`,
@@ -990,41 +990,11 @@ impl NotebookService {
         &mut self,
         f: impl FnOnce(&mut Vec<NotebookDocument>) -> Result<R, ScienceError>,
     ) -> Result<R, ScienceError> {
-        let path = Self::index_path(&self.data_dir);
-        reject_symlink_path(&path).map_err(|e| ScienceError::UnsafePath(e.to_string()))?;
-        if let Some(parent) = path.parent() {
-            storage::make_owner_only_dir(parent)
-                .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        }
-        let mut inner_err: Option<ScienceError> = None;
-        let lock_res =
-            storage::with_file_lock::<Option<(Vec<NotebookDocument>, R)>, std::io::Error>(
-                &path,
-                || {
-                    let mut cur: Vec<NotebookDocument> =
-                        read_bounded_json(&path, crate::app_platform::DEFAULT_JOURNAL_MAX_BYTES)?
-                            .unwrap_or_default();
-                    match f(&mut cur) {
-                        Ok(out) => {
-                            let bytes =
-                                serde_json::to_vec_pretty(&cur).map_err(std::io::Error::other)?;
-                            storage::write_owner_only_atomically(&path, &bytes)?;
-                            Ok(Some((cur, out)))
-                        }
-                        Err(e) => {
-                            inner_err = Some(e);
-                            Ok(None)
-                        }
-                    }
-                },
-            )
-            .map_err(|e| ScienceError::JournalPersistence(e.to_string()))?;
-        if let Some(e) = inner_err {
-            return Err(e);
-        }
-        let (merged, out) = lock_res.ok_or_else(|| {
-            ScienceError::JournalPersistence("locked notebook mutation aborted".into())
-        })?;
+        let (merged, out) = Self::index_journal(&self.data_dir).mutate_typed(
+            |cur| f(cur).map(|r| (true, r)),
+            |e| ScienceError::UnsafePath(e.to_string()),
+            |e| ScienceError::JournalPersistence(e.to_string()),
+        )?;
         self.docs = merged;
         Ok(out)
     }
@@ -1036,6 +1006,31 @@ impl NotebookService {
         docs.iter_mut()
             .find(|d| d.document_id == doc_id)
             .ok_or_else(|| ScienceError::InvalidState(format!("notebook '{doc_id}' not found")))
+    }
+
+    fn mutate_doc<R>(
+        &mut self,
+        doc_id: &str,
+        f: impl FnOnce(&mut NotebookDocument) -> Result<R, ScienceError>,
+    ) -> Result<R, ScienceError> {
+        self.mutate_locked(|docs| f(Self::find_doc_mut(docs, doc_id)?))
+    }
+
+    fn import_with_format(
+        &mut self,
+        title: &str,
+        deps: Vec<String>,
+        cells: Vec<NotebookCell>,
+        format: NotebookFormat,
+        warnings: Vec<String>,
+    ) -> Result<NotebookDocument, ScienceError> {
+        let created = self.create(title, NotebookConsumerOrigin::Import, deps, Some(cells))?;
+        self.mutate_doc(&created.document_id, |slot| {
+            slot.format = format;
+            slot.trust_state = NotebookTrustLevel::SourceOnly;
+            slot.conversion_warnings = warnings;
+            Ok(slot.clone())
+        })
     }
 
     pub fn snapshot(&self) -> NotebookLibrarySnapshot {
@@ -1196,14 +1191,7 @@ impl NotebookService {
         raw_ipynb: &[u8],
     ) -> Result<NotebookDocument, ScienceError> {
         let (cells, warnings) = import_ipynb_bytes(title, raw_ipynb)?;
-        let created = self.create(title, NotebookConsumerOrigin::Import, vec![], Some(cells))?;
-        self.mutate_locked(|docs| {
-            let slot = Self::find_doc_mut(docs, &created.document_id)?;
-            slot.format = NotebookFormat::IpynbImport;
-            slot.trust_state = NotebookTrustLevel::SourceOnly;
-            slot.conversion_warnings = warnings;
-            Ok(slot.clone())
-        })
+        self.import_with_format(title, vec![], cells, NotebookFormat::IpynbImport, warnings)
     }
 
     pub fn import_python_script(
@@ -1212,14 +1200,7 @@ impl NotebookService {
         raw_py: &[u8],
     ) -> Result<NotebookDocument, ScienceError> {
         let (cells, deps, warnings) = import_python_script_bytes(title, raw_py)?;
-        let created = self.create(title, NotebookConsumerOrigin::Import, deps, Some(cells))?;
-        self.mutate_locked(|docs| {
-            let slot = Self::find_doc_mut(docs, &created.document_id)?;
-            slot.format = NotebookFormat::ScriptImport;
-            slot.trust_state = NotebookTrustLevel::SourceOnly;
-            slot.conversion_warnings = warnings;
-            Ok(slot.clone())
-        })
+        self.import_with_format(title, deps, cells, NotebookFormat::ScriptImport, warnings)
     }
 
     pub fn read_source_for_probe(
@@ -1406,8 +1387,7 @@ impl NotebookService {
         } else {
             proposed_by.trim().into()
         };
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             let proposal = NotebookPublishProposal {
                 proposal_id: format!("pub-{}", &Uuid::new_v4().simple().to_string()[..12]),
                 document_id: doc.document_id.clone(),
@@ -1521,8 +1501,7 @@ impl NotebookService {
             }
         }
         let now = Utc::now();
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if doc.local_document_revision != local_rev {
                 return Err(ScienceError::ApprovalRequired(
                     "Notebook source changed during approval; stage a fresh disclosure review.".into(),
@@ -1560,8 +1539,7 @@ impl NotebookService {
         doc_id: &str,
         proposal_id: &str,
     ) -> Result<NotebookDocument, ScienceError> {
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             let prop = doc
                 .publish_proposals
                 .iter_mut()
@@ -1594,18 +1572,9 @@ impl NotebookService {
                 "Trust {trust:?} does not allow {runtime_kind:?}."
             )));
         }
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if doc.trust_state != trust || doc.runtime_kind != runtime_kind {
-                if let Some(run_id) = doc.active_run_id.take()
-                    && let Some(rec) = doc
-                        .execution_history
-                        .iter_mut()
-                        .find(|r| r.record_id == run_id)
-                {
-                    rec.ended_at = Some(Utc::now());
-                    rec.exit_status = "interrupted_by_policy_change".into();
-                }
+                doc.end_active_run("interrupted_by_policy_change", Utc::now());
                 doc.permission.authorized_capability_fingerprint = None;
             }
             doc.trust_state = trust;
@@ -1623,8 +1592,7 @@ impl NotebookService {
         doc_id: &str,
         mut perm: NotebookPermission,
     ) -> Result<NotebookDocument, ScienceError> {
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             perm.authorized_capability_fingerprint =
                 perm.run_cells.then(|| doc.capability_fingerprint());
             doc.permission = perm;
@@ -1675,8 +1643,7 @@ impl NotebookService {
                 "cellId must be a non-empty single-line identifier".into(),
             ));
         }
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if enforce_agent_perm && !doc.permission.propose_edits {
                 return Err(ScienceError::ApprovalRequired(
                     "Agent lacks proposeEdits permission. Ask the user to select Suggest or Drive in Inspector → Agent.".into(),
@@ -1701,8 +1668,7 @@ impl NotebookService {
         proposal_id: &str,
         enforce_agent_perm: bool,
     ) -> Result<NotebookDocument, ScienceError> {
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if enforce_agent_perm && !doc.permission.commit_edits {
                 return Err(ScienceError::ApprovalRequired(
                     concat!(
@@ -1748,8 +1714,7 @@ impl NotebookService {
         doc_id: &str,
         proposal_id: &str,
     ) -> Result<NotebookDocument, ScienceError> {
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             let before = doc.proposed_edits.len();
             doc.proposed_edits
                 .retain(|p| p.proposal_id != proposal_id || p.committed);
@@ -1769,8 +1734,7 @@ impl NotebookService {
         enforce_agent_perm: bool,
     ) -> Result<NotebookDocument, ScienceError> {
         let pkg = validate_dependency_spec(package_spec)?;
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if enforce_agent_perm && !doc.permission.install_packages {
                 return Err(ScienceError::ApprovalRequired(
                     "Adding dependencies requires separate installPackages permission.".into(),
@@ -1804,15 +1768,17 @@ impl NotebookService {
             ));
         }
         if enforce_agent_perm && !read_only {
-            return Err(ScienceError::ApprovalRequired("MCP agents may only attach read-only file grants; writable grants require human approval in Cloak.".into()));
+            return Err(ScienceError::ApprovalRequired(
+                "MCP agents may only attach read-only file grants; writable grants require human approval in Cloak."
+                    .into(),
+            ));
         }
         reject_any_symlink_in_path(host_path)?;
         let safe = is_safe_mcp_staging_path(&self.data_dir, host_path).ok_or_else(|| {
             ScienceError::UnsafePath(format!("sensitive path refused: {}", host_path.display()))
         })?;
         let label_clean = label.trim().to_string();
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if enforce_agent_perm
                 && !(doc.permission.read_granted_files || doc.permission.propose_edits)
             {
@@ -1848,8 +1814,7 @@ impl NotebookService {
         offline_enforced: bool,
         enforce_agent_perm: bool,
     ) -> Result<NotebookExecutionRecord, ScienceError> {
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if doc.trust_state == NotebookTrustLevel::SourceOnly {
                 return Err(ScienceError::ApprovalRequired(
                     concat!(
@@ -1894,19 +1859,7 @@ impl NotebookService {
                     )));
                 }
             }
-            let rec_id = format!("run-{}", Uuid::new_v4().simple());
-            let rec = NotebookExecutionRecord {
-                record_id: rec_id.clone(),
-                source_sha256: doc.source_sha256.clone(),
-                runtime_mode: format!("{:?}", doc.runtime_kind),
-                started_at: Utc::now(),
-                ended_at: None,
-                exit_status: "running".into(),
-            };
-            doc.active_run_id = Some(rec_id);
-            doc.dirty_transient_outputs_lost = false;
-            doc.execution_history.insert(0, rec.clone());
-            Ok(rec)
+            Ok(doc.start_run_record(Utc::now()))
         })
     }
 
@@ -1918,8 +1871,7 @@ impl NotebookService {
         security_profile: SecurityProfile,
         offline_enforced: bool,
     ) -> Result<NotebookExecutionRecord, ScienceError> {
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
+        self.mutate_doc(doc_id, |doc| {
             if doc.trust_state == NotebookTrustLevel::SourceOnly {
                 return Err(ScienceError::ApprovalRequired(
                     "Untrusted SourceOnly notebook cannot run.".into(),
@@ -1928,43 +1880,14 @@ impl NotebookService {
             doc.network_policy
                 .validate_for_profile(security_profile, offline_enforced)?;
             let now = Utc::now();
-            if let Some(prev_id) = doc.active_run_id.take()
-                && let Some(prev) = doc
-                    .execution_history
-                    .iter_mut()
-                    .find(|r| r.record_id == prev_id)
-            {
-                prev.ended_at = Some(now);
-                prev.exit_status = "superseded".into();
-            }
-            let rec_id = format!("run-{}", Uuid::new_v4().simple());
-            let rec = NotebookExecutionRecord {
-                record_id: rec_id.clone(),
-                source_sha256: doc.source_sha256.clone(),
-                runtime_mode: format!("{:?}", doc.runtime_kind),
-                started_at: now,
-                ended_at: None,
-                exit_status: "running".into(),
-            };
-            doc.active_run_id = Some(rec_id);
-            doc.dirty_transient_outputs_lost = false;
-            doc.execution_history.insert(0, rec.clone());
-            Ok(rec)
+            doc.end_active_run("superseded", now);
+            Ok(doc.start_run_record(now))
         })
     }
 
     pub fn interrupt(&mut self, doc_id: &str) -> Result<NotebookDocument, ScienceError> {
-        self.mutate_locked(|docs| {
-            let doc = Self::find_doc_mut(docs, doc_id)?;
-            if let Some(run_id) = doc.active_run_id.take()
-                && let Some(rec) = doc
-                    .execution_history
-                    .iter_mut()
-                    .find(|r| r.record_id == run_id)
-            {
-                rec.ended_at = Some(Utc::now());
-                rec.exit_status = "interrupted_by_user".into();
-            }
+        self.mutate_doc(doc_id, |doc| {
+            doc.end_active_run("interrupted_by_user", Utc::now());
             let src = fs::read_to_string(&doc.source_path).unwrap_or_default();
             doc.source_sha256 = sha256_hex_bytes(src.as_bytes());
             Ok(doc.clone())
@@ -2150,6 +2073,17 @@ pub fn dispatch_notebook_mcp_tool_with_context(
     let mut svc = NotebookService::open_live(data_dir).map_err(err)?;
     let profile = ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly);
     let offline = ctx.offline_session_enforced.unwrap_or(false);
+    fn require_readable<'a>(
+        svc: &'a NotebookService,
+        doc_id: &str,
+        msg: &str,
+    ) -> Result<&'a NotebookDocument, (u16, &'static str, String)> {
+        let doc = svc.get(doc_id).map_err(|e| (e.http_status(), e.code(), e.to_string()))?;
+        if !doc.permission.read_source {
+            return Err((403, "approval_required", msg.into()));
+        }
+        Ok(doc)
+    }
     let out = match name {
         "cloak_notebook_list" => {
             let hub_cfg = svc.hub_config();
@@ -2177,14 +2111,11 @@ pub fn dispatch_notebook_mcp_tool_with_context(
             json!({"notebooks": summaries})
         }
         "cloak_notebook_get" => {
-            let doc = svc.get(req("documentId")?).map_err(err)?;
-            if !doc.permission.read_source {
-                return Err((
-                    403,
-                    "approval_required",
-                    "Agent lacks readSource permission. Ask the user to enable Inspect, Suggest, or Drive in Inspector → Agent.".into(),
-                ));
-            }
+            let doc = require_readable(
+                &svc,
+                req("documentId")?,
+                "Agent lacks readSource permission. Ask the user to enable Inspect, Suggest, or Drive in Inspector → Agent.",
+            )?;
             let hub_cfg = svc.hub_config();
             json!({"notebook": doc, "actionGraph": doc.action_graph(profile, offline, &hub_cfg)})
         }
@@ -2200,14 +2131,7 @@ pub fn dispatch_notebook_mcp_tool_with_context(
             json!({"notebook": svc.create(req("title")?, origin, str_vec("dependencies"), None).map_err(err)?})
         }
         "cloak_notebook_get_cells" => {
-            let doc = svc.get(req("documentId")?).map_err(err)?;
-            if !doc.permission.read_source {
-                return Err((
-                    403,
-                    "approval_required",
-                    "Agent lacks readSource permission.".into(),
-                ));
-            }
+            let doc = require_readable(&svc, req("documentId")?, "Agent lacks readSource permission.")?;
             json!({"cells": doc.cells})
         }
         "cloak_notebook_propose_cell_edit" => {
@@ -2223,14 +2147,7 @@ pub fn dispatch_notebook_mcp_tool_with_context(
             json!({"notebook": svc.interrupt(req("documentId")?).map_err(err)?})
         }
         "cloak_notebook_get_outputs" => {
-            let doc = svc.get(req("documentId")?).map_err(err)?;
-            if !doc.permission.read_source {
-                return Err((
-                    403,
-                    "approval_required",
-                    "Agent lacks readSource permission.".into(),
-                ));
-            }
+            let doc = require_readable(&svc, req("documentId")?, "Agent lacks readSource permission.")?;
             json!({"documentId": doc.document_id, "dirtyTransientOutputsLost": doc.dirty_transient_outputs_lost, "executions": doc.execution_history, "cells": doc.cells})
         }
         "cloak_notebook_add_dependency" => {
@@ -2245,14 +2162,7 @@ pub fn dispatch_notebook_mcp_tool_with_context(
         }
         "cloak_notebook_export" => {
             let doc_id = req("documentId")?;
-            let doc = svc.get(doc_id).map_err(err)?;
-            if !doc.permission.read_source {
-                return Err((
-                    403,
-                    "approval_required",
-                    "Agent lacks readSource permission.".into(),
-                ));
-            }
+            let _ = require_readable(&svc, doc_id, "Agent lacks readSource permission.")?;
             let fmt = MarimoExportFormat::parse(req("format")?).map_err(err)?;
             json!({"export": svc.export(doc_id, fmt).map_err(err)?})
         }

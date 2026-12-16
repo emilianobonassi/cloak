@@ -1775,6 +1775,29 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
         serde_json::to_value(v).map_err(|e| ("encode_error".into(), e.to_string()))
     }
     let opt = |k: &str| params.get(k).cloned();
+    let req_str = |k: &str| {
+        params[k]
+            .as_str()
+            .ok_or_else(|| ("invalid_params".into(), format!("missing {k}")))
+    };
+    let opt_vec = |k: &str| -> Result<Vec<String>, (String, String)> {
+        Ok(opt(k).map(de::<Vec<String>>).transpose()?.unwrap_or_default())
+    };
+    let load_review_ctx = || -> Result<(Vec<String>, PrivacyShieldPolicy, ParanoidDisclosureSession), (String, String)> {
+        let prohibited = opt_vec("prohibitedLocalValues")?;
+        let policy = parse_shield_policy(&params);
+        let prior_turns = opt_vec("priorUserTurns")?;
+        let mut session: ParanoidDisclosureSession =
+            opt("session").map(de).transpose()?.unwrap_or_default();
+        if session.prior_categories.is_empty() && !prior_turns.is_empty() {
+            session = ParanoidDisclosureSession::from_prior_turns(
+                &prior_turns,
+                &prohibited,
+                &policy.private_terms,
+            );
+        }
+        Ok((prohibited, policy, session))
+    };
     match op {
         "status" => se(&evaluate_paranoid_status(&de(params)?)),
         "analyze_launch_memo" => se(&analyze_launch_memo_local(&de(params)?)),
@@ -1784,28 +1807,9 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
             Ok(json!({ "answer": apply_launch_memo_rule_locally(&analysis, advice) }))
         }
         "prepare_review" => {
-            let question = params["proposedQuestion"]
-                .as_str()
-                .ok_or(("invalid_params".into(), "missing proposedQuestion".into()))?;
-            let stays_here: Vec<String> = opt("staysHere").map(de).transpose()?.unwrap_or_default();
-            let prohibited: Vec<String> = opt("prohibitedLocalValues")
-                .map(de::<Vec<String>>)
-                .transpose()?
-                .unwrap_or_default();
-            let policy = parse_shield_policy(&params);
-            let prior_turns: Vec<String> = opt("priorUserTurns")
-                .map(de::<Vec<String>>)
-                .transpose()?
-                .unwrap_or_default();
-            let mut session: ParanoidDisclosureSession =
-                opt("session").map(de).transpose()?.unwrap_or_default();
-            if session.prior_categories.is_empty() && !prior_turns.is_empty() {
-                session = ParanoidDisclosureSession::from_prior_turns(
-                    &prior_turns,
-                    &prohibited,
-                    &policy.private_terms,
-                );
-            }
+            let question = req_str("proposedQuestion")?;
+            let stays_here = opt_vec("staysHere")?;
+            let (prohibited, policy, session) = load_review_ctx()?;
             let quote: ParanoidQuote = de(opt("quote").unwrap_or(Value::Null))?;
             se(&prepare_paranoid_review(
                 question,
@@ -1819,87 +1823,36 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
         }
         "remove_fact" => {
             let review: ParanoidReview = de(opt("review").unwrap_or(Value::Null))?;
-            let fact_id = params["factId"]
-                .as_str()
-                .ok_or(("invalid_params".into(), "missing factId".into()))?;
-            let prohibited: Vec<String> = opt("prohibitedLocalValues")
-                .map(de::<Vec<String>>)
-                .transpose()?
-                .unwrap_or_default();
-            let policy = parse_shield_policy(&params);
-            let prior_turns: Vec<String> = opt("priorUserTurns")
-                .map(de::<Vec<String>>)
-                .transpose()?
-                .unwrap_or_default();
-            let mut session: ParanoidDisclosureSession =
-                opt("session").map(de).transpose()?.unwrap_or_default();
-            if session.prior_categories.is_empty() && !prior_turns.is_empty() {
-                session = ParanoidDisclosureSession::from_prior_turns(
-                    &prior_turns,
-                    &prohibited,
-                    &policy.private_terms,
-                );
-            }
-            se(&remove_fact_from_review(
-                &review,
-                fact_id,
-                &prohibited,
-                &policy,
-                &session,
-            ))
+            let fact_id = req_str("factId")?;
+            let (prohibited, policy, session) = load_review_ctx()?;
+            se(&remove_fact_from_review(&review, fact_id, &prohibited, &policy, &session))
         }
         "prepare_live_consultation" => {
             let input: LiveConsultationInput = de(params.clone())?;
-            let policy = parse_shield_policy(&params);
-            se(&prepare_live_consultation(&input, &policy))
+            se(&prepare_live_consultation(&input, &parse_shield_policy(&params)))
         }
         "build_consultation_payload" => {
-            let (m, q) = (
-                params["model"]
-                    .as_str()
-                    .ok_or(("invalid_params".into(), "missing model".into()))?,
-                params["reviewedQuestion"]
-                    .as_str()
-                    .ok_or(("invalid_params".into(), "missing reviewedQuestion".into()))?,
-            );
+            let (m, q) = (req_str("model")?, req_str("reviewedQuestion")?);
             let bytes = build_isolated_consultation_payload(
                 m,
                 q,
                 params["maxTokens"].as_u64().unwrap_or(1024) as u32,
             );
-            Ok(
-                json!({ "bodyJson": String::from_utf8_lossy(&bytes), "questionSha256": sha256_hex_prefixed(q) }),
-            )
+            Ok(json!({
+                "bodyJson": String::from_utf8_lossy(&bytes),
+                "questionSha256": sha256_hex_prefixed(q)
+            }))
         }
         "incoming_matches_digest" => {
-            let (body, sha) = (
-                params["bodyJson"]
-                    .as_str()
-                    .ok_or(("invalid_params".into(), "missing bodyJson".into()))?,
-                params["expectedQuestionSha256"].as_str().ok_or((
-                    "invalid_params".into(),
-                    "missing expectedQuestionSha256".into(),
-                ))?,
-            );
+            let (body, sha) = (req_str("bodyJson")?, req_str("expectedQuestionSha256")?);
             Ok(json!({ "matches": incoming_matches_reviewed_digest(body.as_bytes(), sha) }))
         }
         "verify_outbound" => {
-            let (body, sha) = (
-                params["bodyJson"]
-                    .as_str()
-                    .ok_or(("invalid_params".into(), "missing bodyJson".into()))?,
-                params["expectedQuestionSha256"].as_str().ok_or((
-                    "invalid_params".into(),
-                    "missing expectedQuestionSha256".into(),
-                ))?,
-            );
+            let (body, sha) = (req_str("bodyJson")?, req_str("expectedQuestionSha256")?);
             verify_final_outbound_payload(
                 body.as_bytes(),
                 sha,
-                &opt("prohibitedValues")
-                    .map(de::<Vec<String>>)
-                    .transpose()?
-                    .unwrap_or_default(),
+                &opt_vec("prohibitedValues")?,
                 &parse_shield_policy(&params),
             )
             .map_err(|e| ("paranoid_payload_rejected".into(), e))?;
@@ -1907,9 +1860,7 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
         }
         "build_receipt" => build_paranoid_local_receipt(ParanoidLocalReceiptInput {
             route: de(opt("route").unwrap_or(Value::Null))?,
-            model: params["model"]
-                .as_str()
-                .ok_or(("invalid_params".into(), "missing model".into()))?,
+            model: req_str("model")?,
             via_tor: params["viaTor"].as_bool().unwrap_or(true),
             cover_active: params["coverActive"].as_bool().unwrap_or(false),
             actual: params["actualChargeMicroUsd"].as_u64(),
@@ -1921,10 +1872,7 @@ pub fn dispatch_paranoid_action(action: &str, params: Value) -> Result<Value, (S
             now: Utc::now(),
         })
         .map_err(|e| ("receipt_bounds_invalid".into(), e.into())),
-        _ => Err((
-            "unknown_op".into(),
-            format!("unsupported paranoid op: {action}"),
-        )),
+        _ => Err(("unknown_op".into(), format!("unsupported paranoid op: {action}"))),
     }
 }
 

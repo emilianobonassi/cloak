@@ -854,14 +854,14 @@ async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Re
 }
 
 async fn read_bounded_bytes_strict(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("response exceeded bounded metadata limit ({max_bytes} bytes)"));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+    crate::work_http::read_bounded_bytes(&mut resp, max_bytes)
+        .await
+        .map_err(|e| match e {
+            crate::work_http::BoundedReadError::Oversized => {
+                format!("response exceeded bounded metadata limit ({max_bytes} bytes)")
+            }
+            crate::work_http::BoundedReadError::Transport => "HTTP response stream failed".into(),
+        })
 }
 
 fn read_file_bounded(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {

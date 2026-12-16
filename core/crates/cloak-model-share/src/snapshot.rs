@@ -545,6 +545,23 @@ pub async fn sync_openface_snapshot(
         .and_then(|b| serde_json::from_slice(&b).ok());
     let has_local = snap_path.is_file() && existing_meta.is_some();
 
+    let make_sync_result = |from_cache, not_modified, stale_fallback, catalog_id, source_url,
+                            via_tor, fetched_at, total, verified, rejected| {
+        SnapshotSyncResult {
+            from_cache,
+            not_modified,
+            stale_fallback,
+            catalog_id,
+            source_url,
+            via_tor,
+            cache_path: snap_path.to_string_lossy().into_owned(),
+            fetched_at,
+            total_entries: total,
+            verified_entries: verified,
+            rejected_entries: rejected,
+        }
+    };
+
     if let Some(meta) = existing_meta.as_ref()
         && has_local
         && meta.effective_catalog_id() == requested_catalog
@@ -553,19 +570,10 @@ pub async fn sync_openface_snapshot(
         if offline_only || ctx.offline_session_enforced || (!force_refresh && age_secs < SNAPSHOT_MAX_AGE_SECS) {
             let raw = fs::read(&snap_path).map_err(|e| OpenFaceError::Io(e.to_string()))?;
             let (_, total, verified, rejected) = parse_and_verify_snapshot(&raw, &meta.source_url, meta.via_tor)?;
-            return Ok(SnapshotSyncResult {
-                from_cache: true,
-                not_modified: false,
-                stale_fallback: false,
-                catalog_id: meta.effective_catalog_id(),
-                source_url: meta.source_url.clone(),
-                via_tor: meta.via_tor,
-                cache_path: snap_path.to_string_lossy().into_owned(),
-                fetched_at: meta.fetched_at,
-                total_entries: total,
-                verified_entries: verified,
-                rejected_entries: rejected,
-            });
+            return Ok(make_sync_result(
+                true, false, false, meta.effective_catalog_id(), meta.source_url.clone(),
+                meta.via_tor, meta.fetched_at, total, verified, rejected,
+            ));
         }
     }
 
@@ -606,19 +614,10 @@ pub async fn sync_openface_snapshot(
                 && let Ok((_, total, verified, rejected)) = parse_and_verify_snapshot(&raw, &meta.source_url, meta.via_tor)
             {
                 let catalog_id = meta.effective_catalog_id();
-                return Ok(SnapshotSyncResult {
-                    from_cache: true,
-                    not_modified: false,
-                    stale_fallback: true,
-                    catalog_id,
-                    source_url: meta.source_url,
-                    via_tor: meta.via_tor,
-                    cache_path: snap_path.to_string_lossy().into_owned(),
-                    fetched_at: meta.fetched_at,
-                    total_entries: total,
-                    verified_entries: verified,
-                    rejected_entries: rejected,
-                });
+                return Ok(make_sync_result(
+                    true, false, true, catalog_id, meta.source_url, meta.via_tor,
+                    meta.fetched_at, total, verified, rejected,
+                ));
             }
             return Err(err);
         }
@@ -648,19 +647,10 @@ pub async fn sync_openface_snapshot(
         if !sqlite_index_path(data_dir).is_file() {
             let _ = build_sqlite_index_atomic(data_dir, &fp, &meta.source_url, meta.via_tor, verified, &rows);
         }
-        return Ok(SnapshotSyncResult {
-            from_cache: true,
-            not_modified: true,
-            stale_fallback: false,
-            catalog_id: requested_catalog,
-            source_url: meta.source_url,
-            via_tor: meta.via_tor,
-            cache_path: snap_path.to_string_lossy().into_owned(),
-            fetched_at: meta.fetched_at,
-            total_entries: total,
-            verified_entries: verified,
-            rejected_entries: rejected,
-        });
+        return Ok(make_sync_result(
+            true, true, false, requested_catalog, meta.source_url, meta.via_tor,
+            meta.fetched_at, total, verified, rejected,
+        ));
     }
 
     if !resp.status().is_success() {
@@ -698,19 +688,9 @@ pub async fn sync_openface_snapshot(
     let fp = snapshot_fingerprint(&jsonl, &winner, tor_routed);
     let _ = build_sqlite_index_atomic(data_dir, &fp, &winner, tor_routed, verified, &verified_rows);
 
-    Ok(SnapshotSyncResult {
-        from_cache: false,
-        not_modified: false,
-        stale_fallback: false,
-        catalog_id: requested_catalog,
-        source_url: winner,
-        via_tor: tor_routed,
-        cache_path: snap_path.to_string_lossy().into_owned(),
-        fetched_at: now,
-        total_entries: total,
-        verified_entries: verified,
-        rejected_entries: rejected,
-    })
+    Ok(make_sync_result(
+        false, false, false, requested_catalog, winner, tor_routed, now, total, verified, rejected,
+    ))
 }
 
 /// Loads all verified `OpenFaceCatalogEntry` objects from the local snapshot cache,

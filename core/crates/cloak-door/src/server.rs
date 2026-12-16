@@ -1743,22 +1743,8 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     };
     let is_streaming_compat = streaming
         && matches!(wire, WireFormat::ChatCompletions)
-        && matches!(
-            route,
-            DoorRoute::Local
-                | DoorRoute::Near
-                | DoorRoute::Surplus
-                | DoorRoute::PrimeInference
-                | DoorRoute::OpenRouter
-                | DoorRoute::Engy
-                | DoorRoute::DeepInfra
-                | DoorRoute::AkashMl
-                | DoorRoute::Malibu
-                | DoorRoute::Antseed
-                | DoorRoute::Chutes
-                | DoorRoute::OrbioGateway
-                | DoorRoute::Pearl
-        );
+        && (matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Surplus)
+            || crate::cloud::CompositeUpstreamAdapter::is_compat_route(route));
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
         if let Some(ref mut g) = pearl_guard { g.mark_sent(); }

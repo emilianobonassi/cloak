@@ -209,13 +209,8 @@ pub fn personal_message_digest(message: &[u8]) -> [u8; 32] {
 }
 
 fn sign_digest_rsv(sk: &SigningKey, digest: &[u8; 32]) -> Result<[u8; 65], ColonyCryptoError> {
-    let (sig, recid) = sk
-        .sign_prehash_recoverable(digest)
-        .map_err(|_| ColonyCryptoError::SigningFailed("secp256k1 signing failed".into()))?;
-    let mut out = [0u8; 65];
-    out[..64].copy_from_slice(&sig.to_bytes());
-    out[64] = recid.to_byte() + 27;
-    Ok(out)
+    crate::credentials::sign_secp256k1_digest_65(sk, digest)
+        .map_err(|_| ColonyCryptoError::SigningFailed("secp256k1 signing failed".into()))
 }
 
 pub fn is_contract_signature(sig: &[u8]) -> bool {

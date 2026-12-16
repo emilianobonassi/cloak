@@ -31,98 +31,82 @@ pub const REMOTE_MCP_IMD_PROPOSE_TOOLS: &[&str] =
     &["cloak_imd_draft_request", "cloak_imd_propose_request"];
 
 pub fn imd_mcp_tool_definitions() -> Vec<Value> {
-    let lim = json!({
-        "type": "object",
-        "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 50 } },
-        "additionalProperties": false
-    });
+    use crate::app_platform::mcp_tool_def as td;
+    let lim = json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 50 } });
     vec![
-        tool_def(
+        td(
             "cloak_imd_status",
             concat!(
                 "Read IMD capability posture, watchlist counts, cached routes, and guided ",
                 "human/agent action graph (zero keys or financial secrets)."
             ),
-            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            json!({}),
+            &[],
+            true,
         ),
-        tool_def(
+        td(
             "cloak_imd_list_workers",
             "Read cached or public IMD swarm worker summary (respects Offline/LocalOnly).",
             lim.clone(),
+            &[],
+            true,
         ),
-        tool_def(
+        td(
             "cloak_imd_get_worker",
             concat!(
                 "Inspect one IMD worker seat by numeric seat ID (e.g. 17) or a public 0x ",
                 "wallet address to see its owned Seat NFTs."
             ),
-            json!({
-                "type": "object",
-                "required": ["seatId"],
-                "properties": { "seatId": { "type": "string" } },
-                "additionalProperties": false
-            }),
+            json!({ "seatId": { "type": "string" } }),
+            &["seatId"],
+            true,
         ),
-        tool_def(
+        td(
             "cloak_imd_list_activity",
             "Read cached or public recent IMD jobs summary (respects Offline/LocalOnly).",
             lim,
+            &[],
+            true,
         ),
-        tool_def(
+        td(
             "cloak_imd_get_work_detail",
             "Inspect one public IMD job or goal by UUID or canonical explorer.imd.fun URL.",
-            json!({
-                "type": "object",
-                "required": ["target"],
-                "properties": { "target": { "type": "string" } },
-                "additionalProperties": false
-            }),
+            json!({ "target": { "type": "string" } }),
+            &["target"],
+            true,
         ),
-        tool_def(
+        td(
             "cloak_imd_draft_request",
             "Run local Two-Way Disclosure Firewall on a candidate IMD brief. Cannot sign or spend.",
             json!({
-                "type": "object",
-                "required": ["outputKind", "brief"],
-                "properties": {
-                    "outputKind": { "type": "string", "enum": ["report", "website", "research_goal"] },
-                    "brief": { "type": "string", "minLength": 1, "maxLength": 8000 },
-                    "publicSourceUrl": { "type": "string", "maxLength": 512 }
-                },
-                "additionalProperties": false
+                "outputKind": { "type": "string", "enum": ["report", "website", "research_goal"] },
+                "brief": { "type": "string", "minLength": 1, "maxLength": 8000 },
+                "publicSourceUrl": { "type": "string", "maxLength": 512 }
             }),
+            &["outputKind", "brief"],
+            true,
         ),
-        tool_def(
+        td(
             "cloak_imd_propose_request",
             "Stage a disclosure-checked IMD request proposal for human GUI review. Cannot sign or spend.",
             json!({
-                "type": "object",
-                "required": ["outputKind", "brief"],
-                "properties": {
-                    "outputKind": { "type": "string", "enum": ["report", "website", "research_goal"] },
-                    "brief": { "type": "string", "minLength": 1, "maxLength": 8000 },
-                    "publicSourceUrl": { "type": "string", "maxLength": 512 },
-                    "requestedGoalSteps": { "type": "integer", "minimum": 1, "maximum": 8 },
-                    "allowPurchasedChildJobs": { "type": "boolean" }
-                },
-                "additionalProperties": false
+                "outputKind": { "type": "string", "enum": ["report", "website", "research_goal"] },
+                "brief": { "type": "string", "minLength": 1, "maxLength": 8000 },
+                "publicSourceUrl": { "type": "string", "maxLength": 512 },
+                "requestedGoalSteps": { "type": "integer", "minimum": 1, "maximum": 8 },
+                "allowPurchasedChildJobs": { "type": "boolean" }
             }),
+            &["outputKind", "brief"],
+            true,
         ),
-        tool_def(
+        td(
             "cloak_imd_reconcile_order",
             "Reconcile an existing IMD paid operation by operationId without creating or signing anything.",
-            json!({
-                "type": "object",
-                "required": ["operationId"],
-                "properties": { "operationId": { "type": "string", "minLength": 1, "maxLength": 128 } },
-                "additionalProperties": false
-            }),
+            json!({ "operationId": { "type": "string", "minLength": 1, "maxLength": 128 } }),
+            &["operationId"],
+            true,
         ),
     ]
-}
-
-fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
-    json!({ "name": name, "description": description, "inputSchema": input_schema })
 }
 
 pub struct ImdMcpContext<'a> {

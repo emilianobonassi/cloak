@@ -737,12 +737,8 @@ fn parse_eip155_chain_id(network: &str) -> Result<u64, ImdPaymentError> {
 }
 
 fn sign_digest(sk: &SigningKey, digest: &[u8; 32]) -> Result<String, ImdPaymentError> {
-    let (sig, recid) = sk
-        .sign_prehash_recoverable(digest)
+    let bytes = crate::credentials::sign_secp256k1_digest_65(sk, digest)
         .map_err(|e| ImdPaymentError::Signing(format!("secp256k1 sign failed: {e}")))?;
-    let mut bytes = [0u8; 65];
-    bytes[..64].copy_from_slice(&sig.to_bytes());
-    bytes[64] = 27 + recid.to_byte();
     Ok(format!("0x{}", hex::encode(bytes)))
 }
 
@@ -758,13 +754,7 @@ fn encode_address_word(addr: [u8; 20]) -> [u8; 32] {
     out
 }
 
-fn keccak_words(words: &[[u8; 32]]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(words.len() * 32);
-    for w in words {
-        buf.extend_from_slice(w);
-    }
-    keccak256(&buf)
-}
+use crate::credentials::keccak_words;
 
 fn eip712_digest(domain_separator: &[u8; 32], struct_hash: &[u8; 32]) -> [u8; 32] {
     let mut pre = [0u8; 66];

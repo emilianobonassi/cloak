@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use chrono::Utc;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::arkhai::{
     ARKHAI_SIMULATION_HONESTY_NOTICE, ArbiterKind, ArkhaiError, ArkhaiGpu, ArkhaiJournal,
@@ -35,8 +35,7 @@ fn map_err(err: ArkhaiError) -> (u16, &'static str, String) {
 }
 
 fn tool_def(name: &str, desc: &str, fields: &[(&str, &str)], required: &[&str]) -> Value {
-    let props: Map<String, Value> = fields.iter().map(|(k, t)| ((*k).into(), json!({ "type": t }))).collect();
-    crate::app_platform::mcp_tool_def(name, desc, Value::Object(props), required, false)
+    crate::app_platform::mcp_typed_tool_def(name, desc, fields, required, false)
 }
 
 pub fn arkhai_mcp_tool_definitions() -> Vec<Value> {

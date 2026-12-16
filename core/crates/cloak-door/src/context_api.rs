@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
+use cloak_core::app_platform::mcp_tool_def;
 use cloak_core::{
     AiProfileCategory, AiProfileEntry, ContextPermissionScope, DomainMcpCallContext, ImdMcpContext,
     PermissionCheckOutcome, PermissionDuration, PoidhMcpContext, PrivacyShield, ProjectProfile,
@@ -207,6 +208,173 @@ fn collect_private_corpus(backend: &Arc<dyn ContextBackend>) -> Vec<(String, Str
     corpus
 }
 
+fn collect_project_private_terms(backend: &Arc<dyn ContextBackend>, include_backend: bool) -> Vec<String> {
+    let mut merged = if include_backend { backend.private_terms() } else { Vec::new() };
+    for term in backend
+        .read_projects()
+        .into_iter()
+        .flat_map(|p| cloak_core::PrivacyShieldPolicy::parse_private_terms(&p.private_terms))
+    {
+        if !include_backend || !merged.iter().any(|x| x.eq_ignore_ascii_case(&term)) {
+            merged.push(term);
+        }
+    }
+    merged
+}
+
+fn mcp_err((st, code, msg): (u16, &'static str, String), default_status: StatusCode) -> DoorFailure {
+    DoorFailure::new(StatusCode::from_u16(st).unwrap_or(default_status), code, msg)
+}
+
+fn validate_remote_mcp(
+    tool: &str,
+    is_remote: bool,
+    profile: Option<SecurityProfile>,
+    offline: bool,
+) -> Result<(), DoorFailure> {
+    cloak_core::validate_remote_domain_mcp_call(tool, is_remote, profile, offline)
+        .map(|_| ())
+        .map_err(|e| mcp_err(e, StatusCode::FORBIDDEN))
+}
+
+fn tor_proxy_url(tor_port: Option<u16>, tor_unix: Option<String>) -> Option<String> {
+    tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")))
+}
+
+async fn write_inbox_only_draft(
+    backend: &Arc<dyn ContextBackend>,
+    app_id: Uuid,
+    app_name: &str,
+    tool_name: &str,
+    title: String,
+    content: String,
+    forbidden_msg: &'static str,
+) -> Result<Value, DoorFailure> {
+    let req = ContextDraftRequest { title, content, destination: Some("inbox".into()), folder_path: None };
+    let grant = authorize_scope_grant(
+        backend,
+        app_id,
+        app_name,
+        ContextPermissionScope::WriteDrafts,
+        &format!("MCP tool {tool_name}"),
+    )
+    .await?;
+    if grant.allowed_output_folder.is_some() {
+        return Err(DoorFailure::new(StatusCode::FORBIDDEN, "folder_not_approved", forbidden_msg));
+    }
+    validate_and_write_draft(backend, app_id, app_name, &req, None)
+        .map(|r| serde_json::to_value(r).unwrap_or(json!({})))
+}
+
+fn context_mcp_tools(include_local_only: bool) -> Vec<Value> {
+    let mut tools = vec![
+        mcp_tool_def(
+            "cloak_get_profile",
+            "Read approved categories from the user's local Portable AI Profile.",
+            json!({}),
+            &[],
+            false,
+        ),
+        mcp_tool_def(
+            "cloak_search_library",
+            "Search approved local Library files on this PC.",
+            json!({"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}),
+            &["query"],
+            false,
+        ),
+        mcp_tool_def("cloak_get_memory", "Read local USER.md and MEMORY.md notes.", json!({}), &[], false),
+        mcp_tool_def("cloak_get_projects", "Read saved local Cloak project profiles.", json!({}), &[], false),
+        mcp_tool_def(
+            "cloak_write_draft",
+            "Write a new non-overwriting Markdown draft into Private Inbox or an approved output Library folder (secrets are blocked).",
+            json!({
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "destination": {"type": "string", "enum": ["inbox", "folder"]},
+                "folderPath": {"type": "string"}
+            }),
+            &["title", "content"],
+            false,
+        ),
+    ];
+    if include_local_only {
+        tools.extend([
+            mcp_tool_def(
+                "cloak_tacit_review",
+                "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
+                json!({"path": {"type": "string", "enum": ["Pay", "STARFISH", "Prove", "PQ"]}}),
+                &["path"],
+                false,
+            ),
+            mcp_tool_def(
+                "cloak_tacit_registry",
+                concat!(
+                    "Read Cloak's pinned Tacit/STARFISH V2 + ERC-8810 mainnet contract registry, ",
+                    "quantum status notice, and action-graph unblock preconditions. ",
+                    "Offline, zero wallet access."
+                ),
+                json!({}),
+                &[],
+                false,
+            ),
+            mcp_tool_def(
+                "cloak_starfish_verify_archive",
+                concat!(
+                    "Verify a public STARFISH V2 migration archive offline (SHA-256 tacit-v2-list, ",
+                    "state chain, u128 totals). Does not verify SP1/Ziren ZK proofs; ",
+                    "zero wallet access or network."
+                ),
+                json!({"rawJson": {"type": "string"}}),
+                &["rawJson"],
+                false,
+            ),
+            mcp_tool_def(
+                "cloak_seal_registry",
+                concat!(
+                    "Read Cloak's pinned Sepolia SEAL deployment, private Aave V3 earn positions, ",
+                    "prover headroom, and disclosures. No wallet access or network calls."
+                ),
+                json!({}),
+                &[],
+                false,
+            ),
+            mcp_tool_def(
+                "cloak_seal_validate_address",
+                concat!(
+                    "Validate a 1,758-character SEAL_... stealth payment address locally ",
+                    "(suite, checksum, field and ML-KEM checks). No wallet access or network calls."
+                ),
+                json!({"address": {"type": "string"}}),
+                &["address"],
+                false,
+            ),
+            mcp_tool_def(
+                "cloak_seal_draft_review",
+                concat!(
+                    "Save a Sepolia SEAL payment, Aave earn convert, swap, or backup review draft ",
+                    "in Private Inbox. No wallet access; execution requires Touch ID in Cloak."
+                ),
+                json!({
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "deposit", "send_reclaimable", "send_final",
+                            "convert", "withdraw", "rfq", "backup"
+                        ]
+                    },
+                    "position": {"type": "string"},
+                    "amountHuman": {"type": "string"},
+                    "recipientSeal": {"type": "string"}
+                }),
+                &["kind"],
+                false,
+            ),
+        ]);
+    }
+    tools.extend(all_domain_mcp_tool_definitions());
+    tools
+}
+
 pub fn capabilities_json() -> Value {
     let mut mcp_tools: Vec<String> = vec![
         "cloak_get_profile", "cloak_search_library", "cloak_get_memory", "cloak_get_projects",
@@ -252,6 +420,370 @@ pub async fn handle_mcp_jsonrpc(backend: &Arc<dyn ContextBackend>, app_id: Uuid,
     handle_mcp_jsonrpc_scoped(backend, app_id, app_name, body, None, false).await.0
 }
 
+fn build_domain_mcp_ctx(
+    backend: &Arc<dyn ContextBackend>,
+    app_name: &str,
+    is_remote: bool,
+    offline: bool,
+    rt: &Option<(SecurityProfile, Option<u16>, Option<String>)>,
+    private_terms: Vec<String>,
+    private_corpus: Vec<(String, String)>,
+) -> DomainMcpCallContext {
+    let profile = rt
+        .as_ref()
+        .map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
+    DomainMcpCallContext {
+        caller_label: Some(app_name.to_string()),
+        is_remote,
+        security_profile: profile,
+        offline_session_enforced: offline,
+        require_tor: Some(backend.route_via_tor()),
+        tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
+        tor_socks_unix_path: rt.as_ref().and_then(|(_, _, u)| u.clone()),
+        private_terms,
+        private_corpus,
+    }
+}
+
+async fn spawn_mcp_blocking<F>(
+    join_code: &'static str,
+    f: F,
+) -> Result<Value, DoorFailure>
+where
+    F: FnOnce() -> Result<Value, (u16, &'static str, String)> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, join_code, e.to_string()))?
+        .map_err(|e| mcp_err(e, StatusCode::BAD_REQUEST))
+}
+
+async fn dispatch_mcp_tool_call(
+    backend: &Arc<dyn ContextBackend>,
+    app_id: Uuid,
+    app_name: &str,
+    name: &str,
+    args: &Value,
+    is_remote: bool,
+) -> Result<Option<Value>, DoorFailure> {
+    let str_arg = |k: &str| args.get(k).and_then(Value::as_str);
+    let tool_reason = format!("MCP tool {name}");
+    let auth = |scope: ContextPermissionScope| {
+        authorize_scope(backend, app_id, app_name, scope, &tool_reason)
+    };
+    let offline = backend.offline_session_enforced();
+    let rt = backend.taskmarket_runtime_context();
+    let eff_profile = rt
+        .as_ref()
+        .map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
+
+    let out = match name {
+        "cloak_get_profile" => {
+            let cats = auth(ContextPermissionScope::ReadAiProfile).await?;
+            Ok(json!({"entries": backend.read_profile((!cats.is_empty()).then_some(cats.as_slice()))}))
+        }
+        "cloak_search_library" => {
+            let query = str_arg("query").unwrap_or("").trim();
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 20) as usize;
+            let reason = format!("MCP tool cloak_search_library ({query})");
+            authorize_scope(
+                backend, app_id, app_name, ContextPermissionScope::ReadLibraryFiles, &reason,
+            )
+            .await?;
+            Ok(json!({"hits": backend.search_library(query, limit)}))
+        }
+        "cloak_get_memory" => {
+            auth(ContextPermissionScope::ReadMemory).await?;
+            Ok(serde_json::to_value(backend.read_memory()).unwrap_or(json!({})))
+        }
+        "cloak_get_projects" => {
+            auth(ContextPermissionScope::ReadProjects).await?;
+            Ok(json!({"projects": backend.read_projects()}))
+        }
+        "cloak_write_draft" => {
+            let draft_req = ContextDraftRequest {
+                title: str_arg("title").unwrap_or_default().into(),
+                content: str_arg("content").unwrap_or_default().into(),
+                destination: str_arg("destination").map(str::to_string),
+                folder_path: str_arg("folderPath").or_else(|| str_arg("folder_path")).map(str::to_string),
+            };
+            let reason = format!("MCP tool cloak_write_draft ({})", draft_req.title.trim());
+            let grant = authorize_scope_grant(backend, app_id, app_name, ContextPermissionScope::WriteDrafts, &reason).await?;
+            let res = validate_and_write_draft(backend, app_id, app_name, &draft_req, grant.allowed_output_folder.as_deref())?;
+            Ok(serde_json::to_value(res).unwrap_or(json!({})))
+        }
+        "cloak_tacit_review" if !is_remote => {
+            let (title, content) = cloak_core::starfish::review_checklist(str_arg("path").unwrap_or(""))
+                .map_err(|msg| DoorFailure::new(StatusCode::BAD_REQUEST, "invalid_path", msg))?;
+            write_inbox_only_draft(
+                backend, app_id, app_name, "cloak_tacit_review", title.into(), content.into(),
+                concat!(
+                    "cloak_tacit_review may only write drafts to Private Inbox. ",
+                    "Grant unscoped write_drafts (Private Inbox) in Cloak Permission Center to unblock."
+                ),
+            )
+            .await
+        }
+        "cloak_tacit_registry" if !is_remote => {
+            auth(ContextPermissionScope::ReadProjects).await?;
+            Ok(serde_json::to_value(cloak_core::starfish::registry_snapshot()).unwrap_or(json!({})))
+        }
+        "cloak_starfish_verify_archive" if !is_remote => {
+            let raw = str_arg("rawJson").or_else(|| str_arg("raw_json")).unwrap_or("");
+            auth(ContextPermissionScope::ReadProjects).await?;
+            let report = cloak_core::starfish::verify_archive(raw).map_err(|msg| {
+                DoorFailure::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_archive",
+                    format!(
+                        "{msg} Provide a complete public STARFISH JSON archive \
+                         from genesis (<= 1 MiB) and do not retry an uncertain move."
+                    ),
+                )
+            })?;
+            Ok(json!({
+                "report": report,
+                "zkProofsVerifiedOffline": false,
+                "note": concat!(
+                    "Verified SHA-256 tacit-v2-list commitments, state chain, ",
+                    "and u128 totals offline. SP1/Ziren ZK proofs are NOT verified offline."
+                )
+            }))
+        }
+        "cloak_seal_registry" if !is_remote => {
+            auth(ContextPermissionScope::ReadProjects).await?;
+            Ok(serde_json::to_value(cloak_core::seal::registry_snapshot(16 * 1_073_741_824)).unwrap_or(json!({})))
+        }
+        "cloak_seal_validate_address" if !is_remote => {
+            auth(ContextPermissionScope::ReadProjects).await?;
+            let summary = cloak_core::seal::validate_seal_address(str_arg("address").unwrap_or(""))
+                .map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, e.code, e.message))?;
+            Ok(serde_json::to_value(summary).unwrap_or(json!({})))
+        }
+        "cloak_seal_draft_review" if !is_remote => {
+            let (title, content) = cloak_core::seal::review_draft(
+                str_arg("kind").unwrap_or(""), str_arg("position"), str_arg("amountHuman"), str_arg("recipientSeal"),
+            )
+            .map_err(|e| DoorFailure::new(StatusCode::BAD_REQUEST, e.code, e.message))?;
+            write_inbox_only_draft(
+                backend, app_id, app_name, "cloak_seal_draft_review", title, content,
+                "cloak_seal_draft_review may only write drafts to Private Inbox.",
+            )
+            .await
+        }
+        n if n.starts_with("cloak_imd_") => {
+            validate_remote_mcp(n, is_remote, eff_profile, offline)?;
+            let is_draft = matches!(n, "cloak_imd_draft_request" | "cloak_imd_propose_request");
+            let scope = if is_draft { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadProjects };
+            auth(scope).await?;
+            let private_corpus = if is_draft { collect_private_corpus(backend) } else { Vec::new() };
+            let (profile, tor_port, tor_unix) = rt.unwrap_or((SecurityProfile::LocalOnly, None, None));
+            let tor_proxy = tor_proxy_url(tor_port, tor_unix);
+            let private_terms = backend.private_terms();
+            let ctx = ImdMcpContext {
+                data_dir: &backend.taskmarket_data_dir(), security_profile: profile, offline,
+                via_tor: profile.enforces_tor_and_cover() || backend.route_via_tor(),
+                tor_proxy: tor_proxy.as_deref(), private_terms: &private_terms, private_corpus: &private_corpus,
+            };
+            dispatch_imd_mcp_tool(n, args, &ctx).await.map_err(|e| mcp_err(e, StatusCode::BAD_REQUEST))
+        }
+        n if n.starts_with("cloak_tm_") => {
+            validate_remote_mcp(n, is_remote, eff_profile, offline)?;
+            let scope = match n {
+                "cloak_tm_stage_and_check" if is_remote && args.get("inlineContent").is_some() => {
+                    ContextPermissionScope::WriteDrafts
+                }
+                "cloak_tm_stage_and_check" => ContextPermissionScope::ReadLibraryFiles,
+                "cloak_tm_abstract_task"
+                | "cloak_tm_draft_task_request"
+                | "cloak_tm_register_holdout_suite"
+                | "cloak_tm_deabstract_submission"
+                | "cloak_tm_propose_action"
+                | "cloak_tm_record_dead_end" => ContextPermissionScope::WriteDrafts,
+                "cloak_tm_get_task" if args.get("createWorkspace").and_then(Value::as_bool).unwrap_or(false) => {
+                    ContextPermissionScope::WriteDrafts
+                }
+                _ => ContextPermissionScope::ReadProjects,
+            };
+            auth(scope).await?;
+            let gate = backend.taskmarket_gate();
+            let _guard = match gate { Some(ref g) => Some(g.lock().await), None => None };
+            let private_corpus = if domain_needs_private_corpus(n) { collect_private_corpus(backend) } else { Vec::new() };
+            let runtime_sync = if offline { Some((SecurityProfile::LocalOnly, None, None)) } else { rt };
+            let ctx = cloak_core::TaskmarketMcpContext {
+                caller_label: Some(app_name.to_string()), is_remote, runtime_sync, private_corpus,
+            };
+            let val = cloak_core::dispatch_taskmarket_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, args, &ctx)
+                .await
+                .map_err(|e| mcp_err(e, StatusCode::BAD_REQUEST))?;
+            if n == "cloak_tm_propose_action" && let Some(op) = val.get("operation") {
+                backend.on_taskmarket_proposal(op);
+            } else if n == "cloak_tm_notify_match"
+                && val.get("notified").and_then(Value::as_bool) == Some(true)
+                && let Some(alert) = val.get("alert")
+            {
+                backend.on_taskmarket_proposal(alert);
+            }
+            Ok(val)
+        }
+        n if n.starts_with("cloak_poidh_") => {
+            let (profile, tor_port, tor_unix) = rt.unwrap_or((SecurityProfile::LocalOnly, None, None));
+            let eff_p = if offline { SecurityProfile::LocalOnly } else { profile };
+            validate_remote_mcp(n, is_remote, Some(eff_p), offline)?;
+            let scope = if n == "cloak_poidh_propose_tx" {
+                ContextPermissionScope::WriteDrafts
+            } else if n == "cloak_poidh_preflight_proof"
+                && str_arg("filePath").is_some_and(|s| !s.trim().is_empty())
+            {
+                ContextPermissionScope::ReadLibraryFiles
+            } else {
+                ContextPermissionScope::ReadProjects
+            };
+            auth(scope).await?;
+            let needs = domain_needs_private_corpus(n);
+            let private_corpus = if needs { collect_private_corpus(backend) } else { Vec::new() };
+            let private_terms = if needs { collect_project_private_terms(backend, false) } else { Vec::new() };
+            let data_dir = backend.taskmarket_data_dir();
+            let tor_proxy = tor_proxy_url(tor_port, tor_unix);
+            let policy_epoch = cloak_core::agent_home::PolicyEpochStore::open(&data_dir)
+                .current(Utc::now()).ok().flatten().map(|s| s.policy_epoch).unwrap_or(0);
+            let ctx = PoidhMcpContext {
+                data_dir: &data_dir, is_remote, security_profile: eff_p, offline, prefer_tor: true,
+                tor_socks_proxy: tor_proxy.as_deref(), private_terms: &private_terms,
+                private_corpus: &private_corpus, app_name: Some(app_name), policy_epoch,
+            };
+            dispatch_poidh_mcp_tool(n, args, &ctx).await.map_err(|e| mcp_err(e, StatusCode::BAD_REQUEST))
+        }
+        n if n.starts_with("cloak_swarm_") => {
+            validate_remote_mcp(n, is_remote, eff_profile, offline)?;
+            let scope = match n {
+                "cloak_swarm_dedupe_scan" => ContextPermissionScope::ReadLibraryFiles,
+                "cloak_swarm_propose_download" | "cloak_swarm_export_hf_cache" => ContextPermissionScope::WriteDrafts,
+                _ => ContextPermissionScope::ReadProjects,
+            };
+            auth(scope).await?;
+            let ctx = build_domain_mcp_ctx(backend, app_name, is_remote, offline, &rt, backend.private_terms(), Vec::new());
+            let (backend_c, tool_name, args_owned) = (Arc::clone(backend), n.to_string(), args.clone());
+            spawn_mcp_blocking("swarm_mcp_join", move || backend_c.dispatch_swarm_mcp_tool(&tool_name, &args_owned, &ctx)).await
+        }
+        n if cloak_core::find_domain_for_tool(n).is_some_and(|d| {
+            !matches!(d.domain_id, "taskmarket" | "imd" | "pearl" | "poidh" | "model_swarm")
+        }) => {
+            let action = str_arg("action");
+            let required_scopes: &[ContextPermissionScope] = match n {
+                "cloak_regents_describe" | "cloak_regents_prepare" => &[],
+                "cloak_mol_stage_upload" if is_remote && args.get("inlineContent").is_some() => {
+                    &[ContextPermissionScope::WriteDrafts]
+                }
+                "cloak_mol_stage_upload" | "cloak_notebook_attach_file" | "cloak_yukon_inspect_checkout" => {
+                    &[ContextPermissionScope::ReadLibraryFiles]
+                }
+                "cloak_bio_stage_openlabs_post"
+                | "cloak_bio_propose_openlabs_post"
+                | "cloak_bio_propose_launch_action"
+                | "cloak_mol_propose_upload"
+                | "cloak_mol_propose_role_change"
+                | "cloak_mol_propose_tokenization"
+                | "cloak_science_reconcile_op"
+                | "cloak_arkhai_propose_deal"
+                | "cloak_yukon_propose_submission"
+                | "cloak_zama_propose_payment"
+                | "cloak_darkbloom_switch_model"
+                | "cloak_darkbloom_autopilot" => &[ContextPermissionScope::WriteDrafts],
+                "cloak_notebook_list"
+                | "cloak_notebook_get"
+                | "cloak_notebook_get_cells"
+                | "cloak_notebook_get_outputs" => &[ContextPermissionScope::ReadProjects],
+                _ if n.starts_with("cloak_notebook_") => &[ContextPermissionScope::WriteDrafts],
+                "cloak_models_adopt_scan" if str_arg("adoptPath").is_some() => &[ContextPermissionScope::WriteDrafts],
+                "cloak_models_adopt_scan" => &[ContextPermissionScope::ReadLibraryFiles],
+                "cloak_sessions_import_scrub" | "cloak_kv_cache_inspect" => &[ContextPermissionScope::ReadMemory],
+                "cloak_lora_plan_or_propose" if action == Some("propose") => &[ContextPermissionScope::WriteDrafts],
+                "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => {
+                    &[ContextPermissionScope::WriteDrafts]
+                }
+                "cloak_speculative_check"
+                    if args.get("baselineTps").and_then(Value::as_f64).is_none()
+                        || args.get("draftTps").and_then(Value::as_f64).is_none() =>
+                {
+                    &[ContextPermissionScope::ReadLibraryFiles]
+                }
+                "cloak_yukon_stage_candidate" => {
+                    &[ContextPermissionScope::ReadLibraryFiles, ContextPermissionScope::WriteDrafts]
+                }
+                "cloak_yukon_ledger" if action != Some("list") => &[ContextPermissionScope::WriteDrafts],
+                _ => &[ContextPermissionScope::ReadProjects],
+            };
+            for &scope in required_scopes {
+                auth(scope).await?;
+            }
+            let needs = domain_needs_private_corpus(n);
+            let private_corpus = if needs { collect_private_corpus(backend) } else { Vec::new() };
+            let private_terms = if needs { collect_project_private_terms(backend, true) } else { Vec::new() };
+            let ctx = build_domain_mcp_ctx(backend, app_name, is_remote, offline, &rt, private_terms, private_corpus);
+            let data_dir = backend.taskmarket_data_dir();
+            let home = cloak_core::user_home_dir().unwrap_or_else(|| data_dir.clone());
+            let (tool_name, args_owned) = (n.to_string(), args.clone());
+            spawn_mcp_blocking("mcp_worker_error", move || {
+                dispatch_domain_mcp_tool_sync(&data_dir, &home, &tool_name, &args_owned, &ctx)
+            })
+            .await
+        }
+        n if n.starts_with("cloak_pack_") => {
+            if is_remote && n == "cloak_pack_rehearse_handoff" {
+                return Err(DoorFailure::new(
+                    StatusCode::FORBIDDEN,
+                    "remote_mcp_tool_forbidden",
+                    format!("Tool '{n}' is not permitted over Remote MCP Bridge."),
+                ));
+            }
+            let scope = if n == "cloak_pack_rehearse_handoff" {
+                ContextPermissionScope::WriteDrafts
+            } else {
+                ContextPermissionScope::ReadProjects
+            };
+            auth(scope).await?;
+            let (data_dir, tool_name, args_owned) = (backend.taskmarket_data_dir(), n.to_string(), args.clone());
+            let ctx = cloak_core::AgentHomeMcpContext {
+                principal_id: Some(app_id), caller_label: app_name.to_string(), harness_id: None, is_remote,
+                security_profile: rt.map(|(sp, _, _)| sp), offline_session_enforced: offline,
+            };
+            spawn_mcp_blocking("agent_home_mcp_join", move || {
+                cloak_core::dispatch_agent_home_mcp_tool(&data_dir, &tool_name, &args_owned, &ctx)
+                    .map_err(|e| (e.http_status(), e.code(), e.to_string()))
+            })
+            .await
+        }
+        n if n.starts_with("cloak_pearl_") => {
+            let scope = if n == "cloak_pearl_propose_run" {
+                ContextPermissionScope::WriteDrafts
+            } else {
+                ContextPermissionScope::ReadProjects
+            };
+            auth(scope).await?;
+            let profile = if offline { SecurityProfile::LocalOnly } else { rt.map_or(SecurityProfile::LocalOnly, |c| c.0) };
+            validate_remote_mcp(n, is_remote, Some(profile), offline)?;
+            if offline && (is_remote || n == "cloak_pearl_propose_run") {
+                return Err(DoorFailure::new(
+                    StatusCode::FORBIDDEN,
+                    "network_gate_blocked",
+                    "Strict Offline Session blocks Pearl cloud runs and remote MCP access.",
+                ));
+            }
+            let data_dir = backend.taskmarket_data_dir();
+            let p_ctx = cloak_core::PearlMcpDispatchContext {
+                data_dir: &data_dir, security_profile: profile,
+                has_api_key: backend.pearl_has_api_key(),
+                is_remote_lease: is_remote, offline_session_enforced: offline,
+            };
+            cloak_core::dispatch_pearl_mcp_tool(&p_ctx, n, args)
+                .map_err(|e| mcp_err((e.http_status(), e.code(), e.to_string()), StatusCode::BAD_REQUEST))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(out?))
+}
+
 pub async fn handle_mcp_jsonrpc_scoped(
     backend: &Arc<dyn ContextBackend>,
     app_id: Uuid,
@@ -265,83 +797,7 @@ pub async fn handle_mcp_jsonrpc_scoped(
     };
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let mut all_tools = vec![
-        json!({"name": "cloak_get_profile", "description": "Read approved categories from the user's local Portable AI Profile.", "inputSchema": {"type": "object", "properties": {}}}),
-        json!({"name": "cloak_search_library", "description": "Search approved local Library files on this PC.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}, "required": ["query"]}}),
-        json!({"name": "cloak_get_memory", "description": "Read local USER.md and MEMORY.md notes.", "inputSchema": {"type": "object", "properties": {}}}),
-        json!({"name": "cloak_get_projects", "description": "Read saved local Cloak project profiles.", "inputSchema": {"type": "object", "properties": {}}}),
-        json!({"name": "cloak_write_draft", "description": "Write a new non-overwriting Markdown draft into Private Inbox or an approved output Library folder (secrets are blocked).", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "content": {"type": "string"}, "destination": {"type": "string", "enum": ["inbox", "folder"]}, "folderPath": {"type": "string"}}, "required": ["title", "content"]}}),
-    ];
-    if allowed_tools.is_none() {
-        all_tools.push(json!({
-            "name": "cloak_tacit_review",
-            "description": "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": {
-                        "type": "string",
-                        "enum": ["Pay", "STARFISH", "Prove", "PQ"]
-                    }
-                },
-                "required": ["path"]
-            }
-        }));
-        all_tools.push(json!({
-            "name": "cloak_tacit_registry",
-            "description": concat!(
-                "Read Cloak's pinned Tacit/STARFISH V2 + ERC-8810 mainnet contract registry, ",
-                "quantum status notice, and action-graph unblock preconditions. ",
-                "Offline, zero wallet access."
-            ),
-            "inputSchema": {"type": "object", "properties": {}}
-        }));
-        all_tools.push(json!({
-            "name": "cloak_starfish_verify_archive",
-            "description": concat!(
-                "Verify a public STARFISH V2 migration archive offline (SHA-256 tacit-v2-list, ",
-                "state chain, u128 totals). Does not verify SP1/Ziren ZK proofs; ",
-                "zero wallet access or network."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {"rawJson": {"type": "string"}},
-                "required": ["rawJson"]
-            }
-        }));
-        all_tools.push(json!({
-            "name": "cloak_seal_registry",
-            "description": "Read Cloak's pinned Sepolia SEAL deployment, private Aave V3 earn positions, prover headroom, and disclosures. No wallet access or network calls.",
-            "inputSchema": {"type": "object", "properties": {}}
-        }));
-        all_tools.push(json!({
-            "name": "cloak_seal_validate_address",
-            "description": "Validate a 1,758-character SEAL_... stealth payment address locally (suite, checksum, field and ML-KEM checks). No wallet access or network calls.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"address": {"type": "string"}},
-                "required": ["address"]
-            }
-        }));
-        all_tools.push(json!({
-            "name": "cloak_seal_draft_review",
-            "description": "Save a Sepolia SEAL payment, Aave earn convert, swap, or backup review draft in Private Inbox. No wallet access; execution requires Touch ID in Cloak.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "kind": {
-                        "type": "string",
-                        "enum": ["deposit", "send_reclaimable", "send_final", "convert", "withdraw", "rfq", "backup"]
-                    },
-                    "position": {"type": "string"},
-                    "amountHuman": {"type": "string"},
-                    "recipientSeal": {"type": "string"}
-                },
-                "required": ["kind"]
-            }
-        }));
-    }
-    all_tools.extend(all_domain_mcp_tool_definitions());
+    let all_tools = context_mcp_tools(allowed_tools.is_none());
     match method {
         "initialize" => (rpc_ok(id, json!({
             "protocolVersion": "2025-03-26",
@@ -364,565 +820,31 @@ pub async fn handle_mcp_jsonrpc_scoped(
             if let Some(allow) = allowed_tools
                 && (!allow.iter().any(|a| a == name) || !cloak_core::is_remote_mcp_safe_tool(name))
             {
-                return (rpc_err(id, -32003, format!("Tool '{name}' is not enabled on this Remote MCP Bridge lease."), Some(json!({"code": "remote_mcp_tool_forbidden"}))), 0);
+                return (
+                    rpc_err(
+                        id, -32003,
+                        format!("Tool '{name}' is not enabled on this Remote MCP Bridge lease."),
+                        Some(json!({"code": "remote_mcp_tool_forbidden"})),
+                    ),
+                    0,
+                );
             }
             let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-            let outcome: Result<Value, DoorFailure> = match name {
-                "cloak_get_profile" => authorize_scope(backend, app_id, app_name, ContextPermissionScope::ReadAiProfile, "MCP tool cloak_get_profile").await
-                    .map(|cats| json!({"entries": backend.read_profile((!cats.is_empty()).then_some(cats.as_slice()))})),
-                "cloak_search_library" => {
-                    let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim();
-                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 20) as usize;
-                    authorize_scope(backend, app_id, app_name, ContextPermissionScope::ReadLibraryFiles, &format!("MCP tool cloak_search_library ({query})")).await
-                        .map(|_| json!({"hits": backend.search_library(query, limit)}))
-                }
-                "cloak_get_memory" => authorize_scope(backend, app_id, app_name, ContextPermissionScope::ReadMemory, "MCP tool cloak_get_memory").await
-                    .map(|_| serde_json::to_value(backend.read_memory()).unwrap_or(json!({}))),
-                "cloak_get_projects" => authorize_scope(backend, app_id, app_name, ContextPermissionScope::ReadProjects, "MCP tool cloak_get_projects").await
-                    .map(|_| json!({"projects": backend.read_projects()})),
-                "cloak_write_draft" => {
-                    let str_arg = |k: &str| args.get(k).and_then(Value::as_str).map(ToString::to_string);
-                    let draft_req = ContextDraftRequest {
-                        title: str_arg("title").unwrap_or_default(),
-                        content: str_arg("content").unwrap_or_default(),
-                        destination: str_arg("destination"),
-                        folder_path: str_arg("folderPath").or_else(|| str_arg("folder_path")),
-                    };
-                    match authorize_scope_grant(backend, app_id, app_name, ContextPermissionScope::WriteDrafts, &format!("MCP tool cloak_write_draft ({})", draft_req.title.trim())).await {
-                        Ok(grant) => validate_and_write_draft(backend, app_id, app_name, &draft_req, grant.allowed_output_folder.as_deref())
-                            .map(|res| serde_json::to_value(res).unwrap_or(json!({}))),
-                        Err(e) => Err(e),
-                    }
-                }
-                "cloak_tacit_review" if allowed_tools.is_none() => {
-                    let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-                    match cloak_core::starfish::review_checklist(path) {
-                        Err(msg) => Err(DoorFailure::new(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_path",
-                            msg,
-                        )),
-                        Ok((title, content)) => {
-                            let req = ContextDraftRequest {
-                                title: title.into(),
-                                content: content.into(),
-                                destination: Some("inbox".into()),
-                                folder_path: None,
-                            };
-                            let grant = authorize_scope_grant(
-                                backend,
-                                app_id,
-                                app_name,
-                                ContextPermissionScope::WriteDrafts,
-                                "MCP tool cloak_tacit_review",
-                            )
-                            .await;
-                            match grant {
-                                Ok(g) if g.allowed_output_folder.is_some() => Err(DoorFailure::new(
-                                    StatusCode::FORBIDDEN,
-                                    "folder_not_approved",
-                                    concat!(
-                                        "cloak_tacit_review may only write drafts to Private Inbox. ",
-                                        "Grant unscoped write_drafts (Private Inbox) in Cloak ",
-                                        "Permission Center to unblock."
-                                    ),
-                                )),
-                                Ok(_) => validate_and_write_draft(
-                                    backend, app_id, app_name, &req, None,
-                                )
-                                .map(|r| serde_json::to_value(r).unwrap_or(json!({}))),
-                                Err(e) => Err(e),
-                            }
-                        }
-                    }
-                }
-                "cloak_tacit_registry" if allowed_tools.is_none() => {
-                    authorize_scope(
-                        backend,
-                        app_id,
-                        app_name,
-                        ContextPermissionScope::ReadProjects,
-                        "MCP tool cloak_tacit_registry",
-                    )
-                    .await
-                    .map(|_| {
-                        serde_json::to_value(cloak_core::starfish::registry_snapshot())
-                            .unwrap_or(json!({}))
-                    })
-                }
-                "cloak_starfish_verify_archive" if allowed_tools.is_none() => {
-                    let raw = args
-                        .get("rawJson")
-                        .or_else(|| args.get("raw_json"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    match authorize_scope(
-                        backend,
-                        app_id,
-                        app_name,
-                        ContextPermissionScope::ReadProjects,
-                        "MCP tool cloak_starfish_verify_archive",
-                    )
-                    .await
-                    {
-                        Ok(_) => match cloak_core::starfish::verify_archive(raw) {
-                            Ok(report) => Ok(json!({
-                                "report": report,
-                                "zkProofsVerifiedOffline": false,
-                                "note": concat!(
-                                    "Verified SHA-256 tacit-v2-list commitments, state chain, ",
-                                    "and u128 totals offline. SP1/Ziren ZK proofs are NOT ",
-                                    "verified offline."
-                                )
-                            })),
-                            Err(msg) => Err(DoorFailure::new(
-                                StatusCode::BAD_REQUEST,
-                                "invalid_archive",
-                                format!(
-                                    "{msg} Provide a complete public STARFISH JSON archive \
-                                     from genesis (<= 1 MiB) and do not retry an uncertain move."
-                                ),
-                            )),
-                        },
-                        Err(e) => Err(e),
-                    }
-                }
-                "cloak_seal_registry" if allowed_tools.is_none() => {
-                    authorize_scope(
-                        backend,
-                        app_id,
-                        app_name,
-                        ContextPermissionScope::ReadProjects,
-                        "MCP tool cloak_seal_registry",
-                    )
-                    .await
-                    .map(|_| {
-                        serde_json::to_value(cloak_core::seal::registry_snapshot(16 * 1_073_741_824))
-                            .unwrap_or(json!({}))
-                    })
-                }
-                "cloak_seal_validate_address" if allowed_tools.is_none() => {
-                    let addr = args.get("address").and_then(Value::as_str).unwrap_or("");
-                    match authorize_scope(
-                        backend,
-                        app_id,
-                        app_name,
-                        ContextPermissionScope::ReadProjects,
-                        "MCP tool cloak_seal_validate_address",
-                    )
-                    .await
-                    {
-                        Ok(_) => match cloak_core::seal::validate_seal_address(addr) {
-                            Ok(summary) => Ok(serde_json::to_value(summary).unwrap_or(json!({}))),
-                            Err(e) => Err(DoorFailure::new(StatusCode::BAD_REQUEST, e.code, e.message)),
-                        },
-                        Err(e) => Err(e),
-                    }
-                }
-                "cloak_seal_draft_review" if allowed_tools.is_none() => {
-                    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("");
-                    let pos = args.get("position").and_then(Value::as_str);
-                    let amt = args.get("amountHuman").and_then(Value::as_str);
-                    let rec = args.get("recipientSeal").and_then(Value::as_str);
-                    match cloak_core::seal::review_draft(kind, pos, amt, rec) {
-                        Err(e) => Err(DoorFailure::new(StatusCode::BAD_REQUEST, e.code, e.message)),
-                        Ok((title, content)) => {
-                            let req = ContextDraftRequest {
-                                title,
-                                content,
-                                destination: Some("inbox".into()),
-                                folder_path: None,
-                            };
-                            match authorize_scope_grant(
-                                backend,
-                                app_id,
-                                app_name,
-                                ContextPermissionScope::WriteDrafts,
-                                "MCP tool cloak_seal_draft_review",
-                            )
-                            .await
-                            {
-                                Ok(g) if g.allowed_output_folder.is_some() => Err(DoorFailure::new(
-                                    StatusCode::FORBIDDEN,
-                                    "folder_not_approved",
-                                    "cloak_seal_draft_review may only write drafts to Private Inbox.",
-                                )),
-                                Ok(_) => validate_and_write_draft(backend, app_id, app_name, &req, None)
-                                    .map(|r| serde_json::to_value(r).unwrap_or(json!({}))),
-                                Err(e) => Err(e),
-                            }
-                        }
-                    }
-                }
-                n if n.starts_with("cloak_imd_") => {
-                    let is_remote = allowed_tools.is_some();
-                    let offline = backend.offline_session_enforced();
-                    let rt = backend.taskmarket_runtime_context();
-                    let eff_profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
-                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, eff_profile, offline) {
-                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
-                    } else {
-                        let required_scope = if matches!(n, "cloak_imd_draft_request" | "cloak_imd_propose_request") {
-                            ContextPermissionScope::WriteDrafts
-                        } else {
-                            ContextPermissionScope::ReadProjects
-                        };
-                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                            Ok(_) => {
-                                let mut private_corpus: Vec<(String, String)> = Vec::new();
-                                if matches!(n, "cloak_imd_draft_request" | "cloak_imd_propose_request") {
-                                    for p in backend.read_projects() {
-                                        let body = p.local_notes.trim().to_string();
-                                        if !body.is_empty() { private_corpus.push((format!("Project: {}", p.name), body)); }
-                                    }
-                                    let mem = backend.read_memory();
-                                    if !mem.user_md.trim().is_empty() { private_corpus.push(("USER.md".into(), mem.user_md)); }
-                                    if !mem.memory_md.trim().is_empty() { private_corpus.push(("MEMORY.md".into(), mem.memory_md)); }
-                                }
-                                let (profile, tor_port, tor_unix) =
-                                    rt.unwrap_or((SecurityProfile::LocalOnly, None, None));
-                                let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
-                                let private_terms = backend.private_terms();
-                                let via_tor = profile.enforces_tor_and_cover() || backend.route_via_tor();
-                                let ctx = ImdMcpContext {
-                                    data_dir: &backend.taskmarket_data_dir(),
-                                    security_profile: profile,
-                                    offline,
-                                    via_tor,
-                                    tor_proxy: tor_proxy.as_deref(),
-                                    private_terms: &private_terms,
-                                    private_corpus: &private_corpus,
-                                };
-                                dispatch_imd_mcp_tool(n, &args, &ctx).await.map_err(
-                                    |(st, code, msg)| {
-                                        DoorFailure::new(
-                                            StatusCode::from_u16(st)
-                                                .unwrap_or(StatusCode::BAD_REQUEST),
-                                            code,
-                                            msg,
-                                        )
-                                    },
-                                )
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                }
-                n if n.starts_with("cloak_tm_") => {
-                    let is_remote = allowed_tools.is_some();
-                    let offline = backend.offline_session_enforced();
-                    let rt = backend.taskmarket_runtime_context();
-                    let eff_profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
-                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, eff_profile, offline) {
-                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
-                    } else {
-                        let required_scope = match n {
-                            "cloak_tm_stage_and_check" => if is_remote && args.get("inlineContent").is_some() { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadLibraryFiles },
-                            "cloak_tm_abstract_task" | "cloak_tm_draft_task_request" | "cloak_tm_register_holdout_suite" | "cloak_tm_deabstract_submission" | "cloak_tm_propose_action" | "cloak_tm_record_dead_end" => ContextPermissionScope::WriteDrafts,
-                            "cloak_tm_get_task" if args.get("createWorkspace").and_then(Value::as_bool).unwrap_or(false) => ContextPermissionScope::WriteDrafts,
-                            _ => ContextPermissionScope::ReadProjects,
-                        };
-                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                            Ok(_) => {
-                                let gate = backend.taskmarket_gate();
-                                let _guard = match gate { Some(ref g) => Some(g.lock().await), None => None };
-                                let private_corpus = if domain_needs_private_corpus(n) { collect_private_corpus(backend) } else { Vec::new() };
-                                let runtime_sync = if offline {
-                                    Some((SecurityProfile::LocalOnly, None, None))
-                                } else {
-                                    rt
-                                };
-                                let ctx = cloak_core::TaskmarketMcpContext {
-                                    caller_label: Some(app_name.to_string()),
-                                    is_remote,
-                                    runtime_sync,
-                                    private_corpus,
-                                };
-                                let res = cloak_core::dispatch_taskmarket_mcp_tool_with_context(&backend.taskmarket_data_dir(), n, &args, &ctx)
-                                    .await
-                                    .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg));
-                                if n == "cloak_tm_propose_action"
-                                    && let Ok(ref val) = res
-                                    && let Some(op) = val.get("operation")
-                                {
-                                    backend.on_taskmarket_proposal(op);
-                                } else if n == "cloak_tm_notify_match"
-                                    && let Ok(ref val) = res
-                                    && val.get("notified").and_then(Value::as_bool) == Some(true)
-                                    && let Some(alert) = val.get("alert")
-                                {
-                                    backend.on_taskmarket_proposal(alert);
-                                }
-                                res
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                }
-                n if n.starts_with("cloak_poidh_") => {
-                    let is_remote = allowed_tools.is_some();
-                    let offline = backend.offline_session_enforced();
-                    let (profile, tor_port, tor_unix) = backend
-                        .taskmarket_runtime_context()
-                        .unwrap_or((SecurityProfile::LocalOnly, None, None));
-                    let eff_profile = if offline { SecurityProfile::LocalOnly } else { profile };
-                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, Some(eff_profile), offline) {
-                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
-                    } else {
-                        let required_scope = if n == "cloak_poidh_propose_tx" {
-                            ContextPermissionScope::WriteDrafts
-                        } else if n == "cloak_poidh_preflight_proof"
-                            && args.get("filePath").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
-                        {
-                            ContextPermissionScope::ReadLibraryFiles
-                        } else {
-                            ContextPermissionScope::ReadProjects
-                        };
-                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                            Ok(_) => {
-                                let private_corpus = if domain_needs_private_corpus(n) {
-                                    collect_private_corpus(backend)
-                                } else {
-                                    Vec::new()
-                                };
-                                let private_terms: Vec<String> = if domain_needs_private_corpus(n) {
-                                    backend
-                                        .read_projects()
-                                        .into_iter()
-                                        .flat_map(|p| cloak_core::PrivacyShieldPolicy::parse_private_terms(&p.private_terms))
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-                                let data_dir = backend.taskmarket_data_dir();
-                                let tor_proxy = tor_unix.or_else(|| tor_port.map(|p| format!("socks5h://127.0.0.1:{p}")));
-                                let policy_epoch = cloak_core::agent_home::PolicyEpochStore::open(&data_dir)
-                                    .current(Utc::now())
-                                    .ok()
-                                    .flatten()
-                                    .map(|s| s.policy_epoch)
-                                    .unwrap_or(0);
-                                let ctx = PoidhMcpContext {
-                                    data_dir: &data_dir,
-                                    is_remote,
-                                    security_profile: eff_profile,
-                                    offline,
-                                    prefer_tor: true,
-                                    tor_socks_proxy: tor_proxy.as_deref(),
-                                    private_terms: &private_terms,
-                                    private_corpus: &private_corpus,
-                                    app_name: Some(app_name),
-                                    policy_epoch,
-                                };
-                                dispatch_poidh_mcp_tool(n, &args, &ctx)
-                                    .await
-                                    .map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg))
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                }
-                n if n.starts_with("cloak_swarm_") => {
-                    let is_remote = allowed_tools.is_some();
-                    let offline = backend.offline_session_enforced();
-                    let rt = backend.taskmarket_runtime_context();
-                    let profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
-                    if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, profile, offline) {
-                        Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
-                    } else {
-                        let required_scope = match n {
-                            "cloak_swarm_dedupe_scan" => ContextPermissionScope::ReadLibraryFiles,
-                            "cloak_swarm_propose_download" | "cloak_swarm_export_hf_cache" => ContextPermissionScope::WriteDrafts,
-                            _ => ContextPermissionScope::ReadProjects,
-                        };
-                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                            Ok(_) => {
-                                let ctx = DomainMcpCallContext {
-                                    caller_label: Some(app_name.to_string()),
-                                    is_remote,
-                                    security_profile: profile,
-                                    offline_session_enforced: offline,
-                                    require_tor: Some(backend.route_via_tor()),
-                                    tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
-                                    tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
-                                    private_terms: backend.private_terms(),
-                                    private_corpus: Vec::new(),
-                                };
-                                let backend_c = Arc::clone(backend);
-                                let tool_name = n.to_string();
-                                let args_owned = args.clone();
-                                tokio::task::spawn_blocking(move || backend_c.dispatch_swarm_mcp_tool(&tool_name, &args_owned, &ctx))
-                                    .await
-                                    .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "swarm_mcp_join", e.to_string()))
-                                    .and_then(|r| {
-                                        r.map_err(|(st, code, msg)| {
-                                            DoorFailure::new(
-                                                StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST),
-                                                code,
-                                                msg,
-                                            )
-                                        })
-                                    })
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                }
-                n if cloak_core::find_domain_for_tool(n).is_some_and(|d| {
-                    !matches!(
-                        d.domain_id,
-                        "taskmarket" | "imd" | "pearl" | "poidh" | "model_swarm"
-                    )
-                }) => {
-                    let is_remote = allowed_tools.is_some();
-                    let action = args.get("action").and_then(Value::as_str);
-                    let required_scopes: &[ContextPermissionScope] = match n {
-                        "cloak_regents_describe" | "cloak_regents_prepare" => &[],
-                        "cloak_mol_stage_upload" if is_remote && args.get("inlineContent").is_some() => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_mol_stage_upload" => &[ContextPermissionScope::ReadLibraryFiles],
-                        "cloak_bio_stage_openlabs_post" | "cloak_bio_propose_openlabs_post" | "cloak_bio_propose_launch_action" | "cloak_mol_propose_upload" | "cloak_mol_propose_role_change" | "cloak_mol_propose_tokenization" | "cloak_science_reconcile_op" | "cloak_arkhai_propose_deal" => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_notebook_attach_file" => &[ContextPermissionScope::ReadLibraryFiles],
-                        "cloak_notebook_list" | "cloak_notebook_get" | "cloak_notebook_get_cells" | "cloak_notebook_get_outputs" => &[ContextPermissionScope::ReadProjects],
-                        _ if n.starts_with("cloak_notebook_") => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_models_adopt_scan" if args.get("adoptPath").and_then(Value::as_str).is_some() => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_models_adopt_scan" => &[ContextPermissionScope::ReadLibraryFiles],
-                        "cloak_sessions_import_scrub" | "cloak_kv_cache_inspect" => &[ContextPermissionScope::ReadMemory],
-                        "cloak_lora_plan_or_propose" if action == Some("propose") => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_routines_manage" if matches!(action, Some("upsert" | "remove")) => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_speculative_check" if args.get("baselineTps").and_then(Value::as_f64).is_none() || args.get("draftTps").and_then(Value::as_f64).is_none() => &[ContextPermissionScope::ReadLibraryFiles],
-                        "cloak_yukon_inspect_checkout" => &[ContextPermissionScope::ReadLibraryFiles],
-                        "cloak_yukon_stage_candidate" => &[ContextPermissionScope::ReadLibraryFiles, ContextPermissionScope::WriteDrafts],
-                        "cloak_yukon_propose_submission" => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_yukon_ledger" if action != Some("list") => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_zama_propose_payment" => &[ContextPermissionScope::WriteDrafts],
-                        "cloak_darkbloom_switch_model" | "cloak_darkbloom_autopilot" => &[ContextPermissionScope::WriteDrafts],
-                        _ => &[ContextPermissionScope::ReadProjects],
-                    };
-                    let mut auth_res: Result<(), DoorFailure> = Ok(());
-                    for &scope in required_scopes {
-                        if let Err(e) = authorize_scope(backend, app_id, app_name, scope, &format!("MCP tool {n}")).await {
-                            auth_res = Err(e);
-                            break;
-                        }
-                    }
-                    match auth_res {
-                        Ok(()) => {
-                            let private_corpus = if domain_needs_private_corpus(n) { collect_private_corpus(backend) } else { Vec::new() };
-                            let private_terms: Vec<String> = if domain_needs_private_corpus(n) {
-                                let mut merged = backend.private_terms();
-                                for term in backend
-                                    .read_projects()
-                                    .into_iter()
-                                    .flat_map(|p| cloak_core::PrivacyShieldPolicy::parse_private_terms(&p.private_terms))
-                                {
-                                    if !merged.iter().any(|x| x.eq_ignore_ascii_case(&term)) {
-                                        merged.push(term);
-                                    }
-                                }
-                                merged
-                            } else {
-                                Vec::new()
-                            };
-                            let rt = backend.taskmarket_runtime_context();
-                            let offline = backend.offline_session_enforced();
-                            let profile = rt.as_ref().map(|(sp, _, _)| if offline { SecurityProfile::LocalOnly } else { *sp });
-                            let ctx = DomainMcpCallContext {
-                                caller_label: Some(app_name.to_string()),
-                                is_remote,
-                                security_profile: profile,
-                                offline_session_enforced: offline,
-                                require_tor: Some(backend.route_via_tor()),
-                                tor_socks_port: rt.as_ref().and_then(|(_, p, _)| *p),
-                                tor_socks_unix_path: rt.and_then(|(_, _, u)| u),
-                                private_terms,
-                                private_corpus,
-                            };
-                            let data_dir = backend.taskmarket_data_dir();
-                            let home = cloak_core::user_home_dir().unwrap_or_else(|| data_dir.clone());
-                            let tool_name = n.to_string();
-                            let args_owned = args.clone();
-                            tokio::task::spawn_blocking(move || dispatch_domain_mcp_tool_sync(&data_dir, &home, &tool_name, &args_owned, &ctx))
-                                .await
-                                .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "mcp_worker_error", e.to_string()))
-                                .and_then(|r| r.map_err(|(st, code, msg)| DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_REQUEST), code, msg)))
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                n if n.starts_with("cloak_pack_") => {
-                    let is_remote = allowed_tools.is_some();
-                    if is_remote && n == "cloak_pack_rehearse_handoff" {
-                        Err(DoorFailure::new(StatusCode::FORBIDDEN, "remote_mcp_tool_forbidden", format!("Tool '{n}' is not permitted over Remote MCP Bridge.")))
-                    } else {
-                        let required_scope = if n == "cloak_pack_rehearse_handoff" { ContextPermissionScope::WriteDrafts } else { ContextPermissionScope::ReadProjects };
-                        match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                            Ok(_) => {
-                                let (data_dir, tool_name, args_owned) = (backend.taskmarket_data_dir(), n.to_string(), args.clone());
-                                let ctx = cloak_core::AgentHomeMcpContext {
-                                    principal_id: Some(app_id), caller_label: app_name.to_string(), harness_id: None, is_remote,
-                                    security_profile: backend.taskmarket_runtime_context().map(|(sp, _, _)| sp),
-                                    offline_session_enforced: backend.offline_session_enforced(),
-                                };
-                                tokio::task::spawn_blocking(move || cloak_core::dispatch_agent_home_mcp_tool(&data_dir, &tool_name, &args_owned, &ctx))
-                                    .await
-                                    .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "agent_home_mcp_join", e.to_string()))
-                                    .and_then(|r| r.map_err(|e| DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_REQUEST), e.code(), e.to_string())))
-                            }
-                            Err(e) => Err(e),
-                        }
-                    }
-                }
-                n if n.starts_with("cloak_pearl_") => {
-                    let is_remote = allowed_tools.is_some();
-                    let required_scope = if n == "cloak_pearl_propose_run" {
-                        ContextPermissionScope::WriteDrafts
-                    } else {
-                        ContextPermissionScope::ReadProjects
-                    };
-                    match authorize_scope(backend, app_id, app_name, required_scope, &format!("MCP tool {n}")).await {
-                        Ok(_) => {
-                            let offline = backend.offline_session_enforced();
-                            let profile = if offline {
-                                SecurityProfile::LocalOnly
-                            } else {
-                                backend.taskmarket_runtime_context().map_or(SecurityProfile::LocalOnly, |c| c.0)
-                            };
-                            if let Err((st, code, msg)) = cloak_core::validate_remote_domain_mcp_call(n, is_remote, Some(profile), offline) {
-                                Err(DoorFailure::new(StatusCode::from_u16(st).unwrap_or(StatusCode::FORBIDDEN), code, msg))
-                            } else if offline && (is_remote || n == "cloak_pearl_propose_run") {
-                                Err(DoorFailure::new(
-                                    StatusCode::FORBIDDEN,
-                                    "network_gate_blocked",
-                                    "Strict Offline Session blocks Pearl cloud runs and remote MCP access.",
-                                ))
-                            } else {
-                                let data_dir = backend.taskmarket_data_dir();
-                                let p_ctx = cloak_core::PearlMcpDispatchContext {
-                                    data_dir: &data_dir,
-                                    security_profile: profile,
-                                    has_api_key: backend.pearl_has_api_key(),
-                                    is_remote_lease: is_remote,
-                                    offline_session_enforced: offline,
-                                };
-                                cloak_core::dispatch_pearl_mcp_tool(&p_ctx, n, &args).map_err(|e| {
-                                    DoorFailure::new(StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::BAD_REQUEST), e.code(), e.to_string())
-                                })
-                            }
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => return (rpc_err(id, -32601, format!("Unknown tool '{name}'"), None), 0),
-            };
-            match outcome {
-                Ok(mut data) => {
+            match dispatch_mcp_tool_call(backend, app_id, app_name, name, &args, allowed_tools.is_some()).await {
+                Ok(None) => (rpc_err(id, -32601, format!("Unknown tool '{name}'"), None), 0),
+                Ok(Some(mut data)) => {
                     let mut redacted = 0usize;
                     if redact_secrets_on_response {
                         let raw = serde_json::to_vec(&data).unwrap_or_default();
                         let (clean, n) = cloak_core::redact_remote_mcp_json_secrets(&raw);
-                        if n > 0 && let Ok(v) = serde_json::from_slice::<Value>(&clean) { data = v; redacted = n; }
+                        if n > 0 && let Ok(v) = serde_json::from_slice::<Value>(&clean) {
+                            data = v;
+                            redacted = n;
+                        }
                     }
-                    (rpc_ok(id, json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&data).unwrap_or_default()}], "structuredContent": data})), redacted)
+                    let text = serde_json::to_string_pretty(&data).unwrap_or_default();
+                    let payload = json!({"content": [{"type": "text", "text": text}], "structuredContent": data});
+                    (rpc_ok(id, payload), redacted)
                 }
                 Err(err) => (rpc_err(id, -32003, err.message, Some(json!({"code": err.code}))), 0),
             }

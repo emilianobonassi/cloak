@@ -1137,65 +1137,32 @@ pub fn dispatch_yukon_ops_action(
     policy_epoch: u64,
     private_terms: &[String],
 ) -> Result<Value, YukonError> {
+    let opt = |key: &str| params.get(key).and_then(Value::as_str);
+    let opt_uuid = |key: &str| opt(key).and_then(|s| Uuid::parse_str(s).ok());
     let parse_uuid = |key: &str| -> Result<Uuid, YukonError> {
-        params
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or_else(|| {
-                YukonError::new("invalid_params", format!("Valid UUID '{key}' is required."))
-            })
+        opt_uuid(key).ok_or_else(|| YukonError::new("invalid_params", format!("Valid UUID '{key}' is required.")))
     };
+    let op_json = |op: YukonSubmissionOp| Ok(serde_json::json!({ "op": op }));
     match action {
-        "list" => {
-            let track_id = params
-                .get("trackId")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let ops = list_ops(data_dir, track_id)?;
-            Ok(serde_json::json!({ "ops": ops }))
-        }
+        "list" => Ok(serde_json::json!({ "ops": list_ops(data_dir, opt_uuid("trackId"))? })),
         "stage" => {
-            let input: YukonStageCandidateInput =
-                serde_json::from_value(params.clone()).map_err(|e| {
-                    YukonError::new("invalid_params", format!("Invalid stage payload: {e}"))
-                })?;
-            let by = params
-                .get("proposedBy")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let op = stage_candidate(data_dir, input, by)?;
-            Ok(serde_json::json!({ "op": op }))
+            let input: YukonStageCandidateInput = serde_json::from_value(params.clone())
+                .map_err(|e| YukonError::new("invalid_params", format!("Invalid stage payload: {e}")))?;
+            op_json(stage_candidate(data_dir, input, opt("proposedBy").map(ToOwned::to_owned))?)
         }
         "propose" => {
             let input: YukonProposeSubmissionInput = serde_json::from_value(params.clone())
-                .map_err(|e| {
-                    YukonError::new("invalid_params", format!("Invalid propose payload: {e}"))
-                })?;
-            let by = params
-                .get("proposedBy")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let op = propose_submission(data_dir, input, private_terms, &[], by)?;
-            Ok(serde_json::json!({ "op": op }))
+                .map_err(|e| YukonError::new("invalid_params", format!("Invalid propose payload: {e}")))?;
+            op_json(propose_submission(data_dir, input, private_terms, &[], opt("proposedBy").map(ToOwned::to_owned))?)
         }
         "approve" => {
             let op_id = parse_uuid("opId")?;
-            let principal = params
-                .get("approvingPrincipalId")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .unwrap_or_else(Uuid::new_v4);
-            let device = params
-                .get("approvingDeviceId")
-                .and_then(Value::as_str)
-                .unwrap_or("cloak-local-owner");
+            let principal = opt_uuid("approvingPrincipalId").unwrap_or_else(Uuid::new_v4);
+            let device = opt("approvingDeviceId").unwrap_or("cloak-local-owner");
             let ttl = params.get("ttlSecs").and_then(Value::as_i64).unwrap_or(300);
             let now = Utc::now();
-            let policy =
-                policy_snapshot_from_posture(profile, offline_session_enforced, policy_epoch, now)?;
-            let op = approve_proposal(data_dir, op_id, &policy, principal, device, ttl, now)?;
-            Ok(serde_json::json!({ "op": op }))
+            let policy = policy_snapshot_from_posture(profile, offline_session_enforced, policy_epoch, now)?;
+            op_json(approve_proposal(data_dir, op_id, &policy, principal, device, ttl, now)?)
         }
         "reconcile" => {
             let op_id = parse_uuid("opId")?;
@@ -1204,60 +1171,26 @@ pub fn dispatch_yukon_ops_action(
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()
-                .map_err(|e| {
-                    YukonError::new("invalid_params", format!("Invalid receipts array: {e}"))
-                })?
+                .map_err(|e| YukonError::new("invalid_params", format!("Invalid receipts array: {e}")))?
                 .unwrap_or_default();
-            let solver_id = params
-                .get("solverAccountId")
-                .and_then(Value::as_str)
-                .and_then(|s| Uuid::parse_str(s).ok());
-            let op = reconcile_submission(data_dir, op_id, &receipts, solver_id)?;
-            Ok(serde_json::json!({ "op": op }))
+            op_json(reconcile_submission(data_dir, op_id, &receipts, opt_uuid("solverAccountId"))?)
         }
         "resolve" => {
             let op_id = parse_uuid("opId")?;
             let remote_id = match params.get("remoteSubmissionId") {
                 None | Some(Value::Null) => None,
-                Some(Value::String(raw)) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(Uuid::parse_str(trimmed).map_err(|_| {
-                            YukonError::new(
-                                "invalid_params",
-                                "remoteSubmissionId must be a valid UUID.",
-                            )
-                        })?)
-                    }
-                }
+                Some(Value::String(raw)) if raw.trim().is_empty() => None,
+                Some(Value::String(raw)) => Some(Uuid::parse_str(raw.trim()).map_err(|_| {
+                    YukonError::new("invalid_params", "remoteSubmissionId must be a valid UUID.")
+                })?),
                 Some(_) => {
-                    return Err(YukonError::new(
-                        "invalid_params",
-                        "remoteSubmissionId must be a UUID string or null.",
-                    ));
+                    return Err(YukonError::new("invalid_params", "remoteSubmissionId must be a UUID string or null."));
                 }
             };
-            let note = params
-                .get("resolutionNote")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let op = resolve_needs_attention(data_dir, op_id, remote_id, note)?;
-            Ok(serde_json::json!({ "op": op }))
+            op_json(resolve_needs_attention(data_dir, op_id, remote_id, opt("resolutionNote").unwrap_or(""))?)
         }
-        "withdraw" => {
-            let op_id = parse_uuid("opId")?;
-            let op = withdraw_proposal(data_dir, op_id)?;
-            Ok(serde_json::json!({ "op": op }))
-        }
-        "clear_local" => {
-            let cleared = clear_local_ops(data_dir)?;
-            Ok(serde_json::json!({ "cleared": cleared }))
-        }
-        _ => Err(YukonError::new(
-            "invalid_params",
-            format!("Unsupported yukon.ops action '{action}'."),
-        )),
+        "withdraw" => op_json(withdraw_proposal(data_dir, parse_uuid("opId")?)?),
+        "clear_local" => Ok(serde_json::json!({ "cleared": clear_local_ops(data_dir)? })),
+        _ => Err(YukonError::new("invalid_params", format!("Unsupported yukon.ops action '{action}'."))),
     }
 }
