@@ -1,14 +1,23 @@
 //! Shared Cloak UI Kit primitives over GPUI Kit `1.0+`.
 //!
 //! Implements `docs/design-guide.md` (Apple macOS System Settings craft):
-//! - Calm neutral grouped surfaces with hairline borders and inset dividers (zero nested cards)
-//! - Strict color discipline (90% neutral, pure blue links/primary CTA, sparing green/orange/red)
-//! - Okabe-Ito colorblind-safe privacy posture indicators paired with explicit non-color markers
-//! - Structurally safe formatting (`middle_truncate`, `human_plural`, `format_bytes`, `format_usd`)
-//! - Opt-in "Agent Details" metadata cards (`Settings -> Advanced -> Show Agent Tooltips`)
-//! - Dev-only `/break-ui` worst-case mode enum (`BreakUiMode`).
+//! calm neutral grouped surfaces with hairline borders, strict color discipline,
+//! Okabe-Ito colorblind-safe privacy posture badges, safe formatters,
+//! opt-in Agent Details cards, and dev-only `/break-ui` `BreakUiMode`.
 
 extern crate gpui_kit as gpui;
+
+mod widgets;
+pub use widgets::{
+    Btn, SphereViewRegistry, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH, WORST_NAME, WORST_URL,
+    WindowStateStore, WindowStoreGlobal, act_btn, action_group, action_row, adaptive_row,
+    break_ui_toolbar, btn, card_box, check_row, choice_btn, choice_strip, col, compact_scroll_tabs,
+    dev_preview_banner, empty_group, empty_state_card, ensure_global_window_eviction, grouped_rows,
+    header_bar, kv_group, kv_row, kv_sub, mark_deep_link_consumed, metrics_rows, modal_frame,
+    padded_quiet, parse_deep_link_sub_route, pick, pipe_parse, row_wrap, scroll_pane, section_kv,
+    selectable_vlist_row, sidebar_rail, status_pill, switch_row, v_scroll, virtual_list_frame,
+    vlist_flex_frame, vlist_row, window_mount_hook, wrap_bar,
+};
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -167,10 +176,34 @@ impl AgentDetailsSpec {
     }
 }
 
+pub(crate) fn rounded_surface(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+/// Renders a quiet muted metadata label.
+pub fn quiet_value(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+pub(crate) fn labeled_stack(title: Div, subtitle: Option<SharedString>, cx: &App) -> Div {
+    v_flex()
+        .gap_0p5()
+        .child(title.text_color(cx.theme().foreground))
+        .when_some(subtitle, |col, sub| col.child(quiet_value(sub, cx)))
+}
+
 /// Renders a compact Okabe-Ito privacy posture pill with explicit text + shape marker.
 pub fn privacy_pill(label: impl Into<SharedString>, tone: PrivacyBadgeTone, cx: &App) -> Div {
-    let accent = rgb(tone.accent_hex());
-    let text: SharedString = format!("{} {}", tone.shape_marker(), label.into()).into();
     h_flex()
         .flex_shrink_0()
         .px_2()
@@ -180,10 +213,10 @@ pub fn privacy_pill(label: impl Into<SharedString>, tone: PrivacyBadgeTone, cx: 
         .rounded_sm()
         .bg(cx.theme().secondary)
         .border_1()
-        .border_color(accent)
+        .border_color(rgb(tone.accent_hex()))
         .text_xs()
         .text_color(cx.theme().foreground)
-        .child(text)
+        .child(format!("{} {}", tone.shape_marker(), label.into()))
 }
 
 /// Renders an Apple System Settings grouped surface card (`10px` radius, hairline border).
@@ -193,32 +226,17 @@ pub fn section_card(
     subtitle: Option<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
-    let mut card = v_flex()
-        .id(id)
-        .w_full()
-        .min_w_0()
+    rounded_surface(id, cx)
         .p_3()
         .gap_2()
-        .rounded(px(10.))
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
         .child(
             div()
                 .text_xs()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
                 .child(title.into()),
-        );
-    if let Some(sub) = subtitle {
-        card = card.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(sub),
-        );
-    }
-    card
+        )
+        .when_some(subtitle, |c, sub| c.child(quiet_value(sub, cx)))
 }
 
 /// Renders an Apple System Settings section header placed *above* a grouped card.
@@ -227,35 +245,18 @@ pub fn section_header(
     subtitle: Option<SharedString>,
     cx: &App,
 ) -> Div {
-    let mut header = v_flex().w_full().min_w_0().gap_0p5().child(
-        div()
-            .text_sm()
-            .font_semibold()
-            .text_color(cx.theme().foreground)
-            .child(title.into()),
-    );
-    if let Some(sub) = subtitle {
-        header = header.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(sub),
-        );
-    }
-    header
+    labeled_stack(
+        div().text_sm().font_semibold().child(title.into()),
+        subtitle,
+        cx,
+    )
+    .w_full()
+    .min_w_0()
 }
 
-/// Renders a clean Apple Settings grouped container (10px radius, hairline border, vertical rows).
+/// Renders a clean Apple Settings grouped container (`10px` radius, hairline border, vertical rows).
 pub fn settings_group(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
-    v_flex()
-        .id(id)
-        .w_full()
-        .min_w_0()
-        .rounded(px(10.))
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
-        .overflow_hidden()
+    rounded_surface(id, cx).overflow_hidden()
 }
 
 /// Renders an inset hairline divider between rows inside `settings_group`.
@@ -263,29 +264,20 @@ pub fn row_divider(cx: &App) -> Div {
     div().w_full().h(px(1.)).bg(cx.theme().border)
 }
 
-/// Renders a single labeled Apple Settings row with guaranteed flex-overflow safety:
-/// left column has `flex_1().min_w_0()` and right control has `flex_shrink_0()`.
+/// Renders a single labeled Apple Settings row with guaranteed flex-overflow safety.
 pub fn settings_row(
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
     right: impl IntoElement,
     cx: &App,
 ) -> Div {
-    let mut left = v_flex().flex_1().min_w_0().gap_0p5().child(
-        div()
-            .text_sm()
-            .font_medium()
-            .text_color(cx.theme().foreground)
-            .child(title.into()),
-    );
-    if let Some(sub) = subtitle {
-        left = left.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(sub),
-        );
-    }
+    let left = labeled_stack(
+        div().text_sm().font_medium().child(title.into()),
+        subtitle,
+        cx,
+    )
+    .flex_1()
+    .min_w_0();
     h_flex()
         .w_full()
         .min_w_0()
@@ -298,14 +290,6 @@ pub fn settings_row(
         .child(h_flex().flex_shrink_0().items_center().gap_2().child(right))
 }
 
-/// Renders a quiet right-aligned metadata value inside `settings_row`.
-pub fn quiet_value(text: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.into())
-}
-
 /// Renders a disciplined Cloak notice callout (Neutral / InfoBlue / LiveGreen / SecurityOrange / ErrorRed).
 pub fn notice_banner(
     tone: NoticeTone,
@@ -313,33 +297,20 @@ pub fn notice_banner(
     body: Option<SharedString>,
     cx: &App,
 ) -> Div {
-    let border = rgb(tone.border_hex(cx.theme().is_dark()));
-    let mut box_el = v_flex()
-        .w_full()
-        .min_w_0()
-        .px_3()
-        .py_2p5()
-        .gap_1()
-        .rounded(px(10.))
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(border)
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .text_color(cx.theme().foreground)
-                .child(title.into()),
-        );
-    if let Some(text) = body {
-        box_el = box_el.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(text),
-        );
-    }
-    box_el
+    labeled_stack(
+        div().text_xs().font_semibold().child(title.into()),
+        body,
+        cx,
+    )
+    .w_full()
+    .min_w_0()
+    .px_3()
+    .py_2p5()
+    .gap_1()
+    .rounded(px(10.))
+    .bg(cx.theme().secondary)
+    .border_1()
+    .border_color(rgb(tone.border_hex(cx.theme().is_dark())))
 }
 
 /// Renders a calm sphere page header with title, optional subtitle, and optional right action slot.
@@ -349,21 +320,13 @@ pub fn page_header(
     right_slot: Option<AnyElement>,
     cx: &App,
 ) -> Div {
-    let mut left = v_flex().flex_1().min_w_0().gap_0p5().child(
-        div()
-            .text_lg()
-            .font_semibold()
-            .text_color(cx.theme().foreground)
-            .child(title.into()),
-    );
-    if let Some(sub) = subtitle {
-        left = left.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(sub),
-        );
-    }
+    let left = labeled_stack(
+        div().text_lg().font_semibold().child(title.into()),
+        subtitle,
+        cx,
+    )
+    .flex_1()
+    .min_w_0();
     h_flex()
         .w_full()
         .min_w_0()
@@ -384,7 +347,7 @@ pub fn metric_tile(
     sub: Option<SharedString>,
     cx: &App,
 ) -> Div {
-    let mut tile = v_flex()
+    v_flex()
         .flex_1()
         .min_w(px(130.))
         .p_3()
@@ -393,28 +356,15 @@ pub fn metric_tile(
         .bg(cx.theme().secondary)
         .border_1()
         .border_color(cx.theme().border)
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label.into()),
-        )
+        .child(quiet_value(label, cx))
         .child(
             div()
                 .text_base()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
                 .child(value.into()),
-        );
-    if let Some(s) = sub {
-        tile = tile.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(s),
-        );
-    }
-    tile
+        )
+        .when_some(sub, |t, s| t.child(quiet_value(s, cx)))
 }
 
 /// Renders an opt-in Agent Details bar when `show_agent_tooltips` is enabled in Advanced settings.
@@ -454,12 +404,7 @@ pub fn agent_details_strip(
                     spec.element_id,
                     spec.tier.label()
                 )))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} · {}", spec.boundary, tools)),
-                ),
+                .child(quiet_value(format!("{} · {}", spec.boundary, tools), cx)),
         )
         .child(
             Button::new(format!("agent-copy-{}", spec.element_id))
@@ -470,7 +415,7 @@ pub fn agent_details_strip(
         )
 }
 
-/// Truncates a long identifier, hash, path, or email in the middle so both prefix and suffix stay visible.
+/// Truncates a long identifier, hash, path, or email in the middle so prefix and suffix stay visible.
 pub fn middle_truncate(input: &str, max_chars: usize) -> String {
     let chars: Vec<char> = input.chars().collect();
     if chars.len() <= max_chars || max_chars < 5 {
@@ -478,18 +423,13 @@ pub fn middle_truncate(input: &str, max_chars: usize) -> String {
     }
     let keep_start = (max_chars - 1) / 2;
     let keep_end = max_chars - 1 - keep_start;
-    let mut out = String::with_capacity(input.len().min(max_chars * 4));
-    for c in &chars[..keep_start] {
-        out.push(*c);
-    }
+    let mut out: String = chars[..keep_start].iter().collect();
     out.push('…');
-    for c in &chars[chars.len() - keep_end..] {
-        out.push(*c);
-    }
+    out.extend(&chars[chars.len() - keep_end..]);
     out
 }
 
-/// Truncates trailing metadata cleanly at grapheme/char boundaries with an ellipsis.
+/// Truncates trailing metadata cleanly at char boundaries with an ellipsis.
 pub fn end_truncate(input: &str, max_chars: usize) -> String {
     let chars: Vec<char> = input.chars().collect();
     if chars.len() <= max_chars || max_chars < 2 {

@@ -12,53 +12,39 @@ mod shell;
 mod state;
 
 use crate::workspace::WorkspaceWindow;
+use cloak_ui_kit::SphereViewRegistry;
 use gpui_kit::*;
 use state::RegentsWorkbenchView;
-use std::collections::HashMap;
-
-#[derive(Default)]
-struct RegentsSphereRegistry {
-    views: HashMap<EntityId, Entity<RegentsWorkbenchView>>,
-}
-
-impl Global for RegentsSphereRegistry {}
 
 pub(crate) fn remove_regents_view(ws_id: EntityId, cx: &mut App) {
-    if !cx.has_global::<RegentsSphereRegistry>() {
-        return;
-    }
-    cx.update_global::<RegentsSphereRegistry, _>(|reg, _| {
-        reg.views.remove(&ws_id);
-    });
+    SphereViewRegistry::<RegentsWorkbenchView>::remove(ws_id, cx);
 }
 
 impl WorkspaceWindow {
+    fn regents_view(&self, cx: &mut Context<Self>) -> Entity<RegentsWorkbenchView> {
+        let (ws_id, ws_entity, svc) = (cx.entity_id(), cx.entity(), self.service.clone());
+        let (sess_ent, host_ent) = (self.session.clone(), self.host_readonly.clone());
+        let initial_sess = self.session.read(cx).clone();
+        SphereViewRegistry::get_or_insert(ws_id, cx, |cx| {
+            RegentsWorkbenchView::new(ws_entity, svc, sess_ent, host_ent, &initial_sess, cx)
+        })
+    }
+
+    pub fn apply_regents_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.regents_view(cx);
+        view.update(cx, |v, cx| {
+            v.apply_sub_route(sub, item_id);
+            cx.notify();
+        });
+    }
+
     pub(crate) fn render_regents_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ws_id = cx.entity_id();
-        let existing = cx
-            .try_global::<RegentsSphereRegistry>()
-            .and_then(|reg| reg.views.get(&ws_id).cloned());
-
-        let view = if let Some(v) = existing {
-            v
-        } else {
-            let ws_entity = cx.entity();
-            let svc = self.service.clone();
-            let sess_ent = self.session.clone();
-            let host_ent = self.host_readonly.clone();
-            let initial_sess = self.session.read(cx).clone();
-            let created = cx.new(|cx| {
-                RegentsWorkbenchView::new(ws_entity, svc, sess_ent, host_ent, &initial_sess, cx)
-            });
-            if !cx.has_global::<RegentsSphereRegistry>() {
-                cx.set_global(RegentsSphereRegistry::default());
-            }
-            cx.update_global::<RegentsSphereRegistry, _>(|reg, _| {
-                reg.views.insert(ws_id, created.clone());
-            });
-            created
-        };
-
+        let view = self.regents_view(cx);
         div()
             .id("regents-sphere-surface")
             .size_full()

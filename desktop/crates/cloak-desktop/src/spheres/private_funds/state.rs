@@ -1,14 +1,17 @@
-//! Per-window Private Funds UI state stored in a GPUI `Global` registry keyed by `window_id`,
-//! enforcing monotonic generation tokens, edge-triggered unconditional teardown, and durable accounting.
+//! Per-window Private Funds UI state backed by shared `WindowStateStore` (`cx.on_window_closed`
+//! eviction from first mount), monotonic generation tokens, edge-triggered unconditional teardown,
+//! and durable accounting.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, MONERIUM_DEFAULT_DAILY_CAP_CENTS, MoneriumDailyCapLedger,
     PrivateClearSignPlan, PrivateFundsRailId, SealBackupGate, contains_banking_pii_or_secret,
 };
-use cloak_ui_kit::BreakUiMode;
+use cloak_ui_kit::{
+    BreakUiMode, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
+};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
@@ -134,7 +137,6 @@ pub enum StagedConfirmEffect {
     },
 }
 
-/// Honest local dry-run record appended only after explicit user Clear-Sign verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDryRunRecord {
     pub id: String,
@@ -236,6 +238,8 @@ pub struct PrivateFundsUiState {
     pub safe_use_mode: bool,
     pub safe_zodiac_cap_micro_usd: u64,
     pub allowances: Vec<AllowanceItem>,
+    pub selected_item_id: Option<String>,
+    pub pending_input_sync: Option<PrivateFundsRailId>,
 }
 
 impl Default for PrivateFundsUiState {
@@ -325,13 +329,79 @@ impl Default for PrivateFundsUiState {
             defi_module: LocalDefiModule::LadderCowTwap,
             safe_use_mode: true,
             safe_zodiac_cap_micro_usd: 500_000_000,
-            // Empty in Normal mode until live Tor RPC allowance scan runs; /break-ui supplies stress rows.
             allowances: Vec::new(),
+            selected_item_id: None,
+            pending_input_sync: None,
         }
     }
 }
 
 impl PrivateFundsUiState {
+    pub fn apply_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+    ) -> Option<PrivateFundsRailId> {
+        let lower = sub.map(|s| s.trim().to_ascii_lowercase());
+        let target_rail = match lower.as_deref() {
+            Some("overview" | "summary" | "") => Some(PrivateFundsRailId::Overview),
+            Some("ppv2" | "privacy-pools" | "privacypools" | "privacy_pools_v2") => {
+                Some(PrivateFundsRailId::PrivacyPoolsV2)
+            }
+            Some("railgun") => Some(PrivateFundsRailId::Railgun),
+            Some("zcash" | "zec") => Some(PrivateFundsRailId::Zcash),
+            Some("pqai" | "pqai-ethereum" | "pqai_ethereum" | "hegota") => {
+                Some(PrivateFundsRailId::PqaiEthereum)
+            }
+            Some("tacit" | "starfish") => Some(PrivateFundsRailId::Tacit),
+            Some("seal") => Some(PrivateFundsRailId::Seal),
+            Some("aztec" | "zkmoney" | "aztec-zkmoney") => Some(PrivateFundsRailId::Aztec),
+            Some("zama") => Some(PrivateFundsRailId::Zama),
+            Some("monerium" | "sepa") => Some(PrivateFundsRailId::Monerium),
+            Some("gnosis-vpn" | "gnosis_vpn" | "gnosisvpn" | "hopr" | "vpn") => {
+                Some(PrivateFundsRailId::GnosisVpn)
+            }
+            Some("signer" | "defi" | "native-signer" | "native_signer_defi" | "safe") => {
+                Some(PrivateFundsRailId::NativeSignerDefi)
+            }
+            Some("allowances") => {
+                self.active_modal = ActivePrivateModal::AllowanceManager;
+                None
+            }
+            Some("hardware") => {
+                self.active_modal = ActivePrivateModal::HardwareSigner;
+                None
+            }
+            Some("audit") => {
+                self.active_modal = ActivePrivateModal::PrivacyAudit;
+                None
+            }
+            Some("clear-sign" | "clearsign") => {
+                self.active_modal = ActivePrivateModal::ClearSign;
+                None
+            }
+            _ => None,
+        };
+        let mut switched_to = None;
+        if let Some(target) = target_rail
+            && self.active_rail != target
+        {
+            switched_to = Some(target);
+            self.force_volatile_teardown(None, false);
+            self.filter_query.clear();
+            self.active_modal = ActivePrivateModal::None;
+            self.error_banner = None;
+            self.active_rail = target;
+            self.pending_input_sync = Some(target);
+        }
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            self.selected_item_id = Some(id.to_owned());
+        } else if switched_to.is_some() {
+            self.selected_item_id = None;
+        }
+        switched_to
+    }
+
     pub fn bump_generation(&mut self) -> u64 {
         self.ui_generation = self.ui_generation.saturating_add(1);
         self.ui_generation
@@ -356,6 +426,57 @@ impl PrivateFundsUiState {
     pub fn reset_aztec_handoff(&mut self) {
         self.aztec_handoff_qr = None;
         self.aztec_revolut_step = 1;
+    }
+
+    pub fn toggle_aztec_network(&mut self) {
+        self.aztec_network = if self.aztec_network == AztecNetworkChoice::TestnetAlpha {
+            AztecNetworkChoice::LocalSandbox
+        } else {
+            AztecNetworkChoice::TestnetAlpha
+        };
+        self.reset_aztec_handoff();
+    }
+
+    pub fn advance_aztec_stepper(&mut self) {
+        self.aztec_revolut_step = if self.aztec_revolut_step >= 4 {
+            1
+        } else {
+            self.aztec_revolut_step + 1
+        };
+        let net = self.aztec_network.wire_name();
+        self.aztec_handoff_qr = (self.aztec_revolut_step > 1).then(|| {
+            format!(
+                "regentsmobile://aztec-handoff?v=1&action=fund&network={net}&fp=9a8b7c6d5e4f3a2b"
+            )
+        });
+    }
+
+    pub fn toggle_monerium_env(&mut self) {
+        self.monerium_env = if self.monerium_env == MoneriumEnvChoice::Sandbox {
+            MoneriumEnvChoice::Production
+        } else {
+            self.monerium_prod_opted_in = false;
+            MoneriumEnvChoice::Sandbox
+        };
+        self.invalidate_clear_sign("Monerium environment changed — re-stage order.");
+    }
+
+    pub fn verify_seal_backup_on_disk(&mut self) {
+        match SealBackupGate::verify_files_on_disk(
+            std::path::Path::new("/nonexistent/seal-pinned-binary"),
+            self.seal_binary_sha256.as_deref().unwrap_or(""),
+            std::path::Path::new("/nonexistent/seal-sepolia.cloakseal"),
+        ) {
+            Ok(v) => {
+                self.seal_backup_gate = v;
+                self.error_banner = None;
+            }
+            Err(e) => {
+                self.error_banner = Some(format!(
+                    "{e} Attach real pinned SEAL binary & 0600 backup (never simulated)."
+                ));
+            }
+        }
     }
 
     pub fn invalidate_clear_sign(&mut self, reason: &str) {
@@ -414,7 +535,6 @@ impl PrivateFundsUiState {
             self.clear_sign_acks.clear();
             self.staged_effect = None;
         }
-        // Gnosis VPN & Tacit remote pool mining both require All modes (PrivateCloud).
         if sess.security_profile != SecurityProfile::PrivateCloud || sess.offline_session_enforced {
             self.tacit_pool_mining_opt_in = false;
             self.gnosis_connected = false;
@@ -511,23 +631,7 @@ impl PrivateFundsUiState {
                 }
             })
         };
-        let my_win_id = window.window_handle().window_id();
-        let wid_close = wid.clone();
-        let close_sub = cx.on_window_closed(move |cx, closed_id| {
-            if closed_id == my_win_id {
-                let key = wid_close.clone();
-                cx.defer(move |cx| {
-                    if cx.has_global::<PrivateFundsUiRegistry>() {
-                        cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, _| {
-                            reg.windows.remove(&key);
-                            reg.input_subs.remove(&key);
-                        });
-                    }
-                });
-            }
-        });
         let subs = vec![
-            close_sub,
             sub(&filter, &wid, weak_win.clone(), cx, |s, v| {
                 s.filter_query = v.chars().take(120).collect();
             }),
@@ -588,12 +692,24 @@ impl PrivateFundsUiState {
 }
 
 #[derive(Default)]
-pub struct PrivateFundsUiRegistry {
-    windows: BTreeMap<String, PrivateFundsUiState>,
-    input_subs: BTreeMap<String, Vec<Subscription>>,
-}
+pub struct PrivateFundsUiRegistry(pub WindowStateStore<PrivateFundsUiState>);
 
 impl Global for PrivateFundsUiRegistry {}
+
+impl WindowStoreGlobal<PrivateFundsUiState> for PrivateFundsUiRegistry {
+    fn store(&self) -> &WindowStateStore<PrivateFundsUiState> {
+        &self.0
+    }
+    fn store_mut(&mut self) -> &mut WindowStateStore<PrivateFundsUiState> {
+        &mut self.0
+    }
+}
+
+pub fn ensure_window_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
+    ensure_global_window_eviction::<PrivateFundsUiState, PrivateFundsUiRegistry>(
+        window_id, window, cx,
+    );
+}
 
 pub fn with_window_state<R>(
     cx: &mut App,
@@ -603,9 +719,7 @@ pub fn with_window_state<R>(
     if !cx.has_global::<PrivateFundsUiRegistry>() {
         cx.set_global(PrivateFundsUiRegistry::default());
     }
-    cx.update_global::<PrivateFundsUiRegistry, R>(|reg, _| {
-        f(reg.windows.entry(window_id.to_owned()).or_default())
-    })
+    cx.update_global::<PrivateFundsUiRegistry, R>(|reg, _| f(reg.0.entry_mut(window_id)))
 }
 
 pub fn update_window_state(
@@ -621,6 +735,7 @@ pub fn ensure_window_inputs(
     cx: &mut Context<WorkspaceWindow>,
     window_id: &str,
 ) {
+    ensure_window_eviction(window_id, window, cx);
     if !with_window_state(cx, window_id, |s| s.inputs.is_none()) {
         return;
     }
@@ -629,16 +744,15 @@ pub fn ensure_window_inputs(
     let subs = snap.create_inputs(window, cx, window_id.to_owned(), weak_win);
     let created = snap.inputs;
     cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, _| {
-        if let Some(st) = reg.windows.get_mut(window_id)
+        if let Some(st) = reg.0.windows.get_mut(window_id)
             && st.inputs.is_none()
         {
             st.inputs = created;
-            reg.input_subs.insert(window_id.to_owned(), subs);
+            reg.0.extend_subscriptions(window_id, subs);
         }
     });
 }
 
-/// Synchronizes shared `InputState` widgets with the active rail's actual drafts and clears filter.
 pub fn sync_inputs_for_rail(
     window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,

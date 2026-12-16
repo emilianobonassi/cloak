@@ -1,30 +1,26 @@
-//! Connected Apps -> Agent Home sub-tab:
-//! - Unified live Proposals Inbox across ALL 19 MCP domains (virtualized `uniform_list`, zero pagination)
-//! - PolicyEpoch indicator & hard-blocked scopes (`ReadFinancialInfo`, `ExternalPublication`, `ModifySecurityPosture`)
-//! - Project Context Packs viewer
-//! - `ApprovalBindingV3` & `WalletReviewView` approval drawer
-//! - Strictly side-effect-free Job Journal & handoff recovery viewer.
+//! Connected Apps -> Agent Home sub-tab: unified Proposals Inbox across all 19 MCP domains
+//! (`uniform_list`), PolicyEpoch & hard-blocked scopes, Project Context Packs, and read-only
+//! Job Journal viewer.
 
 use super::break_ui::{
-    ALL_MCP_DOMAINS, UnifiedProposalRow, build_context_packs, build_job_journal_rows,
-    build_unified_proposals,
+    ALL_MCP_DOMAINS, ContextPackUiRow, JobJournalUiRow, UnifiedProposalRow, build_context_packs,
+    build_job_journal_rows, build_unified_proposals,
 };
-use super::rules::apps_wrap_row;
-use super::state::{AppsPostureStamp, AppsSphereGlobal, AppsUiState};
+use super::state::{AppsPostureStamp, AppsUiState};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agent_home::{CapabilityScope, JobState};
+use cloak_core::antseed_mcp::collect_antseed_pending_proposals;
 use cloak_core::app_platform::{PendingProposalStatus, compute_posture_hash};
 use cloak_core::approval_contract::{APPROVAL_BINDING_SCHEMA_VERSION, V3_REQUIRED_OPERATION_IDS};
+use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, end_truncate, format_usd_micros, human_plural, middle_truncate,
-    notice_banner, quiet_value, row_divider, section_header, settings_group,
+    BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, btn, choice_btn, empty_group,
+    end_truncate, format_usd_micros, grouped_rows, header_bar, human_plural, kv_sub,
+    middle_truncate, notice_banner, pick, quiet_value, row_divider, section_header, settings_group,
+    v_scroll, virtual_list_frame, vlist_row,
 };
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -41,8 +37,6 @@ impl WorkspaceWindow {
         let posture_hash =
             compute_posture_hash(stamp.effective_profile, stamp.offline, sess.policy_epoch);
 
-        // Normal shows ONLY live SQLite wallet proposals; One shows strictly 1 preview row;
-        // Empty shows 0; WorstCase / Huge merge live wallet proposals + synthetic stress fixtures.
         let mut all_proposals: Vec<UnifiedProposalRow> = Vec::new();
         if !matches!(ui.break_ui_mode, BreakUiMode::Empty | BreakUiMode::One) {
             for w in &wallet_items {
@@ -67,6 +61,31 @@ impl WorkspaceWindow {
                     wallet_proposal_id: Some(w.proposal_id.clone()),
                 });
             }
+            if let Some(data_dir) = self.service.db_path().parent()
+                && data_dir.join("antseed").join("journal.json").exists()
+            {
+                let blocked =
+                    stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud;
+                for p in collect_antseed_pending_proposals(
+                    data_dir,
+                    blocked,
+                    sess.policy_epoch,
+                    chrono::Utc::now(),
+                ) {
+                    all_proposals.push(UnifiedProposalRow {
+                        id: p.id,
+                        domain_id: p.domain_id,
+                        domain_title: p.domain_title,
+                        title: p.title,
+                        exact_effect: p.exact_effect,
+                        proposed_by: p.proposed_by,
+                        status: p.status,
+                        stale_reason: p.stale_reason,
+                        cost_micro_usd: p.cost_micro_usd,
+                        wallet_proposal_id: None,
+                    });
+                }
+            }
         }
         all_proposals.extend(build_unified_proposals(
             ui.break_ui_mode,
@@ -80,27 +99,20 @@ impl WorkspaceWindow {
                 .filter(|p| {
                     ui.selected_domain_filter
                         .as_deref()
-                        .is_none_or(|dom| p.domain_id == dom)
+                        .is_none_or(|d| p.domain_id == d)
                 })
                 .collect(),
         );
         let filtered_len = filtered.len();
         let filtered_for_list = Rc::clone(&filtered);
         let locked = sess.locked;
-
         let packs = build_context_packs(ui.break_ui_mode);
         let jobs = build_job_journal_rows(ui.break_ui_mode);
 
-        v_flex()
-            .id("agent-home-tab-scroll")
-            .size_full()
-            .min_w_0()
-            .gap_3()
-            .overflow_y_scroll()
-            // 1. PolicyEpoch & ApprovalBindingV3 Header
+        v_scroll("agent-home-tab-scroll")
             .child(
                 settings_group("agent-home-policy-epoch-group", cx)
-                    .child(apps_wrap_row(
+                    .child(adaptive_row(
                         format!(
                             "PolicyEpoch {} · Gen {} · Accounting Rev {}",
                             sess.policy_epoch, sess.service_generation, sess.accounting_revision
@@ -113,21 +125,21 @@ impl WorkspaceWindow {
                             )
                             .into(),
                         ),
-                        Button::new("agent-home-toggle-v3-drawer")
-                            .xsmall()
-                            .ghost()
-                            .label(if ui.approval_binding_drawer_open {
-                                "Hide ApprovalBindingV3"
-                            } else {
-                                "ApprovalBindingV3…"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let st = cx
-                                    .default_global::<AppsSphereGlobal>()
-                                    .entry_mut(&this.window_id);
-                                st.approval_binding_drawer_open = !st.approval_binding_drawer_open;
-                                cx.notify();
-                            })),
+                        act_btn(
+                            "agent-home-toggle-v3-drawer",
+                            pick(
+                                ui.approval_binding_drawer_open,
+                                "Hide ApprovalBindingV3",
+                                "ApprovalBindingV3…",
+                            ),
+                            Btn::Ghost,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_apps_ui(cx, |st| {
+                                    st.approval_binding_drawer_open =
+                                        !st.approval_binding_drawer_open;
+                                });
+                            }),
+                        ),
                         cx,
                     ))
                     .when(ui.approval_binding_drawer_open, |el| {
@@ -152,47 +164,33 @@ impl WorkspaceWindow {
                                 .child(quiet_value(
                                     concat!(
                                         "Hard-blocked scopes: ReadFinancialInfo, ExternalPublication, ",
-                                        "ModifySecurityPosture. Any epoch drift invalidates pending ",
-                                        "approvals automatically."
+                                        "ModifySecurityPosture. Any epoch drift invalidates pending approvals automatically."
                                     ),
                                     cx,
                                 )),
                         )
                     }),
             )
-            // 2. Unified Live Proposals Inbox across ALL 19 MCP Domains
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(section_header(
-                        format!(
-                            "Unified Proposals Inbox ({} across {} domains)",
-                            human_plural(filtered_len, "proposal", "proposals"),
-                            ALL_MCP_DOMAINS.len()
-                        ),
-                        Some("Virtualized feed across all MCP domains · zero pagination footers.".into()),
-                        cx,
-                    ))
-                    .when(ui.selected_domain_filter.is_some(), |el| {
-                        el.child(
-                            Button::new("agent-home-clear-domain-filter")
-                                .xsmall()
-                                .ghost()
-                                .label("All Domains")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    cx.default_global::<AppsSphereGlobal>()
-                                        .entry_mut(&this.window_id)
-                                        .selected_domain_filter = None;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
+            .child(header_bar(
+                format!(
+                    "Unified Proposals Inbox ({} across {} domains)",
+                    human_plural(filtered_len, "proposal", "proposals"),
+                    ALL_MCP_DOMAINS.len()
+                ),
+                Some("Virtualized feed across all MCP domains · zero pagination footers.".into()),
+                ui.selected_domain_filter.is_some().then(|| {
+                    act_btn(
+                        "agent-home-clear-domain-filter",
+                        "All Domains",
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            this.update_apps_ui(cx, |st| st.selected_domain_filter = None);
+                        }),
+                    )
+                    .into_any_element()
+                }),
+                cx,
+            ))
             .child(
                 h_flex()
                     .id("agent-home-domain-filter-chips")
@@ -203,21 +201,19 @@ impl WorkspaceWindow {
                     .children(ALL_MCP_DOMAINS.iter().map(|&(dom_id, dom_label)| {
                         let active = ui.selected_domain_filter.as_deref() == Some(dom_id);
                         let dom_owned = dom_id.to_owned();
-                        let b = Button::new(format!("dom-chip-{dom_id}"))
-                            .xsmall()
-                            .label(dom_label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let st = cx
-                                    .default_global::<AppsSphereGlobal>()
-                                    .entry_mut(&this.window_id);
-                                if st.selected_domain_filter.as_deref() == Some(dom_owned.as_str()) {
-                                    st.selected_domain_filter = None;
-                                } else {
-                                    st.selected_domain_filter = Some(dom_owned.clone());
-                                }
-                                cx.notify();
-                            }));
-                        if active { b.primary() } else { b.ghost() }
+                        choice_btn(
+                            format!("dom-chip-{dom_id}"),
+                            dom_label,
+                            active,
+                            cx.listener(move |this, _, _, cx| {
+                                let d = dom_owned.clone();
+                                this.update_apps_ui(cx, |st| {
+                                    st.selected_domain_filter =
+                                        (st.selected_domain_filter.as_deref() != Some(d.as_str()))
+                                            .then_some(d);
+                                });
+                            }),
+                        )
                     })),
             )
             .when(filtered_len == 0, |el| {
@@ -229,221 +225,138 @@ impl WorkspaceWindow {
                 ))
             })
             .when(filtered_len > 0, |el| {
-                el.child(
-                    div()
-                        .id("agent-home-proposals-virtual-box")
-                        .w_full()
-                        .min_w_0()
-                        .h(px(230.))
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .overflow_hidden()
-                        .child(
-                            uniform_list(
-                                "agent-home-proposals-uniform-list",
-                                filtered_len,
-                                cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
-                                    let mut rows = Vec::with_capacity(range.len());
-                                    for ix in range {
-                                        let prop = &filtered_for_list[ix];
-                                        let wallet_pid = prop.wallet_proposal_id.clone();
-                                        let cost_str = prop
-                                            .cost_micro_usd
-                                            .map(format_usd_micros)
-                                            .unwrap_or_else(|| "No spend".into());
-                                        let status_label = match prop.status {
-                                            PendingProposalStatus::Pending => "Pending review",
-                                            PendingProposalStatus::Approved => "Approved",
-                                            PendingProposalStatus::Denied => "Declined",
-                                            PendingProposalStatus::Stale => "Stale",
-                                        };
-                                        let sub = prop
-                                            .stale_reason
-                                            .as_deref()
-                                            .unwrap_or(&prop.exact_effect);
-                                        rows.push(
-                                            h_flex()
-                                                .id(("ah-prop-row", ix))
-                                                .w_full()
-                                                .min_w_0()
-                                                .h(px(54.))
-                                                .px_3()
-                                                .gap_2()
-                                                .items_center()
-                                                .justify_between()
-                                                .overflow_hidden()
-                                                .border_b_1()
-                                                .border_color(cx.theme().border)
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .overflow_hidden()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_medium()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .child(format!(
-                                                                    "[{}] {} ({})",
-                                                                    prop.domain_title,
-                                                                    end_truncate(&prop.title, 46),
-                                                                    prop.id
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .whitespace_nowrap()
-                                                                .overflow_hidden()
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
-                                                                )
-                                                                .child(format!(
-                                                                    "{} · {}",
-                                                                    end_truncate(&prop.proposed_by, 22),
-                                                                    end_truncate(sub, 52)
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .flex_shrink_0()
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .child(quiet_value(
-                                                            format!("{status_label} · {cost_str}"),
-                                                            cx,
-                                                        ))
-                                                        .when_some(wallet_pid, |h, pid| {
-                                                            h.child(
-                                                                Button::new(format!(
-                                                                    "ah-open-wallet-{pid}"
-                                                                ))
-                                                                .xsmall()
-                                                                .primary()
-                                                                .label("Review")
-                                                                .disabled(locked)
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        this.open_proposal_review(
-                                                                            &pid, window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                            )
-                                                        }),
-                                                )
-                                                .into_any_element(),
-                                        );
-                                    }
-                                    rows
-                                }),
-                            )
-                            .size_full(),
-                        ),
-                )
+                el.child(virtual_list_frame(
+                    "agent-home-proposals-virtual-box",
+                    230.0,
+                    uniform_list(
+                        "agent-home-proposals-uniform-list",
+                        filtered_len,
+                        cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|ix| {
+                                    let prop = &filtered_for_list[ix];
+                                    let wallet_pid = prop.wallet_proposal_id.clone();
+                                    let cost = prop
+                                        .cost_micro_usd
+                                        .map(format_usd_micros)
+                                        .unwrap_or_else(|| "No spend".into());
+                                    let status = match prop.status {
+                                        PendingProposalStatus::Pending => "Pending review",
+                                        PendingProposalStatus::Approved => "Approved",
+                                        PendingProposalStatus::Denied => "Declined",
+                                        PendingProposalStatus::Stale => "Stale",
+                                    };
+                                    let sub = prop.stale_reason.as_deref().unwrap_or(&prop.exact_effect);
+                                    let right = h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(quiet_value(format!("{status} · {cost}"), cx))
+                                        .when_some(wallet_pid, |h, pid| {
+                                            h.child(btn(
+                                                format!("ah-open-wallet-{pid}"),
+                                                "Review",
+                                                Btn::Primary,
+                                                locked,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_proposal_review(&pid, window, cx);
+                                                }),
+                                            ))
+                                        });
+                                    vlist_row(
+                                        ("ah-prop-row", ix),
+                                        54.0,
+                                        cx.theme().border,
+                                        format!(
+                                            "[{}] {} ({})",
+                                            prop.domain_title,
+                                            end_truncate(&prop.title, 46),
+                                            prop.id
+                                        ),
+                                        Some(
+                                            format!(
+                                                "{} · {}",
+                                                end_truncate(&prop.proposed_by, 22),
+                                                end_truncate(sub, 52)
+                                            )
+                                            .into(),
+                                        ),
+                                        right,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                })
+                                .collect()
+                        }),
+                    )
+                    .size_full(),
+                    cx,
+                ))
             })
-            // 3. Project Context Packs
             .child(section_header(
-                format!(
-                    "Project Context Packs ({})",
-                    human_plural(packs.len(), "pack", "packs")
-                ),
+                format!("Project Context Packs ({})", human_plural(packs.len(), "pack", "packs")),
                 Some("Scoped project packs with non-overwriting 0600 handoff artifacts.".into()),
                 cx,
             ))
-            .child(self.render_context_packs_group(&packs, cx))
-            // 4. Side-Effect-Free Job Journal & Handoff Recovery View
+            .child(render_context_packs_group(&packs, cx))
             .child(section_header(
-                format!(
-                    "Job Journal & Handoff Recovery ({})",
-                    human_plural(jobs.len(), "job", "jobs")
-                ),
-                Some(
-                    "Strictly read-only inspection — listing jobs never mutates live records into recovery states."
-                        .into(),
-                ),
+                format!("Job Journal & Handoff Recovery ({})", human_plural(jobs.len(), "job", "jobs")),
+                Some("Strictly read-only inspection — listing jobs never mutates live records into recovery states.".into()),
                 cx,
             ))
-            .child(self.render_job_journal_group(&jobs, cx))
+            .child(render_job_journal_group(&jobs, cx))
     }
+}
 
-    fn render_context_packs_group(
-        &self,
-        packs: &[super::break_ui::ContextPackUiRow],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut group = settings_group("agent-home-context-packs", cx);
-        if packs.is_empty() {
-            return group
-                .p_3()
-                .child(quiet_value("No Project Context Packs loaded yet.", cx));
-        }
-        for (idx, pack) in packs.iter().enumerate() {
-            if idx > 0 {
-                group = group.child(row_divider(cx));
-            }
-            group = group.child(apps_wrap_row(
-                format!("{} · {} · v{}", pack.title, pack.id, pack.version),
-                Some(
-                    format!(
-                        "{} · {}",
-                        middle_truncate(&pack.sha256, 36),
-                        pack.scopes_summary
-                    )
-                    .into(),
-                ),
-                quiet_value(human_plural(pack.handoff_count, "handoff", "handoffs"), cx),
-                cx,
-            ));
-        }
-        group
+fn render_context_packs_group(packs: &[ContextPackUiRow], cx: &App) -> impl IntoElement {
+    if packs.is_empty() {
+        return empty_group(
+            "agent-home-context-packs",
+            "No Project Context Packs loaded yet.",
+            cx,
+        );
     }
+    let rows = packs.iter().map(|p| {
+        kv_sub(
+            format!("{} · {} · v{}", p.title, p.id, p.version),
+            format!("{} · {}", middle_truncate(&p.sha256, 36), p.scopes_summary),
+            human_plural(p.handoff_count, "handoff", "handoffs"),
+            cx,
+        )
+    });
+    grouped_rows("agent-home-context-packs", rows, cx)
+}
 
-    fn render_job_journal_group(
-        &self,
-        jobs: &[super::break_ui::JobJournalUiRow],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut group = settings_group("agent-home-job-journal", cx);
-        if jobs.is_empty() {
-            return group.p_3().child(quiet_value(
-                "Job journal is empty (read-only inspection).",
-                cx,
-            ));
-        }
-        for (idx, job) in jobs.iter().enumerate() {
-            if idx > 0 {
-                group = group.child(row_divider(cx));
-            }
-            let state_label = match job.state {
-                JobState::Drafted => "Drafted",
-                JobState::Rehearsing => "Rehearsing",
-                JobState::AwaitingApproval => "Awaiting approval",
-                JobState::Queued => "Queued",
-                JobState::Running => "Running",
-                JobState::StopRequested => "Stopping",
-                JobState::Stopped => "Stopped",
-                JobState::StopUnconfirmed => "Stop unconfirmed",
-                JobState::SuspendedOnSleep => "Suspended on sleep",
-                JobState::Reconciling => "Reconciling",
-                JobState::Completed => "Completed",
-                JobState::PartialCompleted => "Partial (recoverable)",
-                JobState::Failed => "Failed",
-                JobState::Cancelled => "Cancelled",
-            };
-            group = group.child(apps_wrap_row(
-                format!("{} · {}", job.job_id, job.op_id),
-                Some(job.summary.clone().into()),
-                quiet_value(format!("{state_label} · {}", job.updated_label), cx),
-                cx,
-            ));
-        }
-        group
+fn render_job_journal_group(jobs: &[JobJournalUiRow], cx: &App) -> impl IntoElement {
+    if jobs.is_empty() {
+        return empty_group(
+            "agent-home-job-journal",
+            "Job journal is empty (read-only inspection).",
+            cx,
+        );
     }
+    let rows = jobs.iter().map(|j| {
+        let state = match j.state {
+            JobState::Drafted => "Drafted",
+            JobState::Rehearsing => "Rehearsing",
+            JobState::AwaitingApproval => "Awaiting approval",
+            JobState::Queued => "Queued",
+            JobState::Running => "Running",
+            JobState::StopRequested => "Stopping",
+            JobState::Stopped => "Stopped",
+            JobState::StopUnconfirmed => "Stop unconfirmed",
+            JobState::SuspendedOnSleep => "Suspended on sleep",
+            JobState::Reconciling => "Reconciling",
+            JobState::Completed => "Completed",
+            JobState::PartialCompleted => "Partial (recoverable)",
+            JobState::Failed => "Failed",
+            JobState::Cancelled => "Cancelled",
+        };
+        kv_sub(
+            format!("{} · {}", j.job_id, j.op_id),
+            j.summary.clone(),
+            format!("{state} · {}", j.updated_label),
+            cx,
+        )
+    });
+    grouped_rows("agent-home-job-journal", rows, cx)
 }

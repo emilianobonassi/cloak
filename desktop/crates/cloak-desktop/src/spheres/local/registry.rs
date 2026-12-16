@@ -1,28 +1,24 @@
-//! Declarative 7-Pillar / 17-Page Local Workspace registry and shared `cloak-ui-kit` primitives.
-//!
-//! Single source of truth for Local pillars, pages, deep-link aliases, OS notes, online egress
-//! gating (`Local only` / `Offline Session`), inline mode-switch helper, wrapped clickable URLs,
-//! and virtualized list rendering (zero pagination footers).
+//! Declarative 7-Pillar / 17-Page Local Workspace registry and shared `cloak-ui-kit` bridges.
 
+use crate::spheres::local::state::{LocalUiState, local_ui_entity};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::LifecycleEvent;
 use cloak_ui_kit::{
-    AgentDetailsSpec, ElementTier, NoticeTone, PrivacyBadgeTone, notice_banner, privacy_pill,
-    quiet_value,
+    AgentDetailsSpec, Btn, ElementTier, NoticeTone, PrivacyBadgeTone, act_btn, check_row,
+    choice_strip, col, notice_banner, privacy_pill, quiet_value, virtual_list_frame, wrap_bar,
 };
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, VirtualListScrollHandle,
-    button::{Button, ButtonVariants as _},
-    h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::ops::Range;
 use std::rc::Rc;
 
-/// The 7 top-level operational pillars of `CloakSphere::Local`.
+pub(crate) use cloak_ui_kit::{
+    adaptive_row, empty_state_card as render_empty_state, scroll_pane as local_page_shell,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LocalPillar {
     Models,
@@ -34,7 +30,6 @@ pub(crate) enum LocalPillar {
     OfflinePacks,
 }
 
-/// All 17 3-OS pages hosted inside `CloakSphere::Local`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum LocalPage {
     Models,
@@ -77,312 +72,419 @@ pub(crate) struct PageSpec {
     pub agent_details: AgentDetailsSpec,
 }
 
+use LocalPage as Pg;
+use LocalPillar as Pl;
+
+const fn pillar(
+    id: LocalPillar,
+    element_id: &'static str,
+    label: &'static str,
+    default_page: LocalPage,
+    pages: &'static [LocalPage],
+) -> PillarSpec {
+    PillarSpec {
+        id,
+        element_id,
+        label,
+        default_page,
+        pages,
+    }
+}
+
+const fn page(
+    id: LocalPage,
+    pillar: LocalPillar,
+    meta: (&'static str, &'static str, &'static str),
+    deep_link_aliases: &'static [&'static str],
+    agent: (&'static str, &'static str, &'static [&'static str]),
+) -> PageSpec {
+    PageSpec {
+        id,
+        element_id: meta.0,
+        pillar,
+        title: meta.1,
+        subtitle: meta.2,
+        deep_link_aliases,
+        agent_details: AgentDetailsSpec {
+            element_id: agent.0,
+            tier: ElementTier::Surface,
+            boundary: agent.1,
+            mcp_tools: agent.2,
+        },
+    }
+}
+
 pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
-    PillarSpec {
-        id: LocalPillar::Models,
-        element_id: "local-pillar-models",
-        label: "Models",
-        default_page: LocalPage::Models,
-        pages: &[LocalPage::Models, LocalPage::Benchmarks],
-    },
-    PillarSpec {
-        id: LocalPillar::Swarm,
-        element_id: "local-pillar-swarm",
-        label: "Swarm",
-        default_page: LocalPage::Swarm,
-        pages: &[LocalPage::Swarm],
-    },
-    PillarSpec {
-        id: LocalPillar::Files,
-        element_id: "local-pillar-files",
-        label: "Files",
-        default_page: LocalPage::Library,
-        pages: &[
-            LocalPage::Library,
-            LocalPage::Websites,
-            LocalPage::Notebooks,
-            LocalPage::Recipes,
-        ],
-    },
-    PillarSpec {
-        id: LocalPillar::VoiceMedia,
-        element_id: "local-pillar-voice-media",
-        label: "Voice & Media",
-        default_page: LocalPage::Voice,
-        pages: &[LocalPage::Voice, LocalPage::Media],
-    },
-    PillarSpec {
-        id: LocalPillar::InboxProfile,
-        element_id: "local-pillar-inbox-profile",
-        label: "Inbox & Profile",
-        default_page: LocalPage::AiProfile,
-        pages: &[
-            LocalPage::Inbox,
-            LocalPage::AiProfile,
-            LocalPage::MemoryProjects,
-        ],
-    },
-    PillarSpec {
-        id: LocalPillar::SecretsBroker,
-        element_id: "local-pillar-secrets",
-        label: "Secrets & SSH",
-        default_page: LocalPage::SecretsBroker,
-        pages: &[LocalPage::SecretsBroker],
-    },
-    PillarSpec {
-        id: LocalPillar::OfflinePacks,
-        element_id: "local-pillar-offline-packs",
-        label: "Offline Packs",
-        default_page: LocalPage::Datasets,
-        pages: &[
-            LocalPage::Datasets,
-            LocalPage::Archive,
-            LocalPage::LocalAccess,
-            LocalPage::Overview,
-        ],
-    },
+    pillar(
+        Pl::Models,
+        "local-pillar-models",
+        "Models",
+        Pg::Models,
+        &[Pg::Models, Pg::Benchmarks],
+    ),
+    pillar(
+        Pl::Swarm,
+        "local-pillar-swarm",
+        "Swarm",
+        Pg::Swarm,
+        &[Pg::Swarm],
+    ),
+    pillar(
+        Pl::Files,
+        "local-pillar-files",
+        "Files",
+        Pg::Library,
+        &[Pg::Library, Pg::Websites, Pg::Notebooks, Pg::Recipes],
+    ),
+    pillar(
+        Pl::VoiceMedia,
+        "local-pillar-voice-media",
+        "Voice & Media",
+        Pg::Voice,
+        &[Pg::Voice, Pg::Media],
+    ),
+    pillar(
+        Pl::InboxProfile,
+        "local-pillar-inbox-profile",
+        "Inbox & Profile",
+        Pg::AiProfile,
+        &[Pg::Inbox, Pg::AiProfile, Pg::MemoryProjects],
+    ),
+    pillar(
+        Pl::SecretsBroker,
+        "local-pillar-secrets",
+        "Secrets & SSH",
+        Pg::SecretsBroker,
+        &[Pg::SecretsBroker],
+    ),
+    pillar(
+        Pl::OfflinePacks,
+        "local-pillar-offline-packs",
+        "Offline Packs",
+        Pg::Datasets,
+        &[Pg::Datasets, Pg::Archive, Pg::LocalAccess, Pg::Overview],
+    ),
 ];
 
 pub(crate) const LOCAL_PAGES: &[PageSpec] = &[
-    PageSpec {
-        id: LocalPage::Models,
-        element_id: "local-page-models",
-        pillar: LocalPillar::Models,
-        title: "Models",
-        subtitle: "Verified on-device weights, hardware recommendations, Model Studio, KV cache, and local servers.",
-        deep_link_aliases: &["models", "local-models"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.models",
-            tier: ElementTier::Surface,
-            boundary: "Local weights; online downloads blocked in Local only",
-            mcp_tools: &["cloak_local_models_status", "cloak_local_servers_scan"],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Benchmarks,
-        element_id: "local-page-benchmarks",
-        pillar: LocalPillar::Models,
-        title: "Benchmarks",
-        subtitle: "Offline loopback speed and tool-calling suites with signed Ed25519 JCS receipts.",
-        deep_link_aliases: &["benchmarks", "bench"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.benchmarks",
-            tier: ElementTier::Surface,
-            boundary: "Strict loopback execution (0 bytes out); opt-in submit",
-            mcp_tools: &["cloak_bench_list_receipts"],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Swarm,
-        element_id: "local-page-swarm",
-        pillar: LocalPillar::Swarm,
-        title: "Swarm · OpenFace 10x Hub",
-        subtitle: "Offline Ed25519 witnessed catalog search, 8x HTTPS vs confined P2P, CoW cross-seeding, and cache export.",
-        deep_link_aliases: &["swarm", "openface", "pirateface"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.swarm",
-            tier: ElementTier::Surface,
-            boundary: "Offline witness snapshot; P2P requires explicit IP disclosure",
-            mcp_tools: &["cloak_swarm_status", "cloak_swarm_search"],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Library,
-        element_id: "local-page-library",
-        pillar: LocalPillar::Files,
-        title: "Files & Search",
-        subtitle: "Approved local RAG folders, exact citations, renewal checks, and encrypted .cloaklibrary backups.",
-        deep_link_aliases: &["library", "files", "rag"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.files.library",
-            tier: ElementTier::Surface,
-            boundary: "Approved local folders only; secret files automatically excluded",
-            mcp_tools: &["cloak_rag_search", "cloak_rag_list_folders"],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Websites,
-        element_id: "local-page-websites",
-        pillar: LocalPillar::Files,
-        title: "Websites",
-        subtitle: "Save clean offline Markdown snapshots of documentation sites into your local Library.",
-        deep_link_aliases: &["websites", "web"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.files.websites",
-            tier: ElementTier::Surface,
-            boundary: "Captures blocked in Local only; saved sites remain readable offline",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Notebooks,
-        element_id: "local-page-notebooks",
-        pillar: LocalPillar::Files,
-        title: "Notebooks (marimo)",
-        subtitle: "Reactive Python marimo notebooks with inline diff gutter and external browser launch (never inline webview).",
-        deep_link_aliases: &["notebooks", "marimo"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.files.notebooks",
-            tier: ElementTier::Surface,
-            boundary: "Source review in GPUI; live server launches in external window",
-            mcp_tools: &["cloak_notebook_list", "cloak_notebook_propose_edit"],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Recipes,
-        element_id: "local-page-recipes",
-        pillar: LocalPillar::Files,
-        title: "Recipes",
-        subtitle: "Privacy-scrubbed local datasets (ChatML, ShareGPT, DPO, GRPO) and repeatable folder workflows.",
-        deep_link_aliases: &["recipes"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.files.recipes",
-            tier: ElementTier::Surface,
-            boundary: "On-device secret & PII scrubbing before JSONL export",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Voice,
-        element_id: "local-page-voice",
-        pillar: LocalPillar::VoiceMedia,
-        title: "Voice & Translate",
-        subtitle: "Supertonic offline text-to-speech, Voice Notes inbox, and Offline Translate with honest OS engine status.",
-        deep_link_aliases: &["voice", "translate"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.voice",
-            tier: ElementTier::Surface,
-            boundary: "100% on-device speech and translation when engine pack is present",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Media,
-        element_id: "local-page-media",
-        pillar: LocalPillar::VoiceMedia,
-        title: "Media",
-        subtitle: "Local image, OCR, and transcript search powered by on-device vision models and OS indexers.",
-        deep_link_aliases: &["media", "photos"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.media",
-            tier: ElementTier::Surface,
-            boundary: "Local media folders only; zero cloud image uploads",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Inbox,
-        element_id: "local-page-inbox",
-        pillar: LocalPillar::InboxProfile,
-        title: "Private Inbox",
-        subtitle: "Capture local notes and transcripts with automatic .env and key-file refusal, then promote to Library.",
-        deep_link_aliases: &["inbox", "private-inbox"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.inbox",
-            tier: ElementTier::Surface,
-            boundary: "Refuses .env, .pem, .key, .p12, .kdbx, and .cloakvault files",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::AiProfile,
-        element_id: "local-page-ai-profile",
-        pillar: LocalPillar::InboxProfile,
-        title: "AI Profile",
-        subtitle: "How I work, Onefold v0.2.3 read-only import, lossless 500/1,200-char storage, and immediate revocation.",
-        deep_link_aliases: &["profile", "ai-profile", "aiprofile", "default"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.ai_profile",
-            tier: ElementTier::Surface,
-            boundary: "Host-owned preferences; never auto-writes external coding apps",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::MemoryProjects,
-        element_id: "local-page-memory-projects",
-        pillar: LocalPillar::InboxProfile,
-        title: "Memory & Projects",
-        subtitle: "Granted project folders, saved project profiles, and versioned Knowledge Snapshots with rollback.",
-        deep_link_aliases: &["projects", "memory", "memory-projects"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.memory_projects",
-            tier: ElementTier::Surface,
-            boundary: "Scoped folder grants and owner-only 0600 snapshot rollback",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::SecretsBroker,
-        element_id: "local-page-secrets-broker",
-        pillar: LocalPillar::SecretsBroker,
-        title: "Secrets & SSH",
-        subtitle: "Per-request 1Password and hostbound SSH signing broker with nested offline-first Local PQC Audit.",
-        deep_link_aliases: &["secrets-broker", "secrets", "ssh", "pqc"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.secrets_broker",
-            tier: ElementTier::Surface,
-            boundary: "Owner-only local sockets; zero plaintext credentials on agents",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Datasets,
-        element_id: "local-page-datasets",
-        pillar: LocalPillar::OfflinePacks,
-        title: "Offline Packs",
-        subtitle: "Categorized optional packs: Local AI, Private Cloud & Sealed Sandbox, and Private Money (Opt-in over Tor).",
-        deep_link_aliases: &["datasets", "offline", "packs"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.offline_packs",
-            tier: ElementTier::Surface,
-            boundary: "Private Money packs strictly require Tor; clearnet blocked in Local only",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Archive,
-        element_id: "local-page-archive",
-        pillar: LocalPillar::OfflinePacks,
-        title: "Backup & Restore",
-        subtitle: "Portable encrypted .cloaklibrary v2 archives covering Library files, AI Profile, Projects, Recipes, and Inbox.",
-        deep_link_aliases: &["archive", "backup"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.archive",
-            tier: ElementTier::Surface,
-            boundary: "AES-256-GCM + PBKDF2-HMAC-SHA256 cross-OS archive format",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::LocalAccess,
-        element_id: "local-page-local-access",
-        pillar: LocalPillar::OfflinePacks,
-        title: "Local Access",
-        subtitle: "Loopback API binding, approved folder permissions, and Strict Offline Session status.",
-        deep_link_aliases: &["local-access", "access"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.local_access",
-            tier: ElementTier::Surface,
-            boundary: "127.0.0.1 loopback-only listener; owner-only authorization",
-            mcp_tools: &[],
-        },
-    },
-    PageSpec {
-        id: LocalPage::Overview,
-        element_id: "local-page-overview",
-        pillar: LocalPillar::OfflinePacks,
-        title: "Summary",
-        subtitle: "Unified readiness snapshot across local models, packs, personal profile, inbox, and PQC posture.",
-        deep_link_aliases: &["overview", "summary"],
-        agent_details: AgentDetailsSpec {
-            element_id: "local.overview",
-            tier: ElementTier::Surface,
-            boundary: "Read-only aggregated local status",
-            mcp_tools: &[],
-        },
-    },
+    page(
+        Pg::Models,
+        Pl::Models,
+        (
+            "local-page-models",
+            "Models",
+            "Verified on-device weights, hardware recommendations, Model Studio, KV cache, and local servers.",
+        ),
+        &["models", "local-models"],
+        (
+            "local.models",
+            "Local weights; online downloads blocked in Local only",
+            &["cloak_local_models_status", "cloak_local_servers_scan"],
+        ),
+    ),
+    page(
+        Pg::Benchmarks,
+        Pl::Models,
+        (
+            "local-page-benchmarks",
+            "Benchmarks",
+            "Offline loopback speed and tool-calling suites with signed Ed25519 JCS receipts.",
+        ),
+        &["benchmarks", "bench"],
+        (
+            "local.benchmarks",
+            "Strict loopback execution (0 bytes out); opt-in submit",
+            &["cloak_bench_list_receipts"],
+        ),
+    ),
+    page(
+        Pg::Swarm,
+        Pl::Swarm,
+        (
+            "local-page-swarm",
+            "Swarm · OpenFace 10x Hub",
+            "Offline Ed25519 witnessed catalog search, 8x HTTPS vs confined P2P, CoW cross-seeding, and cache export.",
+        ),
+        &["swarm", "openface", "pirateface"],
+        (
+            "local.swarm",
+            "Offline witness snapshot; P2P requires explicit IP disclosure",
+            &["cloak_swarm_status", "cloak_swarm_search"],
+        ),
+    ),
+    page(
+        Pg::Library,
+        Pl::Files,
+        (
+            "local-page-library",
+            "Files & Search",
+            "Approved local RAG folders, exact citations, renewal checks, and encrypted .cloaklibrary backups.",
+        ),
+        &["library", "files", "rag"],
+        (
+            "local.files.library",
+            "Approved local folders only; secret files automatically excluded",
+            &["cloak_rag_search", "cloak_rag_list_folders"],
+        ),
+    ),
+    page(
+        Pg::Websites,
+        Pl::Files,
+        (
+            "local-page-websites",
+            "Websites",
+            "Save clean offline Markdown snapshots of documentation sites into your local Library.",
+        ),
+        &["websites", "web"],
+        (
+            "local.files.websites",
+            "Captures blocked in Local only; saved sites remain readable offline",
+            &[],
+        ),
+    ),
+    page(
+        Pg::Notebooks,
+        Pl::Files,
+        (
+            "local-page-notebooks",
+            "Notebooks (marimo)",
+            "Reactive Python marimo notebooks with inline diff gutter and external browser launch (never inline webview).",
+        ),
+        &["notebooks", "marimo"],
+        (
+            "local.files.notebooks",
+            "Source review in GPUI; live server launches in external window",
+            &["cloak_notebook_list", "cloak_notebook_propose_edit"],
+        ),
+    ),
+    page(
+        Pg::Recipes,
+        Pl::Files,
+        (
+            "local-page-recipes",
+            "Recipes",
+            "Privacy-scrubbed local datasets (ChatML, ShareGPT, DPO, GRPO) and repeatable folder workflows.",
+        ),
+        &["recipes"],
+        (
+            "local.files.recipes",
+            "On-device secret & PII scrubbing before JSONL export",
+            &[],
+        ),
+    ),
+    page(
+        Pg::Voice,
+        Pl::VoiceMedia,
+        (
+            "local-page-voice",
+            "Voice & Translate",
+            "Supertonic offline text-to-speech, Voice Notes inbox, and Offline Translate with honest OS engine status.",
+        ),
+        &["voice", "translate"],
+        (
+            "local.voice",
+            "100% on-device speech and translation when engine pack is present",
+            &[],
+        ),
+    ),
+    page(
+        Pg::Media,
+        Pl::VoiceMedia,
+        (
+            "local-page-media",
+            "Media",
+            "Local image, OCR, and transcript search powered by on-device vision models and OS indexers.",
+        ),
+        &["media", "photos"],
+        (
+            "local.media",
+            "Local media folders only; zero cloud image uploads",
+            &[],
+        ),
+    ),
+    page(
+        Pg::Inbox,
+        Pl::InboxProfile,
+        (
+            "local-page-inbox",
+            "Private Inbox",
+            "Capture local notes and transcripts with automatic .env and key-file refusal, then promote to Library.",
+        ),
+        &["inbox", "private-inbox"],
+        (
+            "local.inbox",
+            "Refuses .env, .pem, .key, .p12, .kdbx, and .cloakvault files",
+            &[],
+        ),
+    ),
+    page(
+        Pg::AiProfile,
+        Pl::InboxProfile,
+        (
+            "local-page-ai-profile",
+            "AI Profile",
+            "How I work, Onefold v0.2.3 read-only import, lossless 500/1,200-char storage, and immediate revocation.",
+        ),
+        &["profile", "ai-profile", "aiprofile", "default"],
+        (
+            "local.ai_profile",
+            "Host-owned preferences; never auto-writes external coding apps",
+            &[],
+        ),
+    ),
+    page(
+        Pg::MemoryProjects,
+        Pl::InboxProfile,
+        (
+            "local-page-memory-projects",
+            "Memory & Projects",
+            "Granted project folders, saved project profiles, and versioned Knowledge Snapshots with rollback.",
+        ),
+        &["projects", "memory", "memory-projects"],
+        (
+            "local.memory_projects",
+            "Scoped folder grants and owner-only 0600 snapshot rollback",
+            &[],
+        ),
+    ),
+    page(
+        Pg::SecretsBroker,
+        Pl::SecretsBroker,
+        (
+            "local-page-secrets-broker",
+            "Secrets & SSH",
+            "Per-request 1Password and hostbound SSH signing broker with nested offline-first Local PQC Audit.",
+        ),
+        &["secrets-broker", "secrets", "ssh", "pqc"],
+        (
+            "local.secrets_broker",
+            "Owner-only local sockets; zero plaintext credentials on agents",
+            &[],
+        ),
+    ),
+    page(
+        Pg::Datasets,
+        Pl::OfflinePacks,
+        (
+            "local-page-datasets",
+            "Offline Packs",
+            "Categorized optional packs: Local AI, Private Cloud & Sealed Sandbox, and Private Money (Opt-in over Tor).",
+        ),
+        &["datasets", "offline", "packs"],
+        (
+            "local.offline_packs",
+            "Private Money packs strictly require Tor; clearnet blocked in Local only",
+            &[],
+        ),
+    ),
+    page(
+        Pg::Archive,
+        Pl::OfflinePacks,
+        (
+            "local-page-archive",
+            "Backup & Restore",
+            "Portable encrypted .cloaklibrary v2 archives covering Library files, AI Profile, Projects, Recipes, and Inbox.",
+        ),
+        &["archive", "backup"],
+        (
+            "local.archive",
+            "AES-256-GCM + PBKDF2-HMAC-SHA256 cross-OS archive format",
+            &[],
+        ),
+    ),
+    page(
+        Pg::LocalAccess,
+        Pl::OfflinePacks,
+        (
+            "local-page-local-access",
+            "Local Access",
+            "Loopback API binding, approved folder permissions, and Strict Offline Session status.",
+        ),
+        &["local-access", "access"],
+        (
+            "local.local_access",
+            "127.0.0.1 loopback-only listener; owner-only authorization",
+            &[],
+        ),
+    ),
+    page(
+        Pg::Overview,
+        Pl::OfflinePacks,
+        (
+            "local-page-overview",
+            "Summary",
+            "Unified readiness snapshot across local models, packs, personal profile, inbox, and PQC posture.",
+        ),
+        &["overview", "summary"],
+        ("local.overview", "Read-only aggregated local status", &[]),
+    ),
 ];
+
+impl WorkspaceWindow {
+    pub(crate) fn update_local_ui(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut LocalUiState),
+    ) {
+        local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+            f(s);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn require_local_downloads_allowed(&mut self, cx: &mut Context<Self>) -> bool {
+        let live = self.session.read(cx).clone();
+        if direct_downloads_allowed(live.security_profile, live.offline_session_enforced) {
+            return true;
+        }
+        self.set_local_status_notice(
+            blocked_download_reason(live.security_profile, live.offline_session_enforced),
+            cx,
+        );
+        false
+    }
+
+    pub(crate) fn local_check_row(
+        &self,
+        title: impl Into<SharedString>,
+        sub: impl Into<SharedString>,
+        spec: (&'static str, &'static str, bool, bool),
+        mutate: fn(&mut LocalUiState, bool),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        check_row(
+            title,
+            sub,
+            spec,
+            cx.listener(move |this, checked: &bool, _, cx| {
+                let v = *checked;
+                this.update_local_ui(cx, |s| mutate(s, v));
+            }),
+            cx,
+        )
+    }
+
+    pub(crate) fn local_choice_row<T: Copy + PartialEq + 'static>(
+        &self,
+        title: impl Into<SharedString>,
+        sub: impl Into<SharedString>,
+        spec: (&'static str, &[(T, &'static str)], T),
+        mutate: fn(&mut LocalUiState, T),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        adaptive_row(
+            title,
+            Some(sub.into()),
+            choice_strip(spec.0, spec.1, spec.2, move |val, _, cx| {
+                let _ = weak.update(cx, |this, cx| this.update_local_ui(cx, |s| mutate(s, val)));
+            }),
+            cx,
+        )
+        .into_any_element()
+    }
+}
 
 pub(crate) fn pillar_spec(pillar: LocalPillar) -> &'static PillarSpec {
     LOCAL_PILLARS
@@ -406,36 +508,45 @@ pub(crate) fn resolve_page_from_route_alias(alias: &str) -> Option<LocalPage> {
         .map(|spec| spec.id)
 }
 
-/// Returns `true` only when direct clearnet downloads (Hugging Face, OpenFace HTTPS, DevDocs)
-/// are permitted by the live SecurityProfile AND Strict Offline Session is off.
 pub(crate) fn direct_downloads_allowed(profile: SecurityProfile, offline_enforced: bool) -> bool {
     !offline_enforced && profile == SecurityProfile::PrivateCloud
 }
 
-/// Plain-English explanation whenever an online download or remote lookup is blocked.
 pub(crate) fn blocked_download_reason(profile: SecurityProfile, offline_enforced: bool) -> String {
     if offline_enforced {
-        "Offline Session is turned on. All external downloads and remote lookups are blocked."
-            .into()
-    } else {
-        match profile {
-            SecurityProfile::LocalOnly => concat!(
-                "Local only blocks all external network connections. ",
-                "Switch to Private cloud to download verified files, or import from disk."
-            )
-            .into(),
-            SecurityProfile::AnonCloud => concat!(
-                "Anonymous cloud pauses direct HTTPS downloads so your IP is not exposed. ",
-                "Switch to Private cloud for direct model downloads, or import from disk."
-            )
-            .into(),
-            SecurityProfile::PrivateCloud => String::new(),
-        }
+        return "Offline Session is turned on. All external downloads and remote lookups are blocked.".into();
+    }
+    match profile {
+        SecurityProfile::LocalOnly => concat!(
+            "Local only blocks all external network connections. Switch to Private cloud ",
+            "to download verified files, or import from disk."
+        )
+        .into(),
+        SecurityProfile::AnonCloud => concat!(
+            "Anonymous cloud pauses direct HTTPS downloads so your IP is not exposed. ",
+            "Switch to Private cloud for direct model downloads, or import from disk."
+        )
+        .into(),
+        SecurityProfile::PrivateCloud => String::new(),
     }
 }
 
-/// Shared inline mode-switch helper rendered right near top Download actions when external
-/// egress is blocked by `Local only`, `Anonymous cloud`, or `Offline Session`.
+pub(crate) fn vrow_line(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    sub: impl Into<SharedString>,
+    right: impl IntoElement,
+    cx: &App,
+) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(adaptive_row(title, Some(sub.into()), right, cx))
+}
+
 pub(crate) fn render_inline_mode_switch_bar(
     id: impl Into<ElementId>,
     action_label: &str,
@@ -445,59 +556,42 @@ pub(crate) fn render_inline_mode_switch_bar(
 ) -> Stateful<Div> {
     let elem_id: ElementId = id.into();
     let btn_id = format!("{elem_id}-switch-btn");
-    let reason = blocked_download_reason(profile, offline_enforced);
     let switch_label = match (offline_enforced, profile != SecurityProfile::PrivateCloud) {
         (true, true) => "Turn off Offline & Switch to Private cloud",
         (true, false) => "Turn off Offline Session",
         (false, _) => "Switch to Private cloud",
     };
-    let title = format!("Blocked by privacy mode · {action_label}");
-    v_flex()
+    col()
         .id(elem_id)
-        .w_full()
-        .min_w_0()
-        .gap_2()
         .child(notice_banner(
             NoticeTone::SecurityOrange,
-            title,
-            Some(reason.into()),
+            format!("Blocked by privacy mode · {action_label}"),
+            Some(blocked_download_reason(profile, offline_enforced).into()),
             cx,
         ))
         .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    Button::new(btn_id)
-                        .xsmall()
-                        .primary()
-                        .label(switch_label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if offline_enforced {
-                                let _ = this
-                                    .service
-                                    .handle_lifecycle_event(LifecycleEvent::OfflineEnforced(false));
-                            }
-                            if profile != SecurityProfile::PrivateCloud {
-                                let _ = this.service.handle_lifecycle_event(
-                                    LifecycleEvent::SecurityProfileChanged(
-                                        SecurityProfile::PrivateCloud,
-                                    ),
-                                );
-                            }
-                            let ent =
-                                crate::spheres::local::state::local_ui_entity(&this.window_id, cx);
-                            ent.update(cx, |s, cx| {
-                                s.blocked_download_label = None;
-                                cx.notify();
-                            });
-                            this.refresh_all_stores(cx);
-                            cx.notify();
-                        })),
-                )
+            wrap_bar()
+                .child(act_btn(
+                    btn_id,
+                    switch_label,
+                    Btn::Primary,
+                    cx.listener(move |this, _, _, cx| {
+                        if offline_enforced {
+                            let _ = this
+                                .service
+                                .handle_lifecycle_event(LifecycleEvent::OfflineEnforced(false));
+                        }
+                        if profile != SecurityProfile::PrivateCloud {
+                            let _ = this.service.handle_lifecycle_event(
+                                LifecycleEvent::SecurityProfileChanged(
+                                    SecurityProfile::PrivateCloud,
+                                ),
+                            );
+                        }
+                        this.update_local_ui(cx, |s| s.blocked_download_label = None);
+                        this.refresh_all_stores(cx);
+                    }),
+                ))
                 .child(quiet_value(
                     "Nothing downloads until you click Download again.",
                     cx,
@@ -505,8 +599,6 @@ pub(crate) fn render_inline_mode_switch_bar(
         )
 }
 
-/// Inserts zero-width soft line-break hints after `/` and `-` so long unbreakable URLs wrap
-/// cleanly at 320px without ever truncating a single visible character.
 fn wrappable_display_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len() + 32);
     for ch in url.chars() {
@@ -518,8 +610,6 @@ fn wrappable_display_url(url: &str) -> String {
     out
 }
 
-/// Renders a full clickable wrapped download URL with zero silent truncation.
-/// Both the URL text itself and the Copy button copy the exact raw URL to clipboard.
 pub(crate) fn render_wrapped_url_row(
     id: impl Into<ElementId>,
     label: &str,
@@ -527,11 +617,7 @@ pub(crate) fn render_wrapped_url_row(
     cx: &mut Context<WorkspaceWindow>,
 ) -> Div {
     let elem_key = format!("{}", id.into());
-    let url_display = wrappable_display_url(url);
-    let url_for_link = url.to_owned();
-    let url_for_btn = url.to_owned();
-    let link_id = format!("open-url-{elem_key}");
-    let btn_id = format!("copy-url-{elem_key}");
+    let (url_link, url_btn) = (url.to_owned(), url.to_owned());
     h_flex()
         .w_full()
         .min_w_0()
@@ -544,83 +630,36 @@ pub(crate) fn render_wrapped_url_row(
                 .flex_1()
                 .min_w(px(160.))
                 .gap_0p5()
+                .child(quiet_value(label.to_owned(), cx))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(label.to_owned()),
-                )
-                .child(
-                    div()
-                        .id(link_id)
+                        .id(format!("open-url-{elem_key}"))
                         .w_full()
                         .min_w_0()
                         .cursor_pointer()
                         .text_xs()
                         .text_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(url_for_link.clone()));
+                            cx.write_to_clipboard(ClipboardItem::new_string(url_link.clone()));
                             this.set_local_status_notice(
-                                format!(
-                                    "Copied verified URL to clipboard (open in your browser when online): {url_for_link}"
-                                ),
+                                format!("Copied verified URL to clipboard (open in your browser when online): {url_link}"),
                                 cx,
                             );
                         }))
-                        .child(url_display),
+                        .child(wrappable_display_url(url)),
                 ),
         )
-        .child(
-            Button::new(btn_id)
-                .xsmall()
-                .ghost()
-                .label("Copy URL")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(url_for_btn.clone()));
-                    this.set_local_status_notice(
-                        format!("Copied download URL to clipboard: {url_for_btn}"),
-                        cx,
-                    );
-                })),
-        )
+        .child(act_btn(
+            format!("copy-url-{elem_key}"),
+            "Copy URL",
+            Btn::Ghost,
+            cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(url_btn.clone()));
+                this.set_local_status_notice(format!("Copied download URL to clipboard: {url_btn}"), cx);
+            }),
+        ))
 }
 
-/// Renders a calm empty-state block with clear guidance and optional primary action.
-pub(crate) fn render_empty_state(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    body: impl Into<SharedString>,
-    action: Option<AnyElement>,
-    cx: &App,
-) -> Stateful<Div> {
-    v_flex()
-        .id(id)
-        .w_full()
-        .min_w_0()
-        .p_4()
-        .gap_2()
-        .rounded(px(10.))
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .text_color(cx.theme().foreground)
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(body.into()),
-        )
-        .when_some(action, |el, btn| el.child(h_flex().pt_1().child(btn)))
-}
-
-/// Shared virtualized list wrapper (`v_virtual_list`) supporting 1,000+ rows at 60fps
-/// with ZERO pagination footers (`"Show N more"` is never used).
 pub(crate) fn render_virtual_rows<R, F>(
     id: impl Into<ElementId>,
     count: usize,
@@ -629,85 +668,70 @@ pub(crate) fn render_virtual_rows<R, F>(
     scroll_handle: &VirtualListScrollHandle,
     cx: &mut Context<WorkspaceWindow>,
     render_row: F,
-) -> Div
+) -> Stateful<Div>
 where
     R: IntoElement + Styled,
     F: 'static + Fn(&mut WorkspaceWindow, usize, &mut Window, &mut Context<WorkspaceWindow>) -> R,
 {
+    let elem_id: ElementId = id.into();
+    let frame_id = format!("{elem_id}-frame");
     let clamped_h = ((count as f32) * row_height_px + 4.0)
         .min(viewport_height_px)
         .max(row_height_px);
     let sizes = Rc::new(vec![size(px(0.), px(row_height_px)); count]);
     let list_el = v_virtual_list(
         cx.entity(),
-        id,
+        elem_id,
         sizes,
-        move |this, range: Range<usize>, window, cx| {
+        move |this, range: Range<usize>, w, cx| {
             range
-                .map(|ix| render_row(this, ix, window, cx).w_full())
+                .map(|ix| render_row(this, ix, w, cx).w_full())
                 .collect::<Vec<_>>()
         },
     )
     .track_scroll(scroll_handle)
     .h(px(clamped_h))
     .w_full();
-
-    div()
-        .w_full()
-        .min_w_0()
-        .h(px(clamped_h))
-        .rounded(px(10.))
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().secondary)
-        .overflow_hidden()
-        .child(list_el)
+    virtual_list_frame(frame_id, clamped_h, list_el, cx)
 }
 
-/// Renders a compact posture badge for an individual Local feature boundary.
+pub(crate) fn render_virtual_or_empty<T, R, F>(
+    rows: Vec<T>,
+    empty: (
+        &'static str,
+        impl Into<SharedString>,
+        impl Into<SharedString>,
+        Option<AnyElement>,
+    ),
+    list_id: &'static str,
+    heights: (f32, f32),
+    scroll_handle: &VirtualListScrollHandle,
+    cx: &mut Context<WorkspaceWindow>,
+    render_item: F,
+) -> AnyElement
+where
+    T: 'static,
+    R: IntoElement + Styled,
+    F: 'static
+        + Fn(&mut WorkspaceWindow, &T, usize, &mut Window, &mut Context<WorkspaceWindow>) -> R,
+{
+    if rows.is_empty() {
+        return render_empty_state(empty.0, empty.1, empty.2, empty.3, cx).into_any_element();
+    }
+    let count = rows.len();
+    let shared = std::sync::Arc::new(rows);
+    render_virtual_rows(
+        list_id,
+        count,
+        heights.0,
+        heights.1,
+        scroll_handle,
+        cx,
+        move |this, ix, win, cx| render_item(this, &shared[ix], ix, win, cx),
+    )
+    .into_any_element()
+}
+
 pub(crate) fn local_boundary_pill(label: &str, tone: PrivacyBadgeTone, cx: &App) -> Div {
     privacy_pill(label.to_owned(), tone, cx)
-}
-
-/// Responsive Apple Settings row that places trailing controls side-by-side on desktop widths
-/// and wraps them cleanly beneath the label on 320px narrow panes (zero horizontal squeeze).
-pub(crate) fn adaptive_row(
-    title: impl Into<SharedString>,
-    subtitle: Option<SharedString>,
-    right: impl IntoElement,
-    cx: &App,
-) -> Div {
-    let mut left = v_flex().flex_1().min_w(px(160.)).gap_0p5().child(
-        div()
-            .text_sm()
-            .font_medium()
-            .text_color(cx.theme().foreground)
-            .child(title.into()),
-    );
-    if let Some(sub) = subtitle {
-        left = left.child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(sub),
-        );
-    }
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .px_3()
-        .py_2p5()
-        .gap_2()
-        .flex_wrap()
-        .items_start()
-        .justify_between()
-        .child(left)
-        .child(
-            h_flex()
-                .flex_shrink_0()
-                .flex_wrap()
-                .items_center()
-                .gap_1p5()
-                .child(right),
-        )
 }

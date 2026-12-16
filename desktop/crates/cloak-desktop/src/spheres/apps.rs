@@ -12,13 +12,15 @@ mod break_ui;
 mod rules;
 mod state;
 
-use self::state::{AppsPostureStamp, AppsSphereGlobal, AppsSubTab};
+use self::state::{AppsPostureStamp, AppsSphereGlobal, AppsSubTab, AppsUiState};
 use crate::state::{CloakSphere, ReviewSession};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{DispatchFaultInjector, LifecycleEvent, PresenceEvidence};
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, end_truncate, middle_truncate, notice_banner, quiet_value,
+    BreakUiMode, Btn, NoticeTone, act_btn, break_ui_toolbar, btn, card_box, choice_btn,
+    dev_preview_banner, end_truncate, mark_deep_link_consumed, middle_truncate, notice_banner,
+    parse_deep_link_sub_route, quiet_value, window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -36,7 +38,23 @@ use wallet_clear_sign_core::{
     format_exact_decimal,
 };
 
+fn review_card(title: &'static str, cx: &App) -> Div {
+    v_flex()
+        .p_2()
+        .gap_0p5()
+        .rounded_sm()
+        .bg(cx.theme().secondary)
+        .child(div().text_xs().font_semibold().child(title))
+}
+
 impl WorkspaceWindow {
+    pub(super) fn update_apps_ui(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut AppsUiState)) {
+        f(cx.default_global::<AppsSphereGlobal>()
+            .0
+            .entry_mut(&self.window_id));
+        cx.notify();
+    }
+
     pub fn open_proposal_review(
         &mut self,
         proposal_id: &str,
@@ -52,22 +70,23 @@ impl WorkspaceWindow {
                     }
                     _ => String::new(),
                 };
-                self.amount_input.update(cx, |inp, cx| {
-                    inp.set_value(default_qty, window, cx);
-                });
+                self.amount_input
+                    .update(cx, |inp, cx| inp.set_value(default_qty, window, cx));
                 self.active_review = Some(ReviewSession::new(proj, live_gen));
                 self.active_sphere = CloakSphere::Apps;
                 window.focus(&self.review_heading_focus, cx);
                 cx.notify();
             }
-            Err(err) => {
-                self.session.update(cx, |s, cx| {
-                    s.last_notice = Some(err.to_string());
-                    cx.notify();
-                });
-                cx.notify();
-            }
+            Err(err) => self.set_session_notice(err.to_string(), cx),
         }
+    }
+
+    fn set_session_notice(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.last_notice = Some(msg);
+            cx.notify();
+        });
+        cx.notify();
     }
 
     pub fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -77,17 +96,27 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub fn decline_active_review(&mut self, cx: &mut Context<Self>) {
+    fn submit_review_choice(
+        &mut self,
+        choice: OwnerChoice,
+        success_notice: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(review) = self.active_review.as_ref() else {
             return;
         };
+        if matches!(choice, OwnerChoice::Confirm)
+            && (!review.projection.can_execute || !review.all_required_acks_checked())
+        {
+            return;
+        }
         let req = DecisionRequest {
             proposal_id: review.proposal_id.clone(),
             expected_revision: review.revision,
             expected_generation: review.service_generation,
             plan_digest_sha256: review.projection.plan_digest_sha256.clone(),
             challenge_nonce: review.projection.challenge_nonce.clone(),
-            choice: OwnerChoice::Decline,
+            choice,
             acknowledged_risk_ids: review.checked_acks.clone(),
         };
         let pres = PresenceEvidence::simulated_verified(review.service_generation);
@@ -102,66 +131,42 @@ impl WorkspaceWindow {
                 if let Some(r) = self.active_review.as_mut() {
                     r.replace_on_update(proj, live_gen, None);
                 }
-                self.session.update(cx, |s, cx| {
-                    s.last_notice = Some("Request declined safely with zero effect.".into());
-                    cx.notify();
-                });
+                self.set_session_notice(success_notice.into(), cx);
                 self.refresh_all_stores(cx);
             }
-            Err(err) => {
-                self.session.update(cx, |s, cx| {
-                    s.last_notice = Some(err.to_string());
-                    cx.notify();
-                });
-            }
+            Err(err) => self.set_session_notice(err.to_string(), cx),
         }
-        cx.notify();
+    }
+
+    pub fn decline_active_review(&mut self, cx: &mut Context<Self>) {
+        self.submit_review_choice(
+            OwnerChoice::Decline,
+            "Request declined safely with zero effect.",
+            cx,
+        );
     }
 
     pub fn confirm_active_review(&mut self, cx: &mut Context<Self>) {
-        let Some(review) = self.active_review.as_ref() else {
-            return;
-        };
-        if !review.projection.can_execute || !review.all_required_acks_checked() {
-            return;
+        self.submit_review_choice(
+            OwnerChoice::Confirm,
+            "Simulated test transfer confirmed and recorded in local SQLite ledger.",
+            cx,
+        );
+    }
+
+    fn apply_p1_mutation(
+        &mut self,
+        proj: wallet_clear_sign_core::OwnerReviewProjection,
+        banner: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let live_gen = self.session.read(cx).service_generation;
+        if let Some(r) = self.active_review.as_mut()
+            && r.proposal_id == "p1"
+        {
+            r.replace_on_update(proj, live_gen, Some(banner.into()));
         }
-        let req = DecisionRequest {
-            proposal_id: review.proposal_id.clone(),
-            expected_revision: review.revision,
-            expected_generation: review.service_generation,
-            plan_digest_sha256: review.projection.plan_digest_sha256.clone(),
-            challenge_nonce: review.projection.challenge_nonce.clone(),
-            choice: OwnerChoice::Confirm,
-            acknowledged_risk_ids: review.checked_acks.clone(),
-        };
-        let pres = PresenceEvidence::simulated_verified(review.service_generation);
-        match self.service.submit_owner_decision(
-            &req,
-            &self.window_id,
-            &pres,
-            &DispatchFaultInjector::default(),
-        ) {
-            Ok(proj) => {
-                let live_gen = self.session.read(cx).service_generation;
-                if let Some(r) = self.active_review.as_mut() {
-                    r.replace_on_update(proj, live_gen, None);
-                }
-                self.session.update(cx, |s, cx| {
-                    s.last_notice = Some(
-                        "Simulated test transfer confirmed and recorded in local SQLite ledger."
-                            .into(),
-                    );
-                    cx.notify();
-                });
-                self.refresh_all_stores(cx);
-            }
-            Err(err) => {
-                self.session.update(cx, |s, cx| {
-                    s.last_notice = Some(err.to_string());
-                    cx.notify();
-                });
-            }
-        }
+        self.refresh_all_stores(cx);
         cx.notify();
     }
 
@@ -170,21 +175,11 @@ impl WorkspaceWindow {
             .service
             .mutate_proposal("p1", fixtures::fixture_p1_rev8_amount())
         {
-            let live_gen = self.session.read(cx).service_generation;
-            if let Some(r) = self.active_review.as_mut()
-                && r.proposal_id == "p1"
-            {
-                r.replace_on_update(
-                    proj,
-                    live_gen,
-                    Some(
-                        "Amount changed to 25.000001 Demo USD (+1 atomic unit). Revision 7 is invalid."
-                            .into(),
-                    ),
-                );
-            }
-            self.refresh_all_stores(cx);
-            cx.notify();
+            self.apply_p1_mutation(
+                proj,
+                "Amount changed to 25.000001 Demo USD (+1 atomic unit). Revision 7 is invalid.",
+                cx,
+            );
         }
     }
 
@@ -193,49 +188,39 @@ impl WorkspaceWindow {
             .service
             .mutate_proposal("p1", fixtures::fixture_p1_rev8_recipient())
         {
-            let live_gen = self.session.read(cx).service_generation;
-            if let Some(r) = self.active_review.as_mut()
-                && r.proposal_id == "p1"
-            {
-                r.replace_on_update(
-                    proj,
-                    live_gen,
-                    Some("Recipient changed to Test account C. Revision 7 is invalid.".into()),
-                );
-            }
-            self.refresh_all_stores(cx);
-            cx.notify();
+            self.apply_p1_mutation(
+                proj,
+                "Recipient changed to Test account C. Revision 7 is invalid.",
+                cx,
+            );
         }
     }
 
     pub fn trigger_stale_rev7_callback(&mut self, cx: &mut Context<Self>) {
         let stale = fixtures::fixture_p1_rev7();
-        let stale_digest = stale.canonical_digest_sha256().unwrap_or_default();
         let req = DecisionRequest {
             proposal_id: "p1".into(),
             expected_revision: 7,
             expected_generation: 3,
-            plan_digest_sha256: stale_digest,
+            plan_digest_sha256: stale.canonical_digest_sha256().unwrap_or_default(),
             challenge_nonce: "chal-p1-r7".into(),
             choice: OwnerChoice::Decline,
             acknowledged_risk_ids: Default::default(),
         };
-        let pres = PresenceEvidence::simulated_verified(3);
         let res = self.service.submit_owner_decision(
             &req,
             "stale-callback",
-            &pres,
+            &PresenceEvidence::simulated_verified(3),
             &DispatchFaultInjector::default(),
         );
-        self.session.update(cx, |s, cx| {
-            s.last_notice = Some(match res {
+        self.set_session_notice(
+            match res {
                 Err(err) => format!("Late rev-7 callback ignored safely: {err}"),
                 Ok(_) => "Unexpected acceptance".into(),
-            });
-            cx.notify();
-        });
+            },
+            cx,
+        );
         self.refresh_all_stores(cx);
-        cx.notify();
     }
 
     pub fn check_active_attempt_status(&mut self, _cx: &mut Context<Self>) {
@@ -258,9 +243,20 @@ impl WorkspaceWindow {
         }
     }
 
+    pub fn apply_apps_sub_route(
+        &mut self,
+        sub: Option<&str>,
+        item_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_apps_ui(cx, |st| st.apply_sub_route(sub, item_id));
+    }
+
     pub(crate) fn render_apps_and_review(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        let host = self.host_readonly.read(cx).host.clone();
+        let host_store = self.host_readonly.read(cx);
+        let host = host_store.host.clone();
+        let last_dl = host_store.last_deep_link.clone();
         let items = self.inbox.read(cx).items.clone();
         let offline = sess.offline_session_enforced;
         let effective_profile = if offline {
@@ -275,48 +271,67 @@ impl WorkspaceWindow {
             offline,
         };
 
-        // Read via side-effect-free `try_global` on steady frames; only mutate `default_global`
-        // when a downgrade transition actually needs persistent teardown.
-        let needs_write = cx
-            .try_global::<AppsSphereGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
-            .is_some_and(|st| st.needs_reconcile(stamp));
+        let pending_apps_dl = last_dl.as_deref().and_then(|dl| {
+            let (sub, item_id) = parse_deep_link_sub_route(
+                dl,
+                &[
+                    "Deep link routed to Connected Apps & Agent Home (",
+                    "Deep link routed to Connected Apps (",
+                    "Deep link routed to Agent Home (",
+                ],
+            )?;
+            Some((dl.to_owned(), sub.to_owned(), item_id.map(str::to_owned)))
+        });
+        let needs_write = pending_apps_dl.is_some()
+            || cx
+                .try_global::<AppsSphereGlobal>()
+                .and_then(|g| g.0.windows.get(&self.window_id))
+                .is_some_and(|st| st.needs_reconcile(stamp));
         let ui = if needs_write {
+            let consumed_dl = pending_apps_dl
+                .as_ref()
+                .map(|(raw, _, _)| mark_deep_link_consumed(raw));
             let st = cx
                 .default_global::<AppsSphereGlobal>()
+                .0
                 .entry_mut(&self.window_id);
+            if let Some((_, sub, item_id)) = pending_apps_dl {
+                st.apply_sub_route(Some(&sub), item_id.as_deref());
+            }
             st.reconcile_posture_persistent(stamp);
-            st.clone()
+            let out = st.clone();
+            if let Some(marked) = consumed_dl {
+                self.host_readonly.update(cx, |h, _| {
+                    h.last_deep_link = Some(marked);
+                });
+            }
+            out
         } else {
             cx.try_global::<AppsSphereGlobal>()
-                .and_then(|g| g.windows.get(&self.window_id))
+                .and_then(|g| g.0.windows.get(&self.window_id))
                 .cloned()
                 .unwrap_or_default()
         };
+        let win_id_hook = self.window_id.clone();
 
         v_flex()
             .id("apps-agent-home-surface")
             .size_full()
             .min_w_0()
+            .child(window_mount_hook(move |window, cx| {
+                AppsSphereGlobal::ensure_window_eviction(&win_id_hook, window, cx);
+            }))
             .child(self.render_apps_subtab_bar(&ui, items.len(), host.door_port, cx))
             .when(ui.break_ui_mode != BreakUiMode::Normal, |el| {
-                el.child(div().px_3().pt_2().child(notice_banner(
-                    NoticeTone::InfoBlue,
-                    format!("Dev Preview Mode: {}", ui.break_ui_mode.label()),
-                    Some("Synthetic preview fixture data is displayed (not live leases, grants, or activity).".into()),
+                el.child(div().px_3().pt_2().child(dev_preview_banner(
+                    ui.break_ui_mode,
+                    "Synthetic preview fixture data is displayed (not live leases, grants, or activity).",
                     cx,
                 )))
             })
             .when_some(ui.status_notice.clone(), |el, msg| {
-                el.child(div().px_3().pt_2().child(notice_banner(
-                    NoticeTone::InfoBlue,
-                    msg,
-                    None,
-                    cx,
-                )))
+                el.child(div().px_3().pt_2().child(notice_banner(NoticeTone::InfoBlue, msg, None, cx)))
             })
-            // Responsive split workspace: side-by-side on desktop (`>= 560px`), wraps cleanly
-            // to full-width stacked panes on narrow (`320px`) panes with zero horizontal clipping!
             .child(
                 h_flex()
                     .id("apps-split-container")
@@ -370,7 +385,7 @@ impl WorkspaceWindow {
 
     fn render_apps_subtab_bar(
         &self,
-        ui: &state::AppsUiState,
+        ui: &AppsUiState,
         inbox_count: usize,
         door_port: u16,
         cx: &mut Context<Self>,
@@ -391,57 +406,37 @@ impl WorkspaceWindow {
                 h_flex()
                     .gap_1()
                     .flex_wrap()
-                    .children(
-                        [
-                            (AppsSubTab::AppsAndRules, "apps-tab-rules", "Apps & Rules"),
-                            (AppsSubTab::AgentHome, "apps-tab-agent-home", "Agent Home"),
-                            (
-                                AppsSubTab::LiveActivity,
-                                "apps-tab-activity",
-                                "Live Activity",
-                            ),
-                            (
-                                AppsSubTab::Permissions,
-                                "apps-tab-permissions",
-                                "Permissions",
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(tab, id, label)| {
-                            let active = ui.active_tab == tab && self.active_review.is_none();
-                            let b = Button::new(id).xsmall().label(label).on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if this.active_review.is_some() {
-                                        this.close_review(window, cx);
-                                    }
-                                    let st = cx
-                                        .default_global::<AppsSphereGlobal>()
-                                        .entry_mut(&this.window_id);
+                    .children(AppsSubTab::ALL.into_iter().map(|(tab, id, label)| {
+                        let active = ui.active_tab == tab && self.active_review.is_none();
+                        choice_btn(
+                            id,
+                            label,
+                            active,
+                            cx.listener(move |this, _, window, cx| {
+                                if this.active_review.is_some() {
+                                    this.close_review(window, cx);
+                                }
+                                this.update_apps_ui(cx, |st| {
                                     st.active_tab = tab;
                                     st.status_notice = None;
-                                    cx.notify();
-                                },
-                            ));
-                            if active { b.primary() } else { b.ghost() }
-                        }),
-                    )
-                    .child(
-                        Button::new("apps-toggle-inbox-rail")
-                            .xsmall()
-                            .ghost()
-                            .label(if ui.inbox_rail_collapsed {
-                                format!("Show Inbox ({inbox_count})")
-                            } else {
-                                "Hide Inbox".to_owned()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let st = cx
-                                    .default_global::<AppsSphereGlobal>()
-                                    .entry_mut(&this.window_id);
+                                });
+                            }),
+                        )
+                    }))
+                    .child(act_btn(
+                        "apps-toggle-inbox-rail",
+                        if ui.inbox_rail_collapsed {
+                            format!("Show Inbox ({inbox_count})")
+                        } else {
+                            "Hide Inbox".to_owned()
+                        },
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            this.update_apps_ui(cx, |st| {
                                 st.inbox_rail_collapsed = !st.inbox_rail_collapsed;
-                                cx.notify();
-                            })),
-                    ),
+                            });
+                        }),
+                    )),
             )
             .child(
                 h_flex()
@@ -449,44 +444,15 @@ impl WorkspaceWindow {
                     .items_center()
                     .flex_wrap()
                     .child(quiet_value(format!("127.0.0.1:{door_port}"), cx))
-                    .child(self.render_apps_break_ui_toggle(ui.break_ui_mode, cx)),
+                    .child(break_ui_toolbar(
+                        "apps",
+                        ui.break_ui_mode,
+                        cx.listener(|this, mode: &BreakUiMode, _, cx| {
+                            this.update_apps_ui(cx, |st| st.break_ui_mode = *mode);
+                        }),
+                        cx,
+                    )),
             )
-    }
-
-    #[cfg(any(debug_assertions, test, feature = "fixture-pilot"))]
-    fn render_apps_break_ui_toggle(
-        &self,
-        current: BreakUiMode,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        h_flex()
-            .id("apps-break-ui-bar")
-            .gap_1()
-            .flex_wrap()
-            .items_center()
-            .child(quiet_value("Data:", cx))
-            .children(BreakUiMode::ALL.iter().copied().map(|mode| {
-                let active = current == mode;
-                let b = Button::new(format!("apps-{}", mode.id()))
-                    .xsmall()
-                    .label(mode.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.default_global::<AppsSphereGlobal>()
-                            .entry_mut(&this.window_id)
-                            .break_ui_mode = mode;
-                        cx.notify();
-                    }));
-                if active { b.primary() } else { b.ghost() }
-            }))
-    }
-
-    #[cfg(not(any(debug_assertions, test, feature = "fixture-pilot")))]
-    fn render_apps_break_ui_toggle(
-        &self,
-        _current: BreakUiMode,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
     }
 
     fn render_apps_inbox_rail(
@@ -516,14 +482,7 @@ impl WorkspaceWindow {
             })
             .when(sess.locked, |el| {
                 el.child(
-                    v_flex()
-                        .id("wallet-locked-card")
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
+                    card_box("wallet-locked-card", cx)
                         .child(
                             div()
                                 .text_sm()
@@ -552,14 +511,7 @@ impl WorkspaceWindow {
                 )
             })
             .child(
-                v_flex()
-                    .id("agent-home-inbox-card")
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
+                card_box("agent-home-inbox-card", cx)
                     .child(div().text_sm().font_semibold().child("Agent Home Inbox"))
                     .child(quiet_value(
                         "Redacted references only; detail loads on open.",
@@ -567,7 +519,6 @@ impl WorkspaceWindow {
                     ))
                     .children(items.into_iter().map(|item| {
                         let pid = item.proposal_id.clone();
-                        let pid_btn = format!("inbox-row-{}", item.proposal_id);
                         v_flex()
                             .id(format!("inbox-item-{}", item.proposal_id))
                             .p_2()
@@ -587,15 +538,15 @@ impl WorkspaceWindow {
                                 ),
                                 cx,
                             ))
-                            .child(
-                                Button::new(pid_btn)
-                                    .xsmall()
-                                    .label("Open review")
-                                    .disabled(sess.locked)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_proposal_review(&pid, window, cx);
-                                    })),
-                            )
+                            .child(btn(
+                                format!("inbox-row-{}", item.proposal_id),
+                                "Open review",
+                                Btn::Ghost,
+                                sess.locked,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.open_proposal_review(&pid, window, cx);
+                                }),
+                            ))
                     })),
             )
     }
@@ -609,8 +560,8 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let proj = &review.projection;
         let plan = &proj.plan;
-        let all_acks = review.all_required_acks_checked();
-        let confirm_enabled = proj.can_execute && all_acks && !os_auth_in_progress;
+        let confirm_enabled =
+            proj.can_execute && review.all_required_acks_checked() && !os_auth_in_progress;
         let primary_qty = plan
             .formatted_primary_amount(locale)
             .unwrap_or_else(|| "See ordered effects below".into());
@@ -620,7 +571,6 @@ impl WorkspaceWindow {
             .filter_map(|f| f.format_with_unit(locale).ok())
             .collect::<Vec<_>>()
             .join(", ");
-
         let amount_parse_status = match &review.amount_check_result {
             Ok(val) => {
                 let dec = match &plan.semantics {
@@ -671,15 +621,12 @@ impl WorkspaceWindow {
                                 cx,
                             )),
                     )
-                    .child(
-                        Button::new("wallet-review-close")
-                            .xsmall()
-                            .ghost()
-                            .label("Close")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_review(window, cx);
-                            })),
-                    ),
+                    .child(act_btn(
+                        "wallet-review-close",
+                        "Close",
+                        Btn::Ghost,
+                        cx.listener(|this, _, window, cx| this.close_review(window, cx)),
+                    )),
             )
             .child(
                 v_flex()
@@ -689,42 +636,30 @@ impl WorkspaceWindow {
                     .min_w_0()
                     .gap_2()
                     .overflow_y_scroll()
-                    .when(
-                        !proj.diff_from_previous.is_empty() || review.stale_banner.is_some(),
-                        |el| {
-                            el.child(
-                                v_flex()
-                                    .id("wallet-review-diff-banner")
-                                    .p_2()
-                                    .gap_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().warning)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .child("Request changed — review updated fields carefully"),
-                                    )
-                                    .when_some(review.stale_banner.clone(), |el, msg| {
-                                        el.child(div().text_xs().child(msg))
-                                    })
-                                    .children(proj.diff_from_previous.iter().map(|d| {
-                                        div().text_xs().child(format!(
-                                            "{}: {} -> {}",
-                                            d.field, d.before, d.after
-                                        ))
-                                    })),
-                            )
-                        },
-                    )
+                    .when(!proj.diff_from_previous.is_empty() || review.stale_banner.is_some(), |el| {
+                        el.child(
+                            v_flex()
+                                .id("wallet-review-diff-banner")
+                                .p_2()
+                                .gap_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(cx.theme().warning)
+                                .child(div().text_xs().font_semibold().child(
+                                    "Request changed — review updated fields carefully",
+                                ))
+                                .when_some(review.stale_banner.clone(), |el, msg| {
+                                    el.child(div().text_xs().child(msg))
+                                })
+                                .children(proj.diff_from_previous.iter().map(|d| {
+                                    div()
+                                        .text_xs()
+                                        .child(format!("{}: {} -> {}", d.field, d.before, d.after))
+                                })),
+                        )
+                    })
                     .child(
-                        v_flex()
-                            .p_2()
-                            .gap_0p5()
-                            .rounded_sm()
-                            .bg(cx.theme().secondary)
-                            .child(div().text_xs().font_semibold().child("1. Request Identity"))
+                        review_card("1. Request Identity", cx)
                             .child(div().text_xs().child(format!(
                                 "Authenticated caller: {} ({})",
                                 plan.caller.authenticated_label, plan.caller.authenticated_id
@@ -736,8 +671,7 @@ impl WorkspaceWindow {
                             .child(quiet_value(
                                 format!(
                                     "Chain: {} · Instance: {}",
-                                    plan.chain_context.caip2,
-                                    plan.chain_context.instance_generation
+                                    plan.chain_context.caip2, plan.chain_context.instance_generation
                                 ),
                                 cx,
                             ))
@@ -749,12 +683,7 @@ impl WorkspaceWindow {
                             }),
                     )
                     .child(
-                        v_flex()
-                            .p_2()
-                            .gap_0p5()
-                            .rounded_sm()
-                            .bg(cx.theme().secondary)
-                            .child(div().text_xs().font_semibold().child("2. Effects & Exact Amounts"))
+                        review_card("2. Effects & Exact Amounts", cx)
                             .child(div().text_xs().font_medium().child(format!("Amount: {primary_qty}")))
                             .child(div().text_xs().child(format!("Maximum fee (separate asset): {fee_line}")))
                             .children(plan.effects.iter().map(|eff| {
@@ -795,11 +724,7 @@ impl WorkspaceWindow {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(
-                                        Input::new(&self.amount_input)
-                                            .id("wallet-amount-input")
-                                            .flex_1(),
-                                    )
+                                    .child(Input::new(&self.amount_input).id("wallet-amount-input").flex_1())
                                     .child(
                                         div()
                                             .id("wallet-amount-parse-status")
@@ -810,12 +735,7 @@ impl WorkspaceWindow {
                             ),
                     )
                     .child(
-                        v_flex()
-                            .p_2()
-                            .gap_0p5()
-                            .rounded_sm()
-                            .bg(cx.theme().secondary)
-                            .child(div().text_xs().font_semibold().child("3. Certainty"))
+                        review_card("3. Certainty", cx)
                             .child(div().text_xs().child(format!(
                                 "Decode: {} · Simulation: {}",
                                 plan.descriptor_provenance.source, plan.simulation.label
@@ -831,41 +751,29 @@ impl WorkspaceWindow {
                             })),
                     )
                     .child(
-                        v_flex()
-                            .p_2()
-                            .gap_0p5()
-                            .rounded_sm()
-                            .bg(cx.theme().secondary)
-                            .child(div().text_xs().font_semibold().child("4. Who Can See This?"))
+                        review_card("4. Who Can See This?", cx)
                             .child(div().text_xs().child(format!("Caller receives: {}", plan.disclosure.caller_receives)))
-                            .child(div().text_xs().child(format!(
-                                "Network services see: {}",
-                                plan.disclosure.network_services_see
-                            )))
-                            .child(div().text_xs().child(format!(
-                                "Public ledger: {}",
-                                plan.disclosure.becomes_public
-                            ))),
+                            .child(div().text_xs().child(format!("Network services see: {}", plan.disclosure.network_services_see)))
+                            .child(div().text_xs().child(format!("Public ledger: {}", plan.disclosure.becomes_public))),
                     )
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(
-                                Button::new("wallet-toggle-details")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(if review.show_technical_details {
-                                        "Hide technical details"
-                                    } else {
-                                        "Show technical details"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(r) = this.active_review.as_mut() {
-                                            r.show_technical_details = !r.show_technical_details;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
+                            .child(act_btn(
+                                "wallet-toggle-details",
+                                if review.show_technical_details {
+                                    "Hide technical details"
+                                } else {
+                                    "Show technical details"
+                                },
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(r) = this.active_review.as_mut() {
+                                        r.show_technical_details = !r.show_technical_details;
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
                             .when(review.show_technical_details, |el| {
                                 el.child(quiet_value(
                                     format!(
@@ -887,10 +795,9 @@ impl WorkspaceWindow {
                     .child(div().text_xs().font_semibold().child("5. Deliberate Choice"))
                     .children(plan.required_acknowledgments.iter().map(|ack| {
                         let ack_id = ack.ack_id.clone();
-                        let checked = review.checked_acks.contains(&ack_id);
                         Checkbox::new(format!("wallet-ack-{}", ack.ack_id))
                             .label(ack.label.clone())
-                            .checked(checked)
+                            .checked(review.checked_acks.contains(&ack_id))
                             .disabled(os_auth_in_progress)
                             .on_change(cx.listener(move |this, is_checked, _, cx| {
                                 if let Some(r) = this.active_review.as_mut() {
@@ -922,12 +829,8 @@ impl WorkspaceWindow {
                                     .small()
                                     .danger()
                                     .label("Decline")
-                                    .disabled(
-                                        os_auth_in_progress || proj.review_state != "awaiting_review",
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.decline_active_review(cx);
-                                    })),
+                                    .disabled(os_auth_in_progress || proj.review_state != "awaiting_review")
+                                    .on_click(cx.listener(|this, _, _, cx| this.decline_active_review(cx))),
                             )
                             .when(proj.can_execute, |el| {
                                 el.child(
@@ -936,39 +839,28 @@ impl WorkspaceWindow {
                                         .primary()
                                         .label("Confirm test transfer")
                                         .disabled(!confirm_enabled)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_active_review(cx);
-                                        })),
+                                        .on_click(cx.listener(|this, _, _, cx| this.confirm_active_review(cx))),
                                 )
                             })
                             .when(plan.proposal_id == "p1", |el| {
-                                el.child(
-                                    Button::new("wallet-mutate-p1-amount")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Simulate Rev 8 (+1 atomic unit)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_p1_mutation_amount(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("wallet-mutate-p1-recipient")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Simulate Rev 8 (Recipient)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_p1_mutation_recipient(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("wallet-stale-rev7-callback")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Simulate Late Rev 7 Callback")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trigger_stale_rev7_callback(cx);
-                                        })),
-                                )
+                                el.child(act_btn(
+                                    "wallet-mutate-p1-amount",
+                                    "Simulate Rev 8 (+1 atomic unit)",
+                                    Btn::Ghost,
+                                    cx.listener(|this, _, _, cx| this.trigger_p1_mutation_amount(cx)),
+                                ))
+                                .child(act_btn(
+                                    "wallet-mutate-p1-recipient",
+                                    "Simulate Rev 8 (Recipient)",
+                                    Btn::Ghost,
+                                    cx.listener(|this, _, _, cx| this.trigger_p1_mutation_recipient(cx)),
+                                ))
+                                .child(act_btn(
+                                    "wallet-stale-rev7-callback",
+                                    "Simulate Late Rev 7 Callback",
+                                    Btn::Ghost,
+                                    cx.listener(|this, _, _, cx| this.trigger_stale_rev7_callback(cx)),
+                                ))
                             }),
                     ),
             )
@@ -998,14 +890,12 @@ impl WorkspaceWindow {
                                 .child(format!("{} [{}]: {}", t.tx_ref, tag, t.status_message))
                         }))
                         .when(op.has_uncertain_or_in_flight_tx(), |el| {
-                            el.child(
-                                Button::new("wallet-check-status")
-                                    .xsmall()
-                                    .label("Check status")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.check_active_attempt_status(cx);
-                                    })),
-                            )
+                            el.child(act_btn(
+                                "wallet-check-status",
+                                "Check status",
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| this.check_active_attempt_status(cx)),
+                            ))
                         }),
                 )
             })
