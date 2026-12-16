@@ -26,6 +26,14 @@ use gpui_kit::component::{h_flex, input::Input, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+fn is_safe_https_permalink(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 512
+        && trimmed.starts_with("https://")
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 fn stored_receipt_to_row(r: &StoredBenchReceipt) -> BenchmarkReceiptRow {
     let (verified_signature, evidence_tier, signer_key_short) = match verify_envelope(&r.envelope) {
         Ok(v) => (
@@ -395,6 +403,12 @@ impl WorkspaceWindow {
             let result = rx.recv().await;
             let _ = weak_self.update(cx, |this, cx| {
                 let post_snap = this.service.snapshot().ok();
+                let still_current = weak_ent
+                    .update(cx, |s, _| s.bench_submit_gen == next_gen)
+                    .unwrap_or(false);
+                if !still_current {
+                    return;
+                }
                 let fresh = this.service.benchmark_list_receipts().unwrap_or_default();
                 let store = BenchStore::new(&this.service.data_dir());
                 let stamp = (
@@ -429,9 +443,14 @@ impl WorkspaceWindow {
                     }
                     s.status_notice = Some(match result {
                         Ok(Ok(sub)) => {
+                            let safe_link = if is_safe_https_permalink(&sub.permalink) {
+                                sub.permalink.trim().to_owned()
+                            } else {
+                                "permalink omitted (invalid URL)".into()
+                            };
                             format!(
-                                "Submitted Ed25519-signed receipt ({}) — {}",
-                                sub.id, sub.permalink
+                                "Submitted Ed25519-signed receipt ({}) — {safe_link}",
+                                sub.id
                             )
                         }
                         Ok(Err(msg)) => {
@@ -447,8 +466,12 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    fn is_live_locked(&self, cx: &Context<Self>) -> bool {
+        self.session.read(cx).locked || self.service.snapshot().map_or(true, |s| s.locked)
+    }
+
     fn export_benchmark_receipt(&mut self, rid: &str, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.is_live_locked(cx) {
             return self.set_local_status_notice(
                 "Unlock Cloak before exporting benchmark receipts.".into(),
                 cx,
@@ -469,7 +492,7 @@ impl WorkspaceWindow {
         match self
             .service
             .benchmark_export_receipt_to_file(rid, &dest)
-            .and_then(|path| Ok((path.clone(), std::fs::read_to_string(&path)?)))
+            .and_then(|path| Ok((path, self.service.benchmark_export_receipt_json(rid)?)))
         {
             Ok((path, json)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(json));
@@ -489,12 +512,23 @@ impl WorkspaceWindow {
     }
 
     fn delete_benchmark_receipt(&mut self, rid: &str, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.is_live_locked(cx) {
             return self.set_local_status_notice(
                 "Unlock Cloak before deleting benchmark receipts.".into(),
                 cx,
             );
         }
+        local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
+            if s.active_bench_submit
+                .as_ref()
+                .is_some_and(|h| h.payload_sha256 == rid)
+            {
+                if let Some(mut old) = s.active_bench_submit.take() {
+                    old.cancel_and_abort();
+                }
+                s.bench_submit_gen = s.bench_submit_gen.saturating_add(1);
+            }
+        });
         match self.service.benchmark_delete_receipt(rid) {
             Ok(()) => {
                 let fresh = self.service.benchmark_list_receipts().unwrap_or_default();
@@ -523,7 +557,7 @@ impl WorkspaceWindow {
     }
 
     fn preview_benchmark_submit(&mut self, rid: &str, cx: &mut Context<Self>) {
-        if self.session.read(cx).locked {
+        if self.is_live_locked(cx) {
             return self.set_local_status_notice(
                 "Unlock Cloak before preparing an opt-in benchmark submission.".into(),
                 cx,
@@ -531,6 +565,16 @@ impl WorkspaceWindow {
         }
         if !self.require_local_downloads_allowed(cx) {
             return;
+        }
+        let already_submitted = self.service.benchmark_list_receipts().is_ok_and(|list| {
+            list.iter()
+                .any(|r| r.envelope.payload_sha256 == rid && r.submission.is_some())
+        });
+        if already_submitted {
+            return self.set_local_status_notice(
+                "This benchmark receipt was already submitted.".into(),
+                cx,
+            );
         }
         match self.service.benchmark_preview_submission(rid, None) {
             Ok(preview) => {
@@ -854,7 +898,11 @@ fn render_bench_receipt_row(
     let (rid, submitted, is_live, verified_sig) =
         (r.id.clone(), r.submitted, r.is_live, r.verified_signature);
     let (rid_export, rid_delete, rid_submit) = (rid.clone(), rid.clone(), rid.clone());
-    let permalink_opt = r.permalink.clone();
+    let permalink_opt = r
+        .permalink
+        .as_deref()
+        .filter(|u| is_safe_https_permalink(u))
+        .map(|u| u.trim().to_owned());
     let badge_label = if verified_sig {
         "Ed25519 Verified"
     } else if r.evidence_tier == "self_reported" {
@@ -871,7 +919,7 @@ fn render_bench_receipt_row(
     if let Some(ref signer) = r.signer_key_short {
         sub.push_str(&format!(" · {signer}"));
     }
-    if let Some(ref url) = r.permalink {
+    if let Some(ref url) = permalink_opt {
         sub.push_str(&format!(" · {url}"));
     }
     vrow_line(
@@ -906,7 +954,7 @@ fn render_bench_receipt_row(
                 format!("bench-delete-{rid}"),
                 "Delete",
                 Btn::Danger,
-                !is_live || sess_locked,
+                !is_live || sess_locked || submitting,
                 cx.listener(move |this, _, _, cx| this.delete_benchmark_receipt(&rid_delete, cx)),
             ))
             .child(btn(

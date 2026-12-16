@@ -18,7 +18,9 @@ use cloak_core::bridge::{
 use cloak_core::cloud_usage::{
     ActivityRangeFilter, CloudUsageStatus, build_cloud_spend_analytics, format_cloud_activity_csv,
 };
-use cloak_core::credentials::{EncryptedCredentialStore, VaultExportSummary, VaultImportSummary};
+use cloak_core::credentials::{
+    EncryptedCredentialStore, VaultExportSummary, VaultImportSummary, WalletSigningKey as SecretBuf,
+};
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::provider_registry::{
     EvaluatedPrivacyTaxonomy, PrivacyTagMeta, provider_matches_tags,
@@ -57,6 +59,9 @@ const TEMPO_USDCE_ADDRESS: &str = "0x20C000000000000000000000b9537d11c60E8b50";
 const ZERO_ADDRESS: &str = "0x0000000000000000000000000000000000000000";
 const QUOTE_SIM_ADDRESS: &str = "0x000000000000000000000000000000000000dEaD";
 const MAX_BRIDGE_HTTP_BYTES: usize = 2 * 1024 * 1024;
+const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const PERMIT_MAX_FUTURE_VALID_AFTER_SECS: u64 = 300;
+const PERMIT_MAX_LIFETIME_SECS: u64 = 86_400;
 
 macro_rules! read_bridge_body_bounded {
     ($resp:expr, $limit:expr) => {{
@@ -199,6 +204,19 @@ fn parse_relay_quote_v2(
         if api != "swap" && api != "bridge" {
             return Err(format!("Unsupported Relay permit api '{api}'."));
         }
+        let now_secs = Utc::now().timestamp().max(0) as u64;
+        if valid_before <= valid_after {
+            return Err("Relay permit validBefore must exceed validAfter.".into());
+        }
+        if valid_before <= now_secs {
+            return Err("Relay permit has already expired (validBefore <= now).".into());
+        }
+        if valid_after > now_secs.saturating_add(PERMIT_MAX_FUTURE_VALID_AFTER_SECS) {
+            return Err("Relay permit validAfter is too far in the future.".into());
+        }
+        if valid_before.saturating_sub(now_secs) > PERMIT_MAX_LIFETIME_SECS {
+            return Err("Relay permit validBefore exceeds 24h safety bound.".into());
+        }
         (
             BridgeExecutionKind::BaseEip3009Permit,
             None,
@@ -286,9 +304,10 @@ fn lookup_bridge_addresses_readonly(
     dest: BridgeAsset,
 ) -> (String, String, bool) {
     let cred_path = data_dir.join("credentials.enc");
-    if let Ok(meta) = std::fs::symlink_metadata(&cred_path)
-        && meta.file_type().is_file()
-        && !meta.file_type().is_symlink()
+    if read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
+        .ok()
+        .flatten()
+        .is_some()
         && let Ok(store) = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
     {
         let u = wallet_address_for_bridge_asset(&store, origin);
@@ -303,12 +322,20 @@ fn lookup_bridge_addresses_readonly(
     (QUOTE_SIM_ADDRESS.into(), QUOTE_SIM_ADDRESS.into(), false)
 }
 
-fn circle_cctp_domain(asset: BridgeAsset) -> Option<u32> {
-    match asset {
-        BridgeAsset::ArcUsdc => Some(26),
-        BridgeAsset::BaseUsdc => Some(6),
-        _ => None,
-    }
+fn parse_circle_iris_fast_fee_bps(iris_val: &Value) -> Option<u64> {
+    let entry = if let Some(arr) = iris_val.as_array() {
+        arr.iter()
+            .find(|v| v.get("finalityThreshold").and_then(Value::as_u64) == Some(1000))
+            .or_else(|| arr.first())?
+    } else {
+        iris_val
+    };
+    let raw = entry.get("minimumFee").or_else(|| entry.get("feeBps"))?;
+    raw.as_u64().or_else(|| {
+        raw.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0 && *f <= (u64::MAX as f64))
+            .map(|f| f.round() as u64)
+    })
 }
 
 async fn fetch_live_bridge_quote(
@@ -397,7 +424,12 @@ async fn fetch_live_bridge_quote(
     .map(|e| e.to_string());
 
     let mut circle_cctp_fee_bps = None;
-    if let (Some(src), Some(dst)) = (circle_cctp_domain(origin), circle_cctp_domain(dest)) {
+    let cctp_domain = |asset: BridgeAsset| match asset {
+        BridgeAsset::ArcUsdc => Some(26u32),
+        BridgeAsset::BaseUsdc => Some(6u32),
+        _ => None,
+    };
+    if let (Some(src), Some(dst)) = (cctp_domain(origin), cctp_domain(dest)) {
         let iris_url = format!("{CIRCLE_IRIS_FEES_BASE}/{src}/{dst}");
         if let Ok(mut iris_resp) = client
             .get(&iris_url)
@@ -408,12 +440,7 @@ async fn fetch_live_bridge_quote(
             && let Ok(iris_bytes) = read_bridge_body_bounded!(iris_resp, 256 * 1024)
             && let Ok(iris_val) = serde_json::from_slice::<Value>(&iris_bytes)
         {
-            circle_cctp_fee_bps = iris_val
-                .as_array()
-                .and_then(|arr| arr.first())
-                .or(Some(&iris_val))
-                .and_then(|v| v.get("minimumFee").or_else(|| v.get("feeBps")))
-                .and_then(Value::as_u64);
+            circle_cctp_fee_bps = parse_circle_iris_fast_fee_bps(&iris_val);
         }
     }
 
@@ -449,7 +476,19 @@ fn inspect_arc_bridge_journal_readonly(data_dir: &Path) -> (usize, Option<String
     }
 }
 
-/// Validates standard base64 alphabet/padding and exact decoded byte length without external crates.
+fn std_base64_val(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Validates canonical standard base64 alphabet, padding, zero trailing bits (RFC 4648 §3.5),
+/// and exact decoded byte length so structural checks match `base64::engine::general_purpose::STANDARD`.
 fn validate_std_base64_len(raw: &str, exact: Option<usize>, min_len: usize) -> bool {
     let b = raw.as_bytes();
     if b.is_empty() || !b.len().is_multiple_of(4) {
@@ -463,9 +502,12 @@ fn validate_std_base64_len(raw: &str, exact: Option<usize>, min_len: usize) -> b
         0
     };
     let body = &b[..b.len() - pad];
-    if !body
-        .iter()
-        .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
+    if body.iter().any(|&c| std_base64_val(c).is_none()) {
+        return false;
+    }
+    if let Some(&last) = body.last()
+        && let Some(val) = std_base64_val(last)
+        && ((pad == 1 && (val & 0x03) != 0) || (pad == 2 && (val & 0x0F) != 0))
     {
         return false;
     }
@@ -577,43 +619,70 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
     }
 
     let cred_path = data_dir.join("credentials.enc");
-    let (keystore_status, local_wallet_count, configured_key_count) =
+    let (keystore_status, keystore_corrupt, local_wallet_count, configured_key_count) =
         match std::fs::symlink_metadata(&cred_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                 "No credentials.enc on disk yet (create a wallet or save an API key first)".into(),
+                false,
                 0,
                 0,
             ),
-            Err(e) => (
-                format!(
+            Err(e) => {
+                let msg = format!(
                     "Keystore unreadable: {}",
                     redact_diagnostic_text(&e.to_string())
-                ),
-                0,
-                0,
-            ),
+                );
+                corrupt_details.push(format!("credentials.enc: {msg}"));
+                (msg, true, 0, 0)
+            }
             Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
                 symlink_refused += 1;
+                corrupt_details.push("credentials.enc: symlink or non-regular file refused".into());
                 (
                     "Refused: credentials.enc is a symlink or non-regular file".into(),
+                    true,
                     0,
                     0,
                 )
             }
-            Ok(_) => match EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir)) {
-                Ok(store) => (
-                    format!("Readable ({})", store.secret_backing_status().label),
-                    store.list_wallets().len(),
-                    store.configured_provider_ids().len(),
+            Ok(_) => match read_bounded_regular_file_if_present(
+                &cred_path,
+                MAX_VAULT_FILE_BYTES,
+                "credentials.enc",
+            ) {
+                Ok(None) => (
+                    "No credentials.enc on disk yet (create a wallet or save an API key first)"
+                        .into(),
+                    false,
+                    0,
+                    0,
                 ),
-                Err(e) => (
-                    format!(
-                        "Keystore locked or corrupt: {}",
+                Err(e) => {
+                    let msg = format!(
+                        "Keystore rejected: {}",
                         redact_diagnostic_text(&e.to_string())
-                    ),
-                    0,
-                    0,
-                ),
+                    );
+                    corrupt_details.push(format!("credentials.enc: {msg}"));
+                    (msg, true, 0, 0)
+                }
+                Ok(Some(_)) => {
+                    match EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir)) {
+                        Ok(store) => (
+                            format!("Readable ({})", store.secret_backing_status().label),
+                            false,
+                            store.list_wallets().len(),
+                            store.configured_provider_ids().len(),
+                        ),
+                        Err(e) => {
+                            let msg = format!(
+                                "Keystore locked or corrupt: {}",
+                                redact_diagnostic_text(&e.to_string())
+                            );
+                            corrupt_details.push(format!("credentials.enc: {msg}"));
+                            (msg, true, 0, 0)
+                        }
+                    }
+                }
             },
         };
 
@@ -623,6 +692,7 @@ fn inspect_vault_and_backups_readonly(data_dir: &Path) -> VaultDiskReport {
         corrupt_envelopes,
         symlink_refused,
         keystore_status,
+        keystore_corrupt,
         local_wallet_count,
         configured_key_count,
         corrupt_details,
@@ -637,6 +707,9 @@ fn export_cloakvault_to_path(
     reject_symlink_path(dest).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     let cred_path = data_dir.join("credentials.enc");
     reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    let _ =
+        read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
+            .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
         .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     store
@@ -681,6 +754,9 @@ fn import_cloakvault_from_path(
     .ok_or_else(|| "Selected .cloakvault file was not found.".to_owned())?;
     let cred_path = data_dir.join("credentials.enc");
     reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    let _ =
+        read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
+            .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
         .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     store
@@ -708,7 +784,8 @@ impl WorkspaceWindow {
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
             st.bridge_journal_loaded = true;
-            st.vault_scan_gen
+            st.bridge_journal_gen = st.bridge_journal_gen.saturating_add(1);
+            st.bridge_journal_gen
         };
         cx.spawn(async move |weak, cx| {
             let (burns, note) = cx
@@ -719,7 +796,9 @@ impl WorkspaceWindow {
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
-                let _ = gen_id;
+                if st.bridge_journal_gen != gen_id {
+                    return;
+                }
                 st.bridge_pending_burns_count = burns;
                 st.bridge_journal_note = note;
                 cx.notify();
@@ -729,8 +808,12 @@ impl WorkspaceWindow {
     }
 
     fn trigger_live_bridge_quote(&self, cx: &mut Context<Self>) {
+        self.ensure_cloud_session_observer(cx);
         let sess = self.session.read(cx).clone();
-        if sess.offline_session_enforced || sess.security_profile != SecurityProfile::PrivateCloud {
+        if sess.locked
+            || sess.offline_session_enforced
+            || sess.security_profile != SecurityProfile::PrivateCloud
+        {
             return;
         }
         let (origin, dest, amount_preset, via_tor, live, op_gen, abort_slot) = {
@@ -817,7 +900,8 @@ impl WorkspaceWindow {
                     s.offline_session_enforced,
                     s.tor_available,
                 );
-                if now_live != live
+                if s.locked
+                    || now_live != live
                     || !st.terms_accepted
                     || st.bridge_origin != origin
                     || st.bridge_dest != dest
@@ -827,16 +911,20 @@ impl WorkspaceWindow {
                 }
                 match res {
                     Ok(view) => {
-                        let summary = format!(
-                            "Live quote: {} {} -> {} {} (~${} · total fee ${:.2} · ~{}s).",
-                            view.quote.amount_in_formatted,
-                            view.quote.amount_in_symbol,
-                            view.quote.amount_out_formatted,
-                            view.quote.amount_out_symbol,
-                            view.quote.amount_out_usd,
-                            view.quote.total_fee_usd(),
-                            view.quote.time_estimate_seconds,
-                        );
+                        let summary = if let Some(ref viol) = view.policy_violation {
+                            format!("Bridge quote blocked by policy: {viol}")
+                        } else {
+                            format!(
+                                "Live quote: {} {} -> {} {} (~${} · total fee ${:.2} · ~{}s).",
+                                view.quote.amount_in_formatted,
+                                view.quote.amount_in_symbol,
+                                view.quote.amount_out_formatted,
+                                view.quote.amount_out_symbol,
+                                view.quote.amount_out_usd,
+                                view.quote.total_fee_usd(),
+                                view.quote.time_estimate_seconds,
+                            )
+                        };
                         st.bridge_live_quote = Some(view);
                         st.bridge_status_note = Some(StampedNote {
                             text: summary,
@@ -858,6 +946,14 @@ impl WorkspaceWindow {
     }
 
     fn trigger_vault_disk_inspect(&self, cx: &mut Context<Self>) {
+        self.ensure_cloud_session_observer(cx);
+        if self.session.read(cx).locked {
+            return self.update_cloud_ui(cx, |st| {
+                st.vault_status_note =
+                    Some("Unlock Cloak before inspecting the encrypted keystore.".into());
+            });
+        }
+        self.trigger_bridge_journal_scan(cx);
         let data_dir = self.service.data_dir();
         let op_gen = {
             let st = cx
@@ -876,6 +972,7 @@ impl WorkspaceWindow {
                 .spawn(async move { inspect_vault_and_backups_readonly(&data_dir) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let locked = this.session.read(cx).locked;
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
@@ -883,6 +980,9 @@ impl WorkspaceWindow {
                     return;
                 }
                 st.vault_busy = false;
+                if locked {
+                    return cx.notify();
+                }
                 st.vault_status_note = Some(format!(
                     "Disk inspect: {} valid, {} corrupt, {} symlink refused · Keystore: {} ({} wallets, {} API keys).",
                     report.valid_envelopes,
@@ -926,16 +1026,18 @@ impl WorkspaceWindow {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .read_for(&self.window_id);
-            let p1 = st
-                .vault_passphrase_input
-                .as_ref()
-                .map(|i| i.read(cx).value().to_string())
-                .unwrap_or_default();
-            let p2 = st
-                .vault_confirm_input
-                .as_ref()
-                .map(|i| i.read(cx).value().to_string())
-                .unwrap_or_default();
+            let p1 = SecretBuf::new(
+                st.vault_passphrase_input
+                    .as_ref()
+                    .map(|i| i.read(cx).value().to_string())
+                    .unwrap_or_default(),
+            );
+            let p2 = SecretBuf::new(
+                st.vault_confirm_input
+                    .as_ref()
+                    .map(|i| i.read(cx).value().to_string())
+                    .unwrap_or_default(),
+            );
             (st.terms_accepted, p1, p2)
         };
         if !terms_ok {
@@ -1009,9 +1111,14 @@ impl WorkspaceWindow {
             }
             let res = cx
                 .background_executor()
-                .spawn(async move { export_cloakvault_to_path(&data_dir, &dest_path, &pass) })
+                .spawn(async move {
+                    let sum = export_cloakvault_to_path(&data_dir, &dest_path, pass.as_str())?;
+                    let rep = inspect_vault_and_backups_readonly(&data_dir);
+                    Ok::<(VaultExportSummary, VaultDiskReport), String>((sum, rep))
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let locked = this.session.read(cx).locked;
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
@@ -1019,11 +1126,17 @@ impl WorkspaceWindow {
                     return;
                 }
                 st.vault_busy = false;
+                if locked {
+                    return cx.notify();
+                }
                 st.vault_status_note = Some(match res {
-                    Ok(sum) => format!(
-                        "{} (sha256:{}… · 0600 atomic write).",
-                        sum.summary, sum.sha256_prefix
-                    ),
+                    Ok((sum, rep)) => {
+                        st.vault_disk_report = Some(rep);
+                        format!(
+                            "{} (sha256:{}… · 0600 atomic write).",
+                            sum.summary, sum.sha256_prefix
+                        )
+                    }
                     Err(err) => format!("Export failed: {err}"),
                 });
                 cx.notify();
@@ -1050,11 +1163,12 @@ impl WorkspaceWindow {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .read_for(&self.window_id);
-            let p1 = st
-                .vault_passphrase_input
-                .as_ref()
-                .map(|i| i.read(cx).value().to_string())
-                .unwrap_or_default();
+            let p1 = SecretBuf::new(
+                st.vault_passphrase_input
+                    .as_ref()
+                    .map(|i| i.read(cx).value().to_string())
+                    .unwrap_or_default(),
+            );
             (st.terms_accepted, p1)
         };
         if import_into_store && !terms_ok {
@@ -1126,22 +1240,27 @@ impl WorkspaceWindow {
                 });
                 return;
             }
-            let res: Result<String, String> = cx
+            let res: Result<(String, Option<VaultDiskReport>), String> = cx
                 .background_executor()
                 .spawn(async move {
                     if import_into_store {
-                        let sum = import_cloakvault_from_path(&data_dir, &src_path, &pass)?;
-                        Ok(format!(
-                            "Imported {} ({} duplicate(s) skipped) into encrypted SecretStore.",
-                            human_plural(sum.imported_count, "wallet", "wallets"),
-                            sum.skipped_duplicates
+                        let sum = import_cloakvault_from_path(&data_dir, &src_path, pass.as_str())?;
+                        let rep = inspect_vault_and_backups_readonly(&data_dir);
+                        Ok((
+                            format!(
+                                "Imported {} ({} duplicate(s) skipped) into encrypted SecretStore.",
+                                human_plural(sum.imported_count, "wallet", "wallets"),
+                                sum.skipped_duplicates
+                            ),
+                            Some(rep),
                         ))
                     } else {
-                        verify_cloakvault_file(&src_path, &pass)
+                        Ok((verify_cloakvault_file(&src_path, pass.as_str())?, None))
                     }
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let locked = this.session.read(cx).locked;
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
@@ -1149,9 +1268,17 @@ impl WorkspaceWindow {
                     return;
                 }
                 st.vault_busy = false;
+                if locked {
+                    return cx.notify();
+                }
                 let ok_import = import_into_store && res.is_ok();
                 st.vault_status_note = Some(match res {
-                    Ok(msg) => msg,
+                    Ok((msg, rep_opt)) => {
+                        if let Some(rep) = rep_opt {
+                            st.vault_disk_report = Some(rep);
+                        }
+                        msg
+                    }
                     Err(err) => format!(
                         "{} failed: {err}",
                         pick(import_into_store, "Import", "Verification")
@@ -1159,7 +1286,7 @@ impl WorkspaceWindow {
                 });
                 cx.notify();
                 if ok_import {
-                    this.trigger_cloud_vault_scan(cx);
+                    this.trigger_cloud_vault_scan(true, cx);
                 }
             });
         })
@@ -1174,6 +1301,7 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.ensure_cloud_session_observer(cx);
         if !ui.bridge_journal_loaded {
             self.trigger_bridge_journal_scan(cx);
         }
@@ -1434,7 +1562,9 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let allowed = ui.terms_accepted
+        let sess_locked = self.session.read(cx).locked;
+        let allowed = !sess_locked
+            && ui.terms_accepted
             && stamp.effective_profile == SecurityProfile::PrivateCloud
             && !stamp.offline
             && !(ui.token_tor && !stamp.tor_available);
@@ -1749,7 +1879,7 @@ impl WorkspaceWindow {
                                 "cloud-vault-inspect-btn",
                                 pick(ui.vault_busy, "Scanning…", "Inspect Disk & Keystore"),
                                 Btn::Ghost,
-                                ui.vault_busy,
+                                sess_locked || ui.vault_busy,
                                 cx.listener(|this, _, _, cx| this.trigger_vault_disk_inspect(cx)),
                             ))
                             .child(btn(
@@ -1817,7 +1947,10 @@ impl WorkspaceWindow {
                             )),
                     )
                     .when_some(ui.vault_disk_report.clone(), |el, rep| {
-                        let tone = if rep.corrupt_envelopes > 0 || rep.symlink_refused > 0 {
+                        let tone = if rep.keystore_corrupt
+                            || rep.corrupt_envelopes > 0
+                            || rep.symlink_refused > 0
+                        {
                             NoticeTone::ErrorRed
                         } else {
                             NoticeTone::LiveGreen

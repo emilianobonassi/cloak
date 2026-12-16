@@ -87,11 +87,16 @@ impl RegentsWorkbenchView {
         let connected = matches!(self.account_state, PkceDeviceLinkState::Connected { .. });
         let mut acct_rows: Vec<AnyElement> = vec![switch_row(
             "Route Regents lookups & SIWA over Tor",
-            "Optional Tor circuit for regents.sh reads and RFC 9421 checks; blocks clearnet if Tor is stopped.",
+            "Optional Tor circuit for regents.sh public reads & SIWA RFC 9421 checks. \
+             While on, direct-HTTPS Regents Account / Techtree order sync is blocked \
+             (zero clearnet bypass).",
             ("regents-tor-switch", self.regents_via_tor, false),
             cx.listener(|this, v: &bool, _, cx| {
                 this.regents_via_tor = *v;
                 this.invalidate_in_flight();
+                if *v {
+                    this.cancel_account_and_order_ops_for_tor();
+                }
                 cx.notify();
             }),
             cx,
@@ -108,7 +113,7 @@ impl RegentsWorkbenchView {
                         "Connect Regents Account…",
                     ),
                     Btn::Primary,
-                    !allowed || sess.locked || self.account_busy,
+                    !allowed || sess.locked || self.account_busy || self.regents_via_tor,
                 ),
                 |t, cx| t.start_pkce_device_link(cx),
                 cx,
@@ -174,7 +179,7 @@ impl RegentsWorkbenchView {
                             "regents-refresh-orders-acct",
                             pick(self.orders_busy, "Syncing…", "Refresh Orders"),
                             Btn::Ghost,
-                            !allowed || sess.locked || self.orders_busy,
+                            !allowed || sess.locked || self.orders_busy || self.regents_via_tor,
                             |t, cx| t.refresh_techtree_orders(cx),
                             cx,
                         ),
@@ -204,7 +209,11 @@ impl RegentsWorkbenchView {
                     "regents-refresh-orders",
                     pick(self.orders_busy, "Syncing…", "Sync Live Orders"),
                     Btn::Ghost,
-                    !allowed || sess.locked || !connected || self.orders_busy,
+                    !allowed
+                        || sess.locked
+                        || !connected
+                        || self.orders_busy
+                        || self.regents_via_tor,
                     |t, cx| t.refresh_techtree_orders(cx),
                     cx,
                 ),
@@ -227,7 +236,7 @@ impl RegentsWorkbenchView {
                 v_primary(
                     format!("tt-download-{}", order.id),
                     pick(self.orders_busy, "Downloading…", "Download & Verify"),
-                    !allowed || sess.locked || self.orders_busy,
+                    !allowed || sess.locked || self.orders_busy || self.regents_via_tor,
                     move |t, cx| t.verify_and_download_techtree_order(&oid, cx),
                     cx,
                 )

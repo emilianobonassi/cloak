@@ -27,7 +27,7 @@ use cloak_core::regents_account::{
 use cloak_core::regents_work::{self, AgentRequest};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::siwa_identity::{SiwaEndpointConfig, SiwaIdentityManager};
-use cloak_core::storage::SecretStore;
+use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_desktop_service::DesktopService;
 use cloak_ui_kit::{BreakUiMode, QrMatrix, encode_qr, human_plural};
 use gpui_kit::component::{
@@ -42,15 +42,32 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const DEFAULT_INVITE_TTL_SECS: i64 = 300;
+const MAX_REGENTS_STATE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DEFEND_RECORD_BYTES: u64 = 256 * 1024;
+const REGENTS_ACCOUNT_TOR_BLOCK_MSG: &str = "Regents Account & Techtree order sync uses direct \
+    HTTPS and does not support Tor yet. Turn off 'Route Regents lookups & SIWA over Tor' to \
+    continue (zero clearnet bypass).";
 
 type RegentsAbortFn = Box<dyn FnOnce() + Send>;
 
+#[derive(Default)]
+struct RegentsAbortInner(Mutex<Option<RegentsAbortFn>>);
+
+impl Drop for RegentsAbortInner {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            cancel();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct RegentsAbortSlot(Arc<Mutex<Option<RegentsAbortFn>>>);
+pub(crate) struct RegentsAbortSlot(Arc<RegentsAbortInner>);
 
 impl RegentsAbortSlot {
     pub(crate) fn arm(&self, cancel: impl FnOnce() + Send + 'static) {
         let prev = self
+            .0
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -61,15 +78,23 @@ impl RegentsAbortSlot {
     }
 
     pub(crate) fn abort_now(&self) {
-        let prev = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let prev = self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(old) = prev {
             old();
         }
     }
 
     pub(crate) fn disarm(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
+}
+
+#[cfg(unix)]
+fn is_valid_owned_tor_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    reject_symlink_path(path).is_ok()
+        && cloak_core::storage::unix_socket_owned_by_self(path)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
 
 /// Discovers a live managed Tor SOCKS5 proxy without ever hardcoding port 9050.
@@ -89,19 +114,26 @@ fn discover_regents_tor_proxy(data_dir: &Path, tor_available: bool) -> Option<St
         if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| {
-                let p = Path::new(s);
-                !s.is_empty() && p.exists() && cloak_core::storage::reject_symlink_path(p).is_ok()
-            })
+            .filter(|s| !s.is_empty() && is_valid_owned_tor_socket(Path::new(s)))
         {
             return Some(unix);
         }
-        let sock = cloak_core::tor::default_tor_unix_socket_path(data_dir);
-        if sock.exists()
-            && cloak_core::storage::reject_symlink_path(&sock).is_ok()
-            && let Some(s) = sock.to_str()
-        {
-            return Some(s.to_owned());
+        let mut candidates = vec![
+            cloak_core::tor::default_tor_unix_socket_path(&data_dir.join("run")),
+            cloak_core::tor::default_tor_unix_socket_path(data_dir),
+            cloak_core::tor::default_tor_unix_socket_path(&data_dir.join("tor")),
+        ];
+        if data_dir == cloak_core::storage::default_data_dir() {
+            candidates.push(cloak_core::tor::default_tor_unix_socket_path(
+                &cloak_core::storage::default_runtime_dir(),
+            ));
+        }
+        for sock in candidates {
+            if is_valid_owned_tor_socket(&sock)
+                && let Some(s) = sock.to_str()
+            {
+                return Some(s.to_owned());
+            }
         }
     }
     #[cfg(not(unix))]
@@ -130,10 +162,13 @@ fn format_account_label(account: &RegentsAccountSummary) -> String {
 /// Strictly side-effect-free read of an existing sealed Regents Account session.
 fn load_readonly_account_state(data_dir: &Path, profile: SecurityProfile) -> PkceDeviceLinkState {
     let sealed_path = data_dir.join("regents-account.sealed");
-    let Ok(meta) = std::fs::symlink_metadata(&sealed_path) else {
-        return PkceDeviceLinkState::Disconnected;
-    };
-    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+    if !read_bounded_regular_file_if_present(
+        &sealed_path,
+        MAX_REGENTS_STATE_BYTES,
+        "regents-account",
+    )
+    .is_ok_and(|v| v.is_some())
+    {
         return PkceDeviceLinkState::Disconnected;
     }
     let Ok(mgr) = RegentsAccountManager::new(data_dir, SecretStore::new(data_dir)) else {
@@ -197,6 +232,7 @@ fn techtree_lane_wire(lane: &str) -> &'static str {
 
 fn map_reply_to_items(
     slug: RegentsSlug,
+    op_wire: &str,
     lane_hint: &str,
     reply: &regents_work::Reply,
 ) -> Result<(Vec<RegentsResultItem>, String), String> {
@@ -227,7 +263,10 @@ fn map_reply_to_items(
         } else {
             format!("{}-live-{}", slug.slug(), idx + 1)
         };
-        let lane = if slug == RegentsSlug::Techtree && lane_hint != "All lanes" {
+        let lane = if slug == RegentsSlug::Techtree
+            && op_wire == "experiments"
+            && lane_hint != "All lanes"
+        {
             lane_hint.to_owned()
         } else {
             String::new()
@@ -379,6 +418,14 @@ pub struct RegentsWorkbenchView {
     pub(crate) token: RegentsAsyncToken,
     pub(crate) last_profile: SecurityProfile,
     pub(crate) last_offline: bool,
+    pub(crate) last_policy_epoch: u64,
+    pub(crate) last_service_generation: u64,
+    pub(crate) last_tor_available: bool,
+    pub(crate) last_locked: bool,
+    pub(crate) account_loaded: bool,
+    pub(crate) account_loading: bool,
+    pub(crate) orders_auto_synced: bool,
+    pub(crate) defend_picker_gen: u64,
     pub(crate) pending_clear_secrets: bool,
     pub(crate) pending_clear_search: bool,
     pub(crate) scroll_handle: VirtualListScrollHandle,
@@ -408,11 +455,13 @@ impl Drop for RegentsWorkbenchView {
 }
 
 /// Strictly side-effect-free read of real local SIWA identities (empty on blank profile dir).
-fn load_readonly_siwa_agents(service: &DesktopService) -> Vec<SiwaAgentIdentity> {
-    let db = service.db_path();
-    let Some(data_dir) = db.parent().filter(|d| d.join("siwa").exists()) else {
+fn load_readonly_siwa_agents_in(data_dir: &Path) -> Vec<SiwaAgentIdentity> {
+    let state_path = data_dir.join("siwa").join("state.json");
+    if !read_bounded_regular_file_if_present(&state_path, MAX_REGENTS_STATE_BYTES, "siwa-state")
+        .is_ok_and(|v| v.is_some())
+    {
         return Vec::new();
-    };
+    }
     SiwaIdentityManager::open(data_dir, SiwaEndpointConfig::default())
         .list_identities()
         .unwrap_or_default()
@@ -426,6 +475,24 @@ fn load_readonly_siwa_agents(service: &DesktopService) -> Vec<SiwaAgentIdentity>
             active_grants_summary: format!("{} · {}", rec.custody_label, rec.subject),
         })
         .collect()
+}
+
+fn load_readonly_siwa_agents(service: &DesktopService) -> Vec<SiwaAgentIdentity> {
+    load_readonly_siwa_agents_in(&service.data_dir())
+}
+
+fn matches_filter_tokens(query: &str, title: &str, detail: &str, kind: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let hay_title = title.to_ascii_lowercase();
+    let hay_detail = detail.to_ascii_lowercase();
+    let hay_kind = kind.to_ascii_lowercase();
+    trimmed.split_whitespace().all(|tok| {
+        let needle = tok.to_ascii_lowercase();
+        hay_title.contains(&needle) || hay_detail.contains(&needle) || hay_kind.contains(&needle)
+    })
 }
 
 fn now_rfc3339(dt: chrono::DateTime<chrono::Utc>) -> String {
@@ -460,10 +527,9 @@ impl RegentsWorkbenchView {
             .iter()
             .map(|&s| (s, build_regents_results(s, BreakUiMode::Normal)))
             .collect();
-        let live_agents = load_readonly_siwa_agents(&service);
-        let selected_siwa_id = live_agents.first().map(|a| a.agent_id.clone());
-        let account_state =
-            load_readonly_account_state(&service.data_dir(), initial_sess.security_profile);
+        let live_agents = Vec::new();
+        let selected_siwa_id = None;
+        let account_state = PkceDeviceLinkState::Disconnected;
         let companion = CompanionUiState::new(service.data_dir());
         let ws_id = workspace.entity_id();
         let sess_sub = cx.observe(&session, |this, s, cx| {
@@ -530,6 +596,14 @@ impl RegentsWorkbenchView {
             },
             last_profile: initial_sess.security_profile,
             last_offline: initial_sess.offline_session_enforced,
+            last_policy_epoch: initial_sess.policy_epoch,
+            last_service_generation: initial_sess.service_generation,
+            last_tor_available: initial_sess.tor_available,
+            last_locked: initial_sess.locked,
+            account_loaded: false,
+            account_loading: false,
+            orders_auto_synced: false,
+            defend_picker_gen: 1,
             pending_clear_secrets: false,
             pending_clear_search: false,
             scroll_handle: VirtualListScrollHandle::new(),
@@ -1119,6 +1193,9 @@ impl RegentsWorkbenchView {
                     }
                 }));
         }
+        if !self.session.read(cx).locked && !self.account_loaded && !self.account_loading {
+            self.trigger_account_state_hydration(false, cx);
+        }
     }
 
     pub(crate) fn clear_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1181,9 +1258,82 @@ impl RegentsWorkbenchView {
         self.account_gen = self.account_gen.saturating_add(1);
         self.orders_gen = self.orders_gen.saturating_add(1);
         self.siwa_gen = self.siwa_gen.saturating_add(1);
+        self.defend_picker_gen = self.defend_picker_gen.saturating_add(1);
         self.account_busy = false;
+        self.account_loading = false;
         self.orders_busy = false;
         self.siwa_busy = false;
+    }
+
+    pub(crate) fn cancel_account_and_order_ops_for_tor(&mut self) {
+        self.account_abort.abort_now();
+        self.orders_abort.abort_now();
+        self.account_poll_task = None;
+        self.account_gen = self.account_gen.saturating_add(1);
+        self.orders_gen = self.orders_gen.saturating_add(1);
+        self.account_busy = false;
+        self.account_loading = false;
+        self.orders_busy = false;
+        self.pending_device_link = None;
+        self.pkce_qr_matrix = None;
+        if matches!(self.account_state, PkceDeviceLinkState::Pending { .. }) {
+            self.account_state = PkceDeviceLinkState::Disconnected;
+        }
+    }
+
+    fn trigger_account_state_hydration(&mut self, force: bool, cx: &mut Context<Self>) {
+        let sess = self.session.read(cx).clone();
+        if sess.locked || (!force && (self.account_loaded || self.account_loading)) {
+            return;
+        }
+        self.account_gen = self.account_gen.saturating_add(1);
+        let op_gen = self.account_gen;
+        self.account_loading = true;
+        let data_dir = self.service.data_dir();
+        let profile = sess.security_profile;
+        cx.spawn(async move |weak, cx| {
+            let (acct_state, agents) = cx
+                .background_executor()
+                .spawn(async move {
+                    let st = load_readonly_account_state(&data_dir, profile);
+                    let ag = load_readonly_siwa_agents_in(&data_dir);
+                    (st, ag)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.account_gen != op_gen {
+                    return;
+                }
+                this.account_loading = false;
+                let now_sess = this.session.read(cx).clone();
+                if now_sess.locked {
+                    return;
+                }
+                this.account_loaded = true;
+                this.account_state = acct_state;
+                if this.break_ui_mode == BreakUiMode::Normal {
+                    this.siwa_agents = agents;
+                    this.selected_siwa_id = this.siwa_agents.first().map(|a| a.agent_id.clone());
+                }
+                let connected = matches!(this.account_state, PkceDeviceLinkState::Connected { .. });
+                if connected
+                    && !this.orders_auto_synced
+                    && this.is_visible
+                    && !this.regents_via_tor
+                    && this.break_ui_mode == BreakUiMode::Normal
+                    && regents_online_allowed(
+                        now_sess.security_profile,
+                        now_sess.offline_session_enforced,
+                    )
+                {
+                    this.orders_auto_synced = true;
+                    this.refresh_techtree_orders(cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn on_visibility_changed(
@@ -1220,10 +1370,11 @@ impl RegentsWorkbenchView {
                 {
                     self.start_companion_invite_ticker(self.companion.gen_id, cx);
                 }
-                if self
-                    .pending_device_link
-                    .as_ref()
-                    .is_some_and(|p| now < p.expires_at_unix)
+                if !self.regents_via_tor
+                    && self
+                        .pending_device_link
+                        .as_ref()
+                        .is_some_and(|p| now < p.expires_at_unix)
                 {
                     self.start_pkce_poll_loop(self.account_gen, cx);
                 }
@@ -1234,8 +1385,13 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn sync_session_posture(&mut self, sess: &AppSession) -> bool {
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
+        let unlocked_transition = self.last_locked && !sess.locked;
         let changed = sess.security_profile != self.last_profile
-            || sess.offline_session_enforced != self.last_offline;
+            || sess.offline_session_enforced != self.last_offline
+            || sess.policy_epoch != self.last_policy_epoch
+            || sess.service_generation != self.last_service_generation
+            || sess.tor_available != self.last_tor_available
+            || sess.locked != self.last_locked;
         let pkce_pending = matches!(self.account_state, PkceDeviceLinkState::Pending { .. });
         let active_online = self.pending_external_url.is_some()
             || self.companion.is_active()
@@ -1270,15 +1426,35 @@ impl RegentsWorkbenchView {
                 self.guardian_modal_open = false;
                 self.agents_modal_open = false;
                 self.editing_draft = false;
+                self.account_loaded = false;
+                self.orders_auto_synced = false;
+                self.account_state = PkceDeviceLinkState::Disconnected;
+                if self.break_ui_mode == BreakUiMode::Normal {
+                    self.techtree_orders.clear();
+                    self.siwa_agents.clear();
+                    self.selected_siwa_id = None;
+                }
             }
+        } else if unlocked_transition {
+            self.account_loaded = false;
+            self.orders_auto_synced = false;
         }
         self.last_profile = sess.security_profile;
         self.last_offline = sess.offline_session_enforced;
+        self.last_policy_epoch = sess.policy_epoch;
+        self.last_service_generation = sess.service_generation;
+        self.last_tor_available = sess.tor_available;
+        self.last_locked = sess.locked;
         true
     }
 
     pub(crate) fn on_session_changed(&mut self, sess: &AppSession, cx: &mut Context<Self>) {
-        if self.sync_session_posture(sess) {
+        let was_locked = self.last_locked;
+        let changed = self.sync_session_posture(sess);
+        if was_locked && !sess.locked {
+            self.trigger_account_state_hydration(true, cx);
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -1312,8 +1488,10 @@ impl RegentsWorkbenchView {
         self.aztec_handoffs = preview_for_mode(mode, preview_aztec_zktls_sessions);
         self.expanded_aztec_qr = None;
         self.siwa_agents = match mode {
-            BreakUiMode::Normal => load_readonly_siwa_agents(&self.service),
-            BreakUiMode::Empty => Vec::new(),
+            BreakUiMode::Normal if !self.session.read(cx).locked => {
+                load_readonly_siwa_agents(&self.service)
+            }
+            BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
             BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge => preview_siwa_agents(),
         };
         self.selected_siwa_id = self.siwa_agents.first().map(|a| a.agent_id.clone());
@@ -1344,7 +1522,6 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn filtered_results(&self) -> Vec<RegentsResultItem> {
-        let q = self.filter_query.trim().to_ascii_lowercase();
         let by_lane =
             self.active_slug == RegentsSlug::Techtree && self.techtree_lane != "All lanes";
         self.results_by_slug
@@ -1353,11 +1530,16 @@ impl RegentsWorkbenchView {
                 items
                     .iter()
                     .filter(|i| {
-                        (!by_lane || i.lane.eq_ignore_ascii_case(self.techtree_lane))
-                            && (q.is_empty()
-                                || [&i.title, &i.detail, &i.kind]
-                                    .iter()
-                                    .any(|f| f.to_ascii_lowercase().contains(&q)))
+                        let lane_ok = !by_lane
+                            || i.lane.eq_ignore_ascii_case(self.techtree_lane)
+                            || (self.break_ui_mode == BreakUiMode::Normal && i.lane.is_empty());
+                        lane_ok
+                            && matches_filter_tokens(
+                                &self.filter_query,
+                                &i.title,
+                                &i.detail,
+                                &i.kind,
+                            )
                     })
                     .cloned()
                     .collect()
@@ -1416,6 +1598,17 @@ impl RegentsWorkbenchView {
             let (Some(op), Some(inp)) = (sel.drill_op, sel.drill_input) else {
                 return self.fail("This result has no deeper detail endpoint to fetch.", cx);
             };
+            if op == "pair" {
+                self.selected_siwa_id = Some(inp);
+                self.agents_modal_open = true;
+                cx.notify();
+                return;
+            }
+            if op == "status" {
+                self.selected_siwa_id = Some(inp);
+                self.check_selected_siwa_status(cx);
+                return;
+            }
             (op, inp)
         } else {
             match slug {
@@ -1486,32 +1679,118 @@ impl RegentsWorkbenchView {
                         .drafts
                         .get(&RegentsSlug::Defend)
                         .map(|d| d.body.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            json!({
-                                "schema_version": "regents.repair-record.v1",
-                                "recorded_check": {
-                                    "recipe_id": "ssh-known-hosts-pin",
-                                    "observed_at": now_rfc3339(chrono::Utc::now()),
-                                    "before_status": "fail",
-                                    "after_status": "pass"
-                                }
-                            })
-                            .to_string()
-                        });
-                    ("defend".into(), draft_body)
+                        .filter(|s| !s.is_empty());
+                    if let Some(body) = draft_body {
+                        ("defend".into(), body)
+                    } else {
+                        return self.pick_and_validate_defend_record(op_label, cx);
+                    }
                 }
                 RegentsSlug::Gallery | RegentsSlug::Mobile => unreachable!(),
             }
         };
 
+        self.dispatch_regents_lookup(
+            slug,
+            op_label,
+            (op_wire, input_wire),
+            (
+                snap.security_profile,
+                snap.offline_session_enforced,
+                snap.tor_available,
+            ),
+            cx,
+        );
+    }
+
+    fn pick_and_validate_defend_record(&mut self, op_label: &'static str, cx: &mut Context<Self>) {
+        self.defend_picker_gen = self.defend_picker_gen.saturating_add(1);
+        let picker_gen = self.defend_picker_gen;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a regents.repair-record.v1 JSON file (up to 256 KB)".into()),
+        });
+        self.busy_label = Some("Choosing repair record…".into());
+        self.error_notice = None;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let Some(path) = picked.and_then(|mut v| v.pop()) else {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.defend_picker_gen == picker_gen {
+                        this.busy_label = None;
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+            let read_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = read_bounded_regular_file_if_present(
+                        &path,
+                        MAX_DEFEND_RECORD_BYTES,
+                        "repair-record",
+                    )
+                    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
+                    .ok_or_else(|| "Selected repair record file no longer exists.".to_owned())?;
+                    String::from_utf8(bytes)
+                        .map_err(|_| "Selected repair record file is not valid UTF-8.".to_owned())
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.defend_picker_gen != picker_gen
+                    || this.active_slug != RegentsSlug::Defend
+                    || this.session.read(cx).locked
+                {
+                    return;
+                }
+                this.busy_label = None;
+                match read_res {
+                    Ok(json_text) => {
+                        let Ok(snap) = this.service.snapshot() else {
+                            return this.fail("DesktopService snapshot failed.", cx);
+                        };
+                        this.dispatch_regents_lookup(
+                            RegentsSlug::Defend,
+                            op_label,
+                            ("defend".into(), json_text),
+                            (
+                                snap.security_profile,
+                                snap.offline_session_enforced,
+                                snap.tor_available,
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(err) => this.fail(format!("Defend record read failed: {err}"), cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_regents_lookup(
+        &mut self,
+        slug: RegentsSlug,
+        op_label: &'static str,
+        wire: (String, String),
+        posture: (SecurityProfile, bool, bool),
+        cx: &mut Context<Self>,
+    ) {
+        let (op_wire, input_wire) = wire;
+        let (profile, offline, tor_available) = posture;
+        let spec = slug.spec();
         let is_local_op = matches!(op_wire.as_str(), "identities" | "defend");
         let data_dir = self.service.data_dir();
         let via_tor = !is_local_op && self.regents_via_tor;
-        let tor_proxy = discover_regents_tor_proxy(&data_dir, snap.tor_available);
+        let tor_proxy = discover_regents_tor_proxy(&data_dir, tor_available);
         if via_tor && tor_proxy.is_none() {
             return self.fail(
-                "Regents Tor routing is enabled, but no live managed Tor proxy is available (clearnet fallback blocked).",
+                "Regents Tor routing is enabled, but no live managed Tor proxy is available \
+                 (clearnet fallback blocked).",
                 cx,
             );
         }
@@ -1533,9 +1812,8 @@ impl RegentsWorkbenchView {
         let abort_slot = self.lookup_abort.clone();
         cx.notify();
 
-        let profile = snap.security_profile;
-        let offline = snap.offline_session_enforced;
         let (tx, rx) = smol::channel::bounded(1);
+        let op_for_map = op_wire;
         let join = self.service.runtime_bridge().spawn(async move {
             let out = regents_work::run(
                 profile,
@@ -1546,7 +1824,7 @@ impl RegentsWorkbenchView {
                 &data_dir,
             )
             .await
-            .and_then(|reply| map_reply_to_items(slug, lane_hint, &reply));
+            .and_then(|reply| map_reply_to_items(slug, &op_for_map, lane_hint, &reply));
             let _ = tx.send(out).await;
         });
         let ah = join.abort_handle();
@@ -1620,6 +1898,9 @@ impl RegentsWorkbenchView {
         ) {
             return;
         }
+        if self.regents_via_tor {
+            return self.fail(REGENTS_ACCOUNT_TOR_BLOCK_MSG, cx);
+        }
         self.account_abort.abort_now();
         self.account_poll_task = None;
         self.pending_device_link = None;
@@ -1665,7 +1946,7 @@ impl RegentsWorkbenchView {
                 }
                 this.account_abort.disarm();
                 this.account_busy = false;
-                if !this.is_companion_online_unlocked() {
+                if this.regents_via_tor || !this.is_companion_online_unlocked() {
                     return cx.notify();
                 }
                 match res {
@@ -1700,6 +1981,9 @@ impl RegentsWorkbenchView {
     }
 
     fn start_pkce_poll_loop(&mut self, op_gen: u64, cx: &mut Context<Self>) {
+        if self.regents_via_tor {
+            return;
+        }
         let Some(pending) = self.pending_device_link.clone() else {
             return;
         };
@@ -1708,12 +1992,36 @@ impl RegentsWorkbenchView {
         let bridge = self.service.runtime_bridge().clone();
         let abort_slot = self.account_abort.clone();
         self.account_poll_task = Some(cx.spawn(async move |weak, cx| {
+            let mgr_dir = data_dir.clone();
+            let Ok(mgr_raw) = cx
+                .background_executor()
+                .spawn(
+                    async move { RegentsAccountManager::new(&mgr_dir, SecretStore::new(&mgr_dir)) },
+                )
+                .await
+            else {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.account_gen == op_gen {
+                        this.pending_device_link = None;
+                        this.pkce_qr_matrix = None;
+                        this.account_state = PkceDeviceLinkState::Disconnected;
+                        this.fail(
+                            "Could not initialize Regents Account client for polling.",
+                            cx,
+                        );
+                    }
+                });
+                return;
+            };
+            let mgr = Arc::new(mgr_raw);
+            let mut consecutive_errors = 0u8;
             loop {
                 smol::Timer::after(Duration::from_secs(poll_secs)).await;
                 let keep = weak
                     .update(cx, |this, cx| {
                         if this.account_gen != op_gen
                             || !this.is_visible
+                            || this.regents_via_tor
                             || !this.is_companion_online_unlocked()
                         {
                             return false;
@@ -1733,17 +2041,26 @@ impl RegentsWorkbenchView {
                     break;
                 }
                 let (tx, rx) = smol::channel::bounded(1);
-                let dir = data_dir.clone();
+                let mgr_req = Arc::clone(&mgr);
                 let pend = pending.clone();
                 let join = bridge.spawn(async move {
-                    let out: Result<DeviceLinkPollStatus, String> = async {
-                        let mgr = RegentsAccountManager::new(&dir, SecretStore::new(&dir))
-                            .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-                        mgr.poll_device_link(SecurityProfile::PrivateCloud, &pend)
-                            .await
-                            .map_err(|e| redact_diagnostic_text(&e.to_string()))
-                    }
-                    .await;
+                    let out: Result<(DeviceLinkPollStatus, Option<i64>), String> = match mgr_req
+                        .poll_device_link(SecurityProfile::PrivateCloud, &pend)
+                        .await
+                    {
+                        Ok(status) => {
+                            let exp = if matches!(status, DeviceLinkPollStatus::Approved { .. }) {
+                                mgr_req
+                                    .status(SecurityProfile::PrivateCloud)
+                                    .ok()
+                                    .and_then(|s| s.session_expires_at_unix)
+                            } else {
+                                None
+                            };
+                            Ok((status, exp))
+                        }
+                        Err(e) => Err(redact_diagnostic_text(&e.to_string())),
+                    };
                     let _ = tx.send(out).await;
                 });
                 let ah = join.abort_handle();
@@ -1755,12 +2072,18 @@ impl RegentsWorkbenchView {
                 abort_slot.disarm();
                 let stop = weak
                     .update(cx, |this, cx| {
-                        if this.account_gen != op_gen || !this.is_companion_online_unlocked() {
+                        if this.account_gen != op_gen
+                            || this.regents_via_tor
+                            || !this.is_companion_online_unlocked()
+                        {
                             return true;
                         }
                         match res {
-                            Ok(DeviceLinkPollStatus::Pending { .. }) => false,
-                            Ok(DeviceLinkPollStatus::Approved { device_id, account }) => {
+                            Ok((DeviceLinkPollStatus::Pending { .. }, _)) => {
+                                consecutive_errors = 0;
+                                false
+                            }
+                            Ok((DeviceLinkPollStatus::Approved { device_id, account }, exp)) => {
                                 let label = format_account_label(&account);
                                 this.pending_device_link = None;
                                 this.pkce_qr_matrix = None;
@@ -1769,21 +2092,27 @@ impl RegentsWorkbenchView {
                                     account_label: label.clone(),
                                     linked_wallet_count: account.linked_wallets.len(),
                                     linked_device_count: account.linked_devices.len(),
-                                    session_expires_at_unix: chrono::Utc::now().timestamp()
-                                        + 30 * 86_400,
+                                    session_expires_at_unix: exp.unwrap_or_else(|| {
+                                        chrono::Utc::now().timestamp() + 30 * 86_400
+                                    }),
                                 };
+                                this.account_loaded = true;
+                                this.orders_auto_synced = true;
                                 this.ok_note(format!("Connected Regents Account ({label})."), cx);
                                 this.refresh_techtree_orders(cx);
                                 true
                             }
-                            Ok(DeviceLinkPollStatus::Denied) => {
+                            Ok((DeviceLinkPollStatus::Denied, _)) => {
                                 this.pending_device_link = None;
                                 this.pkce_qr_matrix = None;
                                 this.account_state = PkceDeviceLinkState::Disconnected;
                                 this.fail("Regents Account link request was denied.", cx);
                                 true
                             }
-                            Ok(DeviceLinkPollStatus::Expired | DeviceLinkPollStatus::Consumed) => {
+                            Ok((
+                                DeviceLinkPollStatus::Expired | DeviceLinkPollStatus::Consumed,
+                                _,
+                            )) => {
                                 this.pending_device_link = None;
                                 this.pkce_qr_matrix = None;
                                 this.account_state = PkceDeviceLinkState::Disconnected;
@@ -1791,8 +2120,25 @@ impl RegentsWorkbenchView {
                                 true
                             }
                             Err(err) => {
-                                this.fail(format!("Account poll paused: {err}"), cx);
-                                true
+                                consecutive_errors = consecutive_errors.saturating_add(1);
+                                if consecutive_errors < 3 {
+                                    this.fail(
+                                        format!(
+                                            "Account poll retry ({consecutive_errors}/3): {err}"
+                                        ),
+                                        cx,
+                                    );
+                                    false
+                                } else {
+                                    this.pending_device_link = None;
+                                    this.pkce_qr_matrix = None;
+                                    this.account_state = PkceDeviceLinkState::Disconnected;
+                                    this.fail(
+                                        format!("Account poll stopped after 3 errors: {err}"),
+                                        cx,
+                                    );
+                                    true
+                                }
                             }
                         }
                     })
@@ -1835,7 +2181,11 @@ impl RegentsWorkbenchView {
         self.pending_device_link = None;
         self.pkce_qr_matrix = None;
         let data_dir = self.service.data_dir();
-        let profile = snap.security_profile;
+        let profile = if snap.offline_session_enforced || self.regents_via_tor {
+            SecurityProfile::LocalOnly
+        } else {
+            snap.security_profile
+        };
         let (tx, rx) = smol::channel::bounded(1);
         let join = self.service.runtime_bridge().spawn(async move {
             let out: Result<bool, String> = async {
@@ -1863,6 +2213,7 @@ impl RegentsWorkbenchView {
                 this.account_abort.disarm();
                 this.account_busy = false;
                 this.account_state = PkceDeviceLinkState::Disconnected;
+                this.orders_auto_synced = false;
                 if this.break_ui_mode == BreakUiMode::Normal {
                     this.techtree_orders.clear();
                 }
@@ -1895,6 +2246,9 @@ impl RegentsWorkbenchView {
             cx,
         ) {
             return;
+        }
+        if self.regents_via_tor {
+            return self.fail(REGENTS_ACCOUNT_TOR_BLOCK_MSG, cx);
         }
         if !matches!(self.account_state, PkceDeviceLinkState::Connected { .. }) {
             return self.fail(
@@ -1935,13 +2289,14 @@ impl RegentsWorkbenchView {
                 }
                 this.orders_abort.disarm();
                 this.orders_busy = false;
-                if !this.is_companion_online_unlocked() {
+                if this.regents_via_tor || !this.is_companion_online_unlocked() {
                     return cx.notify();
                 }
                 match res {
                     Ok(orders) => {
                         let count = orders.len();
                         this.techtree_orders = orders;
+                        this.orders_auto_synced = true;
                         this.ok_note(
                             format!(
                                 "Synced {} from Regents Techtree.",
@@ -1951,9 +2306,11 @@ impl RegentsWorkbenchView {
                         );
                     }
                     Err(err) => {
-                        if err.contains("revoked") {
+                        let lower = err.to_ascii_lowercase();
+                        if lower.contains("revoked") || lower.contains("expired") {
                             this.account_state = PkceDeviceLinkState::Disconnected;
                             this.techtree_orders.clear();
+                            this.orders_auto_synced = false;
                         }
                         this.fail(format!("Could not fetch Techtree orders: {err}"), cx);
                     }
@@ -2014,6 +2371,9 @@ impl RegentsWorkbenchView {
                 cx,
             );
         }
+        if self.regents_via_tor {
+            return self.fail(REGENTS_ACCOUNT_TOR_BLOCK_MSG, cx);
+        }
         if !matches!(self.account_state, PkceDeviceLinkState::Connected { .. }) {
             return self.fail("Connect a Regents Account before downloading packages.", cx);
         }
@@ -2022,6 +2382,15 @@ impl RegentsWorkbenchView {
         let preferred_name = order.package_filename.clone();
         let data_dir = self.service.data_dir();
         let dest_dir = data_dir.join("techtree-downloads");
+        if let Err(err) = reject_symlink_path(&dest_dir) {
+            return self.fail(
+                format!(
+                    "Refusing symlinked download folder: {}",
+                    redact_diagnostic_text(&err.to_string())
+                ),
+                cx,
+            );
+        }
 
         self.orders_abort.abort_now();
         self.orders_gen = self.orders_gen.saturating_add(1);
@@ -2060,7 +2429,7 @@ impl RegentsWorkbenchView {
                 }
                 this.orders_abort.disarm();
                 this.orders_busy = false;
-                if !this.is_companion_online_unlocked() {
+                if this.regents_via_tor || !this.is_companion_online_unlocked() {
                     return cx.notify();
                 }
                 match res {
@@ -2081,6 +2450,12 @@ impl RegentsWorkbenchView {
                         );
                     }
                     Err(err) => {
+                        let lower = err.to_ascii_lowercase();
+                        if lower.contains("revoked") || lower.contains("expired") {
+                            this.account_state = PkceDeviceLinkState::Disconnected;
+                            this.techtree_orders.clear();
+                            this.orders_auto_synced = false;
+                        }
                         this.fail(format!("Techtree package download failed: {err}"), cx);
                     }
                 }

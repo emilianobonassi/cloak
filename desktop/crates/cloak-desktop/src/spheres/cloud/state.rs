@@ -6,6 +6,7 @@ use super::schema::{CloudProviderKey, CloudTab, is_cloud_tab_allowed};
 use chrono::Utc;
 use cloak_core::bridge::{BridgeAsset, RelayBridgeQuote};
 use cloak_core::cloud_usage::ActivityRangeFilter;
+use cloak_core::credentials::WalletSigningKey as SecretBuf;
 use cloak_core::pearl::{
     PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency, StorePromptsPosture,
     validate_custom_base_url,
@@ -83,14 +84,30 @@ impl StampedNote {
 
 type CloudAbortFn = Box<dyn FnOnce() + Send>;
 
+struct CloudAbortInner(Mutex<Option<CloudAbortFn>>);
+
+impl Drop for CloudAbortInner {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            cancel();
+        }
+    }
+}
+
 /// Cloneable RAII-style abort slot for cancelling in-flight background Tokio HTTP tasks
-/// immediately on privacy downgrade, lock, Tor drop, or route change.
+/// immediately on privacy downgrade, lock, Tor drop, route change, or window eviction.
 #[derive(Clone, Default)]
-pub struct CloudAbortSlot(Arc<Mutex<Option<CloudAbortFn>>>);
+pub struct CloudAbortSlot(Arc<CloudAbortInner>);
+
+impl Default for CloudAbortInner {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
 
 impl fmt::Debug for CloudAbortSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let active = self.0.lock().map(|g| g.is_some()).unwrap_or(false);
+        let active = self.0.0.lock().map(|g| g.is_some()).unwrap_or(false);
         f.debug_struct("CloudAbortSlot")
             .field("active", &active)
             .finish()
@@ -101,6 +118,7 @@ impl CloudAbortSlot {
     pub fn arm(&self, cancel: impl FnOnce() + Send + 'static) {
         let prev = self
             .0
+            .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replace(Box::new(cancel));
@@ -110,14 +128,14 @@ impl CloudAbortSlot {
     }
 
     pub fn abort_now(&self) {
-        let prev = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let prev = self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(old) = prev {
             old();
         }
     }
 
     pub fn disarm(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 }
 
@@ -127,7 +145,7 @@ pub struct OpenRouterPendingPkce {
     pub auth_url: String,
     pub state: String,
     pub expires_at_unix: i64,
-    verifier: Arc<Mutex<Option<String>>>,
+    verifier: Arc<Mutex<Option<SecretBuf>>>,
 }
 
 impl fmt::Debug for OpenRouterPendingPkce {
@@ -142,7 +160,7 @@ impl fmt::Debug for OpenRouterPendingPkce {
 }
 
 impl OpenRouterPendingPkce {
-    pub fn new(auth_url: String, state: String, expires_at_unix: i64, verifier: String) -> Self {
+    pub fn new(auth_url: String, state: String, expires_at_unix: i64, verifier: SecretBuf) -> Self {
         Self {
             auth_url,
             state,
@@ -151,7 +169,7 @@ impl OpenRouterPendingPkce {
         }
     }
 
-    pub fn take_verifier(&self) -> Option<String> {
+    pub fn take_verifier(&self) -> Option<SecretBuf> {
         self.verifier
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -159,14 +177,12 @@ impl OpenRouterPendingPkce {
     }
 
     pub fn clear(&self) {
-        if let Some(mut v) = self
-            .verifier
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            v.clear();
-        }
+        drop(
+            self.verifier
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
     }
 }
 
@@ -179,6 +195,7 @@ pub struct ProviderVaultSnapshot {
     pub backing_label: String,
     pub orbio_oauth_state: Option<String>,
     pub orbio_balance_label: Option<String>,
+    pub opengradient_auth_present: bool,
     pub vault_error: Option<String>,
 }
 
@@ -223,9 +240,18 @@ pub struct VaultDiskReport {
     pub corrupt_envelopes: usize,
     pub symlink_refused: usize,
     pub keystore_status: String,
+    pub keystore_corrupt: bool,
     pub local_wallet_count: usize,
     pub configured_key_count: usize,
     pub corrupt_details: Vec<String>,
+}
+
+#[cfg(unix)]
+fn is_valid_owned_tor_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    cloak_core::storage::reject_symlink_path(path).is_ok()
+        && cloak_core::storage::unix_socket_owned_by_self(path)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
 
 /// Discovers a live managed Tor SOCKS5 proxy without ever hardcoding port 9050.
@@ -245,19 +271,26 @@ pub(super) fn discover_live_tor_proxy_in(data_dir: &Path, tor_available: bool) -
         if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| {
-                let p = Path::new(s);
-                !s.is_empty() && p.exists() && cloak_core::storage::reject_symlink_path(p).is_ok()
-            })
+            .filter(|s| !s.is_empty() && is_valid_owned_tor_socket(Path::new(s)))
         {
             return Some(unix);
         }
-        let sock = cloak_core::tor::default_tor_unix_socket_path(data_dir);
-        if sock.exists()
-            && cloak_core::storage::reject_symlink_path(&sock).is_ok()
-            && let Some(s) = sock.to_str()
-        {
-            return Some(s.to_owned());
+        let mut candidates = vec![
+            cloak_core::tor::default_tor_unix_socket_path(&data_dir.join("run")),
+            cloak_core::tor::default_tor_unix_socket_path(data_dir),
+            cloak_core::tor::default_tor_unix_socket_path(&data_dir.join("tor")),
+        ];
+        if data_dir == cloak_core::storage::default_data_dir() {
+            candidates.push(cloak_core::tor::default_tor_unix_socket_path(
+                &cloak_core::storage::default_runtime_dir(),
+            ));
+        }
+        for sock in candidates {
+            if is_valid_owned_tor_socket(&sock)
+                && let Some(s) = sock.to_str()
+            {
+                return Some(s.to_owned());
+            }
         }
     }
     #[cfg(not(unix))]
@@ -299,8 +332,11 @@ pub struct CloudUiState {
     pub vault_status_note: Option<String>,
     pub vault_snapshot: ProviderVaultSnapshot,
     pub vault_scan_gen: u64,
+    pub vault_scan_busy: bool,
     pub vault_op_gen: u64,
     pub vault_busy: bool,
+    pub session_observer_bound: bool,
+    pub last_observed_locked: Option<bool>,
     pub vault_disk_report: Option<VaultDiskReport>,
     pub vault_passphrase_input: Option<Entity<InputState>>,
     pub vault_confirm_input: Option<Entity<InputState>>,
@@ -323,6 +359,7 @@ pub struct CloudUiState {
     pub bridge_live_quote: Option<LiveBridgeQuoteView>,
     pub bridge_quote_abort: CloudAbortSlot,
     pub bridge_journal_loaded: bool,
+    pub bridge_journal_gen: u64,
     pub bridge_pending_burns_count: usize,
     pub bridge_journal_note: Option<String>,
     pub csv_export_preview_open: bool,
@@ -394,8 +431,11 @@ impl Default for CloudUiState {
             vault_status_note: None,
             vault_snapshot: ProviderVaultSnapshot::default(),
             vault_scan_gen: 1,
+            vault_scan_busy: false,
             vault_op_gen: 1,
             vault_busy: false,
+            session_observer_bound: false,
+            last_observed_locked: None,
             vault_disk_report: None,
             vault_passphrase_input: None,
             vault_confirm_input: None,
@@ -418,6 +458,7 @@ impl Default for CloudUiState {
             bridge_live_quote: None,
             bridge_quote_abort: CloudAbortSlot::default(),
             bridge_journal_loaded: false,
+            bridge_journal_gen: 1,
             bridge_pending_burns_count: 0,
             bridge_journal_note: None,
             csv_export_preview_open: false,
@@ -591,6 +632,33 @@ impl CloudUiState {
         self.bridge_quote_gen = self.bridge_quote_gen.saturating_add(1);
         self.provider_health_busy = None;
         self.bridge_quote_busy = false;
+    }
+
+    /// Immediately drops masked secret inputs, clears ephemeral PKCE material, aborts in-flight
+    /// remote tasks, and fences pending vault/key operations whenever Cloak locks.
+    pub fn on_session_locked(&mut self) {
+        self.last_observed_locked = Some(true);
+        self.abort_in_flight_network_ops();
+        self.provider_key_inputs.clear();
+        self.vault_passphrase_input = None;
+        self.vault_confirm_input = None;
+        if let Some(pkce) = self.openrouter_pending_pkce.take() {
+            pkce.clear();
+        }
+        self.orbio_auth_url = None;
+        self.provider_key_gen = self.provider_key_gen.saturating_add(1);
+        self.provider_key_busy = false;
+        self.vault_op_gen = self.vault_op_gen.saturating_add(1);
+        self.vault_busy = false;
+        self.vault_scan_gen = self.vault_scan_gen.saturating_add(1);
+        self.vault_scan_busy = false;
+        self.vault_snapshot = ProviderVaultSnapshot::default();
+        self.venice_live = None;
+        self.provider_health.clear();
+        self.vault_status_note = None;
+        self.vault_disk_report = None;
+        self.bridge_live_quote = None;
+        self.bridge_status_note = None;
     }
 
     fn note_slots(&self) -> [&Option<StampedNote>; 6] {
