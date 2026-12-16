@@ -63,6 +63,14 @@ fn work_tab_mark(tab: WorkTabId, size_px: f32, cx: &App) -> AnyElement {
     }
 }
 
+fn work_tab_ax_label(label: &str, is_live: bool) -> String {
+    if is_live {
+        format!("{label} (Running)")
+    } else {
+        label.to_owned()
+    }
+}
+
 fn work_live_dot(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
     let hex = NoticeTone::LiveGreen.border_hex(cx.theme().is_dark());
     div()
@@ -87,7 +95,7 @@ impl Render for WorkWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         self.sync_session_posture(&sess);
-        self.refresh_live_daemon_dots(&sess, false);
+        self.refresh_live_daemon_dots(&sess, false, false, cx);
         self.ensure_mounted(window, cx);
         self.sync_deep_link(cx);
         let spec = self.active_tab.spec();
@@ -287,13 +295,14 @@ impl WorkWorkbenchView {
         let title_row = match spec.id {
             WorkTabId::Darkbloom => h_flex()
                 .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
-                .child(brand_logo(BrandLogo::Darkbloom, 20.0, is_dark))
+                .child(brand_logo(BrandLogo::Darkbloom, 22.0, is_dark))
                 .child(brand_logo_sized(
                     BrandLogo::DarkbloomWordmark,
-                    128.0,
-                    18.0,
+                    136.0,
+                    20.0,
                     is_dark,
                 )),
             WorkTabId::Bio => h_flex()
@@ -351,6 +360,7 @@ impl WorkWorkbenchView {
             let is_live = self.is_work_tab_live_running(tab, sess);
             let b = Button::new(format!("work-ctab-{ix}"))
                 .xsmall()
+                .accessibility_label(work_tab_ax_label(spec.label, is_live))
                 .on_click(cx.listener(move |this, _, w, cx| this.select_tab(tab, w, cx)))
                 .child(
                     h_flex()
@@ -400,11 +410,7 @@ impl WorkWorkbenchView {
                     let selected = self.active_tab == tab;
                     let is_live = self.is_work_tab_live_running(tab, sess);
                     let id = format!("work-tab-{}", spec.slug);
-                    let ax_lbl = if is_live {
-                        format!("{} (Running)", spec.label)
-                    } else {
-                        spec.label.to_owned()
-                    };
+                    let ax_lbl = work_tab_ax_label(spec.label, is_live);
                     let cb = cx.listener(move |this, _, w, cx| this.select_tab(tab, w, cx));
                     let b = Button::new(id)
                         .xsmall()

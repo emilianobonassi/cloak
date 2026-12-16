@@ -29,13 +29,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{TryRecvError, sync_channel};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const DOCS_URL: &str = "https://darkbloom.dev";
@@ -492,6 +492,15 @@ impl DarkbloomUiSettings {
         draft: &Self,
         max_cap_gb: u16,
     ) -> Result<Self, String> {
+        Self::save_field_scoped_merge_with_daemon(dir, base, draft, None, max_cap_gb)
+    }
+    fn save_field_scoped_merge_with_daemon(
+        dir: &Path,
+        base: &Self,
+        draft: &Self,
+        daemon_base: Option<&DarkbloomDaemonSettings>,
+        max_cap_gb: u16,
+    ) -> Result<Self, String> {
         let p = dir.join(SETTINGS_FILE);
         reject_symlink_path(&p).map_err(|e| format!("Unsafe settings path: {e}"))?;
         let raw_disk = read_bounded_json::<Value>(&p, 64 * 1024)
@@ -502,9 +511,12 @@ impl DarkbloomUiSettings {
                 _ => None,
             })
             .unwrap_or_default();
-        let disk_settings = serde_json::from_value::<Self>(Value::Object(raw_disk.clone()))
+        let mut disk_settings = serde_json::from_value::<Self>(Value::Object(raw_disk.clone()))
             .unwrap_or_default()
             .sanitized(512);
+        if let Some(ds) = daemon_base {
+            ds.apply_to(&mut disk_settings, 512);
+        }
         let base_map = serde_json::to_value(base)
             .ok()
             .and_then(|v| match v {
@@ -544,6 +556,16 @@ impl DarkbloomUiSettings {
             .map_err(|e| format!("Serialize error: {e}"))?;
         write_owner_only_atomically(&p, &b).map_err(|e| format!("Save failed: {e}"))?;
         Ok(merged)
+    }
+    fn native_daemon_fields_eq(&self, other: &Self) -> bool {
+        self.schedule_enabled == other.schedule_enabled
+            && self.schedule_days == other.schedule_days
+            && self.schedule_start_hour == other.schedule_start_hour
+            && self.schedule_end_hour == other.schedule_end_hour
+            && self.idle_unload_enabled == other.idle_unload_enabled
+            && self.idle_unload_minutes == other.idle_unload_minutes
+            && self.auto_update == other.auto_update
+            && self.startup_preload == other.startup_preload
     }
 }
 
@@ -614,6 +636,8 @@ enum SettingsApplyOutcome {
         merged: DarkbloomUiSettings,
         new_daemon_settings: Option<DarkbloomDaemonSettings>,
         action_id: String,
+        submitted_rev: String,
+        pending_daemon_sync: bool,
     },
     SavedLocallyUnsupported {
         merged: DarkbloomUiSettings,
@@ -762,6 +786,7 @@ pub(crate) struct DarkbloomState {
     pub draft_revision: u64,
     pub daemon_settings: Option<DarkbloomDaemonSettings>,
     pub synced_settings_revision: Option<String>,
+    pub pending_settings_sync_from_rev: Option<(String, Instant)>,
     pub settings_apply_conflict: Option<String>,
     pub pending_confirm: Option<DarkbloomConfirm>,
     pub probe: PendingSlot,
@@ -789,9 +814,17 @@ impl DarkbloomState {
             ..Default::default()
         }
     }
-    pub fn reset_draft_from_disk(&mut self, loaded: DarkbloomUiSettings) {
+    pub fn reset_draft_from_disk(&mut self, mut loaded: DarkbloomUiSettings) {
+        if self.is_live_connected()
+            && let Some(ds) = self.daemon_settings.clone()
+        {
+            let cap = self.detected_ram_cap_gb().unwrap_or(512);
+            ds.apply_to(&mut loaded, cap);
+            self.synced_settings_revision = Some(ds.revision);
+        }
         self.settings = loaded.clone();
         self.applied_settings = loaded;
+        self.pending_settings_sync_from_rev = None;
         self.settings_apply_conflict = None;
         self.draft_revision = self.draft_revision.saturating_add(1);
     }
@@ -862,6 +895,7 @@ impl DarkbloomState {
         self.telemetry = DarkbloomTelemetry::default();
         self.daemon_settings = None;
         self.synced_settings_revision = None;
+        self.pending_settings_sync_from_rev = None;
         self.settings_apply_conflict = None;
     }
     pub fn is_live_connected(&self) -> bool {
@@ -953,6 +987,25 @@ impl DarkbloomState {
         let cap = self.detected_ram_cap_gb().unwrap_or(512);
         match daemon_settings {
             Some(ds) => {
+                if let Some((pending_rev, since)) = self.pending_settings_sync_from_rev.clone() {
+                    if ds.revision == pending_rev {
+                        if since.elapsed() < Duration::from_secs(15) {
+                            self.daemon_settings = Some(ds);
+                            return;
+                        }
+                        self.pending_settings_sync_from_rev = None;
+                    } else {
+                        self.pending_settings_sync_from_rev = None;
+                        let mut landed = self.applied_settings.clone();
+                        ds.apply_to(&mut landed, cap);
+                        if landed.native_daemon_fields_eq(&self.applied_settings) {
+                            self.synced_settings_revision = Some(ds.revision.clone());
+                            self.daemon_settings = Some(ds);
+                            self.settings_apply_conflict = None;
+                            return;
+                        }
+                    }
+                }
                 if !self.has_unsaved_changes() {
                     ds.apply_to(&mut self.applied_settings, cap);
                     ds.apply_to(&mut self.settings, cap);
@@ -976,10 +1029,21 @@ impl DarkbloomState {
                             self.settings_apply_conflict = None;
                         }
                         None => {
-                            ds.apply_to(&mut self.applied_settings, cap);
-                            self.synced_settings_revision = Some(ds.revision.clone());
-                            self.daemon_settings = Some(ds);
-                            self.settings_apply_conflict = None;
+                            let mut from_daemon = self.applied_settings.clone();
+                            ds.apply_to(&mut from_daemon, cap);
+                            if from_daemon.native_daemon_fields_eq(&self.applied_settings) {
+                                self.synced_settings_revision = Some(ds.revision.clone());
+                                self.daemon_settings = Some(ds);
+                                self.settings_apply_conflict = None;
+                            } else {
+                                let msg = format!(
+                                    "Live Darkbloom daemon settings (rev {}) differ from your \
+                                     local draft baseline. Reload daemon settings before saving.",
+                                    end_truncate(&ds.revision, 20),
+                                );
+                                self.daemon_settings = Some(ds);
+                                self.settings_apply_conflict = Some(msg);
+                            }
                         }
                     }
                 }
@@ -987,6 +1051,7 @@ impl DarkbloomState {
             None => {
                 self.daemon_settings = None;
                 self.synced_settings_revision = None;
+                self.pending_settings_sync_from_rev = None;
                 self.settings_apply_conflict = None;
             }
         }
@@ -1445,8 +1510,13 @@ fn parse_daemon_settings(state: &Value) -> Option<DarkbloomDaemonSettings> {
     let idle_minutes = ju(s, "idleMinutes").and_then(|m| u16::try_from(m.min(240)).ok());
     let auto_update = vb(s, &["autoUpdate"]);
     let startup_preload = vb(s, &["startupPreload"]);
-    let sched = s.get("schedule").filter(|v| v.is_object());
-    let schedule_enabled = sched.and_then(|sc| vb(sc, &["enabled"]));
+    let raw_sched = s.get("schedule");
+    let sched = raw_sched.filter(|v| v.is_object());
+    let schedule_enabled = if raw_sched.is_some_and(Value::is_null) {
+        Some(false)
+    } else {
+        sched.and_then(|sc| vb(sc, &["enabled"]))
+    };
     let first_win = sched.and_then(|sc| arr(sc, "windows").first());
     let schedule_days = first_win.and_then(|w| {
         let raw_days = st_strs(w, "days");
@@ -1478,8 +1548,15 @@ fn parse_daemon_settings(state: &Value) -> Option<DarkbloomDaemonSettings> {
 
 fn load_verified_loopback_conn(
     home: &Path,
-    expected_pid: Option<u32>,
+    expected_pid: u32,
 ) -> Result<DbLoopbackConn, (u16, &'static str, String)> {
+    if expected_pid == 0 {
+        return Err((
+            502,
+            "darkbloom_connection_invalid",
+            "Missing verified Darkbloom daemon PID.".into(),
+        ));
+    }
     let path = home
         .join(".darkbloom")
         .join("desktop")
@@ -1502,18 +1579,25 @@ fn load_verified_loopback_conn(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let lmeta = std::fs::symlink_metadata(&path).map_err(|e| {
-            (
-                403,
-                "darkbloom_connection_unsafe",
-                format!("Could not verify Darkbloom connection file: {e}"),
-            )
-        })?;
-        if lmeta.file_type().is_symlink()
-            || lmeta.dev() != meta.dev()
-            || lmeta.ino() != meta.ino()
-            || !cloak_core::storage::unix_socket_owned_by_self(&path)
-        {
+        let read_lmeta = || {
+            std::fs::symlink_metadata(&path).map_err(|e| {
+                (
+                    403,
+                    "darkbloom_connection_unsafe",
+                    format!("Could not verify Darkbloom connection file: {e}"),
+                )
+            })
+        };
+        let same_inode = |m: &std::fs::Metadata| {
+            !m.file_type().is_symlink()
+                && m.dev() == meta.dev()
+                && m.ino() == meta.ino()
+                && m.uid() == meta.uid()
+        };
+        let before = read_lmeta()?;
+        let owned = cloak_core::storage::unix_socket_owned_by_self(&path);
+        let after = read_lmeta()?;
+        if !owned || !same_inode(&before) || !same_inode(&after) {
             return Err((
                 403,
                 "darkbloom_connection_unsafe",
@@ -1568,9 +1652,7 @@ fn load_verified_loopback_conn(
             "Invalid Darkbloom control connection metadata.".into(),
         ));
     }
-    if let Some(exp) = expected_pid
-        && conn.pid != exp
-    {
+    if conn.pid != expected_pid {
         return Err((
             409,
             "darkbloom_connection_changed",
@@ -1614,11 +1696,21 @@ fn decode_chunked_http(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn scrub_conn_text(raw: &str, token: &str) -> String {
+    let trimmed = raw.trim();
+    if token.is_empty() {
+        redact_diagnostic_text(trimmed)
+    } else {
+        redact_diagnostic_text(&trimmed.replace(token, "[redacted]"))
+    }
+}
+
 fn loopback_control_json(
     conn: &DbLoopbackConn,
     method: &str,
     path: &str,
     body: Option<&Value>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, (u16, &'static str, String)> {
     let bad_path = !path.starts_with("/control/v1/")
         || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' ' | 0));
@@ -1629,6 +1721,9 @@ fn loopback_control_json(
             "Invalid Darkbloom control API path.".into(),
         ));
     }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err((499, "darkbloom_cancelled", "Request cancelled.".into()));
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], conn.port));
     let mut stream = TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT).map_err(|_| {
         (
@@ -1637,7 +1732,7 @@ fn loopback_control_json(
             "Could not connect to Darkbloom local control API on 127.0.0.1.".into(),
         )
     })?;
-    let _ = stream.set_read_timeout(Some(LOOPBACK_IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
     let payload = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| (400, "invalid_request", e.to_string()))?,
@@ -1671,39 +1766,110 @@ fn loopback_control_json(
                 "Failed writing request to local Darkbloom control API.".into(),
             )
         })?;
+    let max_total = MAX_LOOPBACK_HTTP_BYTES + 65_536;
+    let deadline = Instant::now() + LOOPBACK_IO_TIMEOUT;
     let mut raw = Vec::new();
-    stream
-        .take((MAX_LOOPBACK_HTTP_BYTES + 65_536) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| {
-            (
+    let mut hdr_info: Option<(usize, u16, bool, Option<usize>)> = None;
+    let mut buf = [0u8; 8192];
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err((499, "darkbloom_cancelled", "Request cancelled.".into()));
+        }
+        if Instant::now() >= deadline {
+            return Err((
                 504,
                 "darkbloom_timeout",
                 "Timed out waiting for local Darkbloom control API.".into(),
-            )
-        })?;
-    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+            ));
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > max_total {
+                    return Err((
+                        502,
+                        "darkbloom_response_too_large",
+                        "Darkbloom response exceeded 2 MiB limit.".into(),
+                    ));
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if hdr_info.is_none()
+                    && let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let hdr_txt = String::from_utf8_lossy(&raw[..he]);
+                    let mut lines = hdr_txt.lines();
+                    let status: u16 = lines
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(502);
+                    let (mut chunked, mut cl) = (false, None);
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':') {
+                            if k.eq_ignore_ascii_case("transfer-encoding")
+                                && v.to_ascii_lowercase().contains("chunked")
+                            {
+                                chunked = true;
+                            } else if k.eq_ignore_ascii_case("content-length") {
+                                let parsed = v.trim().parse::<usize>().map_err(|_| {
+                                    (
+                                        502,
+                                        "darkbloom_bad_response",
+                                        "Invalid Content-Length header from Darkbloom.".into(),
+                                    )
+                                })?;
+                                if parsed > MAX_LOOPBACK_HTTP_BYTES {
+                                    return Err((
+                                        502,
+                                        "darkbloom_response_too_large",
+                                        "Darkbloom response exceeded 2 MiB limit.".into(),
+                                    ));
+                                }
+                                cl = Some(parsed);
+                            }
+                        }
+                    }
+                    hdr_info = Some((he, status, chunked, cl));
+                }
+                if let Some((he, _, chunked, cl)) = hdr_info {
+                    let body_len = raw.len().saturating_sub(he + 4);
+                    if !chunked && cl.is_some_and(|need| body_len >= need) {
+                        break;
+                    }
+                    if chunked
+                        && raw.ends_with(b"\r\n\r\n")
+                        && decode_chunked_http(&raw[he + 4..]).is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => {
+                return Err((
+                    503,
+                    "darkbloom_io_error",
+                    "Failed reading response from local Darkbloom control API.".into(),
+                ));
+            }
+        }
+    }
+    let Some((hdr_end, status, chunked, content_len)) = hdr_info else {
         return Err((
             502,
             "darkbloom_bad_response",
             "Malformed HTTP response from local Darkbloom control API.".into(),
         ));
     };
-    let hdr_txt = String::from_utf8_lossy(&raw[..hdr_end]);
-    let mut lines = hdr_txt.lines();
-    let status: u16 = lines
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(502);
-    let chunked = lines.any(|l| {
-        l.split_once(':').is_some_and(|(k, v)| {
-            k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        })
-    });
     let slice = &raw[hdr_end + 4..];
     let body_bytes = if chunked {
         decode_chunked_http(slice).map_err(|e| {
@@ -1713,6 +1879,15 @@ fn loopback_control_json(
                 format!("Invalid chunked response: {e}"),
             )
         })?
+    } else if let Some(need) = content_len {
+        if slice.len() < need {
+            return Err((
+                502,
+                "darkbloom_bad_response",
+                "Truncated HTTP response from local Darkbloom control API.".into(),
+            ));
+        }
+        slice[..need].to_vec()
     } else if slice.len() > MAX_LOOPBACK_HTTP_BYTES {
         return Err((
             502,
@@ -1728,7 +1903,8 @@ fn loopback_control_json(
             .as_ref()
             .and_then(|p| p.get("error").or_else(|| p.get("message")))
             .and_then(Value::as_str)
-            .map(|s| redact_diagnostic_text(&s.trim().replace(&conn.token, "[redacted]")))
+            .or_else(|| std::str::from_utf8(&body_bytes).ok())
+            .map(|s| scrub_conn_text(s, &conn.token))
             .filter(|s| !s.is_empty())
             .map(|s| end_truncate(&s, 240))
             .unwrap_or_else(|| format!("Darkbloom control API returned HTTP {status}."));
@@ -1746,34 +1922,38 @@ fn loopback_control_json(
     })
 }
 
+fn is_revision_conflict_error(status: u16, detail: &str) -> bool {
+    if matches!(status, 409 | 412) {
+        return true;
+    }
+    if !matches!(status, 0 | 200 | 400 | 422) {
+        return false;
+    }
+    let low = detail.to_ascii_lowercase();
+    ["revision", "conflict", "stale"]
+        .iter()
+        .any(|pat| low.contains(pat))
+}
+
 fn is_unsupported_settings_error(status: u16, detail: &str) -> bool {
     if matches!(status, 404 | 405 | 501) {
         return true;
     }
-    if matches!(status, 400 | 422) {
+    if matches!(status, 0 | 200 | 400 | 422) && !is_revision_conflict_error(status, detail) {
         let low = detail.to_ascii_lowercase();
         return [
             "unknown action",
             "unsupported action",
             "unrecognized action",
-            "invalid action",
+            "unimplemented",
             "not implemented",
             "not supported",
         ]
         .iter()
-        .any(|pat| low.contains(pat));
+        .any(|pat| low.contains(pat))
+            || low == "invalid action";
     }
     false
-}
-
-fn is_revision_conflict_error(status: u16, detail: &str) -> bool {
-    if matches!(status, 409 | 412) {
-        return true;
-    }
-    let low = detail.to_ascii_lowercase();
-    ["revision", "conflict", "stale", "mismatch", "outdated"]
-        .iter()
-        .any(|pat| low.contains(pat))
 }
 
 struct SettingsApplyRequest<'a> {
@@ -1811,7 +1991,10 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
                 .into(),
         );
     }
-    let verified_pid = ju(obj(&status, "daemon"), "pid").and_then(|p| u32::try_from(p).ok());
+    let Some(verified_pid) = ju(obj(&status, "daemon"), "pid").and_then(|p| u32::try_from(p).ok())
+    else {
+        return SettingsApplyOutcome::Failed("Darkbloom status missing live daemon PID.".into());
+    };
     let conn = match load_verified_loopback_conn(home, verified_pid) {
         Ok(c) => c,
         Err((_, _, m)) => return SettingsApplyOutcome::Failed(redact_diagnostic_text(&m)),
@@ -1819,10 +2002,11 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
     if req.cancel.load(Ordering::Acquire) {
         return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
     }
-    let live_state = match loopback_control_json(&conn, "GET", "/control/v1/state", None) {
-        Ok(v) => v,
-        Err((_, _, m)) => return SettingsApplyOutcome::Failed(redact_diagnostic_text(&m)),
-    };
+    let live_state =
+        match loopback_control_json(&conn, "GET", "/control/v1/state", None, Some(req.cancel)) {
+            Ok(v) => v,
+            Err((_, _, m)) => return SettingsApplyOutcome::Failed(redact_diagnostic_text(&m)),
+        };
     let live_ds = parse_daemon_settings(&live_state);
     let Some(live_ds) = live_ds else {
         if req.cancel.load(Ordering::Acquire) {
@@ -1908,69 +2092,145 @@ fn apply_darkbloom_settings_blocking(req: &SettingsApplyRequest<'_>) -> Settings
             "windows": windows,
         },
     });
-    match loopback_control_json(&conn, "POST", "/control/v1/actions", Some(&payload)) {
-        Ok(ack) => {
-            let ack_state = js(&ack, "state").unwrap_or_default();
-            if matches!(ack_state.as_str(), "failed" | "rejected") {
-                let msg = js(&ack, "message")
-                    .or_else(|| js(&ack, "error"))
-                    .map(|m| redact_diagnostic_text(&m))
-                    .unwrap_or_else(|| "Darkbloom rejected settings update.".into());
-                if is_unsupported_settings_error(400, &msg) {
-                    return match DarkbloomUiSettings::save_field_scoped_merge(
-                        dir, base, draft, max_cap_gb,
-                    ) {
-                        Ok(merged) => SettingsApplyOutcome::SavedLocallyUnsupported { merged },
-                        Err(e) => SettingsApplyOutcome::Failed(e),
-                    };
-                }
-                if is_revision_conflict_error(409, &msg) {
-                    let latest = loopback_control_json(&conn, "GET", "/control/v1/state", None)
+    let save_unsupported = || {
+        if req.cancel.load(Ordering::Acquire) {
+            return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
+        }
+        match DarkbloomUiSettings::save_field_scoped_merge(dir, base, draft, max_cap_gb) {
+            Ok(merged) => SettingsApplyOutcome::SavedLocallyUnsupported { merged },
+            Err(e) => SettingsApplyOutcome::Failed(e),
+        }
+    };
+    let classify_rejection =
+        |status: u16, msg: String, live_fallback: Option<DarkbloomDaemonSettings>| {
+            if is_unsupported_settings_error(status, &msg) {
+                return save_unsupported();
+            }
+            if is_revision_conflict_error(status, &msg) {
+                let latest = if req.cancel.load(Ordering::Acquire) {
+                    None
+                } else {
+                    loopback_control_json(&conn, "GET", "/control/v1/state", None, Some(req.cancel))
                         .ok()
                         .and_then(|v| parse_daemon_settings(&v))
-                        .or(Some(live_ds));
-                    return SettingsApplyOutcome::Conflict {
-                        detail: format!(
-                            "Darkbloom rejected revision ({msg}). Click Refresh before saving."
-                        ),
-                        live_daemon_settings: latest,
-                    };
                 }
-                return SettingsApplyOutcome::Failed(msg);
-            }
-            let merged =
-                match DarkbloomUiSettings::save_field_scoped_merge(dir, base, draft, max_cap_gb) {
-                    Ok(m) => m,
-                    Err(e) => return SettingsApplyOutcome::Failed(e),
+                .or(live_fallback);
+                return SettingsApplyOutcome::Conflict {
+                    detail: format!(
+                        "Darkbloom settings revision conflict ({msg}). Click Refresh before saving."
+                    ),
+                    live_daemon_settings: latest,
                 };
-            let new_ds = loopback_control_json(&conn, "GET", "/control/v1/state", None)
-                .ok()
-                .and_then(|v| parse_daemon_settings(&v));
+            }
+            SettingsApplyOutcome::Failed(msg)
+        };
+    let mut live_baseline = base.clone();
+    live_ds.apply_to(&mut live_baseline, max_cap_gb);
+    let native_changed = !live_baseline.native_daemon_fields_eq(draft);
+    let submitted_rev = live_ds.revision.clone();
+    match loopback_control_json(
+        &conn,
+        "POST",
+        "/control/v1/actions",
+        Some(&payload),
+        Some(req.cancel),
+    ) {
+        Ok(ack) => {
+            let ack_state = js(&ack, "state").unwrap_or_default().to_ascii_lowercase();
+            let op_id = js(&ack, "id").unwrap_or(action_id);
+            if matches!(ack_state.as_str(), "failed" | "rejected" | "error") {
+                let msg = js(&ack, "message")
+                    .or_else(|| js(&ack, "error"))
+                    .map(|m| end_truncate(&scrub_conn_text(&m, &conn.token), 240))
+                    .unwrap_or_else(|| "Darkbloom rejected settings update.".into());
+                return classify_rejection(0, msg, Some(live_ds));
+            }
+            let is_async_ack = matches!(ack_state.as_str(), "running" | "queued" | "pending");
+            let delays: &[u64] = if is_async_ack {
+                &[0, 100, 150, 150, 200]
+            } else {
+                &[0]
+            };
+            let mut new_ds: Option<DarkbloomDaemonSettings> = None;
+            let mut last_op_state: Option<String> = None;
+            for &delay_ms in delays {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                if req.cancel.load(Ordering::Acquire) {
+                    return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
+                }
+                let Ok(st) = loopback_control_json(
+                    &conn,
+                    "GET",
+                    "/control/v1/state",
+                    None,
+                    Some(req.cancel),
+                ) else {
+                    break;
+                };
+                if let Some(op) = arr(&st, "operations")
+                    .iter()
+                    .find(|o| js(o, "id").as_deref() == Some(op_id.as_str()))
+                {
+                    let os = js(op, "state").unwrap_or_default().to_ascii_lowercase();
+                    if matches!(os.as_str(), "failed" | "rejected" | "error") {
+                        let msg = js(op, "message")
+                            .or_else(|| js(op, "error"))
+                            .map(|m| end_truncate(&scrub_conn_text(&m, &conn.token), 240))
+                            .unwrap_or_else(|| "Darkbloom rejected settings update.".into());
+                        let latest = parse_daemon_settings(&st).or(Some(live_ds));
+                        return classify_rejection(0, msg, latest);
+                    }
+                    last_op_state = Some(os);
+                }
+                if let Some(ds) = parse_daemon_settings(&st) {
+                    let rev_changed = ds.revision != submitted_rev;
+                    new_ds = Some(ds);
+                    if rev_changed {
+                        break;
+                    }
+                }
+                if last_op_state
+                    .as_deref()
+                    .is_some_and(|s| matches!(s, "succeeded" | "completed" | "done"))
+                {
+                    break;
+                }
+            }
+            if req.cancel.load(Ordering::Acquire) {
+                return SettingsApplyOutcome::Failed("Settings apply cancelled.".into());
+            }
+            let merged = match DarkbloomUiSettings::save_field_scoped_merge_with_daemon(
+                dir,
+                base,
+                draft,
+                Some(&live_ds),
+                max_cap_gb,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    return SettingsApplyOutcome::Failed(format!(
+                        "Submitted settings to Darkbloom (action {}), but saving local Cloak \
+                         settings failed: {e}. Click Refresh to sync.",
+                        end_truncate(&op_id, 18),
+                    ));
+                }
+            };
+            let rev_advanced = new_ds.as_ref().is_some_and(|d| d.revision != submitted_rev);
+            let op_done = last_op_state
+                .as_deref()
+                .is_some_and(|s| matches!(s, "succeeded" | "completed" | "done"));
+            let pending_daemon_sync = is_async_ack && !rev_advanced && !op_done && native_changed;
             SettingsApplyOutcome::AppliedToDaemon {
                 merged,
                 new_daemon_settings: new_ds,
-                action_id,
+                action_id: op_id,
+                submitted_rev,
+                pending_daemon_sync,
             }
         }
-        Err((status, _, detail)) if is_unsupported_settings_error(status, &detail) => {
-            match DarkbloomUiSettings::save_field_scoped_merge(dir, base, draft, max_cap_gb) {
-                Ok(merged) => SettingsApplyOutcome::SavedLocallyUnsupported { merged },
-                Err(e) => SettingsApplyOutcome::Failed(e),
-            }
-        }
-        Err((status, _, detail)) if is_revision_conflict_error(status, &detail) => {
-            let latest = loopback_control_json(&conn, "GET", "/control/v1/state", None)
-                .ok()
-                .and_then(|v| parse_daemon_settings(&v))
-                .or(Some(live_ds));
-            SettingsApplyOutcome::Conflict {
-                detail: format!(
-                    "Darkbloom settings revision conflict ({detail}). Click Refresh before saving."
-                ),
-                live_daemon_settings: latest,
-            }
-        }
-        Err((_, _, detail)) => SettingsApplyOutcome::Failed(detail),
+        Err((status, _, detail)) => classify_rejection(status, detail, Some(live_ds)),
     }
 }
 
@@ -2014,9 +2274,11 @@ pub(crate) fn fetch_darkbloom_snapshot_blocking(
     if !run || stopped() {
         return mk(tel, None, None, ts);
     }
-    let daemon_settings = load_verified_loopback_conn(home, verified_pid)
-        .ok()
-        .and_then(|c| loopback_control_json(&c, "GET", "/control/v1/state", None).ok())
+    let daemon_settings = verified_pid
+        .and_then(|pid| load_verified_loopback_conn(home, pid).ok())
+        .and_then(|c| {
+            loopback_control_json(&c, "GET", "/control/v1/state", None, Some(cancel)).ok()
+        })
         .and_then(|v| parse_daemon_settings(&v));
     if stopped() {
         return mk(DarkbloomTelemetry::default(), None, None, ts);
@@ -2162,9 +2424,30 @@ fn build_break_ui_preview(mode: BreakUiMode, net_ok: bool, win_30d: bool) -> Dar
 fn cloud_on(s: &ServiceSnapshot) -> bool {
     !s.offline_session_enforced && s.security_profile == SecurityProfile::PrivateCloud
 }
-fn posture_eq(l: &ServiceSnapshot, c: (u64, u64, SecurityProfile, bool)) -> bool {
+pub(crate) fn posture_eq(l: &ServiceSnapshot, c: (u64, u64, SecurityProfile, bool)) -> bool {
     let g = !l.locked && l.policy_epoch == c.0 && l.service_generation == c.1;
     g && l.security_profile == c.2 && l.offline_session_enforced == c.3
+}
+pub(crate) fn probe_darkbloom_running_blocking(
+    dir: &Path,
+    home: &Path,
+    ctx: &DomainMcpCallContext,
+) -> bool {
+    let conn_path = home
+        .join(".darkbloom")
+        .join("desktop")
+        .join("connection.json");
+    if std::fs::symlink_metadata(&conn_path).is_err() {
+        return false;
+    }
+    dispatch_darkbloom_mcp_tool(dir, home, "cloak_darkbloom_status", &json!({}), ctx).is_ok_and(
+        |st| {
+            matches!(
+                evaluate_darkbloom_lease(Some(&st), None, None, false, None).kind,
+                LeaseKind::Running(_)
+            )
+        },
+    )
 }
 fn links_ok(s: &AppSession) -> bool {
     !s.locked && !s.offline_session_enforced && s.security_profile != SecurityProfile::LocalOnly
@@ -2315,7 +2598,7 @@ impl WorkWorkbenchView {
         }
     }
 
-    fn detect_fg_preemption(&self) -> Option<(&'static str, String)> {
+    pub(crate) fn detect_fg_preemption(&self) -> Option<(&'static str, String)> {
         let ws = self.service.workspace_agent_snapshot();
         let routes = self.service.workspace_route_catalog();
         if let Some(t) = &ws.active_thread
@@ -2513,6 +2796,7 @@ impl WorkWorkbenchView {
             return;
         };
         if snap.locked {
+            self.live_dots.clear();
             self.darkbloom.cancel_in_flight();
             self.darkbloom.clear_cached_telemetry();
             self.darkbloom.stale_reason = Some("Session locked — unlock Cloak first.".into());
@@ -2536,6 +2820,10 @@ impl WorkWorkbenchView {
                     this.darkbloom.stale_reason = Some("Loopback probe stopped.".into());
                 }
             }
+            this.live_dots.darkbloom_running = matches!(
+                this.live_darkbloom_lease_state().kind,
+                LeaseKind::Running(_)
+            );
             this.sync_tab_rows(WorkTabId::Darkbloom);
             cx.notify();
         };
@@ -2604,7 +2892,9 @@ impl WorkWorkbenchView {
         let cap = self.darkbloom.detected_ram_cap_gb().unwrap_or(512);
         self.darkbloom.settings = next.sanitized(cap);
         self.darkbloom.draft_revision = self.darkbloom.draft_revision.saturating_add(1);
-        let note = if self.darkbloom.has_unsaved_changes() {
+        let note = if self.break_ui_mode != BreakUiMode::Normal {
+            format!("{msg} BreakUI preview draft (not saved).")
+        } else if self.darkbloom.has_unsaved_changes() {
             format!("{msg} Unsaved draft — click Save to Darkbloom to apply.")
         } else {
             format!("{msg} Draft matches applied settings.")
@@ -2624,6 +2914,7 @@ impl WorkWorkbenchView {
             self.darkbloom.synced_settings_revision = Some(ds.revision);
         }
         self.darkbloom.settings = self.darkbloom.applied_settings.clone();
+        self.darkbloom.pending_settings_sync_from_rev = None;
         self.darkbloom.settings_apply_conflict = None;
         self.darkbloom.draft_revision = self.darkbloom.draft_revision.saturating_add(1);
         self.succeed(
@@ -2665,6 +2956,7 @@ impl WorkWorkbenchView {
                 self.darkbloom.applied_settings = merged.clone();
                 self.darkbloom.settings = merged;
                 self.darkbloom.settings_apply_conflict = None;
+                self.darkbloom.pending_settings_sync_from_rev = None;
                 self.darkbloom.draft_revision = self.darkbloom.draft_revision.saturating_add(1);
                 let msg = "Saved locally to Cloak (darkbloom_ui_settings.json); connect Darkbloom to apply daemon settings.";
                 self.darkbloom.last_control_note =
@@ -2733,8 +3025,12 @@ impl WorkWorkbenchView {
                 merged,
                 new_daemon_settings,
                 action_id,
+                submitted_rev,
+                pending_daemon_sync,
             }) => {
                 this.darkbloom.settings_apply_conflict = None;
+                this.darkbloom.pending_settings_sync_from_rev =
+                    pending_daemon_sync.then(|| (submitted_rev, Instant::now()));
                 this.darkbloom.applied_settings = merged.clone();
                 if this.darkbloom.draft_revision == submitted_draft_rev {
                     this.darkbloom.settings = merged;
@@ -2743,12 +3039,25 @@ impl WorkWorkbenchView {
                     this.darkbloom.synced_settings_revision = Some(ds.revision.clone());
                     this.darkbloom.daemon_settings = Some(ds);
                 }
-                let msg = format!(
-                    "Saved to Darkbloom over verified 127.0.0.1 control API (action {}).",
-                    end_truncate(&action_id, 18),
-                );
-                this.darkbloom.last_control_note =
-                    Some((true, "Saved to Darkbloom".into(), msg.clone()));
+                let (title, msg) = if pending_daemon_sync {
+                    (
+                        "Submitted to Darkbloom",
+                        format!(
+                            "Submitted settings to Darkbloom (action {}); waiting for daemon \
+                             revision update. Click Refresh to confirm.",
+                            end_truncate(&action_id, 18),
+                        ),
+                    )
+                } else {
+                    (
+                        "Saved to Darkbloom",
+                        format!(
+                            "Saved to Darkbloom over verified 127.0.0.1 control API (action {}).",
+                            end_truncate(&action_id, 18),
+                        ),
+                    )
+                };
+                this.darkbloom.last_control_note = Some((true, title.into(), msg.clone()));
                 this.succeed(msg, cx);
                 this.refresh_darkbloom_state(cx);
             }
@@ -2758,6 +3067,7 @@ impl WorkWorkbenchView {
                 if this.darkbloom.draft_revision == submitted_draft_rev {
                     this.darkbloom.settings = merged;
                 }
+                this.darkbloom.pending_settings_sync_from_rev = None;
                 let msg = UNSUPPORTED_APPLY_MSG.to_owned();
                 this.darkbloom.last_control_note =
                     Some((true, "Settings Saved Locally".into(), msg.clone()));
@@ -3340,7 +3650,12 @@ impl WorkWorkbenchView {
             db_s(C::Mode(m), eff == m && !blk, dis || blk, cx)
         }));
         let m_sub = if !net_ok && cfg.serving_mode == DarkbloomServingMode::Earn {
-            format!("Earn paused by posture (saved: Earn). {}", pause_copy(s).1)
+            let tag = pick(
+                self.darkbloom.applied_settings.serving_mode == DarkbloomServingMode::Earn,
+                "saved",
+                "draft",
+            );
+            format!("Earn paused by posture ({tag}: Earn). {}", pause_copy(s).1)
         } else if !net_ok {
             let e = eff.sub(cfg.in_use_serve);
             format!("{e} Earn disabled under current posture.")
@@ -4439,6 +4754,7 @@ impl WorkWorkbenchView {
         let ctrl_busy = self.darkbloom.control.busy;
         let probe_busy = self.darkbloom.probe.busy;
         let has_conflict = norm && self.darkbloom.settings_apply_conflict.is_some();
+        let pending_sync = norm && self.darkbloom.pending_settings_sync_from_rev.is_some();
         let can_save_daemon =
             norm && !lk && !ctrl_busy && !probe_busy && connected && !has_conflict && dirty;
         let sync_sub = if has_conflict {
@@ -4456,6 +4772,8 @@ impl WorkWorkbenchView {
                 ),
                 None => format!("Unsaved edits ({fs}) · Daemon reports no settings revision."),
             }
+        } else if pending_sync {
+            "Submitted to Darkbloom; click Refresh Local Service to confirm daemon revision.".into()
         } else {
             match &self.darkbloom.synced_settings_revision {
                 Some(rev) => format!(
@@ -4472,6 +4790,8 @@ impl WorkWorkbenchView {
             sync_acts = sync_acts
                 .child(status_pill("Unsaved changes", T::SecurityOrange, cx))
                 .child(db_b(C::DiscardDraft(1), lk || ctrl_busy, cx));
+        } else if connected && pending_sync {
+            sync_acts = sync_acts.child(status_pill("Pending daemon apply", T::InfoBlue, cx));
         } else if connected && self.darkbloom.synced_settings_revision.is_some() {
             sync_acts = sync_acts.child(status_pill("Synced", T::LiveGreen, cx));
         }
