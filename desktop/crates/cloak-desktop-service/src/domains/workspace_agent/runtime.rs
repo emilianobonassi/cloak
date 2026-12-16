@@ -32,9 +32,10 @@ use cloak_core::provider_registry::{
 };
 use cloak_core::security_profile::{DoorRoute, PlatformKind, SecurityProfile};
 use cloak_core::state::CloakConfig;
+#[cfg(unix)]
+use cloak_core::storage::reject_symlink_path;
 use cloak_core::storage::{
-    SecretStore, read_bounded_regular_file_if_present, reject_symlink_path,
-    write_owner_only_atomically,
+    SecretStore, read_bounded_regular_file_if_present, write_owner_only_atomically,
 };
 use cloak_core::task_grant::GrantCaller;
 #[cfg(unix)]
