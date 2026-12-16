@@ -21,7 +21,7 @@ use cloak_core::benchmarks::{
     check_submission_allowed, run_benchmark_with_progress, submit_envelope_with_agent,
 };
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::storage::write_owner_only_atomically;
+use cloak_core::storage::{reject_symlink_path, write_owner_only_atomically};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,12 +155,13 @@ pub fn export_receipt_json_in(data_dir: &Path, payload_sha256: &str) -> Result<S
     Ok(serde_json::to_string_pretty(&receipt.envelope)?)
 }
 
-/// Verifies and writes one receipt atomically (`0600`) to `dest_path`.
+/// Verifies and writes one receipt atomically (`0600`) to `dest_path`, refusing symlinks.
 pub fn export_receipt_to_file_in(
     data_dir: &Path,
     payload_sha256: &str,
     dest_path: &Path,
 ) -> Result<PathBuf, BenchError> {
+    reject_symlink_path(dest_path)?;
     let json = export_receipt_json_in(data_dir, payload_sha256)?;
     write_owner_only_atomically(dest_path, json.as_bytes())?;
     Ok(dest_path.to_path_buf())
@@ -210,7 +211,8 @@ pub fn start_benchmark_run_in(
     ),
     BenchError,
 > {
-    if !is_strict_loopback_bench_url(&req.endpoint) {
+    let endpoint = req.endpoint.trim().to_owned();
+    if !is_strict_loopback_bench_url(&endpoint) {
         return Err(BenchError::NonLoopbackEndpoint(req.endpoint));
     }
 
@@ -221,7 +223,7 @@ pub fn start_benchmark_run_in(
 
     let cfg = BenchRunConfig {
         suite: req.suite,
-        endpoint: req.endpoint.clone(),
+        endpoint: endpoint.clone(),
         model_id: req.model_id.trim().to_owned(),
         display_name: req.display_name.clone(),
         runtime_engine: if req.runtime_engine.trim().is_empty() {
@@ -242,6 +244,9 @@ pub fn start_benchmark_run_in(
         };
         let outcome =
             match run_benchmark_with_progress(&cfg, Some(&cancel_task), Some(&on_progress)).await {
+                Ok(_envelope) if cancel_task.load(Ordering::Acquire) => {
+                    BenchmarkRunEvent::Cancelled
+                }
                 Ok(envelope) => match BenchStore::new(&data_dir).save(&envelope) {
                     Ok(stored) => BenchmarkRunEvent::Completed(Box::new(stored)),
                     Err(e) => BenchmarkRunEvent::Failed(e.to_string()),
@@ -257,7 +262,7 @@ pub fn start_benchmark_run_in(
         ActiveBenchmarkHandle {
             generation,
             suite: req.suite,
-            endpoint: req.endpoint,
+            endpoint,
             cancel,
             abort: Some(Box::new(move || abort_handle.abort())),
         },

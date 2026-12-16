@@ -476,19 +476,26 @@ fn commit_batch_to_gate_store(
                 records_imported = records_imported.saturating_add(logical_recs);
                 inserted_ids.insert(snap.id.clone());
                 imported_thread_ids.push(snap.id.clone());
+                if has_draft {
+                    drafts_preserved += 1;
+                }
+                attachments_preserved += att_count;
+                if has_link {
+                    continued_links_preserved += 1;
+                }
             }
             ImportedSessionOutcome::AlreadyPresent => {
                 conversations_already_present += 1;
                 imported_thread_ids.push(snap.id.clone());
+                if has_draft {
+                    drafts_preserved += 1;
+                }
+                attachments_preserved += att_count;
+                if has_link {
+                    continued_links_preserved += 1;
+                }
             }
             ImportedSessionOutcome::SkippedTombstoned => {}
-        }
-        if has_draft {
-            drafts_preserved += 1;
-        }
-        attachments_preserved += att_count;
-        if has_link {
-            continued_links_preserved += 1;
         }
     }
 
@@ -536,10 +543,21 @@ fn verify_session_reconstructable(store: &HostGateStore, session_id: &str) -> bo
     if records.is_empty() {
         return false;
     }
-    let mut hydrated_snapshot: Option<ImportedThreadSnapshot> = None;
-    let mut attachment_records = 0usize;
-    let mut event_count = 0usize;
+    let mut prev_seq = 0u64;
+    let mut hydrated = false;
+    let mut messages: Vec<WorkspaceMessage> = Vec::new();
+    let mut draft: Option<String> = None;
+    let mut parent_thread_id: Option<String> = None;
+    let mut continued_from: Option<LegacyContinuedFrom> = None;
+    let mut compacted_summary: Option<String> = None;
+    let mut attachment_count = 0usize;
+    let mut title = String::new();
+
     for rec in records {
+        if rec.session_id != session_id || rec.seq <= prev_seq {
+            return false;
+        }
+        prev_seq = rec.seq;
         match rec.kind {
             GateRecordKind::Snapshot => {
                 let Ok(snap) = serde_json::from_str::<ImportedThreadSnapshot>(&rec.payload_json)
@@ -549,38 +567,98 @@ fn verify_session_reconstructable(store: &HostGateStore, session_id: &str) -> bo
                 if snap.id != session_id {
                     return false;
                 }
-                hydrated_snapshot = Some(snap);
+                title = snap.title;
+                messages = snap.messages;
+                draft = snap.draft;
+                parent_thread_id = snap.parent_thread_id;
+                continued_from = snap.continued_from;
+                compacted_summary = snap.compacted_summary;
+                attachment_count = attachment_count.max(snap.attachments.len());
+                hydrated = true;
             }
             GateRecordKind::Attachment => {
-                if serde_json::from_str::<LegacyAttachmentMeta>(&rec.payload_json).is_err() {
+                let valid = serde_json::from_str::<LegacyAttachmentMeta>(&rec.payload_json).is_ok()
+                    || serde_json::from_str::<Value>(&rec.payload_json).is_ok_and(|v| {
+                        v.get("id").and_then(Value::as_str).is_some()
+                            && v.get("filename")
+                                .or_else(|| v.get("name"))
+                                .and_then(Value::as_str)
+                                .is_some()
+                    });
+                if !valid {
                     return false;
                 }
-                attachment_records += 1;
+                attachment_count = attachment_count.saturating_add(1);
             }
-            GateRecordKind::Event
-            | GateRecordKind::Title
-            | GateRecordKind::Summary
-            | GateRecordKind::Record => {
-                if serde_json::from_str::<Value>(&rec.payload_json).is_err() {
+            GateRecordKind::Event => {
+                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
                     return false;
+                };
+                let Ok(user_msg) = serde_json::from_value::<WorkspaceMessage>(
+                    val.get("user_message").cloned().unwrap_or(Value::Null),
+                ) else {
+                    return false;
+                };
+                let Ok(asst_msg) = serde_json::from_value::<WorkspaceMessage>(
+                    val.get("assistant_message").cloned().unwrap_or(Value::Null),
+                ) else {
+                    return false;
+                };
+                if let Some(t) = val.get("title").and_then(Value::as_str) {
+                    title = t.to_owned();
                 }
-                if rec.kind == GateRecordKind::Event {
-                    event_count += 1;
-                }
+                messages.push(user_msg);
+                messages.push(asst_msg);
+                hydrated = true;
+            }
+            GateRecordKind::Title => {
+                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
+                    return false;
+                };
+                let Some(t) = val.get("title").and_then(Value::as_str) else {
+                    return false;
+                };
+                title = t.to_owned();
+                hydrated = true;
+            }
+            GateRecordKind::Summary => {
+                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
+                    return false;
+                };
+                let Some(sum) = val.get("compacted_summary").and_then(Value::as_str) else {
+                    return false;
+                };
+                let Ok(retained) = serde_json::from_value::<Vec<WorkspaceMessage>>(
+                    val.get("retained_messages").cloned().unwrap_or(Value::Null),
+                ) else {
+                    return false;
+                };
+                compacted_summary = Some(sum.to_owned());
+                messages = retained;
+                hydrated = true;
+            }
+            GateRecordKind::Record => {
+                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
+                    return false;
+                };
+                let Some(t) = val.get("title").and_then(Value::as_str) else {
+                    return false;
+                };
+                title = t.to_owned();
+                hydrated = true;
             }
         }
     }
-    let Some(snap) = hydrated_snapshot else {
-        return false;
-    };
-    !snap.messages.is_empty()
-        || event_count > 0
-        || snap.draft.as_deref().is_some_and(|d| !d.trim().is_empty())
-        || snap.parent_thread_id.is_some()
-        || snap.continued_from.is_some()
-        || !snap.attachments.is_empty()
-        || attachment_records > 0
-        || snap.compacted_summary.is_some()
+    hydrated
+        && !title.trim().is_empty()
+        && (!messages.is_empty()
+            || draft.as_deref().is_some_and(|d| !d.trim().is_empty())
+            || parent_thread_id.is_some()
+            || continued_from.is_some()
+            || attachment_count > 0
+            || compacted_summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()))
 }
 
 fn snapshot_to_live_thread(
@@ -734,16 +812,21 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
             );
         }
         let service = vault.service_name(MACOS_CONVERSATION_KEYCHAIN_SERVICE);
-        let out = std::process::Command::new("/usr/bin/security")
-            .args([
-                "find-generic-password",
-                "-s",
-                &service,
-                "-a",
-                MACOS_CONVERSATION_KEYCHAIN_ACCOUNT,
-                "-w",
-            ])
-            .output();
+        let mut cmd = std::process::Command::new("/usr/bin/security");
+        cmd.args([
+            "find-generic-password",
+            "-s",
+            &service,
+            "-a",
+            MACOS_CONVERSATION_KEYCHAIN_ACCOUNT,
+            "-w",
+        ]);
+        if let Some(kc_path) =
+            std::env::var_os("CLOAK_MACOS_KEYCHAIN_PATH").filter(|v| !v.is_empty())
+        {
+            cmd.arg(kc_path);
+        }
+        let out = cmd.output();
         match out {
             Ok(res) if res.status.success() => {
                 if let Some(key) = decode_macos_keychain_key_bytes(&res.stdout) {
@@ -784,6 +867,15 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                         )
                         .into(),
                     )
+                } else if stderr.contains("interaction is not allowed") || code == Some(36) {
+                    ResolvedMacOsKey::MissingOrLocked(
+                        "macOS Keychain is locked and cannot prompt interactively.".into(),
+                        concat!(
+                            "Unlock your macOS login Keychain in Keychain Access and retry ",
+                            "import. Existing .conversation files were left untouched."
+                        )
+                        .into(),
+                    )
                 } else {
                     ResolvedMacOsKey::MissingOrLocked(
                         format!("macOS Keychain is locked or denied access (status {code:?})."),
@@ -817,17 +909,19 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
 
 #[cfg(target_os = "macos")]
 fn decode_macos_keychain_key_bytes(stdout: &[u8]) -> Option<[u8; 32]> {
-    let mut end = stdout.len();
-    while end > 0 && matches!(stdout[end - 1], b'\n' | b'\r') {
-        end -= 1;
+    let mut trimmed = stdout;
+    if let Some(stripped) = trimmed.strip_suffix(b"\n") {
+        trimmed = stripped;
     }
-    let trimmed_bytes = &stdout[..end];
-    if trimmed_bytes.len() == 32 {
+    if let Some(stripped) = trimmed.strip_suffix(b"\r") {
+        trimmed = stripped;
+    }
+    if trimmed.len() == 32 {
         let mut out = [0u8; 32];
-        out.copy_from_slice(trimmed_bytes);
+        out.copy_from_slice(trimmed);
         return Some(out);
     }
-    let text = std::str::from_utf8(trimmed_bytes).ok()?.trim();
+    let text = std::str::from_utf8(trimmed).ok()?.trim();
     let hex_str = text.strip_prefix("0x").unwrap_or(text);
     if hex_str.len() == 64 && hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
         let decoded = hex::decode(hex_str).ok()?;
@@ -924,7 +1018,7 @@ where
     D: Deserializer<'de>,
 {
     let val = Value::deserialize(deserializer)?;
-    parse_flexible_timestamp(&val)
+    parse_swift_timestamp(&val)
         .ok_or_else(|| serde::de::Error::custom("invalid Swift Date timestamp"))
 }
 
@@ -935,11 +1029,25 @@ where
     let opt = Option::<Value>::deserialize(deserializer)?;
     match opt {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => Ok(parse_flexible_timestamp(&v)),
+        Some(v) => Ok(parse_swift_timestamp(&v)),
     }
 }
 
-fn parse_flexible_timestamp(val: &Value) -> Option<DateTime<Utc>> {
+fn unix_f64_to_utc(unix_secs: f64) -> Option<DateTime<Utc>> {
+    if !unix_secs.is_finite() {
+        return None;
+    }
+    let mut secs = unix_secs.floor() as i64;
+    let frac = (unix_secs - secs as f64).clamp(0.0, 1.0);
+    let mut nanos = (frac * 1_000_000_000.0).round() as u32;
+    if nanos >= 1_000_000_000 {
+        secs = secs.checked_add(1)?;
+        nanos = 0;
+    }
+    Utc.timestamp_opt(secs, nanos).single()
+}
+
+fn parse_swift_timestamp(val: &Value) -> Option<DateTime<Utc>> {
     match val {
         Value::String(s) => DateTime::parse_from_rfc3339(s.trim())
             .ok()
@@ -957,9 +1065,28 @@ fn parse_flexible_timestamp(val: &Value) -> Option<DateTime<Utc>> {
                 // Default Swift `JSONEncoder` encodes `Date` as seconds since 2001-01-01T00:00:00Z.
                 f + APPLE_REFERENCE_EPOCH_UNIX_SECS
             };
-            let secs = unix_secs.trunc() as i64;
-            let nanos = ((unix_secs.fract()).abs() * 1_000_000_000.0).round() as u32;
-            Utc.timestamp_opt(secs, nanos.min(999_999_999)).single()
+            unix_f64_to_utc(unix_secs)
+        }
+        _ => None,
+    }
+}
+
+fn parse_unix_timestamp(val: &Value) -> Option<DateTime<Utc>> {
+    match val {
+        Value::String(s) => DateTime::parse_from_rfc3339(s.trim())
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc)),
+        Value::Number(n) => {
+            let f = n.as_f64()?;
+            if !f.is_finite() {
+                return None;
+            }
+            let unix_secs = if f.abs() >= 1_000_000_000_000.0 {
+                f / 1000.0
+            } else {
+                f
+            };
+            unix_f64_to_utc(unix_secs)
         }
         _ => None,
     }
@@ -1305,6 +1432,12 @@ fn convert_swift_conversation(
         }
     }
 
+    let compacted_summary = conv
+        .compacted_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let draft = conv
         .draft
         .as_deref()
@@ -1328,12 +1461,13 @@ fn convert_swift_conversation(
     if messages.is_empty()
         && draft.is_none()
         && continued_from.is_none()
-        && conv.compacted_summary.is_none()
+        && compacted_summary.is_none()
+        && attachments.is_empty()
     {
         return None;
     }
 
-    let title = derive_swift_title(&conv, draft.as_deref());
+    let title = derive_swift_title(&conv, draft.as_deref(), attachments.first());
     let locked_route = (!messages.is_empty()).then(|| RouteLock {
         route_id: route_id.clone(),
         model_id: None,
@@ -1364,7 +1498,7 @@ fn convert_swift_conversation(
         work_source_context,
         updated_at: last_ts,
         messages,
-        compacted_summary: conv.compacted_summary,
+        compacted_summary,
         turn_receipts: receipts,
         estimated_cost_micros: 0,
         draft,
@@ -1376,7 +1510,11 @@ fn convert_swift_conversation(
     })
 }
 
-fn derive_swift_title(conv: &SwiftConversation, draft: Option<&str>) -> String {
+fn derive_swift_title(
+    conv: &SwiftConversation,
+    draft: Option<&str>,
+    first_attachment: Option<&LegacyAttachmentMeta>,
+) -> String {
     if let Some(ref t) = conv.taskmarket_title
         && !t.trim().is_empty()
     {
@@ -1404,6 +1542,11 @@ fn derive_swift_title(conv: &SwiftConversation, draft: Option<&str>) -> String {
             return format!("Draft: {}", words.join(" "));
         }
     }
+    if let Some(att) = first_attachment
+        && !att.name.trim().is_empty()
+    {
+        return format!("Attachment: {}", att.name.trim());
+    }
     "Imported macOS chat".into()
 }
 
@@ -1417,6 +1560,67 @@ struct LegacySqliteChatLink {
 
 fn sqlite_entropy(chat_id: &str, item_id: &str) -> Vec<u8> {
     format!("regents-cloak/chat/v1/{chat_id}/{item_id}").into_bytes()
+}
+
+/// Strictly read-only decryption for legacy Windows/Linux SQLite blobs.
+///
+/// For `CLKSEC01` envelopes when `<key_dir>/.cloak-secret-key` is present, decrypts directly in
+/// memory without calling `SecretStore::unprotect` (which otherwise acquires a `.lock` file,
+/// chmods the source folder, migrates into the host OS keyring, and scrubs/deletes the source
+/// `.cloak-secret-key`!). All other envelopes use `SecretStore::unprotect`, which never creates
+/// replacement keys.
+fn unprotect_legacy_sqlite_blob_readonly(
+    key_dir: &Path,
+    secret_store: &SecretStore,
+    blob: &[u8],
+    entropy: &[u8],
+) -> Result<Vec<u8>, String> {
+    #[cfg(not(windows))]
+    if blob.starts_with(b"CLKSEC01") {
+        let legacy_key_path = key_dir.join(".cloak-secret-key");
+        match fs::symlink_metadata(&legacy_key_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err("legacy .cloak-secret-key is not a regular file".into());
+                }
+                if blob.len() < 36 {
+                    return Err("invalid secret envelope header".into());
+                }
+                let mut key_bytes = fs::read(&legacy_key_path)
+                    .map_err(|e| format!("read .cloak-secret-key: {e}"))?;
+                if key_bytes.len() != 32 {
+                    for b in &mut key_bytes {
+                        // SAFETY: valid mutable byte reference within owned Vec buffer.
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    return Err("legacy .cloak-secret-key has invalid length".into());
+                }
+                let cipher = ChaCha20Poly1305::new_from_slice(&key_bytes)
+                    .map_err(|e| format!("invalid legacy cipher key: {e}"));
+                for b in &mut key_bytes {
+                    // SAFETY: valid mutable byte reference within owned Vec buffer.
+                    unsafe { std::ptr::write_volatile(b, 0) };
+                }
+                let cipher = cipher?;
+                return cipher
+                    .decrypt(
+                        Nonce::from_slice(&blob[8..20]),
+                        Payload {
+                            msg: &blob[20..],
+                            aad: entropy,
+                        },
+                    )
+                    .map_err(|_| "authentication failed".into());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("inspect .cloak-secret-key: {e}")),
+        }
+    }
+    #[cfg(windows)]
+    let _ = key_dir;
+    secret_store
+        .unprotect(blob, entropy)
+        .map_err(|e| e.to_string())
 }
 
 fn read_winlinux_sqlite_readonly(
@@ -1591,10 +1795,14 @@ fn read_winlinux_sqlite_readonly(
         let continued_from = match sealed_link {
             None => None,
             Some(blob) => {
-                match secret_store
-                    .unprotect(&blob, &sqlite_entropy(&chat_id, LEGACY_WIN_LINUX_LINK_KEY))
-                    .ok()
-                    .and_then(|plain| serde_json::from_slice::<LegacySqliteChatLink>(&plain).ok())
+                match unprotect_legacy_sqlite_blob_readonly(
+                    &key_dir,
+                    &secret_store,
+                    &blob,
+                    &sqlite_entropy(&chat_id, LEGACY_WIN_LINUX_LINK_KEY),
+                )
+                .ok()
+                .and_then(|plain| serde_json::from_slice::<LegacySqliteChatLink>(&plain).ok())
                 {
                     Some(link) => Some(LegacyContinuedFrom {
                         deterministic_thread_id: deterministic_legacy_thread_id(
@@ -1629,7 +1837,12 @@ fn read_winlinux_sqlite_readonly(
         let mut decoded_msgs: Vec<Value> = Vec::with_capacity(raw_messages.len());
         let mut msg_failed: Option<String> = None;
         for (msg_id, blob) in &raw_messages {
-            match secret_store.unprotect(blob, &sqlite_entropy(&chat_id, msg_id)) {
+            match unprotect_legacy_sqlite_blob_readonly(
+                &key_dir,
+                &secret_store,
+                blob,
+                &sqlite_entropy(&chat_id, msg_id),
+            ) {
                 Ok(plain) => match serde_json::from_slice::<Value>(&plain) {
                     Ok(v) => decoded_msgs.push(v),
                     Err(e) => {
@@ -1704,6 +1917,7 @@ fn convert_winlinux_chat(
     let mut total_cost_micros = 0u64;
     let mut last_ts = created_rfc3339.clone();
 
+    let mut next_msg_id = 1u64;
     for (ix, v) in raw_messages.iter().enumerate() {
         if v.get("agent").and_then(Value::as_bool) == Some(true)
             || v.get("steps")
@@ -1750,28 +1964,10 @@ fn convert_winlinux_chat(
             .or_else(|| v.get("created_at"))
             .or_else(|| v.get("timestamp"))
             .or_else(|| v.get("created"))
-            .and_then(parse_flexible_timestamp)
+            .and_then(parse_unix_timestamp)
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_else(|| created_rfc3339.clone());
         last_ts = msg_ts.clone();
-
-        let citations: Vec<String> = v
-            .get("citations")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| {
-                        c.as_str().map(str::to_owned).or_else(|| {
-                            c.get("citation")
-                                .or_else(|| c.get("path"))
-                                .or_else(|| c.get("label"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
 
         if let Some(atts) = v.get("attachments").and_then(Value::as_array) {
             for att in atts {
@@ -1800,6 +1996,31 @@ fn convert_winlinux_chat(
             }
         }
 
+        if role.eq_ignore_ascii_case("draft") {
+            if !text.trim().is_empty() {
+                draft = Some(text);
+            }
+            continue;
+        }
+
+        let citations: Vec<String> = v
+            .get("citations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| {
+                        c.as_str().map(str::to_owned).or_else(|| {
+                            c.get("citation")
+                                .or_else(|| c.get("path"))
+                                .or_else(|| c.get("label"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let in_tok = v.pointer("/tokens/input").and_then(Value::as_u64);
         let out_tok = v.pointer("/tokens/output").and_then(Value::as_u64);
         let cost = v.get("costMicroUsd").and_then(Value::as_u64);
@@ -1824,11 +2045,7 @@ fn convert_winlinux_chat(
                 requested_model: None,
                 observed_model: None,
                 served_host: None,
-                privacy_label: if route_id == "local" {
-                    "Local only".into()
-                } else {
-                    "Cloud".into()
-                },
+                privacy_label: winlinux_route_privacy_label(&route_id).into(),
                 usage_kind: UsageKind::Observed,
                 input_tokens: in_tok,
                 output_tokens: out_tok,
@@ -1837,46 +2054,50 @@ fn convert_winlinux_chat(
             });
         }
 
-        if !text.is_empty() || role != "draft" {
-            messages.push(WorkspaceMessage {
-                id: (ix as u64) + 1,
-                role,
-                content: text,
-                mode,
-                citations,
-                streaming: false,
-                created_at: msg_ts,
-            });
-        }
+        messages.push(WorkspaceMessage {
+            id: next_msg_id,
+            role,
+            content: text,
+            mode,
+            citations,
+            streaming: false,
+            created_at: msg_ts,
+        });
+        next_msg_id = next_msg_id.saturating_add(1);
     }
 
-    if messages.is_empty() && draft.is_none() && continued_from.is_none() {
+    if messages.is_empty() && draft.is_none() && continued_from.is_none() && attachments.is_empty()
+    {
         return None;
     }
 
     let title = messages
         .first()
-        .map(|m| {
+        .and_then(|m| {
             let words: Vec<&str> = m.content.split_whitespace().take(16).collect();
-            if words.is_empty() {
-                "Imported SQLite chat".to_owned()
-            } else {
-                words.join(" ")
-            }
+            (!words.is_empty()).then(|| words.join(" "))
+        })
+        .or_else(|| {
+            draft.as_deref().and_then(|d| {
+                let words: Vec<&str> = d.split_whitespace().take(12).collect();
+                (!words.is_empty()).then(|| format!("Draft: {}", words.join(" ")))
+            })
         })
         .or_else(|| {
             continued_from
                 .as_ref()
                 .map(|c| format!("Continued from {}", c.title))
         })
+        .or_else(|| {
+            attachments
+                .first()
+                .filter(|a| !a.name.trim().is_empty())
+                .map(|a| format!("Attachment: {}", a.name.trim()))
+        })
         .unwrap_or_else(|| "Imported SQLite chat".to_owned());
 
     let is_cloud = route_id != "local";
-    let privacy_label = if is_cloud {
-        "Cloud".to_owned()
-    } else {
-        "Local only".to_owned()
-    };
+    let privacy_label = winlinux_route_privacy_label(&route_id).to_owned();
     let effective_model = if model_name.is_empty() {
         "Local model".to_owned()
     } else {
@@ -1921,6 +2142,14 @@ fn convert_winlinux_chat(
         legacy_conversation_id: Some(chat_id.to_owned()),
         legacy_created_at: Some(created_rfc3339),
     })
+}
+
+fn winlinux_route_privacy_label(route_id: &str) -> &'static str {
+    match route_id {
+        "local" => "Local only",
+        "near" | "zkapi" | "orbio_incognito" => "Anonymous cloud",
+        _ => "Private cloud",
+    }
 }
 
 fn unix_i64_to_utc(raw: i64) -> DateTime<Utc> {

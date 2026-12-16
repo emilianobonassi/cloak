@@ -23,7 +23,7 @@ use cloak_core::private_inbox::{
     is_refused_secret_file, safe_library_slug,
 };
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::storage::{default_data_dir, file_stamp};
+use cloak_core::storage::{default_data_dir, file_stamp, reject_symlink_path};
 use cloak_desktop_service::LifecycleEvent;
 use cloak_desktop_service::domains::legacy_chat_import::{LegacyChatSource, LegacyStoreKind};
 use cloak_ui_kit::{
@@ -106,23 +106,52 @@ impl WorkspaceWindow {
     fn sync_private_inbox_from_disk(&self, force: bool, cx: &mut Context<Self>) {
         let data_dir = self.service.data_dir();
         let items_path = data_dir.join("private-inbox").join("items.json");
-        let live_stamp = file_stamp(&items_path);
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let needs_load = {
+        if let Err(err) = reject_symlink_path(&items_path) {
+            ui_ent.update(cx, |s, _| {
+                s.inbox_items.clear();
+                s.inbox_file_stamp = None;
+                s.inbox_disk_loaded = true;
+                s.inbox_selected_id = None;
+                s.inbox_corrupt_notice =
+                    Some(format!("Private Inbox path refused for safety: {err}"));
+            });
+            return;
+        }
+        let live_stamp = file_stamp(&items_path);
+        let (needs_load, already_corrupt_same_stamp) = {
             let ui = ui_ent.read(cx);
-            force || !ui.inbox_disk_loaded || ui.inbox_file_stamp != live_stamp
+            let same_stamp = ui.inbox_file_stamp == live_stamp;
+            (
+                force || !ui.inbox_disk_loaded || !same_stamp,
+                ui.inbox_corrupt_notice.is_some() && same_stamp && live_stamp.is_some(),
+            )
         };
         if !needs_load {
+            return;
+        }
+        // Avoid duplicating `.corrupt-*` quarantine copies when Refresh is clicked on an
+        // unchanged corrupt file: probe JSON read-only first.
+        if already_corrupt_same_stamp
+            && std::fs::read(&items_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Vec<PrivateInboxItem>>(&b).ok())
+                .is_none()
+        {
             return;
         }
         let store = PrivateInboxStore::open(&data_dir);
         let corrupt = store.is_corrupted().then(|| {
             let reason = store.corrupt_reason().unwrap_or("unreadable items.json");
-            let q = store
-                .quarantined_path()
-                .map(|p| format!(" (preserved at {})", p.display()))
-                .unwrap_or_default();
-            format!("Private Inbox could not be read: {reason}{q}")
+            if reason.contains("quarantined") {
+                format!("Private Inbox could not be read: {reason}")
+            } else {
+                let q = store
+                    .quarantined_path()
+                    .map(|p| format!(" (preserved at {})", p.display()))
+                    .unwrap_or_default();
+                format!("Private Inbox could not be read: {reason}{q}")
+            }
         });
         let rows: Vec<LocalInboxEntry> = store
             .list()
@@ -176,6 +205,14 @@ impl WorkspaceWindow {
             return;
         };
         let data_dir = self.service.data_dir();
+        let items_path = data_dir.join("private-inbox").join("items.json");
+        if let Err(err) = reject_symlink_path(&items_path) {
+            self.sync_private_inbox_from_disk(true, cx);
+            return self.set_local_status_notice(
+                format!("Private Inbox path refused for safety: {err}"),
+                cx,
+            );
+        }
         let mut store = PrivateInboxStore::open(&data_dir);
         match op(&mut store, uid) {
             Ok(msg) => {
@@ -183,7 +220,7 @@ impl WorkspaceWindow {
                 self.set_local_status_notice(msg, cx);
             }
             Err(err) => {
-                self.sync_private_inbox_from_disk(true, cx);
+                self.sync_private_inbox_from_disk(false, cx);
                 self.set_local_status_notice(err, cx);
             }
         }
@@ -298,6 +335,25 @@ impl WorkspaceWindow {
                                 .map(|i| i.read(cx).value().to_string())
                                 .unwrap_or_default();
                             let data_dir = this.service.data_dir();
+                            let items_path = data_dir.join("private-inbox").join("items.json");
+                            if let Err(err) = reject_symlink_path(&items_path) {
+                                this.sync_private_inbox_from_disk(true, cx);
+                                return this.set_local_status_notice(
+                                    format!("Private Inbox path refused for safety: {err}"),
+                                    cx,
+                                );
+                            }
+                            let already_corrupt = local_ui_entity(&this.window_id, cx)
+                                .read(cx)
+                                .inbox_corrupt_notice
+                                .is_some();
+                            if already_corrupt {
+                                return this.set_local_status_notice(
+                                    "Private Inbox file needs recovery before saving new notes."
+                                        .into(),
+                                    cx,
+                                );
+                            }
                             let mut store = PrivateInboxStore::open(&data_dir);
                             match store.add_item(None, body, PrivateInboxSource::Note, None) {
                                 Ok(added) => {
@@ -311,6 +367,7 @@ impl WorkspaceWindow {
                                     );
                                 }
                                 Err(err) => {
+                                    this.sync_private_inbox_from_disk(false, cx);
                                     this.set_local_status_notice(err.to_string(), cx);
                                 }
                             }
@@ -1232,6 +1289,19 @@ impl WorkspaceWindow {
     ) {
         let dir_override =
             (!path_override.trim().is_empty()).then(|| PathBuf::from(path_override.trim()));
+        if let Some(ref explicit) = dir_override
+            && !explicit.exists()
+        {
+            let msg = format!(
+                "Selected legacy path does not exist: {}",
+                explicit.display()
+            );
+            return self.update_local_ui(cx, |s| {
+                s.legacy_import_report = None;
+                s.legacy_import_error = Some(msg.clone());
+                s.status_notice = Some(msg);
+            });
+        }
         let source = LegacyChatSource::detect_for_dir(dir_override, kind_override, false);
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {

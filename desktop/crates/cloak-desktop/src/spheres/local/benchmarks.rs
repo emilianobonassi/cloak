@@ -10,8 +10,9 @@ use crate::spheres::local::registry::{
 };
 use crate::spheres::local::state::local_ui_entity;
 use crate::workspace::WorkspaceWindow;
+use cloak_core::storage::file_stamp;
 use cloak_desktop_service::domains::benchmarks::{
-    BenchSuiteKind, BenchmarkRunEvent, BenchmarkRunRequest, StoredBenchReceipt,
+    BenchStore, BenchSuiteKind, BenchmarkRunEvent, BenchmarkRunRequest, StoredBenchReceipt,
     is_strict_loopback_bench_url, verify_envelope,
 };
 use cloak_ui_kit::{
@@ -61,11 +62,56 @@ fn stored_receipt_to_row(r: &StoredBenchReceipt) -> BenchmarkReceiptRow {
 }
 
 impl WorkspaceWindow {
-    fn sync_benchmark_receipts_from_store(&self, cx: &mut Context<Self>) {
-        let loaded = self.service.benchmark_list_receipts().unwrap_or_default();
+    /// Attaches the shared per-window `self.session` policy observer if not yet registered, so
+    /// downgrading to `Local only` / `Anonymous cloud` / `Offline Session` from ANY sphere
+    /// immediately tears down in-flight benchmark submissions and confirmation previews.
+    fn ensure_benchmark_policy_observer(&self, cx: &mut Context<Self>) {
         let ent = local_ui_entity(&self.window_id, cx);
+        if ent.read(cx)._session_policy_sub.is_some() {
+            return;
+        }
+        let sub = cx.observe(&self.session, |this, session, cx| {
+            let live = session.read(cx).clone();
+            let ui_ent = local_ui_entity(&this.window_id, cx);
+            let aborted = ui_ent.update(cx, |s, cx| {
+                let aborted = s.enforce_policy_teardown(
+                    live.policy_epoch,
+                    live.security_profile,
+                    live.offline_session_enforced,
+                );
+                cx.notify();
+                aborted
+            });
+            if let Some((spec, models_dir)) = aborted {
+                this.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
+            }
+            cx.notify();
+        });
+        ent.update(cx, |s, _| {
+            if s._session_policy_sub.is_none() {
+                s._session_policy_sub = Some(sub);
+            }
+        });
+    }
+
+    fn sync_benchmark_receipts_from_store(&self, force: bool, cx: &mut Context<Self>) {
+        let store = BenchStore::new(&self.service.data_dir());
+        let live_stamp = (
+            file_stamp(&store.receipts_dir()),
+            file_stamp(&store.submissions_index_path()),
+        );
+        let ent = local_ui_entity(&self.window_id, cx);
+        let needs_load = {
+            let ui = ent.read(cx);
+            force || !ui.bench_receipts_loaded || ui.bench_store_stamp != Some(live_stamp)
+        };
+        if !needs_load {
+            return;
+        }
+        let loaded = self.service.benchmark_list_receipts().unwrap_or_default();
         ent.update(cx, |s, _| {
             s.bench_receipts = loaded;
+            s.bench_store_stamp = Some(live_stamp);
             s.bench_receipts_loaded = true;
         });
     }
@@ -132,6 +178,7 @@ impl WorkspaceWindow {
 
         let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
+            let mut finished = false;
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     BenchmarkRunEvent::Progress(prog) => {
@@ -147,15 +194,22 @@ impl WorkspaceWindow {
                             .unwrap_or(false);
                         let _ = weak_self.update(cx, |_, cx| cx.notify());
                         if !keep {
+                            finished = true;
                             break;
                         }
                     }
                     BenchmarkRunEvent::Completed(stored) => {
+                        finished = true;
                         let headline = stored.verification.payload.metrics.headline_value.clone();
                         let model = stored.verification.payload.model.display_name.clone();
                         let sha: String = stored.envelope.payload_sha256.chars().take(12).collect();
                         let _ = weak_self.update(cx, |this, cx| {
                             let fresh = this.service.benchmark_list_receipts().unwrap_or_default();
+                            let store = BenchStore::new(&this.service.data_dir());
+                            let stamp = (
+                                file_stamp(&store.receipts_dir()),
+                                file_stamp(&store.submissions_index_path()),
+                            );
                             let ent = local_ui_entity(&this.window_id, cx);
                             ent.update(cx, |s, cx| {
                                 if s.benchmark_gen != next_gen {
@@ -167,6 +221,7 @@ impl WorkspaceWindow {
                                 s.bench_running = false;
                                 s.bench_progress = None;
                                 s.bench_receipts = fresh;
+                                s.bench_store_stamp = Some(stamp);
                                 s.bench_receipts_loaded = true;
                                 s.status_notice = Some(format!(
                                     "Saved Ed25519-signed receipt for {model}: {headline} \
@@ -179,6 +234,7 @@ impl WorkspaceWindow {
                         break;
                     }
                     BenchmarkRunEvent::Cancelled => {
+                        finished = true;
                         let _ = weak_ent.update(cx, |s, cx| {
                             if s.benchmark_gen != next_gen {
                                 return;
@@ -195,6 +251,7 @@ impl WorkspaceWindow {
                         break;
                     }
                     BenchmarkRunEvent::Failed(msg) => {
+                        finished = true;
                         let _ = weak_ent.update(cx, |s, cx| {
                             if s.benchmark_gen != next_gen {
                                 return;
@@ -211,6 +268,21 @@ impl WorkspaceWindow {
                         break;
                     }
                 }
+            }
+            if !finished {
+                let _ = weak_ent.update(cx, |s, cx| {
+                    if s.benchmark_gen != next_gen {
+                        return;
+                    }
+                    if let Some(mut h) = s.active_benchmark.take() {
+                        h.mark_finished();
+                    }
+                    s.bench_running = false;
+                    s.bench_progress = None;
+                    s.status_notice = Some("Benchmark stopped unexpectedly.".into());
+                    cx.notify();
+                });
+                let _ = weak_self.update(cx, |_, cx| cx.notify());
             }
         })
         .detach();
@@ -232,7 +304,11 @@ impl WorkspaceWindow {
     }
 
     fn confirm_submit_benchmark_receipt(&mut self, payload_sha256: String, cx: &mut Context<Self>) {
+        self.ensure_benchmark_policy_observer(cx);
         if !self.require_local_downloads_allowed(cx) {
+            self.update_local_ui(cx, |s| {
+                s.bench_pending_submit_preview = None;
+            });
             return;
         }
         let ent = local_ui_entity(&self.window_id, cx);
@@ -250,7 +326,11 @@ impl WorkspaceWindow {
             {
                 Ok(pair) => pair,
                 Err(err) => {
-                    return self.set_local_status_notice(err.to_string(), cx);
+                    self.update_local_ui(cx, |s| {
+                        s.bench_pending_submit_preview = None;
+                        s.status_notice = Some(err.to_string());
+                    });
+                    return;
                 }
             };
         ent.update(cx, |s, cx| {
@@ -299,12 +379,11 @@ impl WorkspaceWindow {
 
     /// Pillar 1, Page 2: `Local -> Benchmarks`.
     pub(crate) fn render_local_benchmarks_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_benchmark_policy_observer(cx);
         let sess = self.session.read(cx).clone();
         let door_port = self.host_readonly.read(cx).host.door_port;
+        self.sync_benchmark_receipts_from_store(false, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        if !ui_ent.read(cx).bench_receipts_loaded {
-            self.sync_benchmark_receipts_from_store(cx);
-        }
         let ui = ui_ent.read(cx);
         let (break_mode, narrow_320, suite, running, bench_scroll) = (
             ui.break_ui_mode,
@@ -338,7 +417,7 @@ impl WorkspaceWindow {
                 "Refresh",
                 Btn::Ghost,
                 cx.listener(|this, _, _, cx| {
-                    this.sync_benchmark_receipts_from_store(cx);
+                    this.sync_benchmark_receipts_from_store(true, cx);
                     cx.notify();
                 }),
             ))
@@ -606,20 +685,23 @@ impl WorkspaceWindow {
                                 Btn::Ghost,
                                 !is_live,
                                 cx.listener(move |this, _, _, cx| {
-                                    let short: String = rid_export.chars().take(12).collect();
+                                    let short: String = rid_export
+                                        .chars()
+                                        .filter(char::is_ascii_hexdigit)
+                                        .take(12)
+                                        .collect();
+                                    let stem = if short.is_empty() { "receipt" } else { &short };
                                     let dest = this
                                         .service
                                         .data_dir()
                                         .join("benchmarks")
                                         .join("exports")
-                                        .join(format!("bench-{short}.json"));
+                                        .join(format!("bench-{stem}.json"));
                                     match this
                                         .service
                                         .benchmark_export_receipt_to_file(&rid_export, &dest)
                                         .and_then(|path| {
-                                            let json = this
-                                                .service
-                                                .benchmark_export_receipt_json(&rid_export)?;
+                                            let json = std::fs::read_to_string(&path)?;
                                             Ok((path, json))
                                         }) {
                                         Ok((path, json)) => {

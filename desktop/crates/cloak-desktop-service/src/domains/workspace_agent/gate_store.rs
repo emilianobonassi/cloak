@@ -203,6 +203,7 @@ impl HostGateStore {
             return Ok(ImportedSessionOutcome::AlreadyPresent);
         }
 
+        let prev_bucket = self.sessions.get(session_id).cloned();
         self.ensure_session(session_id, GateSessionRetention::SavedEncrypted)?;
         let now = Utc::now().to_rfc3339();
         if let Some(bucket) = self.sessions.get_mut(session_id) {
@@ -241,7 +242,14 @@ impl HostGateStore {
                 .map(|r| r.payload_json.len().saturating_add(128))
                 .sum();
         }
-        self.flush_encrypted_session(session_id)?;
+        if let Err(err) = self.flush_encrypted_session(session_id) {
+            if let Some(prev) = prev_bucket {
+                self.sessions.insert(session_id.to_owned(), prev);
+            } else {
+                self.sessions.remove(session_id);
+            }
+            return Err(err);
+        }
         Ok(ImportedSessionOutcome::Inserted)
     }
 

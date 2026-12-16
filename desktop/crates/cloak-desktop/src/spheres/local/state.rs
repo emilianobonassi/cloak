@@ -29,6 +29,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+pub(crate) type FileStamp = (SystemTime, u64);
+pub(crate) type BenchStoreStamp = (Option<FileStamp>, Option<FileStamp>);
+
 /// Sub-workbench tabs inside `Local -> Models`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum StudioToolTab {
@@ -134,6 +137,7 @@ pub(crate) struct LocalUiState {
     pub bench_suite: &'static str,
     pub bench_running: bool,
     pub bench_receipts_loaded: bool,
+    pub bench_store_stamp: Option<BenchStoreStamp>,
     pub bench_receipts: Vec<StoredBenchReceipt>,
     pub active_benchmark: Option<ActiveBenchmarkHandle>,
     pub bench_progress: Option<BenchProgress>,
@@ -262,6 +266,7 @@ impl Default for LocalUiState {
             bench_suite: "speed-mem-v1",
             bench_running: false,
             bench_receipts_loaded: false,
+            bench_store_stamp: None,
             bench_receipts: Vec::new(),
             active_benchmark: None,
             bench_progress: None,
