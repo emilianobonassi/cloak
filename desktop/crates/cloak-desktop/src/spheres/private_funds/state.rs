@@ -2,15 +2,22 @@
 //! eviction from first mount), monotonic generation tokens, edge-triggered unconditional teardown,
 //! and durable accounting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::Duration;
 
 use cloak_core::seal_exec::{verify_backup_file, verify_pinned_binary};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::sidecar_integrity::{
     locate_bundled_manifest, locate_installed_sidecar, verify_sidecar_against_manifest,
     verify_sidecar_before_spawn,
+};
+use cloak_desktop_service::domains::wallet_review::custody_bridge::{
+    AllRailsRuntimeStatus, EnsResolutionResult, LiveClearSignDispatchOutcome, LiveHardwareDevice,
+    OWNED_CLIPBOARD_MARKER, RailRuntimeStatus, VaultBackupResult, random_clipboard_salt,
+    salted_clipboard_digest,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, MONERIUM_DEFAULT_DAILY_CAP_CENTS, MoneriumDailyCapLedger,
@@ -37,6 +44,7 @@ pub enum ActivePrivateModal {
     HardwareSigner,
     AllowanceManager,
     PrivacyAudit,
+    SeedRecovery,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -134,6 +142,94 @@ pub enum StagedConfirmEffect {
         cents: u64,
         is_prod: bool,
     },
+    AllowanceRevoke {
+        allowance_id: String,
+        prior_state: AllowanceBadgeState,
+    },
+}
+
+pub fn wipe_secret_string(secret: &mut String) {
+    // SAFETY: writing zero bytes produces valid UTF-8 before clearing the length to zero.
+    let bytes = unsafe { secret.as_bytes_mut() };
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` points to an initialized mutable byte inside `secret`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+    secret.clear();
+}
+
+pub fn wipe_opt_secret(opt: &mut Option<String>) {
+    if let Some(mut s) = opt.take() {
+        wipe_secret_string(&mut s);
+    }
+}
+
+/// Copies a sensitive secret to the OS clipboard and stores ONLY an opaque non-secret marker in
+/// `DesktopService` (never persisting plaintext to SQLite). Scrubs the OS clipboard after 30s
+/// (or on explicit teardown/lock/close) only if the clipboard still matches the salted digest.
+pub fn copy_owned_secret_to_clipboard(
+    cx: &mut Context<WorkspaceWindow>,
+    window_id: &str,
+    service: &cloak_desktop_service::DesktopService,
+    secret: &str,
+) {
+    let salt = random_clipboard_salt();
+    let digest = salted_clipboard_digest(&salt, secret);
+    let clip_seq = with_window_state(cx, window_id, |s| {
+        s.owned_clipboard_seq = s.owned_clipboard_seq.saturating_add(1);
+        s.owned_clipboard_digest = Some((salt, digest));
+        s.pending_clipboard_scrub = false;
+        s.owned_clipboard_seq
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string(secret.to_owned()));
+    let _ = service.set_owned_clipboard_secret(Some(OWNED_CLIPBOARD_MARKER.to_owned()));
+    let wid = window_id.to_owned();
+    let svc = service.clone();
+    cx.spawn(async move |weak, cx| {
+        cx.background_executor()
+            .timer(Duration::from_secs(30))
+            .await;
+        let _ = weak.update(cx, |_, cx| {
+            scrub_owned_clipboard_if_matching(cx, &wid, Some(clip_seq), &svc);
+        });
+    })
+    .detach();
+}
+
+/// Clears the OS clipboard iff its current text matches the stored salted digest for this window,
+/// then zeros the digest and clears the opaque marker on `DesktopService`.
+pub fn scrub_owned_clipboard_if_matching(
+    cx: &mut App,
+    window_id: &str,
+    expected_seq: Option<u64>,
+    service: &cloak_desktop_service::DesktopService,
+) {
+    let target = with_window_state(cx, window_id, |s| {
+        if let Some(exp) = expected_seq
+            && s.owned_clipboard_seq != exp
+        {
+            return None;
+        }
+        s.pending_clipboard_scrub = false;
+        s.owned_clipboard_digest.take()
+    });
+    let Some((mut salt, mut digest)) = target else {
+        return;
+    };
+    if let Some(mut cur) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let matches = salted_clipboard_digest(&salt, &cur) == digest;
+        wipe_secret_string(&mut cur);
+        if matches {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        }
+    }
+    for b in salt.iter_mut().chain(digest.iter_mut()) {
+        // SAFETY: `b` points to an initialized byte inside a local stack array.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+    let _ = service.set_owned_clipboard_secret(None);
 }
 
 pub fn parse_positive_decimal_units(raw: &str, decimals: u8) -> Result<U256, String> {
@@ -257,6 +353,9 @@ pub struct SharedInputs {
     pub recipient: Entity<InputState>,
     pub memo: Entity<InputState>,
     pub safe_addr: Entity<InputState>,
+    pub seed_import: Entity<InputState>,
+    pub vault_passphrase: Entity<InputState>,
+    pub vault_path: Entity<InputState>,
     pub surface_focus: FocusHandle,
 }
 
@@ -269,6 +368,7 @@ pub struct PrivateFundsUiState {
     pub active_modal: ActivePrivateModal,
     pub break_ui_mode: BreakUiMode,
     pub ui_generation: u64,
+    pub async_op_seq: u64,
     pub last_service_generation: u64,
     pub last_policy_epoch: u64,
     pub last_profile: Option<SecurityProfile>,
@@ -283,6 +383,8 @@ pub struct PrivateFundsUiState {
     pub clear_sign_mutated_banner: Option<String>,
     pub clear_sign_dry_run_confirmed: bool,
     pub clear_sign_revision: u64,
+    pub clear_sign_dispatch_gen: Option<u64>,
+    pub clear_sign_live_receipt: Option<LiveClearSignDispatchOutcome>,
     pub staged_effect: Option<(u64, StagedConfirmEffect)>,
     pub dry_run_records: Vec<LocalDryRunRecord>,
     pub filter_query: String,
@@ -293,6 +395,40 @@ pub struct PrivateFundsUiState {
     pub inputs: Option<SharedInputs>,
     pub rail_list_scroll: UniformListScrollHandle,
     pub modal_allowance_scroll: UniformListScrollHandle,
+    pub hw_scan_gen: Option<u64>,
+    pub hw_scanned_once: bool,
+    pub hw_sidecar_staged: Option<bool>,
+    pub hw_live_devices: Vec<LiveHardwareDevice>,
+    pub hw_selected_device_id: Option<String>,
+    pub hw_scan_status: Option<String>,
+    pub hw_challenge_message: Option<String>,
+    pub hw_derivation_path: Option<String>,
+    pub allowance_scan_gen: Option<u64>,
+    pub allowance_scan_status: Option<String>,
+    pub ens_resolve_gen: Option<u64>,
+    pub ens_last_result: Option<EnsResolutionResult>,
+    pub seed_busy_gen: Option<u64>,
+    pub seed_phrase_revealed: Option<String>,
+    pub zcash_seed_revealed: Option<String>,
+    pub seed_import_draft: String,
+    pub vault_passphrase_draft: String,
+    pub vault_restore_path_draft: String,
+    pub vault_last_backup: Option<VaultBackupResult>,
+    pub seed_status_note: Option<String>,
+    pub railgun_vk_busy_gen: Option<u64>,
+    pub rails_status_gen: Option<u64>,
+    pub rails_status_loaded: bool,
+    pub rails_runtime: AllRailsRuntimeStatus,
+    pub zcash_spendable_zatoshis: u64,
+    pub zcash_unified_address: Option<String>,
+    pub wallet_public_address: Option<String>,
+    pub wallet_private_address: Option<String>,
+    pub wallet_chain_id: Option<u64>,
+    pub seed_evm_chain_id: u64,
+    pub allowance_chain_ids: BTreeMap<String, u64>,
+    pub owned_clipboard_digest: Option<([u8; 16], [u8; 32])>,
+    pub owned_clipboard_seq: u64,
+    pub pending_clipboard_scrub: bool,
     pub ppv2_chain: &'static str,
     pub ppv2_pack_installed: bool,
     pub ppv2_ens_resolved: Option<(String, String)>,
@@ -363,6 +499,7 @@ impl Default for PrivateFundsUiState {
             active_modal: ActivePrivateModal::None,
             break_ui_mode: BreakUiMode::Normal,
             ui_generation: 1,
+            async_op_seq: 1,
             last_service_generation: 0,
             last_policy_epoch: 0,
             last_profile: None,
@@ -377,6 +514,8 @@ impl Default for PrivateFundsUiState {
             clear_sign_mutated_banner: None,
             clear_sign_dry_run_confirmed: false,
             clear_sign_revision: 1,
+            clear_sign_dispatch_gen: None,
+            clear_sign_live_receipt: None,
             staged_effect: None,
             dry_run_records: Vec::new(),
             filter_query: String::new(),
@@ -387,6 +526,40 @@ impl Default for PrivateFundsUiState {
             inputs: None,
             rail_list_scroll: UniformListScrollHandle::new(),
             modal_allowance_scroll: UniformListScrollHandle::new(),
+            hw_scan_gen: None,
+            hw_scanned_once: false,
+            hw_sidecar_staged: None,
+            hw_live_devices: Vec::new(),
+            hw_selected_device_id: None,
+            hw_scan_status: None,
+            hw_challenge_message: None,
+            hw_derivation_path: None,
+            allowance_scan_gen: None,
+            allowance_scan_status: None,
+            ens_resolve_gen: None,
+            ens_last_result: None,
+            seed_busy_gen: None,
+            seed_phrase_revealed: None,
+            zcash_seed_revealed: None,
+            seed_import_draft: String::new(),
+            vault_passphrase_draft: String::new(),
+            vault_restore_path_draft: String::new(),
+            vault_last_backup: None,
+            seed_status_note: None,
+            railgun_vk_busy_gen: None,
+            rails_status_gen: None,
+            rails_status_loaded: false,
+            rails_runtime: AllRailsRuntimeStatus::default(),
+            zcash_spendable_zatoshis: 0,
+            zcash_unified_address: None,
+            wallet_public_address: None,
+            wallet_private_address: None,
+            wallet_chain_id: None,
+            seed_evm_chain_id: 11_155_111,
+            allowance_chain_ids: BTreeMap::new(),
+            owned_clipboard_digest: None,
+            owned_clipboard_seq: 0,
+            pending_clipboard_scrub: false,
             ppv2_chain: "Base",
             ppv2_pack_installed: false,
             ppv2_ens_resolved: None,
@@ -445,6 +618,19 @@ impl Default for PrivateFundsUiState {
     }
 }
 
+impl Drop for PrivateFundsUiState {
+    fn drop(&mut self) {
+        self.clear_revealed_secrets();
+        if let Some((ref mut salt, ref mut digest)) = self.owned_clipboard_digest {
+            for b in salt.iter_mut().chain(digest.iter_mut()) {
+                // SAFETY: `b` points to an initialized byte inside `self`.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            compiler_fence(Ordering::SeqCst);
+        }
+    }
+}
+
 impl PrivateFundsUiState {
     pub fn apply_sub_route(
         &mut self,
@@ -487,6 +673,10 @@ impl PrivateFundsUiState {
             }
             Some("clear-sign" | "clearsign") => {
                 self.active_modal = ActivePrivateModal::ClearSign;
+                None
+            }
+            Some("seed" | "vault" | "recovery" | "backup") => {
+                self.active_modal = ActivePrivateModal::SeedRecovery;
                 None
             }
             _ => None,
@@ -554,6 +744,63 @@ impl PrivateFundsUiState {
     pub fn bump_generation(&mut self) -> u64 {
         self.ui_generation = self.ui_generation.saturating_add(1);
         self.ui_generation
+    }
+
+    pub fn next_async_seq(&mut self) -> u64 {
+        self.async_op_seq = self.async_op_seq.saturating_add(1);
+        self.async_op_seq
+    }
+
+    pub fn wallet_sidecar_ready(&self) -> bool {
+        self.rails_runtime
+            .wallet_sidecar
+            .as_ref()
+            .is_some_and(|s| s.staged && s.verified)
+            || self.hw_sidecar_staged == Some(true)
+    }
+
+    pub fn selected_hardware_device(&self) -> Option<LiveHardwareDevice> {
+        let wanted = self.hw_selected_device_id.as_deref()?;
+        self.hw_live_devices
+            .iter()
+            .find(|d| d.device_id == wanted && d.version_allowed)
+            .cloned()
+    }
+
+    pub fn rail_runtime_status(&self, rail: PrivateFundsRailId) -> Option<&RailRuntimeStatus> {
+        self.rails_runtime.rails.iter().find(|r| r.rail == rail)
+    }
+
+    pub fn apply_rails_runtime_status(&mut self, status: AllRailsRuntimeStatus) {
+        self.zcash_spendable_zatoshis = status.zcash_spendable_zatoshis;
+        self.zcash_synced_height = status.zcash_synced_height;
+        self.zcash_tip_height = status.zcash_tip_height;
+        self.zcash_unified_address = status.zcash_unified_address.clone();
+        if !status.zcash_pending_txids.is_empty() {
+            self.zcash_unknown_outcome_txs = status.zcash_pending_txids.clone();
+        }
+        self.wallet_public_address = status.wallet_opened_address.clone();
+        self.wallet_private_address = status.wallet_private_address.clone();
+        self.wallet_chain_id = status.wallet_chain_id;
+        self.zama_wrapper_valid = status.zama_wrapper_valid && !self.zama_wrapper_revoked;
+        self.zama_interrupted_reconcile_count = status.zama_interrupted_count;
+        self.gnosis_binaries_verified = status.gnosis_binaries_verified;
+        if let Some(ref zc) = status.zcash_sidecar {
+            self.zcash_pack_installed = zc.staged && zc.verified;
+        }
+        if let Some(ref ws) = status.wallet_sidecar {
+            self.hw_sidecar_staged = Some(ws.staged && ws.verified);
+        }
+        self.rails_status_loaded = true;
+        self.rails_runtime = status;
+    }
+
+    pub fn clear_revealed_secrets(&mut self) {
+        wipe_opt_secret(&mut self.railgun_viewing_key_revealed);
+        wipe_opt_secret(&mut self.seed_phrase_revealed);
+        wipe_opt_secret(&mut self.zcash_seed_revealed);
+        wipe_secret_string(&mut self.seed_import_draft);
+        wipe_secret_string(&mut self.vault_passphrase_draft);
     }
 
     pub fn active_monerium_ledger(&self) -> &MoneriumDailyCapLedger {
@@ -764,6 +1011,7 @@ impl PrivateFundsUiState {
 
     pub fn invalidate_clear_sign(&mut self, reason: &str) {
         self.staged_effect = None;
+        self.clear_sign_live_receipt = None;
         if self.clear_sign_plan.is_some() {
             self.clear_sign_acks.clear();
             self.clear_sign_dry_run_confirmed = false;
@@ -808,6 +1056,11 @@ impl PrivateFundsUiState {
         } else if tor_dropped {
             self.bump_generation();
             self.tor_probe_gen = None;
+            self.ens_resolve_gen = None;
+            self.ens_last_result = None;
+            self.allowance_scan_gen = None;
+            self.clear_sign_dispatch_gen = None;
+            self.rails_status_gen = None;
             self.seal_quote_ready = None;
             self.seal_quote_amount_snapshot.clear();
             self.seal_quote_amount_exact.clear();
@@ -823,17 +1076,46 @@ impl PrivateFundsUiState {
             }
             self.set_status("Tor circuit dropped: pending quotes paused.");
         } else if restricted || sess.locked {
-            self.railgun_viewing_key_revealed = None;
+            self.clear_revealed_secrets();
+            if self.owned_clipboard_digest.is_some() {
+                self.pending_clipboard_scrub = true;
+            }
             self.gnosis_connected = false;
             self.monerium_oauth_connected = false;
             self.monerium_prod_opted_in = false;
             self.clear_sign_acks.clear();
             self.clear_sign_plan = None;
             self.clear_sign_mutated_banner = None;
+            self.clear_sign_dispatch_gen = None;
+            self.clear_sign_live_receipt = None;
             self.staged_effect = None;
             self.tor_probe_gen = None;
-            if self.active_modal == ActivePrivateModal::ClearSign {
+            self.hw_scan_gen = None;
+            self.allowance_scan_gen = None;
+            self.ens_resolve_gen = None;
+            self.seed_busy_gen = None;
+            self.railgun_vk_busy_gen = None;
+            self.rails_status_gen = None;
+            if matches!(
+                self.active_modal,
+                ActivePrivateModal::ClearSign | ActivePrivateModal::SeedRecovery
+            ) {
                 self.active_modal = ActivePrivateModal::None;
+            }
+        }
+        if self.active_modal != ActivePrivateModal::SeedRecovery
+            && (self.seed_phrase_revealed.is_some()
+                || self.zcash_seed_revealed.is_some()
+                || !self.seed_import_draft.is_empty()
+                || !self.vault_passphrase_draft.is_empty())
+        {
+            wipe_opt_secret(&mut self.seed_phrase_revealed);
+            wipe_opt_secret(&mut self.zcash_seed_revealed);
+            wipe_secret_string(&mut self.seed_import_draft);
+            wipe_secret_string(&mut self.vault_passphrase_draft);
+            self.pending_input_sync = Some(self.active_rail);
+            if self.owned_clipboard_digest.is_some() {
+                self.pending_clipboard_scrub = true;
             }
         }
         if sess.security_profile != SecurityProfile::PrivateCloud || sess.offline_session_enforced {
@@ -856,11 +1138,23 @@ impl PrivateFundsUiState {
     pub fn force_volatile_teardown(&mut self, notice: Option<&str>, hard_disconnect: bool) {
         self.bump_generation();
         self.tor_probe_gen = None;
-        self.railgun_viewing_key_revealed = None;
+        self.hw_scan_gen = None;
+        self.allowance_scan_gen = None;
+        self.clear_sign_dispatch_gen = None;
+        self.ens_resolve_gen = None;
+        self.seed_busy_gen = None;
+        self.railgun_vk_busy_gen = None;
+        self.rails_status_gen = None;
+        self.clear_revealed_secrets();
+        if self.owned_clipboard_digest.is_some() {
+            self.pending_clipboard_scrub = true;
+        }
         self.railgun_self_link_warning = None;
         self.ppv2_ens_resolved = None;
+        self.ens_last_result = None;
         self.clear_sign_acks.clear();
         self.clear_sign_dry_run_confirmed = false;
+        self.clear_sign_live_receipt = None;
         self.staged_effect = None;
         self.seal_quote_ready = None;
         self.seal_quote_amount_snapshot.clear();
@@ -875,6 +1169,20 @@ impl PrivateFundsUiState {
             self.tacit_vanity_best = None;
             self.clear_sign_plan = None;
             self.clear_sign_mutated_banner = None;
+            self.hw_selected_device_id = None;
+            self.hw_live_devices.clear();
+            self.hw_scan_status = None;
+            self.allowance_scan_status = None;
+            self.seed_status_note = None;
+            self.wallet_public_address = None;
+            self.wallet_private_address = None;
+            self.wallet_chain_id = None;
+            self.allowance_chain_ids.clear();
+            self.rails_status_loaded = false;
+            self.zcash_unified_address = None;
+            self.zcash_spendable_zatoshis = 0;
+            self.zcash_synced_height = 0;
+            self.zcash_tip_height = 0;
             self.amount_draft.clear();
             self.recipient_draft.clear();
             self.memo_draft.clear();
@@ -882,8 +1190,12 @@ impl PrivateFundsUiState {
             self.monerium_iban_draft.clear();
             self.monerium_eur_draft.clear();
             self.aztec_revtag.clear();
+            self.vault_restore_path_draft.clear();
             self.pending_input_sync = Some(self.active_rail);
-            if self.active_modal == ActivePrivateModal::ClearSign {
+            if matches!(
+                self.active_modal,
+                ActivePrivateModal::ClearSign | ActivePrivateModal::SeedRecovery
+            ) {
                 self.active_modal = ActivePrivateModal::None;
             }
         } else if let Some(ref p) = self.clear_sign_plan
@@ -940,6 +1252,30 @@ impl PrivateFundsUiState {
             window,
             cx,
         );
+        let seed_import = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("12-word EVM or 24-word Zcash seed phrase…")
+                .masked(true);
+            if !self.seed_import_draft.is_empty() {
+                st.set_value(self.seed_import_draft.clone(), window, cx);
+            }
+            st
+        });
+        let vault_passphrase = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Backup passphrase (>= 12 chars)…")
+                .masked(true);
+            if !self.vault_passphrase_draft.is_empty() {
+                st.set_value(self.vault_passphrase_draft.clone(), window, cx);
+            }
+            st
+        });
+        let vault_path = mk(
+            "Path to .cloakvault backup file…",
+            &self.vault_restore_path_draft,
+            window,
+            cx,
+        );
 
         let sub = |ent: &Entity<InputState>,
                    wid: &str,
@@ -985,6 +1321,7 @@ impl PrivateFundsUiState {
                     _ => s.recipient_draft = v,
                 }
                 s.railgun_self_link_warning = None;
+                s.ppv2_ens_resolved = None;
                 s.invalidate_clear_sign(
                     "Recipient edited — re-stage clear-sign preview before confirming.",
                 );
@@ -997,11 +1334,24 @@ impl PrivateFundsUiState {
                     s.reset_aztec_handoff();
                 }
             }),
-            sub(&safe_addr, &wid, weak_win, cx, |s, v| {
+            sub(&safe_addr, &wid, weak_win.clone(), cx, |s, v| {
                 s.safe_address_draft = v;
                 s.invalidate_clear_sign(
                     "Safe address edited — re-stage clear-sign preview before confirming.",
                 );
+            }),
+            sub(&seed_import, &wid, weak_win.clone(), cx, |s, mut v| {
+                wipe_secret_string(&mut s.seed_import_draft);
+                s.seed_import_draft = v.chars().take(512).collect();
+                wipe_secret_string(&mut v);
+            }),
+            sub(&vault_passphrase, &wid, weak_win.clone(), cx, |s, mut v| {
+                wipe_secret_string(&mut s.vault_passphrase_draft);
+                s.vault_passphrase_draft = v.chars().take(256).collect();
+                wipe_secret_string(&mut v);
+            }),
+            sub(&vault_path, &wid, weak_win, cx, |s, v| {
+                s.vault_restore_path_draft = v.chars().take(512).collect();
             }),
         ];
         let surface_focus = cx.focus_handle();
@@ -1011,6 +1361,9 @@ impl PrivateFundsUiState {
             recipient,
             memo,
             safe_addr,
+            seed_import,
+            vault_passphrase,
+            vault_path,
             surface_focus,
         });
         subs
@@ -1068,7 +1421,7 @@ pub fn ensure_window_inputs(
     let weak_win = cx.weak_entity();
     let mut snap = with_window_state(cx, window_id, |s| s.clone());
     let subs = snap.create_inputs(window, cx, window_id.to_owned(), weak_win);
-    let created = snap.inputs;
+    let created = snap.inputs.take();
     cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, _| {
         if let Some(st) = reg.0.windows.get_mut(window_id)
             && st.inputs.is_none()
@@ -1103,9 +1456,12 @@ pub fn sync_inputs_for_rail(
             rec,
             s.memo_draft.clone(),
             s.safe_address_draft.clone(),
+            s.seed_import_draft.clone(),
+            s.vault_passphrase_draft.clone(),
+            s.vault_restore_path_draft.clone(),
         ))
     });
-    if let Some((inp, amt, rec, memo, safe_addr)) = payload {
+    if let Some((inp, amt, rec, memo, safe_addr, seed_imp, vault_pass, vault_path)) = payload {
         let sync = |ent: &Entity<InputState>, val: String, w: &mut Window, cx: &mut App| {
             if ent.read(cx).value().as_str() != val {
                 ent.update(cx, |i, cx| i.set_value(val, w, cx));
@@ -1116,5 +1472,8 @@ pub fn sync_inputs_for_rail(
         sync(&inp.recipient, rec, window, cx);
         sync(&inp.memo, memo, window, cx);
         sync(&inp.safe_addr, safe_addr, window, cx);
+        sync(&inp.seed_import, seed_imp, window, cx);
+        sync(&inp.vault_passphrase, vault_pass, window, cx);
+        sync(&inp.vault_path, vault_path, window, cx);
     }
 }
