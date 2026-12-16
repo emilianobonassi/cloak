@@ -13,6 +13,7 @@ default = []
 fixture-pilot = []
 
 [dependencies]
+cap-std.workspace = true
 chacha20poly1305.workspace = true
 chrono.workspace = true
 cloak-agent-client.workspace = true
@@ -21,6 +22,8 @@ cloak-door.workspace = true
 cloak-model-share.workspace = true
 cloak-platform.workspace = true
 cloak-preferences.workspace = true
+cpio.workspace = true
+flate2.workspace = true
 hex.workspace = true
 ort.workspace = true
 rand.workspace = true
@@ -28,18 +31,21 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+similar.workspace = true
 smol.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs"] }
 unicode-normalization.workspace = true
 uuid.workspace = true
 wallet-clear-sign-core.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+cloak-win-sandbox.workspace = true
 windows-sys.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

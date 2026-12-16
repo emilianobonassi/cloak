@@ -1535,6 +1535,7 @@ dependencies = [
 name = "cloak-desktop-service"
 version = "0.1.0"
 dependencies = [
+ "cap-std",
  "chacha20poly1305",
  "chrono",
  "cloak-agent-client",
@@ -1543,14 +1544,19 @@ dependencies = [
  "cloak-model-share",
  "cloak-platform",
  "cloak-preferences",
+ "cloak-win-sandbox",
+ "cpio",
+ "flate2",
  "hex",
  "libc",
  "ort",
  "rand 0.8.8",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "similar",
  "smol",
  "tempfile",
  "thiserror 2.0.21",

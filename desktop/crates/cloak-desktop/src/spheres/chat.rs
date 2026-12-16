@@ -19,15 +19,21 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::voice::{DictationState, PlaybackState, VoicePackState};
+use cloak_desktop_service::domains::workspace_agent::execution_guest::{
+    CheckOutcome, CheckRecipe, CheckReport, format_command_line, is_javascript,
+};
+use cloak_desktop_service::domains::workspace_agent::project_commit::{
+    FileDiskState, FileRecoveryStatus, ReviewState,
+};
 use cloak_desktop_service::{
-    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant,
+    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant, StagedPatch,
     TurnSubmissionOutcome, WorkspaceMessage,
 };
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
     format_usd_micros, middle_truncate, notice_banner, privacy_pill,
 };
-use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::{SelectableText, StyledExt as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -91,6 +97,9 @@ impl RenderOnce for ChatSphereSurface {
         let ui = window.use_keyed_state("cloak-chat-ui-state", cx, |window, cx| {
             ChatUiState::new(window, cx)
         });
+        let find_input = window.use_keyed_state("cloak-chat-guest-find-input", cx, |window, cx| {
+            InputState::new(window, cx).placeholder("Text to find inside selected files...")
+        });
         let ws = self.service.workspace_agent_snapshot();
         let voice_snap = self.service.voice_snapshot();
         let sess = self.session.read(cx).clone();
@@ -98,8 +107,6 @@ impl RenderOnce for ChatSphereSurface {
         let narrow_320 = ui.read(cx).narrow_preview_320;
         let sidebar_open = ui.read(cx).sidebar_open && !narrow_320;
         let details_open = ui.read(cx).details_open && !narrow_320;
-        let picker_open = ui.read(cx).picker_open;
-        let folder_picker_open = ui.read(cx).folder_picker_open;
         let show_prefs_strip = ui.read(cx).show_prefs_strip;
         let toast_text = ui.read(cx).status_toast.as_ref().map(|(_, t)| t.clone());
 
@@ -370,8 +377,7 @@ impl RenderOnce for ChatSphereSurface {
                         &render_data,
                         active_thread,
                         active_grant,
-                        picker_open,
-                        folder_picker_open,
+                        &find_input,
                         &view_ctx,
                         cx,
                     ))
@@ -662,13 +668,14 @@ fn render_center_column(
     data: &ChatRenderData,
     thread: Option<&ConversationThread>,
     grant: Option<&ProjectGrant>,
-    picker_open: bool,
-    folder_picker_open: bool,
+    find_input: &Entity<InputState>,
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
     let ws = view_ctx.ws;
     let ui = view_ctx.ui;
+    let picker_open = ui.read(cx).picker_open;
+    let folder_picker_open = ui.read(cx).folder_picker_open;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
     let active_patch = data
@@ -1018,9 +1025,23 @@ fn render_center_column(
                         area.child(render_virtualized_transcript(data, thread, view_ctx, cx))
                     }
                 })
+                .when_some(
+                    thread.and_then(|t| match t.review_state.as_ref() {
+                        Some(ReviewState::Uncertain(rows)) => Some(rows.as_slice()),
+                        _ => None,
+                    }),
+                    |area, statuses| {
+                        area.child(render_uncertain_recovery_banner(
+                            statuses, service, parent, cx,
+                        ))
+                    },
+                )
                 .when_some(active_patch, |area, patch| {
                     if let Some(t) = thread {
                         area.child(render_review_card(t, patch, grant, view_ctx, cx))
+                            .child(render_guest_check_comparison_card(
+                                t, patch, find_input, service, parent, cx,
+                            ))
                     } else {
                         area
                     }
@@ -1479,6 +1500,20 @@ fn render_virtualized_transcript(
                                 .min_w_0()
                                 .text_sm()
                                 .child(msg.content)
+                                .into_any_element()
+                        } else if !is_user {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(
+                                    SelectableText::new(
+                                        format!("chat-msg-selectable-{mid}"),
+                                        msg.content,
+                                    )
+                                    .document_order(mid),
+                                )
                                 .into_any_element()
                         } else {
                             TextView::markdown(format!("chat-msg-md-{mid}"), msg.content)
@@ -1947,6 +1982,499 @@ fn render_unified_composer(
                                 v.send_chat_draft(window, cx);
                             });
                         })
+                }),
+        )
+}
+
+fn render_uncertain_recovery_banner(
+    statuses: &[FileRecoveryStatus],
+    service: &DesktopService,
+    parent: &Entity<WorkspaceWindow>,
+    cx: &App,
+) -> Stateful<Div> {
+    let svc = service.clone();
+    let par = parent.clone();
+    let svc_dismiss = service.clone();
+    let par_dismiss = parent.clone();
+    v_flex()
+        .id("chat-review-uncertain-banner")
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_1p5()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().danger)
+        .child(notice_banner(
+            NoticeTone::ErrorRed,
+            "Uncertain disk state — verify files before writing",
+            Some(
+                concat!(
+                    "An interrupted save or partial rollback could not verify every file. ",
+                    "Nothing else will be written automatically until you inspect disk contents."
+                )
+                .into(),
+            ),
+            cx,
+        ))
+        .child(
+            v_flex()
+                .id("chat-uncertain-file-list")
+                .w_full()
+                .min_w_0()
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .gap_1()
+                .children(statuses.iter().enumerate().map(|(idx, row)| {
+                    let badge_color = match row.state {
+                        FileDiskState::MatchesRequested => cx.theme().primary,
+                        FileDiskState::Unchanged => cx.theme().muted_foreground,
+                        FileDiskState::NeedsReview => cx.theme().danger_foreground,
+                    };
+                    h_flex()
+                        .id(format!("chat-uncertain-file-{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .rounded_sm()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(middle_truncate(&row.path, 38)),
+                        )
+                        .child(div().text_xs().text_color(badge_color).child(format!(
+                            "{} · {}",
+                            row.state.label(),
+                            row.detail
+                        )))
+                })),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("chat-review-reconcile-uncertain")
+                        .xsmall()
+                        .primary()
+                        .label("Re-check files on disk")
+                        .on_click(move |_, _, cx| {
+                            let _ = svc.workspace_reconcile_uncertain_review();
+                            par.update(cx, |_, cx| cx.notify());
+                        }),
+                )
+                .child(
+                    Button::new("chat-review-dismiss-uncertain")
+                        .xsmall()
+                        .ghost()
+                        .label("Acknowledge & dismiss")
+                        .on_click(move |_, _, cx| {
+                            let _ = svc_dismiss.workspace_dismiss_uncertain_review();
+                            par_dismiss.update(cx, |_, cx| cx.notify());
+                        }),
+                ),
+        )
+}
+
+fn render_guest_check_comparison_card(
+    thread: &ConversationThread,
+    patch: &StagedPatch,
+    find_input: &Entity<InputState>,
+    service: &DesktopService,
+    parent: &Entity<WorkspaceWindow>,
+    cx: &App,
+) -> Stateful<Div> {
+    let active_recipe = thread.check_recipe;
+    let compare_on = thread.check_compare_original;
+    let selected_count = patch.selected_count();
+    let has_js = patch
+        .edits
+        .iter()
+        .any(|e| e.selected && is_javascript(&e.rel_path));
+    let has_notebook = patch.edits.iter().any(|e| {
+        e.selected
+            && std::path::Path::new(&e.rel_path)
+                .file_name()
+                .is_some_and(|n| n == "notebook.py")
+    });
+    let scope_note = thread
+        .check_report
+        .as_ref()
+        .map(|r| r.scope.summary.clone())
+        .or_else(|| {
+            thread
+                .check_plan_preview
+                .as_ref()
+                .map(|p| p.scope.summary.clone())
+        })
+        .unwrap_or_else(|| {
+            let noun = if selected_count == 1 { "file" } else { "files" };
+            format!(
+                concat!(
+                    "Selected files only ({} {} copied into /work). ",
+                    "Unselected project files and external dependencies are excluded."
+                ),
+                selected_count, noun
+            )
+        });
+
+    v_flex()
+        .id("chat-guest-check-comparison-card")
+        .w_full()
+        .min_w_0()
+        .max_h(px(230.))
+        .p_2p5()
+        .gap_1p5()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .child("Isolated Linux Check · Original vs Proposed"),
+                )
+                .child({
+                    let svc = service.clone();
+                    let par = parent.clone();
+                    let mut btn = Button::new("chat-guest-toggle-compare")
+                        .xsmall()
+                        .label(if compare_on {
+                            "Compare Original vs Proposed: On"
+                        } else {
+                            "Proposed only"
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                svc.workspace_set_guest_check_options(active_recipe, !compare_on);
+                            par.update(cx, |_, cx| cx.notify());
+                        });
+                    btn = if compare_on {
+                        btn.primary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn
+                }),
+        )
+        .child(h_flex().w_full().gap_1().flex_wrap().children(
+            CheckRecipe::ALL.iter().copied().map(|recipe| {
+                let svc = service.clone();
+                let par = parent.clone();
+                let incompatible = (recipe.uses_node() && !has_js)
+                    || (recipe == CheckRecipe::Notebook && !has_notebook);
+                let mut btn = Button::new(format!("chat-guest-recipe-{recipe:?}"))
+                    .xsmall()
+                    .disabled(incompatible)
+                    .label(recipe.label())
+                    .on_click(move |_, _, cx| {
+                        let _ = svc.workspace_set_guest_check_options(recipe, compare_on);
+                        par.update(cx, |_, cx| cx.notify());
+                    });
+                if incompatible {
+                    btn = btn.tooltip(if recipe.uses_node() {
+                        "Requires a selected JavaScript file (.js, .mjs, .cjs)."
+                    } else {
+                        "Requires a selected notebook.py file."
+                    });
+                }
+                btn = if active_recipe == recipe {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
+                btn
+            }),
+        ))
+        .when(active_recipe == CheckRecipe::Find, |card| {
+            let svc = service.clone();
+            let par = parent.clone();
+            let inp = find_input.clone();
+            card.child(
+                h_flex()
+                    .id("chat-guest-find-term-row")
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Input::new(find_input)
+                            .id("chat-guest-find-term-input")
+                            .flex_1(),
+                    )
+                    .child(
+                        Button::new("chat-guest-find-term-apply")
+                            .xsmall()
+                            .ghost()
+                            .label("Set term")
+                            .on_click(move |_, _, cx| {
+                                let term = inp.read(cx).value().to_string();
+                                let _ = svc.workspace_set_guest_check_search_term(&term);
+                                par.update(cx, |_, cx| cx.notify());
+                            }),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .id("chat-guest-scope-disclosure")
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("Scope: {scope_note}")),
+        )
+        .child(
+            v_flex()
+                .id("chat-guest-check-comparison-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .overflow_y_scroll()
+                .when_some(
+                    thread
+                        .check_plan_preview
+                        .as_ref()
+                        .filter(|_| thread.check_report.is_none()),
+                    |body, plan| {
+                        body.child(
+                            h_flex()
+                                .id("chat-guest-plan-comparison")
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .flex_wrap()
+                                .when_some(plan.original_command.as_ref(), |row, orig_cmd| {
+                                    row.child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(180.))
+                                            .p_1p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                div().text_xs().font_semibold().child("Original"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(orig_cmd.clone()),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(180.))
+                                        .p_1p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().background)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .child(div().text_xs().font_semibold().child("Proposed"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(plan.proposed_command.clone()),
+                                        ),
+                                ),
+                        )
+                    },
+                )
+                .when_some(thread.check_report.as_ref(), |body, report| {
+                    body.child(render_guest_check_report_excerpts(report, cx))
+                }),
+        )
+}
+
+fn render_guest_check_report_excerpts(report: &CheckReport, cx: &App) -> Stateful<Div> {
+    v_flex()
+        .id("chat-guest-check-report-box")
+        .w_full()
+        .min_w_0()
+        .gap_1p5()
+        .when(report.sources_changed, |el| {
+            el.child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Project files changed after this check snapshot was prepared",
+                Some(
+                    "Disk files drifted while the isolated check ran. Click Review again before applying."
+                        .into(),
+                ),
+                cx,
+            ))
+        })
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(report.label()),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .flex_wrap()
+                .when_some(report.original.as_ref(), |row, (orig_argv, orig_receipt)| {
+                    let body = if orig_receipt.output.trim().is_empty() {
+                        "(no output)".to_owned()
+                    } else if orig_receipt.truncated {
+                        format!("{}\n[Output shortened]", orig_receipt.output)
+                    } else {
+                        orig_receipt.output.clone()
+                    };
+                    row.child(
+                        v_flex()
+                            .id("chat-guest-original-card")
+                            .flex_1()
+                            .min_w(px(200.))
+                            .p_2()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(div().text_xs().font_semibold().child(format!(
+                                "Original · {} · Exit {} · {} ms",
+                                orig_receipt.label(report.recipe),
+                                orig_receipt.exit_code,
+                                orig_receipt.elapsed_ms
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format_command_line(orig_argv)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(SelectableText::new("chat-guest-original-output", body)),
+                            ),
+                    )
+                })
+                .child(match &report.outcome {
+                    CheckOutcome::Complete(prop_receipt) => {
+                        let body = if prop_receipt.output.trim().is_empty() {
+                            "(no output)".to_owned()
+                        } else if prop_receipt.truncated {
+                            format!("{}\n[Output shortened]", prop_receipt.output)
+                        } else {
+                            prop_receipt.output.clone()
+                        };
+                        v_flex()
+                            .id("chat-guest-proposed-card")
+                            .flex_1()
+                            .min_w(px(200.))
+                            .p_2()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(div().text_xs().font_semibold().child(format!(
+                                "Proposed · {} · Exit {} · {} ms",
+                                prop_receipt.label(report.recipe),
+                                prop_receipt.exit_code,
+                                prop_receipt.elapsed_ms
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · snap {} · img {}",
+                                        format_command_line(&report.proposed_argv),
+                                        middle_truncate(&prop_receipt.snapshot_sha256, 12),
+                                        middle_truncate(&prop_receipt.image_sha256, 12)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(SelectableText::new("chat-guest-proposed-output", body)),
+                            )
+                    }
+                    CheckOutcome::Stopped => v_flex()
+                        .id("chat-guest-stopped-card")
+                        .flex_1()
+                        .min_w(px(200.))
+                        .p_2()
+                        .rounded_sm()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().font_semibold().child("Proposed · Stopped"))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(SelectableText::new(
+                                    "chat-guest-stopped-output",
+                                    "Stopped before the isolated Linux check finished.",
+                                )),
+                        ),
+                    CheckOutcome::Unavailable(reason) => v_flex()
+                        .id("chat-guest-unavailable-card")
+                        .flex_1()
+                        .min_w(px(200.))
+                        .p_2()
+                        .rounded_sm()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child("Proposed · Unavailable"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(SelectableText::new(
+                                    "chat-guest-unavailable-output",
+                                    reason.clone(),
+                                )),
+                        ),
                 }),
         )
 }

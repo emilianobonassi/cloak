@@ -227,6 +227,28 @@ if [ -n "$DICTATE_CANDIDATE" ] && [ -f "$DICTATE_CANDIDATE" ]; then
   STAGED_HELPERS+=("cloak-dictate")
 fi
 
+# Optional non-fatal build/stage of macOS Virtualization check host + arm64 Linux guest init.
+STAGED_CHECK_HOST=0
+if [ "$BUNDLE_HELPERS" -eq 1 ] && [ -x "$ROOT/desktop/helpers/macos-check-host/build.sh" ]; then
+  CHECK_HOST_STAGE="$STAGE_ROOT/check-host-out"
+  if "$ROOT/desktop/helpers/macos-check-host/build.sh" "$CHECK_HOST_STAGE"; then
+    if [ -f "$CHECK_HOST_STAGE/cloak-check-host" ]; then
+      install -m 0755 "$CHECK_HOST_STAGE/cloak-check-host" \
+        "$STAGE_APP/Contents/Helpers/cloak-check-host"
+      if [ "$BUILD_PROFILE" = "release" ]; then
+        strip -x "$STAGE_APP/Contents/Helpers/cloak-check-host" 2>/dev/null || true
+      fi
+      STAGED_CHECK_HOST=1
+    fi
+    if [ -f "$CHECK_HOST_STAGE/cloak-check-linux-arm64" ]; then
+      install -m 0644 "$CHECK_HOST_STAGE/cloak-check-linux-arm64" \
+        "$STAGE_APP/Contents/Resources/cloak-check-linux-arm64"
+    fi
+  else
+    echo "warning: optional macos-check-host build failed; continuing without check host." >&2
+  fi
+fi
+
 cp "$ICON_SRC" "$STAGE_APP/Contents/Resources/AppIcon.icns"
 if [ -d "$ROOT/agent-worker/THIRD_PARTY_LICENSES/nanocode" ]; then
   mkdir -p "$STAGE_APP/Contents/Resources/Nanocode-Licenses"
@@ -334,6 +356,10 @@ echo "==> Signing bundle inside-out (identity=${SIGN_IDENTITY}, mode=${SIGN_MODE
 for helper in ${STAGED_HELPERS[@]+"${STAGED_HELPERS[@]}"}; do
   sign_target "$STAGE_APP/Contents/Helpers/$helper"
 done
+if [ "$STAGED_CHECK_HOST" -eq 1 ]; then
+  sign_target --entitlements "$ROOT/desktop/helpers/macos-check-host/CheckHost.entitlements" \
+    "$STAGE_APP/Contents/Helpers/cloak-check-host"
+fi
 
 # Pin SHA-256 digests AFTER helper signing (codesign rewrites Mach-O headers)
 # and BEFORE sealing the outer .app bundle.
