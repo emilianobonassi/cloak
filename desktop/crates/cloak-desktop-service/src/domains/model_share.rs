@@ -650,7 +650,7 @@ impl ModelShareService {
     }
 }
 
-fn compute_imported_model_key(existing: &BTreeMap<String, PathBuf>, canon: &Path) -> String {
+pub fn compute_imported_model_key(existing: &BTreeMap<String, PathBuf>, canon: &Path) -> String {
     if let Some((key, _)) = existing.iter().find(|(_, p)| *p == canon) {
         return key.clone();
     }
@@ -730,74 +730,78 @@ fn pinned_artifact_files_intact(
 /// Single source of truth shared by `DesktopService::model_share_sync_pinned_adopted_models`,
 /// `Local -> Models` / `Local -> Swarm`, and `WorkspaceAgentState` cold relaunch hydration.
 pub fn load_valid_adopted_local_models_readonly(data_dir: &Path) -> Vec<AdoptedLocalModelEntry> {
-    let pins_path = PinnedArtifactStore::default_path(data_dir);
-    let Ok(pins_meta) = fs::symlink_metadata(&pins_path) else {
-        return Vec::new();
-    };
-    if pins_meta.file_type().is_symlink() || !pins_meta.is_file() {
-        return Vec::new();
-    }
-    let views_root = data_dir.join("model-share/runtime-views");
-    let Ok(canon_views_root) = fs::canonicalize(&views_root) else {
-        return Vec::new();
-    };
-    let store = PinnedArtifactStore::open(data_dir);
     let mut assigned: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut entries = Vec::new();
 
-    for art in &store.data.artifacts {
-        if !art.files_verified {
-            continue;
+    let pins_path = PinnedArtifactStore::default_path(data_dir);
+    let views_root = data_dir.join("model-share/runtime-views");
+    if let Ok(pins_meta) = fs::symlink_metadata(&pins_path)
+        && !pins_meta.file_type().is_symlink()
+        && pins_meta.is_file()
+        && let Ok(canon_views_root) = fs::canonicalize(&views_root)
+    {
+        let store = PinnedArtifactStore::open(data_dir);
+        for art in &store.data.artifacts {
+            if !art.files_verified {
+                continue;
+            }
+            let candidate = match &art.provenance {
+                ArtifactProvenance::LocalFile { path } => Some(PathBuf::from(path)),
+                ArtifactProvenance::HuggingFace { .. } => art.local_dir.as_ref().map(PathBuf::from),
+            };
+            let Some(path) = candidate else {
+                continue;
+            };
+            let Ok(raw_meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if raw_meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon.starts_with(&canon_views_root) {
+                continue;
+            }
+            if assigned.values().any(|p| p == &canon) {
+                continue;
+            }
+            let insp = inspect_imported_model(&canon);
+            if !insp.installed || !pinned_artifact_files_intact(&canon, &art.files) {
+                continue;
+            }
+            let model_id = compute_imported_model_key(&assigned, &canon);
+            assigned.insert(model_id.clone(), canon.clone());
+            let (_, display_name) = imported_model_labels(&model_id, &canon);
+            let pinned_bytes: u64 = art.files.iter().filter_map(|f| f.size_bytes).sum();
+            let size_bytes = if pinned_bytes > 0 {
+                pinned_bytes
+            } else {
+                insp.total_bytes
+            };
+            let sha256 = art
+                .files
+                .iter()
+                .find(|f| f.role == "weights" || f.role == "shard")
+                .and_then(|f| f.sha256.clone())
+                .or_else(|| art.files.iter().find_map(|f| f.sha256.clone()));
+            entries.push(AdoptedLocalModelEntry {
+                model_id,
+                display_name,
+                file_path: canon,
+                size_bytes,
+                sha256,
+            });
         }
-        let candidate = match &art.provenance {
-            ArtifactProvenance::LocalFile { path } => Some(PathBuf::from(path)),
-            ArtifactProvenance::HuggingFace { .. } => art.local_dir.as_ref().map(PathBuf::from),
-        };
-        let Some(path) = candidate else {
-            continue;
-        };
-        let Ok(raw_meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if raw_meta.file_type().is_symlink() {
-            continue;
-        }
-        let Ok(canon) = fs::canonicalize(&path) else {
-            continue;
-        };
-        if !canon.starts_with(&canon_views_root) {
-            continue;
-        }
-        if assigned.values().any(|p| p == &canon) {
-            continue;
-        }
-        let insp = inspect_imported_model(&canon);
-        if !insp.installed || !pinned_artifact_files_intact(&canon, &art.files) {
-            continue;
-        }
-        let model_id = compute_imported_model_key(&assigned, &canon);
-        assigned.insert(model_id.clone(), canon.clone());
-        let (_, display_name) = imported_model_labels(&model_id, &canon);
-        let pinned_bytes: u64 = art.files.iter().filter_map(|f| f.size_bytes).sum();
-        let size_bytes = if pinned_bytes > 0 {
-            pinned_bytes
-        } else {
-            insp.total_bytes
-        };
-        let sha256 = art
-            .files
-            .iter()
-            .find(|f| f.role == "weights" || f.role == "shard")
-            .and_then(|f| f.sha256.clone())
-            .or_else(|| art.files.iter().find_map(|f| f.sha256.clone()));
-        entries.push(AdoptedLocalModelEntry {
-            model_id,
-            display_name,
-            file_path: canon,
-            size_bytes,
-            sha256,
-        });
     }
+
+    entries.extend(
+        crate::domains::kv_cache::load_valid_persisted_imported_entries_readonly(
+            data_dir,
+            &mut assigned,
+        ),
+    );
     entries
 }
 

@@ -5,6 +5,7 @@ use crate::spheres::local::catalog::{
     LocalModelEntry, ModelCategoryTab, append_adopted_local_models, build_local_model_catalog,
     detect_host_hardware, inspect_kv_cache_readonly, scan_loopback_servers_sync,
 };
+use crate::spheres::local::content_tools::{read_input_trimmed, ws_cb};
 use crate::spheres::local::model_download::{
     ActiveDownloadView, ActiveModelDownload, ModelDownloadEvent, ModelDownloadOutcome,
     ModelDownloadRequest, ModelDownloadStartError, delete_curated_model_on_disk,
@@ -21,10 +22,14 @@ use crate::spheres::local::state::{
 };
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
-use cloak_core::encrypted_kv_cache::{
-    DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode,
+use cloak_core::local_models_studio::{
+    CompatibilityVerdict, HfInspectConfig, HfMlxInspection, HfRepoInspection, HfSearchResponse,
+    ModelArtifact, inspect_hf_gguf_repo, inspect_hf_mlx_repo, is_apple_silicon_host,
+    normalize_hf_repo_id, search_hf_gguf_repos, search_hf_mlx_repos,
 };
-use cloak_core::models::{CatalogModelSpec, default_models_dir, inspect_model_on_disk};
+use cloak_core::models::{
+    CatalogModelSpec, default_models_dir, detect_system_memory_gib, inspect_model_on_disk,
+};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::default_data_dir;
 use cloak_desktop_service::domains::model_share::{
@@ -32,15 +37,19 @@ use cloak_desktop_service::domains::model_share::{
     DownloadTransportMode, HfCacheExportResult, LiveTransferStatus, OllamaExportResult,
     OpenFaceBrowseQuery, OpenFaceBrowseRow, OpenFaceSelection, PirateFaceHomeResponse,
     ShareRuntimeSnapshot, SwarmOpenFaceStartInput, SwarmPirateFaceStartInput, SwarmSeedStartInput,
-    WeightDedupeReport, WorkerSandboxPosture, is_active_transfer_phase,
+    WeightDedupeReport, WorkerSandboxPosture, available_volume_bytes, is_active_transfer_phase,
     sandbox_posture_short_label,
+};
+use cloak_desktop_service::{
+    KvCacheMode, KvCacheRuntimeSnapshot, LocalInferencePolicy, LocalSpeculativeStrategy,
+    PersistedImportedModel,
 };
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_group, action_row, banner, btn,
     btn_pair, card_box, choice_btn, col, end_truncate, format_bytes, format_thousands,
-    grouped_rows, human_plural, kv_sub, labeled_checkbox, metrics_rows, middle_truncate,
+    grouped_rows, human_plural, input_bar, kv_sub, labeled_checkbox, metrics_rows, middle_truncate,
     page_header, pick, progress_bar, quiet_value, row_sub, row_wrap, section_card,
-    section_heading_sm, section_sub, wrap_bar,
+    section_heading_sm, section_sub, selectable_mono, v_btn, v_ghost, wrap_bar,
 };
 use gpui_kit::component::{ActiveTheme as _, button::Button, h_flex, input::Input, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -470,9 +479,15 @@ impl WorkspaceWindow {
         online_ok: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let sess = self.session.read(cx).clone();
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let (kv_sealed, kv_entries, kv_bytes) =
-            (ui.kv_cache_sealed, ui.kv_cache_entries, ui.kv_cache_bytes);
+        let (kv_sealed, kv_entries, kv_bytes, kv_snap, kv_busy) = (
+            ui.kv_cache_sealed,
+            ui.kv_cache_entries,
+            ui.kv_cache_bytes,
+            ui.kv_cache_snapshot.clone(),
+            ui.kv_cache_busy,
+        );
         let (staged_decision, thinking_budget, rep_guard, spec_mode, lora_unfiltered) = (
             ui.staged_decision_enabled,
             ui.thinking_budget_tokens,
@@ -480,166 +495,264 @@ impl WorkspaceWindow {
             ui.speculative_mode,
             ui.lora_unfiltered_enabled,
         );
+        let nemotron_installed = ui
+            .observed_model_statuses
+            .values()
+            .any(|st| st.installed && st.spec.id.to_ascii_lowercase().contains("nemotron"));
         let (scanning_servers, discovered_servers, last_scan) = (
             ui.scanning_servers,
             ui.discovered_servers.clone(),
             ui.last_server_scan.clone(),
         );
+
+        if active_studio == StudioToolTab::StudioInspector {
+            return self.render_studio_inspector_panel(online_ok, &sess, cx);
+        }
+
         let (gid, rows): (&'static str, Vec<AnyElement>) = match active_studio {
-            StudioToolTab::StudioInspector => (
-                "studio-inspector-group",
-                vec![
-                    action_row(
-                        "GGUF & Hugging Face Inspector",
-                        "Bounded HTTP Range inspection when Cloud is allowed; local GGUF / MLX import works offline.",
-                        ("studio-import-local-gguf", "Inspect Local GGUF", Btn::Ghost, false),
-                        cx.listener(|this, _, _, cx| {
-                            this.set_local_status_notice(
-                                "Local GGUF inspector ready: checks magic, quantization, context, and RAM fit offline.".into(),
-                                cx,
-                            );
-                        }),
-                        cx,
-                    ),
-                    kv_sub(
-                        "Pinned Version & SHA-256 Policy",
-                        "Every built-in weight and draft head verifies pinned SHA-256 digests before loading.",
-                        pick(online_ok, "HF Range allowed", "Offline import only"),
-                        cx,
-                    ),
-                ],
-            ),
+            StudioToolTab::StudioInspector => unreachable!(),
             StudioToolTab::LoraSpeculative => (
                 "studio-lora-spec-group",
                 vec![
-                    self.local_check_row(
-                        "Unfiltered LoRA Adapter",
-                        "Optional pinned LoRA splice at next model load (base weights untouched on disk).",
-                        ("studio-lora-unfiltered-toggle", "Enable", lora_unfiltered, false),
-                        |s, v| {
-                            s.lora_unfiltered_enabled = v;
-                            s.status_notice = Some(
-                                pick(v, "Unfiltered LoRA enabled for next start.", "Unfiltered LoRA disabled.")
-                                    .into(),
-                            );
-                        },
+                    row_sub(
+                        "Unfiltered LoRA Adapter (Backend-Dependent · Next Load)",
+                        format!(
+                            "Status: {} · Saved on DesktopService local inference policy. Requires \
+                             an installed pinned LoRA adapter and engine restart to apply (no live \
+                             weight splice).",
+                            pick(lora_unfiltered, "Enabled for next load", "Disabled")
+                        ),
+                        act_btn(
+                            "studio-lora-unfiltered-toggle",
+                            pick(lora_unfiltered, "Disable LoRA Pref", "Enable LoRA Pref"),
+                            if lora_unfiltered {
+                                Btn::Primary
+                            } else {
+                                Btn::Ghost
+                            },
+                            cx.listener(move |this, _, _, cx| {
+                                let next = !lora_unfiltered;
+                                this.update_inference_policy_async(
+                                    move |p| p.lora_unfiltered_enabled = next,
+                                    pick(
+                                        next,
+                                        "Saved Unfiltered LoRA preference (backend-dependent; applies on next model load).",
+                                        "Disabled Unfiltered LoRA preference in local inference policy.",
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        ),
                         cx,
                     ),
-                    self.local_choice_row(
-                        "Speculative Decoding & Draft Pairing",
-                        format!("Active strategy: {spec_mode} · Tokenizer-exact pairing with A/B tok/s gate."),
-                        (
-                            "spec-mode",
-                            &[("DFlash 2 / MTP", "DFlash 2 / MTP"), ("External Draft", "External Draft"), ("Off", "Off")],
-                            spec_mode,
+                    row_sub(
+                        "Speculative Decoding & Draft Pairing (Backend-Dependent)",
+                        format!(
+                            "Stored preference: {spec_mode} · Saved to local-inference-policy.json. \
+                             Only activates when a tokenizer-matched draft head is loaded at next server start."
                         ),
-                        |s, lbl| s.speculative_mode = lbl,
+                        wrap_bar().gap_1().children(
+                            [
+                                ("DFlash 2 / MTP", LocalSpeculativeStrategy::DflashMtp),
+                                ("External Draft", LocalSpeculativeStrategy::ExternalDraft),
+                                ("Off", LocalSpeculativeStrategy::Off),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, (lbl, strat))| {
+                                choice_btn(
+                                    format!("spec-mode-{ix}"),
+                                    lbl,
+                                    spec_mode == lbl,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.update_inference_policy_async(
+                                            move |p| p.speculative_mode = strat,
+                                            format!(
+                                                "Saved speculative decoding preference '{lbl}' \
+                                                 (backend-dependent; applies at next server start with a compatible draft head)."
+                                            ),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            }),
+                        ),
                         cx,
                     ),
                 ],
             ),
-            StudioToolTab::KvCache => (
-                "studio-kv-cache-group",
-                vec![row_sub(
+            StudioToolTab::KvCache => {
+                let req_sealed = kv_snap
+                    .as_ref()
+                    .map_or(kv_sealed, |s| s.requested_sealed_persist);
+                let active_mode = kv_snap
+                    .as_ref()
+                    .map_or(KvCacheMode::Ephemeral, |s| s.active_mode);
+                let live_entries = kv_snap.as_ref().map_or(kv_entries, |s| s.entry_count);
+                let live_bytes = kv_snap.as_ref().map_or(kv_bytes, |s| s.used_bytes);
+                let key_gen = kv_snap
+                    .as_ref()
+                    .map_or(1, |s| s.session_key_generation);
+                let shredding = kv_busy || kv_snap.as_ref().is_some_and(|s| s.shred_in_flight);
+                let last_err = kv_snap.as_ref().and_then(|s| s.last_error.clone());
+                let mode_detail = if req_sealed && active_mode == KvCacheMode::Ephemeral {
+                    "Requested: Sealed · Active: Ephemeral (activates sealed key on toggle/write)"
+                        .to_owned()
+                } else {
+                    format!(
+                        "Active: {} · Requested: {}",
+                        active_mode.label(),
+                        pick(req_sealed, "Sealed", "Ephemeral")
+                    )
+                };
+                let mut kv_rows = vec![row_sub(
                     "Encrypted KV Prefix Cache (XChaCha20-Poly1305)",
                     format!(
-                        "Mode: {} · {} cached ({} / 2.0 GB LRU cap) · HMAC-SHA256 filenames.",
-                        pick(kv_sealed, "Sealed (persists across restarts)", "Ephemeral session key"),
-                        human_plural(kv_entries, "prefix", "prefixes"),
-                        format_bytes(kv_bytes)
+                        "{mode_detail} · Key gen {key_gen} · {} cached ({} / 2.0 GB LRU cap) · \
+                         HMAC-SHA256 filenames.",
+                        human_plural(live_entries, "prefix", "prefixes"),
+                        format_bytes(live_bytes)
                     ),
                     btn_pair(
-                        act_btn(
+                        btn(
                             "kv-cache-toggle-persist",
-                            pick(kv_sealed, "Switch to Ephemeral", "Persist (Sealed)"),
+                            pick(
+                                shredding,
+                                "Working…",
+                                pick(req_sealed, "Switch to Ephemeral", "Persist (Sealed)"),
+                            ),
                             Btn::Ghost,
-                            cx.listener(|this, _, _, cx| {
-                                this.update_local_ui(cx, |s| {
-                                    s.kv_cache_sealed = !s.kv_cache_sealed;
-                                    s.status_notice = Some(
-                                        pick(
-                                            s.kv_cache_sealed,
-                                            "KV cache set to Sealed mode (owner-only encrypted at rest).",
-                                            "KV cache set to Ephemeral session key (wiped on exit).",
-                                        )
-                                        .into(),
-                                    );
-                                });
+                            shredding,
+                            cx.listener(move |this, _, _, cx| {
+                                this.trigger_kv_cache_mode_toggle(!req_sealed, cx);
                             }),
                         ),
                         btn(
                             "kv-cache-shred-all",
-                            "Shred KV Cache",
+                            pick(shredding, "Shredding…", "Shred KV Cache"),
                             Btn::Danger,
-                            kv_entries == 0 && kv_bytes == 0,
+                            shredding
+                                || (live_entries == 0
+                                    && live_bytes == 0
+                                    && active_mode == KvCacheMode::Ephemeral
+                                    && !req_sealed),
                             cx.listener(|this, _, _, cx| {
-                                let disk_removed = this
-                                    .service
-                                    .db_path()
-                                    .parent()
-                                    .map(EncryptedKvCache::default_dir)
-                                    .filter(|d| d.is_dir())
-                                    .and_then(|d| {
-                                        EncryptedKvCache::open(
-                                            d,
-                                            DEFAULT_KV_CACHE_MAX_BYTES,
-                                            KvCacheKeyMode::Ephemeral,
-                                        )
-                                        .ok()
-                                    })
-                                    .and_then(|c| c.shred_all().ok())
-                                    .unwrap_or(0);
-                                this.update_local_ui(cx, |s| {
-                                    s.kv_cache_entries = 0;
-                                    s.kv_cache_bytes = 0;
-                                    s.kv_cache_sealed = false;
-                                    s.status_notice = Some(format!(
-                                        "Shredded encrypted KV cache ({}) and rotated session key.",
-                                        human_plural(disk_removed, "disk blob", "disk blobs")
-                                    ));
-                                });
+                                this.trigger_kv_cache_shred_async(cx);
                             }),
                         ),
                     ),
                     cx,
-                )],
-            ),
+                )];
+                if let Some(err) = last_err {
+                    kv_rows.push(
+                        kv_sub(
+                            "Last KV Cache Runtime Error",
+                            err,
+                            "Action needed",
+                            cx,
+                        ),
+                    );
+                }
+                ("studio-kv-cache-group", kv_rows)
+            }
             StudioToolTab::PowerTools => (
                 "studio-power-tools-group",
                 vec![
-                    self.local_choice_row(
-                        "Thinking Budget Cap",
-                        format!("Max reasoning tokens per turn: {thinking_budget} (0 disables hidden thinking)."),
-                        (
-                            "think-cap",
-                            &[(0u32, "Off"), (1024, "1024"), (2048, "2048"), (4096, "4096")],
-                            thinking_budget,
+                    row_sub(
+                        "Thinking Budget Cap (Runtime Request Policy)",
+                        format!(
+                            "Active policy: {} · Saved on DesktopService & injected into local \
+                             request payloads (reasoning_max_tokens / enable_thinking; model \
+                             adherence depends on local backend).",
+                            if thinking_budget == 0 {
+                                "Off (0 tokens)".into()
+                            } else {
+                                format!("{thinking_budget} tokens")
+                            }
                         ),
-                        |s, cap| s.thinking_budget_tokens = cap,
+                        wrap_bar().gap_1().children(
+                            [(0u32, "Off"), (1024, "1024"), (2048, "2048"), (4096, "4096")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(ix, (cap, lbl))| {
+                                    choice_btn(
+                                        format!("think-cap-{ix}"),
+                                        lbl,
+                                        thinking_budget == cap,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.update_inference_policy_async(
+                                                move |p| p.thinking_budget_tokens = cap,
+                                                format!(
+                                                    "Saved thinking budget cap ({lbl}) on DesktopService local inference policy."
+                                                ),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                }),
+                        ),
                         cx,
                     ),
-                    self.local_check_row(
-                        "Repetition-Loop Circuit Breaker",
-                        "Trims runaway local completions with >=3x repeated lines or >=4x echoed phrases.",
-                        ("power-repetition-guard", "Active", rep_guard, false),
-                        |s, v| s.repetition_guard_enabled = v,
+                    row_sub(
+                        "Repetition-Loop Circuit Breaker (Runtime Post-Response Policy)",
+                        format!(
+                            "Status: {} · Saved on DesktopService. Runs \
+                             detect_and_trim_repetition_loop (>=3x repeated lines or >=4x echoed \
+                             phrases) on local completions.",
+                            pick(rep_guard, "Active", "Disabled")
+                        ),
+                        act_btn(
+                            "power-repetition-guard",
+                            pick(rep_guard, "Disable Guard", "Enable Guard"),
+                            Btn::Ghost,
+                            cx.listener(move |this, _, _, cx| {
+                                let next = !rep_guard;
+                                this.update_inference_policy_async(
+                                    move |p| p.repetition_guard_enabled = next,
+                                    pick(
+                                        next,
+                                        "Enabled Repetition-Loop Circuit Breaker on DesktopService local inference policy.",
+                                        "Disabled Repetition-Loop Circuit Breaker on DesktopService local inference policy.",
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        ),
                         cx,
                     ),
                 ],
             ),
             StudioToolTab::StagedDecision => (
                 "studio-staged-decision-group",
-                vec![self.local_check_row(
-                    "Staged Decision Model (NVIDIA Nemotron-3.5-Decision-8B-NVFP4)",
-                    "Pre-screens local tool routing, JSON classification, and safe-scope decisions on-device.",
-                    ("staged-decision-toggle", "Enabled", staged_decision, false),
-                    |s, v| {
-                        s.staged_decision_enabled = v;
-                        s.status_notice = Some(
-                            pick(v, "Staged Decision Model enabled.", "Staged Decision Model disabled.")
-                                .into(),
-                        );
+                vec![row_sub(
+                    "Staged Decision Model (NVIDIA Nemotron-3.5-Decision-8B-NVFP4 · Backend-Dependent)",
+                    if nemotron_installed {
+                        "Weights detected on disk. Stored preference is enabled for staged local \
+                         triage when a compatible local runner loads this model."
+                    } else {
+                        "Not installed on disk (preference only — no staged decision model is \
+                         running until Nemotron-3.5-Decision-8B is installed)."
                     },
+                    act_btn(
+                        "staged-decision-toggle",
+                        pick(staged_decision, "Disable Preference", "Enable Preference"),
+                        Btn::Ghost,
+                        cx.listener(move |this, _, _, cx| {
+                            let next = !staged_decision;
+                            let note = if next && !nemotron_installed {
+                                "Saved Staged Decision preference (inactive until Nemotron-3.5-Decision-8B is installed)."
+                            } else if next {
+                                "Saved Staged Decision preference (applies when staged runner is active)."
+                            } else {
+                                "Disabled Staged Decision preference in local inference policy."
+                            };
+                            this.update_inference_policy_async(
+                                move |p| p.staged_decision_enabled = next,
+                                note,
+                                cx,
+                            );
+                        }),
+                    ),
                     cx,
                 )],
             ),
@@ -1160,9 +1273,30 @@ impl WorkspaceWindow {
                     live.security_profile,
                     live.offline_session_enforced,
                 );
+                if live.locked {
+                    s.on_session_locked();
+                }
                 cx.notify();
                 aborted
             });
+            let stopped_broker = this.service.secrets_broker_enforce_policy_or_lock(
+                live.locked,
+                live.security_profile,
+                live.offline_session_enforced,
+            );
+            if stopped_broker {
+                let snap = this.service.secrets_broker_snapshot();
+                ui_ent.update(cx, |s, cx| {
+                    s.secrets_broker_running = snap.is_running;
+                    s.secrets_broker_snapshot = Some(snap);
+                    s.status_notice = Some(
+                        "Stopped Secrets & SSH Broker sockets and revoked timed approvals due to \
+                         lock or privacy posture change."
+                            .into(),
+                    );
+                    cx.notify();
+                });
+            }
             let existing_swarm = cx
                 .has_global::<SwarmUiGlobal>()
                 .then(|| {
@@ -1270,7 +1404,6 @@ impl WorkspaceWindow {
     /// encrypted KV cache metadata, and previously adopted Swarm pins (zero disk I/O in `render()`).
     pub(crate) fn refresh_local_models_disk_status(&self, cx: &mut Context<Self>) {
         let models_dir = self.local_models_dir();
-        let data_dir = self.service.data_dir();
         let svc_bg = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let (captured_gen, tracked_specs) = ent.update(cx, |s, _| {
@@ -1285,7 +1418,7 @@ impl WorkspaceWindow {
         });
         let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
-            let (scanned, kv_entries, kv_bytes) = cx
+            let (scanned, kv_snap, inf_policy, imported_models, pinned_store) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut found = scan_local_models_dir_readonly(&models_dir);
@@ -1299,9 +1432,17 @@ impl WorkspaceWindow {
                             }
                         }
                     }
-                    let (kv_n, kv_b) = inspect_kv_cache_readonly(&data_dir);
+                    let mut kv_snap = svc_bg.kv_cache_snapshot();
+                    let (disk_kv_n, disk_kv_b) = inspect_kv_cache_readonly(&svc_bg.data_dir());
+                    if kv_snap.entry_count == 0 && disk_kv_n > 0 {
+                        kv_snap.entry_count = disk_kv_n;
+                        kv_snap.used_bytes = disk_kv_b;
+                    }
+                    let inf_policy = svc_bg.local_inference_policy();
+                    let imported = svc_bg.studio_list_imported_models();
+                    let pinned = svc_bg.studio_list_pinned_artifacts();
                     let _ = svc_bg.model_share_sync_pinned_adopted_models();
-                    (found, kv_n, kv_b)
+                    (found, kv_snap, inf_policy, imported, pinned)
                 })
                 .await;
             let mut disk_status_changed = false;
@@ -1316,8 +1457,16 @@ impl WorkspaceWindow {
                             .is_none_or(|cur| cur.installed != prev.installed)
                     });
                 s.observed_model_statuses = scanned;
-                s.kv_cache_entries = kv_entries;
-                s.kv_cache_bytes = kv_bytes;
+                s.kv_cache_entries = kv_snap.entry_count;
+                s.kv_cache_bytes = kv_snap.used_bytes;
+                s.kv_cache_sealed = kv_snap.active_mode == KvCacheMode::Sealed;
+                s.kv_cache_snapshot = Some(kv_snap);
+                if !s.inference_policy_loaded {
+                    apply_inference_policy_to_ui(s, &inf_policy);
+                    s.inference_policy_loaded = true;
+                }
+                s.studio_imported_models = imported_models;
+                s.studio_pinned_store = pinned_store;
                 cx.notify();
             });
             let _ = weak_self.update(cx, |this, cx| {
@@ -4129,6 +4278,1217 @@ fn render_model_row_card(
                 cx,
             ))
         })
+}
+
+fn apply_inference_policy_to_ui(s: &mut LocalUiState, policy: &LocalInferencePolicy) {
+    s.thinking_budget_tokens = policy.thinking_budget_tokens;
+    s.repetition_guard_enabled = policy.repetition_guard_enabled;
+    s.speculative_mode = policy.speculative_mode.label();
+    s.lora_unfiltered_enabled = policy.lora_unfiltered_enabled;
+    s.staged_decision_enabled = policy.staged_decision_enabled;
+}
+
+fn apply_kv_snapshot_to_ui(s: &mut LocalUiState, snap: KvCacheRuntimeSnapshot) {
+    s.kv_cache_entries = snap.entry_count;
+    s.kv_cache_bytes = snap.used_bytes;
+    s.kv_cache_sealed = snap.active_mode == KvCacheMode::Sealed;
+    s.kv_cache_snapshot = Some(snap);
+}
+
+fn verdict_badge_tone(verdict: &CompatibilityVerdict) -> PrivacyBadgeTone {
+    match verdict {
+        CompatibilityVerdict::Supported => PrivacyBadgeTone::LocalOnly,
+        CompatibilityVerdict::Experimental { .. }
+        | CompatibilityVerdict::MetadataIncomplete { .. } => PrivacyBadgeTone::PrivateCloud,
+        CompatibilityVerdict::Unsupported { .. } => PrivacyBadgeTone::Caution,
+    }
+}
+
+fn verdict_reason_text(verdict: &CompatibilityVerdict) -> Option<&str> {
+    match verdict {
+        CompatibilityVerdict::Supported => None,
+        CompatibilityVerdict::Experimental { reason }
+        | CompatibilityVerdict::Unsupported { reason }
+        | CompatibilityVerdict::MetadataIncomplete { reason } => Some(reason.as_str()),
+    }
+}
+
+fn render_artifact_summary_lines(art: &ModelArtifact, cx: &App) -> Div {
+    let arch = art
+        .gguf_metadata
+        .as_ref()
+        .and_then(|m| m.architecture.as_deref())
+        .or_else(|| {
+            art.mlx_metadata
+                .as_ref()
+                .and_then(|m| m.model_type.as_deref())
+        })
+        .unwrap_or("unknown");
+    let ctx = art
+        .gguf_metadata
+        .as_ref()
+        .and_then(|m| m.context_length)
+        .or_else(|| {
+            art.mlx_metadata
+                .as_ref()
+                .and_then(|m| m.max_position_embeddings)
+        });
+    let enc = art
+        .tensor_encoding
+        .as_ref()
+        .map(|e| e.canonical_tag())
+        .unwrap_or_else(|| "unknown".into());
+    let size_note = art
+        .resource_estimate
+        .download_bytes_known
+        .map(format_bytes)
+        .unwrap_or_else(|| "size unknown".into());
+    let ctx_note = ctx
+        .map(|c| format!("{} ctx", format_thousands(c as u64)))
+        .unwrap_or_else(|| "ctx unknown".into());
+    let mmproj_note = pick(art.has_mmproj_sibling, " · +mmproj vision", "");
+    let shards_note = if art.split_shard_count > 1 {
+        format!(" · {} shards", art.split_shard_count)
+    } else {
+        String::new()
+    };
+    col()
+        .child(quiet_value(
+            format!(
+                "Arch: {arch} · Encoding: {enc} · {ctx_note} · {size_note}{shards_note}{mmproj_note}"
+            ),
+            cx,
+        ))
+        .child(quiet_value(art.resource_estimate.fit_summary.clone(), cx))
+        .child(quiet_value(
+            format!(
+                "{} · RAM fit: {} · Performance: {}",
+                art.badge_text,
+                pick(
+                    art.resource_estimate.fits_ram_conservatively,
+                    "Fits host RAM",
+                    "Exceeds conservative RAM cap",
+                ),
+                art.resource_estimate.performance_status,
+            ),
+            cx,
+        ))
+}
+
+impl WorkspaceWindow {
+    fn update_inference_policy_async(
+        &self,
+        mutate: impl FnOnce(&mut LocalInferencePolicy) + Send + 'static,
+        success_notice: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let svc = self.service.clone();
+        let notice = success_notice.into();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, _| {
+            s.inference_policy_gen = s.inference_policy_gen.saturating_add(1);
+            s.inference_policy_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut policy = svc.local_inference_policy();
+                    mutate(&mut policy);
+                    svc.set_local_inference_policy(policy)
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.inference_policy_gen != captured_gen {
+                    return;
+                }
+                match res {
+                    Ok(saved) => {
+                        apply_inference_policy_to_ui(s, &saved);
+                        s.inference_policy_loaded = true;
+                        s.status_notice = Some(notice);
+                    }
+                    Err(err) => {
+                        s.status_notice =
+                            Some(format!("Could not save local inference policy: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_kv_cache_mode_toggle(&self, persist: bool, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.kv_cache_gen = s.kv_cache_gen.saturating_add(1);
+            s.kv_cache_busy = true;
+            s.status_notice = Some(
+                pick(
+                    persist,
+                    "Activating sealed encrypted KV cache key…",
+                    "Switching KV cache to ephemeral session key and shredding sealed key…",
+                )
+                .into(),
+            );
+            cx.notify();
+            s.kv_cache_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = svc.kv_cache_set_sealed_persist(persist);
+                    let snap = svc.kv_cache_snapshot();
+                    (res, snap)
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.kv_cache_gen != captured_gen {
+                    return;
+                }
+                s.kv_cache_busy = false;
+                let (res, snap) = outcome;
+                let active = snap.active_mode;
+                let key_gen = snap.session_key_generation;
+                apply_kv_snapshot_to_ui(s, snap);
+                s.status_notice = Some(match res {
+                    Ok(_) => format!(
+                        "Encrypted KV cache active mode confirmed: {} (key gen {key_gen}).",
+                        active.label()
+                    ),
+                    Err(err) => format!(
+                        "KV cache mode update did not complete (active mode remains {}): {err}",
+                        active.label()
+                    ),
+                });
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_kv_cache_shred_async(&self, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.kv_cache_gen = s.kv_cache_gen.saturating_add(1);
+            s.kv_cache_busy = true;
+            s.status_notice = Some("Shredding encrypted KV cache blobs off UI thread…".into());
+            cx.notify();
+            s.kv_cache_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = svc.kv_cache_shred_all();
+                    let snap = svc.kv_cache_snapshot();
+                    (res, snap)
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.kv_cache_gen != captured_gen {
+                    return;
+                }
+                s.kv_cache_busy = false;
+                match outcome.0 {
+                    Ok(shred) => {
+                        let key_gen = shred.snapshot.session_key_generation;
+                        apply_kv_snapshot_to_ui(s, shred.snapshot);
+                        s.status_notice = Some(if shred.report.failed == 0 {
+                            format!(
+                                "Shredded encrypted KV cache ({}) and rotated session key \
+                                 (gen {key_gen}; 0 entries remaining).",
+                                human_plural(shred.report.removed, "disk blob", "disk blobs")
+                            )
+                        } else {
+                            format!(
+                                "KV cache shred incomplete: removed {}, failed {} ({} / {} \
+                                 still on disk). Live key rotated to ephemeral (gen {key_gen}). \
+                                 Error: {}",
+                                shred.report.removed,
+                                shred.report.failed,
+                                human_plural(shred.report.remaining_entries, "entry", "entries"),
+                                format_bytes(shred.report.remaining_bytes),
+                                shred.report.first_error.as_deref().unwrap_or("I/O error"),
+                            )
+                        });
+                    }
+                    Err(err) => {
+                        apply_kv_snapshot_to_ui(s, outcome.1);
+                        s.status_notice = Some(format!("KV cache shred failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn prompt_and_inspect_local_model(&mut self, is_mlx: bool, cx: &mut Context<Self>) {
+        let prompt_title = pick(
+            is_mlx,
+            "Choose an Apple Silicon MLX Snapshot Folder",
+            "Choose a Local GGUF Model File",
+        );
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !is_mlx,
+            directories: is_mlx,
+            multiple: false,
+            prompt: Some(prompt_title.into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let Some(path) = picked.and_then(|mut v| v.pop()) else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.trigger_studio_inspect_local_path(path, is_mlx, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_studio_inspect_local_path(
+        &self,
+        path: PathBuf,
+        is_mlx: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if path.as_os_str().is_empty() {
+            return self.update_local_ui(cx, |s| {
+                s.studio_error = Some(
+                    "Choose a local .gguf file or MLX folder, or paste its full path first.".into(),
+                );
+            });
+        }
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
+            s.studio_inspecting = true;
+            s.studio_error = None;
+            s.studio_local_artifact = None;
+            cx.notify();
+            s.studio_inspect_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.studio_inspect_local_model(&path, is_mlx) })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.studio_inspect_gen != captured_gen {
+                    return;
+                }
+                s.studio_inspecting = false;
+                match res {
+                    Ok(art) => {
+                        s.studio_error = None;
+                        s.status_notice = Some(format!(
+                            "Inspected {} ({}) offline — review compatibility and click Import & \
+                             Pin to add to Local Models.",
+                            art.display_name,
+                            art.compatibility.label()
+                        ));
+                        s.studio_local_artifact = Some(art);
+                    }
+                    Err(err) => {
+                        s.studio_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_studio_import_local_artifact(&self, art: ModelArtifact, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
+            s.studio_importing = true;
+            s.studio_error = None;
+            cx.notify();
+            s.studio_import_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let imported = svc.studio_import_local_artifact(&art)?;
+                    let all_imported = svc.studio_list_imported_models();
+                    let pinned = svc.studio_list_pinned_artifacts();
+                    Ok::<_, String>((imported, all_imported, pinned))
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.studio_import_gen != captured_gen {
+                    return;
+                }
+                s.studio_importing = false;
+                match res {
+                    Ok((entry, all_imported, pinned)) => {
+                        s.studio_imported_models = all_imported;
+                        s.studio_pinned_store = pinned;
+                        s.studio_error = None;
+                        s.status_notice = Some(format!(
+                            "Imported & pinned '{}' ({}) to imported-local-models.json. Active \
+                             Chat conversation was left untouched.",
+                            entry.display_name, entry.model_id
+                        ));
+                    }
+                    Err(err) => {
+                        s.studio_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_studio_remove_imported(&self, model_id: String, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
+            s.studio_importing = true;
+            cx.notify();
+            s.studio_import_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let removed = svc.studio_remove_imported_model(&model_id)?;
+                    let all_imported = svc.studio_list_imported_models();
+                    let pinned = svc.studio_list_pinned_artifacts();
+                    Ok::<_, String>((removed, all_imported, pinned, model_id))
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.studio_import_gen != captured_gen {
+                    return;
+                }
+                s.studio_importing = false;
+                match res {
+                    Ok((removed, all_imported, pinned, mid)) => {
+                        s.studio_imported_models = all_imported;
+                        s.studio_pinned_store = pinned;
+                        s.status_notice = Some(if removed {
+                            format!(
+                                "Removed imported pin '{mid}' from Cloak (original model files \
+                                 stay untouched on disk)."
+                            )
+                        } else {
+                            format!("Imported pin '{mid}' was already removed.")
+                        });
+                    }
+                    Err(err) => s.studio_error = Some(err),
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_studio_pin_remote_artifact(&self, art: ModelArtifact, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let name = art.display_name.clone();
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
+            s.studio_importing = true;
+            cx.notify();
+            s.studio_import_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.studio_pin_remote_artifact(art) })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.studio_import_gen != captured_gen {
+                    return;
+                }
+                s.studio_importing = false;
+                match res {
+                    Ok(pinned) => {
+                        s.studio_pinned_store = pinned;
+                        s.status_notice = Some(format!(
+                            "Pinned Hugging Face metadata for '{name}' (not yet installed on disk)."
+                        ));
+                    }
+                    Err(err) => s.studio_error = Some(err),
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_studio_remove_pinned_artifact(&self, artifact_id: String, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.studio_import_gen = s.studio_import_gen.saturating_add(1);
+            s.studio_importing = true;
+            cx.notify();
+            s.studio_import_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = svc.studio_remove_pinned_artifact(&artifact_id)?;
+                    Ok::<_, String>((
+                        svc.studio_list_imported_models(),
+                        svc.studio_list_pinned_artifacts(),
+                    ))
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.studio_import_gen != captured_gen {
+                    return;
+                }
+                s.studio_importing = false;
+                match res {
+                    Ok((imported, pinned)) => {
+                        s.studio_imported_models = imported;
+                        s.studio_pinned_store = pinned;
+                        s.status_notice = Some("Removed pinned model metadata.".into());
+                    }
+                    Err(err) => s.studio_error = Some(err),
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn build_hf_inspect_config(&self, cx: &App) -> HfInspectConfig {
+        let sess = self.session.read(cx).clone();
+        let data_dir = self.service.data_dir();
+        HfInspectConfig {
+            security_profile: sess.security_profile,
+            offline_session_enforced: sess.offline_session_enforced,
+            host_ram_bytes: detect_system_memory_gib()
+                .unwrap_or(16)
+                .saturating_mul(1_073_741_824),
+            host_free_disk_bytes: available_volume_bytes(&data_dir),
+            is_apple_silicon: is_apple_silicon_host(),
+            ..HfInspectConfig::default()
+        }
+    }
+
+    fn trigger_studio_hf_inspect(
+        &self,
+        repo_raw: String,
+        preferred_file: Option<String>,
+        is_mlx: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let sess = self.session.read(cx).clone();
+        if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
+            let msg = blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
+            return self.update_local_ui(cx, |s| s.studio_error = Some(msg));
+        }
+        let repo_id = match normalize_hf_repo_id(&repo_raw) {
+            Ok(id) => id,
+            Err(err) => {
+                return self.update_local_ui(cx, |s| s.studio_error = Some(err.to_string()));
+            }
+        };
+        let cfg = self.build_hf_inspect_config(cx);
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
+            s.studio_inspecting = true;
+            s.studio_error = None;
+            s.studio_hf_selected_candidate = preferred_file.clone();
+            if is_mlx {
+                s.studio_hf_gguf = None;
+            } else {
+                s.studio_hf_mlx = None;
+            }
+            cx.notify();
+            s.studio_inspect_gen
+        });
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            if is_mlx {
+                inspect_hf_mlx_repo(&repo_id, &cfg)
+                    .await
+                    .map(|m| (None, Some(m)))
+                    .map_err(|e| e.to_string())
+            } else {
+                inspect_hf_gguf_repo(&repo_id, preferred_file.as_deref(), &cfg)
+                    .await
+                    .map(|g| (Some(g), None))
+                    .map_err(|e| e.to_string())
+            }
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let outcome = recv_tokio_oneshot(rx, cx.background_executor())
+                .await
+                .unwrap_or_else(|| Err("Hugging Face inspection was interrupted.".into()));
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.studio_inspect_gen != captured_gen {
+                    return;
+                }
+                s.studio_inspecting = false;
+                match outcome {
+                    Ok((gguf, mlx)) => {
+                        if let Some(ref g) = gguf {
+                            s.studio_hf_selected_candidate = g.selected_candidate_id.clone();
+                        }
+                        s.studio_hf_gguf = gguf;
+                        s.studio_hf_mlx = mlx;
+                        s.studio_error = None;
+                    }
+                    Err(err) => s.studio_error = Some(err),
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_studio_hf_search(&self, query: String, is_mlx: bool, cx: &mut Context<Self>) {
+        let sess = self.session.read(cx).clone();
+        if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
+            let msg = blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
+            return self.update_local_ui(cx, |s| s.studio_error = Some(msg));
+        }
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            return self.update_local_ui(cx, |s| {
+                s.studio_error = Some("Enter a Hugging Face search query first.".into());
+            });
+        }
+        let cfg = self.build_hf_inspect_config(cx);
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.studio_search_gen = s.studio_search_gen.saturating_add(1);
+            s.studio_searching = true;
+            s.studio_error = None;
+            cx.notify();
+            s.studio_search_gen
+        });
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            if is_mlx {
+                search_hf_mlx_repos(&trimmed, 8, &cfg)
+                    .await
+                    .map_err(|e| e.to_string())
+            } else {
+                search_hf_gguf_repos(&trimmed, 8, &cfg)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let outcome = recv_tokio_oneshot(rx, cx.background_executor())
+                .await
+                .unwrap_or_else(|| Err("Hugging Face search was interrupted.".into()));
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.studio_search_gen != captured_gen {
+                    return;
+                }
+                s.studio_searching = false;
+                match outcome {
+                    Ok(resp) => {
+                        s.studio_hf_search = Some(resp);
+                        s.studio_error = None;
+                    }
+                    Err(err) => s.studio_error = Some(err),
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn render_studio_inspector_panel(
+        &self,
+        online_ok: bool,
+        sess: &crate::state::AppSession,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ui = local_ui_entity(&self.window_id, cx).read(cx);
+        let (is_mlx, inspecting, searching, importing) = (
+            ui.studio_format_mlx,
+            ui.studio_inspecting,
+            ui.studio_searching,
+            ui.studio_importing,
+        );
+        let (local_path_in, hf_repo_in, hf_search_in) = (
+            ui.studio_local_path_input.clone(),
+            ui.studio_hf_repo_input.clone(),
+            ui.studio_hf_search_input.clone(),
+        );
+        let (local_art, hf_gguf, hf_mlx, hf_sel, hf_search, err_msg) = (
+            ui.studio_local_artifact.clone(),
+            ui.studio_hf_gguf.clone(),
+            ui.studio_hf_mlx.clone(),
+            ui.studio_hf_selected_candidate.clone(),
+            ui.studio_hf_search.clone(),
+            ui.studio_error.clone(),
+        );
+        let imported_models = ui.studio_imported_models.clone();
+        let pinned_meta_only: Vec<ModelArtifact> = ui
+            .studio_pinned_store
+            .artifacts
+            .iter()
+            .filter(|a| {
+                !imported_models
+                    .iter()
+                    .any(|m| m.artifact_id.as_deref() == Some(a.artifact_id.as_str()))
+            })
+            .cloned()
+            .collect();
+
+        let policy_note = if sess.offline_session_enforced {
+            "Offline Session is on. Local GGUF / MLX inspection & import work 100% offline; \
+             Hugging Face lookups are blocked."
+        } else if sess.security_profile == SecurityProfile::LocalOnly {
+            "Local only enforces zero external egress. Import a local GGUF file or MLX folder \
+             offline, or switch to Private cloud for bounded Hugging Face Range lookups."
+        } else if sess.security_profile == SecurityProfile::AnonCloud {
+            "Hugging Face lookups use direct HTTPS and are paused in Anonymous cloud. Import \
+             locally offline or switch to Private cloud."
+        } else {
+            "Direct HTTPS bounded Range lookup to huggingface.co. Chat prompts are never sent \
+             and inspection stays independent of the active Chat conversation."
+        };
+
+        let local_in_for_btn = local_path_in.clone();
+        let hf_repo_for_btn = hf_repo_in.clone();
+        let hf_search_for_btn = hf_search_in.clone();
+
+        col()
+            .child(grouped_rows(
+                "studio-inspector-group",
+                [
+                    row_sub(
+                        "Model Format & Offline Inspection",
+                        "Inspect a local GGUF file or Apple Silicon MLX folder offline, review \
+                         compatibility and RAM fit, then explicitly import/pin.",
+                        wrap_bar()
+                            .gap_1()
+                            .child(choice_btn(
+                                "studio-fmt-gguf",
+                                "GGUF",
+                                !is_mlx,
+                                cx.listener(|this, _, _, cx| {
+                                    this.update_local_ui(cx, |s| {
+                                        s.studio_format_mlx = false;
+                                        s.studio_local_artifact = None;
+                                        s.studio_hf_mlx = None;
+                                        s.studio_hf_search = None;
+                                        s.studio_error = None;
+                                    });
+                                }),
+                            ))
+                            .child(choice_btn(
+                                "studio-fmt-mlx",
+                                "Apple Silicon MLX",
+                                is_mlx,
+                                cx.listener(|this, _, _, cx| {
+                                    this.update_local_ui(cx, |s| {
+                                        s.studio_format_mlx = true;
+                                        s.studio_local_artifact = None;
+                                        s.studio_hf_gguf = None;
+                                        s.studio_hf_search = None;
+                                        s.studio_error = None;
+                                    });
+                                }),
+                            ))
+                            .child(btn(
+                                "studio-import-local-gguf",
+                                pick(
+                                    inspecting,
+                                    "Inspecting…",
+                                    pick(is_mlx, "Choose MLX Folder…", "Inspect Local GGUF…"),
+                                ),
+                                Btn::Primary,
+                                inspecting,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.prompt_and_inspect_local_model(is_mlx, cx);
+                                }),
+                            )),
+                        cx,
+                    ),
+                    self.local_check_row(
+                        "Apple Silicon MLX Snapshot Mode",
+                        "Switch Studio inspection between GGUF files (all platforms) and \
+                         Apple Silicon MLX safetensors folders.",
+                        (
+                            "studio-fmt-mlx-toggle",
+                            "Inspect MLX Snapshots",
+                            is_mlx,
+                            false,
+                        ),
+                        |s, v| {
+                            if s.studio_format_mlx != v {
+                                s.studio_format_mlx = v;
+                                s.studio_local_artifact = None;
+                                s.studio_hf_gguf = None;
+                                s.studio_hf_mlx = None;
+                                s.studio_hf_search = None;
+                                s.studio_error = None;
+                            }
+                        },
+                        cx,
+                    ),
+                    kv_sub(
+                        "Security Boundary & Policy",
+                        policy_note,
+                        pick(online_ok, "HF Range allowed", "Offline import only"),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .child(input_bar(
+                "studio-local-path-bar",
+                local_path_in.as_ref(),
+                btn(
+                    "studio-inspect-path-btn",
+                    pick(inspecting, "Inspecting…", "Inspect Path"),
+                    Btn::Ghost,
+                    inspecting,
+                    cx.listener(move |this, _, _, cx| {
+                        let raw = read_input_trimmed(&local_in_for_btn, cx);
+                        this.trigger_studio_inspect_local_path(PathBuf::from(raw), is_mlx, cx);
+                    }),
+                ),
+            ))
+            .child(input_bar(
+                "studio-hf-repo-bar",
+                hf_repo_in.as_ref(),
+                btn(
+                    "studio-hf-inspect-btn",
+                    pick(inspecting, "Inspecting…", "Inspect HF Repo"),
+                    Btn::Ghost,
+                    inspecting || !online_ok,
+                    cx.listener(move |this, _, _, cx| {
+                        let raw = read_input_trimmed(&hf_repo_for_btn, cx);
+                        this.trigger_studio_hf_inspect(raw, None, is_mlx, cx);
+                    }),
+                ),
+            ))
+            .child(input_bar(
+                "studio-hf-search-bar",
+                hf_search_in.as_ref(),
+                btn(
+                    "studio-hf-search-btn",
+                    pick(searching, "Searching…", "Search HF"),
+                    Btn::Ghost,
+                    searching || !online_ok,
+                    cx.listener(move |this, _, _, cx| {
+                        let raw = read_input_trimmed(&hf_search_for_btn, cx);
+                        this.trigger_studio_hf_search(raw, is_mlx, cx);
+                    }),
+                ),
+            ))
+            .when_some(err_msg, |el, msg| {
+                el.child(banner(NoticeTone::ErrorRed, "Model Studio", msg, cx))
+            })
+            .when_some(local_art, |el, art| {
+                el.child(self.render_local_artifact_preview_card(art, importing, cx))
+            })
+            .when_some(hf_search, |el, resp| {
+                el.child(self.render_hf_search_results_card(resp, is_mlx, inspecting, cx))
+            })
+            .when_some(hf_gguf, |el, insp| {
+                el.child(self.render_hf_gguf_inspection_card(
+                    insp,
+                    hf_sel.as_deref(),
+                    inspecting,
+                    importing,
+                    cx,
+                ))
+            })
+            .when_some(hf_mlx, |el, insp| {
+                el.child(self.render_hf_mlx_inspection_card(insp, importing, cx))
+            })
+            .when(!imported_models.is_empty(), |el| {
+                el.child(self.render_persisted_imported_models_card(imported_models, importing, cx))
+            })
+            .when(!pinned_meta_only.is_empty(), |el| {
+                el.child(self.render_pinned_metadata_card(pinned_meta_only, importing, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_local_artifact_preview_card(
+        &self,
+        art: ModelArtifact,
+        importing: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let can_import = art.compatibility.is_installable();
+        let reason = verdict_reason_text(&art.compatibility).map(str::to_owned);
+        let path_str = match &art.provenance {
+            cloak_core::local_models_studio::ArtifactProvenance::LocalFile { path } => path.clone(),
+            cloak_core::local_models_studio::ArtifactProvenance::HuggingFace {
+                repo_id, ..
+            } => repo_id.clone(),
+        };
+        let art_for_import = art.clone();
+        section_card(
+            "studio-local-inspection-preview",
+            format!("Local Inspection Preview · {}", art.display_name),
+            Some(middle_truncate(&path_str, 72).into()),
+            cx,
+        )
+        .child(
+            wrap_bar()
+                .justify_between()
+                .child(local_boundary_pill(
+                    art.compatibility.label(),
+                    verdict_badge_tone(&art.compatibility),
+                    cx,
+                ))
+                .child(btn_pair(
+                    v_btn(
+                        "studio-local-import-pin-btn",
+                        pick(importing, "Importing…", "Import & Pin to Local Models"),
+                        Btn::Primary,
+                        importing || !can_import,
+                        move |t, cx| {
+                            t.trigger_studio_import_local_artifact(art_for_import.clone(), cx)
+                        },
+                        cx,
+                    ),
+                    v_ghost(
+                        "studio-local-clear-preview",
+                        "Dismiss",
+                        |t, cx| t.update_local_ui(cx, |s| s.studio_local_artifact = None),
+                        cx,
+                    ),
+                )),
+        )
+        .when_some(reason, |el, r| el.child(quiet_value(r, cx)))
+        .child(render_artifact_summary_lines(&art, cx))
+    }
+
+    fn render_hf_search_results_card(
+        &self,
+        resp: HfSearchResponse,
+        is_mlx: bool,
+        inspecting: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let hits = resp.hits;
+        section_card(
+            "studio-hf-search-results",
+            format!(
+                "Hugging Face {} Results ({})",
+                pick(is_mlx, "MLX", "GGUF"),
+                hits.len()
+            ),
+            Some(resp.privacy_notice.into()),
+            cx,
+        )
+        .when(hits.is_empty(), |el| {
+            el.child(quiet_value("No matching repositories found.", cx))
+        })
+        .children(hits.into_iter().take(8).enumerate().map(|(ix, hit)| {
+            let repo = hit.repo_id.clone();
+            let gated_note = pick(hit.gated, " · Gated", "");
+            row_sub(
+                middle_truncate(&hit.repo_id, 56),
+                format!(
+                    "{} downloads · {} likes{gated_note}",
+                    format_thousands(hit.downloads),
+                    format_thousands(hit.likes)
+                ),
+                v_btn(
+                    format!("studio-hf-hit-inspect-{ix}"),
+                    "Inspect",
+                    Btn::Ghost,
+                    inspecting,
+                    move |t, cx| t.trigger_studio_hf_inspect(repo.clone(), None, is_mlx, cx),
+                    cx,
+                ),
+                cx,
+            )
+        }))
+    }
+
+    fn render_hf_gguf_inspection_card(
+        &self,
+        insp: HfRepoInspection,
+        selected_cand: Option<&str>,
+        inspecting: bool,
+        importing: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let current_id = selected_cand
+            .map(str::to_owned)
+            .or_else(|| insp.selected_candidate_id.clone())
+            .or_else(|| insp.candidates.first().map(|c| c.id.clone()));
+        let repo_for_var = insp.repo_id.clone();
+        let reason = verdict_reason_text(&insp.compatibility).map(str::to_owned);
+        let commit_short: String = insp.commit_sha.chars().take(12).collect();
+        let range_note = insp.inspect_stats.map(|st| {
+            format!(
+                "Bounded HTTP Range: {} · {} fetched",
+                human_plural(st.requests_used, "request", "requests"),
+                format_bytes(st.bytes_fetched)
+            )
+        });
+        let pin_btn = insp.selected_artifact.clone().map(|art| {
+            let can_pin = insp.compatibility.is_installable();
+            v_btn(
+                "studio-hf-pin-meta-btn",
+                pick(importing, "Pinning…", "Pin HF Metadata"),
+                Btn::Primary,
+                importing || !can_pin,
+                move |t, cx| t.trigger_studio_pin_remote_artifact(art.clone(), cx),
+                cx,
+            )
+        });
+        section_card(
+            "studio-hf-gguf-card",
+            format!("HF GGUF Inspection · {}", insp.repo_id),
+            Some(format!("Commit {} · {}", commit_short, insp.privacy_notice).into()),
+            cx,
+        )
+        .child(
+            wrap_bar()
+                .justify_between()
+                .child(local_boundary_pill(
+                    insp.compatibility.label(),
+                    verdict_badge_tone(&insp.compatibility),
+                    cx,
+                ))
+                .child(
+                    row_wrap()
+                        .when_some(pin_btn, |bar, b| bar.child(b))
+                        .child(v_ghost(
+                            "studio-hf-gguf-dismiss",
+                            "Dismiss",
+                            |t, cx| t.update_local_ui(cx, |s| s.studio_hf_gguf = None),
+                            cx,
+                        )),
+                ),
+        )
+        .when_some(insp.gated_notice, |el, n| {
+            el.child(banner(
+                NoticeTone::SecurityOrange,
+                "Gated Repository",
+                n,
+                cx,
+            ))
+        })
+        .when_some(reason, |el, r| el.child(quiet_value(r, cx)))
+        .when_some(range_note, |el, n| el.child(quiet_value(n, cx)))
+        .when(insp.candidates.len() > 1, |el| {
+            el.child(quiet_value("Choose GGUF variant to inspect:", cx))
+                .child(
+                    wrap_bar()
+                        .gap_1()
+                        .children(
+                            insp.candidates
+                                .iter()
+                                .take(10)
+                                .enumerate()
+                                .map(|(ix, cand)| {
+                                    let is_sel = current_id.as_deref() == Some(cand.id.as_str());
+                                    let repo_c = repo_for_var.clone();
+                                    let cid = cand.id.clone();
+                                    let sz = cand
+                                        .total_bytes_known
+                                        .map(|b| format!(" · {}", format_bytes(b)))
+                                        .unwrap_or_default();
+                                    let lbl = format!("{}{sz}", cand.quant_label);
+                                    btn(
+                                        format!("studio-hf-cand-{ix}"),
+                                        lbl,
+                                        if is_sel { Btn::Primary } else { Btn::Ghost },
+                                        inspecting,
+                                        ws_cb(
+                                            move |t, cx| {
+                                                t.trigger_studio_hf_inspect(
+                                                    repo_c.clone(),
+                                                    Some(cid.clone()),
+                                                    false,
+                                                    cx,
+                                                )
+                                            },
+                                            cx,
+                                        ),
+                                    )
+                                }),
+                        ),
+                )
+        })
+        .when_some(insp.selected_artifact, |el, art| {
+            el.child(render_artifact_summary_lines(&art, cx))
+        })
+    }
+
+    fn render_hf_mlx_inspection_card(
+        &self,
+        insp: HfMlxInspection,
+        importing: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let reason = verdict_reason_text(&insp.compatibility).map(str::to_owned);
+        let commit_short: String = insp.commit_sha.chars().take(12).collect();
+        let pin_btn = insp.artifact.clone().map(|art| {
+            let can_pin = insp.compatibility.is_installable();
+            v_btn(
+                "studio-hf-mlx-pin-btn",
+                pick(importing, "Pinning…", "Pin HF Metadata"),
+                Btn::Primary,
+                importing || !can_pin,
+                move |t, cx| t.trigger_studio_pin_remote_artifact(art.clone(), cx),
+                cx,
+            )
+        });
+        section_card(
+            "studio-hf-mlx-card",
+            format!("HF MLX Inspection · {}", insp.repo_id),
+            Some(format!("Commit {} · {}", commit_short, insp.privacy_notice).into()),
+            cx,
+        )
+        .child(
+            wrap_bar()
+                .justify_between()
+                .child(local_boundary_pill(
+                    insp.compatibility.label(),
+                    verdict_badge_tone(&insp.compatibility),
+                    cx,
+                ))
+                .child(
+                    row_wrap()
+                        .when_some(pin_btn, |bar, b| bar.child(b))
+                        .child(v_ghost(
+                            "studio-hf-mlx-dismiss",
+                            "Dismiss",
+                            |t, cx| t.update_local_ui(cx, |s| s.studio_hf_mlx = None),
+                            cx,
+                        )),
+                ),
+        )
+        .when_some(insp.gated_notice, |el, n| {
+            el.child(banner(
+                NoticeTone::SecurityOrange,
+                "Gated Repository",
+                n,
+                cx,
+            ))
+        })
+        .when_some(reason, |el, r| el.child(quiet_value(r, cx)))
+        .when_some(insp.artifact, |el, art| {
+            el.child(render_artifact_summary_lines(&art, cx))
+        })
+    }
+
+    fn render_persisted_imported_models_card(
+        &self,
+        models: Vec<PersistedImportedModel>,
+        importing: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        section_card(
+            "studio-imported-models-card",
+            format!("Persisted Imported Local Models ({})", models.len()),
+            Some(
+                "Saved to <data_dir>/imported-local-models.json (0600) so they survive restart."
+                    .into(),
+            ),
+            cx,
+        )
+        .children(models.into_iter().enumerate().map(|(ix, m)| {
+            let mid = m.model_id.clone();
+            let quant = m.quant_label.as_deref().unwrap_or(&m.format);
+            let ctx = m
+                .context_length
+                .map(|c| format!(" · {} ctx", format_thousands(c as u64)))
+                .unwrap_or_default();
+            card_box(format!("studio-imported-row-{ix}"), cx)
+                .child(row_sub(
+                    format!("{} · {}", m.display_name, m.compatibility),
+                    format!(
+                        "{quant}{ctx} · {} · {}",
+                        format_bytes(m.total_bytes),
+                        middle_truncate(&m.path, 58)
+                    ),
+                    v_btn(
+                        format!("studio-remove-imported-{ix}"),
+                        "Remove Pin",
+                        Btn::Danger,
+                        importing,
+                        move |t, cx| t.trigger_studio_remove_imported(mid.clone(), cx),
+                        cx,
+                    ),
+                    cx,
+                ))
+                .child(selectable_mono(
+                    format!("studio-imported-id-{ix}"),
+                    format!("id={} · imported {}", m.model_id, m.imported_at),
+                    cx,
+                ))
+        }))
+    }
+
+    fn render_pinned_metadata_card(
+        &self,
+        artifacts: Vec<ModelArtifact>,
+        importing: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        section_card(
+            "studio-pinned-meta-card",
+            format!("Pinned Model Metadata ({})", artifacts.len()),
+            Some("Stored in <data_dir>/local-model-pins.json.".into()),
+            cx,
+        )
+        .children(artifacts.into_iter().enumerate().map(|(ix, art)| {
+            let aid = art.artifact_id.clone();
+            row_sub(
+                format!("{} · {}", art.display_name, art.compatibility.label()),
+                format!("{} · {}", art.badge_text, art.resource_estimate.fit_summary),
+                v_btn(
+                    format!("studio-remove-pin-{ix}"),
+                    "Remove",
+                    Btn::Ghost,
+                    importing,
+                    move |t, cx| t.trigger_studio_remove_pinned_artifact(aid.clone(), cx),
+                    cx,
+                ),
+                cx,
+            )
+        }))
+    }
 }
 
 #[cfg(test)]

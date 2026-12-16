@@ -28,15 +28,15 @@ use cloak_core::private_inbox::{
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::{default_data_dir, file_stamp, reject_symlink_path};
-use cloak_desktop_service::LifecycleEvent;
 use cloak_desktop_service::domains::legacy_chat_import::{
     LegacyChatImportReport, LegacyChatSource, LegacyStoreKind,
 };
+use cloak_desktop_service::{LifecycleEvent, SecretsBrokerRuntimeSnapshot};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_group, action_row, banner, btn,
     btn_pair, choice_btn, col, end_truncate, format_bytes, grouped_rows, header_bar, human_plural,
     input_bar, inset_text_box, kv_sub, metrics_rows, middle_truncate, page_header, pick,
-    quiet_value, row_sub, row_wrap, section_card, section_sub, wrap_bar,
+    quiet_value, row_sub, row_wrap, section_card, section_sub, selectable_mono, v_btn, wrap_bar,
 };
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
@@ -618,82 +618,318 @@ impl WorkspaceWindow {
             ))
     }
 
+    fn apply_secrets_broker_snapshot_to_ui(
+        s: &mut crate::spheres::local::state::LocalUiState,
+        snap: SecretsBrokerRuntimeSnapshot,
+    ) {
+        s.secrets_broker_running = snap.is_running;
+        s.git_signing_only = snap.git_signing_only;
+        s.secrets_broker_loaded = true;
+        s.secrets_broker_snapshot = Some(snap);
+    }
+
+    fn refresh_secrets_broker_snapshot_async(&self, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, _| {
+            s.secrets_broker_gen = s.secrets_broker_gen.saturating_add(1);
+            s.secrets_broker_loaded = true;
+            s.secrets_broker_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { svc.secrets_broker_snapshot() })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.secrets_broker_gen != captured_gen {
+                    return;
+                }
+                Self::apply_secrets_broker_snapshot_to_ui(s, snap);
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_secrets_broker_toggle(&self, start: bool, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.secrets_broker_gen = s.secrets_broker_gen.saturating_add(1);
+            s.secrets_broker_busy = true;
+            s.status_notice = Some(
+                pick(
+                    start,
+                    "Starting Secrets & SSH Broker on owner-only local sockets…",
+                    "Stopping Secrets & SSH Broker and revoking active timed approvals…",
+                )
+                .into(),
+            );
+            cx.notify();
+            s.secrets_broker_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if start {
+                        match svc.secrets_broker_start() {
+                            Ok(snap) => (Ok(snap.clone()), snap),
+                            Err(err) => (Err(err), svc.secrets_broker_snapshot()),
+                        }
+                    } else {
+                        let snap = svc.secrets_broker_stop();
+                        (Ok(snap.clone()), snap)
+                    }
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.secrets_broker_gen != captured_gen {
+                    return;
+                }
+                s.secrets_broker_busy = false;
+                let (res, snap) = outcome;
+                let pid_label = snap.pid.map(|p| format!(" (PID {p})")).unwrap_or_default();
+                let sock_label = snap.secrets_socket_path.clone();
+                Self::apply_secrets_broker_snapshot_to_ui(s, snap);
+                s.status_notice = Some(match res {
+                    Ok(_) if start => format!(
+                        "Secrets & SSH Broker listening on owner-only sockets{pid_label}: \
+                         {sock_label}"
+                    ),
+                    Ok(_) => "Secrets & SSH Broker stopped, local sockets removed, and all timed \
+                         approvals revoked."
+                        .into(),
+                    Err(err) => err,
+                });
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_secrets_broker_revoke_all(&self, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.secrets_broker_gen = s.secrets_broker_gen.saturating_add(1);
+            s.secrets_broker_busy = true;
+            cx.notify();
+            s.secrets_broker_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { svc.secrets_broker_revoke_all() })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.secrets_broker_gen != captured_gen {
+                    return;
+                }
+                s.secrets_broker_busy = false;
+                Self::apply_secrets_broker_snapshot_to_ui(s, snap);
+                s.status_notice = Some(
+                    "Revoked all active timed SSH & 1Password broker approvals immediately.".into(),
+                );
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_secrets_broker_git_signing_only(&self, enabled: bool, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        let ent = local_ui_entity(&self.window_id, cx);
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.secrets_broker_gen = s.secrets_broker_gen.saturating_add(1);
+            s.secrets_broker_busy = true;
+            cx.notify();
+            s.secrets_broker_gen
+        });
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match svc.secrets_broker_set_git_signing_only(enabled) {
+                        Ok(snap) => (Ok(()), snap),
+                        Err(err) => (Err(err), svc.secrets_broker_snapshot()),
+                    }
+                })
+                .await;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.secrets_broker_gen != captured_gen {
+                    return;
+                }
+                s.secrets_broker_busy = false;
+                Self::apply_secrets_broker_snapshot_to_ui(s, outcome.1);
+                s.status_notice = Some(match outcome.0 {
+                    Ok(()) => pick(
+                        enabled,
+                        "Saved git_signing_only=true to broker policy.json and revoked active approvals.",
+                        "Saved git_signing_only=false to broker policy.json and revoked active approvals.",
+                    )
+                    .into(),
+                    Err(err) => err,
+                });
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
     pub(crate) fn render_local_secrets_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_local_session_policy_observer(cx);
+        let sess = self.session.read(cx).clone();
         let caps = self.service.platform_capabilities();
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let (narrow_320, running, git_only, pqc_running, pqc_scroll, pqc_report) = {
+        if !ui_ent.read(cx).secrets_broker_loaded {
+            self.refresh_secrets_broker_snapshot_async(cx);
+        }
+        let (narrow_320, busy, broker_snap, pqc_running, pqc_scroll, pqc_report) = {
             let ui = ui_ent.read(cx);
             (
                 ui.narrow_320_preview,
-                ui.secrets_broker_running,
-                ui.git_signing_only,
+                ui.secrets_broker_busy,
+                ui.secrets_broker_snapshot.clone(),
                 ui.pqc_audit_running,
                 ui.pqc_scroll.clone(),
                 pqc_report_for_mode(ui.pqc_audit_report.clone(), ui.break_ui_mode),
             )
         };
-        let agent_socket_hint = match caps.os {
-            "macos" => "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
-            "windows" => r"\\.\pipe\openssh-ssh-agent",
-            _ => "~/.1password/agent.sock",
+        let running = broker_snap.as_ref().is_some_and(|s| s.is_running);
+        let git_only = broker_snap.as_ref().is_some_and(|s| s.git_signing_only);
+        let blocked_start_reason = if sess.locked {
+            Some("Session is locked. Broker sockets are stopped and approvals revoked.")
+        } else if sess.offline_session_enforced {
+            Some("Offline Session is enforced. Broker sockets remain stopped.")
+        } else if sess.security_profile == SecurityProfile::LocalOnly {
+            Some(
+                "Local only keeps Secrets & SSH Broker sockets stopped. Switch to Anonymous cloud \
+                 or Private cloud to start owner-only local sockets.",
+            )
+        } else {
+            None
         };
-        let broker_actions = btn_pair(
-            act_btn(
+        let pid_badge = match broker_snap.as_ref().and_then(|s| s.pid) {
+            Some(pid) if running => format!("Running · PID {pid}"),
+            _ => "Stopped".into(),
+        };
+        let secrets_sock = broker_snap
+            .as_ref()
+            .map(|s| s.secrets_socket_path.as_str())
+            .unwrap_or("<data_dir>/op-broker/secrets.sock");
+        let agent_sock = broker_snap
+            .as_ref()
+            .map(|s| s.agent_socket_path.as_str())
+            .unwrap_or("<data_dir>/op-broker/agent.sock");
+        let upstream_sock = broker_snap
+            .as_ref()
+            .map(|s| s.upstream_agent_path.as_str())
+            .unwrap_or_else(|| match caps.os {
+                "macos" => "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+                "windows" => r"\\.\pipe\openssh-ssh-agent",
+                _ => "~/.1password/agent.sock",
+            });
+        let upstream_avail = broker_snap
+            .as_ref()
+            .is_some_and(|s| s.upstream_agent_available);
+        let known_hosts_path = broker_snap
+            .as_ref()
+            .map(|s| s.known_hosts_path.as_str())
+            .unwrap_or("<data_dir>/op-broker/known_hosts");
+        let known_hosts_count = broker_snap.as_ref().map_or(0, |s| s.known_hosts_count);
+        let active_approvals_count = broker_snap.as_ref().map_or(0, |s| s.active_approvals.len());
+        let policy_error = broker_snap.as_ref().and_then(|s| s.policy_error.clone());
+        let last_error = broker_snap.as_ref().and_then(|s| s.last_error.clone());
+        let recent_audit = broker_snap
+            .as_ref()
+            .map(|s| s.recent_audit.clone())
+            .unwrap_or_default();
+
+        let broker_actions = row_wrap()
+            .child(v_btn(
                 "secrets-broker-toggle",
-                pick(running, "Stop Broker", "Start Broker"),
+                pick(
+                    busy,
+                    "Working…",
+                    pick(running, "Stop Broker", "Start Broker"),
+                ),
                 Btn::Primary,
-                cx.listener(|this, _, _, cx| {
-                    this.update_local_ui(cx, |s| {
-                        s.secrets_broker_running = !s.secrets_broker_running;
-                        s.status_notice = Some(
-                            pick(
-                                s.secrets_broker_running,
-                                "Secrets & SSH Broker started on owner-only local sockets (0 plaintext secrets on agents).",
-                                "Secrets & SSH Broker stopped and all timed SSH approvals revoked.",
-                            )
-                            .into(),
-                        );
-                    });
-                }),
-            ),
-            btn(
+                busy || (!running && blocked_start_reason.is_some()),
+                move |this, cx| this.trigger_secrets_broker_toggle(!running, cx),
+                cx,
+            ))
+            .child(v_btn(
                 "secrets-broker-revoke-all",
                 "Revoke Approvals",
                 Btn::Danger,
-                !running,
-                cx.listener(|this, _, _, cx| {
-                    this.set_local_status_notice(
-                        "Cleared all active timed SSH & 1Password broker approvals immediately."
-                            .into(),
-                        cx,
-                    );
-                }),
-            ),
-        )
-        .into_any_element();
+                busy || !running,
+                |this, cx| this.trigger_secrets_broker_revoke_all(cx),
+                cx,
+            ))
+            .child(v_btn(
+                "secrets-broker-refresh",
+                "Refresh",
+                Btn::Ghost,
+                busy,
+                |this, cx| this.refresh_secrets_broker_snapshot_async(cx),
+                cx,
+            ))
+            .into_any_element();
 
         local_page_shell("local-secrets-broker-page")
             .child(page_header(
                 "Secrets & SSH Broker",
                 Some(
-                    "Per-request owner approval for 1Password secrets, hostbound SSH keys, \
-                     known_hosts pinning, and nested offline Local PQC Audit."
+                    "Real owner-only local sockets (secrets.sock + agent.sock) with OS owner \
+                     presence approval, hostbound SSH verification, and nested offline Local PQC Audit."
                         .into(),
                 ),
                 Some(broker_actions),
                 cx,
             ))
+            .when_some(blocked_start_reason, |el, msg| {
+                el.child(banner(
+                    NoticeTone::Neutral,
+                    "Broker Stopped Under Current Security Posture",
+                    msg,
+                    cx,
+                ))
+            })
+            .when_some(policy_error, |el, msg| {
+                el.child(banner(
+                    NoticeTone::ErrorRed,
+                    "Broker policy.json Invalid (All Requests Blocked)",
+                    msg,
+                    cx,
+                ))
+            })
+            .when_some(last_error, |el, msg| {
+                el.child(banner(NoticeTone::ErrorRed, "Broker Socket Error", msg, cx))
+            })
             .child(grouped_rows(
                 "secrets-broker-policy-group",
                 [
                     row_sub(
-                        "Broker Status & Upstream SSH Agent",
+                        "Broker Socket Lifecycle & Active Approvals",
                         format!(
-                            "Upstream socket ({}): {agent_socket_hint}",
-                            friendly_os_name(caps.os)
+                            "Secrets socket: {} · SSH agent socket: {} · {} active timed {}",
+                            middle_truncate(secrets_sock, 48),
+                            middle_truncate(agent_sock, 48),
+                            active_approvals_count,
+                            pick(active_approvals_count == 1, "approval", "approvals")
                         ),
                         local_boundary_pill(
-                            pick(running, "Running · Owner-only", "Stopped"),
+                            &pid_badge,
                             if running {
                                 PrivacyBadgeTone::LocalOnly
                             } else {
@@ -703,31 +939,88 @@ impl WorkspaceWindow {
                         ),
                         cx,
                     ),
-                    self.local_check_row(
-                        "Git Signing Only Guard",
-                        "Restricts forwarded SSH keys to git commit/tag signing (blocks remote login).",
-                        (
-                            "secrets-git-signing-only",
-                            "Enforce git signing only",
-                            git_only,
-                            false,
+                    row_sub(
+                        "Upstream SSH / 1Password Agent",
+                        format!(
+                            "Upstream ({}): {}",
+                            friendly_os_name(caps.os),
+                            middle_truncate(upstream_sock, 62)
                         ),
-                        |s, v| s.git_signing_only = v,
+                        local_boundary_pill(
+                            pick(upstream_avail, "Detected", "Not detected"),
+                            if upstream_avail {
+                                PrivacyBadgeTone::LocalOnly
+                            } else {
+                                PrivacyBadgeTone::Neutral
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ),
+                    row_sub(
+                        "Git Signing Only Guard (policy.json)",
+                        "Restricts forwarded SSH keys to git commit/tag signing (blocks remote \
+                         login) and revokes active approvals on change.",
+                        v_btn(
+                            "secrets-git-signing-only",
+                            pick(
+                                git_only,
+                                "Git Signing Only: ON",
+                                "Git Signing Only: OFF",
+                            ),
+                            if git_only { Btn::Primary } else { Btn::Ghost },
+                            busy,
+                            move |this, cx| {
+                                this.trigger_secrets_broker_git_signing_only(!git_only, cx)
+                            },
+                            cx,
+                        ),
                         cx,
                     ),
                     kv_sub(
-                        "Pinned known_hosts & Audit Log",
-                        "Hostbound OpenSSH 8.9+ verification with secret-free rotating audit.log (owner-only 0600).",
-                        "~/.local/share/op-broker/known_hosts",
+                        "Pinned known_hosts & Secret-Free Audit Log",
+                        format!(
+                            "Hostbound OpenSSH 8.9+ verification · {} pinned · {}",
+                            human_plural(known_hosts_count, "host", "hosts"),
+                            middle_truncate(known_hosts_path, 52)
+                        ),
+                        format!(
+                            "{} audit {}",
+                            recent_audit.len(),
+                            pick(recent_audit.len() == 1, "entry", "entries")
+                        ),
                         cx,
                     ),
                 ],
                 cx,
             ))
+            .when(!recent_audit.is_empty(), |el| {
+                el.child(
+                    section_card(
+                        "secrets-broker-audit-card",
+                        format!("Recent Broker Audit ({})", recent_audit.len()),
+                        Some("Secret-free rotating audit.log (owner-only 0600).".into()),
+                        cx,
+                    )
+                    .children(recent_audit.into_iter().take(6).enumerate().map(
+                        |(ix, entry)| {
+                            selectable_mono(
+                                format!("secrets-audit-row-{ix}"),
+                                format!(
+                                    "[{}] {} · {} · {} ({})",
+                                    entry.ts, entry.kind, entry.decision, entry.summary, entry.host
+                                ),
+                                cx,
+                            )
+                        },
+                    )),
+                )
+            })
             .child(header_bar(
                 "Local PQC Audit (Offline-First)",
                 Some(
-                    "Scans local SSH public keys, ~/.ssh/config hybrid KEX, and local AEAD storage with zero network egress."
+                    "Scans local SSH public keys, ~/.ssh/config hybrid KEX, and local AEAD \
+                     storage with zero network egress."
                         .into(),
                 ),
                 Some(

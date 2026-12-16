@@ -12,6 +12,9 @@ use crate::spheres::local::catalog::{LocalPqcAuditReport, LoopbackServerEntry, M
 use crate::spheres::local::model_download::ActiveModelDownload;
 use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
 use crate::state::LocalSubTab;
+use cloak_core::local_models_studio::{
+    HfMlxInspection, HfRepoInspection, HfSearchResponse, ModelArtifact, PinnedArtifactStoreData,
+};
 use cloak_core::models::{CatalogModelSpec, InstalledModelStatus};
 use cloak_core::notebooks::{
     NotebookDocument, NotebookLibrarySnapshot, NotebookTemplateKind, ProposedCellEdit,
@@ -24,6 +27,11 @@ use cloak_desktop_service::domains::benchmarks::{
 };
 use cloak_desktop_service::domains::legacy_chat_import::{LegacyChatImportReport, LegacyStoreKind};
 use cloak_desktop_service::domains::preferences::OnefoldImportPreviewWithConflicts;
+use cloak_desktop_service::{
+    BUILTIN_RENEWAL_RECIPE_ID, CloudRecipeBriefPreview, DocumentRecipe, KvCacheRuntimeSnapshot,
+    PersistedImportedModel, RecipeComparisonReport, RecipeReadinessCheckItem, RecipeRunResult,
+    SecretsBrokerRuntimeSnapshot,
+};
 use cloak_ui_kit::BreakUiMode;
 use gpui_kit::component::VirtualListScrollHandle;
 use gpui_kit::component::diff::{DiffFile, DiffMode, DiffState};
@@ -201,6 +209,53 @@ pub(crate) struct WebsiteSearchHit {
     pub snippet: String,
 }
 
+/// Sub-tabs inside `Local -> Recipes` separating the `0.11.5` document-recipe shelf from the
+/// Wave 6B Scrubbed Chat JSONL dataset builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RecipesSubTab {
+    #[default]
+    RunRecipe,
+    DraftManage,
+    OfflineReadiness,
+    ScrubbedJsonl,
+}
+
+impl RecipesSubTab {
+    pub const ALL: &'static [Self] = &[
+        Self::RunRecipe,
+        Self::DraftManage,
+        Self::OfflineReadiness,
+        Self::ScrubbedJsonl,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::RunRecipe => "recipes-tab-run",
+            Self::DraftManage => "recipes-tab-draft",
+            Self::OfflineReadiness => "recipes-tab-readiness",
+            Self::ScrubbedJsonl => "recipes-tab-jsonl",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RunRecipe => "Run Recipe",
+            Self::DraftManage => "Draft & Manage",
+            Self::OfflineReadiness => "Offline Readiness",
+            Self::ScrubbedJsonl => "Scrubbed Chat JSONL",
+        }
+    }
+}
+
+/// Verified fresh passage opened from a `Local -> Recipes` match or comparison finding.
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedRecipeCitation {
+    pub relative_path: String,
+    pub citation: String,
+    pub passage: String,
+    pub folder_name: String,
+}
+
 /// Real Privacy-Shield-scrubbed recipe preview over actual local workspace turns.
 #[derive(Debug, Clone)]
 pub(crate) struct RecipePreviewResult {
@@ -252,6 +307,18 @@ pub(crate) struct LocalUiState {
     pub website_delete_gen: u64,
     pub website_search_gen: u64,
     pub recipe_gen: u64,
+    pub kv_cache_gen: u64,
+    pub inference_policy_gen: u64,
+    pub studio_inspect_gen: u64,
+    pub studio_search_gen: u64,
+    pub studio_import_gen: u64,
+    pub secrets_broker_gen: u64,
+    pub recipes_load_gen: u64,
+    pub recipes_mutate_gen: u64,
+    pub recipes_run_gen: u64,
+    pub recipes_verify_gen: u64,
+    pub recipes_export_gen: u64,
+    pub recipes_readiness_gen: u64,
 
     // Transient notices & cross-sphere return link
     pub status_notice: Option<String>,
@@ -268,6 +335,21 @@ pub(crate) struct LocalUiState {
     pub kv_cache_sealed: bool,
     pub kv_cache_entries: usize,
     pub kv_cache_bytes: u64,
+    pub kv_cache_snapshot: Option<KvCacheRuntimeSnapshot>,
+    pub kv_cache_busy: bool,
+    pub inference_policy_loaded: bool,
+    pub studio_format_mlx: bool,
+    pub studio_inspecting: bool,
+    pub studio_searching: bool,
+    pub studio_importing: bool,
+    pub studio_local_artifact: Option<ModelArtifact>,
+    pub studio_hf_gguf: Option<HfRepoInspection>,
+    pub studio_hf_mlx: Option<HfMlxInspection>,
+    pub studio_hf_selected_candidate: Option<String>,
+    pub studio_hf_search: Option<HfSearchResponse>,
+    pub studio_error: Option<String>,
+    pub studio_imported_models: Vec<PersistedImportedModel>,
+    pub studio_pinned_store: PinnedArtifactStoreData,
     pub staged_decision_enabled: bool,
     pub thinking_budget_tokens: u32,
     pub repetition_guard_enabled: bool,
@@ -324,6 +406,25 @@ pub(crate) struct LocalUiState {
     pub recipe_format: &'static str,
     pub recipe_running: bool,
     pub recipe_preview: Option<RecipePreviewResult>,
+    pub recipes_tab: RecipesSubTab,
+    pub recipes_loaded: bool,
+    pub recipes_shelf: Vec<DocumentRecipe>,
+    pub recipes_shelf_error: Option<String>,
+    pub recipes_selected_id: String,
+    pub recipes_selected_collection_id: Option<String>,
+    pub recipes_editing_id: Option<String>,
+    pub recipes_running_match: bool,
+    pub recipes_exporting: bool,
+    pub recipes_readiness_running: bool,
+    pub recipes_run_result: Option<RecipeRunResult>,
+    pub recipes_comparison: Option<RecipeComparisonReport>,
+    pub recipes_verified_citation: Option<VerifiedRecipeCitation>,
+    pub recipes_citation_error: Option<String>,
+    pub recipes_export_notice: Option<String>,
+    pub recipes_cloud_preview: Option<CloudRecipeBriefPreview>,
+    pub recipes_cloud_error: Option<String>,
+    pub recipes_readiness_checks: Vec<RecipeReadinessCheckItem>,
+    pub recipes_last_policy_epoch: u64,
 
     // Voice & Media
     pub voice_translate_pair: &'static str,
@@ -363,9 +464,18 @@ pub(crate) struct LocalUiState {
     pub inbox_note_input: Option<Entity<InputState>>,
     pub legacy_import_path_input: Option<Entity<InputState>>,
     pub notebook_import_path_input: Option<Entity<InputState>>,
+    pub studio_local_path_input: Option<Entity<InputState>>,
+    pub studio_hf_repo_input: Option<Entity<InputState>>,
+    pub studio_hf_search_input: Option<Entity<InputState>>,
+    pub recipes_brief_input: Option<Entity<InputState>>,
+    pub recipes_title_input: Option<Entity<InputState>>,
+    pub recipes_phrases_input: Option<Entity<InputState>>,
 
     // Secrets & SSH + nested Local PQC Audit (always run off UI thread)
     pub secrets_broker_running: bool,
+    pub secrets_broker_busy: bool,
+    pub secrets_broker_loaded: bool,
+    pub secrets_broker_snapshot: Option<SecretsBrokerRuntimeSnapshot>,
     pub git_signing_only: bool,
     pub pqc_audit_running: bool,
     pub pqc_audit_report: Option<LocalPqcAuditReport>,
@@ -415,6 +525,18 @@ impl Default for LocalUiState {
             website_delete_gen: 1,
             website_search_gen: 1,
             recipe_gen: 1,
+            kv_cache_gen: 1,
+            inference_policy_gen: 1,
+            studio_inspect_gen: 1,
+            studio_search_gen: 1,
+            studio_import_gen: 1,
+            secrets_broker_gen: 1,
+            recipes_load_gen: 1,
+            recipes_mutate_gen: 1,
+            recipes_run_gen: 1,
+            recipes_verify_gen: 1,
+            recipes_export_gen: 1,
+            recipes_readiness_gen: 1,
             status_notice: None,
             return_deep_link: None,
             model_category: ModelCategoryTab::EverydayAgentic,
@@ -427,7 +549,22 @@ impl Default for LocalUiState {
             kv_cache_sealed: false,
             kv_cache_entries: 0,
             kv_cache_bytes: 0,
-            staged_decision_enabled: true,
+            kv_cache_snapshot: None,
+            kv_cache_busy: false,
+            inference_policy_loaded: false,
+            studio_format_mlx: false,
+            studio_inspecting: false,
+            studio_searching: false,
+            studio_importing: false,
+            studio_local_artifact: None,
+            studio_hf_gguf: None,
+            studio_hf_mlx: None,
+            studio_hf_selected_candidate: None,
+            studio_hf_search: None,
+            studio_error: None,
+            studio_imported_models: Vec::new(),
+            studio_pinned_store: PinnedArtifactStoreData::default(),
+            staged_decision_enabled: false,
             thinking_budget_tokens: 2048,
             repetition_guard_enabled: true,
             speculative_mode: "DFlash 2 / MTP",
@@ -479,6 +616,25 @@ impl Default for LocalUiState {
             recipe_format: "ChatML JSONL",
             recipe_running: false,
             recipe_preview: None,
+            recipes_tab: RecipesSubTab::RunRecipe,
+            recipes_loaded: false,
+            recipes_shelf: vec![DocumentRecipe::built_in_renewal_review()],
+            recipes_shelf_error: None,
+            recipes_selected_id: BUILTIN_RENEWAL_RECIPE_ID.into(),
+            recipes_selected_collection_id: None,
+            recipes_editing_id: None,
+            recipes_running_match: false,
+            recipes_exporting: false,
+            recipes_readiness_running: false,
+            recipes_run_result: None,
+            recipes_comparison: None,
+            recipes_verified_citation: None,
+            recipes_citation_error: None,
+            recipes_export_notice: None,
+            recipes_cloud_preview: None,
+            recipes_cloud_error: None,
+            recipes_readiness_checks: Vec::new(),
+            recipes_last_policy_epoch: 0,
             voice_translate_pair: "English -> Spanish (offline)",
             media_scroll: VirtualListScrollHandle::new(),
             inbox_items: Vec::new(),
@@ -512,8 +668,17 @@ impl Default for LocalUiState {
             inbox_note_input: None,
             legacy_import_path_input: None,
             notebook_import_path_input: None,
+            studio_local_path_input: None,
+            studio_hf_repo_input: None,
+            studio_hf_search_input: None,
+            recipes_brief_input: None,
+            recipes_title_input: None,
+            recipes_phrases_input: None,
             secrets_broker_running: false,
-            git_signing_only: true,
+            secrets_broker_busy: false,
+            secrets_broker_loaded: false,
+            secrets_broker_snapshot: None,
+            git_signing_only: false,
             pqc_audit_running: false,
             pqc_audit_report: None,
             pqc_scroll: VirtualListScrollHandle::new(),
@@ -547,6 +712,33 @@ impl LocalUiState {
             self.website_import_phase = WebsiteImportPhase::Idle;
         }
         self.website_import_gen = self.website_import_gen.saturating_add(1);
+        self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
+        self.studio_search_gen = self.studio_search_gen.saturating_add(1);
+        self.studio_inspecting = false;
+        self.studio_searching = false;
+        self.recipes_cloud_preview = None;
+        self.recipes_cloud_error = None;
+    }
+
+    /// Immediately invalidates all collection- and recipe-scoped match, comparison, citation,
+    /// export, and readiness state whenever the selected collection, selected recipe, lock state,
+    /// or security policy changes.
+    pub fn invalidate_recipes_scoped_state(&mut self) {
+        self.recipes_run_gen = self.recipes_run_gen.saturating_add(1);
+        self.recipes_verify_gen = self.recipes_verify_gen.saturating_add(1);
+        self.recipes_export_gen = self.recipes_export_gen.saturating_add(1);
+        self.recipes_readiness_gen = self.recipes_readiness_gen.saturating_add(1);
+        self.recipes_running_match = false;
+        self.recipes_exporting = false;
+        self.recipes_readiness_running = false;
+        self.recipes_run_result = None;
+        self.recipes_comparison = None;
+        self.recipes_verified_citation = None;
+        self.recipes_citation_error = None;
+        self.recipes_export_notice = None;
+        self.recipes_cloud_preview = None;
+        self.recipes_cloud_error = None;
+        self.recipes_readiness_checks.clear();
     }
 
     pub fn on_session_locked(&mut self) {
@@ -555,8 +747,14 @@ impl LocalUiState {
         self.website_search_gen = self.website_search_gen.saturating_add(1);
         self.notebook_launch_gen = self.notebook_launch_gen.saturating_add(1);
         self.recipe_gen = self.recipe_gen.saturating_add(1);
+        self.recipes_load_gen = self.recipes_load_gen.saturating_add(1);
+        self.recipes_mutate_gen = self.recipes_mutate_gen.saturating_add(1);
+        self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
+        self.secrets_broker_busy = false;
+        self.secrets_broker_running = false;
         self.recipe_running = false;
         self.recipe_preview = None;
+        self.invalidate_recipes_scoped_state();
         self.website_opened = None;
         self.website_searching = false;
         self.website_search_hits.clear();
@@ -592,6 +790,13 @@ impl LocalUiState {
         self.recipe_gen = self.recipe_gen.saturating_add(1);
         self.recipe_running = false;
         self.recipe_preview = None;
+        self.invalidate_recipes_scoped_state();
+        self.kv_cache_gen = self.kv_cache_gen.saturating_add(1);
+        self.kv_cache_busy = false;
+        self.studio_import_gen = self.studio_import_gen.saturating_add(1);
+        self.studio_importing = false;
+        self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
+        self.secrets_broker_busy = false;
     }
 
     pub fn enforce_policy_teardown(
@@ -610,6 +815,8 @@ impl LocalUiState {
         let has_online = self.active_download.is_some()
             || has_bench_submit
             || has_website
+            || self.studio_searching
+            || self.studio_inspecting
             || self.swarm_seeding_enabled
             || self.swarm_pending_p2p_repo.is_some();
         let downgraded = (self.last_online_allowed && !online_allowed)
@@ -639,6 +846,14 @@ impl LocalUiState {
                 self.website_import_phase = WebsiteImportPhase::Idle;
             }
             self.website_import_gen = self.website_import_gen.saturating_add(1);
+            if self.studio_searching || self.studio_inspecting {
+                self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
+                self.studio_search_gen = self.studio_search_gen.saturating_add(1);
+                self.studio_searching = false;
+                self.studio_inspecting = false;
+            }
+            self.recipes_cloud_preview = None;
+            self.recipes_cloud_error = None;
             self.status_notice = match (had_dl, had_swarm, had_submit, has_website) {
                 (true, true, _, _) => Some(
                     "Privacy mode tightened: cancelled model download and stopped P2P seeding."
@@ -908,6 +1123,32 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         window,
         cx,
     );
+    let studio_local_path_input = mk(
+        "Absolute path to a local .gguf file or MLX snapshot directory...",
+        window,
+        cx,
+    );
+    let studio_hf_repo_input = mk(
+        "Hugging Face repo (e.g. Qwen/Qwen3-8B-GGUF or mlx-community/Qwen3-8B-4bit)",
+        window,
+        cx,
+    );
+    let studio_hf_search_input = mk(
+        "Search Hugging Face GGUF / MLX repos (Private cloud only)...",
+        window,
+        cx,
+    );
+    let recipes_brief_input = mk(
+        "Describe clauses to find with fictional terms (e.g. auto-renewal and 30-day notice)...",
+        window,
+        cx,
+    );
+    let recipes_title_input = mk("Recipe title (e.g. Lease Notice Check)", window, cx);
+    let recipes_phrases_input = mk(
+        "1–12 search phrases separated by commas or newlines (e.g. renew, nonrenewal, 30 days)",
+        window,
+        cx,
+    );
 
     let win_key = window_id.to_owned();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
@@ -944,6 +1185,12 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
             st.inbox_note_input = Some(inbox_note_input);
             st.legacy_import_path_input = Some(legacy_import_path_input);
             st.notebook_import_path_input = Some(notebook_import_path_input);
+            st.studio_local_path_input = Some(studio_local_path_input);
+            st.studio_hf_repo_input = Some(studio_hf_repo_input);
+            st.studio_hf_search_input = Some(studio_hf_search_input);
+            st.recipes_brief_input = Some(recipes_brief_input);
+            st.recipes_title_input = Some(recipes_title_input);
+            st.recipes_phrases_input = Some(recipes_phrases_input);
             cx.notify();
         }
     });
