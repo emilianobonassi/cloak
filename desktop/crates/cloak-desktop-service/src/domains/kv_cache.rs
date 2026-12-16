@@ -30,24 +30,25 @@ use cloak_core::models::detect_system_memory_gib;
 use cloak_core::privacy_shield::PrivacyShield;
 use cloak_core::rag::{LocalFolderRagIndex, RagError};
 use cloak_core::secrets_broker::{
-    ApproverFn, KeySetting, SecretsBroker, SecretsBrokerApprovalSnapshot, SecretsBrokerAuditEntry,
-    SecretsBrokerPolicy,
+    ApproverFn, SecretsBroker, SecretsBrokerApprovalSnapshot, SecretsBrokerAuditEntry,
+    SecretsBrokerPolicy, resolve_op_path,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::{
     SecretStore, make_owner_only_dir, reject_symlink_path, set_owner_only_file_permissions,
     write_owner_only_atomically,
 };
+use cloak_platform::OwnerPresenceAuth;
 use rand::RngCore;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
+use uuid::Uuid;
 
 use crate::domains::model_share::{
     AdoptedLocalModelEntry, available_volume_bytes, compute_imported_model_key,
 };
 use crate::domains::workspace_agent::runtime::{imported_model_labels, inspect_imported_model};
-#[cfg(unix)]
 use crate::domains::workspace_agent::sha256_hex;
 use crate::service::{DesktopService, ServiceInner, wire_to_profile};
 
@@ -87,13 +88,22 @@ struct ServiceKvSlot {
     kv: Arc<Mutex<KvCacheOwnerState>>,
     kv_op_lock: Arc<Mutex<()>>,
     shred_in_flight: Arc<AtomicBool>,
+    inference_policy_lock: Arc<Mutex<()>>,
     inference_policy: Arc<Mutex<Option<LocalInferencePolicy>>>,
+    import_lock: Arc<Mutex<()>>,
     secrets_broker: Arc<Mutex<Option<SecretsBrokerSlot>>>,
 }
 
 type ServiceKvRegistry = Vec<(Weak<Mutex<ServiceInner>>, Arc<ServiceKvSlot>)>;
 
 static SERVICE_KV_SLOTS: OnceLock<Mutex<ServiceKvRegistry>> = OnceLock::new();
+
+fn prune_dead_service_kv_slots() {
+    if let Some(registry) = SERVICE_KV_SLOTS.get() {
+        let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(weak, _)| weak.strong_count() > 0);
+    }
+}
 
 fn kv_slot_for_service(svc: &DesktopService) -> Arc<ServiceKvSlot> {
     let target = Arc::downgrade(&svc.inner);
@@ -116,7 +126,9 @@ fn kv_slot_for_service(svc: &DesktopService) -> Arc<ServiceKvSlot> {
         })),
         kv_op_lock: Arc::new(Mutex::new(())),
         shred_in_flight: Arc::new(AtomicBool::new(false)),
+        inference_policy_lock: Arc::new(Mutex::new(())),
         inference_policy: Arc::new(Mutex::new(None)),
+        import_lock: Arc::new(Mutex::new(())),
         secrets_broker: Arc::new(Mutex::new(None)),
     });
     guard.push((target, Arc::clone(&slot)));
@@ -542,10 +554,12 @@ pub struct SecretsBrokerRuntimeSnapshot {
     pub base_dir: String,
     pub secrets_socket_path: String,
     pub agent_socket_path: String,
+    pub op_cli_path: Option<String>,
     pub upstream_agent_path: String,
     pub upstream_agent_available: bool,
     pub known_hosts_path: String,
     pub known_hosts_count: usize,
+    pub configured_ssh_keys_count: usize,
     pub policy_present: bool,
     pub policy_error: Option<String>,
     pub git_signing_only: bool,
@@ -556,21 +570,20 @@ pub struct SecretsBrokerRuntimeSnapshot {
 
 fn broker_base_dir_for_data_dir(data_dir: &Path) -> PathBuf {
     let preferred = data_dir.join("op-broker");
+    // Guard against Unix & Windows AF_UNIX `sockaddr_un.sun_path` (~104–108 byte) limits on deep paths.
+    let probe_len = preferred.join("secrets.sock.tmp.9999999").as_os_str().len();
+    if probe_len < 96 {
+        return preferred;
+    }
+    let tag = &sha256_hex(data_dir.to_string_lossy().as_bytes())[..12];
+    let temp_cand = std::env::temp_dir().join(format!("ckb-{tag}"));
     #[cfg(unix)]
     {
-        // Guard against macOS/Linux `sockaddr_un.sun_path` (~104 byte) limit on deep temp paths.
-        let probe_len = preferred.join("secrets.sock.tmp.9999999").as_os_str().len();
-        if probe_len < 96 {
-            preferred
-        } else {
-            let tag = &sha256_hex(data_dir.to_string_lossy().as_bytes())[..12];
-            std::env::temp_dir().join(format!("ckb-{tag}"))
+        if temp_cand.join("secrets.sock.tmp.9999999").as_os_str().len() >= 96 {
+            return PathBuf::from("/tmp").join(format!("ckb-{tag}"));
         }
     }
-    #[cfg(not(unix))]
-    {
-        preferred
-    }
+    temp_cand
 }
 
 fn user_home_dir() -> PathBuf {
@@ -581,41 +594,162 @@ fn user_home_dir() -> PathBuf {
 }
 
 fn policy_has_git_signing_only(policy: &SecretsBrokerPolicy) -> bool {
-    if policy.key_settings.is_empty() {
+    if policy.ssh_keys.is_empty() {
         return false;
     }
-    policy.key_settings.values().all(|ks| ks.git_signing_only)
+    policy.ssh_keys.iter().all(|k| {
+        policy
+            .key_settings
+            .get(k)
+            .is_some_and(|ks| ks.git_signing_only)
+    })
 }
 
-fn build_secrets_broker(svc: &DesktopService, base_dir: PathBuf) -> Arc<SecretsBroker> {
-    let svc_weak = Arc::downgrade(&svc.inner);
-    let svc_for_auth = svc.clone();
-    let approver: ApproverFn = Arc::new(move |reason, _timeout_secs| {
-        let Some(arc) = svc_weak.upgrade() else {
-            return (false, "Cloak desktop service stopped.".into());
-        };
-        let (locked, fixture, live_gen) = {
-            let g = arc.lock().unwrap_or_else(|e| e.into_inner());
-            (g.meta.locked, g.fixture_mode, g.meta.service_generation)
-        };
-        if locked {
+struct WeakAuthFlagGuard {
+    svc_weak: Weak<Mutex<ServiceInner>>,
+    armed: bool,
+}
+
+impl Drop for WeakAuthFlagGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(arc) = self.svc_weak.upgrade()
+            && let Ok(mut g) = arc.lock()
+        {
+            g.os_auth_in_progress = false;
+        }
+    }
+}
+
+fn verify_broker_owner_presence(
+    svc_weak: &Weak<Mutex<ServiceInner>>,
+    owner_presence_auth: &Arc<dyn OwnerPresenceAuth>,
+    owner_principal_id: Uuid,
+    device_id: &str,
+    reason: &str,
+) -> (bool, String) {
+    let Some(arc) = svc_weak.upgrade() else {
+        return (false, "Cloak desktop service stopped.".into());
+    };
+    let (live_gen, start_lock_epoch) = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.meta.locked {
             return (false, "Cloak session is locked.".into());
         }
-        if fixture {
+        if g.fixture_mode {
             return (
                 false,
                 "Fixture mode blocks live 1Password/SSH secret approvals.".into(),
             );
         }
-        match svc_for_auth.request_owner_presence(reason, live_gen) {
-            Ok(_) => (true, "approved".into()),
-            Err(err) => (false, err.to_string()),
+        if g.meta.offline_session_enforced {
+            return (false, "Offline Session blocks broker approvals.".into());
         }
+        if wire_to_profile(&g.meta.security_profile) == SecurityProfile::LocalOnly {
+            return (false, "Local only blocks broker approvals.".into());
+        }
+        if g.os_auth_in_progress {
+            return (false, "Owner authentication is already in progress.".into());
+        }
+        g.os_auth_in_progress = true;
+        (g.meta.service_generation, g.presence_lock_epoch)
+    };
+    let mut guard = WeakAuthFlagGuard {
+        svc_weak: Weak::clone(svc_weak),
+        armed: true,
+    };
+    let nonce = Uuid::new_v4().to_string();
+    let principal = owner_principal_id.to_string();
+    let auth_res = owner_presence_auth
+        .verify_presence_evidence(&principal, device_id, reason, live_gen, &nonce);
+    guard.armed = false;
+    let Some(arc_after) = svc_weak.upgrade() else {
+        return (false, "Cloak desktop service stopped.".into());
+    };
+    let mut g = arc_after.lock().unwrap_or_else(|e| e.into_inner());
+    g.os_auth_in_progress = false;
+    if g.meta.locked
+        || g.meta.offline_session_enforced
+        || wire_to_profile(&g.meta.security_profile) == SecurityProfile::LocalOnly
+    {
+        return (
+            false,
+            "Cloak posture locked or tightened during approval.".into(),
+        );
+    }
+    match auth_res {
+        Ok(payload)
+            if payload.verified
+                && payload.auth_generation == g.meta.service_generation
+                && g.presence_lock_epoch == start_lock_epoch
+                && payload.nonce == nonce =>
+        {
+            (true, "approved".into())
+        }
+        Ok(_) => (
+            false,
+            "Owner presence evidence was stale or invalid.".into(),
+        ),
+        Err(err) => (false, err.to_string()),
+    }
+}
+
+fn build_secrets_broker(svc: &DesktopService, base_dir: PathBuf) -> Arc<SecretsBroker> {
+    // Capture ONLY Weak<Mutex<ServiceInner>> (NEVER strong DesktopService!) to avoid Arc cycles
+    // that would leak ServiceInner and live Unix sockets past DesktopService drop.
+    let svc_weak = Arc::downgrade(&svc.inner);
+    let owner_presence_auth = Arc::clone(&svc.owner_presence_auth);
+    let owner_principal_id = svc.owner_principal_id;
+    let device_id = svc.device_id.clone();
+    let approver: ApproverFn = Arc::new(move |reason, _timeout_secs| {
+        verify_broker_owner_presence(
+            &svc_weak,
+            &owner_presence_auth,
+            owner_principal_id,
+            &device_id,
+            reason,
+        )
     });
     let home = user_home_dir();
     let mut broker = SecretsBroker::new(&home, approver, None);
     broker.base_dir = base_dir;
     Arc::new(broker)
+}
+
+fn spawn_broker_lifecycle_watchdog(
+    svc_weak: Weak<Mutex<ServiceInner>>,
+    broker_weak: Weak<SecretsBroker>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("cloak-broker-watchdog".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let Some(broker) = broker_weak.upgrade() else {
+                    break;
+                };
+                if !broker.is_running() {
+                    break;
+                }
+                let should_stop = match svc_weak.upgrade() {
+                    None => true,
+                    Some(arc) => {
+                        let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+                        g.meta.locked
+                            || g.meta.offline_session_enforced
+                            || wire_to_profile(&g.meta.security_profile)
+                                == SecurityProfile::LocalOnly
+                    }
+                };
+                if should_stop {
+                    broker.stop();
+                    if svc_weak.strong_count() == 0 {
+                        prune_dead_service_kv_slots();
+                    }
+                    break;
+                }
+            }
+        });
 }
 
 fn snapshot_from_broker(
@@ -644,6 +778,7 @@ fn snapshot_from_broker(
     } else {
         Vec::new()
     };
+    let op_cli_path = resolve_op_path(&policy.op_path);
     let upstream_agent_available = Path::new(&broker.upstream_agent_path).exists();
     SecretsBrokerRuntimeSnapshot {
         is_running: running,
@@ -651,10 +786,12 @@ fn snapshot_from_broker(
         base_dir: broker.base_dir.to_string_lossy().into_owned(),
         secrets_socket_path: broker.secrets_socket_path().to_string_lossy().into_owned(),
         agent_socket_path: broker.agent_socket_path().to_string_lossy().into_owned(),
+        op_cli_path,
         upstream_agent_path: broker.upstream_agent_path.clone(),
         upstream_agent_available,
         known_hosts_path: broker.known_hosts_path().to_string_lossy().into_owned(),
         known_hosts_count,
+        configured_ssh_keys_count: policy.ssh_keys.len(),
         policy_present,
         policy_error: policy.error.clone(),
         git_signing_only: policy_has_git_signing_only(&policy),
@@ -713,9 +850,11 @@ pub struct DocumentRecipe {
     pub built_in: bool,
 }
 
-#[derive(Debug, Deserialize)]
+/// Wire-compatible SQLite JSON record matching `windows/src-tauri/src/recipes.rs`
+/// (`#[serde(deny_unknown_fields)] struct Recipe { title, phrases }`).
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawDraftRecipeJson {
+struct StoredRecipeWire {
     title: String,
     phrases: Vec<String>,
 }
@@ -796,7 +935,7 @@ impl DocumentRecipe {
         if candidate.len() > 12_000 {
             return Err("The drafted recipe is too large (max 12 KB).".into());
         }
-        let parsed: RawDraftRecipeJson = serde_json::from_str(candidate).map_err(|_| {
+        let parsed: StoredRecipeWire = serde_json::from_str(candidate).map_err(|_| {
             "Draft must be a JSON object with only \"title\" and \"phrases\" (1–12 items)."
                 .to_owned()
         })?;
@@ -896,6 +1035,7 @@ pub struct RecipeComparisonReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudRecipeBriefPreview {
+    pub source_brief: String,
     pub destination: String,
     pub privacy_profile: String,
     pub scrubbed_brief: String,
@@ -977,14 +1117,32 @@ fn open_recipes_db_for_write(data_dir: &Path) -> Result<Connection, String> {
          );",
     )
     .map_err(|e| format!("Could not initialize recipes.sqlite3 schema: {e}"))?;
-    let builtin = DocumentRecipe::built_in_renewal_review();
-    if let Ok(doc) = serde_json::to_string(&builtin) {
-        let _ = db.execute(
-            "INSERT INTO recipes(name, document) VALUES(?1, ?2) ON CONFLICT(name) DO NOTHING",
-            params![builtin.id, doc],
-        );
-    }
     Ok(db)
+}
+
+fn find_matching_recipe_db_keys(
+    tx: &rusqlite::Transaction<'_>,
+    canonical_id: &str,
+) -> Result<Vec<(String, Option<DocumentRecipe>)>, String> {
+    let mut stmt = tx
+        .prepare("SELECT name, document FROM recipes")
+        .map_err(|e| format!("Could not inspect saved recipes: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| format!("Could not read saved recipes: {e}"))?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let (db_key, doc) = row.map_err(|e| format!("Could not read recipe row: {e}"))?;
+        let parsed = parse_recipe_row(&doc).ok();
+        let key_folded = fold_match_text(db_key.trim());
+        let matches_id = db_key == canonical_id
+            || key_folded == canonical_id
+            || parsed.as_ref().is_some_and(|rec| rec.id == canonical_id);
+        if matches_id {
+            matches.push((db_key, parsed));
+        }
+    }
+    Ok(matches)
 }
 
 fn parse_recipe_row(doc: &str) -> Result<DocumentRecipe, String> {
@@ -1036,36 +1194,43 @@ pub fn save_document_recipe(
     if recipe.id == BUILTIN_RENEWAL_RECIPE_ID {
         return Err("Choose a name different from the built-in Renewal Review recipe.".into());
     }
-    if replacing_id == Some(BUILTIN_RENEWAL_RECIPE_ID) {
+    let replacing_folded = replacing_id.map(DocumentRecipe::canonical_id);
+    if replacing_folded.as_deref() == Some(BUILTIN_RENEWAL_RECIPE_ID) {
         return Err("The built-in Renewal Review recipe cannot be modified.".into());
     }
     let mut db = open_recipes_db_for_write(data_dir)?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("Could not begin recipe save transaction: {e}"))?;
-    let existing_same_key: Option<String> = tx
-        .query_row(
-            "SELECT document FROM recipes WHERE name = ?1",
-            params![&recipe.id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("Could not check existing recipe name: {e}"))?;
 
-    let is_replacing_same = replacing_id.is_some_and(|old| old == recipe.id);
-    if !is_replacing_same && let Some(prev_raw) = existing_same_key {
-        let prev = parse_recipe_row(&prev_raw).ok();
-        if prev.as_ref() != Some(&recipe) {
-            return Err("A different saved recipe already uses that name.".into());
+    let existing_same = find_matching_recipe_db_keys(&tx, &recipe.id)?;
+    let is_replacing_same = replacing_folded.as_deref() == Some(recipe.id.as_str());
+    if !is_replacing_same
+        && existing_same
+            .iter()
+            .any(|(_, prev)| prev.as_ref() != Some(&recipe))
+    {
+        return Err("A different saved recipe already uses that name.".into());
+    }
+
+    if let Some(old_id) = replacing_folded.as_deref() {
+        for (db_key, _) in find_matching_recipe_db_keys(&tx, old_id)? {
+            tx.execute("DELETE FROM recipes WHERE name = ?1", params![db_key])
+                .map_err(|e| format!("Could not replace prior recipe entry: {e}"))?;
         }
     }
-    if let Some(old_id) = replacing_id
-        && old_id != recipe.id
-    {
-        tx.execute("DELETE FROM recipes WHERE name = ?1", params![old_id])
-            .map_err(|e| format!("Could not replace prior recipe entry: {e}"))?;
+    for (db_key, _) in existing_same {
+        if db_key != recipe.id {
+            tx.execute("DELETE FROM recipes WHERE name = ?1", params![db_key])
+                .map_err(|e| format!("Could not normalize existing recipe key: {e}"))?;
+        }
     }
-    let doc = serde_json::to_string(&recipe)
+
+    let wire = StoredRecipeWire {
+        title: recipe.title.clone(),
+        phrases: recipe.phrases.clone(),
+    };
+    let doc = serde_json::to_string(&wire)
         .map_err(|e| format!("Could not serialize recipe JSON: {e}"))?;
     tx.execute(
         "INSERT INTO recipes(name, document) VALUES(?1, ?2) \
@@ -1080,7 +1245,10 @@ pub fn save_document_recipe(
 
 /// Deletes a custom recipe from `<data_dir>/recipes.sqlite3`.
 pub fn delete_document_recipe(data_dir: &Path, id: &str) -> Result<bool, String> {
-    let target = id.trim().to_lowercase();
+    let target = DocumentRecipe::canonical_id(id);
+    if target.is_empty() {
+        return Ok(false);
+    }
     if target == BUILTIN_RENEWAL_RECIPE_ID {
         return Err("The built-in Renewal Review recipe cannot be deleted.".into());
     }
@@ -1088,9 +1256,13 @@ pub fn delete_document_recipe(data_dir: &Path, id: &str) -> Result<bool, String>
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| format!("Could not begin recipe delete transaction: {e}"))?;
-    let deleted = tx
-        .execute("DELETE FROM recipes WHERE name = ?1", params![target])
-        .map_err(|e| format!("Could not delete recipe: {e}"))?;
+    let matching_keys = find_matching_recipe_db_keys(&tx, &target)?;
+    let mut deleted = 0usize;
+    for (db_key, _) in matching_keys {
+        deleted += tx
+            .execute("DELETE FROM recipes WHERE name = ?1", params![db_key])
+            .map_err(|e| format!("Could not delete recipe: {e}"))?;
+    }
     tx.commit()
         .map_err(|e| format!("Could not commit recipe delete transaction: {e}"))?;
     Ok(deleted > 0)
@@ -1594,6 +1766,7 @@ pub fn prepare_cloud_recipe_brief_preview(
         SecurityProfile::PrivateCloud => "Private cloud (NEAR TEE)",
     };
     Ok(CloudRecipeBriefPreview {
+        source_brief: trimmed.to_owned(),
         destination: "NEAR Cloud (reviewed brief only — zero Library files attached)".into(),
         privacy_profile: privacy_profile.into(),
         scrubbed_brief,
@@ -1632,14 +1805,19 @@ impl DesktopService {
         let mode_path = data_dir.join(KV_MODE_FILE);
         reject_symlink_path(&mode_path)
             .map_err(|e| format!("Refusing unsafe KV cache mode path: {e}"))?;
+        reject_symlink_path(&kv_dir)
+            .map_err(|e| format!("Refusing unsafe KV cache directory: {e}"))?;
 
         if persist {
             write_owner_only_atomically(&mode_path, b"sealed")
                 .map_err(|e| format!("Could not save KV cache preference: {e}"))?;
-            {
+            let prior_ephemeral_handle = {
                 let mut st = slot.kv.lock().unwrap_or_else(|e| e.into_inner());
                 st.requested_sealed_persist = true;
-            }
+                (st.active_mode == KvCacheMode::Ephemeral)
+                    .then(|| st.cache.clone())
+                    .flatten()
+            };
             let key = match load_or_create_sealed_kv_key(&data_dir) {
                 Ok(k) => k,
                 Err(err) => {
@@ -1649,6 +1827,23 @@ impl DesktopService {
                     return Err(err);
                 }
             };
+            // Shred orphaned ephemeral-key blobs before opening sealed mode so undecryptable
+            // blobs from the previous ephemeral key do not remain counted under sealed mode.
+            if let Some(prev_eph) = prior_ephemeral_handle {
+                let rep = prev_eph.shred_all_detailed();
+                if rep.failed > 0 {
+                    let err = rep.first_error.unwrap_or_else(|| {
+                        format!(
+                            "Could not clear {} ephemeral KV cache blob(s) before sealing.",
+                            rep.failed
+                        )
+                    });
+                    let mut st = slot.kv.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_mode = KvCacheMode::Ephemeral;
+                    st.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            }
             let opened = EncryptedKvCache::open(
                 &kv_dir,
                 DEFAULT_KV_CACHE_MAX_BYTES,
@@ -1791,11 +1986,17 @@ impl DesktopService {
         let data_dir = self.data_dir();
         let kv_dir = EncryptedKvCache::default_dir(&data_dir);
 
-        let handle = {
+        let mut kv_dir_err: Option<String> = None;
+        let handle = if let Err(err) = reject_symlink_path(&kv_dir) {
+            kv_dir_err = Some(format!("kv-cache directory: {err}"));
+            None
+        } else {
             let mut st = slot.kv.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = st.cache.as_ref() {
                 Some(Arc::clone(existing))
-            } else if kv_dir.is_dir() {
+            } else if fs::symlink_metadata(&kv_dir)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            {
                 let opened = EncryptedKvCache::open(
                     &kv_dir,
                     DEFAULT_KV_CACHE_MAX_BYTES,
@@ -1815,10 +2016,10 @@ impl DesktopService {
         } else {
             ShredReport {
                 removed: 0,
-                failed: 0,
+                failed: usize::from(kv_dir_err.is_some()),
                 remaining_entries: 0,
                 remaining_bytes: 0,
-                first_error: None,
+                first_error: kv_dir_err,
             }
         };
 
@@ -1829,19 +2030,37 @@ impl DesktopService {
             }
         }
         let mode_path = data_dir.join(KV_MODE_FILE);
-        if mode_path.exists()
-            && reject_symlink_path(&mode_path).is_ok()
-            && let Err(err) = write_owner_only_atomically(&mode_path, b"ephemeral")
-        {
-            report.failed = report.failed.saturating_add(1);
-            if report.first_error.is_none() {
-                report.first_error = Some(format!("kv-cache-mode.txt: {err}"));
+        match fs::symlink_metadata(&mode_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                report.failed = report.failed.saturating_add(1);
+                if report.first_error.is_none() {
+                    report.first_error =
+                        Some("kv-cache-mode.txt: refusing symlinked preference file.".into());
+                }
+            }
+            Ok(_) => {
+                if let Err(err) = reject_symlink_path(&mode_path)
+                    .and_then(|()| write_owner_only_atomically(&mode_path, b"ephemeral"))
+                {
+                    report.failed = report.failed.saturating_add(1);
+                    if report.first_error.is_none() {
+                        report.first_error = Some(format!("kv-cache-mode.txt: {err}"));
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                report.failed = report.failed.saturating_add(1);
+                if report.first_error.is_none() {
+                    report.first_error = Some(format!("kv-cache-mode.txt: {err}"));
+                }
             }
         }
 
+        let actual_requested_sealed = read_requested_kv_sealed_readonly(&data_dir);
         let snapshot = {
             let mut st = slot.kv.lock().unwrap_or_else(|e| e.into_inner());
-            st.requested_sealed_persist = false;
+            st.requested_sealed_persist = actual_requested_sealed;
             st.active_mode = KvCacheMode::Ephemeral;
             st.session_key_generation = st.session_key_generation.saturating_add(1);
             st.last_error = report.first_error.clone();
@@ -1872,14 +2091,49 @@ impl DesktopService {
         &self,
         policy: LocalInferencePolicy,
     ) -> Result<LocalInferencePolicy, String> {
-        save_inference_policy(&self.data_dir(), &policy)?;
         let slot = kv_slot_for_service(self);
+        let _lock = slot
+            .inference_policy_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        save_inference_policy(&self.data_dir(), &policy)?;
         let mut guard = slot
             .inference_policy
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *guard = Some(policy.clone());
         Ok(policy)
+    }
+
+    /// Serialized, field-scoped update of `LocalInferencePolicy` (Invariant #3: concurrent
+    /// control changes never clobber each other).
+    pub fn update_local_inference_policy(
+        &self,
+        mutate: impl FnOnce(&mut LocalInferencePolicy),
+    ) -> Result<LocalInferencePolicy, String> {
+        let slot = kv_slot_for_service(self);
+        let _lock = slot
+            .inference_policy_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data_dir = self.data_dir();
+        let mut next = {
+            let guard = slot
+                .inference_policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .clone()
+                .unwrap_or_else(|| load_inference_policy_readonly(&data_dir))
+        };
+        mutate(&mut next);
+        save_inference_policy(&data_dir, &next)?;
+        let mut guard = slot
+            .inference_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(next.clone());
+        Ok(next)
     }
 
     /// Applies the active `thinking_budget_tokens` policy onto an OpenAI/Anthropic local payload.
@@ -1954,6 +2208,9 @@ impl DesktopService {
         &self,
         artifact: &ModelArtifact,
     ) -> Result<PersistedImportedModel, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before importing a local model.".into());
+        }
         if let CompatibilityVerdict::Unsupported { reason } = &artifact.compatibility {
             return Err(format!("Cannot import incompatible model: {reason}"));
         }
@@ -1993,18 +2250,13 @@ impl DesktopService {
             ));
         }
 
+        let slot = kv_slot_for_service(self);
+        let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data_dir = self.data_dir();
         let mut persisted = load_persisted_imported_models_readonly(&data_dir);
         let model_id = {
-            let mut g = self.inner.lock().expect("service lock");
-            let key = compute_imported_model_key(&g.workspace_agent.imported_local_models, &canon);
-            g.workspace_agent
-                .imported_local_models
-                .insert(key.clone(), canon.clone());
-            g.workspace_agent.missing_local_model_override = None;
-            g.workspace_agent.local_models_refresh_gen =
-                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
-            key
+            let g = self.inner.lock().expect("service lock");
+            compute_imported_model_key(&g.workspace_agent.imported_local_models, &canon)
         };
 
         let total_bytes = {
@@ -2056,10 +2308,20 @@ impl DesktopService {
             imported_at: Utc::now().format("%Y-%m-%d %H:%M UTC").to_string(),
         };
 
+        // Persist to disk FIRST so a disk/symlink failure never pollutes live in-memory state.
         persisted.retain(|m| m.model_id != model_id && Path::new(&m.path) != canon);
         persisted.push(entry.clone());
         save_persisted_imported_models(&data_dir, &persisted)?;
 
+        {
+            let mut g = self.inner.lock().expect("service lock");
+            g.workspace_agent
+                .imported_local_models
+                .insert(model_id, canon);
+            g.workspace_agent.missing_local_model_override = None;
+            g.workspace_agent.local_models_refresh_gen =
+                g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+        }
         let mut store = PinnedArtifactStore::open(&data_dir);
         let profile = ExecutionProfile::default_for_artifact(
             artifact,
@@ -2077,9 +2339,14 @@ impl DesktopService {
         &self,
         mut artifact: ModelArtifact,
     ) -> Result<PinnedArtifactStoreData, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before pinning Hugging Face metadata.".into());
+        }
         if let CompatibilityVerdict::Unsupported { reason } = &artifact.compatibility {
             return Err(format!("Cannot pin unsupported repository: {reason}"));
         }
+        let slot = kv_slot_for_service(self);
+        let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
         artifact.files_verified = false;
         artifact.local_dir = None;
         let data_dir = self.data_dir();
@@ -2098,6 +2365,15 @@ impl DesktopService {
     /// Removes an ordinary imported local model pin from `<data_dir>/imported-local-models.json`,
     /// `PinnedArtifactStore`, and live `WorkspaceAgentState` (original files stay untouched).
     pub fn studio_remove_imported_model(&self, model_id: &str) -> Result<bool, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before removing an imported model pin.".into());
+        }
+        let slot = kv_slot_for_service(self);
+        let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.studio_remove_imported_model_locked(model_id)
+    }
+
+    fn studio_remove_imported_model_locked(&self, model_id: &str) -> Result<bool, String> {
         let data_dir = self.data_dir();
         let mut persisted = load_persisted_imported_models_readonly(&data_dir);
         let removed_entry = persisted.iter().find(|m| m.model_id == model_id).cloned();
@@ -2135,6 +2411,11 @@ impl DesktopService {
 
     /// Removes a metadata-only or local pin from `PinnedArtifactStore`.
     pub fn studio_remove_pinned_artifact(&self, artifact_id: &str) -> Result<bool, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before removing a pinned artifact.".into());
+        }
+        let slot = kv_slot_for_service(self);
+        let _import_guard = slot.import_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data_dir = self.data_dir();
         let mut store = PinnedArtifactStore::open(&data_dir);
         let removed = store
@@ -2145,7 +2426,7 @@ impl DesktopService {
             .find(|m| m.artifact_id.as_deref() == Some(artifact_id))
             .map(|m| m.model_id);
         if let Some(mid) = matching_model_id {
-            let _ = self.studio_remove_imported_model(&mid);
+            let _ = self.studio_remove_imported_model_locked(&mid);
         }
         Ok(removed)
     }
@@ -2208,7 +2489,29 @@ impl DesktopService {
         let live = guard.as_mut().expect("broker initialized");
         match live.broker.start("local-desktop") {
             Ok(()) => {
+                // Re-check live posture AFTER bind to close TOCTOU races with concurrent Lock /
+                // LocalOnly / OfflineSession teardown.
+                let (post_locked, post_profile, post_offline) = {
+                    let g = self.inner.lock().expect("service lock");
+                    (
+                        g.meta.locked,
+                        wire_to_profile(&g.meta.security_profile),
+                        g.meta.offline_session_enforced,
+                    )
+                };
+                if post_locked || post_offline || post_profile == SecurityProfile::LocalOnly {
+                    live.broker.stop();
+                    return Err(
+                        "Cloak session locked or privacy posture tightened while starting the \
+                         Secrets & SSH Broker; sockets were stopped immediately."
+                            .into(),
+                    );
+                }
                 live.last_error = None;
+                spawn_broker_lifecycle_watchdog(
+                    Arc::downgrade(&self.inner),
+                    Arc::downgrade(&live.broker),
+                );
                 Ok(snapshot_from_broker(&live.broker, None))
             }
             Err(err) => {
@@ -2249,12 +2552,17 @@ impl DesktopService {
         readonly_stopped_broker_snapshot(&self.data_dir(), None)
     }
 
-    /// Updates `git_signing_only` in `policy.json` via `SecretsBroker::save_policy`
-    /// (which automatically revokes active timed approvals).
+    /// Updates `git_signing_only` across every configured SSH key in `policy.json` via
+    /// `SecretsBroker::save_policy` (which automatically revokes active timed approvals).
+    /// Refuses while locked or when `policy.ssh_keys` has no configured keys (never writes a
+    /// phantom `"default"` key that `SecretsBroker` ignores).
     pub fn secrets_broker_set_git_signing_only(
         &self,
         enabled: bool,
     ) -> Result<SecretsBrokerRuntimeSnapshot, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before updating Secrets & SSH Broker policy.".into());
+        }
         let slot = kv_slot_for_service(self);
         let mut guard = slot
             .secrets_broker
@@ -2277,26 +2585,19 @@ impl DesktopService {
         if let Some(err) = policy.error.as_ref() {
             return Err(format!("Cannot update malformed policy.json: {err}"));
         }
-        if policy.ssh_keys.is_empty() && policy.key_settings.is_empty() {
-            policy.key_settings.insert(
-                "default".into(),
-                KeySetting {
-                    cache_seconds: None,
-                    git_signing_only: enabled,
-                },
+        if policy.ssh_keys.is_empty() {
+            return Err(
+                "No SSH keys are configured in broker policy.json (all SSH keys are blocked by \
+                 default). Add SSH key names to policy.json before toggling Git Signing Only."
+                    .into(),
             );
-        } else {
-            let keys: Vec<String> = policy
-                .ssh_keys
-                .iter()
-                .cloned()
-                .chain(policy.key_settings.keys().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            for key in keys {
-                policy.key_settings.entry(key).or_default().git_signing_only = enabled;
-            }
+        }
+        for key in &policy.ssh_keys {
+            policy
+                .key_settings
+                .entry(key.clone())
+                .or_default()
+                .git_signing_only = enabled;
         }
         live.broker
             .save_policy(&policy)

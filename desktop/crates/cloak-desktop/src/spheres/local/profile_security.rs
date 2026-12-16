@@ -628,7 +628,7 @@ impl WorkspaceWindow {
         s.secrets_broker_snapshot = Some(snap);
     }
 
-    fn refresh_secrets_broker_snapshot_async(&self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_secrets_broker_snapshot_async(&self, cx: &mut Context<Self>) {
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, _| {
@@ -654,7 +654,13 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn trigger_secrets_broker_toggle(&self, start: bool, cx: &mut Context<Self>) {
+    fn trigger_secrets_broker_toggle(&mut self, start: bool, cx: &mut Context<Self>) {
+        if start && self.session.read(cx).locked {
+            return self.set_local_status_notice(
+                "Unlock Cloak before starting the Secrets & SSH Broker.".into(),
+                cx,
+            );
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -744,7 +750,13 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn trigger_secrets_broker_git_signing_only(&self, enabled: bool, cx: &mut Context<Self>) {
+    fn trigger_secrets_broker_git_signing_only(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.set_local_status_notice(
+                "Unlock Cloak before updating Secrets & SSH Broker policy.".into(),
+                cx,
+            );
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -842,6 +854,10 @@ impl WorkspaceWindow {
         let upstream_avail = broker_snap
             .as_ref()
             .is_some_and(|s| s.upstream_agent_available);
+        let op_cli_path = broker_snap.as_ref().and_then(|s| s.op_cli_path.as_deref());
+        let configured_ssh_keys = broker_snap
+            .as_ref()
+            .map_or(0, |s| s.configured_ssh_keys_count);
         let known_hosts_path = broker_snap
             .as_ref()
             .map(|s| s.known_hosts_path.as_str())
@@ -940,15 +956,26 @@ impl WorkspaceWindow {
                         cx,
                     ),
                     row_sub(
-                        "Upstream SSH / 1Password Agent",
+                        "Upstream SSH Agent & 1Password CLI (op)",
                         format!(
-                            "Upstream ({}): {}",
+                            "Agent ({}): {} · 1Password CLI: {}",
                             friendly_os_name(caps.os),
-                            middle_truncate(upstream_sock, 62)
+                            middle_truncate(upstream_sock, 48),
+                            op_cli_path
+                                .map(|p| middle_truncate(p, 36))
+                                .unwrap_or_else(|| "Not detected".into())
                         ),
                         local_boundary_pill(
-                            pick(upstream_avail, "Detected", "Not detected"),
-                            if upstream_avail {
+                            if upstream_avail && op_cli_path.is_some() {
+                                "Agent & op detected"
+                            } else if upstream_avail {
+                                "SSH Agent detected"
+                            } else if op_cli_path.is_some() {
+                                "1Password CLI detected"
+                            } else {
+                                "Not detected"
+                            },
+                            if upstream_avail || op_cli_path.is_some() {
                                 PrivacyBadgeTone::LocalOnly
                             } else {
                                 PrivacyBadgeTone::Neutral
@@ -959,17 +986,35 @@ impl WorkspaceWindow {
                     ),
                     row_sub(
                         "Git Signing Only Guard (policy.json)",
-                        "Restricts forwarded SSH keys to git commit/tag signing (blocks remote \
-                         login) and revokes active approvals on change.",
+                        if configured_ssh_keys == 0 {
+                            "0 SSH keys configured in policy.json (all SSH keys are blocked by \
+                             default). Add SSH key names to policy.json before toggling Git \
+                             Signing Only."
+                                .to_owned()
+                        } else {
+                            format!(
+                                "Applies to all {} in policy.json (blocks remote login and \
+                                 revokes active approvals on change).",
+                                human_plural(
+                                    configured_ssh_keys,
+                                    "configured SSH key",
+                                    "configured SSH keys"
+                                )
+                            )
+                        },
                         v_btn(
                             "secrets-git-signing-only",
-                            pick(
-                                git_only,
-                                "Git Signing Only: ON",
-                                "Git Signing Only: OFF",
-                            ),
+                            if configured_ssh_keys == 0 {
+                                "No SSH Keys Configured"
+                            } else {
+                                pick(
+                                    git_only,
+                                    "Git Signing Only: ON",
+                                    "Git Signing Only: OFF",
+                                )
+                            },
                             if git_only { Btn::Primary } else { Btn::Ghost },
-                            busy,
+                            busy || sess.locked || configured_ssh_keys == 0,
                             move |this, cx| {
                                 this.trigger_secrets_broker_git_signing_only(!git_only, cx)
                             },

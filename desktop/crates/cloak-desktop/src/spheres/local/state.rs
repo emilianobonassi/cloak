@@ -247,6 +247,32 @@ impl RecipesSubTab {
     }
 }
 
+/// Aborts an in-flight Tokio background HTTP task (e.g., Hugging Face inspection/search)
+/// immediately on policy downgrade, session lock, format switch, or window close (Invariant #5).
+pub(crate) struct StudioTaskAbort(Option<Box<dyn FnOnce() + Send>>);
+
+impl StudioTaskAbort {
+    pub(crate) fn new(abort: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(abort)))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn abort_now(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+impl Drop for StudioTaskAbort {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
 /// Verified fresh passage opened from a `Local -> Recipes` match or comparison finding.
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedRecipeCitation {
@@ -342,6 +368,8 @@ pub(crate) struct LocalUiState {
     pub studio_inspecting: bool,
     pub studio_searching: bool,
     pub studio_importing: bool,
+    pub studio_inspect_abort: Option<StudioTaskAbort>,
+    pub studio_search_abort: Option<StudioTaskAbort>,
     pub studio_local_artifact: Option<ModelArtifact>,
     pub studio_hf_gguf: Option<HfRepoInspection>,
     pub studio_hf_mlx: Option<HfMlxInspection>,
@@ -412,6 +440,7 @@ pub(crate) struct LocalUiState {
     pub recipes_shelf_error: Option<String>,
     pub recipes_selected_id: String,
     pub recipes_selected_collection_id: Option<String>,
+    pub recipes_selected_collection_fp: Option<(String, PathBuf, u64)>,
     pub recipes_editing_id: Option<String>,
     pub recipes_running_match: bool,
     pub recipes_exporting: bool,
@@ -424,6 +453,7 @@ pub(crate) struct LocalUiState {
     pub recipes_cloud_preview: Option<CloudRecipeBriefPreview>,
     pub recipes_cloud_error: Option<String>,
     pub recipes_readiness_checks: Vec<RecipeReadinessCheckItem>,
+    pub recipes_only_matched_docs: bool,
     pub recipes_last_policy_epoch: u64,
 
     // Voice & Media
@@ -556,6 +586,8 @@ impl Default for LocalUiState {
             studio_inspecting: false,
             studio_searching: false,
             studio_importing: false,
+            studio_inspect_abort: None,
+            studio_search_abort: None,
             studio_local_artifact: None,
             studio_hf_gguf: None,
             studio_hf_mlx: None,
@@ -622,6 +654,7 @@ impl Default for LocalUiState {
             recipes_shelf_error: None,
             recipes_selected_id: BUILTIN_RENEWAL_RECIPE_ID.into(),
             recipes_selected_collection_id: None,
+            recipes_selected_collection_fp: None,
             recipes_editing_id: None,
             recipes_running_match: false,
             recipes_exporting: false,
@@ -634,6 +667,7 @@ impl Default for LocalUiState {
             recipes_cloud_preview: None,
             recipes_cloud_error: None,
             recipes_readiness_checks: Vec::new(),
+            recipes_only_matched_docs: false,
             recipes_last_policy_epoch: 0,
             voice_translate_pair: "English -> Spanish (offline)",
             media_scroll: VirtualListScrollHandle::new(),
@@ -712,6 +746,12 @@ impl LocalUiState {
             self.website_import_phase = WebsiteImportPhase::Idle;
         }
         self.website_import_gen = self.website_import_gen.saturating_add(1);
+        if let Some(mut ab) = self.studio_inspect_abort.take() {
+            ab.abort_now();
+        }
+        if let Some(mut ab) = self.studio_search_abort.take() {
+            ab.abort_now();
+        }
         self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
         self.studio_search_gen = self.studio_search_gen.saturating_add(1);
         self.studio_inspecting = false;
@@ -749,6 +789,8 @@ impl LocalUiState {
         self.recipe_gen = self.recipe_gen.saturating_add(1);
         self.recipes_load_gen = self.recipes_load_gen.saturating_add(1);
         self.recipes_mutate_gen = self.recipes_mutate_gen.saturating_add(1);
+        self.studio_import_gen = self.studio_import_gen.saturating_add(1);
+        self.studio_importing = false;
         self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
         self.secrets_broker_busy = false;
         self.secrets_broker_running = false;
@@ -805,6 +847,15 @@ impl LocalUiState {
         profile: SecurityProfile,
         offline_enforced: bool,
     ) -> Option<(CatalogModelSpec, PathBuf)> {
+        if self.last_policy_epoch != policy_epoch {
+            self.recipes_cloud_preview = None;
+            self.recipes_cloud_error = None;
+        }
+        if profile == SecurityProfile::LocalOnly || offline_enforced {
+            self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
+            self.secrets_broker_busy = false;
+            self.secrets_broker_running = false;
+        }
         let online_allowed = direct_downloads_allowed(profile, offline_enforced);
         let has_bench_submit =
             self.active_bench_submit.is_some() || self.bench_pending_submit_preview.is_some();
@@ -817,6 +868,8 @@ impl LocalUiState {
             || has_website
             || self.studio_searching
             || self.studio_inspecting
+            || self.studio_inspect_abort.is_some()
+            || self.studio_search_abort.is_some()
             || self.swarm_seeding_enabled
             || self.swarm_pending_p2p_repo.is_some();
         let downgraded = (self.last_online_allowed && !online_allowed)
@@ -846,6 +899,12 @@ impl LocalUiState {
                 self.website_import_phase = WebsiteImportPhase::Idle;
             }
             self.website_import_gen = self.website_import_gen.saturating_add(1);
+            if let Some(mut ab) = self.studio_inspect_abort.take() {
+                ab.abort_now();
+            }
+            if let Some(mut ab) = self.studio_search_abort.take() {
+                ab.abort_now();
+            }
             if self.studio_searching || self.studio_inspecting {
                 self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
                 self.studio_search_gen = self.studio_search_gen.saturating_add(1);

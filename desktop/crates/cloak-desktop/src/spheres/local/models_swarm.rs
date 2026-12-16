@@ -18,7 +18,7 @@ use crate::spheres::local::registry::{
     render_virtual_rows, render_wrapped_url_row, vrow_line,
 };
 use crate::spheres::local::state::{
-    LocalUiState, StudioToolTab, SwarmTransportMode, local_ui_entity,
+    LocalUiState, StudioTaskAbort, StudioToolTab, SwarmTransportMode, local_ui_entity,
 };
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
@@ -595,8 +595,10 @@ impl WorkspaceWindow {
                     .map_or(1, |s| s.session_key_generation);
                 let shredding = kv_busy || kv_snap.as_ref().is_some_and(|s| s.shred_in_flight);
                 let last_err = kv_snap.as_ref().and_then(|s| s.last_error.clone());
-                let mode_detail = if req_sealed && active_mode == KvCacheMode::Ephemeral {
-                    "Requested: Sealed · Active: Ephemeral (activates sealed key on toggle/write)"
+                let pending_sealed_activation = req_sealed && active_mode == KvCacheMode::Ephemeral;
+                let mode_detail = if pending_sealed_activation {
+                    "Requested: Sealed · Active: Ephemeral (sealed key not yet activated in this \
+                     session)"
                         .to_owned()
                 } else {
                     format!(
@@ -605,6 +607,44 @@ impl WorkspaceWindow {
                         pick(req_sealed, "Sealed", "Ephemeral")
                     )
                 };
+                let kv_controls = row_wrap()
+                    .when(pending_sealed_activation, |bar| {
+                        bar.child(btn(
+                            "kv-cache-activate-sealed",
+                            pick(shredding, "Working…", "Activate Sealed Key"),
+                            Btn::Primary,
+                            shredding || sess.locked,
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_kv_cache_mode_toggle(true, cx);
+                            }),
+                        ))
+                    })
+                    .child(btn(
+                        "kv-cache-toggle-persist",
+                        pick(
+                            shredding,
+                            "Working…",
+                            pick(req_sealed, "Switch to Ephemeral", "Persist (Sealed)"),
+                        ),
+                        Btn::Ghost,
+                        shredding || sess.locked,
+                        cx.listener(move |this, _, _, cx| {
+                            this.trigger_kv_cache_mode_toggle(!req_sealed, cx);
+                        }),
+                    ))
+                    .child(btn(
+                        "kv-cache-shred-all",
+                        pick(shredding, "Shredding…", "Shred KV Cache"),
+                        Btn::Danger,
+                        shredding
+                            || (live_entries == 0
+                                && live_bytes == 0
+                                && active_mode == KvCacheMode::Ephemeral
+                                && !req_sealed),
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_kv_cache_shred_async(cx);
+                        }),
+                    ));
                 let mut kv_rows = vec![row_sub(
                     "Encrypted KV Prefix Cache (XChaCha20-Poly1305)",
                     format!(
@@ -613,34 +653,7 @@ impl WorkspaceWindow {
                         human_plural(live_entries, "prefix", "prefixes"),
                         format_bytes(live_bytes)
                     ),
-                    btn_pair(
-                        btn(
-                            "kv-cache-toggle-persist",
-                            pick(
-                                shredding,
-                                "Working…",
-                                pick(req_sealed, "Switch to Ephemeral", "Persist (Sealed)"),
-                            ),
-                            Btn::Ghost,
-                            shredding,
-                            cx.listener(move |this, _, _, cx| {
-                                this.trigger_kv_cache_mode_toggle(!req_sealed, cx);
-                            }),
-                        ),
-                        btn(
-                            "kv-cache-shred-all",
-                            pick(shredding, "Shredding…", "Shred KV Cache"),
-                            Btn::Danger,
-                            shredding
-                                || (live_entries == 0
-                                    && live_bytes == 0
-                                    && active_mode == KvCacheMode::Ephemeral
-                                    && !req_sealed),
-                            cx.listener(|this, _, _, cx| {
-                                this.trigger_kv_cache_shred_async(cx);
-                            }),
-                        ),
-                    ),
+                    kv_controls,
                     cx,
                 )];
                 if let Some(err) = last_err {
@@ -659,11 +672,12 @@ impl WorkspaceWindow {
                 "studio-power-tools-group",
                 vec![
                     row_sub(
-                        "Thinking Budget Cap (Runtime Request Policy)",
+                        "Thinking Budget Cap (DesktopService Request Policy)",
                         format!(
-                            "Active policy: {} · Saved on DesktopService & injected into local \
-                             request payloads (reasoning_max_tokens / enable_thinking; model \
-                             adherence depends on local backend).",
+                            "Saved policy: {} · Persisted to local-inference-policy.json and \
+                             exposed via DesktopService::apply_local_inference_request_policy for \
+                             cloak-door / local chat runtime callers (model adherence depends on \
+                             local backend).",
                             if thinking_budget == 0 {
                                 "Off (0 tokens)".into()
                             } else {
@@ -694,12 +708,12 @@ impl WorkspaceWindow {
                         cx,
                     ),
                     row_sub(
-                        "Repetition-Loop Circuit Breaker (Runtime Post-Response Policy)",
+                        "Repetition-Loop Circuit Breaker (DesktopService Post-Response Policy)",
                         format!(
-                            "Status: {} · Saved on DesktopService. Runs \
-                             detect_and_trim_repetition_loop (>=3x repeated lines or >=4x echoed \
-                             phrases) on local completions.",
-                            pick(rep_guard, "Active", "Disabled")
+                            "Saved policy: {} · Persisted to local-inference-policy.json and \
+                             exposed via DesktopService::guard_local_completion_text / \
+                             guard_local_completion_json for local chat runtime callers.",
+                            pick(rep_guard, "Enabled", "Disabled")
                         ),
                         act_btn(
                             "power-repetition-guard",
@@ -711,8 +725,8 @@ impl WorkspaceWindow {
                                     move |p| p.repetition_guard_enabled = next,
                                     pick(
                                         next,
-                                        "Enabled Repetition-Loop Circuit Breaker on DesktopService local inference policy.",
-                                        "Disabled Repetition-Loop Circuit Breaker on DesktopService local inference policy.",
+                                        "Saved Repetition-Loop Circuit Breaker (enabled) on DesktopService local inference policy.",
+                                        "Saved Repetition-Loop Circuit Breaker (disabled) on DesktopService local inference policy.",
                                     ),
                                     cx,
                                 );
@@ -1285,10 +1299,14 @@ impl WorkspaceWindow {
                 live.offline_session_enforced,
             );
             if stopped_broker {
-                let snap = this.service.secrets_broker_snapshot();
                 ui_ent.update(cx, |s, cx| {
-                    s.secrets_broker_running = snap.is_running;
-                    s.secrets_broker_snapshot = Some(snap);
+                    s.secrets_broker_running = false;
+                    s.secrets_broker_busy = false;
+                    if let Some(snap) = s.secrets_broker_snapshot.as_mut() {
+                        snap.is_running = false;
+                        snap.pid = None;
+                        snap.active_approvals.clear();
+                    }
                     s.status_notice = Some(
                         "Stopped Secrets & SSH Broker sockets and revoked timed approvals due to \
                          lock or privacy posture change."
@@ -1296,6 +1314,7 @@ impl WorkspaceWindow {
                     );
                     cx.notify();
                 });
+                this.refresh_secrets_broker_snapshot_async(cx);
             }
             let existing_swarm = cx
                 .has_global::<SwarmUiGlobal>()
@@ -1406,7 +1425,7 @@ impl WorkspaceWindow {
         let models_dir = self.local_models_dir();
         let svc_bg = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
-        let (captured_gen, tracked_specs) = ent.update(cx, |s, _| {
+        let (captured_gen, captured_kv_gen, tracked_specs) = ent.update(cx, |s, _| {
             s.model_disk_scan_gen = s.model_disk_scan_gen.saturating_add(1);
             s.local_models_dir_scanned = true;
             let specs: Vec<CatalogModelSpec> = s
@@ -1414,7 +1433,7 @@ impl WorkspaceWindow {
                 .values()
                 .map(|st| st.spec.clone())
                 .collect();
-            (s.model_disk_scan_gen, specs)
+            (s.model_disk_scan_gen, s.kv_cache_gen, specs)
         });
         let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
@@ -1457,10 +1476,9 @@ impl WorkspaceWindow {
                             .is_none_or(|cur| cur.installed != prev.installed)
                     });
                 s.observed_model_statuses = scanned;
-                s.kv_cache_entries = kv_snap.entry_count;
-                s.kv_cache_bytes = kv_snap.used_bytes;
-                s.kv_cache_sealed = kv_snap.active_mode == KvCacheMode::Sealed;
-                s.kv_cache_snapshot = Some(kv_snap);
+                if s.kv_cache_gen == captured_kv_gen && !s.kv_cache_busy {
+                    apply_kv_snapshot_to_ui(s, kv_snap);
+                }
                 if !s.inference_policy_loaded {
                     apply_inference_policy_to_ui(s, &inf_policy);
                     s.inference_policy_loaded = true;
@@ -3114,6 +3132,22 @@ where
     rx
 }
 
+fn bridge_tokio_oneshot_abortable<T, F>(
+    bridge: &cloak_desktop_service::RuntimeBridge,
+    fut: F,
+) -> (std::sync::mpsc::Receiver<T>, StudioTaskAbort)
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = bridge.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    let abort = StudioTaskAbort::new(move || handle.abort());
+    (rx, abort)
+}
+
 async fn recv_tokio_oneshot<T>(
     rx: std::sync::mpsc::Receiver<T>,
     bg: &BackgroundExecutor,
@@ -4375,6 +4409,18 @@ fn render_artifact_summary_lines(art: &ModelArtifact, cx: &App) -> Div {
         ))
 }
 
+fn expand_user_local_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
 impl WorkspaceWindow {
     fn update_inference_policy_async(
         &self,
@@ -4393,11 +4439,7 @@ impl WorkspaceWindow {
         cx.spawn(async move |weak_self, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut policy = svc.local_inference_policy();
-                    mutate(&mut policy);
-                    svc.set_local_inference_policy(policy)
-                })
+                .spawn(async move { svc.update_local_inference_policy(mutate) })
                 .await;
             let _ = weak_ent.update(cx, |s, cx| {
                 if s.inference_policy_gen != captured_gen {
@@ -4421,7 +4463,13 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn trigger_kv_cache_mode_toggle(&self, persist: bool, cx: &mut Context<Self>) {
+    fn trigger_kv_cache_mode_toggle(&mut self, persist: bool, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.set_local_status_notice(
+                "Unlock Cloak before changing KV cache sealing mode.".into(),
+                cx,
+            );
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -4534,12 +4582,25 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn prompt_and_inspect_local_model(&mut self, is_mlx: bool, cx: &mut Context<Self>) {
+    fn prompt_and_inspect_local_model(
+        &mut self,
+        is_mlx: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked {
+            return;
+        }
         let prompt_title = pick(
             is_mlx,
             "Choose an Apple Silicon MLX Snapshot Folder",
             "Choose a Local GGUF Model File",
         );
+        let path_input = local_ui_entity(&self.window_id, cx)
+            .read(cx)
+            .studio_local_path_input
+            .clone();
+        let win_handle = window.window_handle();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: !is_mlx,
             directories: is_mlx,
@@ -4551,6 +4612,12 @@ impl WorkspaceWindow {
             let Some(path) = picked.and_then(|mut v| v.pop()) else {
                 return;
             };
+            let display_path = path.to_string_lossy().into_owned();
+            let _ = win_handle.update(cx, |_, window, cx| {
+                if let Some(inp) = path_input.as_ref() {
+                    inp.update(cx, |st, cx| st.set_value(display_path, window, cx));
+                }
+            });
             let _ = weak.update(cx, |this, cx| {
                 this.trigger_studio_inspect_local_path(path, is_mlx, cx);
             });
@@ -4564,6 +4631,9 @@ impl WorkspaceWindow {
         is_mlx: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.session.read(cx).locked {
+            return;
+        }
         if path.as_os_str().is_empty() {
             return self.update_local_ui(cx, |s| {
                 s.studio_error = Some(
@@ -4574,6 +4644,9 @@ impl WorkspaceWindow {
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
+            if let Some(mut ab) = s.studio_inspect_abort.take() {
+                ab.abort_now();
+            }
             s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
             s.studio_inspecting = true;
             s.studio_error = None;
@@ -4614,7 +4687,13 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    fn trigger_studio_import_local_artifact(&self, art: ModelArtifact, cx: &mut Context<Self>) {
+    fn trigger_studio_import_local_artifact(&mut self, art: ModelArtifact, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.set_local_status_notice(
+                "Unlock Cloak before importing a local model.".into(),
+                cx,
+            );
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -4663,6 +4742,9 @@ impl WorkspaceWindow {
     }
 
     fn trigger_studio_remove_imported(&self, model_id: String, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return;
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -4710,6 +4792,9 @@ impl WorkspaceWindow {
     }
 
     fn trigger_studio_pin_remote_artifact(&self, art: ModelArtifact, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return;
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let name = art.display_name.clone();
@@ -4747,6 +4832,9 @@ impl WorkspaceWindow {
     }
 
     fn trigger_studio_remove_pinned_artifact(&self, artifact_id: String, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return;
+        }
         let svc = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
@@ -4810,6 +4898,9 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let sess = self.session.read(cx).clone();
+        if sess.locked {
+            return;
+        }
         if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
             let msg = blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
             return self.update_local_ui(cx, |s| s.studio_error = Some(msg));
@@ -4821,8 +4912,27 @@ impl WorkspaceWindow {
             }
         };
         let cfg = self.build_hf_inspect_config(cx);
+        let preferred_for_bg = preferred_file.clone();
+        let (rx, abort) =
+            bridge_tokio_oneshot_abortable(self.service.runtime_bridge(), async move {
+                if is_mlx {
+                    inspect_hf_mlx_repo(&repo_id, &cfg)
+                        .await
+                        .map(|m| (None, Some(m)))
+                        .map_err(|e| e.to_string())
+                } else {
+                    inspect_hf_gguf_repo(&repo_id, preferred_for_bg.as_deref(), &cfg)
+                        .await
+                        .map(|g| (Some(g), None))
+                        .map_err(|e| e.to_string())
+                }
+            });
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
+            if let Some(mut prev) = s.studio_inspect_abort.take() {
+                prev.abort_now();
+            }
+            s.studio_inspect_abort = Some(abort);
             s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
             s.studio_inspecting = true;
             s.studio_error = None;
@@ -4835,19 +4945,6 @@ impl WorkspaceWindow {
             cx.notify();
             s.studio_inspect_gen
         });
-        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
-            if is_mlx {
-                inspect_hf_mlx_repo(&repo_id, &cfg)
-                    .await
-                    .map(|m| (None, Some(m)))
-                    .map_err(|e| e.to_string())
-            } else {
-                inspect_hf_gguf_repo(&repo_id, preferred_file.as_deref(), &cfg)
-                    .await
-                    .map(|g| (Some(g), None))
-                    .map_err(|e| e.to_string())
-            }
-        });
         let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
             let outcome = recv_tokio_oneshot(rx, cx.background_executor())
@@ -4856,6 +4953,9 @@ impl WorkspaceWindow {
             let _ = weak_ent.update(cx, |s, cx| {
                 if s.studio_inspect_gen != captured_gen {
                     return;
+                }
+                if let Some(mut ab) = s.studio_inspect_abort.take() {
+                    ab.disarm();
                 }
                 s.studio_inspecting = false;
                 match outcome {
@@ -4878,6 +4978,9 @@ impl WorkspaceWindow {
 
     fn trigger_studio_hf_search(&self, query: String, is_mlx: bool, cx: &mut Context<Self>) {
         let sess = self.session.read(cx).clone();
+        if sess.locked {
+            return;
+        }
         if !direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced) {
             let msg = blocked_download_reason(sess.security_profile, sess.offline_session_enforced);
             return self.update_local_ui(cx, |s| s.studio_error = Some(msg));
@@ -4889,24 +4992,29 @@ impl WorkspaceWindow {
             });
         }
         let cfg = self.build_hf_inspect_config(cx);
+        let (rx, abort) =
+            bridge_tokio_oneshot_abortable(self.service.runtime_bridge(), async move {
+                if is_mlx {
+                    search_hf_mlx_repos(&trimmed, 8, &cfg)
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    search_hf_gguf_repos(&trimmed, 8, &cfg)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+            });
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
+            if let Some(mut prev) = s.studio_search_abort.take() {
+                prev.abort_now();
+            }
+            s.studio_search_abort = Some(abort);
             s.studio_search_gen = s.studio_search_gen.saturating_add(1);
             s.studio_searching = true;
             s.studio_error = None;
             cx.notify();
             s.studio_search_gen
-        });
-        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
-            if is_mlx {
-                search_hf_mlx_repos(&trimmed, 8, &cfg)
-                    .await
-                    .map_err(|e| e.to_string())
-            } else {
-                search_hf_gguf_repos(&trimmed, 8, &cfg)
-                    .await
-                    .map_err(|e| e.to_string())
-            }
         });
         let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
@@ -4916,6 +5024,9 @@ impl WorkspaceWindow {
             let _ = weak_ent.update(cx, |s, cx| {
                 if s.studio_search_gen != captured_gen {
                     return;
+                }
+                if let Some(mut ab) = s.studio_search_abort.take() {
+                    ab.disarm();
                 }
                 s.studio_searching = false;
                 match outcome {
@@ -4930,6 +5041,31 @@ impl WorkspaceWindow {
             let _ = weak_self.update(cx, |_, cx| cx.notify());
         })
         .detach();
+    }
+
+    fn set_studio_format_mlx(&self, is_mlx: bool, cx: &mut Context<Self>) {
+        self.update_local_ui(cx, |s| {
+            if s.studio_format_mlx == is_mlx {
+                return;
+            }
+            s.studio_format_mlx = is_mlx;
+            if let Some(mut ab) = s.studio_inspect_abort.take() {
+                ab.abort_now();
+            }
+            if let Some(mut ab) = s.studio_search_abort.take() {
+                ab.abort_now();
+            }
+            s.studio_inspect_gen = s.studio_inspect_gen.saturating_add(1);
+            s.studio_search_gen = s.studio_search_gen.saturating_add(1);
+            s.studio_inspecting = false;
+            s.studio_searching = false;
+            s.studio_local_artifact = None;
+            s.studio_hf_gguf = None;
+            s.studio_hf_mlx = None;
+            s.studio_hf_selected_candidate = None;
+            s.studio_hf_search = None;
+            s.studio_error = None;
+        });
     }
 
     fn render_studio_inspector_panel(
@@ -4985,6 +5121,7 @@ impl WorkspaceWindow {
              and inspection stays independent of the active Chat conversation."
         };
 
+        let locked = sess.locked;
         let local_in_for_btn = local_path_in.clone();
         let hf_repo_for_btn = hf_repo_in.clone();
         let hf_search_for_btn = hf_search_in.clone();
@@ -5004,13 +5141,7 @@ impl WorkspaceWindow {
                                 "GGUF",
                                 !is_mlx,
                                 cx.listener(|this, _, _, cx| {
-                                    this.update_local_ui(cx, |s| {
-                                        s.studio_format_mlx = false;
-                                        s.studio_local_artifact = None;
-                                        s.studio_hf_mlx = None;
-                                        s.studio_hf_search = None;
-                                        s.studio_error = None;
-                                    });
+                                    this.set_studio_format_mlx(false, cx);
                                 }),
                             ))
                             .child(choice_btn(
@@ -5018,13 +5149,7 @@ impl WorkspaceWindow {
                                 "Apple Silicon MLX",
                                 is_mlx,
                                 cx.listener(|this, _, _, cx| {
-                                    this.update_local_ui(cx, |s| {
-                                        s.studio_format_mlx = true;
-                                        s.studio_local_artifact = None;
-                                        s.studio_hf_gguf = None;
-                                        s.studio_hf_search = None;
-                                        s.studio_error = None;
-                                    });
+                                    this.set_studio_format_mlx(true, cx);
                                 }),
                             ))
                             .child(btn(
@@ -5035,33 +5160,11 @@ impl WorkspaceWindow {
                                     pick(is_mlx, "Choose MLX Folder…", "Inspect Local GGUF…"),
                                 ),
                                 Btn::Primary,
-                                inspecting,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.prompt_and_inspect_local_model(is_mlx, cx);
+                                inspecting || locked,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.prompt_and_inspect_local_model(is_mlx, window, cx);
                                 }),
                             )),
-                        cx,
-                    ),
-                    self.local_check_row(
-                        "Apple Silicon MLX Snapshot Mode",
-                        "Switch Studio inspection between GGUF files (all platforms) and \
-                         Apple Silicon MLX safetensors folders.",
-                        (
-                            "studio-fmt-mlx-toggle",
-                            "Inspect MLX Snapshots",
-                            is_mlx,
-                            false,
-                        ),
-                        |s, v| {
-                            if s.studio_format_mlx != v {
-                                s.studio_format_mlx = v;
-                                s.studio_local_artifact = None;
-                                s.studio_hf_gguf = None;
-                                s.studio_hf_mlx = None;
-                                s.studio_hf_search = None;
-                                s.studio_error = None;
-                            }
-                        },
                         cx,
                     ),
                     kv_sub(
@@ -5080,10 +5183,14 @@ impl WorkspaceWindow {
                     "studio-inspect-path-btn",
                     pick(inspecting, "Inspecting…", "Inspect Path"),
                     Btn::Ghost,
-                    inspecting,
+                    inspecting || locked,
                     cx.listener(move |this, _, _, cx| {
                         let raw = read_input_trimmed(&local_in_for_btn, cx);
-                        this.trigger_studio_inspect_local_path(PathBuf::from(raw), is_mlx, cx);
+                        this.trigger_studio_inspect_local_path(
+                            expand_user_local_path(&raw),
+                            is_mlx,
+                            cx,
+                        );
                     }),
                 ),
             ))
@@ -5094,7 +5201,7 @@ impl WorkspaceWindow {
                     "studio-hf-inspect-btn",
                     pick(inspecting, "Inspecting…", "Inspect HF Repo"),
                     Btn::Ghost,
-                    inspecting || !online_ok,
+                    inspecting || !online_ok || locked,
                     cx.listener(move |this, _, _, cx| {
                         let raw = read_input_trimmed(&hf_repo_for_btn, cx);
                         this.trigger_studio_hf_inspect(raw, None, is_mlx, cx);
@@ -5108,7 +5215,7 @@ impl WorkspaceWindow {
                     "studio-hf-search-btn",
                     pick(searching, "Searching…", "Search HF"),
                     Btn::Ghost,
-                    searching || !online_ok,
+                    searching || !online_ok || locked,
                     cx.listener(move |this, _, _, cx| {
                         let raw = read_input_trimmed(&hf_search_for_btn, cx);
                         this.trigger_studio_hf_search(raw, is_mlx, cx);
@@ -5119,28 +5226,42 @@ impl WorkspaceWindow {
                 el.child(banner(NoticeTone::ErrorRed, "Model Studio", msg, cx))
             })
             .when_some(local_art, |el, art| {
-                el.child(self.render_local_artifact_preview_card(art, importing, cx))
+                el.child(self.render_local_artifact_preview_card(art, importing || locked, cx))
             })
             .when_some(hf_search, |el, resp| {
-                el.child(self.render_hf_search_results_card(resp, is_mlx, inspecting, cx))
+                el.child(self.render_hf_search_results_card(
+                    resp,
+                    is_mlx,
+                    inspecting || locked,
+                    hf_repo_in.clone(),
+                    cx,
+                ))
             })
             .when_some(hf_gguf, |el, insp| {
                 el.child(self.render_hf_gguf_inspection_card(
                     insp,
                     hf_sel.as_deref(),
-                    inspecting,
-                    importing,
+                    inspecting || locked,
+                    importing || locked,
                     cx,
                 ))
             })
             .when_some(hf_mlx, |el, insp| {
-                el.child(self.render_hf_mlx_inspection_card(insp, importing, cx))
+                el.child(self.render_hf_mlx_inspection_card(insp, importing || locked, cx))
             })
             .when(!imported_models.is_empty(), |el| {
-                el.child(self.render_persisted_imported_models_card(imported_models, importing, cx))
+                el.child(self.render_persisted_imported_models_card(
+                    imported_models,
+                    importing || locked,
+                    cx,
+                ))
             })
             .when(!pinned_meta_only.is_empty(), |el| {
-                el.child(self.render_pinned_metadata_card(pinned_meta_only, importing, cx))
+                el.child(self.render_pinned_metadata_card(
+                    pinned_meta_only,
+                    importing || locked,
+                    cx,
+                ))
             })
             .into_any_element()
     }
@@ -5202,6 +5323,7 @@ impl WorkspaceWindow {
         resp: HfSearchResponse,
         is_mlx: bool,
         inspecting: bool,
+        hf_repo_in: Option<Entity<gpui_kit::component::input::InputState>>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let hits = resp.hits;
@@ -5220,6 +5342,7 @@ impl WorkspaceWindow {
         })
         .children(hits.into_iter().take(8).enumerate().map(|(ix, hit)| {
             let repo = hit.repo_id.clone();
+            let repo_input = hf_repo_in.clone();
             let gated_note = pick(hit.gated, " · Gated", "");
             row_sub(
                 middle_truncate(&hit.repo_id, 56),
@@ -5228,13 +5351,17 @@ impl WorkspaceWindow {
                     format_thousands(hit.downloads),
                     format_thousands(hit.likes)
                 ),
-                v_btn(
+                btn(
                     format!("studio-hf-hit-inspect-{ix}"),
                     "Inspect",
                     Btn::Ghost,
                     inspecting,
-                    move |t, cx| t.trigger_studio_hf_inspect(repo.clone(), None, is_mlx, cx),
-                    cx,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(inp) = repo_input.as_ref() {
+                            inp.update(cx, |st, cx| st.set_value(repo.clone(), window, cx));
+                        }
+                        this.trigger_studio_hf_inspect(repo.clone(), None, is_mlx, cx);
+                    }),
                 ),
                 cx,
             )

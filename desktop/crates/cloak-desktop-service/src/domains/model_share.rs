@@ -985,8 +985,12 @@ impl DesktopService {
             let mut g = self.inner.lock().expect("service lock");
             let before = g.workspace_agent.imported_local_models.len();
             g.workspace_agent.imported_local_models.retain(|_, p| {
-                !path_is_inside_runtime_views(p, &data_dir, canon_views.as_deref())
-                    || valid_paths.contains(p)
+                if path_is_inside_runtime_views(p, &data_dir, canon_views.as_deref()) {
+                    valid_paths.contains(p)
+                } else {
+                    fs::symlink_metadata(p.as_path()).is_ok_and(|m| !m.file_type().is_symlink())
+                        && inspect_imported_model(p.as_path()).installed
+                }
             });
             let pruned = before.saturating_sub(g.workspace_agent.imported_local_models.len());
             let mut added = 0usize;

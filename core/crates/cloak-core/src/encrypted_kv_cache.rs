@@ -1,7 +1,8 @@
 //! AEAD-encrypted KV prompt prefix cache (`XChaCha20-Poly1305`) with ephemeral session key,
 //! keyed HMAC-SHA256 filenames (zero prompt leakage), `0600` perms, LRU budget, and `shred_all()`.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -15,7 +16,10 @@ use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroize;
 
-use crate::storage::{make_owner_only_dir, write_owner_only_atomically};
+use crate::storage::{
+    make_owner_only_dir, open_regular_file_no_follow, reject_symlink_path,
+    write_owner_only_atomically,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 pub const DEFAULT_KV_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -93,6 +97,7 @@ impl EncryptedKvCache {
         mode: KvCacheKeyMode,
     ) -> Result<Self, KvCacheError> {
         let dir = dir.into();
+        reject_symlink_path(&dir)?;
         make_owner_only_dir(&dir)?;
         let (ephemeral, key) = match &mode {
             KvCacheKeyMode::Ephemeral => (true, random_key()),
@@ -143,8 +148,11 @@ impl EncryptedKvCache {
             )
             .map_err(|_| KvCacheError::Encrypt)?;
         let blob = [MAGIC_V1.as_slice(), &nonce, &ct].concat();
+        reject_symlink_path(&self.dir)?;
         self.evict_lru_for(blob.len() as u64)?;
-        write_owner_only_atomically(&self.dir.join(format!("{hash}.ekv")), &blob)?;
+        let target = self.dir.join(format!("{hash}.ekv"));
+        reject_symlink_path(&target)?;
+        write_owner_only_atomically(&target, &blob)?;
         Ok(hash)
     }
 
@@ -152,10 +160,11 @@ impl EncryptedKvCache {
         let km = self.key.lock().unwrap_or_else(|e| e.into_inner());
         let hash = Self::prefix_hash_hex_with_key(&km.key, model_sha, prefix_key);
         let path = self.dir.join(format!("{hash}.ekv"));
-        if !path.is_file() {
+        let Some((mut file, _)) = open_regular_file_no_follow(&path, "KV cache entry")? else {
             return Ok(None);
-        }
-        let blob = fs::read(&path)?;
+        };
+        let mut blob = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut blob)?;
         if blob.len() < 44 || &blob[..4] != MAGIC_V1 {
             return Err(KvCacheError::Decrypt);
         }
@@ -178,8 +187,17 @@ impl EncryptedKvCache {
             "{}.ekv",
             Self::prefix_hash_hex_with_key(&km.key, model_sha, prefix_key)
         ));
-        if !path.is_file() {
-            return Ok(false);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(KvCacheError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to delete symlinked KV cache entry",
+                )));
+            }
+            Ok(meta) if !meta.is_file() => return Ok(false),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(KvCacheError::Io(err)),
         }
         shred_file(&path)?;
         Ok(true)
@@ -190,24 +208,52 @@ impl EncryptedKvCache {
         let mut removed = 0usize;
         let mut failed = 0usize;
         let mut first_error = None;
-        for (p, _, _) in self.ekv_entries() {
-            match shred_file(&p) {
-                Ok(()) => removed += 1,
-                Err(err) => {
-                    failed += 1;
-                    if first_error.is_none() {
-                        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("kv-entry");
-                        first_error = Some(format!("{name}: {err}"));
+        let mut record_err = |msg: String| {
+            failed += 1;
+            if first_error.is_none() {
+                first_error = Some(msg);
+            }
+        };
+
+        if let Err(err) = reject_symlink_path(&self.dir) {
+            record_err(format!("kv-cache directory: {err}"));
+        } else {
+            match self.scan_ekv_entries_checked() {
+                Ok((entries, scan_errors)) => {
+                    for err in scan_errors {
+                        record_err(err);
+                    }
+                    for (p, _, _) in entries {
+                        match shred_file(&p) {
+                            Ok(()) => removed += 1,
+                            Err(err) => {
+                                let name =
+                                    p.file_name().and_then(|n| n.to_str()).unwrap_or("kv-entry");
+                                record_err(format!("{name}: {err}"));
+                            }
+                        }
                     }
                 }
+                Err(err) => record_err(format!("kv-cache read_dir: {err}")),
             }
         }
+        drop(record_err);
         km.key.zeroize();
         km.key = random_key();
         km.ephemeral = true;
-        let remaining = self.ekv_entries();
-        let remaining_entries = remaining.len();
-        let remaining_bytes = remaining.iter().map(|(_, len, _)| *len).sum();
+        let (remaining_entries, remaining_bytes) = match self.scan_ekv_entries_checked() {
+            Ok((remaining, _)) => (
+                remaining.len(),
+                remaining.iter().map(|(_, len, _)| *len).sum(),
+            ),
+            Err(err) => {
+                if first_error.is_none() {
+                    failed += 1;
+                    first_error = Some(format!("kv-cache post-shred verify: {err}"));
+                }
+                (0, 0)
+            }
+        };
         ShredReport {
             removed,
             failed,
@@ -244,22 +290,49 @@ impl EncryptedKvCache {
         }
     }
 
-    fn ekv_entries(&self) -> Vec<(PathBuf, u64, SystemTime)> {
-        fs::read_dir(&self.dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) != Some("ekv") {
-                    return None;
+    fn scan_ekv_entries_checked(
+        &self,
+    ) -> std::io::Result<(Vec<(PathBuf, u64, SystemTime)>, Vec<String>)> {
+        let rd = match fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            Err(err) => return Err(err),
+        };
+        let mut entries = Vec::new();
+        let mut errors = Vec::new();
+        for item in rd {
+            let entry = match item {
+                Ok(e) => e,
+                Err(err) => {
+                    errors.push(format!("kv-cache entry: {err}"));
+                    continue;
                 }
-                let m = fs::symlink_metadata(&p).ok()?;
-                (!m.file_type().is_symlink() && m.is_file())
-                    .then(|| (p, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
-            })
-            .collect()
+            };
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("ekv") {
+                continue;
+            }
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("kv-entry");
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    errors.push(format!("{name}: refusing symlinked KV cache entry"));
+                }
+                Ok(m) if m.is_file() => {
+                    entries.push((p, m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+                }
+                Ok(_) => {}
+                Err(err) => errors.push(format!("{name}: {err}")),
+            }
+        }
+        Ok((entries, errors))
+    }
+
+    fn ekv_entries(&self) -> Vec<(PathBuf, u64, SystemTime)> {
+        self.scan_ekv_entries_checked()
+            .map(|(entries, _)| entries)
+            .unwrap_or_default()
     }
 
     fn evict_lru_for(&self, incoming: u64) -> Result<(), KvCacheError> {
@@ -288,10 +361,31 @@ fn random_key() -> [u8; 32] {
 }
 
 fn shred_file(path: &Path) -> std::io::Result<()> {
-    if let Ok(m) = fs::metadata(path) {
-        let n = (m.len() as usize).min(64 * 1024);
-        if n > 0 {
-            let _ = fs::write(path, vec![0u8; n]);
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to shred symbolic link",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "KV cache entry is not a regular file",
+        ));
+    }
+    let n = (meta.len() as usize).min(64 * 1024);
+    if n > 0 {
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut f) = opts.open(path) {
+            let _ = f.write_all(&vec![0u8; n]);
+            let _ = f.flush();
         }
     }
     fs::remove_file(path)
