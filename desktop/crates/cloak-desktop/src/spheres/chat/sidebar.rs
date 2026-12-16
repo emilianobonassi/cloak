@@ -29,20 +29,37 @@ pub(crate) fn render_thread_sidebar(
     let parent = view_ctx.parent;
     let ui_read = ui.read(cx);
     let query = ui_read.search_input.read(cx).value().to_string();
-    let q_lower = query.trim().to_ascii_lowercase();
+    let q_norm: String = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
     let renaming_id = ui_read.renaming_thread_id.clone();
     let search_input = ui_read.search_input.clone();
     let rename_input = ui_read.rename_input.clone();
+    let cached_match_ids = (ui_read.break_ui_mode == cloak_ui_kit::BreakUiMode::Normal)
+        .then_some(ui_read.search_cache_matched_ids.as_ref())
+        .flatten();
 
     let filtered: Vec<&ThreadSidebarSummary> = threads
         .iter()
         .filter(|t| {
-            if q_lower.is_empty() {
+            if q_norm.is_empty() {
                 return true;
             }
-            t.title.to_ascii_lowercase().contains(&q_lower)
-                || t.selected_model.to_ascii_lowercase().contains(&q_lower)
-                || t.search_preview.to_ascii_lowercase().contains(&q_lower)
+            if let Some(ids) = cached_match_ids {
+                return ids.contains(&t.id);
+            }
+            let matches_text = |s: &str| {
+                s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+                    .contains(&q_norm)
+            };
+            matches_text(&t.title)
+                || matches_text(&t.selected_model)
+                || matches_text(&t.search_preview)
         })
         .collect();
 

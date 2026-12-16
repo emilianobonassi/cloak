@@ -15,7 +15,7 @@ use gpui_kit::component::{
     message_scroller::MessageScrollerState,
 };
 use gpui_kit::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Reusable small muted helper label across Chat submodules.
 pub(crate) fn muted_xs(text: impl Into<SharedString>, cx: &App) -> Div {
@@ -99,6 +99,10 @@ pub(crate) struct ChatUiState {
     pub before_after_path: Option<String>,
 
     pub search_input: Entity<InputState>,
+    pub search_cache_query: String,
+    pub search_cache_revision: u64,
+    pub search_cache_live_draft: String,
+    pub search_cache_matched_ids: Option<BTreeSet<String>>,
     pub rename_input: Entity<InputState>,
     pub renaming_thread_id: Option<String>,
     pub folder_input: Entity<InputState>,
@@ -157,6 +161,10 @@ impl ChatUiState {
             show_exact_diff: false,
             before_after_path: None,
             search_input,
+            search_cache_query: String::new(),
+            search_cache_revision: 0,
+            search_cache_live_draft: String::new(),
+            search_cache_matched_ids: None,
             rename_input,
             renaming_thread_id: None,
             folder_input,

@@ -403,6 +403,8 @@ impl DesktopService {
             }
             g.workspace_agent.next_msg_id = max_msg_id;
             if added_any_live {
+                g.workspace_agent.search_revision =
+                    g.workspace_agent.search_revision.wrapping_add(1);
                 broadcast_workspace_update(&mut g, None);
             }
             (ws_root, report)

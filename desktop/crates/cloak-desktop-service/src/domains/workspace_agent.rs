@@ -625,6 +625,7 @@ pub struct WorkspaceAgentSnapshot {
     pub previous_active_thread_id: Option<String>,
     pub thread_summaries: Vec<ThreadSidebarSummary>,
     pub active_thread: Option<Arc<ConversationThread>>,
+    pub search_revision: u64,
     pub grants: Vec<ProjectGrant>,
     pub active_policy_epoch: u64,
     pub host_execution_backend: String,
@@ -965,6 +966,7 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) cached_missing_local_model: bool,
     pub(crate) cached_missing_model_guidance: MissingModelRecommendation,
     pub(crate) local_models_refresh_gen: u64,
+    pub(crate) search_revision: u64,
 }
 
 fn env_local_server_url_ready() -> bool {
@@ -1263,6 +1265,7 @@ impl WorkspaceAgentState {
             cached_missing_local_model,
             cached_missing_model_guidance,
             local_models_refresh_gen: 1,
+            search_revision: 1,
         }
     }
 
@@ -1453,6 +1456,7 @@ impl WorkspaceAgentState {
         let idx = at_index.min(self.threads.len());
         self.threads.insert(idx, Arc::new(thread));
         self.active_thread_id = id.clone();
+        self.search_revision = self.search_revision.wrapping_add(1);
         id
     }
 
@@ -1639,10 +1643,15 @@ impl WorkspaceAgentState {
     }
 
     pub(crate) fn thread_mut_by_id(&mut self, thread_id: &str) -> Option<&mut ConversationThread> {
-        self.threads
+        let found = self
+            .threads
             .iter_mut()
             .find(|t| t.id == thread_id)
-            .map(Arc::make_mut)
+            .map(Arc::make_mut);
+        if found.is_some() {
+            self.search_revision = self.search_revision.wrapping_add(1);
+        }
+        found
     }
 
     pub(crate) fn active_thread(&self) -> Option<&ConversationThread> {
@@ -1782,6 +1791,7 @@ impl WorkspaceAgentState {
                 .map(|t| t.to_sidebar_summary())
                 .collect(),
             active_thread: active_arc,
+            search_revision: self.search_revision,
             grants: self.grants.values().cloned().collect(),
             active_policy_epoch: policy_epoch,
             host_execution_backend: self.execution_guest.backend().display_name.to_owned(),
@@ -2538,6 +2548,28 @@ impl DesktopService {
         }
     }
 
+    /// Searches whole canonical threads (`title`, `selected_model`, `draft`, all canonical
+    /// `messages`, `compacted_summary`, and attachment filenames) with Unicode case-folding and
+    /// whitespace normalization, returning matching stable thread IDs (zero plaintext disk index).
+    pub fn workspace_search_thread_ids(&self, raw_query: &str) -> BTreeSet<String> {
+        let needle = normalize_search_text(raw_query);
+        let g = self.inner.lock().expect("service lock");
+        if needle.is_empty() {
+            return g
+                .workspace_agent
+                .threads
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
+        }
+        g.workspace_agent
+            .threads
+            .iter()
+            .filter(|t| thread_matches_search(t, &needle))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     pub fn workspace_toggle_pin_thread(&self, thread_id: &str) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
@@ -2773,6 +2805,7 @@ impl DesktopService {
             .deleted_thread_ids
             .insert(thread_id.to_owned());
         g.workspace_agent.threads.retain(|t| t.id != thread_id);
+        g.workspace_agent.search_revision = g.workspace_agent.search_revision.wrapping_add(1);
         if g.workspace_agent.threads.is_empty() {
             let saved = g.workspace_agent.save_history_enabled && !g.workspace_agent.paranoid_mode;
             let choice = g.workspace_agent.resolve_default_local_model_choice();
@@ -6155,4 +6188,21 @@ impl DesktopService {
     pub fn workspace_route_catalog(&self) -> &'static [catalog::RouteCatalogDef] {
         ROUTE_CATALOG
     }
+}
+
+fn normalize_search_text(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn thread_matches_search(t: &ConversationThread, needle: &str) -> bool {
+    let contains = |text: &str| !text.is_empty() && normalize_search_text(text).contains(needle);
+    contains(&t.title)
+        || contains(&t.selected_model)
+        || contains(&t.draft)
+        || t.compacted_summary.as_deref().is_some_and(contains)
+        || t.messages.iter().any(|m| contains(&m.content))
+        || t.attachments.iter().any(|a| contains(&a.filename))
 }

@@ -204,6 +204,43 @@ impl RenderOnce for ChatSphereSurface {
                     u.restored_draft_run_gen = gen_now;
                 });
             }
+            // Refresh whole-thread Unicode sidebar search cache ONLY when query, thread revision,
+            // or live active composer draft changes (zero per-render full-thread scans!).
+            let search_raw = ui.read(cx).search_input.read(cx).value().to_string();
+            let draft_now = self.chat_input.read(cx).value().to_string();
+            let needs_search_refresh = {
+                let u = ui.read(cx);
+                u.search_cache_query != search_raw
+                    || u.search_cache_revision != ws.search_revision
+                    || (!search_raw.trim().is_empty() && u.search_cache_live_draft != draft_now)
+            };
+            if needs_search_refresh {
+                let q_norm: String = search_raw
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+                let matched = if q_norm.is_empty() {
+                    None
+                } else {
+                    let mut ids = self.service.workspace_search_thread_ids(&search_raw);
+                    let draft_norm: String = draft_now
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    if !draft_norm.is_empty() && draft_norm.contains(&q_norm) {
+                        ids.insert(ws.active_thread_id.clone());
+                    }
+                    Some(ids)
+                };
+                ui.update(cx, |u, _| {
+                    u.search_cache_query = search_raw;
+                    u.search_cache_revision = ws.search_revision;
+                    u.search_cache_live_draft = draft_now;
+                    u.search_cache_matched_ids = matched;
+                });
+            }
         }
         if let Some(active_gen) = ui.read(cx).dictation_generation {
             let current_input = self.chat_input.read(cx).value().to_string();
