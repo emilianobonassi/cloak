@@ -16,7 +16,7 @@ use self::agent_home::load_agent_home_disk_snapshot;
 use self::state::{
     AppsSphereGlobal, AppsSubTab, AppsUiState, effective_door_port, inspect_neural_pii_readonly,
     load_firewall_policy_readonly, load_permission_grants_readonly, load_remote_leases_readonly,
-    scan_installed_tools_blocking, stamp_from_session,
+    probe_lease_clipboard_if_needed, scan_installed_tools_blocking, stamp_from_session,
 };
 use crate::state::{CloakSphere, ReviewSession};
 use crate::workspace::WorkspaceWindow;
@@ -72,6 +72,8 @@ impl WorkspaceWindow {
         match self.service.open_owner_review(proposal_id) {
             Ok(proj) => {
                 self.cancel_pending_presence_task(Some(cx));
+                let pgen = self.presence_request_gen;
+                self.update_apps_ui(cx, |st| st.clear_stale_agent_home_presence(pgen, false));
                 let default_qty = match &proj.plan.semantics {
                     ReviewSemantics::EvmTransfer { amount, .. } => {
                         amount.format_exact().unwrap_or_default()
@@ -100,6 +102,8 @@ impl WorkspaceWindow {
     pub fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Closing a review NEVER implies approval or cancels a still-pending request.
         self.cancel_pending_presence_task(Some(cx));
+        let pgen = self.presence_request_gen;
+        self.update_apps_ui(cx, |st| st.clear_stale_agent_home_presence(pgen, false));
         self.active_review = None;
         window.focus(&self.window_focus, cx);
         cx.notify();
@@ -428,6 +432,7 @@ impl WorkspaceWindow {
                 .0
                 .entry_mut(&self.window_id);
             st.initial_disk_load_started = true;
+            st.last_door_port = door_port;
             let scan_g = if !st.scan_in_flight && st.wire_in_flight.is_none() {
                 st.scan_in_flight = true;
                 Some(st.next_scan_gen())
@@ -522,9 +527,14 @@ impl WorkspaceWindow {
                         match p_res {
                             Ok(p) => {
                                 st.firewall_policy_error = neural_err.take();
-                                st.apply_firewall_policy(p, None);
+                                st.apply_firewall_policy(Some(p.unwrap_or_default()), None);
                             }
-                            Err(e) => st.firewall_policy_error = Some(e),
+                            Err(e) => {
+                                st.firewall_policy_error = Some(match neural_err.take() {
+                                    Some(ne) => format!("{e} | {ne}"),
+                                    None => e,
+                                });
+                            }
                         }
                     } else if let Some(e) = neural_err {
                         st.firewall_policy_error = Some(e);
@@ -569,26 +579,26 @@ impl WorkspaceWindow {
             CloakDestination::Apps { sub } => Some(sub.canonical_slug()),
             _ => None,
         });
+        let pgen = self.presence_request_gen;
+        let has_pending_presence = self.pending_presence_task.is_some();
         let needs_write = pending_sub.is_some()
             || cx
                 .try_global::<AppsSphereGlobal>()
                 .and_then(|g| g.0.windows.get(&self.window_id))
-                .is_some_and(|st| st.needs_reconcile(stamp));
+                .is_some_and(|st| {
+                    st.needs_reconcile(stamp)
+                        || st
+                            .agent_home_presence_gen
+                            .is_some_and(|w| !has_pending_presence || w != pgen)
+                });
         let ui = if needs_write {
-            let should_probe_clip = cx
-                .try_global::<AppsSphereGlobal>()
-                .and_then(|g| g.0.windows.get(&self.window_id))
-                .is_some_and(|st| st.one_time_lease_copied && st.one_time_lease.is_some());
-            let clip_now = if should_probe_clip {
-                cx.read_from_clipboard().and_then(|item| item.text())
-            } else {
-                None
-            };
-            let (snapshot, clear_clip, clear_owned) = {
+            let clip_now = probe_lease_clipboard_if_needed(&self.window_id, cx);
+            let (snapshot, clear_clip) = {
                 let st = cx
                     .default_global::<AppsSphereGlobal>()
                     .0
                     .entry_mut(&self.window_id);
+                st.clear_stale_agent_home_presence(pgen, has_pending_presence);
                 if let Some(sub) = pending_sub {
                     st.apply_sub_route(Some(sub), None);
                 }
@@ -599,12 +609,10 @@ impl WorkspaceWindow {
                             .is_some_and(|b| b.matches_clipboard(c))
                     });
                 let wiped_copied = st.reconcile_posture_persistent(stamp);
-                (st.clone(), wiped_copied && clip_matched, wiped_copied)
+                (st.clone(), wiped_copied && clip_matched)
             };
             if clear_clip {
                 cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-            }
-            if clear_owned {
                 let _ = self.service.set_owned_clipboard_secret(None);
             }
             snapshot
@@ -622,13 +630,20 @@ impl WorkspaceWindow {
             .min_w_0()
             .child(window_mount_hook(move |window, cx| {
                 let _ = ws_weak.update(cx, |this, cx| {
-                    let (wid, sess_ent) = (this.window_id.clone(), this.session.clone());
-                    AppsSphereGlobal::bind_window_lifecycle(&wid, &sess_ent, window, cx);
-                    let started = cx
+                    let (wid, sess_ent, svc) = (
+                        this.window_id.clone(),
+                        this.session.clone(),
+                        this.service.clone(),
+                    );
+                    AppsSphereGlobal::bind_window_lifecycle(&wid, &sess_ent, &svc, window, cx);
+                    let cur_port = effective_door_port(this.host_readonly.read(cx).host.door_port);
+                    let needs_refresh = cx
                         .try_global::<AppsSphereGlobal>()
                         .and_then(|g| g.0.windows.get(&wid))
-                        .is_some_and(|st| st.initial_disk_load_started);
-                    if !started {
+                        .is_none_or(|st| {
+                            !st.initial_disk_load_started || st.last_door_port != cur_port
+                        });
+                    if needs_refresh {
                         this.refresh_apps_disk_state(false, cx);
                     }
                 });
@@ -805,31 +820,34 @@ impl WorkspaceWindow {
                                 ui.break_ui_mode,
                                 cx.listener(|this, mode: &BreakUiMode, _, cx| {
                                     let next_mode = *mode;
+                                    let changed = cx
+                                        .try_global::<AppsSphereGlobal>()
+                                        .and_then(|g| g.0.windows.get(&this.window_id))
+                                        .map_or(next_mode != BreakUiMode::Normal, |st| {
+                                            st.break_ui_mode != next_mode
+                                        });
+                                    if !changed {
+                                        return;
+                                    }
                                     this.cancel_pending_presence_task(Some(cx));
-                                    let clip_now = cx.read_from_clipboard().and_then(|i| i.text());
+                                    let clip_now =
+                                        probe_lease_clipboard_if_needed(&this.window_id, cx);
                                     let mut clear_clip = false;
-                                    let mut clear_owned = false;
                                     this.update_apps_ui(cx, |st| {
-                                        if st.break_ui_mode != next_mode {
-                                            clear_owned = st.one_time_lease_copied
-                                                && st.one_time_lease.is_some();
-                                            clear_clip = clear_owned
-                                                && clip_now.as_deref().is_some_and(|c| {
-                                                    st.one_time_lease
-                                                        .as_ref()
-                                                        .is_some_and(|b| b.matches_clipboard(c))
-                                                });
-                                            st.break_ui_mode = next_mode;
-                                            st.wipe_sensitive_state();
-                                            st.clear_notice();
-                                        }
+                                        clear_clip = st.should_probe_lease_clipboard()
+                                            && clip_now.as_deref().is_some_and(|c| {
+                                                st.one_time_lease
+                                                    .as_ref()
+                                                    .is_some_and(|b| b.matches_clipboard(c))
+                                            });
+                                        st.break_ui_mode = next_mode;
+                                        st.wipe_sensitive_state();
+                                        st.clear_notice();
                                     });
                                     if clear_clip {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             String::new(),
                                         ));
-                                    }
-                                    if clear_owned {
                                         let _ = this.service.set_owned_clipboard_secret(None);
                                     }
                                     if next_mode == BreakUiMode::Normal {

@@ -10,8 +10,8 @@ use super::break_ui::{
 use super::state::{
     AgentHomeDiskSnapshot, AgentHomeJobEntry, AgentHomeProposalEntry, AgentHomeReceiptRow,
     AppsPostureStamp, AppsSphereGlobal, AppsUiState, ProposalActionKind, StagedDraftPreviewUi,
-    format_relative_age, is_recoverable_handoff_job, proposal_status_label, stamp_from_session,
-    summarize_pack_scopes,
+    format_relative_age, is_recoverable_handoff_job, proposal_status_label,
+    reject_store_and_lock_symlink, stamp_from_session, summarize_pack_scopes,
 };
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Utc};
@@ -58,9 +58,7 @@ use wallet_clear_sign_core::InboxProposalRef;
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PacksFileSnapshot {
-    #[serde(default)]
     packs: Vec<ProjectContextPack>,
-    #[serde(default)]
     proposals: Vec<Proposal>,
 }
 
@@ -74,12 +72,71 @@ struct SiwaStateSnapshot {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PolicyEpochFileView {
-    #[serde(default)]
     policy_epoch: u64,
-    #[serde(default)]
     last_posture_hash: String,
-    #[serde(default)]
     last_dimensions: Option<PolicyDimensions>,
+    #[serde(rename = "updatedAt")]
+    _updated_at: Option<DateTime<Utc>>,
+}
+
+fn check_packs_store_safe(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("agent-home").join("packs.json");
+    reject_store_and_lock_symlink(&path, "packs store")?;
+    let _ = read_bounded_json::<PacksFileSnapshot>(&path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map_err(|e| format!("packs.json is unreadable or corrupt (left intact): {e}"))?;
+    Ok(())
+}
+
+fn check_job_journal_safe(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("jobs").join("journal.json");
+    reject_store_and_lock_symlink(&path, "job journal")?;
+    let _ = read_bounded_json::<Vec<DurableJob>>(&path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map_err(|e| format!("jobs/journal.json is unreadable or corrupt (left intact): {e}"))?;
+    Ok(())
+}
+
+fn check_siwa_store_safe(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("siwa").join("state.json");
+    reject_store_and_lock_symlink(&path, "SIWA store")?;
+    storage::reject_symlink_path(&data_dir.join("siwa").join("audit.jsonl"))
+        .map_err(|e| format!("Refused symlink SIWA audit log: {e}"))?;
+    let _ = read_bounded_json::<serde_json::Value>(&path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map_err(|e| format!("siwa/state.json is unreadable or corrupt (left intact): {e}"))?;
+    Ok(())
+}
+
+fn apply_posture_to_dimensions(
+    dims: &mut PolicyDimensions,
+    stamp: AppsPostureStamp,
+    apps_paused: bool,
+) {
+    dims.security_profile = stamp.effective_profile;
+    dims.offline_session_enforced = stamp.offline;
+    dims.apps_paused = apps_paused;
+    if stamp.offline || stamp.effective_profile == SecurityProfile::LocalOnly {
+        dims.cover_traffic_enabled = false;
+    }
+    dims.allow_https_provisioning = check_model_transfer_allowed(
+        stamp.effective_profile,
+        stamp.offline,
+        ModelTransferSource::HttpsProvisioning,
+        "policy",
+    )
+    .is_ok();
+    dims.allow_p2p_download = check_model_transfer_allowed(
+        stamp.effective_profile,
+        stamp.offline,
+        ModelTransferSource::P2pDownload,
+        "policy",
+    )
+    .is_ok();
+    dims.allow_p2p_seeding = check_model_transfer_allowed(
+        stamp.effective_profile,
+        stamp.offline,
+        ModelTransferSource::P2pSeeding,
+        "policy",
+    )
+    .is_ok();
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +305,7 @@ fn build_pack_proposal_entry(
             proposal_id: prop.proposal_id,
             proposal_hash: prop.proposal_hash.clone(),
             policy_epoch: prop.policy_epoch,
+            is_handoff,
             missing_v3_binding: is_handoff && missing_v3,
             can_approve,
             can_deny,
@@ -358,6 +416,21 @@ pub fn load_agent_home_disk_snapshot(
     let epoch_path = data_dir.join("agent-home").join("policy-epoch.json");
     let (epoch_view, policy_epoch_error) =
         match read_bounded_json::<PolicyEpochFileView>(&epoch_path, DEFAULT_JOURNAL_MAX_BYTES) {
+            Ok(Some(v))
+                if v.policy_epoch > 0
+                    && !v.last_dimensions.as_ref().is_some_and(|d| {
+                        d.canonical_hash().ok().as_deref() == Some(v.last_posture_hash.as_str())
+                    }) =>
+            {
+                (
+                    None,
+                    Some(
+                        "policy-epoch.json failed postureHash integrity check (no files were \
+                         modified)."
+                            .into(),
+                    ),
+                )
+            }
             Ok(opt) => (opt, None),
             Err(err) => (
                 None,
@@ -397,10 +470,13 @@ pub fn load_agent_home_disk_snapshot(
             ),
         };
     let mut pack_proposals_by_id: BTreeMap<String, Proposal> = BTreeMap::new();
+    let mut approved_proposal_ids: BTreeSet<Uuid> = BTreeSet::new();
     let packs = match packs_snap {
         Some(s) => {
             for p in s.proposals {
-                if matches!(p.status, ProposalStatus::Pending | ProposalStatus::Stale) {
+                if p.status == ProposalStatus::Approved {
+                    approved_proposal_ids.insert(p.proposal_id);
+                } else if matches!(p.status, ProposalStatus::Pending | ProposalStatus::Stale) {
                     pack_proposals_by_id.insert(p.proposal_id.to_string(), p);
                 }
             }
@@ -430,15 +506,21 @@ pub fn load_agent_home_disk_snapshot(
 
     let siwa_path = data_dir.join("siwa").join("state.json");
     let mut siwa_by_id: BTreeMap<String, SiwaGrantProposal> = BTreeMap::new();
-    if let Ok(Some(siwa)) =
-        read_bounded_json::<SiwaStateSnapshot>(&siwa_path, DEFAULT_JOURNAL_MAX_BYTES)
-    {
-        for p in siwa.grant_proposals {
-            if p.status == SiwaGrantProposalStatus::Pending {
-                siwa_by_id.insert(p.proposal_id.to_string(), p);
+    let siwa_error =
+        match read_bounded_json::<SiwaStateSnapshot>(&siwa_path, DEFAULT_JOURNAL_MAX_BYTES) {
+            Ok(Some(siwa)) => {
+                for p in siwa.grant_proposals {
+                    if p.status == SiwaGrantProposalStatus::Pending {
+                        siwa_by_id.insert(p.proposal_id.to_string(), p);
+                    }
+                }
+                None
             }
-        }
-    }
+            Ok(None) => None,
+            Err(err) => Some(format!(
+                "Could not read SIWA grant store safely (no files were modified): {err}"
+            )),
+        };
 
     let mut seen_ids = BTreeSet::new();
     let mut proposals = Vec::new();
@@ -466,12 +548,8 @@ pub fn load_agent_home_disk_snapshot(
     // Only call `collect_pending_proposals` when `policy-epoch.json` is valid or absent,
     // because its internal `PolicyEpochStore::open` would quarantine a corrupted file.
     if policy_epoch_error.is_none() {
-        let collected = collect_pending_proposals(
-            data_dir,
-            stamp.effective_profile,
-            stamp.offline,
-            stamp.policy_epoch,
-        );
+        let collected =
+            collect_pending_proposals(data_dir, stamp.effective_profile, stamp.offline, live_epoch);
         for item in collected.items {
             if !seen_ids.insert(item.id.clone()) {
                 continue;
@@ -518,10 +596,13 @@ pub fn load_agent_home_disk_snapshot(
                         let short_prefix: String = job.job_id.to_string().chars().take(8).collect();
                         let summary = summarize_durable_job(&job);
                         let updated_label = format_relative_age(job.updated_at, now);
+                        let proposal_approved = job
+                            .proposal_id
+                            .is_some_and(|id| approved_proposal_ids.contains(&id));
                         let can_recover = is_recoverable_handoff_job(
                             &job.op_id,
                             job.state,
-                            job.proposal_id.is_some(),
+                            proposal_approved,
                             job.checkpoint_json.is_some(),
                         );
                         let can_request_stop = matches!(
@@ -562,24 +643,33 @@ pub fn load_agent_home_disk_snapshot(
             ),
         };
 
-    let (receipts, receipts_error) = match ExecutionReceiptRecord::list_verified(data_dir, 12) {
-        Ok(list) => (
-            list.into_iter()
-                .map(|e| AgentHomeReceiptRow {
-                    receipt_id: e.receipt.payload.receipt_id.to_string(),
-                    op_id: e.receipt.payload.op_id,
-                    policy_epoch: e.receipt.payload.policy_epoch,
-                    verified: e.verified,
-                    recorded_label: format_relative_age(e.receipt.payload.recorded_at, now),
-                })
-                .collect(),
-            None,
-        ),
-        Err(err) => (
-            Vec::new(),
-            Some(format!("Could not verify execution receipts: {err}")),
-        ),
-    };
+    let (receipts, receipts_error) =
+        match storage::reject_symlink_path(&data_dir.join("job-records")) {
+            Err(err) => (
+                Vec::new(),
+                Some(format!(
+                    "Refused symlink execution receipts directory: {err}"
+                )),
+            ),
+            Ok(()) => match ExecutionReceiptRecord::list_verified(data_dir, 12) {
+                Ok(list) => (
+                    list.into_iter()
+                        .map(|e| AgentHomeReceiptRow {
+                            receipt_id: e.receipt.payload.receipt_id.to_string(),
+                            op_id: e.receipt.payload.op_id,
+                            policy_epoch: e.receipt.payload.policy_epoch,
+                            verified: e.verified,
+                            recorded_label: format_relative_age(e.receipt.payload.recorded_at, now),
+                        })
+                        .collect(),
+                    None,
+                ),
+                Err(err) => (
+                    Vec::new(),
+                    Some(format!("Could not verify execution receipts: {err}")),
+                ),
+            },
+        };
 
     AgentHomeDiskSnapshot {
         persisted_policy_epoch,
@@ -587,6 +677,7 @@ pub fn load_agent_home_disk_snapshot(
         proposals,
         packs,
         packs_error,
+        siwa_error,
         jobs,
         jobs_error,
         receipts,
@@ -602,8 +693,7 @@ fn resolve_live_policy_for_mutation(
     now: DateTime<Utc>,
 ) -> Result<PolicySnapshot, String> {
     let epoch_path = data_dir.join("agent-home").join("policy-epoch.json");
-    storage::reject_symlink_path(&epoch_path)
-        .map_err(|e| format!("Refused symlink policy-epoch store: {e}"))?;
+    reject_store_and_lock_symlink(&epoch_path, "policy-epoch store")?;
     let _ = read_bounded_json::<PolicyEpochFileView>(&epoch_path, DEFAULT_JOURNAL_MAX_BYTES)
         .map_err(|e| format!("policy-epoch.json is unreadable or corrupt (left intact): {e}"))?;
     let mut store = PolicyEpochStore::open(data_dir);
@@ -616,41 +706,11 @@ fn resolve_live_policy_for_mutation(
             return Ok(existing);
         }
         let mut next = existing.dimensions;
-        next.security_profile = stamp.effective_profile;
-        next.offline_session_enforced = stamp.offline;
-        next.apps_paused = apps_paused;
-        if stamp.offline || stamp.effective_profile == SecurityProfile::LocalOnly {
-            next.cover_traffic_enabled = false;
-        }
-        next.allow_https_provisioning = check_model_transfer_allowed(
-            stamp.effective_profile,
-            stamp.offline,
-            ModelTransferSource::HttpsProvisioning,
-            "policy",
-        )
-        .is_ok();
-        next.allow_p2p_download = check_model_transfer_allowed(
-            stamp.effective_profile,
-            stamp.offline,
-            ModelTransferSource::P2pDownload,
-            "policy",
-        )
-        .is_ok();
-        next.allow_p2p_seeding = check_model_transfer_allowed(
-            stamp.effective_profile,
-            stamp.offline,
-            ModelTransferSource::P2pSeeding,
-            "policy",
-        )
-        .is_ok();
+        apply_posture_to_dimensions(&mut next, stamp, apps_paused);
         return store.observe(next, now).map_err(|e| e.to_string());
     }
-    let dims = PolicyDimensions {
-        security_profile: stamp.effective_profile,
-        offline_session_enforced: stamp.offline,
-        apps_paused,
-        ..PolicyDimensions::default()
-    };
+    let mut dims = PolicyDimensions::default();
+    apply_posture_to_dimensions(&mut dims, stamp, apps_paused);
     store.observe(dims, now).map_err(|e| e.to_string())
 }
 
@@ -680,10 +740,10 @@ fn execute_verified_op(
             expected_policy_epoch,
             ..
         } => (|| -> Result<String, String> {
-            storage::reject_symlink_path(&data_dir.join("agent-home").join("packs.json"))
-                .map_err(|e| format!("Refused symlink packs store: {e}"))?;
+            check_packs_store_safe(data_dir)?;
+            check_job_journal_safe(data_dir)?;
             let live = resolve_live_policy_for_mutation(data_dir, stamp, apps_paused, now)?;
-            if expected_policy_epoch > 0 && live.policy_epoch != expected_policy_epoch {
+            if expected_policy_epoch == 0 || live.policy_epoch != expected_policy_epoch {
                 return Err(format!(
                     "Security posture changed before commit (expected Epoch #{expected_policy_epoch}, \
                      live Epoch #{}). Re-stage and review again.",
@@ -727,8 +787,7 @@ fn execute_verified_op(
             expected_policy_epoch,
             agent_name,
         } => (|| -> Result<String, String> {
-            storage::reject_symlink_path(&data_dir.join("siwa").join("state.json"))
-                .map_err(|e| format!("Refused symlink SIWA store: {e}"))?;
+            check_siwa_store_safe(data_dir)?;
             let live = resolve_live_policy_for_mutation(data_dir, stamp, apps_paused, now)?;
             if expected_policy_epoch == 0 || live.policy_epoch != expected_policy_epoch {
                 return Err(format!(
@@ -748,10 +807,8 @@ fn execute_verified_op(
         })(),
         VerifiedAgentHomeOp::RecoverHandoff { proposal_id, .. } => {
             (|| -> Result<String, String> {
-                storage::reject_symlink_path(&data_dir.join("agent-home").join("packs.json"))
-                    .map_err(|e| format!("Refused symlink packs store: {e}"))?;
-                storage::reject_symlink_path(&data_dir.join("jobs").join("journal.json"))
-                    .map_err(|e| format!("Refused symlink job journal: {e}"))?;
+                check_packs_store_safe(data_dir)?;
+                check_job_journal_safe(data_dir)?;
                 let live = resolve_live_policy_for_mutation(data_dir, stamp, apps_paused, now)?;
                 let mut store =
                     ProjectContextPackStore::open(data_dir).map_err(|e| e.to_string())?;
@@ -782,11 +839,17 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let stamp = stamp_from_session(&sess);
         let apps_paused = sess.apps_paused;
-        let my_gen = cx
-            .default_global::<AppsSphereGlobal>()
-            .0
-            .entry_mut(&self.window_id)
-            .next_agent_home_inspect_gen();
+        let Some(my_gen) = ({
+            let st = cx
+                .default_global::<AppsSphereGlobal>()
+                .0
+                .entry_mut(&self.window_id);
+            st.agent_home_busy
+                .is_none()
+                .then(|| st.next_agent_home_gen())
+        }) else {
+            return;
+        };
         let data_dir = self.service.data_dir();
         cx.spawn(async move |weak, cx| {
             let snap = cx
@@ -795,7 +858,7 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.update_apps_ui(cx, |st| {
-                    if st.agent_home_gen == my_gen {
+                    if st.agent_home_gen == my_gen && st.agent_home_busy.is_none() {
                         st.agent_home = snap;
                     }
                 });
@@ -826,11 +889,14 @@ impl WorkspaceWindow {
         }
         let stamp = stamp_from_session(&sess);
         let apps_paused = sess.apps_paused;
+        let pgen_now = self.presence_request_gen;
+        let has_pending = self.pending_presence_task.is_some();
         let (mode, busy) = {
             let st = cx
                 .default_global::<AppsSphereGlobal>()
                 .0
                 .entry_mut(&self.window_id);
+            st.clear_stale_agent_home_presence(pgen_now, has_pending);
             (st.break_ui_mode, st.agent_home_busy.is_some())
         };
         if mode != BreakUiMode::Normal || busy {
@@ -858,6 +924,7 @@ impl WorkspaceWindow {
                 .0
                 .entry_mut(&self.window_id);
             st.agent_home_busy = Some(busy_key);
+            st.agent_home_presence_gen = Some(my_presence_gen);
             st.set_notice(
                 NoticeTone::InfoBlue,
                 "Confirm your identity to authorize this Agent Home action…",
@@ -883,12 +950,18 @@ impl WorkspaceWindow {
                 this.refresh_all_stores(cx);
                 let live_sess = this.session.read(cx).clone();
                 let live_stamp = stamp_from_session(&live_sess);
-                let action_matches = cx
-                    .default_global::<AppsSphereGlobal>()
-                    .0
-                    .entry_mut(&this.window_id)
-                    .agent_home_action_gen
-                    == my_action_gen;
+                let action_matches = {
+                    let st = cx
+                        .default_global::<AppsSphereGlobal>()
+                        .0
+                        .entry_mut(&this.window_id);
+                    if st.agent_home_action_gen == my_action_gen {
+                        st.agent_home_presence_gen = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
                 if !action_matches {
                     return;
                 }
@@ -910,7 +983,12 @@ impl WorkspaceWindow {
                     return;
                 }
                 let owner_id = match auth_res {
-                    Ok(Ok(presence)) if presence.is_verified() => presence.owner_principal_id(),
+                    Ok(Ok(presence))
+                        if presence.is_verified()
+                            && presence.auth_generation() == live_stamp.service_generation =>
+                    {
+                        presence.owner_principal_id()
+                    }
                     Ok(Ok(presence)) => {
                         let reason = presence
                             .reason()
@@ -955,10 +1033,12 @@ impl WorkspaceWindow {
                         })
                         .await;
                     let _ = weak2.update(cx, |this, cx| {
+                        let mut applied = false;
                         this.update_apps_ui(cx, |st| {
                             if st.agent_home_action_gen != my_action_gen {
                                 return;
                             }
+                            applied = true;
                             st.agent_home_busy = None;
                             if st.agent_home_gen == my_ah_gen {
                                 st.agent_home = snap;
@@ -971,7 +1051,9 @@ impl WorkspaceWindow {
                                 Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
                             }
                         });
-                        this.refresh_all_stores(cx);
+                        if applied {
+                            this.refresh_all_stores(cx);
+                        }
                     });
                 })
                 .detach();
@@ -995,11 +1077,14 @@ impl WorkspaceWindow {
         }
         let stamp = stamp_from_session(&sess);
         let apps_paused = sess.apps_paused;
+        let pgen_now = self.presence_request_gen;
+        let has_pending = self.pending_presence_task.is_some();
         let (my_action_gen, my_ah_gen, ok) = {
             let st = cx
                 .default_global::<AppsSphereGlobal>()
                 .0
                 .entry_mut(&self.window_id);
+            st.clear_stale_agent_home_presence(pgen_now, has_pending);
             if st.break_ui_mode != BreakUiMode::Normal || st.agent_home_busy.is_some() {
                 (0, 0, false)
             } else {
@@ -1026,10 +1111,12 @@ impl WorkspaceWindow {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let mut applied = false;
                 this.update_apps_ui(cx, |st| {
                     if st.agent_home_action_gen != my_action_gen {
                         return;
                     }
+                    applied = true;
                     st.agent_home_busy = None;
                     if st.agent_home_gen == my_ah_gen {
                         st.agent_home = snap;
@@ -1042,7 +1129,9 @@ impl WorkspaceWindow {
                         Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
                     }
                 });
-                this.refresh_all_stores(cx);
+                if applied {
+                    this.refresh_all_stores(cx);
+                }
             });
         })
         .detach();
@@ -1052,22 +1141,23 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked {
             return;
         }
-        let my_gen = cx
-            .default_global::<AppsSphereGlobal>()
-            .0
-            .entry_mut(&self.window_id)
-            .next_agent_home_inspect_gen();
+        let Some(my_gen) = ({
+            let st = cx
+                .default_global::<AppsSphereGlobal>()
+                .0
+                .entry_mut(&self.window_id);
+            st.agent_home_busy
+                .is_none()
+                .then(|| st.next_agent_home_gen())
+        }) else {
+            return;
+        };
         let data_dir = self.service.data_dir();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let packs_path = data_dir.join("agent-home").join("packs.json");
-                    let _ = read_bounded_json::<PacksFileSnapshot>(
-                        &packs_path,
-                        DEFAULT_JOURNAL_MAX_BYTES,
-                    )
-                    .map_err(|e| format!("Could not read packs.json safely: {e}"))?;
+                    check_packs_store_safe(&data_dir)?;
                     let store =
                         ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
                     let prev = store
@@ -1084,8 +1174,12 @@ impl WorkspaceWindow {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                let locked_now = this.session.read(cx).locked;
                 this.update_apps_ui(cx, |st| {
-                    if st.agent_home_inspect_gen != my_gen {
+                    if st.agent_home_inspect_gen != my_gen
+                        || locked_now
+                        || st.break_ui_mode != BreakUiMode::Normal
+                    {
                         return;
                     }
                     match res {
@@ -1264,6 +1358,12 @@ impl WorkspaceWindow {
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
             )
+            .when_some(
+                (ui.break_ui_mode == BreakUiMode::Normal)
+                    .then(|| snap.siwa_error.clone())
+                    .flatten(),
+                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
+            )
             .child(header_bar(
                 format!(
                     "Unified Proposals Inbox ({} across {} domains)",
@@ -1376,10 +1476,7 @@ impl WorkspaceWindow {
                                 this.dispatch_simple_agent_home_op(
                                     "reconcile".into(),
                                     |data_dir, _, _| {
-                                        storage::reject_symlink_path(
-                                            &data_dir.join("jobs").join("journal.json"),
-                                        )
-                                        .map_err(|e| format!("Refused symlink job journal: {e}"))?;
+                                        check_job_journal_safe(data_dir)?;
                                         let mut j = JobJournal::open(data_dir)
                                             .map_err(|e| e.to_string())?;
                                         let moved = j
@@ -1475,12 +1572,7 @@ impl WorkspaceWindow {
                                     this.dispatch_simple_agent_home_op(
                                         format!("stop-{full_id}"),
                                         move |data_dir, _, _| {
-                                            storage::reject_symlink_path(
-                                                &data_dir.join("jobs").join("journal.json"),
-                                            )
-                                            .map_err(
-                                                |e| format!("Refused symlink job journal: {e}"),
-                                            )?;
+                                            check_job_journal_safe(data_dir)?;
                                             let mut journal = JobJournal::open(data_dir)
                                                 .map_err(|e| e.to_string())?;
                                             journal
@@ -1502,12 +1594,7 @@ impl WorkspaceWindow {
                                     this.dispatch_simple_agent_home_op(
                                         format!("stop-{full_id}"),
                                         move |data_dir, _, _| {
-                                            storage::reject_symlink_path(
-                                                &data_dir.join("jobs").join("journal.json"),
-                                            )
-                                            .map_err(
-                                                |e| format!("Refused symlink job journal: {e}"),
-                                            )?;
+                                            check_job_journal_safe(data_dir)?;
                                             let mut journal = JobJournal::open(data_dir)
                                                 .map_err(|e| e.to_string())?;
                                             journal
@@ -1648,20 +1735,23 @@ fn render_proposal_row(
             proposal_id,
             proposal_hash,
             policy_epoch,
+            is_handoff,
             missing_v3_binding,
             can_approve,
             can_deny,
         } => {
             let short = proposal_id.simple().to_string();
-            right = right.child(btn(
-                format!("ah-inspect-{short}"),
-                "Inspect",
-                Btn::Ghost,
-                locked,
-                cx.listener(move |this, _, _, cx| {
-                    this.trigger_inspect_staged_handoff(proposal_id, cx);
-                }),
-            ));
+            if is_handoff {
+                right = right.child(btn(
+                    format!("ah-inspect-{short}"),
+                    "Inspect",
+                    Btn::Ghost,
+                    locked,
+                    cx.listener(move |this, _, _, cx| {
+                        this.trigger_inspect_staged_handoff(proposal_id, cx);
+                    }),
+                ));
+            }
             if missing_v3_binding {
                 right = right.child(btn(
                     format!("ah-upgrade-v3-{short}"),
@@ -1672,10 +1762,7 @@ fn render_proposal_row(
                         this.dispatch_simple_agent_home_op(
                             format!("upgrade-{proposal_id}"),
                             move |data_dir, stamp, apps_paused| {
-                                storage::reject_symlink_path(
-                                    &data_dir.join("agent-home").join("packs.json"),
-                                )
-                                .map_err(|e| format!("Refused symlink packs store: {e}"))?;
+                                check_packs_store_safe(data_dir)?;
                                 let now = Utc::now();
                                 let live = resolve_live_policy_for_mutation(
                                     data_dir,
@@ -1730,10 +1817,7 @@ fn render_proposal_row(
                         this.dispatch_simple_agent_home_op(
                             format!("deny-{proposal_id}"),
                             move |data_dir, _, _| {
-                                storage::reject_symlink_path(
-                                    &data_dir.join("agent-home").join("packs.json"),
-                                )
-                                .map_err(|e| format!("Refused symlink packs store: {e}"))?;
+                                check_packs_store_safe(data_dir)?;
                                 let mut store = ProjectContextPackStore::open(data_dir)
                                     .map_err(|e| e.to_string())?;
                                 let owner = owner_principal(Uuid::nil());
@@ -1792,10 +1876,7 @@ fn render_proposal_row(
                         this.dispatch_simple_agent_home_op(
                             format!("siwa-deny-{proposal_id}"),
                             move |data_dir, _, _| {
-                                storage::reject_symlink_path(
-                                    &data_dir.join("siwa").join("state.json"),
-                                )
-                                .map_err(|e| format!("Refused symlink SIWA store: {e}"))?;
+                                check_siwa_store_safe(data_dir)?;
                                 let mgr = SiwaIdentityManager::open(
                                     data_dir,
                                     SiwaEndpointConfig::default(),

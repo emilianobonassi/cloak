@@ -5,12 +5,15 @@
 use super::break_ui::{LiveActivityRow, build_extra_activity_rows, preview_perm_grants};
 use super::state::{
     AppsPostureStamp, AppsSphereGlobal, AppsUiState, PermissionGrantUiRow,
-    load_permission_grants_readonly, stamp_from_session,
+    load_permission_grants_readonly, reject_store_and_lock_symlink, stamp_from_session,
 };
 use crate::workspace::WorkspaceWindow;
-use cloak_core::app_platform::{DomainMcpDescriptor, domain_mcp_registry};
-use cloak_core::permissions::{ContextPermissionScope, PermissionCenter, PermissionDuration};
-use cloak_core::storage;
+use cloak_core::app_platform::{
+    DEFAULT_JOURNAL_MAX_BYTES, DomainMcpDescriptor, domain_mcp_registry, read_bounded_json,
+};
+use cloak_core::permissions::{
+    ContextPermissionScope, PermissionCenter, PermissionDuration, PermissionGrant,
+};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, banner, btn_pair,
     choice_strip, end_truncate, grouped_rows, header_bar, human_plural, kv_sub, list_or_notice,
@@ -68,11 +71,15 @@ fn matches_registry_domain(matrix_id: &str, reg: &DomainMcpDescriptor) -> bool {
 
 impl WorkspaceWindow {
     pub(super) fn trigger_permissions_refresh(&self, cx: &mut Context<Self>) {
-        let my_gen = cx
-            .default_global::<AppsSphereGlobal>()
-            .0
-            .entry_mut(&self.window_id)
-            .next_perm_gen();
+        let Some(my_gen) = ({
+            let st = cx
+                .default_global::<AppsSphereGlobal>()
+                .0
+                .entry_mut(&self.window_id);
+            (!st.perm_busy).then(|| st.next_perm_gen())
+        }) else {
+            return;
+        };
         let data_dir = self.service.data_dir();
         cx.spawn(async move |weak, cx| {
             let (grants, err) = cx
@@ -81,7 +88,7 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.update_apps_ui(cx, |st| {
-                    if st.perm_gen == my_gen {
+                    if st.perm_gen == my_gen && !st.perm_busy {
                         st.perm_grants = grants;
                         st.perm_grants_error = err;
                     }
@@ -140,10 +147,22 @@ impl WorkspaceWindow {
             let (res, (grants, err)) = cx
                 .background_executor()
                 .spawn(async move {
-                    let grants_path = data_dir.join("permissions").join("grants.json");
+                    let perms_dir = data_dir.join("permissions");
+                    let grants_path = perms_dir.join("grants.json");
+                    let audit_path = perms_dir.join("audit.json");
                     let res = (|| -> Result<bool, String> {
-                        storage::reject_symlink_path(&grants_path)
-                            .map_err(|e| format!("Refused symlink permission store: {e}"))?;
+                        reject_store_and_lock_symlink(&grants_path, "permission grant store")?;
+                        reject_store_and_lock_symlink(&audit_path, "permission audit store")?;
+                        let _ = read_bounded_json::<Vec<PermissionGrant>>(
+                            &grants_path,
+                            DEFAULT_JOURNAL_MAX_BYTES,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "Permission grant store is unreadable or corrupted (left intact): \
+                                 {e}"
+                            )
+                        })?;
                         let mut center = PermissionCenter::open(&data_dir);
                         if center.is_grants_corrupted() {
                             return Err(
@@ -165,12 +184,13 @@ impl WorkspaceWindow {
             let _ = weak.update(cx, |this, cx| {
                 let live_stamp = stamp_from_session(this.session.read(cx));
                 this.update_apps_ui(cx, |st| {
-                    if st.perm_gen != my_gen
-                        || live_stamp.service_generation != stamp.service_generation
-                    {
+                    if st.perm_gen != my_gen {
                         return;
                     }
                     st.perm_busy = false;
+                    if live_stamp.service_generation != stamp.service_generation {
+                        return;
+                    }
                     st.perm_grants = grants;
                     st.perm_grants_error = err;
                     match res {

@@ -9,19 +9,23 @@ use super::state::{
     HermesAuditUiSummary, NeuralPiiDiskSnapshot, OneTimeLeaseBanner, RemoteLeaseMeta,
     RemoteLeaseUiRow, ToolScanSnapshot, check_remote_mcp_store_safe, clear_clipboard_if_matches,
     effective_backup_dir, effective_door_port, inspect_neural_pii_readonly,
-    load_remote_leases_readonly, neural_pii_dir, recv_tokio_oneshot, reject_tool_write_symlinks,
-    scan_installed_tools_blocking, stamp_from_session, update_firewall_policy_fields,
-    zeroize_string,
+    load_remote_leases_readonly, neural_pii_dir, probe_lease_clipboard_if_needed,
+    recv_tokio_oneshot, reject_store_and_lock_symlink, reject_tool_write_symlinks,
+    scan_installed_tools_blocking, stamp_from_session, tool_target_paths,
+    update_firewall_policy_fields, zeroize_string,
 };
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agents::{
     AgentAutoWirer, DetectedCodingTool, LocalToolDetector, PrimeModelProfile, TargetShell,
 };
-use cloak_core::app_platform::{DEFAULT_JOURNAL_MAX_BYTES, read_bounded_json};
+use cloak_core::app_platform::{
+    DEFAULT_JOURNAL_MAX_BYTES, find_domain_for_tool, read_bounded_json,
+};
 use cloak_core::firewall_demo::run_secret_firewall_demo;
 use cloak_core::hermes::{
-    HermesWireOptions, audit_hermes_profile_for_cloud, unwire_hermes, unwire_hermes_context_mcp,
-    wire_hermes, wire_hermes_context_mcp, wired_hermes_api_key, wired_hermes_api_key_for_profile,
+    HERMES_MCP_END, HERMES_MCP_START, HermesWireOptions, audit_hermes_profile_for_cloud,
+    hermes_home_for_profile, unwire_hermes, unwire_hermes_context_mcp, wire_hermes,
+    wire_hermes_context_mcp, wired_hermes_api_key, wired_hermes_api_key_for_profile,
 };
 use cloak_core::neural_pii::{NeuralPiiManager, NeuralPiiStatus, TRACKED_LABELS};
 use cloak_core::remote_mcp::{
@@ -44,6 +48,7 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, switch::Switch, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
@@ -88,8 +93,7 @@ fn persist_connected_app_for_tool(
     raw_key: &str,
 ) -> Result<(), String> {
     let path = data_dir.join("connected-apps.json");
-    storage::reject_symlink_path(&path)
-        .map_err(|e| format!("Refused writing connected-apps.json: {e}"))?;
+    reject_store_and_lock_symlink(&path, "connected-apps.json")?;
     storage::with_file_lock::<(), io::Error>(&path, || {
         storage::reject_symlink_path(&path)?;
         let mut apps =
@@ -118,8 +122,7 @@ fn persist_connected_app_for_tool(
 
 fn remove_connected_app_for_tool(data_dir: &Path, tool_name: &str) -> Result<bool, String> {
     let path = data_dir.join("connected-apps.json");
-    storage::reject_symlink_path(&path)
-        .map_err(|e| format!("Refused writing connected-apps.json: {e}"))?;
+    reject_store_and_lock_symlink(&path, "connected-apps.json")?;
     if std::fs::symlink_metadata(&path).is_err() {
         return Ok(false);
     }
@@ -144,25 +147,76 @@ fn remove_connected_app_for_tool(data_dir: &Path, tool_name: &str) -> Result<boo
     .map_err(|e| format!("Could not update connected-apps.json: {e}"))
 }
 
+fn extract_bearer_token(header: &str) -> Option<String> {
+    let trimmed = header.trim().trim_matches(['"', '\'']);
+    let tok = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))?
+        .trim();
+    (!tok.is_empty()).then(|| tok.to_owned())
+}
+
+fn wired_mcp_api_key(tool_id: &str, hermes_profile: &str, home: &Path) -> Option<String> {
+    if tool_id == "hermes" {
+        let cfg = hermes_home_for_profile(home, Some(hermes_profile)).join("config.yaml");
+        let bytes = storage::read_bounded_regular_file_if_present(
+            &cfg,
+            DEFAULT_JOURNAL_MAX_BYTES,
+            "hermes",
+        )
+        .ok()??;
+        let text = String::from_utf8(bytes).ok()?;
+        let start = text.find(HERMES_MCP_START)?;
+        let end_rel = text[start..].find(HERMES_MCP_END)?;
+        return text[start..start + end_rel].lines().find_map(|line| {
+            let rest = line.trim().strip_prefix("Authorization:")?;
+            extract_bearer_token(rest)
+        });
+    }
+    let (_, mcp_path) = tool_target_paths(tool_id, home, TargetShell::current(), hermes_profile);
+    if mcp_path.extension().and_then(|e| e.to_str()) != Some("json") {
+        return None;
+    }
+    let root =
+        read_bounded_json::<serde_json::Value>(&mcp_path, DEFAULT_JOURNAL_MAX_BYTES).ok()??;
+    let section = if tool_id == "opencode" {
+        "mcp"
+    } else {
+        "mcpServers"
+    };
+    let auth = root
+        .get(section)?
+        .get(AgentAutoWirer::CONTEXT_MCP_SERVER_NAME)?
+        .get("headers")?
+        .get("Authorization")?
+        .as_str()?;
+    extract_bearer_token(auth)
+}
+
 fn find_registered_key_for_tool(
     apps: &[ConnectedAppRecord],
     tool_id: &str,
     hermes_profile: &str,
     home: &Path,
 ) -> Option<String> {
-    let candidate = if tool_id == "hermes" {
-        wired_hermes_api_key_for_profile(Some(hermes_profile), home)
-            .or_else(|| wired_hermes_api_key(home))
-    } else {
-        AgentAutoWirer::wired_api_key(tool_id, home)
-    };
-    let mut key = candidate?;
-    if apps.iter().any(|r| r.matches_key(&key)) {
-        Some(key)
-    } else {
-        zeroize_string(&mut key);
-        None
+    let candidates = [
+        if tool_id == "hermes" {
+            wired_hermes_api_key_for_profile(Some(hermes_profile), home)
+                .or_else(|| wired_hermes_api_key(home))
+        } else {
+            AgentAutoWirer::wired_api_key(tool_id, home)
+        },
+        wired_mcp_api_key(tool_id, hermes_profile, home),
+    ];
+    let mut matched: Option<String> = None;
+    for mut key in candidates.into_iter().flatten() {
+        if matched.is_none() && apps.iter().any(|r| r.matches_key(&key)) {
+            matched = Some(key);
+        } else {
+            zeroize_string(&mut key);
+        }
     }
+    matched
 }
 
 fn load_prime_profile_readonly(data_dir: &Path, tool_id: &str) -> Option<PrimeModelProfile> {
@@ -218,8 +272,27 @@ fn execute_wire_with_home(
             unwire_hermes(Some(&req.hermes_profile), home, Some(&backup_dir))
                 .map_err(|e| format!("Could not unwire Hermes: {e}"))?
         } else {
+            let mcp_backup_dir =
+                effective_backup_dir(data_dir, home, spec.id, &req.hermes_profile, true);
+            let mut mcp_restored = false;
+            if mcp_backup_dir != backup_dir {
+                reject_tool_write_symlinks(
+                    spec.id,
+                    home,
+                    data_dir,
+                    &mcp_backup_dir,
+                    shell,
+                    &req.hermes_profile,
+                )?;
+                mcp_restored =
+                    AgentAutoWirer::unwire_context_mcp(spec.id, home, Some(&mcp_backup_dir))
+                        .map_err(|e| {
+                            format!("Could not remove Context MCP for {}: {e}", spec.name)
+                        })?;
+            }
             AgentAutoWirer::unwire(spec.id, home, Some(&backup_dir))
                 .map_err(|e| format!("Could not unwire {}: {e}", spec.name))?
+                | mcp_restored
         };
         let keep_hermes_app = spec.id == "hermes" && wired_hermes_api_key(home).is_some();
         let removed_app = if keep_hermes_app {
@@ -315,6 +388,78 @@ fn execute_wire_with_home(
     })
 }
 
+fn execute_mcp_with_home(
+    tool_id: &'static str,
+    enable: bool,
+    hermes_profile: &str,
+    door_port: u16,
+    home: &Path,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let spec = LocalToolDetector::spec_by_id(tool_id)
+        .ok_or_else(|| format!("Unknown coding tool '{tool_id}'."))?;
+    let shell = TargetShell::current();
+    let backup_dir = effective_backup_dir(data_dir, home, spec.id, hermes_profile, true);
+    reject_tool_write_symlinks(spec.id, home, data_dir, &backup_dir, shell, hermes_profile)?;
+    if !enable {
+        let changed = if spec.id == "hermes" {
+            unwire_hermes_context_mcp(Some(hermes_profile), home, Some(&backup_dir))
+                .map_err(|e| format!("Could not remove Hermes Context MCP: {e}"))?
+        } else {
+            AgentAutoWirer::unwire_context_mcp(spec.id, home, Some(&backup_dir))
+                .map_err(|e| format!("Could not remove Context MCP for {}: {e}", spec.name))?
+        };
+        return Ok(if changed {
+            format!("Removed Context MCP entry for {}.", spec.name)
+        } else {
+            format!("No Context MCP entry found for {}.", spec.name)
+        });
+    }
+    let mcp_url = format!("http://127.0.0.1:{door_port}/v1/context/mcp");
+    let apps = read_connected_apps_checked(data_dir)?;
+    let existing_key = find_registered_key_for_tool(&apps, spec.id, hermes_profile, home);
+    let minted_new = existing_key.is_none();
+    let mut api_key = existing_key.unwrap_or_else(generate_app_api_key);
+    let out = if spec.id == "hermes" {
+        wire_hermes_context_mcp(
+            Some(hermes_profile),
+            &mcp_url,
+            &api_key,
+            home,
+            Some(&backup_dir),
+        )
+        .map_err(|e| format!("Could not wire Hermes Context MCP: {e}"))
+    } else {
+        AgentAutoWirer::wire_context_mcp(
+            spec.id,
+            spec.name,
+            &mcp_url,
+            &api_key,
+            home,
+            Some(&backup_dir),
+        )
+        .map_err(|e| format!("Could not wire Context MCP for {}: {e}", spec.name))
+    };
+    let out = match out {
+        Ok(o) => o,
+        Err(err) => {
+            zeroize_string(&mut api_key);
+            return Err(err);
+        }
+    };
+    if minted_new && let Err(err) = persist_connected_app_for_tool(data_dir, spec.name, &api_key) {
+        zeroize_string(&mut api_key);
+        if spec.id == "hermes" {
+            let _ = unwire_hermes_context_mcp(Some(hermes_profile), home, Some(&backup_dir));
+        } else {
+            let _ = AgentAutoWirer::unwire_context_mcp(spec.id, home, Some(&backup_dir));
+        }
+        return Err(format!("{err} (reverted Context MCP change)."));
+    }
+    zeroize_string(&mut api_key);
+    Ok(out.summary)
+}
+
 fn execute_mcp_toggle(
     tool_id: &'static str,
     enable: bool,
@@ -325,74 +470,77 @@ fn execute_mcp_toggle(
     let Some(home) = storage::user_home_dir() else {
         return (Err("Could not determine home directory.".into()), None);
     };
-    let res = (|| -> Result<String, String> {
-        let spec = LocalToolDetector::spec_by_id(tool_id)
-            .ok_or_else(|| format!("Unknown coding tool '{tool_id}'."))?;
-        let shell = TargetShell::current();
-        let backup_dir = effective_backup_dir(data_dir, &home, spec.id, hermes_profile, true);
-        reject_tool_write_symlinks(spec.id, &home, data_dir, &backup_dir, shell, hermes_profile)?;
-        if !enable {
-            let changed = if spec.id == "hermes" {
-                unwire_hermes_context_mcp(Some(hermes_profile), &home, Some(&backup_dir))
-                    .map_err(|e| format!("Could not remove Hermes Context MCP: {e}"))?
-            } else {
-                AgentAutoWirer::unwire_context_mcp(spec.id, &home, Some(&backup_dir))
-                    .map_err(|e| format!("Could not remove Context MCP for {}: {e}", spec.name))?
-            };
-            return Ok(if changed {
-                format!("Removed Context MCP entry for {}.", spec.name)
-            } else {
-                format!("No Context MCP entry found for {}.", spec.name)
-            });
-        }
-        let mcp_url = format!("http://127.0.0.1:{door_port}/v1/context/mcp");
-        let apps = read_connected_apps_checked(data_dir)?;
-        let existing_key = find_registered_key_for_tool(&apps, spec.id, hermes_profile, &home);
-        let minted_new = existing_key.is_none();
-        let mut api_key = existing_key.unwrap_or_else(generate_app_api_key);
-        let out = if spec.id == "hermes" {
-            wire_hermes_context_mcp(
-                Some(hermes_profile),
-                &mcp_url,
-                &api_key,
-                &home,
-                Some(&backup_dir),
-            )
-            .map_err(|e| format!("Could not wire Hermes Context MCP: {e}"))
-        } else {
-            AgentAutoWirer::wire_context_mcp(
-                spec.id,
-                spec.name,
-                &mcp_url,
-                &api_key,
-                &home,
-                Some(&backup_dir),
-            )
-            .map_err(|e| format!("Could not wire Context MCP for {}: {e}", spec.name))
-        };
-        let out = match out {
-            Ok(o) => o,
-            Err(err) => {
-                zeroize_string(&mut api_key);
-                return Err(err);
-            }
-        };
-        if minted_new
-            && let Err(err) = persist_connected_app_for_tool(data_dir, spec.name, &api_key)
-        {
-            zeroize_string(&mut api_key);
-            if spec.id == "hermes" {
-                let _ = unwire_hermes_context_mcp(Some(hermes_profile), &home, Some(&backup_dir));
-            } else {
-                let _ = AgentAutoWirer::unwire_context_mcp(spec.id, &home, Some(&backup_dir));
-            }
-            return Err(format!("{err} (reverted Context MCP change)."));
-        }
-        zeroize_string(&mut api_key);
-        Ok(out.summary)
-    })();
+    let res = execute_mcp_with_home(tool_id, enable, hermes_profile, door_port, &home, data_dir);
     let scan = scan_installed_tools_blocking(&home, data_dir, door_port, Some(hermes_profile));
     (res, Some(scan))
+}
+
+fn execute_rule_with_home(
+    tool_id: &'static str,
+    rule: PerAppRule,
+    hermes_profile: &str,
+    home: &Path,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let spec = LocalToolDetector::spec_by_id(tool_id)
+        .ok_or_else(|| format!("Unknown coding tool '{tool_id}'."))?;
+    let path = data_dir.join("connected-apps.json");
+    reject_store_and_lock_symlink(&path, "connected-apps.json")?;
+    let mut wired_key = if spec.id == "hermes" {
+        wired_hermes_api_key_for_profile(Some(hermes_profile), home)
+            .or_else(|| wired_hermes_api_key(home))
+    } else {
+        AgentAutoWirer::wired_api_key(spec.id, home)
+    };
+    let msg = storage::with_file_lock::<String, io::Error>(&path, || {
+        storage::reject_symlink_path(&path)?;
+        let Some(mut apps) =
+            read_bounded_json::<Vec<ConnectedAppRecord>>(&path, DEFAULT_JOURNAL_MAX_BYTES)?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Wire {} first before saving a per-app rule.", spec.name),
+            ));
+        };
+        let idx = wired_key
+            .as_deref()
+            .and_then(|k| apps.iter().position(|r| r.matches_key(k)))
+            .or_else(|| apps.iter().position(|r| r.name == spec.name))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Wire {} first before saving a per-app rule.", spec.name),
+                )
+            })?;
+        let label = match rule {
+            PerAppRule::LocalOnly => {
+                apps[idx].policy.local_only = !apps[idx].policy.local_only;
+                if apps[idx].policy.local_only {
+                    format!("Saved Local-only rule for {}.", spec.name)
+                } else {
+                    format!("Restored global routing rule for {}.", spec.name)
+                }
+            }
+            PerAppRule::Paused => {
+                apps[idx].policy.is_paused = !apps[idx].policy.is_paused;
+                if apps[idx].policy.is_paused {
+                    format!("Paused {} in connected-apps.json.", spec.name)
+                } else {
+                    format!("Resumed {} in connected-apps.json.", spec.name)
+                }
+            }
+        };
+        let mut bytes = serde_json::to_vec_pretty(&apps)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        bytes.push(b'\n');
+        storage::write_owner_only_atomically(&path, &bytes)?;
+        Ok(label)
+    })
+    .map_err(|e| e.to_string());
+    if let Some(ref mut k) = wired_key {
+        zeroize_string(k);
+    }
+    msg
 }
 
 fn execute_rule_toggle(
@@ -405,68 +553,7 @@ fn execute_rule_toggle(
     let Some(home) = storage::user_home_dir() else {
         return (Err("Could not determine home directory.".into()), None);
     };
-    let res = (|| -> Result<String, String> {
-        let spec = LocalToolDetector::spec_by_id(tool_id)
-            .ok_or_else(|| format!("Unknown coding tool '{tool_id}'."))?;
-        let path = data_dir.join("connected-apps.json");
-        storage::reject_symlink_path(&path)
-            .map_err(|e| format!("Refused writing connected-apps.json: {e}"))?;
-        let mut wired_key = if spec.id == "hermes" {
-            wired_hermes_api_key_for_profile(Some(hermes_profile), &home)
-                .or_else(|| wired_hermes_api_key(&home))
-        } else {
-            AgentAutoWirer::wired_api_key(spec.id, &home)
-        };
-        let msg = storage::with_file_lock::<String, io::Error>(&path, || {
-            storage::reject_symlink_path(&path)?;
-            let Some(mut apps) =
-                read_bounded_json::<Vec<ConnectedAppRecord>>(&path, DEFAULT_JOURNAL_MAX_BYTES)?
-            else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Wire {} first before saving a per-app rule.", spec.name),
-                ));
-            };
-            let idx = wired_key
-                .as_deref()
-                .and_then(|k| apps.iter().position(|r| r.matches_key(k)))
-                .or_else(|| apps.iter().position(|r| r.name == spec.name))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("Wire {} first before saving a per-app rule.", spec.name),
-                    )
-                })?;
-            let label = match rule {
-                PerAppRule::LocalOnly => {
-                    apps[idx].policy.local_only = !apps[idx].policy.local_only;
-                    if apps[idx].policy.local_only {
-                        format!("Saved Local-only rule for {}.", spec.name)
-                    } else {
-                        format!("Restored global routing rule for {}.", spec.name)
-                    }
-                }
-                PerAppRule::Paused => {
-                    apps[idx].policy.is_paused = !apps[idx].policy.is_paused;
-                    if apps[idx].policy.is_paused {
-                        format!("Paused {} in connected-apps.json.", spec.name)
-                    } else {
-                        format!("Resumed {} in connected-apps.json.", spec.name)
-                    }
-                }
-            };
-            let mut bytes = serde_json::to_vec_pretty(&apps)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            bytes.push(b'\n');
-            storage::write_owner_only_atomically(&path, &bytes)?;
-            Ok(label)
-        })
-        .map_err(|e| e.to_string());
-        if let Some(ref mut k) = wired_key {
-            zeroize_string(k);
-        }
-        msg
-    })();
+    let res = execute_rule_with_home(tool_id, rule, hermes_profile, &home, data_dir);
     let scan = scan_installed_tools_blocking(&home, data_dir, door_port, Some(hermes_profile));
     (res, Some(scan))
 }
@@ -516,7 +603,7 @@ impl WorkspaceWindow {
                 .default_global::<AppsSphereGlobal>()
                 .0
                 .entry_mut(&self.window_id);
-            if st.scan_in_flight {
+            if st.scan_in_flight || st.wire_in_flight.is_some() {
                 (st.scan_gen, st.hermes_profile.clone(), true)
             } else {
                 st.scan_in_flight = true;
@@ -538,7 +625,7 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.update_apps_ui(cx, |st| {
-                    if st.audit_gen != my_gen {
+                    if st.scan_gen != my_gen {
                         return;
                     }
                     match res {
@@ -583,10 +670,16 @@ impl WorkspaceWindow {
             let _ = weak.update(cx, |this, cx| {
                 let live_sess = this.session.read(cx).clone();
                 this.update_apps_ui(cx, |st| {
-                    if st.wire_gen != my_gen || live_sess.service_generation != sess_gen {
+                    if st.wire_gen != my_gen {
                         return;
                     }
                     st.wire_in_flight = None;
+                    if live_sess.service_generation != sess_gen {
+                        if st.scan_gen == my_scan_gen {
+                            st.scan_in_flight = false;
+                        }
+                        return;
+                    }
                     if st.scan_gen == my_scan_gen {
                         if let Some(s) = scan {
                             st.apply_tool_scan(s, false);
@@ -783,19 +876,33 @@ impl WorkspaceWindow {
                     && live_stamp.service_generation == stamp.service_generation
                     && !live_stamp.offline
                     && live_stamp.effective_profile == SecurityProfile::PrivateCloud;
+                let clip_now = probe_lease_clipboard_if_needed(&this.window_id, cx);
+                let mut clear_prev_clip = false;
                 this.update_apps_ui(cx, |st| {
-                    if st.lease_gen != my_gen || st.break_ui_mode != BreakUiMode::Normal {
+                    if st.lease_gen != my_gen {
                         if let Ok(ref banner) = res {
                             banner.wipe();
                         }
                         return;
                     }
                     st.lease_busy = false;
+                    if st.break_ui_mode != BreakUiMode::Normal {
+                        if let Ok(ref banner) = res {
+                            banner.wipe();
+                        }
+                        return;
+                    }
                     st.remote_leases = rows;
                     st.lease_meta = meta;
                     st.remote_leases_error = store_err;
                     match res {
                         Ok(banner) if allowed_now => {
+                            clear_prev_clip = st.should_probe_lease_clipboard()
+                                && clip_now.as_deref().is_some_and(|c| {
+                                    st.one_time_lease
+                                        .as_ref()
+                                        .is_some_and(|b| b.matches_clipboard(c))
+                                });
                             if let Some(prev) = st.one_time_lease.replace(banner) {
                                 prev.wipe();
                             }
@@ -816,6 +923,10 @@ impl WorkspaceWindow {
                         Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
                     }
                 });
+                if clear_prev_clip {
+                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                    let _ = this.service.set_owned_clipboard_secret(None);
+                }
             });
         })
         .detach();
@@ -873,16 +984,16 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let live_stamp = stamp_from_session(this.session.read(cx));
-                let clip_now = cx.read_from_clipboard().and_then(|i| i.text());
+                let clip_now = probe_lease_clipboard_if_needed(&this.window_id, cx);
                 let mut clear_clip = false;
-                let mut clear_owned = false;
                 this.update_apps_ui(cx, |st| {
-                    if st.lease_gen != my_gen
-                        || live_stamp.service_generation != stamp.service_generation
-                    {
+                    if st.lease_gen != my_gen {
                         return;
                     }
                     st.lease_busy = false;
+                    if live_stamp.service_generation != stamp.service_generation {
+                        return;
+                    }
                     st.remote_leases = rows;
                     st.lease_meta = meta;
                     st.remote_leases_error = store_err;
@@ -893,16 +1004,14 @@ impl WorkspaceWindow {
                                 .as_ref()
                                 .is_some_and(|b| b.lease_id == lease_id)
                             {
-                                if st.one_time_lease_copied {
-                                    clear_owned = true;
-                                    if let Some(ref clip) = clip_now
-                                        && st
-                                            .one_time_lease
-                                            .as_ref()
-                                            .is_some_and(|b| b.matches_clipboard(clip))
-                                    {
-                                        clear_clip = true;
-                                    }
+                                if st.one_time_lease_copied
+                                    && let Some(ref clip) = clip_now
+                                    && st
+                                        .one_time_lease
+                                        .as_ref()
+                                        .is_some_and(|b| b.matches_clipboard(clip))
+                                {
+                                    clear_clip = true;
                                 }
                                 if let Some(b) = st.one_time_lease.take() {
                                     b.wipe();
@@ -921,8 +1030,6 @@ impl WorkspaceWindow {
                 });
                 if clear_clip {
                     cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                }
-                if clear_owned {
                     let _ = this.service.set_owned_clipboard_secret(None);
                 }
             });
@@ -1008,12 +1115,13 @@ impl WorkspaceWindow {
             let _ = weak.update(cx, |this, cx| {
                 let live_stamp = stamp_from_session(this.session.read(cx));
                 this.update_apps_ui(cx, |st| {
-                    if st.firewall_gen != my_gen
-                        || live_stamp.service_generation != stamp.service_generation
-                    {
+                    if st.firewall_gen != my_gen {
                         return;
                     }
                     st.firewall_busy = false;
+                    if live_stamp.service_generation != stamp.service_generation {
+                        return;
+                    }
                     match res {
                         Ok((policy, neural)) => {
                             st.firewall_policy_error = None;
@@ -1069,30 +1177,41 @@ impl WorkspaceWindow {
         let dir_for_task = neural_pii_dir(&data_dir);
         let data_dir_for_task = data_dir.clone();
         let join = self.service.runtime_bridge().spawn(async move {
-            let res: Result<NeuralPiiDiskSnapshot, String> =
-                match storage::reject_symlink_path(&dir_for_task) {
-                    Err(e) => Err(format!("Refused symlink Neural PII directory: {e}")),
-                    Ok(()) => {
-                        let mgr = NeuralPiiManager::new(&dir_for_task);
-                        match mgr.download_and_load().await {
-                            Ok(snap)
-                                if snap.is_installed_on_disk
-                                    && matches!(snap.status, NeuralPiiStatus::Ready) =>
-                            {
-                                Ok(NeuralPiiDiskSnapshot {
-                                    is_installed_on_disk: true,
-                                    formatted_size: snap.formatted_size,
-                                    model_version: snap.model_version,
-                                })
-                            }
-                            Ok(snap) => Err(format!(
-                                "Neural PII model did not pass verification ({}).",
-                                snap.status.summary()
-                            )),
-                            Err(err) => Err(err),
+            let res: Result<NeuralPiiDiskSnapshot, String> = {
+                let mgr = NeuralPiiManager::new(&dir_for_task);
+                let model_dir = mgr.model_directory();
+                let mut paths_ok = storage::reject_symlink_path(&dir_for_task)
+                    .and_then(|()| storage::reject_symlink_path(&model_dir))
+                    .map_err(|e| format!("Refused symlink Neural PII directory: {e}"));
+                if paths_ok.is_ok() {
+                    for f in mgr.pinned_files() {
+                        if let Err(e) = storage::reject_symlink_path(&model_dir.join(f.path)) {
+                            paths_ok = Err(format!("Refused symlink Neural PII file: {e}"));
+                            break;
                         }
                     }
-                };
+                }
+                match paths_ok {
+                    Err(e) => Err(e),
+                    Ok(()) => match mgr.download_and_load().await {
+                        Ok(snap)
+                            if snap.is_installed_on_disk
+                                && matches!(snap.status, NeuralPiiStatus::Ready) =>
+                        {
+                            Ok(NeuralPiiDiskSnapshot {
+                                is_installed_on_disk: true,
+                                formatted_size: snap.formatted_size,
+                                model_version: snap.model_version,
+                            })
+                        }
+                        Ok(snap) => Err(format!(
+                            "Neural PII model did not pass verification ({}).",
+                            snap.status.summary()
+                        )),
+                        Err(err) => Err(err),
+                    },
+                }
+            };
             let refreshed = inspect_neural_pii_readonly(&data_dir_for_task).ok();
             let _ = tx.send((res, refreshed));
         });
@@ -1123,28 +1242,43 @@ impl WorkspaceWindow {
                 let live_stamp = stamp_from_session(this.session.read(cx));
                 let mut should_enable = false;
                 this.update_apps_ui(cx, |st| {
-                    if st.neural_pii_gen != my_gen
-                        || live_stamp.service_generation != stamp.service_generation
-                    {
+                    if st.neural_pii_gen != my_gen {
                         return;
                     }
                     st.neural_pii_busy = false;
                     st.neural_pii_abort = None;
+                    if live_stamp.service_generation != stamp.service_generation {
+                        return;
+                    }
                     match res {
                         Ok(snap) => {
                             let size = snap.formatted_size.clone();
                             st.apply_firewall_policy(None, Some(snap));
-                            if !live_stamp.locked
+                            let eligible = !live_stamp.locked
                                 && !live_stamp.offline
                                 && live_stamp.effective_profile == SecurityProfile::PrivateCloud
-                                && st.break_ui_mode == BreakUiMode::Normal
-                            {
+                                && st.break_ui_mode == BreakUiMode::Normal;
+                            if eligible && !st.firewall_busy {
                                 should_enable = true;
+                                st.set_notice(
+                                    NoticeTone::LiveGreen,
+                                    format!("Downloaded and verified NewmeanPII ({size})."),
+                                );
+                            } else if eligible {
+                                st.set_notice(
+                                    NoticeTone::InfoBlue,
+                                    format!(
+                                        "Downloaded and verified NewmeanPII ({size}). Another \
+                                         firewall update is running — toggle the switch to enable \
+                                         it once finished."
+                                    ),
+                                );
+                            } else {
+                                st.set_notice(
+                                    NoticeTone::LiveGreen,
+                                    format!("Downloaded and verified NewmeanPII ({size})."),
+                                );
                             }
-                            st.set_notice(
-                                NoticeTone::LiveGreen,
-                                format!("Downloaded and verified NewmeanPII ({size})."),
-                            );
                         }
                         Err(err) => {
                             if let Some(r) = refreshed {
@@ -1207,26 +1341,39 @@ impl WorkspaceWindow {
                     if disk.is_installed_on_disk {
                         return Err("Model files could not be removed from disk.".into());
                     }
-                    let policy = update_firewall_policy_fields(&data_dir, None, None, Some(false))?;
-                    Ok::<_, String>((disk, Some(policy)))
+                    let policy_res =
+                        update_firewall_policy_fields(&data_dir, None, None, Some(false));
+                    Ok::<_, String>((disk, policy_res))
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let live_stamp = stamp_from_session(this.session.read(cx));
                 this.update_apps_ui(cx, |st| {
-                    if st.neural_pii_gen != my_gen
-                        || live_stamp.service_generation != stamp.service_generation
-                    {
+                    if st.neural_pii_gen != my_gen {
                         return;
                     }
                     st.neural_pii_busy = false;
+                    if live_stamp.service_generation != stamp.service_generation {
+                        return;
+                    }
                     match res {
-                        Ok((disk, policy)) => {
+                        Ok((disk, Ok(policy))) => {
                             st.firewall_policy_error = None;
-                            st.apply_firewall_policy(policy, Some(disk));
+                            st.apply_firewall_policy(Some(policy), Some(disk));
                             st.set_notice(
                                 NoticeTone::InfoBlue,
                                 "Removed NewmeanPII model from disk and disabled smart masking.",
+                            );
+                        }
+                        Ok((disk, Err(err))) => {
+                            st.apply_firewall_policy(None, Some(disk));
+                            st.firewall_policy_error = Some(err.clone());
+                            st.set_notice(
+                                NoticeTone::SecurityOrange,
+                                format!(
+                                    "Removed NewmeanPII files from disk, but could not update \
+                                     firewall policy: {err}"
+                                ),
                             );
                         }
                         Err(err) => st.set_notice(
@@ -1253,10 +1400,12 @@ impl WorkspaceWindow {
         let can_mutate = !stamp.locked && ui.break_ui_mode == BreakUiMode::Normal;
         let effective_hermes_wired = worst_case || ui.hermes_provider_wired;
         let effective_active_model_routed = !worst_case && ui.hermes_active_model_routed;
-        let mut display_ui = ui.clone();
-        display_ui.hermes_provider_wired = effective_hermes_wired;
-        display_ui.hermes_active_model_routed = effective_active_model_routed;
-        let (pill_text, pill_tone) = display_ui.hermes_status_pill(apps_paused, offline);
+        let (pill_text, pill_tone) = ui.hermes_status_pill(
+            effective_hermes_wired,
+            effective_active_model_routed,
+            apps_paused,
+            offline,
+        );
 
         let display_leases = if ui.break_ui_mode == BreakUiMode::Normal {
             ui.remote_leases.clone()
@@ -1370,9 +1519,12 @@ impl WorkspaceWindow {
                 ),
                 cx,
             ))
-            .when_some(ui.apps_store_error.clone(), |el, msg| {
-                el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx))
-            })
+            .when_some(
+                (ui.break_ui_mode == BreakUiMode::Normal)
+                    .then(|| ui.apps_store_error.clone())
+                    .flatten(),
+                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
+            )
             .child(self.render_coding_agent_wirers_group(ui, can_mutate, cx))
             .child(section_sub(
                 "Secret Firewall & Neural PII",
@@ -1380,9 +1532,12 @@ impl WorkspaceWindow {
                  this device.",
                 cx,
             ))
-            .when_some(ui.firewall_policy_error.clone(), |el, msg| {
-                el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx))
-            })
+            .when_some(
+                (ui.break_ui_mode == BreakUiMode::Normal)
+                    .then(|| ui.firewall_policy_error.clone())
+                    .flatten(),
+                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
+            )
             .child(self.render_firewall_and_neural_pii_group(ui, stamp, can_mutate, cx))
             .child(self.render_connected_apps_share_card(cx))
     }
@@ -1471,6 +1626,7 @@ impl WorkspaceWindow {
 
         let wired_now = ui.hermes_provider_wired;
         let active_now = ui.hermes_active_model_routed;
+        let mcp_on_disk = ui.hermes_context_mcp_on_disk;
         rows.push(row_sub(
             "Keep background tasks on Local AI ($0) & Context MCP",
             "Routes compression/session search to cloak-local-only; exposes scoped localhost \
@@ -1508,7 +1664,7 @@ impl WorkspaceWindow {
                     !p.can_mutate || wire_busy,
                     cx.listener(move |this, checked: &bool, _, cx| {
                         let v = *checked;
-                        if wired_now {
+                        if wired_now || mcp_on_disk {
                             this.trigger_mcp_toggle("hermes", v, cx);
                         } else {
                             this.update_apps_ui(cx, |st| st.hermes_context_mcp = v);
@@ -1602,7 +1758,9 @@ impl WorkspaceWindow {
             cx,
         ));
 
-        if let Some(err) = ui.remote_leases_error.as_ref() {
+        if ui.break_ui_mode == BreakUiMode::Normal
+            && let Some(err) = ui.remote_leases_error.as_ref()
+        {
             rows.push(padded_notice(
                 NoticeTone::SecurityOrange,
                 err.clone(),
@@ -1654,11 +1812,14 @@ impl WorkspaceWindow {
                                 "Copy Token",
                                 Btn::Primary,
                                 cx.listener(move |this, _, _, cx| {
+                                    if this.session.read(cx).locked {
+                                        return;
+                                    }
                                     if let Some(tok) = banner_tok.token_snapshot() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            tok.clone(),
-                                        ));
-                                        let _ = this.service.set_owned_clipboard_secret(Some(tok));
+                                        cx.write_to_clipboard(ClipboardItem::new_string(tok));
+                                        let marker = format!("rmcp-lease:{}", banner_tok.lease_id);
+                                        let _ =
+                                            this.service.set_owned_clipboard_secret(Some(marker));
                                         this.update_apps_ui(cx, |st| {
                                             st.one_time_lease_copied = true;
                                             st.set_notice(
@@ -1675,16 +1836,20 @@ impl WorkspaceWindow {
                                 "Copy MCP JSON",
                                 Btn::Ghost,
                                 cx.listener(move |this, _, _, cx| {
+                                    if this.session.read(cx).locked {
+                                        return;
+                                    }
                                     if let Some(snip) = banner_json.json_snippet_snapshot() {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            snip.clone(),
-                                        ));
-                                        let _ = this.service.set_owned_clipboard_secret(Some(snip));
+                                        cx.write_to_clipboard(ClipboardItem::new_string(snip));
+                                        let marker = format!("rmcp-lease:{}", banner_json.lease_id);
+                                        let _ =
+                                            this.service.set_owned_clipboard_secret(Some(marker));
                                         this.update_apps_ui(cx, |st| {
                                             st.one_time_lease_copied = true;
                                             st.set_notice(
                                                 NoticeTone::InfoBlue,
-                                                "Copied MCP JSON snippet to clipboard.",
+                                                "Copied MCP JSON snippet to clipboard \
+                                                 (auto-cleared on dismiss or lock).",
                                             );
                                         });
                                     }
@@ -2055,15 +2220,42 @@ fn format_lease_scope_note(meta: Option<&RemoteLeaseMeta>) -> String {
     let Some(m) = meta else {
         return String::new();
     };
-    let mut tags = vec!["context"];
+    let mut tags: Vec<String> = Vec::new();
+    let has_context = m.allowed_tools.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "cloak_get_profile"
+                | "cloak_search_library"
+                | "cloak_get_projects"
+                | "cloak_pack_get"
+                | "cloak_pack_list_handoffs"
+        )
+    });
+    if has_context {
+        tags.push("context".into());
+    }
     if m.allowed_tools.iter().any(|t| t == "cloak_get_memory") {
-        tags.push("memory");
+        tags.push("memory".into());
     }
     if m.allowed_tools.iter().any(|t| t == "cloak_write_draft") {
-        tags.push("drafts");
+        tags.push("drafts".into());
     }
+    let mut domains: BTreeSet<&'static str> = BTreeSet::new();
+    for tool in &m.allowed_tools {
+        if let Some(desc) = find_domain_for_tool(tool) {
+            domains.insert(desc.domain_id);
+        }
+    }
+    for dom in domains {
+        tags.push(dom.into());
+    }
+    let scope = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", tags.join(", "))
+    };
     let exp = chrono::DateTime::parse_from_rfc3339(&m.expires_at)
         .map(|dt| format!(" · expires {}", dt.format("%H:%M UTC")))
         .unwrap_or_default();
-    format!(" ({}){exp}", tags.join(", "))
+    format!("{scope}{exp}")
 }
