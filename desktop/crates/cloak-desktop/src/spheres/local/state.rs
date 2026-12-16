@@ -872,7 +872,8 @@ impl LocalUiState {
             || self.studio_inspect_abort.is_some()
             || self.studio_search_abort.is_some()
             || self.swarm_seeding_enabled
-            || self.swarm_pending_p2p_repo.is_some();
+            || self.swarm_pending_p2p_repo.is_some()
+            || self.engines.has_active_online_lora();
         let downgraded = (self.last_online_allowed && !online_allowed)
             || (self.last_policy_epoch != policy_epoch && !online_allowed)
             || (!online_allowed && has_online);

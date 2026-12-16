@@ -186,6 +186,7 @@ impl WorkspaceWindow {
             inbox_n,
             aborted_model,
             scan_models_now,
+            enter_studio,
         ) = local_ui_entity(&self.window_id, cx).update(cx, |st, _| {
             let aborted = st.enforce_policy_teardown(
                 sess.policy_epoch,
@@ -231,10 +232,17 @@ impl WorkspaceWindow {
                 inbox_n,
                 aborted,
                 scan_models,
+                (st.active_page == LocalPage::Models && prev_page != LocalPage::Models)
+                    .then_some(st.studio_tab),
             )
         });
         if scan_models_now {
             self.refresh_local_models_disk_status(cx);
+        }
+        match enter_studio {
+            Some(StudioToolTab::LocalServers) => self.maybe_auto_refresh_local_engines(cx),
+            Some(StudioToolTab::LoraSpeculative) => self.maybe_probe_lora_studio(cx),
+            _ => {}
         }
         if let Some((spec, models_dir)) = aborted_model {
             self.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
@@ -417,12 +425,29 @@ impl WorkspaceWindow {
                 move |mode, _, cx| {
                     let m = *mode;
                     let _ = entity.update(cx, |this, cx| {
-                        this.update_local_ui(cx, |s| {
-                            s.break_ui_mode = m;
-                            if m != BreakUiMode::Normal {
-                                s.engines.on_enter_break_ui();
+                        let resume_studio =
+                            local_ui_entity(&this.window_id, cx).update(cx, |s, cx| {
+                                let prev = s.break_ui_mode;
+                                s.break_ui_mode = m;
+                                if m != BreakUiMode::Normal {
+                                    s.engines.on_enter_break_ui();
+                                }
+                                cx.notify();
+                                (prev != BreakUiMode::Normal
+                                    && m == BreakUiMode::Normal
+                                    && s.active_page == LocalPage::Models)
+                                    .then_some(s.studio_tab)
+                            });
+                        match resume_studio {
+                            Some(StudioToolTab::LocalServers) => {
+                                this.maybe_auto_refresh_local_engines(cx);
                             }
-                        })
+                            Some(StudioToolTab::LoraSpeculative) => {
+                                this.maybe_probe_lora_studio(cx);
+                            }
+                            _ => {}
+                        }
+                        cx.notify();
                     });
                 },
                 cx,

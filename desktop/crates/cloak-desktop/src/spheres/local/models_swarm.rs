@@ -1256,6 +1256,8 @@ impl WorkspaceWindow {
         if ent.read(cx)._session_policy_sub.is_some() {
             return;
         }
+        let initial_svc_gen = self.session.read(cx).service_generation;
+        let ws_entity = cx.entity();
         let sub = cx.observe(&self.session, |this, session, cx| {
             let live = session.read(cx).clone();
             let ui_ent = local_ui_entity(&this.window_id, cx);
@@ -1265,9 +1267,13 @@ impl WorkspaceWindow {
                     live.security_profile,
                     live.offline_session_enforced,
                 );
+                let prev_gen = s.engines.last_service_generation;
                 if live.locked {
                     s.on_session_locked();
+                } else if prev_gen != 0 && prev_gen != live.service_generation {
+                    s.engines.cancel_all(true);
                 }
+                s.engines.last_service_generation = live.service_generation;
                 cx.notify();
                 aborted
             });
@@ -1338,9 +1344,20 @@ impl WorkspaceWindow {
             }
             cx.notify();
         });
-        ent.update(cx, |s, _| {
+        ent.update(cx, |s, ent_cx| {
             if s._session_policy_sub.is_none() {
                 s._session_policy_sub = Some(sub);
+                s.engines.last_service_generation = initial_svc_gen;
+                if s.engines._workspace_sphere_sub.is_none() {
+                    s.engines._workspace_sphere_sub =
+                        Some(ent_cx.observe(&ws_entity, |st, ws, cx| {
+                            if ws.read(cx).active_sphere != CloakSphere::Local
+                                && st.engines.scanning_servers
+                            {
+                                st.engines.cancel_server_scan();
+                            }
+                        }));
+                }
             }
         });
     }
