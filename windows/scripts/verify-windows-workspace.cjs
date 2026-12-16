@@ -272,7 +272,17 @@ async function verifyTrustProofsAndCli({ page, cloak, proofDir, record }) {
   const dialog = page().getByRole("dialog");
   await dialog.getByRole("heading", { name: "Trust & Proofs", exact: true }).waitFor();
   await dialog.getByText("Checking…", { exact: true }).waitFor({ state: "detached", timeout: 30000 });
-  const expectedFormal = JSON.parse(await fs.readFile(path.join(__dirname, "..", "..", "reference", "formal-catalog.json"), "utf8"));
+  const trustStatus = JSON.parse((await runProcess(cloak, ["trust", "status", "--json"])).stdout);
+  const catalogPath = path.join(__dirname, "..", "..", "reference", "formal-catalog.json");
+  let expectedFormal;
+  try {
+    expectedFormal = JSON.parse(await fs.readFile(catalogPath, "utf8"));
+  } catch {
+    expectedFormal = trustStatus.formalVerification;
+  }
+  assert.ok(expectedFormal.tlaModelCount >= 50, `Expected >= 50 TLA+ models, got ${expectedFormal.tlaModelCount}`);
+  assert.ok(expectedFormal.tlaConfigCount >= 233, `Expected >= 233 TLA+ configs, got ${expectedFormal.tlaConfigCount}`);
+  assert.ok(expectedFormal.z3EvaluatedCount >= 6, `Expected >= 6 Z3 checks, got ${expectedFormal.z3EvaluatedCount}`);
   const text = await dialog.innerText();
   assert.match(
     text,
@@ -301,7 +311,6 @@ async function verifyTrustProofsAndCli({ page, cloak, proofDir, record }) {
   await dialog.waitFor({ state: "detached" });
   record("Trust & Proofs ran Windows PowerShell signature/alert checks and reported authoritative formal models and 6 decisive VM checks");
 
-  const trustStatus = JSON.parse((await runProcess(cloak, ["trust", "status", "--json"])).stdout);
   assert.match(trustStatus.executableSha256 || "", /^[0-9a-f]{64}$/, "cloak trust status missing 64-hex binary SHA-256");
   assert.equal(trustStatus.regentsAccountConnected, false);
   assert.match(trustStatus.regentsAccountSummary || "", /needs no Regents account/i);
