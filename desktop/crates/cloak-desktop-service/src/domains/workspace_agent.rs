@@ -946,12 +946,42 @@ fn capture_local_models_inputs(g: &ServiceInner) -> LocalModelsRefreshInputs {
     }
 }
 
+fn merge_pinned_adopted_local_models(
+    workspace_root: &Path,
+    readonly_host_dir: Option<&Path>,
+    base: &BTreeMap<String, PathBuf>,
+) -> BTreeMap<String, PathBuf> {
+    let mut merged = base.clone();
+    let views_root = workspace_root.join("model-share/runtime-views");
+    let mut live_pins = BTreeMap::new();
+    for entry in
+        crate::domains::model_share::load_valid_adopted_local_models_readonly(workspace_root)
+    {
+        live_pins.insert(entry.model_id, entry.file_path);
+    }
+    if let Some(ro_dir) = readonly_host_dir {
+        for entry in crate::domains::model_share::load_valid_adopted_local_models_readonly(ro_dir) {
+            live_pins.entry(entry.model_id).or_insert(entry.file_path);
+        }
+    }
+    merged.retain(|k, p| !p.starts_with(&views_root) || live_pins.contains_key(k));
+    for (k, p) in live_pins {
+        merged.entry(k).or_insert(p);
+    }
+    merged
+}
+
 fn compute_local_models_cache_off_lock(inp: &LocalModelsRefreshInputs) -> ComputedLocalModelsCache {
+    let effective_imported = merge_pinned_adopted_local_models(
+        &inp.workspace_root,
+        inp.readonly_host_dir.as_deref(),
+        &inp.imported_local_models,
+    );
     let resolved = collect_live_local_models(
         &inp.workspace_root,
         inp.readonly_host_dir.as_deref(),
         &inp.managed_llama,
-        &inp.imported_local_models,
+        &effective_imported,
     );
     let picker: Arc<[LocalPickerModel]> = resolved.iter().map(|e| e.picker.clone()).collect();
     let missing = compute_missing_from_models(&picker);
@@ -1007,7 +1037,11 @@ impl WorkspaceAgentState {
         fixture_mode: bool,
     ) -> Self {
         let managed_llama = Arc::new(ManagedLlamaRuntime::new());
-        let imported_local_models = BTreeMap::new();
+        let imported_local_models = merge_pinned_adopted_local_models(
+            &workspace_root,
+            readonly_host_dir.as_deref(),
+            &BTreeMap::new(),
+        );
         let initial_locals: Arc<[LocalPickerModel]> = collect_live_local_models(
             &workspace_root,
             readonly_host_dir.as_deref(),

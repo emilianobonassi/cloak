@@ -165,8 +165,7 @@ pub(crate) struct LocalUiState {
     pub notebook_launch_notice: Option<String>,
     pub recipe_format: &'static str,
 
-    // Voice & Media (keep `voice_supertonic_ready` & `voice_translate_pair` intact for Wave 3D)
-    pub voice_supertonic_ready: bool,
+    // Voice & Media
     pub voice_translate_pair: &'static str,
     pub media_scroll: VirtualListScrollHandle,
 
@@ -289,7 +288,6 @@ impl Default for LocalUiState {
             notebook_diff_state: None,
             notebook_launch_notice: None,
             recipe_format: "ChatML JSONL",
-            voice_supertonic_ready: false,
             voice_translate_pair: "English -> Spanish (offline)",
             media_scroll: VirtualListScrollHandle::new(),
             inbox_items: Vec::new(),

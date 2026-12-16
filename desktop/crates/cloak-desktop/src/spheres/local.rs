@@ -101,6 +101,7 @@ impl WorkspaceWindow {
 
     /// Unified 7-Pillar / 17-Page Local sphere renderer.
     pub(crate) fn render_local_sphere_with_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_private_inbox_from_disk(false, cx);
         let sess = self.session.read(cx).clone();
         let host_store = self.host_readonly.read(cx).clone();
         let pending_prefs = self

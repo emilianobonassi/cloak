@@ -103,7 +103,7 @@ fn snapshot_kind_str(kind: KnowledgeSnapshotKind) -> &'static str {
 }
 
 impl WorkspaceWindow {
-    fn sync_private_inbox_from_disk(&self, force: bool, cx: &mut Context<Self>) {
+    pub(crate) fn sync_private_inbox_from_disk(&self, force: bool, cx: &mut Context<Self>) {
         let data_dir = self.service.data_dir();
         let items_path = data_dir.join("private-inbox").join("items.json");
         let ui_ent = local_ui_entity(&self.window_id, cx);

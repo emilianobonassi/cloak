@@ -34,8 +34,7 @@ use crate::domains::workspace_agent::gate_store::{
     GateRecordKind, HostGateStore, ImportedSessionOutcome,
 };
 use crate::domains::workspace_agent::{
-    AgentRunState, ChatAttachment, ChatMode, ConversationThread, RouteLock, TurnPreferenceAudit,
-    TurnReceipt, UsageKind, WorkspaceMessage,
+    ChatMode, RouteLock, TurnReceipt, UsageKind, WorkspaceMessage, reconstruct_thread_from_records,
 };
 use crate::service::{DesktopService, broadcast_workspace_update};
 
@@ -388,24 +387,24 @@ impl DesktopService {
                 {
                     continue;
                 }
-                let Some((seq, epoch)) = g
+                let Some(thread) = g
                     .workspace_agent
                     .gate_store
                     .loaded_sessions()
                     .into_iter()
                     .find(|(sid, _, _, _)| *sid == snap.id)
-                    .map(|(_, seq, epoch, _)| (seq, epoch))
+                    .and_then(|(sid, seq, epoch, recs)| {
+                        reconstruct_thread_from_records(sid, seq, epoch, recs)
+                    })
                 else {
                     continue;
                 };
-                for m in &snap.messages {
+                for m in thread.messages.iter() {
                     if m.id >= max_msg_id {
                         max_msg_id = m.id.saturating_add(1);
                     }
                 }
-                g.workspace_agent
-                    .threads
-                    .push(Arc::new(snapshot_to_live_thread(&snap, seq, epoch)));
+                g.workspace_agent.threads.push(Arc::new(thread));
                 added_any_live = true;
             }
             g.workspace_agent.next_msg_id = max_msg_id;
@@ -537,190 +536,34 @@ fn verify_relaunch_visibility(workspace_root: &Path, expected_thread_ids: &[Stri
 }
 
 fn verify_session_reconstructable(store: &HostGateStore, session_id: &str) -> bool {
-    let Some(records) = store.session_records(session_id) else {
+    let Some((_, last_seq, epoch, records)) = store
+        .loaded_sessions()
+        .into_iter()
+        .find(|(sid, _, _, _)| *sid == session_id)
+    else {
         return false;
     };
     if records.is_empty() {
         return false;
     }
     let mut prev_seq = 0u64;
-    let mut hydrated = false;
-    let mut messages: Vec<WorkspaceMessage> = Vec::new();
-    let mut draft: Option<String> = None;
-    let mut parent_thread_id: Option<String> = None;
-    let mut continued_from: Option<LegacyContinuedFrom> = None;
-    let mut compacted_summary: Option<String> = None;
-    let mut attachment_count = 0usize;
-    let mut title = String::new();
-
     for rec in records {
         if rec.session_id != session_id || rec.seq <= prev_seq {
             return false;
         }
         prev_seq = rec.seq;
-        match rec.kind {
-            GateRecordKind::Snapshot => {
-                let Ok(snap) = serde_json::from_str::<ImportedThreadSnapshot>(&rec.payload_json)
-                else {
-                    return false;
-                };
-                if snap.id != session_id {
-                    return false;
-                }
-                title = snap.title;
-                messages = snap.messages;
-                draft = snap.draft;
-                parent_thread_id = snap.parent_thread_id;
-                continued_from = snap.continued_from;
-                compacted_summary = snap.compacted_summary;
-                attachment_count = attachment_count.max(snap.attachments.len());
-                hydrated = true;
-            }
-            GateRecordKind::Attachment => {
-                let valid = serde_json::from_str::<LegacyAttachmentMeta>(&rec.payload_json).is_ok()
-                    || serde_json::from_str::<Value>(&rec.payload_json).is_ok_and(|v| {
-                        v.get("id").and_then(Value::as_str).is_some()
-                            && v.get("filename")
-                                .or_else(|| v.get("name"))
-                                .and_then(Value::as_str)
-                                .is_some()
-                    });
-                if !valid {
-                    return false;
-                }
-                attachment_count = attachment_count.saturating_add(1);
-            }
-            GateRecordKind::Event => {
-                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
-                    return false;
-                };
-                let Ok(user_msg) = serde_json::from_value::<WorkspaceMessage>(
-                    val.get("user_message").cloned().unwrap_or(Value::Null),
-                ) else {
-                    return false;
-                };
-                let Ok(asst_msg) = serde_json::from_value::<WorkspaceMessage>(
-                    val.get("assistant_message").cloned().unwrap_or(Value::Null),
-                ) else {
-                    return false;
-                };
-                if let Some(t) = val.get("title").and_then(Value::as_str) {
-                    title = t.to_owned();
-                }
-                messages.push(user_msg);
-                messages.push(asst_msg);
-                hydrated = true;
-            }
-            GateRecordKind::Title => {
-                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
-                    return false;
-                };
-                let Some(t) = val.get("title").and_then(Value::as_str) else {
-                    return false;
-                };
-                title = t.to_owned();
-                hydrated = true;
-            }
-            GateRecordKind::Summary => {
-                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
-                    return false;
-                };
-                let Some(sum) = val.get("compacted_summary").and_then(Value::as_str) else {
-                    return false;
-                };
-                let Ok(retained) = serde_json::from_value::<Vec<WorkspaceMessage>>(
-                    val.get("retained_messages").cloned().unwrap_or(Value::Null),
-                ) else {
-                    return false;
-                };
-                compacted_summary = Some(sum.to_owned());
-                messages = retained;
-                hydrated = true;
-            }
-            GateRecordKind::Record => {
-                let Ok(val) = serde_json::from_str::<Value>(&rec.payload_json) else {
-                    return false;
-                };
-                let Some(t) = val.get("title").and_then(Value::as_str) else {
-                    return false;
-                };
-                title = t.to_owned();
-                hydrated = true;
-            }
-        }
     }
-    hydrated
-        && !title.trim().is_empty()
-        && (!messages.is_empty()
-            || draft.as_deref().is_some_and(|d| !d.trim().is_empty())
-            || parent_thread_id.is_some()
-            || continued_from.is_some()
-            || attachment_count > 0
-            || compacted_summary
+    let Some(t) = reconstruct_thread_from_records(session_id, last_seq, epoch, records) else {
+        return false;
+    };
+    !t.title.trim().is_empty()
+        && (!t.messages.is_empty()
+            || !t.draft.trim().is_empty()
+            || t.parent_thread_id.is_some()
+            || !t.attachments.is_empty()
+            || t.compacted_summary
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()))
-}
-
-fn snapshot_to_live_thread(
-    snap: &ImportedThreadSnapshot,
-    seq: u64,
-    epoch: u64,
-) -> ConversationThread {
-    let attachments = snap
-        .attachments
-        .iter()
-        .map(|a| ChatAttachment {
-            id: a.id.clone(),
-            filename: a.name.clone(),
-            byte_len: 0,
-            supported: true,
-            warning: a
-                .truncated
-                .then(|| "Truncated in legacy conversation".into()),
-        })
-        .collect();
-    ConversationThread {
-        id: snap.id.clone(),
-        title: snap.title.clone(),
-        mode: snap.mode,
-        saved: true,
-        pinned: snap.pinned,
-        parent_thread_id: snap.parent_thread_id.clone(),
-        thread_generation: 1,
-        active_run_generation: 0,
-        selected_route_id: snap.selected_route_id.clone(),
-        selected_model_id: snap.selected_model_id.clone(),
-        selected_model: snap.selected_model.clone(),
-        locked_route: snap.locked_route.clone(),
-        exclude_personal_context: snap.exclude_personal_context,
-        return_destination: snap.return_destination.clone(),
-        work_task_id: snap.work_task_id.clone(),
-        work_source_context: snap.work_source_context.clone(),
-        route_change_prompt: None,
-        pending_route_switch: None,
-        pending_route_switch_model_id: None,
-        pending_mode_upgrade_prompt: None,
-        project_grant_id: None,
-        messages: Arc::from(snap.messages.clone()),
-        attachments,
-        draft: snap.draft.clone().unwrap_or_default(),
-        queued_followup: None,
-        queued_followups: Vec::new(),
-        compacted_summary: snap.compacted_summary.clone(),
-        run_state: AgentRunState::Ready,
-        last_submission_rejected: None,
-        staged_patch: None,
-        preference_audit: TurnPreferenceAudit::default(),
-        tool_chronology: Vec::new(),
-        cloud_inspector: None,
-        pending_cloud_prompt: None,
-        turn_receipts: snap.turn_receipts.clone(),
-        estimated_cost_micros: snap.estimated_cost_micros,
-        gate_store_seq: seq,
-        gate_store_epoch: epoch,
-        persistence_error: None,
-        updated_at: snap.updated_at.clone(),
-    }
 }
 
 fn read_legacy_batch_readonly(

@@ -447,12 +447,6 @@ impl WorkspaceWindow {
         }
 
         let snap = self.service.voice_snapshot();
-        // Mirror live readiness into the legacy `LocalUiState` bit (owned outside Wave 3D).
-        let pack_ready_now = matches!(snap.pack_state, VoicePackState::Ready { .. });
-        let local_ui = local_ui_entity(&self.window_id, cx);
-        if local_ui.read(cx).voice_supertonic_ready != pack_ready_now {
-            local_ui.update(cx, |u, _| u.voice_supertonic_ready = pack_ready_now);
-        }
 
         let (
             notes_raw,
