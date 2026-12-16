@@ -667,7 +667,10 @@ async fn dispatch_mcp_tool_call(
             spawn_mcp_blocking("swarm_mcp_join", move || backend_c.dispatch_swarm_mcp_tool(&tool_name, &args_owned, &ctx)).await
         }
         n if cloak_core::find_domain_for_tool(n).is_some_and(|d| {
-            !matches!(d.domain_id, "taskmarket" | "imd" | "pearl" | "poidh" | "model_swarm")
+            !matches!(
+                d.domain_id,
+                "taskmarket" | "imd" | "pearl" | "poidh" | "model_swarm" | "agent_home"
+            )
         }) => {
             let action = str_arg("action");
             let required_scopes: &[ContextPermissionScope] = match n {
@@ -689,7 +692,8 @@ async fn dispatch_mcp_tool_call(
                 | "cloak_yukon_propose_submission"
                 | "cloak_zama_propose_payment"
                 | "cloak_darkbloom_switch_model"
-                | "cloak_darkbloom_autopilot" => &[ContextPermissionScope::WriteDrafts],
+                | "cloak_darkbloom_autopilot"
+                | "cloak_antseed_propose_action" => &[ContextPermissionScope::WriteDrafts],
                 "cloak_notebook_list"
                 | "cloak_notebook_get"
                 | "cloak_notebook_get_cells"
@@ -730,13 +734,7 @@ async fn dispatch_mcp_tool_call(
             .await
         }
         n if n.starts_with("cloak_pack_") => {
-            if is_remote && n == "cloak_pack_rehearse_handoff" {
-                return Err(DoorFailure::new(
-                    StatusCode::FORBIDDEN,
-                    "remote_mcp_tool_forbidden",
-                    format!("Tool '{n}' is not permitted over Remote MCP Bridge."),
-                ));
-            }
+            validate_remote_mcp(n, is_remote, eff_profile, offline)?;
             let scope = if n == "cloak_pack_rehearse_handoff" {
                 ContextPermissionScope::WriteDrafts
             } else {
@@ -1156,5 +1154,388 @@ mod tests {
         });
         let status_anon = &call_mcp(&anon_backend, json!({"jsonrpc":"2.0","id":304,"method":"tools/call","params":{"name":"cloak_imd_status","arguments":{}}})).await["result"]["structuredContent"];
         assert_eq!(status_anon["capabilities"]["publicReadsAllowed"], json!(false));
+    }
+
+    struct ScopeRecordingBackend {
+        dir: PathBuf,
+        allowed: std::collections::HashSet<ContextPermissionScope>,
+        profile: SecurityProfile,
+        offline: bool,
+        requested: std::sync::Mutex<Vec<ContextPermissionScope>>,
+    }
+
+    impl ContextBackend for ScopeRecordingBackend {
+        fn check_permission(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: ContextPermissionScope,
+        ) -> PermissionCheckOutcome {
+            PermissionCheckOutcome::NeedsPrompt
+        }
+
+        fn prompt_user<'a>(
+            &'a self,
+            _: Uuid,
+            _: &'a str,
+            scope: ContextPermissionScope,
+            _: &'a str,
+        ) -> BoxFuture<'a, ContextPermissionDecision> {
+            self.requested.lock().unwrap().push(scope);
+            let allowed = self.allowed.contains(&scope);
+            Box::pin(async move {
+                ContextPermissionDecision {
+                    allowed,
+                    duration: None,
+                    allowed_profile_categories: vec![],
+                }
+            })
+        }
+
+        fn record_grant_and_consume(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: ContextPermissionScope,
+            _: &ContextPermissionDecision,
+        ) -> Result<Vec<AiProfileCategory>, String> {
+            Ok(vec![])
+        }
+
+        fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
+        fn read_profile(&self, _: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> {
+            vec![]
+        }
+        fn read_memory(&self) -> ContextMemorySnapshot {
+            ContextMemorySnapshot { user_md: String::new(), memory_md: String::new() }
+        }
+        fn read_projects(&self) -> Vec<ProjectProfile> {
+            vec![]
+        }
+        fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> {
+            vec![]
+        }
+        fn taskmarket_data_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+        fn taskmarket_runtime_context(
+            &self,
+        ) -> Option<(SecurityProfile, Option<u16>, Option<String>)> {
+            Some((self.profile, None, None))
+        }
+        fn offline_session_enforced(&self) -> bool {
+            self.offline
+        }
+    }
+
+    #[tokio::test]
+    async fn antseed_propose_action_requires_write_drafts_and_blocks_remote_mcp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let read_only = Arc::new(ScopeRecordingBackend {
+            dir: tmp.path().to_path_buf(),
+            allowed: std::collections::HashSet::from([ContextPermissionScope::ReadProjects]),
+            profile: SecurityProfile::PrivateCloud,
+            offline: false,
+            requested: std::sync::Mutex::new(Vec::new()),
+        });
+        let read_only_dyn: Arc<dyn ContextBackend> = read_only.clone();
+
+        let health = call_mcp(
+            &read_only_dyn,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": {"name": "cloak_antseed_health", "arguments": {}}
+            }),
+        )
+        .await;
+        assert!(health.get("error").is_none(), "expected health read to succeed: {health}");
+        assert_eq!(
+            *read_only.requested.lock().unwrap(),
+            vec![ContextPermissionScope::ReadProjects]
+        );
+
+        let propose_args = json!({
+            "action": "buyer_start",
+            "destination": "local://antseed/buyer",
+            "summary": "Start local Antseed buyer peer discovery",
+            "maxCostMicroUsd": 0,
+            "arguments": {}
+        });
+        read_only.requested.lock().unwrap().clear();
+        let denied = call_mcp(
+            &read_only_dyn,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 402,
+                "method": "tools/call",
+                "params": {"name": "cloak_antseed_propose_action", "arguments": propose_args}
+            }),
+        )
+        .await;
+        assert_eq!(denied["error"]["data"]["code"], json!("permission_denied"));
+        assert_eq!(
+            *read_only.requested.lock().unwrap(),
+            vec![ContextPermissionScope::WriteDrafts]
+        );
+        let inbox = cloak_core::collect_pending_proposals(
+            tmp.path(),
+            SecurityProfile::PrivateCloud,
+            false,
+            1,
+        );
+        assert!(
+            inbox.items.iter().all(|item| item.domain_id != "antseed"),
+            "denied propose call must not persist an Antseed proposal"
+        );
+
+        let write_granted = Arc::new(ScopeRecordingBackend {
+            dir: tmp.path().to_path_buf(),
+            allowed: std::collections::HashSet::from([ContextPermissionScope::WriteDrafts]),
+            profile: SecurityProfile::PrivateCloud,
+            offline: false,
+            requested: std::sync::Mutex::new(Vec::new()),
+        });
+        let write_granted_dyn: Arc<dyn ContextBackend> = write_granted.clone();
+        let staged = call_mcp(
+            &write_granted_dyn,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 403,
+                "method": "tools/call",
+                "params": {
+                    "name": "cloak_antseed_propose_action",
+                    "arguments": {
+                        "action": "buyer_start",
+                        "destination": "local://antseed/buyer",
+                        "summary": "Start local Antseed buyer peer discovery",
+                        "maxCostMicroUsd": 0,
+                        "arguments": {}
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(staged.get("error").is_none(), "expected authorized propose to succeed: {staged}");
+        assert_eq!(
+            staged["result"]["structuredContent"]["status"],
+            json!("pendingOwnerApproval")
+        );
+        assert_eq!(staged["result"]["structuredContent"]["executed"], json!(false));
+        assert_eq!(
+            *write_granted.requested.lock().unwrap(),
+            vec![ContextPermissionScope::WriteDrafts]
+        );
+
+        write_granted.requested.lock().unwrap().clear();
+        let allow = vec!["cloak_antseed_propose_action".to_string()];
+        let (remote_resp, _) = handle_mcp_jsonrpc_scoped(
+            &write_granted_dyn,
+            Uuid::new_v4(),
+            "[Remote Agent]",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 404,
+                "method": "tools/call",
+                "params": {"name": "cloak_antseed_propose_action", "arguments": {}}
+            })
+            .to_string()
+            .as_bytes(),
+            Some(&allow),
+            true,
+        )
+        .await;
+        let remote_val: Value =
+            serde_json::from_slice(&to_bytes(remote_resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(remote_val["error"]["data"]["code"], json!("remote_mcp_tool_forbidden"));
+        assert!(write_granted.requested.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cloak_pack_routes_to_agent_home_arm_with_write_drafts_principal_id_and_remote_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let project_id = Uuid::new_v4();
+        let mut pack_store = cloak_core::ProjectContextPackStore::open(tmp.path()).unwrap();
+        pack_store
+            .upsert_pack(
+                cloak_core::ProjectContextPack {
+                    project_id,
+                    name: "Context Routing Spec".into(),
+                    pack_version: 1,
+                    pack_sha256: String::new(),
+                    approved_folders: vec![],
+                    output_folder: None,
+                    private_terms: vec![],
+                    local_notes: "Pack notes".into(),
+                    allowed_providers: vec![],
+                    max_task_cost_micro_usd: Some(0),
+                    handoff_artifacts: vec![],
+                    updated_at: now,
+                },
+                now,
+            )
+            .unwrap();
+
+        let read_only = Arc::new(ScopeRecordingBackend {
+            dir: tmp.path().to_path_buf(),
+            allowed: std::collections::HashSet::from([ContextPermissionScope::ReadProjects]),
+            profile: SecurityProfile::PrivateCloud,
+            offline: false,
+            requested: std::sync::Mutex::new(Vec::new()),
+        });
+        let read_only_dyn: Arc<dyn ContextBackend> = read_only.clone();
+
+        let got = call_mcp(
+            &read_only_dyn,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 501,
+                "method": "tools/call",
+                "params": {"name": "cloak_pack_get", "arguments": {"projectId": project_id}}
+            }),
+        )
+        .await;
+        assert!(got.get("error").is_none(), "expected cloak_pack_get to succeed: {got}");
+        assert_eq!(got["result"]["structuredContent"]["projectId"], json!(project_id));
+
+        let listed = call_mcp(
+            &read_only_dyn,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 502,
+                "method": "tools/call",
+                "params": {"name": "cloak_pack_list_handoffs", "arguments": {"projectId": project_id}}
+            }),
+        )
+        .await;
+        assert!(listed.get("error").is_none(), "expected cloak_pack_list_handoffs to succeed: {listed}");
+        assert_eq!(
+            *read_only.requested.lock().unwrap(),
+            vec![ContextPermissionScope::ReadProjects, ContextPermissionScope::ReadProjects]
+        );
+
+        read_only.requested.lock().unwrap().clear();
+        let denied_rehearse = call_mcp(
+            &read_only_dyn,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 503,
+                "method": "tools/call",
+                "params": {
+                    "name": "cloak_pack_rehearse_handoff",
+                    "arguments": {
+                        "projectId": project_id,
+                        "title": "Next Step",
+                        "content": "Finish scope routing verification."
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(denied_rehearse["error"]["data"]["code"], json!("permission_denied"));
+        assert_eq!(
+            *read_only.requested.lock().unwrap(),
+            vec![ContextPermissionScope::WriteDrafts]
+        );
+
+        let caller_app_id = Uuid::new_v4();
+        let write_granted = Arc::new(ScopeRecordingBackend {
+            dir: tmp.path().to_path_buf(),
+            allowed: std::collections::HashSet::from([ContextPermissionScope::WriteDrafts]),
+            profile: SecurityProfile::PrivateCloud,
+            offline: false,
+            requested: std::sync::Mutex::new(Vec::new()),
+        });
+        let write_granted_dyn: Arc<dyn ContextBackend> = write_granted.clone();
+        let resp = handle_mcp_jsonrpc(
+            &write_granted_dyn,
+            caller_app_id,
+            "Claude Code",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 504,
+                "method": "tools/call",
+                "params": {
+                    "name": "cloak_pack_rehearse_handoff",
+                    "arguments": {
+                        "projectId": project_id,
+                        "title": "Next Step",
+                        "content": "Finish scope routing verification."
+                    }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await;
+        let rehearse_val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert!(
+            rehearse_val.get("error").is_none(),
+            "expected authorized rehearse to succeed: {rehearse_val}"
+        );
+        let sc = &rehearse_val["result"]["structuredContent"];
+        assert_eq!(sc["awaitingHumanApproval"], json!(true));
+        assert_eq!(sc["proposal"]["principalId"], json!(caller_app_id));
+        assert_eq!(
+            sc["proposal"]["approvalBindingV3"]["approvingPrincipalId"],
+            json!(caller_app_id)
+        );
+        assert_eq!(
+            *write_granted.requested.lock().unwrap(),
+            vec![ContextPermissionScope::WriteDrafts]
+        );
+
+        // Remote MCP gates reject rehearse, unknown cloak_pack_* tools, and offline pack reads before prompting.
+        write_granted.requested.lock().unwrap().clear();
+        let remote_rehearse = dispatch_mcp_tool_call(
+            &write_granted_dyn,
+            caller_app_id,
+            "[Remote Agent]",
+            "cloak_pack_rehearse_handoff",
+            &json!({"projectId": project_id, "title": "Remote", "content": "Blocked"}),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(remote_rehearse.code, "remote_mcp_tool_forbidden");
+
+        let remote_unknown = dispatch_mcp_tool_call(
+            &write_granted_dyn,
+            caller_app_id,
+            "[Remote Agent]",
+            "cloak_pack_unknown",
+            &json!({}),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(remote_unknown.code, "remote_mcp_tool_forbidden");
+        assert!(write_granted.requested.lock().unwrap().is_empty());
+
+        let offline_backend = Arc::new(ScopeRecordingBackend {
+            dir: tmp.path().to_path_buf(),
+            allowed: std::collections::HashSet::from([ContextPermissionScope::ReadProjects]),
+            profile: SecurityProfile::PrivateCloud,
+            offline: true,
+            requested: std::sync::Mutex::new(Vec::new()),
+        });
+        let offline_dyn: Arc<dyn ContextBackend> = offline_backend.clone();
+        let offline_remote_get = dispatch_mcp_tool_call(
+            &offline_dyn,
+            caller_app_id,
+            "[Remote Agent]",
+            "cloak_pack_get",
+            &json!({"projectId": project_id}),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(offline_remote_get.code, "network_gate_blocked");
+        assert!(offline_backend.requested.lock().unwrap().is_empty());
     }
 }
