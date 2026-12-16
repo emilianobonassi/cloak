@@ -67,6 +67,15 @@ Section "${CLOAK_DISPLAY_NAME}" SecMain
   SetOutPath "$INSTDIR\binaries"
   File "${CLOAK_STAGE_DIR}\binaries\cloak-agent.exe"
   File "${CLOAK_STAGE_DIR}\binaries\cloak-share-worker.exe"
+  File "${CLOAK_STAGE_DIR}\binaries\cloak-handoff.exe"
+  File /nonfatal "${CLOAK_STAGE_DIR}\binaries\cloak-dictate.exe"
+
+  ; Offline website capture helpers (`cloak-web.exe` + `firecrawl-local.exe`) aligned with
+  ; `find_cloak_web_helper()` (`$INSTDIR\web-tools\cloak-web.exe`).
+  SetOutPath "$INSTDIR\web-tools"
+  File /nonfatal "${CLOAK_STAGE_DIR}\web-tools\cloak-web.exe"
+  File /nonfatal "${CLOAK_STAGE_DIR}\web-tools\firecrawl-local.exe"
+  File /nonfatal "${CLOAK_STAGE_DIR}\web-tools\*-LICENSE"
 
   ; Register channel-scoped per-user protocol handler (cloak-dev:// for dev, cloak:// for prod).
   WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}" "" "URL:${CLOAK_DISPLAY_NAME} Protocol"
@@ -104,7 +113,13 @@ Section "Uninstall"
 
   Delete "$INSTDIR\binaries\cloak-agent.exe"
   Delete "$INSTDIR\binaries\cloak-share-worker.exe"
+  Delete "$INSTDIR\binaries\cloak-handoff.exe"
+  Delete "$INSTDIR\binaries\cloak-dictate.exe"
   RMDir "$INSTDIR\binaries"
+  Delete "$INSTDIR\web-tools\cloak-web.exe"
+  Delete "$INSTDIR\web-tools\firecrawl-local.exe"
+  Delete "$INSTDIR\web-tools\*-LICENSE"
+  RMDir "$INSTDIR\web-tools"
   Delete "$INSTDIR\cloak-desktop.exe"
   Delete "$INSTDIR\manifest.json"
   Delete "$INSTDIR\icon.ico"

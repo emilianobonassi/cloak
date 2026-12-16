@@ -9,17 +9,19 @@ extern crate gpui_kit as gpui;
 
 mod widgets;
 pub use widgets::{
-    Btn, SphereViewRegistry, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH, WORST_NAME, WORST_URL,
-    WindowStateStore, WindowStoreGlobal, act_btn, action_group, action_row, adaptive_row, banner,
-    break_ui_toolbar, btn, btn_pair, card_box, check_row, choice_btn, choice_strip, clamped_sheet,
-    col, compact_label, compact_scroll_tabs, dev_preview_banner, empty_group, empty_state_card,
-    ensure_global_window_eviction, grouped_rows, header_bar, input_bar, inset_text_box, kv_group,
-    kv_row, kv_sub, labeled_checkbox, list_or_notice, mark_deep_link_consumed, maybe_group_rows,
-    metrics_rows, modal_frame, muted_card_box, padded_notice, padded_quiet, pick, pipe_parse,
-    progress_bar, row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs,
-    section_kv, section_sub, selectable_mono, selectable_row, selectable_text,
-    selectable_vlist_row, sidebar_rail, status_pill, sub_surface, switch_row, v_scroll,
-    virtual_list_frame, vlist_flex_frame, vlist_row, window_mount_hook, wrap_bar,
+    Btn, QrMatrix, SphereViewRegistry, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH, WORST_NAME,
+    WORST_URL, WindowStateStore, WindowStoreGlobal, act_btn, action_group, action_row,
+    adaptive_row, banner, break_ui_toolbar, btn, btn_pair, card_box, check_row, choice_btn,
+    choice_strip, clamped_sheet, col, compact_label, compact_scroll_tabs, dev_preview_banner,
+    empty_group, empty_state_card, encode_qr, ensure_global_window_eviction, grouped_rows,
+    header_bar, input_bar, inset_text_box, kv_group, kv_row, kv_sub, labeled_checkbox,
+    list_or_notice, mark_deep_link_consumed, maybe_group_rows, metrics_rows, modal_frame,
+    muted_card_box, padded_notice, padded_quiet, pick, pipe_parse, progress_bar, qr_code_card,
+    row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs, section_kv,
+    section_sub, selectable_mono, selectable_row, selectable_text, selectable_vlist_row,
+    sidebar_rail, status_pill, sub_surface, switch_row, v_scroll, view_act, view_action_row,
+    view_btn, view_choice, virtual_list_frame, vlist_flex_frame, vlist_row, window_mount_hook,
+    wrap_bar,
 };
 
 use gpui_kit::base::StyledExt as _;

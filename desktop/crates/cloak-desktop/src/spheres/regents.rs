@@ -7,7 +7,7 @@
 //! native `v_virtual_list`, and dev-only `/break-ui` stress mode.
 
 mod companion;
-mod qr_matrix;
+mod handoff_bridge;
 mod schema;
 mod shell;
 mod state;
