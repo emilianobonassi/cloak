@@ -79,6 +79,7 @@ pub struct GateStoreStatus {
     pub tombstoned: bool,
     pub writer_locked: bool,
     pub near_ram_limit: bool,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -108,6 +109,7 @@ struct GateSessionBucket {
     records: Vec<GateRecordEntry>,
     ram_bytes: usize,
     disk_bytes: u64,
+    last_error: Option<String>,
 }
 
 /// Host-owned encrypted `GateStore` managing all saved and unsaved conversation sessions.
@@ -117,19 +119,121 @@ pub(crate) struct HostGateStore {
     sessions: BTreeMap<String, GateSessionBucket>,
     tombstoned_sessions: BTreeSet<String>,
     shared_blobs: BTreeMap<String, (Vec<u8>, usize)>,
+    load_errors: Vec<String>,
 }
 
 impl HostGateStore {
+    /// Opens the host `GateStore` and performs a strictly read-only reload of any previously
+    /// saved `.gatestore.sealed` sessions from `workspace_root/gate_store`.
     pub(crate) fn new(workspace_root: &Path) -> Self {
         let root_dir = workspace_root.join("gate_store");
         let secret_store = SecretStore::new(workspace_root);
-        Self {
+        let mut store = Self {
             root_dir,
             secret_store,
             sessions: BTreeMap::new(),
             tombstoned_sessions: BTreeSet::new(),
             shared_blobs: BTreeMap::new(),
+            load_errors: Vec::new(),
+        };
+        store.reload_sealed_sessions();
+        store
+    }
+
+    fn reload_sealed_sessions(&mut self) {
+        let entries = match fs::read_dir(&self.root_dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.load_errors
+                    .push(format!("Could not read encrypted chat store: {e}"));
+                return;
+            }
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".gatestore.sealed"))
+            })
+            .collect();
+        paths.sort();
+
+        for path in paths {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(safe_id) = file_name.strip_suffix(".gatestore.sealed") else {
+                continue;
+            };
+            if safe_id.is_empty() {
+                continue;
+            }
+            let aad = Self::session_aad(safe_id);
+            match self
+                .secret_store
+                .load_sealed_json::<SealedSessionPayload>(&path, aad.as_bytes())
+            {
+                Ok(Some(payload)) => {
+                    if Self::sanitize_session_id(&payload.session_id) != safe_id {
+                        self.load_errors.push(format!(
+                            "Ignored sealed chat '{safe_id}': session ID mismatch."
+                        ));
+                        continue;
+                    }
+                    let mut prev_seq = 0u64;
+                    let valid_stream = payload.records.iter().all(|rec| {
+                        let ok = rec.session_id == payload.session_id && rec.seq > prev_seq;
+                        prev_seq = rec.seq;
+                        ok
+                    });
+                    if !valid_stream || prev_seq > payload.last_seq {
+                        self.load_errors.push(format!(
+                            "Ignored sealed chat '{safe_id}': corrupted sequence order."
+                        ));
+                        continue;
+                    }
+                    let ram_bytes: usize = payload
+                        .records
+                        .iter()
+                        .map(|r| r.payload_json.len().saturating_add(128))
+                        .sum();
+                    let disk_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let session_id = payload.session_id;
+                    self.sessions.insert(
+                        session_id.clone(),
+                        GateSessionBucket {
+                            retention: GateSessionRetention::SavedEncrypted,
+                            writer_token: format!("writer-{session_id}"),
+                            epoch: payload.epoch.max(1),
+                            last_seq: payload.last_seq,
+                            records: payload.records,
+                            ram_bytes,
+                            disk_bytes,
+                            last_error: None,
+                        },
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.load_errors
+                        .push(format!("Could not decrypt saved chat '{safe_id}': {e}"));
+                }
+            }
         }
+    }
+
+    pub(crate) fn loaded_sessions(&self) -> Vec<(&str, u64, u64, &[GateRecordEntry])> {
+        self.sessions
+            .iter()
+            .filter(|(_, b)| b.retention == GateSessionRetention::SavedEncrypted)
+            .map(|(id, b)| (id.as_str(), b.last_seq, b.epoch, b.records.as_slice()))
+            .collect()
+    }
+
+    pub(crate) fn load_errors(&self) -> &[String] {
+        &self.load_errors
     }
 
     pub(crate) fn backing_label(&self, retention: GateSessionRetention) -> String {
@@ -165,6 +269,7 @@ impl HostGateStore {
                 records: Vec::new(),
                 ram_bytes: 0,
                 disk_bytes: 0,
+                last_error: None,
             });
         Ok((bucket.writer_token.clone(), bucket.epoch))
     }
@@ -180,16 +285,24 @@ impl HostGateStore {
         }
         let _ = self.ensure_session(session_id, retention)?;
         let path = self.sealed_path(session_id);
+        let mut should_flush = false;
         if let Some(bucket) = self.sessions.get_mut(session_id) {
             bucket.retention = retention;
             if retention == GateSessionRetention::UnsavedRamOnly {
-                if path.exists() {
-                    let _ = fs::remove_file(&path);
+                if path.exists()
+                    && let Err(e) = fs::remove_file(&path)
+                {
+                    let msg = format!("Could not remove encrypted history file: {e}");
+                    bucket.last_error = Some(msg.clone());
+                    return Err(GateStoreError::Storage(msg));
                 }
                 bucket.disk_bytes = 0;
+                bucket.last_error = None;
+            } else {
+                should_flush = !bucket.records.is_empty();
             }
         }
-        if retention == GateSessionRetention::SavedEncrypted {
+        if should_flush {
             self.flush_encrypted_session(session_id)?;
         }
         Ok(())
@@ -314,10 +427,19 @@ impl HostGateStore {
         if let Some(b) = self.sessions.get(session_id) {
             let near_ram = b.retention == GateSessionRetention::UnsavedRamOnly
                 && b.ram_bytes >= (MAX_UNSAVED_SESSION_RAM_BYTES * 8 / 10);
+            let last_error = b
+                .last_error
+                .clone()
+                .or_else(|| self.load_errors.first().cloned());
+            let backing_label = if last_error.is_some() {
+                "Save error · kept in RAM only".into()
+            } else {
+                self.backing_label(b.retention)
+            };
             GateStoreStatus {
                 session_id: session_id.to_owned(),
                 retention: b.retention,
-                backing_label: self.backing_label(b.retention),
+                backing_label,
                 record_count: b.records.len(),
                 last_seq: b.last_seq,
                 epoch: b.epoch,
@@ -327,6 +449,7 @@ impl HostGateStore {
                 tombstoned,
                 writer_locked: true,
                 near_ram_limit: near_ram,
+                last_error,
             }
         } else {
             let ret = if default_saved {
@@ -334,10 +457,16 @@ impl HostGateStore {
             } else {
                 GateSessionRetention::UnsavedRamOnly
             };
+            let last_error = self.load_errors.first().cloned();
+            let backing_label = if last_error.is_some() {
+                "Save error · kept in RAM only".into()
+            } else {
+                self.backing_label(ret)
+            };
             GateStoreStatus {
                 session_id: session_id.to_owned(),
                 retention: ret,
-                backing_label: self.backing_label(ret),
+                backing_label,
                 record_count: 0,
                 last_seq: 0,
                 epoch: 0,
@@ -347,15 +476,24 @@ impl HostGateStore {
                 tombstoned,
                 writer_locked: false,
                 near_ram_limit: false,
+                last_error,
             }
         }
     }
 
-    fn sealed_path(&self, session_id: &str) -> PathBuf {
-        let safe: String = session_id
+    fn sanitize_session_id(session_id: &str) -> String {
+        session_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
+            .collect()
+    }
+
+    fn session_aad(safe_session_id: &str) -> String {
+        format!("cloak.gatestore.v1|{safe_session_id}")
+    }
+
+    fn sealed_path(&self, session_id: &str) -> PathBuf {
+        let safe = Self::sanitize_session_id(session_id);
         self.root_dir.join(format!("{safe}.gatestore.sealed"))
     }
 
@@ -366,26 +504,37 @@ impl HostGateStore {
         if bucket.retention != GateSessionRetention::SavedEncrypted {
             return Ok(());
         }
-        fs::create_dir_all(&self.root_dir)
-            .map_err(|e| GateStoreError::Storage(format!("create gate_store dir: {e}")))?;
         let payload = SealedSessionPayload {
             session_id: session_id.to_owned(),
             epoch: bucket.epoch,
             last_seq: bucket.last_seq,
             records: bucket.records.clone(),
         };
-        let aad = format!(
-            "cloak.gatestore.v1|{}|{}|{}",
-            session_id, bucket.last_seq, bucket.epoch
-        );
+        let safe_id = Self::sanitize_session_id(session_id);
+        let aad = Self::session_aad(&safe_id);
         let path = self.sealed_path(session_id);
-        self.secret_store
-            .save_sealed_json(&path, &payload, aad.as_bytes())
-            .map_err(|e| GateStoreError::Storage(e.to_string()))?;
-        let disk_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if let Some(b) = self.sessions.get_mut(session_id) {
-            b.disk_bytes = disk_len;
+        let write_result = fs::create_dir_all(&self.root_dir)
+            .map_err(|e| format!("create gate_store dir: {e}"))
+            .and_then(|()| {
+                self.secret_store
+                    .save_sealed_json(&path, &payload, aad.as_bytes())
+                    .map_err(|e| e.to_string())
+            });
+        match write_result {
+            Ok(()) => {
+                let disk_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if let Some(b) = self.sessions.get_mut(session_id) {
+                    b.disk_bytes = disk_len;
+                    b.last_error = None;
+                }
+                Ok(())
+            }
+            Err(err_msg) => {
+                if let Some(b) = self.sessions.get_mut(session_id) {
+                    b.last_error = Some(err_msg.clone());
+                }
+                Err(GateStoreError::Storage(err_msg))
+            }
         }
-        Ok(())
     }
 }

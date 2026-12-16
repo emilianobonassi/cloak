@@ -52,6 +52,9 @@ pub(crate) fn render_thread_sidebar(
     let active_saved = active_thread
         .map(|t| t.saved)
         .unwrap_or(view_ctx.ws.save_history_enabled);
+    let active_save_error = active_thread
+        .and_then(|t| t.persistence_error.as_deref())
+        .or(view_ctx.ws.active_gate_store.last_error.as_deref());
     let default_saved = view_ctx.ws.save_history_enabled;
 
     v_flex()
@@ -85,6 +88,7 @@ pub(crate) fn render_thread_sidebar(
                 .child({
                     let svc = service.clone();
                     let inp = chat_input.clone();
+                    let ui_c = ui.clone();
                     let cur_id = active_id.to_owned();
                     let par = parent.clone();
                     Button::new("chat-sidebar-new")
@@ -94,8 +98,11 @@ pub(crate) fn render_thread_sidebar(
                         .on_click(move |_, window, cx| {
                             let cur_draft = inp.read(cx).value().to_string();
                             svc.workspace_save_thread_draft(&cur_id, &cur_draft);
-                            let _ = svc.workspace_new_thread(ChatMode::Ask, None);
+                            let next = svc.workspace_new_thread(ChatMode::Ask, None);
                             inp.update(cx, |s, cx| s.set_value("", window, cx));
+                            ui_c.update(cx, |u, _| {
+                                u.active_draft_thread_id = next.active_thread_id;
+                            });
                             par.update(cx, |_, cx| cx.notify());
                         })
                 }),
@@ -118,8 +125,14 @@ pub(crate) fn render_thread_sidebar(
                                 .flex_1()
                                 .min_w_0()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(if active_saved {
+                                .text_color(if active_save_error.is_some() {
+                                    cx.theme().danger_foreground
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .child(if active_save_error.is_some() {
+                                    "This chat: Save error (RAM)"
+                                } else if active_saved {
                                     "This chat: Encrypted"
                                 } else {
                                     "This chat: Unsaved (RAM)"
@@ -179,7 +192,13 @@ pub(crate) fn render_thread_sidebar(
                     let prev_id = active_id.to_owned();
                     let is_renaming = renaming_id.as_deref() == Some(t.id.as_str());
                     let title_display = end_truncate(&t.title, 28);
-                    let badge = if t.saved { "Saved" } else { "Unsaved" };
+                    let badge = if t.persistence_error.is_some() {
+                        "Save error"
+                    } else if t.saved {
+                        "Saved"
+                    } else {
+                        "Unsaved"
+                    };
                     let pin_mark = if t.pinned { "★ " } else { "" };
 
                     v_flex()
@@ -221,12 +240,13 @@ pub(crate) fn render_thread_sidebar(
                                         .on_click(move |_, window, cx| {
                                             let cur_draft = inp.read(cx).value().to_string();
                                             svc.workspace_save_thread_draft(&prev_id, &cur_draft);
-                                            let _ = svc.workspace_select_thread(&tid);
+                                            let next = svc.workspace_select_thread(&tid);
                                             inp.update(cx, |s, cx| {
                                                 s.set_value(next_draft.clone(), window, cx)
                                             });
                                             ui_c.update(cx, |u, cx| {
                                                 u.renaming_thread_id = None;
+                                                u.active_draft_thread_id = next.active_thread_id;
                                                 cx.notify();
                                             });
                                             par.update(cx, |_, cx| cx.notify());
@@ -335,16 +355,31 @@ pub(crate) fn render_thread_sidebar(
                                                 });
                                             }),
                                     )
-                                    .child(
+                                    .child({
+                                        let inp_f = chat_input.clone();
+                                        let ui_f = ui.clone();
+                                        let cur_f = active_id.to_owned();
                                         Button::new("chat-thread-fork")
                                             .xsmall()
                                             .ghost()
                                             .label("Fork")
-                                            .on_click(move |_, _, cx| {
-                                                let _ = svc_f.workspace_fork_thread(&tid_fork, None);
+                                            .on_click(move |_, window, cx| {
+                                                let cur_draft = inp_f.read(cx).value().to_string();
+                                                svc_f.workspace_save_thread_draft(
+                                                    &cur_f, &cur_draft,
+                                                );
+                                                let next =
+                                                    svc_f.workspace_fork_thread(&tid_fork, None);
+                                                inp_f.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx)
+                                                });
+                                                ui_f.update(cx, |u, _| {
+                                                    u.active_draft_thread_id =
+                                                        next.active_thread_id;
+                                                });
                                                 par_f.update(cx, |_, cx| cx.notify());
-                                            }),
-                                    )
+                                            })
+                                    })
                                     .child(
                                         Button::new("chat-thread-compact")
                                             .xsmall()
@@ -373,6 +408,7 @@ pub(crate) fn render_thread_sidebar(
                                     )
                                     .child({
                                         let inp_d = chat_input.clone();
+                                        let ui_d = ui.clone();
                                         Button::new("chat-thread-delete")
                                             .xsmall()
                                             .danger()
@@ -387,6 +423,10 @@ pub(crate) fn render_thread_sidebar(
                                                     .unwrap_or_default();
                                                 inp_d.update(cx, |s, cx| {
                                                     s.set_value(next_draft, window, cx)
+                                                });
+                                                ui_d.update(cx, |u, _| {
+                                                    u.active_draft_thread_id =
+                                                        next.active_thread_id;
                                                 });
                                                 par_d.update(cx, |_, cx| cx.notify());
                                             })

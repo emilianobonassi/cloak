@@ -98,6 +98,7 @@ pub(crate) struct ChatUiState {
 
     pub ui_generation: u64,
     pub status_toast: Option<(u64, String)>,
+    pub active_draft_thread_id: String,
 }
 
 impl ChatUiState {
@@ -148,6 +149,7 @@ impl ChatUiState {
             narrow_preview_320: false,
             ui_generation: 1,
             status_toast: None,
+            active_draft_thread_id: String::new(),
         }
     }
 

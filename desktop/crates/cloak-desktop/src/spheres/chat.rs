@@ -66,12 +66,9 @@ impl WorkspaceWindow {
                 }),
             Err(_) => false,
         };
-        let updated = self.service.append_chat_user_message(&draft);
-        self.chat.update(cx, |store, cx| {
-            store.replay = updated;
-            cx.notify();
-        });
-        // Preserve draft whenever a turn is blocked by offline/policy/missing-model/attachment!
+        // Preserve draft whenever a turn is blocked by offline/policy/missing-model/attachment.
+        // `workspace_agent` is the single authoritative turn handler; `ChatReplayState` /
+        // `append_chat_user_message` stay reserved for explicit perf/replay benchmarking.
         if accepted {
             self.chat_input.update(cx, |inp, cx| {
                 inp.set_value("", window, cx);
@@ -144,6 +141,34 @@ impl RenderOnce for ChatSphereSurface {
         let scroller_count = render_data.virtual_message_count;
         let diff_sync_args =
             active_patch_for_sync.map(|p| (p.candidate_digest.clone(), p.combined_unified_diff()));
+        // If an external sphere (e.g. Work -> Chat isolated handoff) changed the active thread,
+        // save the prior thread's live draft and hydrate the newly activated thread's draft.
+        if break_mode == BreakUiMode::Normal {
+            let prev_draft_tid = ui.read(cx).active_draft_thread_id.clone();
+            if prev_draft_tid != ws.active_thread_id {
+                let live_draft = self.chat_input.read(cx).value().to_string();
+                let next_draft = ws
+                    .threads
+                    .iter()
+                    .find(|t| t.id == ws.active_thread_id)
+                    .map(|t| t.draft.clone())
+                    .unwrap_or_default();
+                if !prev_draft_tid.is_empty() {
+                    self.service
+                        .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(next_draft, window, cx);
+                    });
+                } else if live_draft.is_empty() && !next_draft.is_empty() {
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(next_draft, window, cx);
+                    });
+                }
+                ui.update(cx, |u, _| {
+                    u.active_draft_thread_id = ws.active_thread_id.clone();
+                });
+            }
+        }
         ui.update(cx, |u, cx| {
             u.sync_scroller(&scroller_key, scroller_count, cx);
             if let Some((dig, diff_txt)) = diff_sync_args {
@@ -544,6 +569,67 @@ fn render_center_column(
         .when_some(
             thread.and_then(|t| render_route_lock_banner(t, view_ctx, cx)),
             |el, banner| el.child(banner),
+        )
+        // Explicit persistence/reload error banner (NEVER hide save errors behind "Encrypted")
+        .when_some(
+            thread
+                .and_then(|t| t.persistence_error.clone())
+                .or_else(|| ws.storage_load_error.clone()),
+            |el, err_msg| {
+                el.child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "Encrypted chat history error — kept in RAM only",
+                    Some(err_msg.into()),
+                    cx,
+                ))
+            },
+        )
+        // Isolated Work thread notice + deep-link Return to Work (`Work -> Chat` handoff)
+        .when_some(
+            thread.filter(|t| t.exclude_personal_context || t.return_destination.is_some()),
+            |el, t| {
+                let dest = t.return_destination.clone();
+                let par = parent.clone();
+                el.child(
+                    h_flex()
+                        .id("chat-isolated-work-banner")
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "Isolated Work thread · Local only · Personal AI Profile excluded",
+                                ),
+                        )
+                        .when_some(dest, |row, link| {
+                            row.child(
+                                Button::new("chat-return-to-work")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Return to Work")
+                                    .on_click(move |_, window, cx| {
+                                        par.update(cx, |v, cx| {
+                                            let _ = v.apply_deep_link(&link, window, cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+            },
         )
         // Ask -> Agent explicit upgrade prompt (never silent!)
         .when_some(

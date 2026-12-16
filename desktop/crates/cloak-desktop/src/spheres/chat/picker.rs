@@ -236,8 +236,10 @@ pub(crate) fn render_route_lock_banner(
             .when_some(pending, |el, (next_route, next_model)| {
                 let svc = service.clone();
                 let par = parent.clone();
+                let ui_c = view_ctx.ui.clone();
                 let c_inp = chat_input.clone();
                 let e_inp = excerpt_inp.clone();
+                let prev_id = thread.id.clone();
                 el.child(
                     h_flex()
                         .w_full()
@@ -256,8 +258,10 @@ pub(crate) fn render_route_lock_banner(
                                 .primary()
                                 .label(format!("Start a new chat on {next_model}"))
                                 .on_click(move |_, window, cx| {
+                                    let cur_draft = c_inp.read(cx).value().to_string();
+                                    svc.workspace_save_thread_draft(&prev_id, &cur_draft);
                                     let excerpt = e_inp.read(cx).value().to_string();
-                                    let _ = svc.workspace_start_new_chat_for_route(
+                                    let next = svc.workspace_start_new_chat_for_route(
                                         &next_route,
                                         &next_model,
                                         Some(&excerpt),
@@ -266,6 +270,9 @@ pub(crate) fn render_route_lock_banner(
                                         inp.set_value(excerpt.clone(), window, cx);
                                     });
                                     e_inp.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                    ui_c.update(cx, |u, _| {
+                                        u.active_draft_thread_id = next.active_thread_id;
+                                    });
                                     par.update(cx, |_, cx| cx.notify());
                                 }),
                         ),

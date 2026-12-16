@@ -229,6 +229,17 @@ fn render_preferences_tab(thread: &ConversationThread, cx: &App) -> Div {
             ),
             cx,
         )
+        .when(thread.exclude_personal_context, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().warning_foreground)
+                    .child(
+                        "Isolated Work thread: Personal AI Profile & local memory are excluded.",
+                    ),
+            )
+        })
         .child(
             div()
                 .text_xs()
@@ -420,6 +431,20 @@ fn render_storage_guest_tab(ws: &WorkspaceAgentSnapshot, cx: &App) -> Div {
                             format_bytes(gs.ram_cap_bytes as u64),
                             format_bytes(gs.disk_bytes_written)
                         )),
+                )
+                .when_some(
+                    gs.last_error
+                        .clone()
+                        .or_else(|| ws.storage_load_error.clone()),
+                    |el, err| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(cx.theme().danger_foreground)
+                                .child(format!("Storage error: {err}")),
+                        )
+                    },
                 ),
         )
         .child(

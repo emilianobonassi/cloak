@@ -12,6 +12,7 @@ use chrono::Utc;
 use cloak_core::approval_contract::ApprovalBindingV3;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_preferences::ResolveRequest;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -23,7 +24,9 @@ use self::execution_guest::{
     ExecutionGuestController, ExecutionGuestStatus, GuestLaunchOutcome, ObservedGuestExit,
     build_workspace_approval_binding,
 };
-use self::gate_store::{GateRecordKind, GateSessionRetention, GateStoreStatus, HostGateStore};
+use self::gate_store::{
+    GateRecordEntry, GateRecordKind, GateSessionRetention, GateStoreStatus, HostGateStore,
+};
 use self::protocol::WorkerLaunchContract;
 use crate::domains::types::{LifecycleEvent, ServiceError};
 use crate::service::{DesktopService, ServiceInner, build_policy_snapshot, wire_to_profile};
@@ -34,7 +37,7 @@ const MAX_CUMULATIVE_READ_BYTES: usize = 1024 * 1024;
 const DEFAULT_CLOUD_SPEND_CAP_MICROS: u64 = 500_000;
 
 /// Active conversation mode sharing one composer and thread list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatMode {
     Ask,
     Agent,
@@ -50,7 +53,7 @@ impl ChatMode {
 }
 
 /// First-turn route lock preventing silent cross-provider context leakage.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteLock {
     pub route_id: String,
     pub model_name: String,
@@ -305,7 +308,7 @@ pub struct CloudRequestPreview {
 }
 
 /// Per-turn observed/verified receipt surfaced in Chat -> Details.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnReceipt {
     pub turn_id: String,
     pub timestamp: String,
@@ -319,7 +322,7 @@ pub struct TurnReceipt {
 }
 
 /// Rich message inside a workspace conversation thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceMessage {
     pub id: u64,
     pub role: String,
@@ -344,6 +347,8 @@ pub struct ConversationThread {
     pub selected_route_id: String,
     pub selected_model: String,
     pub locked_route: Option<RouteLock>,
+    pub exclude_personal_context: bool,
+    pub return_destination: Option<String>,
     pub route_change_prompt: Option<String>,
     pub pending_route_switch: Option<(String, String)>,
     pub pending_mode_upgrade_prompt: Option<String>,
@@ -363,6 +368,7 @@ pub struct ConversationThread {
     pub estimated_cost_micros: u64,
     pub gate_store_seq: u64,
     pub gate_store_epoch: u64,
+    pub persistence_error: Option<String>,
     pub updated_at: String,
 }
 
@@ -379,8 +385,206 @@ pub struct WorkspaceAgentSnapshot {
     pub missing_local_model: bool,
     pub missing_model_guidance: MissingModelRecommendation,
     pub active_gate_store: GateStoreStatus,
+    pub storage_load_error: Option<String>,
     pub execution_guest: ExecutionGuestStatus,
     pub worker_contract: WorkerLaunchContract,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedThreadSnapshot {
+    id: String,
+    title: String,
+    mode: ChatMode,
+    pinned: bool,
+    parent_thread_id: Option<String>,
+    selected_route_id: String,
+    selected_model: String,
+    locked_route: Option<RouteLock>,
+    exclude_personal_context: bool,
+    return_destination: Option<String>,
+    messages: Vec<WorkspaceMessage>,
+    compacted_summary: Option<String>,
+    turn_receipts: Vec<TurnReceipt>,
+    estimated_cost_micros: u64,
+    updated_at: String,
+}
+
+impl PersistedThreadSnapshot {
+    fn from_thread(t: &ConversationThread) -> Self {
+        Self {
+            id: t.id.clone(),
+            title: t.title.clone(),
+            mode: t.mode,
+            pinned: t.pinned,
+            parent_thread_id: t.parent_thread_id.clone(),
+            selected_route_id: t.selected_route_id.clone(),
+            selected_model: t.selected_model.clone(),
+            locked_route: t.locked_route.clone(),
+            exclude_personal_context: t.exclude_personal_context,
+            return_destination: t.return_destination.clone(),
+            messages: t.messages.clone(),
+            compacted_summary: t.compacted_summary.clone(),
+            turn_receipts: t.turn_receipts.clone(),
+            estimated_cost_micros: t.estimated_cost_micros,
+            updated_at: t.updated_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedThreadMeta {
+    title: String,
+    mode: ChatMode,
+    pinned: bool,
+    parent_thread_id: Option<String>,
+    selected_route_id: String,
+    selected_model: String,
+    locked_route: Option<RouteLock>,
+    exclude_personal_context: bool,
+    return_destination: Option<String>,
+    updated_at: String,
+}
+
+impl PersistedThreadMeta {
+    fn from_thread(t: &ConversationThread) -> Self {
+        Self {
+            title: t.title.clone(),
+            mode: t.mode,
+            pinned: t.pinned,
+            parent_thread_id: t.parent_thread_id.clone(),
+            selected_route_id: t.selected_route_id.clone(),
+            selected_model: t.selected_model.clone(),
+            locked_route: t.locked_route.clone(),
+            exclude_personal_context: t.exclude_personal_context,
+            return_destination: t.return_destination.clone(),
+            updated_at: t.updated_at.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTurnEvent {
+    title: String,
+    mode: ChatMode,
+    pinned: bool,
+    parent_thread_id: Option<String>,
+    selected_route_id: String,
+    selected_model: String,
+    locked_route: Option<RouteLock>,
+    exclude_personal_context: bool,
+    return_destination: Option<String>,
+    user_message: WorkspaceMessage,
+    assistant_message: WorkspaceMessage,
+    receipt: Option<TurnReceipt>,
+    estimated_cost_micros: u64,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTitleEvent {
+    title: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSummaryEvent {
+    compacted_summary: String,
+    retained_messages: Vec<WorkspaceMessage>,
+    updated_at: String,
+}
+
+fn reconstruct_thread_from_records(
+    session_id: &str,
+    last_seq: u64,
+    epoch: u64,
+    records: &[GateRecordEntry],
+) -> Option<ConversationThread> {
+    if records.is_empty() {
+        return None;
+    }
+    let mut t = new_empty_thread("Saved conversation", ChatMode::Ask, true, None);
+    t.id = session_id.to_owned();
+    t.gate_store_seq = last_seq;
+    t.gate_store_epoch = epoch;
+    let mut hydrated = false;
+
+    for rec in records {
+        match rec.kind {
+            GateRecordKind::Snapshot => {
+                if let Ok(snap) = serde_json::from_str::<PersistedThreadSnapshot>(&rec.payload_json)
+                {
+                    t.title = snap.title;
+                    t.mode = snap.mode;
+                    t.pinned = snap.pinned;
+                    t.parent_thread_id = snap.parent_thread_id;
+                    t.selected_route_id = snap.selected_route_id;
+                    t.selected_model = snap.selected_model;
+                    t.locked_route = snap.locked_route;
+                    t.exclude_personal_context = snap.exclude_personal_context;
+                    t.return_destination = snap.return_destination;
+                    t.messages = snap.messages;
+                    t.compacted_summary = snap.compacted_summary;
+                    t.turn_receipts = snap.turn_receipts;
+                    t.estimated_cost_micros = snap.estimated_cost_micros;
+                    t.updated_at = snap.updated_at;
+                    hydrated = true;
+                }
+            }
+            GateRecordKind::Record => {
+                if let Ok(meta) = serde_json::from_str::<PersistedThreadMeta>(&rec.payload_json) {
+                    t.title = meta.title;
+                    t.mode = meta.mode;
+                    t.pinned = meta.pinned;
+                    t.parent_thread_id = meta.parent_thread_id;
+                    t.selected_route_id = meta.selected_route_id;
+                    t.selected_model = meta.selected_model;
+                    t.locked_route = meta.locked_route;
+                    t.exclude_personal_context = meta.exclude_personal_context;
+                    t.return_destination = meta.return_destination;
+                    t.updated_at = meta.updated_at;
+                    hydrated = true;
+                }
+            }
+            GateRecordKind::Event => {
+                if let Ok(ev) = serde_json::from_str::<PersistedTurnEvent>(&rec.payload_json) {
+                    t.title = ev.title;
+                    t.mode = ev.mode;
+                    t.pinned = ev.pinned;
+                    t.parent_thread_id = ev.parent_thread_id;
+                    t.selected_route_id = ev.selected_route_id;
+                    t.selected_model = ev.selected_model;
+                    t.locked_route = ev.locked_route;
+                    t.exclude_personal_context = ev.exclude_personal_context;
+                    t.return_destination = ev.return_destination;
+                    t.messages.push(ev.user_message);
+                    t.messages.push(ev.assistant_message);
+                    if let Some(rcpt) = ev.receipt {
+                        t.turn_receipts.push(rcpt);
+                    }
+                    t.estimated_cost_micros = ev.estimated_cost_micros;
+                    t.updated_at = ev.updated_at;
+                    hydrated = true;
+                }
+            }
+            GateRecordKind::Title => {
+                if let Ok(ev) = serde_json::from_str::<PersistedTitleEvent>(&rec.payload_json) {
+                    t.title = ev.title;
+                    t.updated_at = ev.updated_at;
+                    hydrated = true;
+                }
+            }
+            GateRecordKind::Summary => {
+                if let Ok(ev) = serde_json::from_str::<PersistedSummaryEvent>(&rec.payload_json) {
+                    t.compacted_summary = Some(ev.compacted_summary);
+                    t.messages = ev.retained_messages;
+                    t.updated_at = ev.updated_at;
+                    hydrated = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    hydrated.then_some(t)
 }
 
 /// Internal state stored inside `ServiceInner`.
@@ -402,18 +606,47 @@ pub(crate) struct WorkspaceAgentState {
 
 impl WorkspaceAgentState {
     pub(crate) fn new(workspace_root: PathBuf) -> Self {
-        let initial = new_empty_thread("New conversation", ChatMode::Ask, true, None);
-        let active_id = initial.id.clone();
         let mut gate_store = HostGateStore::new(&workspace_root);
-        let _ = gate_store.ensure_session(&active_id, GateSessionRetention::SavedEncrypted);
+        let mut threads: Vec<ConversationThread> = gate_store
+            .loaded_sessions()
+            .into_iter()
+            .filter_map(|(sid, seq, epoch, recs)| {
+                reconstruct_thread_from_records(sid, seq, epoch, recs)
+            })
+            .collect();
+        threads.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.gate_store_seq.cmp(&a.gate_store_seq))
+        });
+
+        let mut next_msg_id = 1u64;
+        for t in &threads {
+            for m in &t.messages {
+                if m.id >= next_msg_id {
+                    next_msg_id = m.id.saturating_add(1);
+                }
+            }
+        }
+
+        let active_id = if let Some(first) = threads.first() {
+            first.id.clone()
+        } else {
+            let initial = new_empty_thread("New conversation", ChatMode::Ask, true, None);
+            let id = initial.id.clone();
+            let _ = gate_store.ensure_session(&id, GateSessionRetention::SavedEncrypted);
+            threads.push(initial);
+            id
+        };
+
         Self {
             save_history_enabled: true,
             active_thread_id: active_id,
-            threads: vec![initial],
+            threads,
             deleted_thread_ids: BTreeSet::new(),
             grants: BTreeMap::new(),
             workspace_root,
-            next_msg_id: 1,
+            next_msg_id,
             paranoid_mode: false,
             missing_local_model: false,
             gate_store,
@@ -424,6 +657,108 @@ impl WorkspaceAgentState {
                 true,
             ),
             applied_patch_outcomes: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn record_gate_event(
+        &mut self,
+        thread_id: &str,
+        kind: GateRecordKind,
+        payload_json: String,
+    ) {
+        let Some(saved) = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.saved)
+        else {
+            return;
+        };
+        match self
+            .gate_store
+            .append_host_event(thread_id, saved, kind, payload_json)
+        {
+            Ok((seq, epoch)) => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.gate_store_seq = seq;
+                    t.gate_store_epoch = epoch;
+                    t.persistence_error = None;
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.persistence_error = Some(msg.clone());
+                    t.tool_chronology.push(ToolChronologyItem {
+                        timestamp: short_now(),
+                        kind: "storage_error".into(),
+                        detail: format!("Encrypted save failed: {msg}"),
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn persist_thread_snapshot(&mut self, thread_id: &str) {
+        let Some(snap) = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(PersistedThreadSnapshot::from_thread)
+        else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&snap) {
+            self.record_gate_event(thread_id, GateRecordKind::Snapshot, json);
+        }
+    }
+
+    pub(crate) fn persist_thread_meta(&mut self, thread_id: &str) {
+        let Some(meta) = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(PersistedThreadMeta::from_thread)
+        else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&meta) {
+            self.record_gate_event(thread_id, GateRecordKind::Record, json);
+        }
+    }
+
+    pub(crate) fn persist_completed_turn(
+        &mut self,
+        thread_id: &str,
+        user_msg: WorkspaceMessage,
+        asst_msg: WorkspaceMessage,
+        receipt: Option<TurnReceipt>,
+    ) {
+        let Some(ev) =
+            self.threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map(|t| PersistedTurnEvent {
+                    title: t.title.clone(),
+                    mode: t.mode,
+                    pinned: t.pinned,
+                    parent_thread_id: t.parent_thread_id.clone(),
+                    selected_route_id: t.selected_route_id.clone(),
+                    selected_model: t.selected_model.clone(),
+                    locked_route: t.locked_route.clone(),
+                    exclude_personal_context: t.exclude_personal_context,
+                    return_destination: t.return_destination.clone(),
+                    user_message: user_msg,
+                    assistant_message: asst_msg,
+                    receipt,
+                    estimated_cost_micros: t.estimated_cost_micros,
+                    updated_at: t.updated_at.clone(),
+                })
+        else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&ev) {
+            self.record_gate_event(thread_id, GateRecordKind::Event, json);
         }
     }
 
@@ -458,6 +793,7 @@ impl WorkspaceAgentState {
                 probe_available_disk_bytes(),
             ),
             active_gate_store,
+            storage_load_error: self.gate_store.load_errors().first().cloned(),
             execution_guest: self.execution_guest.status(),
             worker_contract: self.worker_contract.clone(),
         }
@@ -568,6 +904,8 @@ fn new_empty_thread(
         selected_route_id: "local".into(),
         selected_model: "Qwen3 8B (Local)".into(),
         locked_route: None,
+        exclude_personal_context: false,
+        return_destination: None,
         route_change_prompt: None,
         pending_route_switch: None,
         pending_mode_upgrade_prompt: None,
@@ -587,6 +925,7 @@ fn new_empty_thread(
         estimated_cost_micros: 0,
         gate_store_seq: 0,
         gate_store_epoch: 1,
+        persistence_error: None,
         updated_at: short_now(),
     }
 }
@@ -733,8 +1072,21 @@ fn resolve_turn_preferences(
     g: &ServiceInner,
     mode: ChatMode,
     is_cloud: bool,
+    exclude_personal_context: bool,
 ) -> TurnPreferenceAudit {
     let available_count = g.preferences.items.len();
+    if exclude_personal_context {
+        // Isolated Work handoff threads NEVER include personal AI Profile or local memory.
+        return TurnPreferenceAudit {
+            preference_revision: g.preferences.revision_counter,
+            included_items: Vec::new(),
+            excluded_items: vec![
+                "Personal AI Profile & local memory excluded for isolated work thread".into(),
+            ],
+            available_count,
+            truncated: false,
+        };
+    }
     if is_cloud {
         // PRD §10.5: Local-only AI Profile preferences NEVER forward automatically to cloud!
         return TurnPreferenceAudit {
@@ -950,6 +1302,87 @@ impl DesktopService {
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
+    /// Opens a fresh, isolated **Local-only** thread for a Work sphere handoff (POIDH /
+    /// Pearl / Yukon / Bounties) while preserving the previously active thread's draft and
+    /// grants untouched. Explicitly sets `exclude_personal_context: true`, locks the route
+    /// to local-only, and records a `return_destination` deep link back to Work.
+    pub fn workspace_open_isolated_work_thread(
+        &self,
+        work_domain: &str,
+        task_id: &str,
+        draft_text: &str,
+    ) -> WorkspaceAgentSnapshot {
+        let mut g = self.inner.lock().expect("service lock");
+        let saved = g.workspace_agent.save_history_enabled && !g.workspace_agent.paranoid_mode;
+        let trimmed_domain = work_domain.trim();
+        let trimmed_task = task_id.trim();
+        let domain_label = if trimmed_domain.is_empty() {
+            "Work"
+        } else {
+            trimmed_domain
+        };
+        let domain_slug: String = trimmed_domain
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let return_dest = if trimmed_domain.starts_with("cloak://") {
+            trimmed_domain.to_owned()
+        } else if domain_slug.is_empty() || domain_slug == "work" {
+            "cloak://work".into()
+        } else {
+            format!("cloak://work/{domain_slug}")
+        };
+        let title_raw = if trimmed_task.is_empty() {
+            format!("Work · {domain_label}")
+        } else {
+            format!("Work · {domain_label} ({trimmed_task})")
+        };
+        let title: String = title_raw.chars().take(120).collect();
+
+        let mut t = new_empty_thread(&title, ChatMode::Ask, saved, None);
+        t.selected_route_id = "local".into();
+        t.selected_model = "Qwen3 8B (Local)".into();
+        t.locked_route = Some(RouteLock {
+            route_id: "local".into(),
+            model_name: "Qwen3 8B (Local)".into(),
+            privacy_label: "Local only · Isolated Work".into(),
+            is_cloud: false,
+        });
+        t.exclude_personal_context = true;
+        t.return_destination = Some(return_dest.clone());
+        t.draft = draft_text.to_owned();
+        t.tool_chronology.push(ToolChronologyItem {
+            timestamp: short_now(),
+            kind: "work_handoff".into(),
+            detail: format!(
+                "Opened isolated Local-only Work thread for {domain_label}{} (personal context excluded; return -> {return_dest}).",
+                if trimmed_task.is_empty() {
+                    String::new()
+                } else {
+                    format!(" / {trimmed_task}")
+                }
+            ),
+        });
+
+        let id = t.id.clone();
+        let ret = if saved {
+            GateSessionRetention::SavedEncrypted
+        } else {
+            GateSessionRetention::UnsavedRamOnly
+        };
+        let _ = g.workspace_agent.gate_store.ensure_session(&id, ret);
+        let insert_ix = g
+            .workspace_agent
+            .threads
+            .iter()
+            .take_while(|existing| existing.pinned)
+            .count();
+        g.workspace_agent.threads.insert(insert_ix, t);
+        g.workspace_agent.active_thread_id = id;
+        g.workspace_agent.snapshot(g.meta.policy_epoch)
+    }
+
     pub fn workspace_select_thread(&self, thread_id: &str) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         if g.workspace_agent.threads.iter().any(|t| t.id == thread_id) {
@@ -981,6 +1414,15 @@ impl DesktopService {
             t.pinned = !t.pinned;
             t.updated_at = short_now();
         }
+        let should_persist = g
+            .workspace_agent
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| t.saved && (!t.messages.is_empty() || t.gate_store_seq > 0));
+        if should_persist {
+            g.workspace_agent.persist_thread_meta(thread_id);
+        }
         g.workspace_agent
             .threads
             .sort_by_key(|a| std::cmp::Reverse(a.pinned));
@@ -994,6 +1436,7 @@ impl DesktopService {
     ) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let trimmed = new_title.trim();
+        let mut updated_title: Option<PersistedTitleEvent> = None;
         if !trimmed.is_empty()
             && let Some(t) = g
                 .workspace_agent
@@ -1003,15 +1446,16 @@ impl DesktopService {
         {
             t.title = trimmed.chars().take(120).collect();
             t.updated_at = short_now();
-            let saved = t.saved;
-            let tid = t.id.clone();
-            let title_json = serde_json::json!({ "title": t.title }).to_string();
-            let _ = g.workspace_agent.gate_store.append_host_event(
-                &tid,
-                saved,
-                GateRecordKind::Title,
-                title_json,
-            );
+            updated_title = Some(PersistedTitleEvent {
+                title: t.title.clone(),
+                updated_at: t.updated_at.clone(),
+            });
+        }
+        if let Some(ev) = updated_title
+            && let Ok(title_json) = serde_json::to_string(&ev)
+        {
+            g.workspace_agent
+                .record_gate_event(thread_id, GateRecordKind::Title, title_json);
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -1041,6 +1485,8 @@ impl DesktopService {
             forked.selected_route_id = src.selected_route_id;
             forked.selected_model = src.selected_model;
             forked.locked_route = src.locked_route;
+            forked.exclude_personal_context = src.exclude_personal_context;
+            forked.return_destination = src.return_destination;
             // Fresh permissions: NEVER inherit folder grant, staged patch, approvals, or guest.
             forked.project_grant_id = None;
             forked.staged_patch = None;
@@ -1063,6 +1509,7 @@ impl DesktopService {
                     .into(),
             });
             let id = forked.id.clone();
+            let has_messages = !forked.messages.is_empty();
             let ret = if saved {
                 GateSessionRetention::SavedEncrypted
             } else {
@@ -1070,7 +1517,10 @@ impl DesktopService {
             };
             let _ = g.workspace_agent.gate_store.ensure_session(&id, ret);
             g.workspace_agent.threads.insert(0, forked);
-            g.workspace_agent.active_thread_id = id;
+            g.workspace_agent.active_thread_id = id.clone();
+            if saved && has_messages {
+                g.workspace_agent.persist_thread_snapshot(&id);
+            }
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -1078,7 +1528,7 @@ impl DesktopService {
     /// Compacts older turns into a transparent user-visible retention summary (zero hidden reasoning).
     pub fn workspace_compact_active_thread(&self) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
-        let mut summary_to_log: Option<(String, bool, String)> = None;
+        let mut summary_to_log: Option<(String, PersistedSummaryEvent)> = None;
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             if t.messages.len() <= 4 {
                 t.compacted_summary = Some(
@@ -1100,17 +1550,23 @@ impl DesktopService {
                     kind: "compact".into(),
                     detail: summary.clone(),
                 });
-                summary_to_log = Some((t.id.clone(), t.saved, summary));
+                t.updated_at = short_now();
+                summary_to_log = Some((
+                    t.id.clone(),
+                    PersistedSummaryEvent {
+                        compacted_summary: summary,
+                        retained_messages: t.messages.clone(),
+                        updated_at: t.updated_at.clone(),
+                    },
+                ));
             }
             t.updated_at = short_now();
         }
-        if let Some((tid, saved, summary)) = summary_to_log {
-            let _ = g.workspace_agent.gate_store.append_host_event(
-                &tid,
-                saved,
-                GateRecordKind::Summary,
-                serde_json::json!({ "summary": summary }).to_string(),
-            );
+        if let Some((tid, ev)) = summary_to_log
+            && let Ok(json) = serde_json::to_string(&ev)
+        {
+            g.workspace_agent
+                .record_gate_event(&tid, GateRecordKind::Summary, json);
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -1166,19 +1622,7 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         g.workspace_agent.save_history_enabled = enabled;
         let active_id = g.workspace_agent.active_thread_id.clone();
-        if let Some(t) = g.workspace_agent.active_thread_mut() {
-            t.saved = enabled;
-            t.updated_at = short_now();
-        }
-        let ret = if enabled {
-            GateSessionRetention::SavedEncrypted
-        } else {
-            GateSessionRetention::UnsavedRamOnly
-        };
-        let _ = g
-            .workspace_agent
-            .gate_store
-            .set_session_retention(&active_id, ret);
+        Self::apply_thread_saved_locked(&mut g.workspace_agent, &active_id, enabled);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -1189,25 +1633,42 @@ impl DesktopService {
         saved: bool,
     ) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
-        if let Some(t) = g
-            .workspace_agent
-            .threads
-            .iter_mut()
-            .find(|t| t.id == thread_id)
-        {
+        Self::apply_thread_saved_locked(&mut g.workspace_agent, thread_id, saved);
+        g.workspace_agent.snapshot(g.meta.policy_epoch)
+    }
+
+    fn apply_thread_saved_locked(ws: &mut WorkspaceAgentState, thread_id: &str, saved: bool) {
+        let mut has_content = false;
+        if let Some(t) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
             t.saved = saved;
             t.updated_at = short_now();
+            has_content = !t.messages.is_empty() || t.title != "New conversation";
         }
         let ret = if saved {
             GateSessionRetention::SavedEncrypted
         } else {
             GateSessionRetention::UnsavedRamOnly
         };
-        let _ = g
-            .workspace_agent
-            .gate_store
-            .set_session_retention(thread_id, ret);
-        g.workspace_agent.snapshot(g.meta.policy_epoch)
+        match ws.gate_store.set_session_retention(thread_id, ret) {
+            Ok(()) => {
+                if saved && has_content {
+                    ws.persist_thread_snapshot(thread_id);
+                } else if let Some(t) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.persistence_error = None;
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(t) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.persistence_error = Some(msg.clone());
+                    t.tool_chronology.push(ToolChronologyItem {
+                        timestamp: short_now(),
+                        kind: "storage_error".into(),
+                        detail: format!("History retention update failed: {msg}"),
+                    });
+                }
+            }
+        }
     }
 
     /// 1-Click Paranoid Mode toggle (`PRD §4.1`, Ninite Day-1): locks down to `LocalOnly` +
@@ -1241,10 +1702,17 @@ impl DesktopService {
                         .into(),
                 });
             }
-            let _ = g
+            if let Err(err) = g
                 .workspace_agent
                 .gate_store
-                .set_session_retention(&active_id, GateSessionRetention::UnsavedRamOnly);
+                .set_session_retention(&active_id, GateSessionRetention::UnsavedRamOnly)
+            {
+                if let Some(t) = g.workspace_agent.active_thread_mut() {
+                    t.persistence_error = Some(err.to_string());
+                }
+            } else if let Some(t) = g.workspace_agent.active_thread_mut() {
+                t.persistence_error = None;
+            }
             g.workspace_agent.snapshot(g.meta.policy_epoch)
         } else {
             let _ = self.handle_lifecycle_event(LifecycleEvent::OfflineEnforced(false));
@@ -1379,9 +1847,13 @@ impl DesktopService {
         if !def.is_allowed(profile, offline) {
             return g.workspace_agent.snapshot(g.meta.policy_epoch);
         }
+        let mut inherited_exclude_personal = false;
+        let mut inherited_return_dest = None;
         if let Some(prev) = g.workspace_agent.active_thread_mut() {
             prev.route_change_prompt = None;
             prev.pending_route_switch = None;
+            inherited_exclude_personal = prev.exclude_personal_context;
+            inherited_return_dest = prev.return_destination.clone();
         }
         let saved = g.workspace_agent.save_history_enabled && !g.workspace_agent.paranoid_mode;
         let mut fresh = new_empty_thread(
@@ -1392,6 +1864,8 @@ impl DesktopService {
         );
         fresh.selected_route_id = route_id.to_owned();
         fresh.selected_model = model_name.to_owned();
+        fresh.exclude_personal_context = inherited_exclude_personal;
+        fresh.return_destination = inherited_return_dest;
         if let Some(ex) = reviewed_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
             fresh.draft = ex.chars().take(1200).collect();
         }
@@ -1420,11 +1894,6 @@ impl DesktopService {
         let trimmed = filename.trim();
         if !trimmed.is_empty() {
             let active_id = g.workspace_agent.active_thread_id.clone();
-            let saved = g
-                .workspace_agent
-                .active_thread()
-                .map(|t| t.saved)
-                .unwrap_or(false);
             let blob_sig = format!("attachment:{trimmed}:{byte_len}");
             let blob_ref = g
                 .workspace_agent
@@ -1441,9 +1910,8 @@ impl DesktopService {
                 });
                 t.updated_at = short_now();
             }
-            let _ = g.workspace_agent.gate_store.append_host_event(
+            g.workspace_agent.record_gate_event(
                 &active_id,
-                saved,
                 GateRecordKind::Attachment,
                 serde_json::json!({ "filename": trimmed, "blob_ref": blob_ref }).to_string(),
             );
@@ -1790,7 +2258,15 @@ impl DesktopService {
         let profile = wire_to_profile(&g.meta.security_profile);
         let offline = g.meta.offline_session_enforced;
 
-        let (mode, route_id, model_name, has_unsupported_att, grant_opt, active_state) = {
+        let (
+            mode,
+            route_id,
+            model_name,
+            has_unsupported_att,
+            grant_opt,
+            active_state,
+            exclude_personal_context,
+        ) = {
             let t = g
                 .workspace_agent
                 .threads
@@ -1809,6 +2285,7 @@ impl DesktopService {
                 unsupported,
                 grant,
                 t.run_state.clone(),
+                t.exclude_personal_context,
             )
         };
 
@@ -1966,7 +2443,8 @@ impl DesktopService {
             .verify_hardened()
             .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
 
-        let pref_audit = resolve_turn_preferences(&g, mode, route_def.is_cloud);
+        let pref_audit =
+            resolve_turn_preferences(&g, mode, route_def.is_cloud, exclude_personal_context);
         let plain_language_pref = pref_audit.included_items.iter().any(|s| {
             s.to_ascii_lowercase().contains("plain") || s.to_ascii_lowercase().contains("concise")
         });
@@ -1975,14 +2453,6 @@ impl DesktopService {
         g.workspace_agent.next_msg_id += 1;
         let asst_msg_id = g.workspace_agent.next_msg_id;
         g.workspace_agent.next_msg_id += 1;
-
-        let saved_flag = g
-            .workspace_agent
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .map(|t| t.saved)
-            .unwrap_or(false);
 
         let thread = g
             .workspace_agent
@@ -2012,7 +2482,7 @@ impl DesktopService {
         thread.pending_mode_upgrade_prompt = None;
         thread.cloud_inspector = None;
         thread.pending_cloud_prompt = None;
-        thread.messages.push(WorkspaceMessage {
+        let user_msg = WorkspaceMessage {
             id: user_msg_id,
             role: "user".into(),
             content: trimmed.to_owned(),
@@ -2020,7 +2490,8 @@ impl DesktopService {
             citations: Vec::new(),
             streaming: false,
             created_at: short_now(),
-        });
+        };
+        thread.messages.push(user_msg.clone());
 
         let turn_cost = if route_def.is_cloud {
             route_def
@@ -2032,7 +2503,7 @@ impl DesktopService {
             0
         };
         thread.estimated_cost_micros = thread.estimated_cost_micros.saturating_add(turn_cost);
-        thread.turn_receipts.push(TurnReceipt {
+        let turn_receipt = TurnReceipt {
             turn_id: format!("turn-{asst_msg_id}"),
             timestamp: short_now(),
             route_id: route_id.clone(),
@@ -2046,7 +2517,8 @@ impl DesktopService {
             } else {
                 "Verified on this device".into()
             },
-        });
+        };
+        thread.turn_receipts.push(turn_receipt.clone());
 
         // Ask mode: answer cleanly and offer explicit Switch to Agent if user asked for edits.
         if mode == ChatMode::Ask {
@@ -2073,7 +2545,7 @@ impl DesktopService {
                     model_name, route_def.privacy_label
                 )
             };
-            thread.messages.push(WorkspaceMessage {
+            let asst_msg = WorkspaceMessage {
                 id: asst_msg_id,
                 role: "assistant".into(),
                 content: reply,
@@ -2081,29 +2553,22 @@ impl DesktopService {
                 citations: Vec::new(),
                 streaming: false,
                 created_at: short_now(),
-            });
+            };
+            thread.messages.push(asst_msg.clone());
             thread.run_state = AgentRunState::Ready;
             thread.updated_at = short_now();
-            if let Ok((seq, epoch)) = g.workspace_agent.gate_store.append_host_event(
+            g.workspace_agent.persist_completed_turn(
                 thread_id,
-                saved_flag,
-                GateRecordKind::Event,
-                serde_json::json!({ "turn": asst_msg_id, "mode": "ask" }).to_string(),
-            ) && let Some(t) = g
-                .workspace_agent
-                .threads
-                .iter_mut()
-                .find(|t| t.id == thread_id)
-            {
-                t.gate_store_seq = seq;
-                t.gate_store_epoch = epoch;
-            }
+                user_msg,
+                asst_msg,
+                Some(turn_receipt),
+            );
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
         // Agent mode: require active non-revoked project grant and tool-capable route.
         if !route_def.supports_tools {
-            thread.messages.push(WorkspaceMessage {
+            let asst_msg = WorkspaceMessage {
                 id: asst_msg_id,
                 role: "assistant".into(),
                 content: format!(
@@ -2117,14 +2582,21 @@ impl DesktopService {
                 citations: Vec::new(),
                 streaming: false,
                 created_at: short_now(),
-            });
+            };
+            thread.messages.push(asst_msg.clone());
             thread.run_state = AgentRunState::Ready;
             thread.updated_at = short_now();
+            g.workspace_agent.persist_completed_turn(
+                thread_id,
+                user_msg,
+                asst_msg,
+                Some(turn_receipt),
+            );
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
         let Some(grant) = grant_opt else {
-            thread.messages.push(WorkspaceMessage {
+            let asst_msg = WorkspaceMessage {
                 id: asst_msg_id,
                 role: "assistant".into(),
                 content: concat!(
@@ -2136,14 +2608,21 @@ impl DesktopService {
                 citations: Vec::new(),
                 streaming: false,
                 created_at: short_now(),
-            });
+            };
+            thread.messages.push(asst_msg.clone());
             thread.run_state = AgentRunState::Ready;
             thread.updated_at = short_now();
+            g.workspace_agent.persist_completed_turn(
+                thread_id,
+                user_msg,
+                asst_msg,
+                Some(turn_receipt),
+            );
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         };
 
         if grant.revoked {
-            thread.messages.push(WorkspaceMessage {
+            let asst_msg = WorkspaceMessage {
                 id: asst_msg_id,
                 role: "assistant".into(),
                 content: format!(
@@ -2154,8 +2633,16 @@ impl DesktopService {
                 citations: Vec::new(),
                 streaming: false,
                 created_at: short_now(),
-            });
+            };
+            thread.messages.push(asst_msg.clone());
             thread.run_state = AgentRunState::Stopped;
+            thread.updated_at = short_now();
+            g.workspace_agent.persist_completed_turn(
+                thread_id,
+                user_msg,
+                asst_msg,
+                Some(turn_receipt),
+            );
             return Ok(g.workspace_agent.snapshot(policy_epoch));
         }
 
@@ -2179,8 +2666,8 @@ impl DesktopService {
             });
         }
 
-        if edits.is_empty() {
-            thread.messages.push(WorkspaceMessage {
+        let asst_msg = if edits.is_empty() {
+            let msg = WorkspaceMessage {
                 id: asst_msg_id,
                 role: "assistant".into(),
                 content: format!(
@@ -2191,8 +2678,10 @@ impl DesktopService {
                 citations,
                 streaming: false,
                 created_at: short_now(),
-            });
+            };
+            thread.messages.push(msg.clone());
             thread.run_state = AgentRunState::Ready;
+            msg
         } else {
             let candidate_digest = compute_candidate_digest(&edits);
             let headline = edits
@@ -2234,7 +2723,7 @@ impl DesktopService {
                     "**Apply changes**."
                 )
             };
-            thread.messages.push(WorkspaceMessage {
+            let msg = WorkspaceMessage {
                 id: asst_msg_id,
                 role: "assistant".into(),
                 content: lead.into(),
@@ -2242,7 +2731,8 @@ impl DesktopService {
                 citations,
                 streaming: false,
                 created_at: short_now(),
-            });
+            };
+            thread.messages.push(msg.clone());
             thread.staged_patch = Some(patch);
             thread.run_state = AgentRunState::ReviewReady;
             thread.tool_chronology.push(ToolChronologyItem {
@@ -2252,23 +2742,12 @@ impl DesktopService {
                     "Staged reviewed multi-file diff with SHA-256 preconditions and ApprovalBindingV3 (0 bytes written)."
                         .into(),
             });
-        }
+            msg
+        };
         thread.updated_at = short_now();
 
-        if let Ok((seq, epoch)) = g.workspace_agent.gate_store.append_host_event(
-            thread_id,
-            saved_flag,
-            GateRecordKind::Event,
-            serde_json::json!({ "turn": asst_msg_id, "mode": "agent" }).to_string(),
-        ) && let Some(t) = g
-            .workspace_agent
-            .threads
-            .iter_mut()
-            .find(|t| t.id == thread_id)
-        {
-            t.gate_store_seq = seq;
-            t.gate_store_epoch = epoch;
-        }
+        g.workspace_agent
+            .persist_completed_turn(thread_id, user_msg, asst_msg, Some(turn_receipt));
         Ok(g.workspace_agent.snapshot(policy_epoch))
     }
 
