@@ -7,28 +7,95 @@ use super::darkbloom::is_apple_silicon_host;
 use super::pick;
 use super::schema::{
     ActionBlocker, BlockerSeverity, ReadinessActionKind, WORK_TAB_SPECS, WorkCategory, WorkItemRow,
-    WorkProposalDrawer, WorkTabId, platform_honesty_notice,
+    WorkProposalDrawer, WorkTabId, WorkTabSpec, platform_honesty_notice,
 };
 use super::state::{Cx, TaskDetailIntent, WorkWorkbenchView};
 use crate::state::AppSession;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, break_ui_toolbar, btn, choice_btn,
-    compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate, grouped_rows,
-    human_plural, kv_row, middle_truncate, modal_frame, notice_banner, page_header, quiet_value,
-    selectable_vlist_row, sidebar_rail, virtual_list_frame, vlist_flex_frame, wrap_bar,
+    BrandLogo, BreakUiMode, Btn, LucideIcon, NoticeTone, act_btn, adaptive_row, brand_logo,
+    brand_logo_sized, break_ui_toolbar, btn, choice_btn, dev_preview_banner, empty_state_card,
+    end_truncate, grouped_rows, human_plural, kv_row, lucide_icon, middle_truncate, modal_frame,
+    notice_banner, quiet_value, selectable_vlist_row, sidebar_rail, virtual_list_frame,
+    vlist_flex_frame, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, checkbox::Checkbox, h_flex, input::Input, v_flex, v_virtual_list,
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    input::Input,
+    v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::rc::Rc;
 
+fn work_tab_brand_logo(tab: WorkTabId) -> Option<BrandLogo> {
+    match tab {
+        WorkTabId::Overview | WorkTabId::Visa => None,
+        WorkTabId::Darkbloom => Some(BrandLogo::Darkbloom),
+        WorkTabId::Antseed => Some(BrandLogo::Antseed),
+        WorkTabId::Malibu => Some(BrandLogo::Malibu),
+        WorkTabId::Taskmarket => Some(BrandLogo::Taskmarket),
+        WorkTabId::Poidh => Some(BrandLogo::Poidh),
+        WorkTabId::Arkhai => Some(BrandLogo::Arkhai),
+        WorkTabId::Yukon => Some(BrandLogo::Yukon),
+        WorkTabId::Bio => Some(BrandLogo::Bio),
+        WorkTabId::Pearl => Some(BrandLogo::Pearl),
+        WorkTabId::Imd => Some(BrandLogo::Imd),
+    }
+}
+
+fn work_tab_mark(tab: WorkTabId, size_px: f32, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    match work_tab_brand_logo(tab) {
+        Some(logo) => brand_logo(logo, size_px, is_dark),
+        None => {
+            let icon = match tab {
+                WorkTabId::Visa => LucideIcon::Terminal,
+                _ => LucideIcon::LayoutGrid,
+            };
+            lucide_icon(icon, size_px)
+                .text_color(cx.theme().foreground)
+                .into_any_element()
+        }
+    }
+}
+
+fn work_tab_ax_label(label: &str, is_live: bool) -> String {
+    if is_live {
+        format!("{label} (Running)")
+    } else {
+        label.to_owned()
+    }
+}
+
+fn work_live_dot(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    let hex = NoticeTone::LiveGreen.border_hex(cx.theme().is_dark());
+    div()
+        .id(id)
+        .w(px(7.))
+        .h(px(7.))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(rgb(hex))
+}
+
+fn work_nav_active_variant(cx: &App) -> ButtonCustomVariant {
+    let accent = cx.theme().primary;
+    ButtonCustomVariant::new(cx)
+        .color(accent)
+        .foreground(cx.theme().foreground)
+        .hover(accent.opacity(0.22))
+        .active(accent.opacity(0.26))
+}
+
 impl Render for WorkWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         self.sync_session_posture(&sess);
+        self.refresh_live_daemon_dots(&sess, false, false, cx);
         self.ensure_mounted(window, cx);
         self.sync_deep_link(cx);
         let spec = self.active_tab.spec();
@@ -104,8 +171,10 @@ impl Render for WorkWorkbenchView {
             .when(compact, |el| el.p_2().gap_1p5())
             .when(!compact, |el| el.p_4().gap_3())
             .overflow_y_scroll()
-            .when(compact, |col| col.child(self.render_compact_tab_bar(cx)))
-            .child(page_header(spec.label, sub, Some(hdr_acts), cx))
+            .when(compact, |col| {
+                col.child(self.render_compact_tab_bar(&sess, cx))
+            })
+            .child(self.render_work_header(spec, sub, hdr_acts, &sess, cx))
             .when(self.break_ui_mode != BreakUiMode::Normal, |el| {
                 let bn = if short {
                     let t = format!("BreakUI Preview ({})", self.break_ui_mode.label());
@@ -138,7 +207,7 @@ impl Render for WorkWorkbenchView {
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .when(!compact, |row| row.child(self.render_tab_rail(cx)))
+            .when(!compact, |row| row.child(self.render_tab_rail(&sess, cx)))
             .child(main_pane)
     }
 }
@@ -213,24 +282,118 @@ impl WorkWorkbenchView {
             .into_any_element()
     }
 
-    fn render_compact_tab_bar(&self, cx: &mut Cx) -> impl IntoElement {
-        let items: Vec<(WorkTabId, &'static str)> =
-            WORK_TAB_SPECS.iter().map(|s| (s.id, s.label)).collect();
-        let w = cx.weak_entity();
-        let on = move |tab, win: &mut Window, cx: &mut App| {
-            let _ = w.update(cx, |this, cx| this.select_tab(tab, win, cx));
-        };
-        compact_scroll_tabs(
-            "work-compact-tabs",
-            "work-ctab",
-            &items,
-            self.active_tab,
-            on,
-        )
+    fn render_work_header(
+        &self,
+        spec: &WorkTabSpec,
+        subtitle: Option<SharedString>,
+        right_slot: AnyElement,
+        sess: &AppSession,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let is_dark = cx.theme().is_dark();
+        let is_live = self.is_work_tab_live_running(spec.id, sess);
+        let title_row = match spec.id {
+            WorkTabId::Darkbloom => h_flex()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(brand_logo(BrandLogo::Darkbloom, 22.0, is_dark))
+                .child(brand_logo_sized(
+                    BrandLogo::DarkbloomWordmark,
+                    136.0,
+                    20.0,
+                    is_dark,
+                )),
+            WorkTabId::Bio => h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(brand_logo(BrandLogo::Bio, 20.0, is_dark))
+                .child(brand_logo(BrandLogo::Molecule, 18.0, is_dark))
+                .child(div().text_lg().font_semibold().child(spec.label)),
+            _ => h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(work_tab_mark(spec.id, 20.0, cx))
+                .child(div().text_lg().font_semibold().child(spec.label)),
+        }
+        .when(is_live, |row| {
+            row.child(work_live_dot(format!("work-header-live-{}", spec.slug), cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(rgb(NoticeTone::LiveGreen.border_hex(is_dark)))
+                        .child("Running"),
+                )
+        });
+        let left = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_0p5()
+            .child(title_row)
+            .when_some(subtitle, |el, s| el.child(quiet_value(s, cx)));
+        h_flex()
+            .id("work-active-header")
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .items_start()
+            .justify_between()
+            .flex_wrap()
+            .child(left)
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .child(right_slot),
+            )
     }
 
-    fn render_tab_rail(&self, cx: &mut Cx) -> impl IntoElement {
+    fn render_compact_tab_bar(&self, sess: &AppSession, cx: &mut Cx) -> impl IntoElement {
+        let tabs = WORK_TAB_SPECS.iter().enumerate().map(|(ix, spec)| {
+            let tab = spec.id;
+            let selected = self.active_tab == tab;
+            let is_live = self.is_work_tab_live_running(tab, sess);
+            let b = Button::new(format!("work-ctab-{ix}"))
+                .xsmall()
+                .accessibility_label(work_tab_ax_label(spec.label, is_live))
+                .on_click(cx.listener(move |this, _, w, cx| this.select_tab(tab, w, cx)))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(work_tab_mark(tab, 15.0, cx))
+                        .child(div().text_xs().font_medium().child(spec.label))
+                        .when(is_live, |row| {
+                            row.child(work_live_dot(format!("work-clive-dot-{}", spec.slug), cx))
+                        }),
+                );
+            let styled = if selected {
+                b.custom(work_nav_active_variant(cx))
+            } else {
+                b.ghost()
+            };
+            div().flex_shrink_0().child(styled)
+        });
+        h_flex()
+            .id("work-compact-tabs")
+            .w_full()
+            .min_w_0()
+            .h(px(34.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .overflow_x_scroll()
+            .children(tabs)
+    }
+
+    fn render_tab_rail(&self, sess: &AppSession, cx: &mut Cx) -> impl IntoElement {
         let fg = cx.theme().muted_foreground;
+        let pend_hex = NoticeTone::SecurityOrange.border_hex(cx.theme().is_dark());
         let cats = WorkCategory::ALL.iter().copied().map(|cat| {
             let head = div()
                 .px_2()
@@ -244,10 +407,75 @@ impl WorkWorkbenchView {
                 .filter(|s| s.category == cat)
                 .map(|spec| {
                     let (tab, p) = (spec.id, self.pending_reconcile_count(spec.id));
-                    let lbl = pick(p > 0, format!("{} ({p})", spec.label), spec.label.into());
+                    let selected = self.active_tab == tab;
+                    let is_live = self.is_work_tab_live_running(tab, sess);
                     let id = format!("work-tab-{}", spec.slug);
+                    let ax_lbl = work_tab_ax_label(spec.label, is_live);
                     let cb = cx.listener(move |this, _, w, cx| this.select_tab(tab, w, cx));
-                    choice_btn(id, lbl, self.active_tab == tab, cb).w_full()
+                    let b = Button::new(id)
+                        .xsmall()
+                        .w_full()
+                        .justify_start()
+                        .accessibility_label(ax_lbl)
+                        .on_click(cb)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(work_tab_mark(tab, 16.0, cx))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .font_medium()
+                                                .truncate()
+                                                .child(spec.label),
+                                        ),
+                                )
+                                .when(is_live || p > 0, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_1()
+                                            .when(is_live, |r| {
+                                                r.child(work_live_dot(
+                                                    format!("work-live-dot-{}", spec.slug),
+                                                    cx,
+                                                ))
+                                            })
+                                            .when(p > 0, |r| {
+                                                let txt = if p > 99 {
+                                                    "99+".into()
+                                                } else {
+                                                    format!("{p}")
+                                                };
+                                                r.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(rgb(pend_hex))
+                                                        .child(txt),
+                                                )
+                                            }),
+                                    )
+                                }),
+                        );
+                    if selected {
+                        b.custom(work_nav_active_variant(cx))
+                    } else {
+                        b.ghost()
+                    }
                 });
             v_flex()
                 .w_full()
@@ -256,7 +484,7 @@ impl WorkWorkbenchView {
                 .child(head)
                 .children(tabs)
         });
-        sidebar_rail("work-tab-rail", 184.0, cx)
+        sidebar_rail("work-tab-rail", 188.0, cx)
             .p_2p5()
             .children(cats)
     }
