@@ -107,14 +107,16 @@ pub struct DispatchFaultInjector {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresenceEvidence {
-    pub owner_principal_id: Uuid,
-    pub device_id: String,
-    pub auth_generation: u64,
-    pub verified: bool,
-    pub reason: Option<String>,
+    pub(crate) owner_principal_id: Uuid,
+    pub(crate) device_id: String,
+    pub(crate) auth_generation: u64,
+    pub(crate) verified: bool,
+    pub(crate) reason: Option<String>,
+    pub(crate) simulated: bool,
 }
 
 impl PresenceEvidence {
+    #[cfg(any(test, feature = "fixture-pilot"))]
     pub fn simulated_verified(auth_generation: u64) -> Self {
         Self {
             owner_principal_id: Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
@@ -122,7 +124,69 @@ impl PresenceEvidence {
             auth_generation,
             verified: true,
             reason: None,
+            simulated: true,
         }
+    }
+
+    /// Unverified marker (used for zero-effect Decline actions or explicit denials).
+    /// External crates cannot construct or mutate a verified `PresenceEvidence`.
+    pub fn unverified(auth_generation: u64, reason: impl Into<String>) -> Self {
+        Self {
+            owner_principal_id: Uuid::nil(),
+            device_id: String::new(),
+            auth_generation,
+            verified: false,
+            reason: Some(reason.into()),
+            simulated: false,
+        }
+    }
+
+    pub(crate) fn from_platform_payload(
+        owner_principal_id: Uuid,
+        payload: cloak_platform::PresenceEvidencePayload,
+    ) -> Self {
+        Self {
+            owner_principal_id,
+            device_id: payload.device_id,
+            auth_generation: payload.auth_generation,
+            verified: payload.verified
+                && payload.mechanism != cloak_platform::PresenceMechanism::Unavailable,
+            reason: payload.reason,
+            simulated: false,
+        }
+    }
+
+    pub fn owner_principal_id(&self) -> Uuid {
+        self.owner_principal_id
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
+    pub fn is_verified(&self) -> bool {
+        self.verified
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub(crate) fn is_authorized_for(&self, live_generation: u64, fixture_mode: bool) -> bool {
+        if !self.verified || self.auth_generation != live_generation {
+            return false;
+        }
+        if self.device_id.trim().is_empty() || self.owner_principal_id.is_nil() {
+            return false;
+        }
+        if self.simulated && !fixture_mode {
+            return false;
+        }
+        true
     }
 }
 
@@ -149,6 +213,7 @@ pub enum LifecycleEvent {
         succeeded: bool,
     },
     UnlockWithFreshPresence,
+    UnlockWithVerifiedPresence(PresenceEvidence),
     RpcCallerDisconnected {
         proposal_id: String,
     },

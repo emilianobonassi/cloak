@@ -307,26 +307,207 @@ fn dpapi_unprotect(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformErr
 #[derive(Debug, Default, Clone)]
 pub struct WindowsHelloAuth;
 
+/// Classifies stdout/stderr/exit status from the bounded Windows Hello WinRT
+/// `UserConsentVerifier` helper into honest `OwnerPresenceResult` or `PlatformError`.
+pub fn classify_windows_hello_output(
+    code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    auth_generation: u64,
+) -> Result<OwnerPresenceResult, PlatformError> {
+    let mut marker: Option<&str> = None;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with("RESULT:") || line.starts_with("UNAVAILABLE:") {
+            marker = Some(line);
+        }
+    }
+    if let Some(tag) = marker {
+        if let Some(res) = tag.strip_prefix("RESULT:") {
+            return match res.trim().to_ascii_lowercase().as_str() {
+                "verified" if code == Some(0) => Ok(OwnerPresenceResult {
+                    auth_generation,
+                    verified: true,
+                    mechanism: "windows_hello".into(),
+                }),
+                "canceled" | "cancelled" => Err(PlatformError::AuthDenied(
+                    "Windows Hello verification was cancelled.".into(),
+                )),
+                "retriesexhausted" => Err(PlatformError::AuthDenied(
+                    "Windows Hello verification failed after too many attempts.".into(),
+                )),
+                "devicenotpresent" => Err(PlatformError::Unavailable(
+                    "Windows Hello hardware is not present on this PC.".into(),
+                )),
+                "notconfiguredforuser" => Err(PlatformError::Unavailable(
+                    "Windows Hello is not configured for this Windows account.".into(),
+                )),
+                "disabledbypolicy" => Err(PlatformError::Unavailable(
+                    "Windows Hello is disabled by system policy.".into(),
+                )),
+                "devicebusy" => Err(PlatformError::Unavailable(
+                    "Windows Hello device is busy; try again.".into(),
+                )),
+                other => Err(PlatformError::AuthDenied(format!(
+                    "Windows Hello verification did not succeed ({other})."
+                ))),
+            };
+        }
+        if let Some(avail) = tag.strip_prefix("UNAVAILABLE:") {
+            return match avail.trim().to_ascii_lowercase().as_str() {
+                "devicenotpresent" => Err(PlatformError::Unavailable(
+                    "Windows Hello hardware is not present on this PC.".into(),
+                )),
+                "notconfiguredforuser" => Err(PlatformError::Unavailable(
+                    "Windows Hello is not configured for this Windows account.".into(),
+                )),
+                "disabledbypolicy" => Err(PlatformError::Unavailable(
+                    "Windows Hello is disabled by system policy.".into(),
+                )),
+                "devicebusy" => Err(PlatformError::Unavailable(
+                    "Windows Hello device is busy; try again.".into(),
+                )),
+                other => Err(PlatformError::Unavailable(format!(
+                    "Windows Hello is unavailable ({other})."
+                ))),
+            };
+        }
+    }
+    let err_hint = stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("no verification response returned");
+    Err(PlatformError::Unavailable(format!(
+        "Windows Hello verification unavailable (status {code:?}): {err_hint}"
+    )))
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_hello_verifier(
+    reason: &str,
+    auth_generation: u64,
+) -> Result<OwnerPresenceResult, PlatformError> {
+    use std::io::Read as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+    const SCRIPT: &str = concat!(
+        "$ErrorActionPreference = 'Stop';",
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime;",
+        "$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {",
+        " $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and",
+        " $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0];",
+        "function Await($op, $t) {",
+        " $m = $asTask.MakeGenericMethod($t);",
+        " $task = $m.Invoke($null, @($op));",
+        " $task.Wait(-1) | Out-Null; $task.Result };",
+        "$null = [Windows.Security.Credentials.UI.UserConsentVerifier,",
+        "Windows.Security.Credentials.UI,ContentType=WindowsRuntime];",
+        "$avail = Await ([Windows.Security.Credentials.UI.UserConsentVerifier]::",
+        "CheckAvailabilityAsync())",
+        " ([Windows.Security.Credentials.UI.UserConsentVerifierAvailability]);",
+        "if ($avail -ne [Windows.Security.Credentials.UI.",
+        "UserConsentVerifierAvailability]::Available) {",
+        " Write-Output ('UNAVAILABLE:' + $avail); exit 0 };",
+        "$res = Await ([Windows.Security.Credentials.UI.UserConsentVerifier]::",
+        "RequestVerificationAsync($env:CLOAK_HELLO_REASON))",
+        " ([Windows.Security.Credentials.UI.UserConsentVerificationResult]);",
+        "Write-Output ('RESULT:' + $res);"
+    );
+
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let ps_exe = sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    if !ps_exe.is_file() {
+        return Err(PlatformError::Unavailable(
+            "Windows PowerShell WinRT host is unavailable for Windows Hello.".into(),
+        ));
+    }
+
+    let mut child = Command::new(&ps_exe)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            SCRIPT,
+        ])
+        .env("CLOAK_HELLO_REASON", reason)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| {
+            PlatformError::Unavailable(format!("failed to start Windows Hello prompt: {e}"))
+        })?;
+
+    let deadline = Instant::now() + PROMPT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PlatformError::AuthDenied(
+                        "Windows Hello verification timed out.".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PlatformError::Unavailable(format!(
+                    "failed waiting for Windows Hello prompt: {e}"
+                )));
+            }
+        }
+    };
+
+    let mut stdout_buf = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout_buf);
+    }
+    let mut stderr_buf = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr_buf);
+    }
+    classify_windows_hello_output(status.code(), &stdout_buf, &stderr_buf, auth_generation)
+}
+
 impl OwnerPresenceAuth for WindowsHelloAuth {
     fn verify_presence(
         &self,
         reason: &str,
         auth_generation: u64,
     ) -> Result<OwnerPresenceResult, PlatformError> {
-        if reason.trim().is_empty() {
+        let cleaned: String = reason
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
             return Err(PlatformError::InvalidInput(
                 "Windows Hello requires a reason".into(),
             ));
         }
+        let prompt: String = trimmed.chars().take(256).collect();
         #[cfg(target_os = "windows")]
         {
-            Err(PlatformError::Unavailable(format!(
-                "Windows Hello UserConsentVerifier (gen {auth_generation}) requires active HWND"
-            )))
+            run_windows_hello_verifier(&prompt, auth_generation)
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = auth_generation;
+            let _ = (prompt, auth_generation);
             Err(PlatformError::Unsupported("non-Windows host"))
         }
     }

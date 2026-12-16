@@ -15,6 +15,8 @@ use std::sync::Mutex;
 pub const LINUX_POLKIT_ACTION_AUTHORIZE_TX: &str = "sh.regents.cloak.authorize-tx";
 pub const LINUX_POLKIT_ACTION_REVEAL_KEY: &str = "sh.regents.cloak.reveal-key";
 pub const LINUX_POLKIT_ACTION_SECRETS_BROKER: &str = "sh.regents.cloak.secrets-broker";
+pub const LINUX_POLKIT_ACTION_UNLOCK_WALLET: &str = "sh.regents.cloak.unlock-wallet";
+pub const LINUX_POLKIT_ACTION_EXPORT_VAULT: &str = "sh.regents.cloak.export-vault";
 pub const LINUX_POLKIT_ACTION_ID: &str = LINUX_POLKIT_ACTION_AUTHORIZE_TX;
 pub const LINUX_POLKIT_POLICY_PATH: &str = "/usr/share/polkit-1/actions/sh.regents.cloak.policy";
 pub const LINUX_KSNI_INTERFACE: &str = "org.kde.StatusNotifierItem";
@@ -131,7 +133,154 @@ pub struct LinuxPolkitPamAuth;
 impl LinuxPolkitPamAuth {
     pub fn is_polkit_policy_installed(&self) -> bool {
         Path::new(LINUX_POLKIT_POLICY_PATH).is_file()
+            || Path::new("/usr/local/share/polkit-1/actions/sh.regents.cloak.policy").is_file()
     }
+}
+
+/// Maps an owner-presence prompt reason to the matching Cloak Polkit action ID.
+pub fn polkit_action_for_reason(reason: &str) -> &'static str {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("private key") || lower.contains("recovery phrase") {
+        LINUX_POLKIT_ACTION_REVEAL_KEY
+    } else if lower.contains("export") || lower.contains("backup") {
+        LINUX_POLKIT_ACTION_EXPORT_VAULT
+    } else if lower.contains("unlock") {
+        LINUX_POLKIT_ACTION_UNLOCK_WALLET
+    } else if lower.contains("secret") || lower.contains("ssh key") || lower.contains("log into") {
+        LINUX_POLKIT_ACTION_SECRETS_BROKER
+    } else {
+        LINUX_POLKIT_ACTION_AUTHORIZE_TX
+    }
+}
+
+/// Extracts process start time (field 22) from `/proc/self/stat` for race-free Polkit `--process`.
+pub fn parse_proc_stat_start_time(stat_line: &str) -> Option<&str> {
+    stat_line.rsplit_once(')')?.1.split_whitespace().nth(19)
+}
+
+fn is_unregistered_polkit_action(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not registered") || lower.contains("unknown action")
+}
+
+/// Classifies `pkcheck` exit status and stderr into honest `OwnerPresenceResult` or `PlatformError`.
+pub fn classify_polkit_result(
+    code: Option<i32>,
+    stderr: &str,
+    action_id: &str,
+    auth_generation: u64,
+) -> Result<OwnerPresenceResult, PlatformError> {
+    if code == Some(0) {
+        return Ok(OwnerPresenceResult {
+            auth_generation,
+            verified: true,
+            mechanism: "polkit_pam".into(),
+        });
+    }
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("dismissed") || lower.contains("canceled") || lower.contains("cancelled") {
+        return Err(PlatformError::AuthDenied(
+            "Linux Polkit owner authentication was cancelled.".into(),
+        ));
+    }
+    if is_unregistered_polkit_action(stderr) {
+        return Err(PlatformError::Unavailable(format!(
+            "Cloak Polkit policy ({action_id}) is not installed at {LINUX_POLKIT_POLICY_PATH}."
+        )));
+    }
+    if lower.contains("no authentication agent") {
+        return Err(PlatformError::Unavailable(
+            "No Polkit authentication agent is running on this Linux desktop.".into(),
+        ));
+    }
+    if lower.contains("not authorized") {
+        return Err(PlatformError::AuthDenied(
+            "Linux Polkit denied owner authentication.".into(),
+        ));
+    }
+    Err(PlatformError::Unavailable(format!(
+        "Linux Polkit owner authentication failed (status {code:?})."
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_pkcheck_binary() -> Option<std::path::PathBuf> {
+    for candidate in ["/usr/bin/pkcheck", "/bin/pkcheck", "/usr/local/bin/pkcheck"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("pkcheck"))
+            .find(|p| p.is_file())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run_pkcheck_bounded(
+    pkcheck: &Path,
+    action_id: &str,
+    subject: &str,
+) -> Result<(Option<i32>, String), PlatformError> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    let mut child = Command::new(pkcheck)
+        .args([
+            "--action-id",
+            action_id,
+            "--process",
+            subject,
+            "--allow-user-interaction",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                PlatformError::Unavailable(
+                    "Linux Polkit (pkcheck) is not installed on this system.".into(),
+                )
+            } else {
+                PlatformError::Unavailable(format!("failed to start Polkit prompt: {e}"))
+            }
+        })?;
+
+    let deadline = Instant::now() + PROMPT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PlatformError::AuthDenied(
+                        "Linux Polkit owner authentication timed out.".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PlatformError::Unavailable(format!(
+                    "failed waiting for Polkit prompt: {e}"
+                )));
+            }
+        }
+    };
+
+    let mut stderr_buf = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr_buf);
+    }
+    Ok((status.code(), stderr_buf))
 }
 
 impl OwnerPresenceAuth for LinuxPolkitPamAuth {
@@ -147,14 +296,38 @@ impl OwnerPresenceAuth for LinuxPolkitPamAuth {
         }
         #[cfg(target_os = "linux")]
         {
+            let Some(pkcheck) = resolve_pkcheck_binary() else {
+                return Err(PlatformError::Unavailable(
+                    "Linux Polkit (pkcheck) is not installed on this system.".into(),
+                ));
+            };
             if !self.is_polkit_policy_installed() {
                 return Err(PlatformError::Unavailable(format!(
                     "Missing Polkit policy at {LINUX_POLKIT_POLICY_PATH} (gen {auth_generation})"
                 )));
             }
-            Err(PlatformError::Unavailable(format!(
-                "Polkit interactive D-Bus session required for {LINUX_POLKIT_ACTION_ID}"
-            )))
+            let pid = std::process::id();
+            let subject = std::fs::read_to_string("/proc/self/stat")
+                .ok()
+                .and_then(|line| {
+                    parse_proc_stat_start_time(&line).map(|start| format!("{pid},{start}"))
+                })
+                .unwrap_or_else(|| pid.to_string());
+            let action_id = polkit_action_for_reason(reason);
+            let (code, stderr) = run_pkcheck_bounded(&pkcheck, action_id, &subject)?;
+            if action_id != LINUX_POLKIT_ACTION_AUTHORIZE_TX
+                && is_unregistered_polkit_action(&stderr)
+            {
+                let (fb_code, fb_err) =
+                    run_pkcheck_bounded(&pkcheck, LINUX_POLKIT_ACTION_AUTHORIZE_TX, &subject)?;
+                let reported_action = if is_unregistered_polkit_action(&fb_err) {
+                    action_id
+                } else {
+                    LINUX_POLKIT_ACTION_AUTHORIZE_TX
+                };
+                return classify_polkit_result(fb_code, &fb_err, reported_action, auth_generation);
+            }
+            classify_polkit_result(code, &stderr, action_id, auth_generation)
         }
         #[cfg(not(target_os = "linux"))]
         {

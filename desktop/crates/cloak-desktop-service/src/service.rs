@@ -7,11 +7,13 @@ use chrono::Utc;
 use cloak_core::agent_home::{CapabilityScope, PolicyDimensions, PolicySnapshot};
 use cloak_core::memory_governor::MemoryGovernor;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_platform::PlatformCapabilities;
+use cloak_platform::{OwnerPresenceAuth, PlatformCapabilities};
 use cloak_preferences::{PendingSharePlan, PreferencesDocument};
+use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 #[cfg(any(test, feature = "fixture-pilot"))]
 use wallet_clear_sign_core::types::UNCERTAIN_DISPATCH_MESSAGE;
 use wallet_clear_sign_core::{project_for_inbox, sha256_prefixed_jcs};
@@ -67,6 +69,63 @@ pub struct DesktopService {
     pub(crate) dispatch_invalidation_gate: Arc<Mutex<()>>,
     runtime_bridge: RuntimeBridge,
     platform_caps: PlatformCapabilities,
+    pub(crate) owner_presence_auth: Arc<dyn OwnerPresenceAuth>,
+    pub(crate) owner_principal_id: Uuid,
+    pub(crate) device_id: String,
+}
+
+fn default_platform_owner_presence_auth() -> Arc<dyn OwnerPresenceAuth> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(cloak_platform::macos::MacOsTouchIdAuth::default())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(cloak_platform::windows::WindowsHelloAuth)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(cloak_platform::linux::LinuxPolkitPamAuth)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        struct UnsupportedOwnerPresenceAuth;
+        impl OwnerPresenceAuth for UnsupportedOwnerPresenceAuth {
+            fn verify_presence(
+                &self,
+                _reason: &str,
+                _auth_generation: u64,
+            ) -> Result<cloak_platform::OwnerPresenceResult, cloak_platform::PlatformError>
+            {
+                Err(cloak_platform::PlatformError::Unsupported(
+                    std::env::consts::OS,
+                ))
+            }
+        }
+        Arc::new(UnsupportedOwnerPresenceAuth)
+    }
+}
+
+fn derive_owner_identity(dir: &Path) -> (Uuid, String) {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cloak-desktop-owner:v1:");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b":");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b":");
+    hasher.update(dir.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let principal = Uuid::from_bytes(bytes);
+    let device_id = format!(
+        "cloak-desktop-{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    (principal, device_id)
 }
 
 impl DesktopService {
@@ -123,11 +182,15 @@ impl DesktopService {
                 false,
             ),
         };
+        let (owner_principal_id, device_id) = derive_owner_identity(dir);
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
             dispatch_invalidation_gate: Arc::new(Mutex::new(())),
             runtime_bridge,
             platform_caps: PlatformCapabilities::current(),
+            owner_presence_auth: default_platform_owner_presence_auth(),
+            owner_principal_id,
+            device_id,
         };
         if let Some(host_dir) = readonly_host_dir {
             let _ = svc.attach_readonly_host_dir(host_dir)?;
@@ -217,11 +280,15 @@ impl DesktopService {
             pending_oauth_callbacks: BTreeMap::new(),
             workspace_agent: WorkspaceAgentState::new(dir.to_path_buf(), None, true),
         };
+        let (owner_principal_id, device_id) = derive_owner_identity(dir);
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
             dispatch_invalidation_gate: Arc::new(Mutex::new(())),
             runtime_bridge,
             platform_caps: PlatformCapabilities::current(),
+            owner_presence_auth: default_platform_owner_presence_auth(),
+            owner_principal_id,
+            device_id,
         };
         if is_fresh {
             svc.seed_pilot_fixtures()?;

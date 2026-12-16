@@ -15,7 +15,7 @@ use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{PrivacyBadgeTone, privacy_pill};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState},
@@ -59,6 +59,8 @@ pub struct WorkspaceWindow {
     frame_count: u64,
     pending_resync_retry: bool,
     resync_retry_task: Option<Task<()>>,
+    pub(crate) presence_request_gen: u64,
+    pub(crate) pending_presence_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
 }
@@ -171,6 +173,7 @@ impl WorkspaceWindow {
                     let _ = weak.update(cx, |this, _| {
                         this._stream_task = None;
                         this.resync_retry_task = None;
+                        this.cancel_pending_presence_task();
                     });
                 });
             }
@@ -239,6 +242,8 @@ impl WorkspaceWindow {
             frame_count: 0,
             pending_resync_retry: false,
             resync_retry_task: None,
+            presence_request_gen: 0,
+            pending_presence_task: None,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
         }
@@ -369,6 +374,64 @@ impl WorkspaceWindow {
         self.refresh_host_readonly_store(cx);
     }
 
+    pub(crate) fn cancel_pending_presence_task(&mut self) {
+        self.presence_request_gen = self.presence_request_gen.saturating_add(1);
+        self.pending_presence_task = None;
+    }
+
+    pub(crate) fn request_verified_unlock(&mut self, cx: &mut Context<Self>) {
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        if self.service.is_fixture_mode() {
+            let _ = self
+                .service
+                .handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
+            self.refresh_all_stores(cx);
+            cx.notify();
+            return;
+        }
+        if self.session.read(cx).os_auth_in_progress {
+            return;
+        }
+        let expected_gen = self.session.read(cx).service_generation;
+        self.presence_request_gen = self.presence_request_gen.saturating_add(1);
+        let my_gen = self.presence_request_gen;
+        self.session.update(cx, |s, cx| {
+            s.os_auth_in_progress = true;
+            s.last_notice = Some("Confirm your identity to unlock Regents Cloak…".into());
+            cx.notify();
+        });
+        cx.notify();
+        let rx = self.service.request_owner_presence_async(
+            "Confirm it is you to unlock Regents Cloak.",
+            expected_gen,
+        );
+        self.pending_presence_task = Some(cx.spawn(async move |weak_self, cx| {
+            let auth_res = rx.recv().await;
+            let _ = weak_self.update(cx, |this, cx| {
+                if this.presence_request_gen != my_gen {
+                    return;
+                }
+                this.pending_presence_task = None;
+                let msg = match auth_res {
+                    Ok(Ok(presence)) => match this.service.handle_lifecycle_event(
+                        LifecycleEvent::UnlockWithVerifiedPresence(presence),
+                    ) {
+                        Ok(ack) => ack.message,
+                        Err(err) => err.to_string(),
+                    },
+                    Ok(Err(err)) => err.to_string(),
+                    Err(_) => "Owner authentication did not complete.".into(),
+                };
+                this.session.update(cx, |s, cx| {
+                    s.last_notice = Some(msg);
+                    cx.notify();
+                });
+                this.refresh_all_stores(cx);
+                cx.notify();
+            });
+        }));
+    }
+
     fn apply_service_event(
         &mut self,
         event: cloak_desktop_service::ServiceEvent,
@@ -377,6 +440,13 @@ impl WorkspaceWindow {
         let live_gen = event.service_generation;
         match event.kind {
             ServiceEventKind::SnapshotResync { snapshot } => {
+                let prev_gen = self.session.read(cx).service_generation;
+                if snapshot.locked
+                    && !snapshot.os_auth_in_progress
+                    && snapshot.service_generation != prev_gen
+                {
+                    self.cancel_pending_presence_task();
+                }
                 self.session.update(cx, |s, cx| {
                     s.apply_snapshot(&snapshot);
                     cx.notify();
@@ -409,6 +479,13 @@ impl WorkspaceWindow {
                     s.last_announcement = announcement;
                     cx.notify();
                 });
+                if self
+                    .active_review
+                    .as_ref()
+                    .is_some_and(|r| r.proposal_id == proposal_id)
+                {
+                    self.cancel_pending_presence_task();
+                }
                 if let Some(review) = self.active_review.as_mut()
                     && review.proposal_id == proposal_id
                     && let Ok(proj) = self.service.open_owner_review(&proposal_id)
@@ -444,6 +521,10 @@ impl WorkspaceWindow {
                 reason,
                 os_auth_in_progress,
             } => {
+                let prev_gen = self.session.read(cx).service_generation;
+                if locked && !os_auth_in_progress && live_gen != prev_gen {
+                    self.cancel_pending_presence_task();
+                }
                 self.refresh_all_stores(cx);
                 if locked {
                     self.active_review = None;
@@ -779,13 +860,14 @@ impl WorkspaceWindow {
                             Button::new("topbar-unlock")
                                 .xsmall()
                                 .primary()
-                                .label("Unlock")
+                                .disabled(sess.os_auth_in_progress)
+                                .label(if sess.os_auth_in_progress {
+                                    "Authenticating…"
+                                } else {
+                                    "Unlock"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.service.handle_lifecycle_event(
-                                        LifecycleEvent::UnlockWithFreshPresence,
-                                    );
-                                    this.refresh_all_stores(cx);
-                                    cx.notify();
+                                    this.request_verified_unlock(cx);
                                 })),
                         )
                     }),

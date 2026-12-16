@@ -185,6 +185,12 @@ impl DesktopService {
         ))
     }
 
+    /// Checks whether a live custody execution worker is attached before authorizing or reserving holds.
+    pub fn ensure_custody_ready(&self) -> Result<(), ServiceError> {
+        let g = self.inner.lock().expect("service lock");
+        ensure_custody_ready_locked(&g)
+    }
+
     /// Steps 2–7: Authoritative owner decision (Decline or simulated Confirm) with CAS,
     /// `ApprovalBindingV3` revalidation, atomic host reservation, two-phase worker prep,
     /// serialized dispatch claim, and per-tx observation/reconciliation.
@@ -195,7 +201,7 @@ impl DesktopService {
         presence: &PresenceEvidence,
         faults: &DispatchFaultInjector,
     ) -> Result<OwnerReviewProjection, ServiceError> {
-        let (rec, live_policy, meta_snap, positions_snap) = {
+        let (rec, live_policy, meta_snap, positions_snap, fixture_mode) = {
             let mut g = self.inner.lock().expect("service lock");
             if g.meta.locked {
                 return Err(ServiceError::Locked(
@@ -255,7 +261,7 @@ impl DesktopService {
             }
             let policy = build_policy_snapshot(&g.meta)?;
             let positions = g.ledger.list_positions()?;
-            (rec, policy, g.meta.clone(), positions)
+            (rec, policy, g.meta.clone(), positions, g.fixture_mode)
         };
 
         if req.choice == OwnerChoice::Decline {
@@ -306,7 +312,7 @@ impl DesktopService {
         if !missing.is_empty() {
             return Err(ServiceError::MissingRiskAcknowledgments(missing));
         }
-        if !presence.verified || presence.auth_generation != meta_snap.service_generation {
+        if !presence.is_authorized_for(meta_snap.service_generation, fixture_mode) {
             let mut g = self.inner.lock().expect("service lock");
             let _ = g.ledger.record_audit(
                 &rec.proposal_id,
@@ -326,6 +332,8 @@ impl DesktopService {
                 HostInterruptionPoint::BeforeHostDecisionCommit,
             ));
         }
+        // Verify custody readiness BEFORE reserving SQLite balance holds or committing authorization.
+        self.ensure_custody_ready()?;
 
         let now = Utc::now();
         let binding = ApprovalBindingV3 {
@@ -378,6 +386,23 @@ impl DesktopService {
 
         let attempt = {
             let mut g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return Err(ServiceError::Locked(
+                    g.meta
+                        .lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "Locked".into()),
+                ));
+            }
+            if g.meta.service_generation != meta_snap.service_generation {
+                return Err(ServiceError::StaleRevisionOrGeneration {
+                    expected_rev: rec.revision,
+                    got_rev: req.expected_revision,
+                    expected_gen: g.meta.service_generation,
+                    got_gen: meta_snap.service_generation,
+                });
+            }
+            ensure_custody_ready_locked(&g)?;
             let nonce = g.ledger.next_nonce_for_account(1)?;
             let ts = Utc::now().to_rfc3339();
             let attempt = AttemptRecord {
@@ -961,6 +986,19 @@ struct ReservedHolds {
     principal: Option<AssetAmount>,
     fee: Option<AssetAmount>,
     updated_positions: Vec<Position>,
+}
+
+fn ensure_custody_ready_locked(g: &ServiceInner) -> Result<(), ServiceError> {
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    {
+        if g.worker.is_some() {
+            return Ok(());
+        }
+    }
+    let _ = g;
+    Err(ServiceError::ExecutionBlocked(
+        "Production custody sidecar is not attached.".into(),
+    ))
 }
 
 fn reserve_holds_for_plan(

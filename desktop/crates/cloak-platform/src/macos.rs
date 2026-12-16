@@ -292,9 +292,74 @@ impl HardwareCustodyUnwrap for MacOsSecureEnclaveUnwrapper {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MacOsTouchIdAuth {
     pub allow_passcode_fallback: bool,
+}
+
+impl Default for MacOsTouchIdAuth {
+    fn default() -> Self {
+        Self {
+            allow_passcode_fallback: true,
+        }
+    }
+}
+
+/// Maps Apple `LocalAuthentication` `LAError` codes into honest `PlatformError` variants.
+pub fn classify_la_error(code: Option<isize>, detail: Option<&str>) -> PlatformError {
+    let detail_text = detail.map(str::trim).filter(|s| !s.is_empty());
+    let fallback = |msg: &str| detail_text.unwrap_or(msg).to_owned();
+    match code {
+        Some(-2) => PlatformError::AuthDenied("Owner authentication was cancelled.".into()),
+        Some(-4) => {
+            PlatformError::AuthDenied("Owner authentication was cancelled by macOS.".into())
+        }
+        Some(-9) => {
+            PlatformError::AuthDenied("Owner authentication was cancelled by Cloak.".into())
+        }
+        Some(-3) => {
+            PlatformError::AuthDenied("Owner chose fallback outside Touch ID biometrics.".into())
+        }
+        Some(-1) => {
+            PlatformError::AuthDenied(fallback("macOS device owner authentication failed."))
+        }
+        Some(-5) => {
+            PlatformError::Unavailable("macOS account password or passcode is not set.".into())
+        }
+        Some(-6) => {
+            PlatformError::Unavailable("Touch ID / biometry is not available on this Mac.".into())
+        }
+        Some(-7) => {
+            PlatformError::Unavailable("Touch ID / biometry is not enrolled on this Mac.".into())
+        }
+        Some(-8) => PlatformError::Unavailable(
+            "Touch ID is locked out; unlock macOS with your password first.".into(),
+        ),
+        Some(-10) => {
+            PlatformError::Unavailable("LocalAuthentication context was invalidated.".into())
+        }
+        Some(-13..=-11) => {
+            PlatformError::Unavailable(fallback("Biometry or companion device is unavailable."))
+        }
+        Some(-1004) => PlatformError::Unavailable(
+            "Owner authentication requires an interactive macOS desktop session.".into(),
+        ),
+        _ => PlatformError::AuthDenied(fallback("macOS device owner authentication failed.")),
+    }
+}
+
+fn sanitize_presence_reason(reason: &str) -> Result<String, PlatformError> {
+    let cleaned: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(PlatformError::InvalidInput(
+            "Touch ID requires a reason".into(),
+        ));
+    }
+    Ok(trimmed.chars().take(256).collect())
 }
 
 impl OwnerPresenceAuth for MacOsTouchIdAuth {
@@ -303,21 +368,435 @@ impl OwnerPresenceAuth for MacOsTouchIdAuth {
         reason: &str,
         auth_generation: u64,
     ) -> Result<OwnerPresenceResult, PlatformError> {
-        if reason.trim().is_empty() {
-            return Err(PlatformError::InvalidInput(
-                "Touch ID requires a reason".into(),
-            ));
-        }
+        let prompt = sanitize_presence_reason(reason)?;
         #[cfg(target_os = "macos")]
         {
-            Err(PlatformError::Unavailable(format!(
-                "Touch ID LAContext prompt (gen {auth_generation}) requires signed AppKit session"
-            )))
+            macos_la::evaluate_device_owner(&prompt, self.allow_passcode_fallback, auth_generation)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = auth_generation;
+            let _ = (prompt, auth_generation);
             Err(PlatformError::Unsupported("non-macOS host"))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_la {
+    use super::classify_la_error;
+    use crate::{OwnerPresenceResult, PlatformError};
+    use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+    use std::ptr;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    const LA_POLICY_BIOMETRICS: isize = 1;
+    const LA_POLICY_DEVICE_OWNER: isize = 2;
+    const BLOCK_HAS_COPY_DISPOSE: c_int = 1 << 25;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFAllocatorDefault: *const c_void;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "LocalAuthentication", kind = "framework")]
+    unsafe extern "C" {
+        static LAErrorDomain: *const c_void;
+    }
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_release(obj: *mut c_void);
+    }
+
+    unsafe extern "C" {
+        static _NSConcreteStackBlock: [usize; 32];
+    }
+
+    struct AutoreleasePoolGuard(*mut c_void);
+
+    impl AutoreleasePoolGuard {
+        fn push() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+
+    impl Drop for AutoreleasePoolGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { objc_autoreleasePoolPop(self.0) };
+            }
+        }
+    }
+
+    struct OwnedCfString(*const c_void);
+
+    impl OwnedCfString {
+        fn from_str(s: &str) -> Result<Self, PlatformError> {
+            let len = isize::try_from(s.len())
+                .map_err(|_| PlatformError::InvalidInput("Touch ID reason too long".into()))?;
+            let raw = unsafe {
+                CFStringCreateWithBytes(
+                    kCFAllocatorDefault,
+                    s.as_ptr(),
+                    len,
+                    K_CF_STRING_ENCODING_UTF8,
+                    0,
+                )
+            };
+            if raw.is_null() {
+                return Err(PlatformError::Unavailable(
+                    "failed to allocate NSString for LocalAuthentication prompt".into(),
+                ));
+            }
+            Ok(Self(raw))
+        }
+
+        fn as_ptr(&self) -> *const c_void {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedCfString {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct OwnedLaContext(*mut c_void);
+
+    impl OwnedLaContext {
+        fn invalidate(&self) {
+            if !self.0.is_null() {
+                let sel = unsafe { sel_registerName(c"invalidate".as_ptr()) };
+                let send: unsafe extern "C" fn(*mut c_void, *mut c_void) = unsafe {
+                    std::mem::transmute::<
+                        unsafe extern "C" fn(),
+                        unsafe extern "C" fn(*mut c_void, *mut c_void),
+                    >(objc_msgSend)
+                };
+                unsafe { send(self.0, sel) };
+            }
+        }
+    }
+
+    impl Drop for OwnedLaContext {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                self.invalidate();
+                unsafe { objc_release(self.0) };
+                self.0 = ptr::null_mut();
+            }
+        }
+    }
+
+    struct LaReply {
+        success: bool,
+        error_code: Option<isize>,
+        error_desc: Option<String>,
+    }
+
+    struct LaReplyState {
+        outcome: Mutex<Option<LaReply>>,
+        condvar: Condvar,
+    }
+
+    #[repr(C)]
+    struct BlockDescriptor {
+        reserved: c_ulong,
+        size: c_ulong,
+        copy_helper: unsafe extern "C" fn(dst: *mut c_void, src: *const c_void),
+        dispose_helper: unsafe extern "C" fn(src: *mut c_void),
+    }
+
+    #[repr(C)]
+    struct LaReplyBlock {
+        isa: *const c_void,
+        flags: c_int,
+        reserved: c_int,
+        invoke: unsafe extern "C" fn(block: *mut LaReplyBlock, success: i8, error: *mut c_void),
+        descriptor: *const BlockDescriptor,
+        state: *const LaReplyState,
+    }
+
+    unsafe extern "C" fn la_reply_copy(_dst: *mut c_void, src: *const c_void) {
+        let src_block = unsafe { &*(src as *const LaReplyBlock) };
+        if !src_block.state.is_null() {
+            unsafe { Arc::increment_strong_count(src_block.state) };
+        }
+    }
+
+    unsafe extern "C" fn la_reply_dispose(src: *mut c_void) {
+        let src_block = unsafe { &*(src as *const LaReplyBlock) };
+        if !src_block.state.is_null() {
+            drop(unsafe { Arc::from_raw(src_block.state) });
+        }
+    }
+
+    unsafe extern "C" fn la_reply_invoke(
+        block: *mut LaReplyBlock,
+        success: i8,
+        error: *mut c_void,
+    ) {
+        let _pool = AutoreleasePoolGuard::push();
+        if block.is_null() {
+            return;
+        }
+        let state_ptr = unsafe { (*block).state };
+        if state_ptr.is_null() {
+            return;
+        }
+        let (error_code, error_desc) = if success == 0 && !error.is_null() {
+            extract_ns_error(error)
+        } else {
+            (None, None)
+        };
+        let state = unsafe { &*state_ptr };
+        if let Ok(mut guard) = state.outcome.lock() {
+            *guard = Some(LaReply {
+                success: success != 0,
+                error_code,
+                error_desc,
+            });
+            state.condvar.notify_one();
+        }
+    }
+
+    static LA_REPLY_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+        reserved: 0,
+        size: std::mem::size_of::<LaReplyBlock>() as c_ulong,
+        copy_helper: la_reply_copy,
+        dispose_helper: la_reply_dispose,
+    };
+
+    struct StackStateArcGuard(*const LaReplyState);
+
+    impl Drop for StackStateArcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                drop(unsafe { Arc::from_raw(self.0) });
+                self.0 = ptr::null();
+            }
+        }
+    }
+
+    fn extract_ns_error(err: *mut c_void) -> (Option<isize>, Option<String>) {
+        if err.is_null() {
+            return (None, None);
+        }
+        let sel_code = unsafe { sel_registerName(c"code".as_ptr()) };
+        let send_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize,
+            >(objc_msgSend)
+        };
+        let code = unsafe { send_isize(err, sel_code) };
+
+        let sel_desc = unsafe { sel_registerName(c"localizedDescription".as_ptr()) };
+        let send_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+            >(objc_msgSend)
+        };
+        let ns_desc = unsafe { send_ptr(err, sel_desc) };
+        let desc = if ns_desc.is_null() {
+            None
+        } else {
+            let sel_utf8 = unsafe { sel_registerName(c"UTF8String".as_ptr()) };
+            let send_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C" fn(),
+                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char,
+                >(objc_msgSend)
+            };
+            let cstr = unsafe { send_cstr(ns_desc, sel_utf8) };
+            if cstr.is_null() {
+                None
+            } else {
+                Some(
+                    unsafe { CStr::from_ptr(cstr) }
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            }
+        };
+        (Some(code), desc)
+    }
+
+    pub(super) fn evaluate_device_owner(
+        reason: &str,
+        allow_passcode_fallback: bool,
+        auth_generation: u64,
+    ) -> Result<OwnerPresenceResult, PlatformError> {
+        let _pool = AutoreleasePoolGuard::push();
+        // Force LocalAuthentication.framework symbol reference so ld64 records LC_LOAD_DYLIB.
+        let domain = unsafe { LAErrorDomain };
+        if domain.is_null() {
+            return Err(PlatformError::Unavailable(
+                "LocalAuthentication.framework is unavailable on this Mac.".into(),
+            ));
+        }
+
+        let cls = unsafe { objc_getClass(c"LAContext".as_ptr()) };
+        if cls.is_null() {
+            return Err(PlatformError::Unavailable(
+                "LocalAuthentication LAContext class is unavailable.".into(),
+            ));
+        }
+        let send_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
+            >(objc_msgSend)
+        };
+        let sel_alloc = unsafe { sel_registerName(c"alloc".as_ptr()) };
+        let sel_init = unsafe { sel_registerName(c"init".as_ptr()) };
+        let alloc_obj = unsafe { send_ptr(cls, sel_alloc) };
+        let ctx_ptr = if alloc_obj.is_null() {
+            ptr::null_mut()
+        } else {
+            unsafe { send_ptr(alloc_obj, sel_init) }
+        };
+        if ctx_ptr.is_null() {
+            return Err(PlatformError::Unavailable(
+                "failed to initialize LAContext.".into(),
+            ));
+        }
+        let ctx = OwnedLaContext(ctx_ptr);
+
+        // Always require fresh presence (zero silent reuse window).
+        let sel_reuse = unsafe {
+            sel_registerName(c"setTouchIDAuthenticationAllowableReuseDuration:".as_ptr())
+        };
+        let send_f64: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void, f64),
+            >(objc_msgSend)
+        };
+        unsafe { send_f64(ctx.0, sel_reuse, 0.0) };
+
+        let policy = if allow_passcode_fallback {
+            LA_POLICY_DEVICE_OWNER
+        } else {
+            LA_POLICY_BIOMETRICS
+        };
+
+        let sel_can_eval = unsafe { sel_registerName(c"canEvaluatePolicy:error:".as_ptr()) };
+        let send_can_eval: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            isize,
+            *mut *mut c_void,
+        ) -> i8 = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void, isize, *mut *mut c_void) -> i8,
+            >(objc_msgSend)
+        };
+        let mut can_err: *mut c_void = ptr::null_mut();
+        let can_eval = unsafe { send_can_eval(ctx.0, sel_can_eval, policy, &mut can_err) };
+        if can_eval == 0 {
+            let (code, desc) = extract_ns_error(can_err);
+            return Err(classify_la_error(code, desc.as_deref()));
+        }
+
+        let sel_bio = unsafe { sel_registerName(c"biometryType".as_ptr()) };
+        let send_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize,
+            >(objc_msgSend)
+        };
+        let biometry_type = unsafe { send_isize(ctx.0, sel_bio) };
+        let mechanism = if biometry_type != 0 {
+            "touch_id"
+        } else {
+            "passcode_fallback"
+        };
+
+        let cf_reason = OwnedCfString::from_str(reason)?;
+        let shared = Arc::new(LaReplyState {
+            outcome: Mutex::new(None),
+            condvar: Condvar::new(),
+        });
+        let raw_state = Arc::into_raw(Arc::clone(&shared));
+        let _stack_arc_guard = StackStateArcGuard(raw_state);
+        let mut block = LaReplyBlock {
+            isa: (&raw const _NSConcreteStackBlock).cast::<c_void>(),
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            reserved: 0,
+            invoke: la_reply_invoke,
+            descriptor: &raw const LA_REPLY_DESCRIPTOR,
+            state: raw_state,
+        };
+
+        let sel_eval =
+            unsafe { sel_registerName(c"evaluatePolicy:localizedReason:reply:".as_ptr()) };
+        let send_eval: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            isize,
+            *const c_void,
+            *mut LaReplyBlock,
+        ) = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    isize,
+                    *const c_void,
+                    *mut LaReplyBlock,
+                ),
+            >(objc_msgSend)
+        };
+        unsafe { send_eval(ctx.0, sel_eval, policy, cf_reason.as_ptr(), &mut block) };
+
+        let guard = shared
+            .outcome
+            .lock()
+            .map_err(|_| PlatformError::Unavailable("LocalAuthentication state poisoned".into()))?;
+        let (mut guard, _) = shared
+            .condvar
+            .wait_timeout_while(guard, PROMPT_TIMEOUT, |slot| slot.is_none())
+            .map_err(|_| PlatformError::Unavailable("LocalAuthentication wait poisoned".into()))?;
+        let Some(reply) = guard.take() else {
+            ctx.invalidate();
+            return Err(PlatformError::AuthDenied(
+                "macOS owner authentication prompt timed out.".into(),
+            ));
+        };
+        if reply.success {
+            Ok(OwnerPresenceResult {
+                auth_generation,
+                verified: true,
+                mechanism: mechanism.into(),
+            })
+        } else {
+            Err(classify_la_error(
+                reply.error_code,
+                reply.error_desc.as_deref(),
+            ))
         }
     }
 }
