@@ -2,13 +2,14 @@
 
 use crate::spheres::local::break_ui::{apply_models_break_ui, swarm_rows_for_mode};
 use crate::spheres::local::catalog::{
-    LocalModelEntry, ModelCategoryTab, build_local_model_catalog, detect_host_hardware,
-    inspect_kv_cache_readonly, scan_loopback_servers_sync,
+    LocalModelEntry, ModelCategoryTab, append_adopted_local_models, build_local_model_catalog,
+    detect_host_hardware, inspect_kv_cache_readonly, scan_loopback_servers_sync,
 };
 use crate::spheres::local::model_download::{
     ActiveDownloadView, ActiveModelDownload, ModelDownloadEvent, ModelDownloadOutcome,
-    ModelDownloadRequest, ModelDownloadStartError, resolve_downloadable_model_spec,
-    scan_local_models_dir_readonly, spawn_model_download, validate_model_download_request,
+    ModelDownloadRequest, ModelDownloadStartError, delete_curated_model_on_disk,
+    resolve_downloadable_model_spec, scan_local_models_dir_readonly, spawn_model_download,
+    validate_model_download_request,
 };
 use crate::spheres::local::registry::{
     adaptive_row, blocked_download_reason, direct_downloads_allowed, local_boundary_pill,
@@ -16,12 +17,21 @@ use crate::spheres::local::registry::{
     render_virtual_rows, render_wrapped_url_row, vrow_line,
 };
 use crate::spheres::local::state::{StudioToolTab, SwarmTransportMode, local_ui_entity};
+use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::encrypted_kv_cache::{
     DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode,
 };
 use cloak_core::models::{CatalogModelSpec, default_models_dir, inspect_model_on_disk};
+use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::default_data_dir;
+use cloak_desktop_service::domains::model_share::{
+    AdoptedSwarmModel, CommittedInstallRecord, DownloadTransportMode, HfCacheExportResult,
+    LiveTransferStatus, OllamaExportResult, OpenFaceBrowseQuery, OpenFaceBrowseRow,
+    OpenFaceSelection, PirateFaceHomeResponse, ShareRuntimeSnapshot, SwarmOpenFaceStartInput,
+    SwarmPirateFaceStartInput, SwarmSeedStartInput, WeightDedupeReport, WorkerSandboxPosture,
+    is_active_transfer_phase, sandbox_posture_short_label,
+};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_row, btn, card_box, choice_btn,
     end_truncate, format_bytes, format_thousands, grouped_rows, human_plural, kv_sub, metrics_rows,
@@ -34,9 +44,210 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Debug, Clone)]
+enum PendingSwarmTarget {
+    OpenFace {
+        repo_id: String,
+        selection: Box<OpenFaceSelection>,
+    },
+    PirateFace {
+        repo_id: String,
+        expected_revision: Option<String>,
+        expected_infohash: Option<String>,
+        license_hint: Option<String>,
+    },
+}
+
+impl PendingSwarmTarget {
+    fn repo_id(&self) -> &str {
+        match self {
+            Self::OpenFace { repo_id, .. } | Self::PirateFace { repo_id, .. } => repo_id,
+        }
+    }
+
+    fn source_label(&self) -> &'static str {
+        match self {
+            Self::OpenFace { .. } => "OpenFace Ed25519 verified",
+            Self::PirateFace { .. } => "PirateFace SHA-256 verified",
+        }
+    }
+}
+
+/// Per-window live Swarm runtime state stored outside `LocalUiState` (`state.rs` stays untouched).
+/// All disk/network reads populate this entity off-thread under monotonic generation tokens.
+struct SwarmUiState {
+    bound_window_id: Option<WindowId>,
+    _window_close_sub: Option<Subscription>,
+    initialized: bool,
+    snapshot_gen: u64,
+    catalog_gen: u64,
+    action_gen: u64,
+    dedupe_gen: u64,
+    export_gen: u64,
+    adopt_gen: u64,
+    runtime_snapshot: Option<ShareRuntimeSnapshot>,
+    sandbox_posture: Option<WorkerSandboxPosture>,
+    offline_rows: Vec<OpenFaceBrowseRow>,
+    pirateface_home: Option<PirateFaceHomeResponse>,
+    pending_p2p_target: Option<PendingSwarmTarget>,
+    poll_active: bool,
+    syncing_snapshot: bool,
+    fetching_pirateface: bool,
+    running_dedupe: bool,
+    running_export: bool,
+    running_adopt_id: Option<String>,
+    last_dedupe_report: Option<WeightDedupeReport>,
+    last_hf_export: Option<HfCacheExportResult>,
+    last_ollama_export: Option<OllamaExportResult>,
+    last_adopted: Option<AdoptedSwarmModel>,
+    last_policy_epoch: u64,
+    last_online_allowed: bool,
+}
+
+impl Default for SwarmUiState {
+    fn default() -> Self {
+        Self {
+            bound_window_id: None,
+            _window_close_sub: None,
+            initialized: false,
+            snapshot_gen: 1,
+            catalog_gen: 1,
+            action_gen: 1,
+            dedupe_gen: 1,
+            export_gen: 1,
+            adopt_gen: 1,
+            runtime_snapshot: None,
+            sandbox_posture: None,
+            offline_rows: Vec::new(),
+            pirateface_home: None,
+            pending_p2p_target: None,
+            poll_active: false,
+            syncing_snapshot: false,
+            fetching_pirateface: false,
+            running_dedupe: false,
+            running_export: false,
+            running_adopt_id: None,
+            last_dedupe_report: None,
+            last_hf_export: None,
+            last_ollama_export: None,
+            last_adopted: None,
+            last_policy_epoch: 0,
+            last_online_allowed: false,
+        }
+    }
+}
+
+impl SwarmUiState {
+    fn enforce_policy_teardown(
+        &mut self,
+        policy_epoch: u64,
+        profile: SecurityProfile,
+        offline_enforced: bool,
+    ) -> bool {
+        let online_ok = direct_downloads_allowed(profile, offline_enforced);
+        let has_online = self.pending_p2p_target.is_some()
+            || self.syncing_snapshot
+            || self.fetching_pirateface
+            || self.runtime_snapshot.as_ref().is_some_and(|s| {
+                s.live_transfers
+                    .iter()
+                    .any(|t| is_active_transfer_phase(&t.phase))
+            });
+        let changed =
+            self.last_policy_epoch != policy_epoch || self.last_online_allowed != online_ok;
+        let downgraded = !online_ok && (self.last_online_allowed || changed || has_online);
+        self.last_policy_epoch = policy_epoch;
+        self.last_online_allowed = online_ok;
+        if downgraded {
+            self.pending_p2p_target = None;
+            self.syncing_snapshot = false;
+            self.fetching_pirateface = false;
+            self.action_gen = self.action_gen.saturating_add(1);
+            self.catalog_gen = self.catalog_gen.saturating_add(1);
+        }
+        downgraded || changed
+    }
+
+    fn cancel_window_tasks(&mut self) {
+        self.pending_p2p_target = None;
+        self.poll_active = false;
+        self.syncing_snapshot = false;
+        self.fetching_pirateface = false;
+        self.running_dedupe = false;
+        self.running_export = false;
+        self.running_adopt_id = None;
+        self.snapshot_gen = self.snapshot_gen.saturating_add(1);
+        self.catalog_gen = self.catalog_gen.saturating_add(1);
+        self.action_gen = self.action_gen.saturating_add(1);
+        self.dedupe_gen = self.dedupe_gen.saturating_add(1);
+        self.export_gen = self.export_gen.saturating_add(1);
+        self.adopt_gen = self.adopt_gen.saturating_add(1);
+    }
+}
+
+#[derive(Default)]
+struct SwarmUiGlobal {
+    windows: BTreeMap<String, Entity<SwarmUiState>>,
+}
+
+impl Global for SwarmUiGlobal {}
+
+fn swarm_ui_entity(window_id: &str, cx: &mut App) -> Entity<SwarmUiState> {
+    if !cx.has_global::<SwarmUiGlobal>() {
+        cx.set_global(SwarmUiGlobal::default());
+    }
+    if let Some(existing) = cx.global::<SwarmUiGlobal>().windows.get(window_id).cloned() {
+        return existing;
+    }
+    let created = cx.new(|_| SwarmUiState::default());
+    cx.global_mut::<SwarmUiGlobal>()
+        .windows
+        .insert(window_id.to_owned(), created.clone());
+    created
+}
+
+fn bind_swarm_window_lifecycle(
+    window_id: &str,
+    live_win_id: Option<WindowId>,
+    swarm_ent: &Entity<SwarmUiState>,
+    cx: &mut App,
+) {
+    let Some(live_win) = live_win_id else {
+        return;
+    };
+    let needs_bind = swarm_ent.update(cx, |sw, _| {
+        if sw.bound_window_id.is_some_and(|prev| prev != live_win) {
+            *sw = SwarmUiState::default();
+        }
+        sw.bound_window_id != Some(live_win) || sw._window_close_sub.is_none()
+    });
+    if !needs_bind {
+        return;
+    }
+    let win_key = window_id.to_owned();
+    let close_sub = cx.on_window_closed(move |cx, closed_id| {
+        if closed_id == live_win
+            && cx.has_global::<SwarmUiGlobal>()
+            && cx
+                .global::<SwarmUiGlobal>()
+                .windows
+                .get(&win_key)
+                .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id))
+            && let Some(ent) = cx.global_mut::<SwarmUiGlobal>().windows.remove(&win_key)
+        {
+            ent.update(cx, |st, _| st.cancel_window_tasks());
+        }
+    });
+    swarm_ent.update(cx, |sw, _| {
+        sw.bound_window_id = Some(live_win);
+        sw._window_close_sub = Some(close_sub);
+    });
+}
 
 impl WorkspaceWindow {
     /// Opens `Local -> Models` while preserving a cross-sphere return deep link (e.g. `cloak://work/antseed`).
@@ -77,17 +288,8 @@ impl WorkspaceWindow {
         let active_dl = ui.active_download.as_ref().map(ActiveModelDownload::view);
         let observed_models = ui.observed_model_statuses.clone();
         let selected_model = ui.selected_model_id.clone();
-        let (disk_kv_entries, disk_kv_bytes) = self
-            .service
-            .db_path()
-            .parent()
-            .map(inspect_kv_cache_readonly)
-            .unwrap_or((0, 0));
-        let (kv_sealed, kv_entries, kv_bytes) = (
-            ui.kv_cache_sealed,
-            disk_kv_entries.max(ui.kv_cache_entries),
-            disk_kv_bytes.max(ui.kv_cache_bytes),
-        );
+        let (kv_sealed, kv_entries, kv_bytes) =
+            (ui.kv_cache_sealed, ui.kv_cache_entries, ui.kv_cache_bytes);
         let (staged_decision, thinking_budget, rep_guard, spec_mode, lora_unfiltered) = (
             ui.staged_decision_enabled,
             ui.thinking_budget_tokens,
@@ -105,10 +307,10 @@ impl WorkspaceWindow {
         let hw = detect_host_hardware();
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
-        let all_models = apply_models_break_ui(
-            build_local_model_catalog(&host.local_models, &observed_models, &hw),
-            break_mode,
-        );
+        let picker_models = self.service.workspace_agent_snapshot().local_models;
+        let mut live_models = build_local_model_catalog(&host.local_models, &observed_models, &hw);
+        append_adopted_local_models(&mut live_models, &picker_models);
+        let all_models = apply_models_break_ui(live_models, break_mode);
         let cat_models: Vec<LocalModelEntry> = all_models
             .iter()
             .filter(|m| m.category == active_cat)
@@ -281,6 +483,7 @@ impl WorkspaceWindow {
                 let rows = Arc::new(cat_models);
                 let row_count = rows.len();
                 let active_dl_c = Arc::new(active_dl);
+                let obs_c = Arc::new(observed_models.clone());
                 let sel_c = selected_model.clone();
                 let hw_ram = hw.ram_gib;
                 render_virtual_rows(
@@ -291,7 +494,20 @@ impl WorkspaceWindow {
                     &models_scroll,
                     cx,
                     move |_this, ix, _win, cx| {
-                        render_model_row_card(&rows[ix], hw_ram, active_dl_c.as_ref().as_ref(), sel_c.as_deref(), cx)
+                        let m = &rows[ix];
+                        let writable_installed = m
+                            .pinned_catalog_id
+                            .as_deref()
+                            .and_then(|pid| obs_c.get(pid))
+                            .is_some_and(|st| st.installed);
+                        render_model_row_card(
+                            m,
+                            hw_ram,
+                            active_dl_c.as_ref().as_ref(),
+                            sel_c.as_deref(),
+                            writable_installed,
+                            cx,
+                        )
                     },
                 )
                 .into_any_element()
@@ -301,7 +517,19 @@ impl WorkspaceWindow {
                     .min_w_0()
                     .gap_2()
                     .children(cat_models.iter().map(|m| {
-                        render_model_row_card(m, hw.ram_gib, active_dl.as_ref(), selected_model.as_deref(), cx)
+                        let writable_installed = m
+                            .pinned_catalog_id
+                            .as_deref()
+                            .and_then(|pid| observed_models.get(pid))
+                            .is_some_and(|st| st.installed);
+                        render_model_row_card(
+                            m,
+                            hw.ram_gib,
+                            active_dl.as_ref(),
+                            selected_model.as_deref(),
+                            writable_installed,
+                            cx,
+                        )
                     }))
                     .into_any_element()
             })
@@ -533,6 +761,31 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         self.ensure_local_session_policy_observer(cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let online_ok =
+            direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
+
+        let live_bound_win = ui_ent.read(cx).bound_window_id;
+        bind_swarm_window_lifecycle(&self.window_id, live_bound_win, &swarm_ent, cx);
+        let (need_init, policy_sync_needed) = swarm_ent.update(cx, |sw, _| {
+            let need_init = !sw.initialized;
+            let changed = sw.enforce_policy_teardown(
+                sess.policy_epoch,
+                sess.security_profile,
+                sess.offline_session_enforced,
+            );
+            (need_init, changed)
+        });
+        if need_init {
+            self.refresh_swarm_runtime_async(cx);
+        }
+        if policy_sync_needed {
+            self.service.model_share_enforce_policy_teardown_async(
+                sess.security_profile,
+                sess.offline_session_enforced,
+            );
+        }
+
         let ui = ui_ent.read(cx);
         let (break_mode, narrow_320, transport, seeding_on, upload_kib, cow_cross_seed) = (
             ui.break_ui_mode,
@@ -542,50 +795,135 @@ impl WorkspaceWindow {
             ui.swarm_upload_kib_s,
             ui.swarm_cow_cross_seed,
         );
-        let (pending_p2p, swarm_scroll, filter_input) = (
-            ui.swarm_pending_p2p_repo.clone(),
-            ui.swarm_scroll.clone(),
-            ui.swarm_filter_input.clone(),
-        );
+        let (swarm_scroll, filter_input) = (ui.swarm_scroll.clone(), ui.swarm_filter_input.clone());
         let query = filter_input
             .as_ref()
             .map(|inp| inp.read(cx).value().to_string().to_ascii_lowercase())
             .unwrap_or_default();
-        let online_ok =
-            direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
-        let filtered: Vec<_> = swarm_rows_for_mode(break_mode)
+
+        let sw = swarm_ent.read(cx);
+        let runtime_snap = sw.runtime_snapshot.clone();
+        let posture = sw.sandbox_posture.clone();
+        let offline_rows = sw.offline_rows.clone();
+        let pirateface_home = sw.pirateface_home.clone();
+        let pending_p2p = sw.pending_p2p_target.clone();
+        let syncing_snapshot = sw.syncing_snapshot;
+        let fetching_pirateface = sw.fetching_pirateface;
+        let running_dedupe = sw.running_dedupe;
+        let running_export = sw.running_export;
+        let running_adopt_id = sw.running_adopt_id.clone();
+        let last_dedupe_report = sw.last_dedupe_report.clone();
+        let last_hf_export = sw.last_hf_export.clone();
+        let last_ollama_export = sw.last_ollama_export.clone();
+        let last_adopted = sw.last_adopted.clone();
+
+        let posture_p2p_allowed = posture
+            .as_ref()
+            .is_some_and(WorkerSandboxPosture::p2p_allowed);
+        let posture_label = posture
+            .as_ref()
+            .map(sandbox_posture_short_label)
+            .unwrap_or("Probing sandbox…");
+        let worker_bin_ready = runtime_snap
+            .as_ref()
+            .is_some_and(|s| s.worker_binary_available);
+        let posture_sub = match &posture {
+            Some(p) if !p.sandbox_enforced => end_truncate(&p.detail, 54),
+            Some(_) if worker_bin_ready => "cloak-share-worker ready".into(),
+            Some(_) => "HTTPS ready · worker binary absent".into(),
+            None => "Checking OS confinement".into(),
+        };
+
+        let live_transfers: Vec<LiveTransferStatus> = runtime_snap
+            .as_ref()
+            .map(|s| s.live_transfers.clone())
+            .unwrap_or_default();
+        let active_transfer_count = live_transfers
+            .iter()
+            .filter(|t| is_active_transfer_phase(&t.phase))
+            .count();
+        let active_seed_count = live_transfers
+            .iter()
+            .filter(|t| t.kind == "seed" && is_active_transfer_phase(&t.phase))
+            .count();
+        let committed_installs: Vec<CommittedInstallRecord> = runtime_snap
+            .as_ref()
+            .map(|s| s.coordinator.installs.values().cloned().collect())
+            .unwrap_or_default();
+        let seed_blocks: BTreeMap<String, &'static str> = runtime_snap
+            .as_ref()
+            .map(|s| s.seed_blocks.clone())
+            .unwrap_or_default();
+        let snapshot_sub = runtime_snap
+            .as_ref()
+            .and_then(|s| s.snapshot_info.as_ref())
+            .map(|info| {
+                format!(
+                    "{} verified · {}",
+                    format_thousands(info.verified_entries as u64),
+                    info.fetched_at.format("%Y-%m-%d %H:%M UTC")
+                )
+            })
+            .unwrap_or_else(|| "No cached snapshot on disk".into());
+
+        let filtered_real: Vec<OpenFaceBrowseRow> = offline_rows
             .into_iter()
             .filter(|r| {
                 query.is_empty()
-                    || r.repo_id.to_ascii_lowercase().contains(&query)
-                    || r.revision.to_ascii_lowercase().contains(&query)
+                    || r.item.repo_id.to_ascii_lowercase().contains(&query)
+                    || r.item.revision.to_ascii_lowercase().contains(&query)
+                    || r.item.summary.to_ascii_lowercase().contains(&query)
             })
             .collect();
+        let filtered_stress = if break_mode == BreakUiMode::Normal {
+            Vec::new()
+        } else {
+            swarm_rows_for_mode(break_mode)
+                .into_iter()
+                .filter(|r| {
+                    query.is_empty()
+                        || r.repo_id.to_ascii_lowercase().contains(&query)
+                        || r.revision.to_ascii_lowercase().contains(&query)
+                })
+                .collect()
+        };
+        let catalog_count = if break_mode == BreakUiMode::Normal {
+            filtered_real.len()
+        } else {
+            filtered_stress.len()
+        };
+        let pill_text = if active_seed_count > 0 {
+            "P2P Seeding Active"
+        } else if seeding_on {
+            "Seeding Armed · Opt-in"
+        } else {
+            "Seeding OFF · Confined Swarm"
+        };
+        let pill_tone = if active_seed_count > 0 || seeding_on {
+            PrivacyBadgeTone::Caution
+        } else {
+            PrivacyBadgeTone::LocalOnly
+        };
+        let first_install_id = committed_installs.first().map(|i| i.install_id.clone());
 
         local_page_shell("local-swarm-page")
             .child(page_header(
                 "Swarm · OpenFace 10x Hub & PirateFace",
                 Some(
                     concat!(
-                        "Search offline Ed25519-witnessed snapshots locally, download via 8x ",
-                        "parallel HTTPS or confined P2P, and deduplicate weights."
+                        "Verify Ed25519-witnessed snapshots locally, download via 8x ",
+                        "parallel HTTPS or confined P2P, adopt bundles into Chat, and ",
+                        "deduplicate weights."
                     )
                     .into(),
                 ),
-                Some(
-                    local_boundary_pill(
-                        if seeding_on { "P2P Seeding Active" } else { "Seeding OFF · Offline Catalog" },
-                        if seeding_on { PrivacyBadgeTone::Caution } else { PrivacyBadgeTone::LocalOnly },
-                        cx,
-                    )
-                    .into_any_element(),
-                ),
+                Some(local_boundary_pill(pill_text, pill_tone, cx).into_any_element()),
                 cx,
             ))
             .when(!online_ok, |el| {
                 el.child(render_inline_mode_switch_bar(
                     "swarm-mode-switch-bar",
-                    "OpenFace HTTPS / P2P weight transfers",
+                    "OpenFace / PirateFace weight transfers",
                     sess.security_profile,
                     sess.offline_session_enforced,
                     cx,
@@ -593,9 +931,28 @@ impl WorkspaceWindow {
             })
             .child(metrics_rows(
                 [
-                    ("Witness Catalog", format_thousands(filtered.len() as u64), "Offline Ed25519 verified"),
-                    ("CoW Cross-Seeding", pick(cow_cross_seed, "Enabled", "Off").into(), "Zero duplicate blocks"),
-                    ("Upload Cap", format!("{upload_kib} KiB/s"), pick(seeding_on, "Seeding active", "Seeding off")),
+                    ("Worker Sandbox", posture_label.to_owned(), posture_sub),
+                    (
+                        "Witness Catalog",
+                        format_thousands(catalog_count as u64),
+                        snapshot_sub,
+                    ),
+                    (
+                        "Committed Bundles",
+                        format_thousands(committed_installs.len() as u64),
+                        format!("{} active", human_plural(active_transfer_count, "transfer", "transfers")),
+                    ),
+                    (
+                        "Upload Cap",
+                        format!("{upload_kib} KiB/s"),
+                        if active_seed_count > 0 {
+                            format!("{} active", human_plural(active_seed_count, "seed", "seeds"))
+                        } else if seeding_on {
+                            "Opt-in armed".into()
+                        } else {
+                            "Seeding off".into()
+                        },
+                    ),
                 ],
                 cx,
             ))
@@ -604,7 +961,11 @@ impl WorkspaceWindow {
                 [
                     self.local_choice_row(
                         "Transfer Transport",
-                        "8x HTTPS fetches verified shards directly; Confined P2P exposes IP to peers (seeding off by default).",
+                        if posture_p2p_allowed {
+                            "8x HTTPS is default; Confined P2P requires explicit IP-disclosure consent inside OS confinement."
+                        } else {
+                            "8x HTTPS is active; Confined P2P stays disabled until OS worker confinement is available."
+                        },
                         (
                             "swarm-transport",
                             &[
@@ -620,8 +981,8 @@ impl WorkspaceWindow {
                         "Confined P2P Seeding & Upload Limit",
                         Some(
                             concat!(
-                                "Seeding stays off by default and stops immediately when privacy ",
-                                "mode downgrades to Local only or Offline Session."
+                                "Seeding is off by default, requires permissive redistribution ",
+                                "rights, and stops immediately on Local only or Offline Session."
                             )
                             .into(),
                         ),
@@ -633,7 +994,7 @@ impl WorkspaceWindow {
                                 Checkbox::new("swarm-seeding-toggle")
                                     .label("Allow seeding")
                                     .checked(seeding_on)
-                                    .disabled(!online_ok)
+                                    .disabled(!online_ok || !posture_p2p_allowed)
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         let live = this.session.read(cx).clone();
                                         let allowed = direct_downloads_allowed(
@@ -652,6 +1013,9 @@ impl WorkspaceWindow {
                                                 s.swarm_seeding_enabled = v;
                                             }
                                         });
+                                        if !v {
+                                            this.stop_active_swarm_seeds_async(cx);
+                                        }
                                     })),
                             )
                             .child(act_btn(
@@ -680,17 +1044,35 @@ impl WorkspaceWindow {
                     )
                     .into_any_element(),
                     adaptive_row(
-                        "CoW Cross-Seeding, Cache Dedupe & Export",
+                        "Catalog Sync, CoW Dedupe & External Export",
                         Some(
                             concat!(
-                                "Reuse verified weights across HF Cache and Ollama with ",
-                                "copy-on-write links and SHA-256 deduplication."
+                                "Sync offline Ed25519 snapshots, inspect PirateFace Spotlight, ",
+                                "scan duplicate weights, or export verified bundles via CoW."
                             )
                             .into(),
                         ),
                         h_flex()
                             .gap_1p5()
                             .flex_wrap()
+                            .child(btn(
+                                "swarm-sync-snapshot-btn",
+                                pick(syncing_snapshot, "Syncing…", "Sync OpenFace Snapshot"),
+                                Btn::Primary,
+                                !online_ok || syncing_snapshot,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_openface_snapshot_sync(cx);
+                                }),
+                            ))
+                            .child(btn(
+                                "swarm-pirateface-load-btn",
+                                pick(fetching_pirateface, "Loading…", "PirateFace Spotlight"),
+                                Btn::Ghost,
+                                !online_ok || fetching_pirateface,
+                                cx.listener(|this, _, _, cx| {
+                                    this.trigger_pirateface_home_fetch(cx);
+                                }),
+                            ))
                             .child(
                                 Checkbox::new("swarm-cow-toggle")
                                     .label("CoW")
@@ -700,34 +1082,42 @@ impl WorkspaceWindow {
                                         this.update_local_ui(cx, |s| s.swarm_cow_cross_seed = v);
                                     })),
                             )
-                            .child(act_btn(
+                            .child(btn(
                                 "swarm-cache-dedupe",
-                                "Dedupe Cache",
+                                pick(running_dedupe, "Scanning…", "Dedupe Cache"),
                                 Btn::Ghost,
+                                running_dedupe,
                                 cx.listener(|this, _, _, cx| {
-                                    this.set_local_status_notice(
-                                        concat!(
-                                            "Preview — live weight cache deduplication is not wired ",
-                                            "yet (no files scanned or modified)."
-                                        )
-                                        .into(),
-                                        cx,
-                                    );
+                                    this.trigger_swarm_dedupe(false, cx);
+                                }),
+                            ))
+                            .child(btn(
+                                "swarm-export-hf-ollama",
+                                pick(running_export, "Exporting…", "Export HF / Ollama"),
+                                Btn::Ghost,
+                                running_export,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(id) = first_install_id.clone() {
+                                        this.trigger_swarm_hf_export(id, cx);
+                                    } else {
+                                        this.set_local_status_notice(
+                                            concat!(
+                                                "No committed Swarm bundle on disk yet. Download ",
+                                                "and verify a bundle before exporting to HF Cache ",
+                                                "or Ollama."
+                                            )
+                                            .into(),
+                                            cx,
+                                        );
+                                    }
                                 }),
                             ))
                             .child(act_btn(
-                                "swarm-export-hf-ollama",
-                                "Export HF / Ollama",
+                                "swarm-refresh-btn",
+                                "Refresh",
                                 Btn::Ghost,
                                 cx.listener(|this, _, _, cx| {
-                                    this.set_local_status_notice(
-                                        concat!(
-                                            "Preview — zero-copy CoW export for Hugging Face cache & ",
-                                            "Ollama is not wired yet (no files modified)."
-                                        )
-                                        .into(),
-                                        cx,
-                                    );
+                                    this.refresh_swarm_runtime_async(cx);
                                 }),
                             )),
                         cx,
@@ -736,16 +1126,71 @@ impl WorkspaceWindow {
                 ],
                 cx,
             ))
-            .when_some(pending_p2p, |el, repo| {
-                let repo_c = repo.clone();
+            .when_some(pending_p2p, |el, target| {
+                let target_go = target.clone();
                 el.child(
                     section_card(
                         "swarm-p2p-confirm-card",
-                        format!("Confirm Confined P2P Download · {repo}"),
+                        format!(
+                            "Confirm Confined P2P Download · {} ({})",
+                            target.repo_id(),
+                            target.source_label()
+                        ),
                         Some(
                             concat!(
-                                "BitTorrent downloads expose your IP address to public trackers ",
-                                "and peers. Seeding remains OFF unless separately enabled."
+                                "Confined P2P downloads run with uploads disabled inside OS ",
+                                "confinement, but still expose your IP address to public ",
+                                "trackers and peers. Seeding remains OFF unless separately enabled."
+                            )
+                            .into(),
+                        ),
+                        cx,
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(btn(
+                                "swarm-p2p-confirm-go",
+                                "Download via Confined P2P",
+                                Btn::Primary,
+                                !online_ok || !posture_p2p_allowed,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.start_swarm_download_target(
+                                        target_go.clone(),
+                                        DownloadTransportMode::P2pConfined,
+                                        true,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(act_btn(
+                                "swarm-p2p-confirm-cancel",
+                                "Cancel",
+                                Btn::Ghost,
+                                cx.listener(|this, _, _, cx| {
+                                    swarm_ui_entity(&this.window_id, cx).update(cx, |s, cx| {
+                                        s.pending_p2p_target = None;
+                                        cx.notify();
+                                    });
+                                    this.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = None);
+                                }),
+                            )),
+                    ),
+                )
+            })
+            .when_some(last_adopted, |el, adopted| {
+                let adopted_open = adopted.clone();
+                el.child(
+                    section_card(
+                        "swarm-adopted-chat-card",
+                        format!("Ready for Local Chat · {}", adopted.display_name),
+                        Some(
+                            format!(
+                                "model_id: {} · file: {} · format: {} · {}",
+                                adopted.model_id,
+                                adopted.filename,
+                                adopted.format.to_uppercase(),
+                                format_bytes(adopted.total_bytes)
                             )
                             .into(),
                         ),
@@ -755,108 +1200,369 @@ impl WorkspaceWindow {
                         h_flex()
                             .gap_2()
                             .child(act_btn(
-                                "swarm-p2p-confirm-go",
-                                "Download via Confined P2P",
+                                "swarm-open-adopted-chat",
+                                "Use in Chat",
                                 Btn::Primary,
-                                cx.listener(move |this, _, _, cx| {
-                                    let live = this.session.read(cx).clone();
-                                    if !direct_downloads_allowed(
-                                        live.security_profile,
-                                        live.offline_session_enforced,
-                                    ) {
-                                        this.update_local_ui(cx, |s| {
-                                            s.swarm_pending_p2p_repo = None;
-                                            s.status_notice = Some(blocked_download_reason(
-                                                live.security_profile,
-                                                live.offline_session_enforced,
-                                            ));
-                                        });
-                                        return;
-                                    }
-                                    let rc = repo_c.clone();
-                                    this.update_local_ui(cx, |s| {
-                                        s.download_gen = s.download_gen.saturating_add(1);
-                                        s.swarm_pending_p2p_repo = None;
-                                        let seed_state = if s.swarm_seeding_enabled {
-                                            format!("seeding ON · cap {} KiB/s", s.swarm_upload_kib_s)
-                                        } else {
-                                            "seeding OFF".into()
-                                        };
-                                        s.status_notice = Some(format!(
-                                            "Staged Confined P2P download for {rc} ({seed_state}; \
-                                             preview — live P2P downloader not wired yet, no network bytes downloaded)."
-                                        ));
-                                    });
+                                cx.listener(move |this, _, window, cx| {
+                                    let _ = this.service.model_share_use_adopted_in_chat(&adopted_open);
+                                    this.select_sphere(CloakSphere::Chat, window, cx);
                                 }),
                             ))
                             .child(act_btn(
-                                "swarm-p2p-confirm-cancel",
-                                "Cancel",
+                                "swarm-view-in-local-models",
+                                "View in Local Models",
                                 Btn::Ghost,
                                 cx.listener(|this, _, _, cx| {
-                                    this.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = None);
+                                    this.navigate_local_page(
+                                        crate::spheres::local::registry::LocalPage::Models,
+                                        cx,
+                                    );
                                 }),
                             )),
                     ),
                 )
             })
-            .when_some(filter_input, |el, inp| el.child(Input::new(&inp).id("swarm-catalog-search").w_full()))
-            .child(render_virtual_or_empty(
-                filtered,
-                (
-                    "swarm-empty-state",
-                    "No OpenFace witness entries match",
-                    "Clear the search filter or inspect a local .torrent / magnet link offline.",
-                    None,
-                ),
-                "swarm-catalog-virtual",
-                (if narrow_320 { 116.0 } else { 86.0 }, 340.0),
-                &swarm_scroll,
-                cx,
-                move |_this, item, _ix, _win, cx| {
-                    let (repo_for_dl, witness_ok) = (item.repo_id.clone(), item.witness_verified);
-                    vrow_line(
-                        format!("swarm-row-{}", item.id),
-                        middle_truncate(&item.repo_id, 64),
+            .when(!live_transfers.is_empty(), |el| {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                if active_transfer_count > 0 {
+                    rows.push(action_row(
+                        "Active Swarm Transfers",
                         format!(
-                            "rev {} · {} · {} · {} · {} · {}",
-                            middle_truncate(&item.revision, 14),
-                            item.size_label,
-                            human_plural(item.seeders as usize, "peer", "peers"),
-                            item.health_label,
-                            if witness_ok { "OpenFace Ed25519 verified" } else { "Unverified witness (P2P blocked)" },
-                            middle_truncate(&item.source_url, 48)
+                            "{} running inside Cloak's transfer boundary.",
+                            human_plural(active_transfer_count, "transfer", "transfers")
                         ),
-                        btn(
-                            format!("swarm-dl-{}", item.id),
-                            if transport == SwarmTransportMode::ConfinedP2p { "P2P" } else { "HTTPS 8x" },
-                            Btn::Primary,
-                            !online_ok || (transport == SwarmTransportMode::ConfinedP2p && !witness_ok),
-                            cx.listener(move |this, _, _, cx| {
-                                if !this.require_local_downloads_allowed(cx) {
-                                    return;
-                                }
-                                let repo_c = repo_for_dl.clone();
-                                this.update_local_ui(cx, |s| {
-                                    if s.swarm_transport == SwarmTransportMode::ConfinedP2p {
-                                        if !witness_ok {
-                                            s.status_notice = Some("Refused P2P: OpenFace Ed25519 witness missing.".into());
-                                        } else {
-                                            s.swarm_pending_p2p_repo = Some(repo_c);
-                                        }
-                                    } else {
-                                        s.download_gen = s.download_gen.saturating_add(1);
-                                        s.status_notice = Some(format!(
-                                            "Staged 8x HTTPS download for {repo_c} (preview — no bytes downloaded)."
-                                        ));
-                                    }
-                                });
-                            }),
+                        ("swarm-stop-all-btn", "Stop All Transfers", Btn::Danger, false),
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_swarm_transfers_async(None, cx);
+                        }),
+                        cx,
+                    ));
+                }
+                for tr in live_transfers.iter().take(8) {
+                    rows.push(render_live_transfer_row(tr, cx).into_any_element());
+                }
+                el.child(grouped_rows("swarm-live-transfers-group", rows, cx))
+            })
+            .when_some(last_dedupe_report, |el, rep| {
+                let can_apply = rep.dry_run && rep.duplicate_files > 0 && !running_dedupe;
+                el.child(
+                    section_card(
+                        "swarm-dedupe-report-card",
+                        format!(
+                            "Weight Cache Dedupe · {} scanned · {} duplicate(s)",
+                            format_thousands(rep.files_scanned as u64),
+                            format_thousands(rep.duplicate_files as u64)
+                        ),
+                        Some(
+                            format!(
+                                "Reclaimable: {} · Reclaimed: {} · {}",
+                                format_bytes(rep.reclaimable_bytes),
+                                format_bytes(rep.reclaimed_bytes),
+                                rep.note
+                            )
+                            .into(),
                         ),
                         cx,
                     )
+                    .when(can_apply, |card| {
+                        card.child(act_btn(
+                            "swarm-cache-dedupe-apply",
+                            format!(
+                                "Apply OS CoW Dedupe ({})",
+                                format_bytes(rep.reclaimable_bytes)
+                            ),
+                            Btn::Primary,
+                            cx.listener(|this, _, _, cx| {
+                                this.trigger_swarm_dedupe(true, cx);
+                            }),
+                        ))
+                    }),
+                )
+            })
+            .when_some(last_hf_export, |el, hf| {
+                el.child(section_card(
+                    "swarm-hf-export-card",
+                    format!("Exported to Hugging Face Cache · {}", hf.repo_id),
+                    Some(
+                        format!(
+                            "{} ({}) · {} CoW clone(s), {} atomic copy(ies) · {}",
+                            human_plural(hf.files_written, "file", "files"),
+                            format_bytes(hf.total_bytes),
+                            hf.cow_clones,
+                            hf.atomic_copies,
+                            middle_truncate(&hf.repo_cache_dir, 64)
+                        )
+                        .into(),
+                    ),
+                    cx,
+                ))
+            })
+            .when_some(last_ollama_export, |el, ol| {
+                let cmd = ol.command_hint.clone();
+                el.child(
+                    section_card(
+                        "swarm-ollama-export-card",
+                        format!("Prepared Ollama Modelfile · {}", ol.model_name),
+                        Some(
+                            format!(
+                                "Isolated GGUF + owner-only Modelfile ready: {}",
+                                middle_truncate(&ol.command_hint, 80)
+                            )
+                            .into(),
+                        ),
+                        cx,
+                    )
+                    .child(act_btn(
+                        "swarm-ollama-copy-cmd",
+                        "Copy ollama create command",
+                        Btn::Ghost,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                            this.set_local_status_notice(
+                                format!("Copied Ollama command: {cmd}"),
+                                cx,
+                            );
+                        }),
+                    )),
+                )
+            })
+            .when(break_mode == BreakUiMode::Normal && !committed_installs.is_empty(), |el| {
+                let rows: Vec<AnyElement> = committed_installs
+                    .iter()
+                    .map(|inst| {
+                        let block_reason = seed_blocks.get(&inst.install_id).copied();
+                        let flags = CommittedInstallRowFlags {
+                            seed_block: block_reason,
+                            online_ok,
+                            posture_p2p_allowed,
+                            seeding_on,
+                            adopting: running_adopt_id.as_deref()
+                                == Some(inst.install_id.as_str()),
+                            running_export,
+                        };
+                        render_committed_install_row(inst, flags, cx).into_any_element()
+                    })
+                    .collect();
+                el.child(section_header(
+                    "Committed Verified Swarm Bundles",
+                    Some(
+                        concat!(
+                            "SHA-256 verified installs ready to adopt into Local Chat, ",
+                            "export to HF/Ollama, or seed when permitted."
+                        )
+                        .into(),
+                    ),
+                    cx,
+                ))
+                .child(grouped_rows("swarm-committed-installs-group", rows, cx))
+            })
+            .when_some(
+                (break_mode == BreakUiMode::Normal).then_some(pirateface_home).flatten(),
+                |el, pf| {
+                    let mut rows: Vec<AnyElement> = Vec::new();
+                    for sp in pf.spotlights.iter().take(6) {
+                        let repo = sp.repo_id.clone();
+                        let ih = (!sp.infohash.is_empty()).then(|| sp.infohash.clone());
+                        let lic = sp.license.clone();
+                        rows.push(
+                            vrow_line(
+                                format!("swarm-pf-spot-{}", sp.repo_id),
+                                format!("Spotlight · {}", middle_truncate(&sp.repo_id, 56)),
+                                format!(
+                                    "{} · {} · {} · {}",
+                                    format_bytes(sp.size_bytes),
+                                    human_plural(sp.seeders as usize, "seeder", "seeders"),
+                                    sp.license.as_deref().unwrap_or("license unspecified"),
+                                    pick(
+                                        sp.openface_witness_verified,
+                                        "Cross-verified in OpenFace snapshot",
+                                        "PirateFace SHA-256 verified"
+                                    )
+                                ),
+                                btn(
+                                    format!("swarm-pf-dl-{}", sp.repo_id),
+                                    if transport == SwarmTransportMode::ConfinedP2p {
+                                        "P2P"
+                                    } else {
+                                        "HTTPS 8x"
+                                    },
+                                    Btn::Primary,
+                                    !online_ok
+                                        || (transport == SwarmTransportMode::ConfinedP2p
+                                            && !posture_p2p_allowed),
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.handle_swarm_download_click(
+                                            PendingSwarmTarget::PirateFace {
+                                                repo_id: repo.clone(),
+                                                expected_revision: None,
+                                                expected_infohash: ih.clone(),
+                                                license_hint: lic.clone(),
+                                            },
+                                            true,
+                                            cx,
+                                        );
+                                    }),
+                                ),
+                                cx,
+                            )
+                            .into_any_element(),
+                        );
+                    }
+                    if rows.is_empty() {
+                        el
+                    } else {
+                        el.child(section_header(
+                            "PirateFace Spotlight",
+                            Some(pf.note.into()),
+                            cx,
+                        ))
+                        .child(grouped_rows("swarm-pirateface-group", rows, cx))
+                    }
                 },
-            ))
+            )
+            .when_some(filter_input, |el, inp| {
+                el.child(Input::new(&inp).id("swarm-catalog-search").w_full())
+            })
+            .child(if break_mode == BreakUiMode::Normal {
+                render_virtual_or_empty(
+                    filtered_real,
+                    (
+                        "swarm-empty-state",
+                        "No cached OpenFace snapshot entries on this device",
+                        concat!(
+                            "Click Sync OpenFace Snapshot in Private cloud to download the ",
+                            "Ed25519-verified offline catalog, or load PirateFace Spotlight."
+                        ),
+                        None,
+                    ),
+                    "swarm-catalog-virtual",
+                    (if narrow_320 { 116.0 } else { 88.0 }, 340.0),
+                    &swarm_scroll,
+                    cx,
+                    move |_this, row, _ix, _win, cx| {
+                        let it = &row.item;
+                        let witness_ok = it.locally_verified_witnesses > 0;
+                        let sel = row.selection.clone();
+                        let repo_id = it.repo_id.clone();
+                        let url = if it.upstream_url.is_empty() {
+                            format!("https://huggingface.co/{}", it.repo_id)
+                        } else {
+                            it.upstream_url.clone()
+                        };
+                        vrow_line(
+                            format!("swarm-row-{}", sel.id),
+                            middle_truncate(&it.repo_id, 64),
+                            format!(
+                                "rev {} · {} · {} · {} · {} · {}",
+                                middle_truncate(&it.revision, 14),
+                                format_bytes(it.total_size_bytes),
+                                human_plural(it.seeder_count as usize, "peer", "peers"),
+                                it.health,
+                                if witness_ok {
+                                    format!(
+                                        "{} Ed25519 verified",
+                                        human_plural(
+                                            it.locally_verified_witnesses,
+                                            "witness",
+                                            "witnesses"
+                                        )
+                                    )
+                                } else {
+                                    "Unverified witness (P2P blocked)".into()
+                                },
+                                middle_truncate(&url, 44)
+                            ),
+                            btn(
+                                format!("swarm-dl-{}", sel.id),
+                                if transport == SwarmTransportMode::ConfinedP2p {
+                                    "P2P"
+                                } else {
+                                    "HTTPS 8x"
+                                },
+                                Btn::Primary,
+                                !online_ok
+                                    || row.download_issue.is_some()
+                                    || (transport == SwarmTransportMode::ConfinedP2p
+                                        && (!witness_ok || !posture_p2p_allowed)),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.handle_swarm_download_click(
+                                        PendingSwarmTarget::OpenFace {
+                                            repo_id: repo_id.clone(),
+                                            selection: Box::new(sel.clone()),
+                                        },
+                                        witness_ok,
+                                        cx,
+                                    );
+                                }),
+                            ),
+                            cx,
+                        )
+                    },
+                )
+            } else {
+                render_virtual_or_empty(
+                    filtered_stress,
+                    (
+                        "swarm-empty-state",
+                        "No OpenFace witness entries match",
+                        "Clear the search filter or switch /break-ui mode.",
+                        None,
+                    ),
+                    "swarm-catalog-virtual",
+                    (if narrow_320 { 116.0 } else { 86.0 }, 340.0),
+                    &swarm_scroll,
+                    cx,
+                    move |_this, item, _ix, _win, cx| {
+                        let (repo_for_dl, witness_ok) =
+                            (item.repo_id.clone(), item.witness_verified);
+                        vrow_line(
+                            format!("swarm-row-{}", item.id),
+                            middle_truncate(&item.repo_id, 64),
+                            format!(
+                                "rev {} · {} · {} · {} · {} · {}",
+                                middle_truncate(&item.revision, 14),
+                                item.size_label,
+                                human_plural(item.seeders as usize, "peer", "peers"),
+                                item.health_label,
+                                if witness_ok {
+                                    "OpenFace Ed25519 verified"
+                                } else {
+                                    "Unverified witness (P2P blocked)"
+                                },
+                                middle_truncate(&item.source_url, 48)
+                            ),
+                            btn(
+                                format!("swarm-dl-{}", item.id),
+                                if transport == SwarmTransportMode::ConfinedP2p {
+                                    "P2P"
+                                } else {
+                                    "HTTPS 8x"
+                                },
+                                Btn::Primary,
+                                !online_ok
+                                    || (transport == SwarmTransportMode::ConfinedP2p && !witness_ok),
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.require_local_downloads_allowed(cx) {
+                                        return;
+                                    }
+                                    let repo_c = repo_for_dl.clone();
+                                    this.set_local_status_notice(
+                                        format!(
+                                            concat!(
+                                                "Stress fixture row '{}' is synthetic ",
+                                                "(/break-ui mode; switch to Normal for live transfers)."
+                                            ),
+                                            repo_c
+                                        ),
+                                        cx,
+                                    );
+                                }),
+                            ),
+                            cx,
+                        )
+                    },
+                )
+            })
     }
 
     /// Resolves the isolated writable `models/` directory for this desktop service instance
@@ -874,7 +1580,8 @@ impl WorkspaceWindow {
 
     /// Attaches one per-window observer to `self.session` so any policy downgrade (`Local only`,
     /// `Anonymous cloud`, or `Offline Session`) immediately cancels & aborts in-flight model
-    /// downloads even while the user is viewing another sphere (State-Machine Invariant #5).
+    /// downloads AND stops confined Swarm transfers/seeding even while viewing another sphere
+    /// (State-Machine Invariant #5).
     fn ensure_local_session_policy_observer(&self, cx: &mut Context<Self>) {
         let ent = local_ui_entity(&self.window_id, cx);
         if ent.read(cx)._session_policy_sub.is_some() {
@@ -892,6 +1599,36 @@ impl WorkspaceWindow {
                 cx.notify();
                 aborted
             });
+            let existing_swarm = cx
+                .has_global::<SwarmUiGlobal>()
+                .then(|| {
+                    cx.global::<SwarmUiGlobal>()
+                        .windows
+                        .get(&this.window_id)
+                        .cloned()
+                })
+                .flatten();
+            let swarm_changed = if let Some(swarm_ent) = existing_swarm {
+                swarm_ent.update(cx, |sw, cx| {
+                    let changed = sw.enforce_policy_teardown(
+                        live.policy_epoch,
+                        live.security_profile,
+                        live.offline_session_enforced,
+                    );
+                    cx.notify();
+                    changed
+                })
+            } else {
+                false
+            };
+            if swarm_changed
+                || !direct_downloads_allowed(live.security_profile, live.offline_session_enforced)
+            {
+                this.service.model_share_enforce_policy_teardown_async(
+                    live.security_profile,
+                    live.offline_session_enforced,
+                );
+            }
             if let Some((spec, models_dir)) = aborted {
                 this.inspect_aborted_model_on_disk_async(spec, models_dir, cx);
             }
@@ -951,11 +1688,12 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    /// Generation-token guarded, strictly read-only background scan of `local_models_dir()`
-    /// so previously downloaded, partially downloaded, or externally deleted models reflect
-    /// live `InstalledModelStatus` on disk.
+    /// Generation-token guarded, strictly read-only background scan of `local_models_dir()`,
+    /// encrypted KV cache metadata, and previously adopted Swarm pins (zero disk I/O in `render()`).
     pub(crate) fn refresh_local_models_disk_status(&self, cx: &mut Context<Self>) {
         let models_dir = self.local_models_dir();
+        let data_dir = self.service.data_dir();
+        let svc_bg = self.service.clone();
         let ent = local_ui_entity(&self.window_id, cx);
         let (captured_gen, tracked_specs) = ent.update(cx, |s, _| {
             s.model_disk_scan_gen = s.model_disk_scan_gen.saturating_add(1);
@@ -969,7 +1707,7 @@ impl WorkspaceWindow {
         });
         let weak_ent = ent.downgrade();
         cx.spawn(async move |weak_self, cx| {
-            let scanned = cx
+            let (scanned, kv_entries, kv_bytes) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut found = scan_local_models_dir_readonly(&models_dir);
@@ -983,7 +1721,9 @@ impl WorkspaceWindow {
                             }
                         }
                     }
-                    found
+                    let (kv_n, kv_b) = inspect_kv_cache_readonly(&data_dir);
+                    let _ = svc_bg.model_share_sync_pinned_adopted_models();
+                    (found, kv_n, kv_b)
                 })
                 .await;
             let _ = weak_ent.update(cx, |s, cx| {
@@ -991,9 +1731,111 @@ impl WorkspaceWindow {
                     return;
                 }
                 s.observed_model_statuses = scanned;
+                s.kv_cache_entries = kv_entries;
+                s.kv_cache_bytes = kv_bytes;
                 cx.notify();
             });
             let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Refreshes Wave 2A's off-lock `Arc<[LocalPickerModel]>` cache on GPUI's background
+    /// executor so UI rendering never stalls and `WorkspaceWindow`'s event-driven wakeup loop
+    /// stays deterministic under `#[gpui_kit::test]` (avoids waking GPUI's `TestScheduler`
+    /// from a foreign Tokio thread via `broadcast_workspace_update`).
+    fn refresh_local_models_cache_async(&self, cx: &mut Context<Self>) {
+        let svc = self.service.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = svc.workspace_refresh_local_models();
+            })
+            .detach();
+    }
+
+    /// Generation-token guarded deletion of an installed curated model in `local_models_dir()`,
+    /// preserving shared `mmproj`/draft sidecars and immediately refreshing Chat's off-lock
+    /// `Arc<[LocalPickerModel]>` cache on GPUI's background executor.
+    pub(crate) fn delete_installed_local_model(
+        &mut self,
+        model_id: &str,
+        display_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let ent = local_ui_entity(&self.window_id, cx);
+        let pinned_id = resolve_downloadable_model_spec(model_id).map(|s| s.id);
+        let target_id = pinned_id.clone().unwrap_or_else(|| model_id.to_owned());
+        let is_downloading = ent
+            .read(cx)
+            .active_download
+            .as_ref()
+            .is_some_and(|dl| dl.matches_model(model_id, pinned_id.as_deref()));
+        if is_downloading {
+            self.set_local_status_notice(
+                format!("Cancel the active download for {display_name} before deleting it."),
+                cx,
+            );
+            return;
+        }
+        let models_dir = self.local_models_dir();
+        let captured_gen = ent.update(cx, |s, cx| {
+            s.model_disk_scan_gen = s.model_disk_scan_gen.saturating_add(1);
+            s.status_notice = Some(format!("Removing {display_name} from local disk…"));
+            cx.notify();
+            s.model_disk_scan_gen
+        });
+        let weak_ent = ent.downgrade();
+        let req_id = model_id.to_owned();
+        let del_id = target_id.clone();
+        let name_for_task = display_name.to_owned();
+        cx.spawn(async move |weak_self, cx| {
+            let del_res = cx
+                .background_executor()
+                .spawn(async move { delete_curated_model_on_disk(&models_dir, &del_id) })
+                .await;
+            let mut deleted_ok = false;
+            let _ = weak_ent.update(cx, |s, cx| {
+                if s.model_disk_scan_gen != captured_gen {
+                    return;
+                }
+                match del_res {
+                    Ok(out) => {
+                        deleted_ok = true;
+                        s.observed_model_statuses.remove(&target_id);
+                        s.observed_model_statuses.remove(&req_id);
+                        if s.selected_model_id.as_deref() == Some(req_id.as_str())
+                            || s.selected_model_id.as_deref() == Some(target_id.as_str())
+                        {
+                            s.selected_model_id = None;
+                        }
+                        let note = if out.removed_files.is_empty() && !out.removed_dir {
+                            format!("{name_for_task} was already absent from disk.")
+                        } else if out.preserved_sidecars.is_empty() {
+                            format!(
+                                "Deleted {name_for_task} ({}).",
+                                human_plural(out.removed_files.len(), "file", "files")
+                            )
+                        } else {
+                            format!(
+                                "Deleted {name_for_task} ({}; preserved {} shared sidecar).",
+                                human_plural(out.removed_files.len(), "file", "files"),
+                                out.preserved_sidecars.len()
+                            )
+                        };
+                        s.status_notice = Some(note);
+                    }
+                    Err(err) => {
+                        s.status_notice = Some(format!("Could not delete {name_for_task}: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |this, cx| {
+                if deleted_ok {
+                    this.refresh_local_models_cache_async(cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1336,6 +2178,7 @@ impl WorkspaceWindow {
                 }
 
                 if let Some(outcome) = finished_outcome {
+                    let mut should_refresh_picker = false;
                     let _ = weak_ent.update(cx, |s, cx| {
                         if s.download_gen != next_gen {
                             return;
@@ -1345,6 +2188,7 @@ impl WorkspaceWindow {
                         }
                         match outcome {
                             ModelDownloadOutcome::Completed { receipt, status } => {
+                                should_refresh_picker = true;
                                 let notice = if status.installed {
                                     format!(
                                         "Installed and verified {name_for_task} ({} across {}, SHA-256 receipt {}).",
@@ -1379,7 +2223,12 @@ impl WorkspaceWindow {
                         }
                         cx.notify();
                     });
-                    let _ = weak_self.update(cx, |_, cx| cx.notify());
+                    let _ = weak_self.update(cx, |this, cx| {
+                        if should_refresh_picker {
+                            this.refresh_local_models_cache_async(cx);
+                        }
+                        cx.notify();
+                    });
                     break;
                 }
 
@@ -1414,6 +2263,7 @@ impl WorkspaceWindow {
                                 )
                             })
                             .await;
+                        let was_installed = status.installed;
                         let saved = status.installed_bytes.saturating_add(status.partial_bytes);
                         let final_notice = if status.installed {
                             format!(
@@ -1439,7 +2289,12 @@ impl WorkspaceWindow {
                             s.status_notice = Some(final_notice);
                             cx.notify();
                         });
-                        let _ = weak_self.update(cx, |_, cx| cx.notify());
+                        let _ = weak_self.update(cx, |this, cx| {
+                            if was_installed {
+                                this.refresh_local_models_cache_async(cx);
+                            }
+                            cx.notify();
+                        });
                     }
                     break;
                 }
@@ -1495,6 +2350,1034 @@ impl WorkspaceWindow {
         })
         .detach();
     }
+
+    /// Off-thread, generation-fenced refresh of `ShareRuntimeManager::snapshot`, OS sandbox
+    /// posture, and locally verified offline OpenFace snapshot rows (zero disk I/O in `render()`).
+    pub(crate) fn refresh_swarm_runtime_async(&self, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, _| {
+            s.initialized = true;
+            s.snapshot_gen = s.snapshot_gen.saturating_add(1);
+            s.snapshot_gen
+        });
+        let svc = self.service.clone();
+        let weak_sw = swarm_ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let (posture, snap_res, offline_rows) = cx
+                .background_executor()
+                .spawn(async move {
+                    let posture = svc.model_share_sandbox_posture();
+                    let snap = svc.model_share_snapshot();
+                    let _ = svc.model_share_sync_pinned_adopted_models();
+                    let q = OpenFaceBrowseQuery {
+                        limit: Some(250),
+                        ..OpenFaceBrowseQuery::default()
+                    };
+                    let rows = svc
+                        .model_share_search_offline_catalog(&q)
+                        .map(|r| r.items)
+                        .unwrap_or_default();
+                    (posture, snap, rows)
+                })
+                .await;
+            let has_active = snap_res.as_ref().is_ok_and(|s| {
+                s.live_transfers
+                    .iter()
+                    .any(|t| is_active_transfer_phase(&t.phase))
+            });
+            let _ = weak_sw.update(cx, |s, cx| {
+                if s.snapshot_gen != captured_gen {
+                    return;
+                }
+                s.sandbox_posture = Some(posture);
+                if let Ok(snap) = snap_res {
+                    s.runtime_snapshot = Some(snap);
+                }
+                s.offline_rows = offline_rows;
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |this, cx| {
+                if has_active {
+                    this.ensure_swarm_transfer_poller(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// On-demand 500ms poller active ONLY while `ShareRuntimeManager` has an in-flight transfer
+    /// or seed session; exits automatically when idle or when the window closes.
+    fn ensure_swarm_transfer_poller(&self, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let already = swarm_ent.update(cx, |s, _| {
+            if s.poll_active {
+                true
+            } else {
+                s.poll_active = true;
+                false
+            }
+        });
+        if already {
+            return;
+        }
+        let svc = self.service.clone();
+        let weak_sw = swarm_ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let svc_bg = svc.clone();
+                let snap = cx
+                    .background_executor()
+                    .spawn(async move { svc_bg.model_share_snapshot() })
+                    .await;
+                let mut still_active = false;
+                let updated = weak_sw.update(cx, |s, cx| {
+                    if let Ok(snap_ok) = snap {
+                        still_active = snap_ok
+                            .live_transfers
+                            .iter()
+                            .any(|t| is_active_transfer_phase(&t.phase));
+                        s.runtime_snapshot = Some(snap_ok);
+                    }
+                    if !still_active {
+                        s.poll_active = false;
+                    }
+                    cx.notify();
+                });
+                let alive = weak_self.update(cx, |_, cx| cx.notify()).is_ok();
+                if updated.is_err() || !alive || !still_active {
+                    let _ = weak_sw.update(cx, |s, _| s.poll_active = false);
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_openface_snapshot_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.require_local_downloads_allowed(cx) {
+            return;
+        }
+        let (profile, offline) = self.service.model_share_live_policy();
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, cx| {
+            s.catalog_gen = s.catalog_gen.saturating_add(1);
+            s.syncing_snapshot = true;
+            cx.notify();
+            s.catalog_gen
+        });
+        let share = self.service.model_share_service();
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            let sync = share
+                .sync_offline_snapshot(None, false, false, profile, offline)
+                .await?;
+            let q = OpenFaceBrowseQuery {
+                limit: Some(250),
+                ..OpenFaceBrowseQuery::default()
+            };
+            let rows = share
+                .search_offline_catalog(&q)
+                .map(|r| r.items)
+                .unwrap_or_default();
+            Ok::<_, cloak_desktop_service::domains::model_share::OpenFaceError>((sync, rows))
+        });
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let Some(res) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+                let _ = weak_sw.update(cx, |s, cx| {
+                    if s.catalog_gen == captured_gen {
+                        s.syncing_snapshot = false;
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+            let mut notice = None;
+            let mut stale = true;
+            let _ = weak_sw.update(cx, |s, cx| {
+                if s.catalog_gen != captured_gen {
+                    return;
+                }
+                stale = false;
+                s.syncing_snapshot = false;
+                match res {
+                    Ok((sync, rows)) => {
+                        let count = rows.len();
+                        s.offline_rows = rows;
+                        notice = Some(format!(
+                            "Synced OpenFace snapshot ({} verified entries; {} ready offline).",
+                            format_thousands(sync.verified_entries as u64),
+                            format_thousands(count as u64)
+                        ));
+                    }
+                    Err(err) => {
+                        notice = Some(format!("OpenFace snapshot sync failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            if !stale {
+                if let Some(msg) = notice {
+                    let _ = weak_ui.update(cx, |u, cx| {
+                        u.status_notice = Some(msg);
+                        cx.notify();
+                    });
+                }
+                let _ = weak_self.update(cx, |this, cx| {
+                    this.refresh_swarm_runtime_async(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_pirateface_home_fetch(&mut self, cx: &mut Context<Self>) {
+        if !self.require_local_downloads_allowed(cx) {
+            return;
+        }
+        let (profile, offline) = self.service.model_share_live_policy();
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, cx| {
+            s.catalog_gen = s.catalog_gen.saturating_add(1);
+            s.fetching_pirateface = true;
+            cx.notify();
+            s.catalog_gen
+        });
+        let share = self.service.model_share_service();
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            share.fetch_pirateface_home(None, profile, offline).await
+        });
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let Some(res) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+                let _ = weak_sw.update(cx, |s, cx| {
+                    if s.catalog_gen == captured_gen {
+                        s.fetching_pirateface = false;
+                        cx.notify();
+                    }
+                });
+                return;
+            };
+            let mut notice = None;
+            let _ = weak_sw.update(cx, |s, cx| {
+                if s.catalog_gen != captured_gen {
+                    return;
+                }
+                s.fetching_pirateface = false;
+                match res {
+                    Ok(home) => {
+                        let n = home.spotlights.len();
+                        s.pirateface_home = Some(home);
+                        notice = Some(format!(
+                            "Loaded {} PirateFace Spotlight listing(s).",
+                            format_thousands(n as u64)
+                        ));
+                    }
+                    Err(err) => {
+                        notice = Some(format!("PirateFace Spotlight lookup failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(msg) = notice {
+                let _ = weak_ui.update(cx, |u, cx| {
+                    u.status_notice = Some(msg);
+                    cx.notify();
+                });
+            }
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn handle_swarm_download_click(
+        &mut self,
+        target: PendingSwarmTarget,
+        witness_ok: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.require_local_downloads_allowed(cx) {
+            return;
+        }
+        let transport = local_ui_entity(&self.window_id, cx)
+            .read(cx)
+            .swarm_transport;
+        if transport == SwarmTransportMode::ConfinedP2p {
+            if !witness_ok {
+                self.set_local_status_notice(
+                    "Refused Confined P2P: OpenFace Ed25519 witness attestation missing.".into(),
+                    cx,
+                );
+                return;
+            }
+            let posture = self.service.model_share_sandbox_posture();
+            if !posture.p2p_allowed() {
+                self.set_local_status_notice(
+                    format!("Confined P2P unavailable: {}", posture.detail),
+                    cx,
+                );
+                return;
+            }
+            let repo_label = target.repo_id().to_owned();
+            swarm_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+                s.pending_p2p_target = Some(target);
+                cx.notify();
+            });
+            self.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = Some(repo_label));
+        } else {
+            self.start_swarm_download_target(target, DownloadTransportMode::HttpsOnly, false, cx);
+        }
+    }
+
+    fn start_swarm_download_target(
+        &mut self,
+        target: PendingSwarmTarget,
+        transport_mode: DownloadTransportMode,
+        explicit_p2p_consent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_local_session_policy_observer(cx);
+        if !self.require_local_downloads_allowed(cx) {
+            swarm_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+                s.pending_p2p_target = None;
+                cx.notify();
+            });
+            self.update_local_ui(cx, |s| s.swarm_pending_p2p_repo = None);
+            return;
+        }
+        let (profile, offline) = self.service.model_share_live_policy();
+        let repo_label = target.repo_id().to_owned();
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, cx| {
+            s.action_gen = s.action_gen.saturating_add(1);
+            s.pending_p2p_target = None;
+            cx.notify();
+            s.action_gen
+        });
+        self.update_local_ui(cx, |s| {
+            s.swarm_pending_p2p_repo = None;
+            s.status_notice = Some(format!(
+                "Starting {} transfer for {repo_label}…",
+                if matches!(transport_mode, DownloadTransportMode::P2pConfined) {
+                    "confined P2P"
+                } else {
+                    "8x parallel HTTPS"
+                }
+            ));
+        });
+
+        let share = self.service.model_share_service();
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            match target {
+                PendingSwarmTarget::OpenFace { selection, .. } => {
+                    share
+                        .start_openface_download(
+                            SwarmOpenFaceStartInput {
+                                selection: *selection,
+                                include_patterns: Vec::new(),
+                                transport_mode,
+                                allow_dht: false,
+                                explicit_p2p_consent,
+                            },
+                            profile,
+                            offline,
+                        )
+                        .await
+                }
+                PendingSwarmTarget::PirateFace {
+                    repo_id,
+                    expected_revision,
+                    expected_infohash,
+                    license_hint,
+                } => {
+                    share
+                        .start_pirateface_download(
+                            SwarmPirateFaceStartInput {
+                                api_base: None,
+                                repo_id,
+                                quant: None,
+                                include_patterns: Vec::new(),
+                                license_hint,
+                                expected_revision,
+                                expected_infohash,
+                                expected_manifest_fingerprint: None,
+                                transport_mode,
+                                allow_dht: false,
+                                explicit_p2p_consent,
+                            },
+                            profile,
+                            offline,
+                        )
+                        .await
+                }
+            }
+        });
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let Some(res) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+                return;
+            };
+            let stale = weak_sw
+                .read_with(cx, |s, _| s.action_gen != captured_gen)
+                .unwrap_or(true);
+            if stale {
+                if res.is_ok() {
+                    let _ = weak_self.update(cx, |this, _| {
+                        let (live_p, live_off) = this.service.model_share_live_policy();
+                        if !direct_downloads_allowed(live_p, live_off) {
+                            this.service
+                                .model_share_enforce_policy_teardown_async(live_p, live_off);
+                        }
+                    });
+                }
+                return;
+            }
+            let (msg, started) = match res {
+                Ok(st) => (
+                    format!(
+                        "Started {} transfer for {} (job {}, {}).",
+                        st.kind,
+                        st.repo_id,
+                        st.id,
+                        format_bytes(st.total_bytes)
+                    ),
+                    true,
+                ),
+                Err(err) => (
+                    format!("Could not start Swarm transfer for {repo_label}: {err}"),
+                    false,
+                ),
+            };
+            let _ = weak_ui.update(cx, |u, cx| {
+                u.status_notice = Some(msg);
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |this, cx| {
+                this.refresh_swarm_runtime_async(cx);
+                if started {
+                    this.ensure_swarm_transfer_poller(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stop_swarm_transfers_async(&mut self, target_id: Option<String>, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, _| {
+            s.action_gen = s.action_gen.saturating_add(1);
+            s.action_gen
+        });
+        let share = self.service.model_share_service();
+        let label = target_id
+            .clone()
+            .unwrap_or_else(|| "all active Swarm transfers".into());
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            share.stop_transfers(target_id.as_deref()).await
+        });
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let Some(res) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+                return;
+            };
+            let stale = weak_sw
+                .read_with(cx, |s, _| s.action_gen != captured_gen)
+                .unwrap_or(true);
+            if stale {
+                return;
+            }
+            let msg = match res {
+                Ok(n) => format!(
+                    "Stopped {} ({label}).",
+                    human_plural(n, "Swarm transfer", "Swarm transfers")
+                ),
+                Err(err) => format!("Stop warning ({label}): {err}"),
+            };
+            let _ = weak_ui.update(cx, |u, cx| {
+                u.status_notice = Some(msg);
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |this, cx| {
+                this.refresh_swarm_runtime_async(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn stop_active_swarm_seeds_async(&mut self, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let seed_ids: Vec<String> = swarm_ent
+            .read(cx)
+            .runtime_snapshot
+            .as_ref()
+            .map(|s| {
+                s.live_transfers
+                    .iter()
+                    .filter(|t| t.kind == "seed" && is_active_transfer_phase(&t.phase))
+                    .map(|t| t.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if seed_ids.is_empty() {
+            return;
+        }
+        let captured_gen = swarm_ent.update(cx, |s, _| {
+            s.action_gen = s.action_gen.saturating_add(1);
+            s.action_gen
+        });
+        let share = self.service.model_share_service();
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            let mut stopped = 0usize;
+            for id in seed_ids {
+                if let Ok(n) = share.stop_transfers(Some(&id)).await {
+                    stopped = stopped.saturating_add(n);
+                }
+            }
+            stopped
+        });
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let Some(n) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+                return;
+            };
+            let stale = weak_sw
+                .read_with(cx, |s, _| s.action_gen != captured_gen)
+                .unwrap_or(true);
+            if stale {
+                return;
+            }
+            if n > 0 {
+                let _ = weak_ui.update(cx, |u, cx| {
+                    u.status_notice = Some(format!(
+                        "Stopped {} after disabling seeding.",
+                        human_plural(n, "active seed", "active seeds")
+                    ));
+                    cx.notify();
+                });
+            }
+            let _ = weak_self.update(cx, |this, cx| {
+                this.refresh_swarm_runtime_async(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_swarm_seed_async(&mut self, install_id: String, cx: &mut Context<Self>) {
+        self.ensure_local_session_policy_observer(cx);
+        if !self.require_local_downloads_allowed(cx) {
+            return;
+        }
+        let (seeding_on, upload_kib) = {
+            let u = local_ui_entity(&self.window_id, cx).read(cx);
+            (u.swarm_seeding_enabled, u.swarm_upload_kib_s)
+        };
+        if !seeding_on {
+            self.set_local_status_notice(
+                "Enable 'Allow seeding' first (seeding stays off by default).".into(),
+                cx,
+            );
+            return;
+        }
+        let (profile, offline) = self.service.model_share_live_policy();
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, _| {
+            s.action_gen = s.action_gen.saturating_add(1);
+            s.action_gen
+        });
+        let share = self.service.model_share_service();
+        let id_c = install_id.clone();
+        let cap_bps = (upload_kib as u64).saturating_mul(1024);
+        let rx = bridge_tokio_oneshot(self.service.runtime_bridge(), async move {
+            share
+                .start_seed_for_install(
+                    SwarmSeedStartInput {
+                        install_id: id_c,
+                        upload_cap_bps: Some(cap_bps),
+                        allow_dht: false,
+                        explicit_seed_consent: true,
+                    },
+                    profile,
+                    offline,
+                )
+                .await
+        });
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let Some(res) = recv_tokio_oneshot(rx, cx.background_executor()).await else {
+                return;
+            };
+            let stale = weak_sw
+                .read_with(cx, |s, _| s.action_gen != captured_gen)
+                .unwrap_or(true);
+            if stale {
+                if res.is_ok() {
+                    let _ = weak_self.update(cx, |this, _| {
+                        let (live_p, live_off) = this.service.model_share_live_policy();
+                        if !direct_downloads_allowed(live_p, live_off) {
+                            this.service
+                                .model_share_enforce_policy_teardown_async(live_p, live_off);
+                        }
+                    });
+                }
+                return;
+            }
+            let (msg, started) = match res {
+                Ok(st) => (
+                    format!(
+                        "Started confined read-only seeding for {} (cap {upload_kib} KiB/s).",
+                        st.repo_id
+                    ),
+                    true,
+                ),
+                Err(err) => (format!("Seeding refused for {install_id}: {err}"), false),
+            };
+            let _ = weak_ui.update(cx, |u, cx| {
+                u.status_notice = Some(msg);
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |this, cx| {
+                this.refresh_swarm_runtime_async(cx);
+                if started {
+                    this.ensure_swarm_transfer_poller(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Adopts a committed Swarm bundle via `adopt_install_for_local_chat`, refreshes Wave 2A's
+    /// off-lock `Arc<[LocalPickerModel]>` cache on GPUI's background executor, and updates Local
+    /// Chat selection so the exact `model_id` / filename is immediately usable.
+    pub(crate) fn adopt_swarm_install_async(&mut self, install_id: String, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, cx| {
+            s.adopt_gen = s.adopt_gen.saturating_add(1);
+            s.running_adopt_id = Some(install_id.clone());
+            cx.notify();
+            s.adopt_gen
+        });
+        let svc = self.service.clone();
+        let id_bg = install_id.clone();
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.model_share_adopt_install_for_chat(&id_bg, true) })
+                .await;
+            let mut adopted_ok: Option<AdoptedSwarmModel> = None;
+            let mut err_msg: Option<String> = None;
+            let _ = weak_sw.update(cx, |s, cx| {
+                if s.adopt_gen != captured_gen {
+                    return;
+                }
+                s.running_adopt_id = None;
+                match res {
+                    Ok(adopted) => {
+                        s.last_adopted = Some(adopted.clone());
+                        adopted_ok = Some(adopted);
+                    }
+                    Err(err) => {
+                        err_msg = Some(format!(
+                            "Could not adopt Swarm bundle '{install_id}': {err}"
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(adopted) = adopted_ok {
+                let msg = format!(
+                    "Adopted {} ({} · {}) for Local Chat & Local Models.",
+                    adopted.display_name, adopted.filename, adopted.model_id
+                );
+                let mid = adopted.model_id.clone();
+                let _ = weak_ui.update(cx, |u, cx| {
+                    u.selected_model_id = Some(mid);
+                    u.status_notice = Some(msg);
+                    cx.notify();
+                });
+                let _ = weak_self.update(cx, |this, cx| {
+                    this.refresh_local_models_cache_async(cx);
+                    let _ = this.service.model_share_use_adopted_in_chat(&adopted);
+                    cx.notify();
+                });
+            } else if let Some(msg) = err_msg {
+                let _ = weak_ui.update(cx, |u, cx| {
+                    u.status_notice = Some(msg);
+                    cx.notify();
+                });
+                let _ = weak_self.update(cx, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_swarm_dedupe(&mut self, apply_cow: bool, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, cx| {
+            s.dedupe_gen = s.dedupe_gen.saturating_add(1);
+            s.running_dedupe = true;
+            cx.notify();
+            s.dedupe_gen
+        });
+        let share = self.service.model_share_service();
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { share.dedupe_local_weights(&[], apply_cow) })
+                .await;
+            let mut notice = None;
+            let _ = weak_sw.update(cx, |s, cx| {
+                if s.dedupe_gen != captured_gen {
+                    return;
+                }
+                s.running_dedupe = false;
+                match res {
+                    Ok(rep) => {
+                        notice = Some(if apply_cow {
+                            format!(
+                                "CoW dedupe finished: {} file(s) deduplicated, {} reclaimed.",
+                                rep.files_deduped,
+                                format_bytes(rep.reclaimed_bytes)
+                            )
+                        } else {
+                            format!(
+                                "Dedupe dry-run scanned {} file(s): {} duplicate(s), {} reclaimable.",
+                                format_thousands(rep.files_scanned as u64),
+                                format_thousands(rep.duplicate_files as u64),
+                                format_bytes(rep.reclaimable_bytes)
+                            )
+                        });
+                        s.last_dedupe_report = Some(rep);
+                    }
+                    Err(err) => {
+                        notice = Some(format!("Weight cache dedupe failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(msg) = notice {
+                let _ = weak_ui.update(cx, |u, cx| {
+                    u.status_notice = Some(msg);
+                    cx.notify();
+                });
+            }
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_swarm_hf_export(&mut self, install_id: String, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, cx| {
+            s.export_gen = s.export_gen.saturating_add(1);
+            s.running_export = true;
+            cx.notify();
+            s.export_gen
+        });
+        let share = self.service.model_share_service();
+        let id_bg = install_id.clone();
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { share.export_install_to_hf_cache(&id_bg, None, true) })
+                .await;
+            let mut notice = None;
+            let _ = weak_sw.update(cx, |s, cx| {
+                if s.export_gen != captured_gen {
+                    return;
+                }
+                s.running_export = false;
+                match res {
+                    Ok(hf) => {
+                        notice = Some(format!(
+                            "Exported {} to Hugging Face cache ({}, {} CoW clones).",
+                            hf.repo_id,
+                            format_bytes(hf.total_bytes),
+                            hf.cow_clones
+                        ));
+                        s.last_hf_export = Some(hf);
+                    }
+                    Err(err) => {
+                        notice = Some(format!("HF cache export failed for {install_id}: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(msg) = notice {
+                let _ = weak_ui.update(cx, |u, cx| {
+                    u.status_notice = Some(msg);
+                    cx.notify();
+                });
+            }
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    fn trigger_swarm_ollama_export(&mut self, install_id: String, cx: &mut Context<Self>) {
+        let swarm_ent = swarm_ui_entity(&self.window_id, cx);
+        let captured_gen = swarm_ent.update(cx, |s, cx| {
+            s.export_gen = s.export_gen.saturating_add(1);
+            s.running_export = true;
+            cx.notify();
+            s.export_gen
+        });
+        let share = self.service.model_share_service();
+        let id_bg = install_id.clone();
+        let weak_sw = swarm_ent.downgrade();
+        let weak_ui = local_ui_entity(&self.window_id, cx).downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { share.export_install_to_ollama(&id_bg, None, false) })
+                .await;
+            let mut notice = None;
+            let _ = weak_sw.update(cx, |s, cx| {
+                if s.export_gen != captured_gen {
+                    return;
+                }
+                s.running_export = false;
+                match res {
+                    Ok(ol) => {
+                        notice = Some(format!(
+                            "Prepared Ollama Modelfile for {} ({}).",
+                            ol.model_name, ol.modelfile_path
+                        ));
+                        s.last_ollama_export = Some(ol);
+                    }
+                    Err(err) => {
+                        notice = Some(format!("Ollama export failed for {install_id}: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(msg) = notice {
+                let _ = weak_ui.update(cx, |u, cx| {
+                    u.status_notice = Some(msg);
+                    cx.notify();
+                });
+            }
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+}
+
+fn bridge_tokio_oneshot<T, F>(
+    bridge: &cloak_desktop_service::RuntimeBridge,
+    fut: F,
+) -> std::sync::mpsc::Receiver<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    drop(bridge.spawn(async move {
+        let _ = tx.send(fut.await);
+    }));
+    rx
+}
+
+async fn recv_tokio_oneshot<T>(
+    rx: std::sync::mpsc::Receiver<T>,
+    bg: &BackgroundExecutor,
+) -> Option<T> {
+    loop {
+        match rx.try_recv() {
+            Ok(v) => return Some(v),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                bg.timer(Duration::from_millis(25)).await;
+            }
+        }
+    }
+}
+
+fn render_live_transfer_row(tr: &LiveTransferStatus, cx: &mut Context<WorkspaceWindow>) -> Div {
+    let active = is_active_transfer_phase(&tr.phase);
+    let total = tr.total_bytes.max(tr.downloaded_bytes);
+    let pct = if total > 0 {
+        (((tr.downloaded_bytes as u128) * 100) / (total as u128)).min(100) as u64
+    } else {
+        0
+    };
+    let speed_str = if tr.kind == "seed" {
+        format!("{}/s up", format_bytes(tr.upload_speed_bps))
+    } else {
+        format!("{}/s", format_bytes(tr.download_speed_bps))
+    };
+    let detail = if let Some(err) = &tr.error {
+        format!(
+            "{} · {} · error: {}",
+            tr.kind,
+            tr.phase,
+            end_truncate(err, 96)
+        )
+    } else if tr.kind == "seed" {
+        format!(
+            "seed · {} · uploaded {} · {} · {}",
+            tr.phase,
+            format_bytes(tr.uploaded_bytes),
+            speed_str,
+            human_plural(tr.live_peers, "peer", "peers")
+        )
+    } else {
+        format!(
+            "{} · {} · {} / {} ({pct}%) · {} · {}",
+            tr.kind,
+            tr.phase,
+            format_bytes(tr.downloaded_bytes),
+            format_bytes(total),
+            speed_str,
+            human_plural(tr.live_peers, "peer", "peers")
+        )
+    };
+    let stop_id = tr.id.clone();
+    let right = if active {
+        btn(
+            format!("swarm-stop-transfer-{}", tr.id),
+            "Cancel",
+            Btn::Danger,
+            tr.phase == "stopping",
+            cx.listener(move |this, _, _, cx| {
+                this.stop_swarm_transfers_async(Some(stop_id.clone()), cx);
+            }),
+        )
+        .into_any_element()
+    } else {
+        quiet_value(tr.phase.clone(), cx).into_any_element()
+    };
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(adaptive_row(
+            middle_truncate(&tr.repo_id, 56),
+            Some(detail.into()),
+            right,
+            cx,
+        ))
+        .when(active && total > 0, |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(cx.theme().border)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative((pct.min(100) as f32) / 100.0))
+                            .rounded_full()
+                            .bg(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark()))),
+                    ),
+            )
+        })
+}
+
+struct CommittedInstallRowFlags {
+    seed_block: Option<&'static str>,
+    online_ok: bool,
+    posture_p2p_allowed: bool,
+    seeding_on: bool,
+    adopting: bool,
+    running_export: bool,
+}
+
+fn render_committed_install_row(
+    inst: &CommittedInstallRecord,
+    flags: CommittedInstallRowFlags,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Div {
+    let title = inst
+        .repo_id
+        .as_deref()
+        .unwrap_or(inst.install_id.as_str())
+        .to_owned();
+    let seed_note = flags
+        .seed_block
+        .unwrap_or("Eligible for opt-in seeding (off by default)");
+    let sub = format!(
+        "{} · {} · {} · {seed_note}",
+        format_bytes(inst.total_bytes),
+        human_plural(inst.files.len(), "file", "files"),
+        inst.license_spdx
+            .as_deref()
+            .unwrap_or("license unspecified"),
+    );
+    let id_adopt = inst.install_id.clone();
+    let id_hf = inst.install_id.clone();
+    let id_ol = inst.install_id.clone();
+    let id_seed = inst.install_id.clone();
+    let can_seed = flags.online_ok
+        && flags.posture_p2p_allowed
+        && flags.seeding_on
+        && flags.seed_block.is_none();
+
+    adaptive_row(
+        middle_truncate(&title, 56),
+        Some(sub.into()),
+        h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .child(btn(
+                format!("swarm-adopt-{}", inst.install_id),
+                pick(flags.adopting, "Adopting…", "Adopt & Use in Chat"),
+                Btn::Primary,
+                flags.adopting,
+                cx.listener(move |this, _, _, cx| {
+                    this.adopt_swarm_install_async(id_adopt.clone(), cx);
+                }),
+            ))
+            .child(btn(
+                format!("swarm-export-hf-{}", inst.install_id),
+                "Export HF",
+                Btn::Ghost,
+                flags.running_export,
+                cx.listener(move |this, _, _, cx| {
+                    this.trigger_swarm_hf_export(id_hf.clone(), cx);
+                }),
+            ))
+            .child(btn(
+                format!("swarm-export-ollama-{}", inst.install_id),
+                "Export Ollama",
+                Btn::Ghost,
+                flags.running_export,
+                cx.listener(move |this, _, _, cx| {
+                    this.trigger_swarm_ollama_export(id_ol.clone(), cx);
+                }),
+            ))
+            .child(btn(
+                format!("swarm-seed-{}", inst.install_id),
+                "Seed",
+                Btn::Ghost,
+                !can_seed,
+                cx.listener(move |this, _, _, cx| {
+                    this.start_swarm_seed_async(id_seed.clone(), cx);
+                }),
+            )),
+        cx,
+    )
 }
 
 fn format_cancelled_download_notice(
@@ -1637,9 +3520,13 @@ fn render_model_row_card(
     host_ram_gib: u32,
     active_download: Option<&ActiveDownloadView>,
     selected_model_id: Option<&str>,
+    writable_installed: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
     let (model_id_select, display_name_select) = (m.id.clone(), m.display_name.clone());
+    let chat_id_select = m.pinned_catalog_id.clone().unwrap_or_else(|| m.id.clone());
+    let (model_id_delete, display_name_delete) = (m.id.clone(), m.display_name.clone());
+    let can_delete_curated = writable_installed && m.pinned_catalog_id.is_some();
     let is_selected = selected_model_id == Some(m.id.as_str());
     let fits = host_ram_gib >= m.min_ram_gib;
     let row_active =
@@ -1706,13 +3593,37 @@ fn render_model_row_card(
                                 Btn::Ghost,
                                 is_selected,
                                 cx.listener(move |this, _, _, cx| {
-                                    let (mid, dname) =
-                                        (model_id_select.clone(), display_name_select.clone());
+                                    let (mid, cid, dname) = (
+                                        model_id_select.clone(),
+                                        chat_id_select.clone(),
+                                        display_name_select.clone(),
+                                    );
+                                    let _ = this.service.workspace_request_route_change_with_id(
+                                        "local",
+                                        Some(&cid),
+                                        &dname,
+                                        false,
+                                    );
                                     this.update_local_ui(cx, |s| {
                                         s.selected_model_id = Some(mid);
                                         s.status_notice =
                                             Some(format!("Selected {dname} for Local Chat."));
                                     });
+                                }),
+                            ))
+                        })
+                        .when(can_delete_curated && row_active.is_none(), |el| {
+                            el.child(btn(
+                                format!("model-delete-{}", m.id),
+                                "Delete",
+                                Btn::Danger,
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.delete_installed_local_model(
+                                        &model_id_delete,
+                                        &display_name_delete,
+                                        cx,
+                                    );
                                 }),
                             ))
                         })

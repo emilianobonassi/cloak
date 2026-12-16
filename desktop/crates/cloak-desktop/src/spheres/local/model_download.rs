@@ -8,10 +8,11 @@
 
 use cloak_core::check_provisioning_allowed;
 use cloak_core::models::{
-    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, ModelDownloadProgress,
-    ModelError, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, VerifiedInstallReceipt,
-    download_files_verified_with_cancel, find_curated_model, inspect_model_on_disk,
-    is_safe_model_id, local_weight_search_roots, scan_installed_models,
+    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, DeleteModelOutcome, InstalledModelStatus,
+    ModelDownloadProgress, ModelError, PARALLEL_DOWNLOAD_THRESHOLD_BYTES, VerifiedInstallReceipt,
+    delete_model_preserving_shared_sidecars, download_files_verified_with_cancel,
+    find_curated_model, inspect_model_on_disk, is_safe_model_id, load_curated_catalog,
+    local_weight_search_roots, scan_installed_models,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::RuntimeBridge;
@@ -49,6 +50,16 @@ pub(crate) fn scan_local_models_dir_readonly(
         }
     }
     out
+}
+
+/// Deletes an installed curated model from `models_dir` while preserving any shared
+/// `mmproj` or speculative draft sidecars still referenced by other installed models.
+pub(crate) fn delete_curated_model_on_disk(
+    models_dir: &Path,
+    model_id: &str,
+) -> Result<DeleteModelOutcome, ModelError> {
+    let catalog = load_curated_catalog(None).unwrap_or_default();
+    delete_model_preserving_shared_sidecars(models_dir, model_id, &catalog)
 }
 
 /// Parameters for launching one real `cloak_core::models` download on `RuntimeBridge`.
