@@ -5,7 +5,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, PrivateFundsRailId, format_eur_cents, format_iban_display,
     format_zatoshis_exact,
 };
-use cloak_ui_kit::{BreakUiMode, NoticeTone, middle_truncate, pick};
+use cloak_ui_kit::{BreakUiMode, NoticeTone, middle_truncate};
 use wallet_clear_sign_core::{UntrustedSource, UntrustedText};
 
 use super::state::{AllowanceItem, PrivateFundsUiState};
@@ -380,27 +380,6 @@ fn live_honest_rows(
                 None,
             ),
         ]),
-        PrivateFundsRailId::GnosisVpn => {
-            for (id, label, hops) in [
-                ("ch-zurich-hopr-01", "Zurich, CH", "2-hop HOPR"),
-                ("de-frankfurt-hopr-02", "Frankfurt, DE", "2-hop HOPR"),
-                ("jp-tokyo-hopr-03", "Tokyo, JP", "3-hop HOPR"),
-            ] {
-                let active = st.gnosis_selected_dest == id;
-                rows.push(PrivateListRow::new(
-                    id,
-                    format!("{label} · {hops} exit"),
-                    "Awaiting verified gnosis_vpn-ctl daemon probe for RTT",
-                    pick(active, "Selected", "Unprobed"),
-                    if active {
-                        ("Selected", T::InfoBlue)
-                    } else {
-                        ("Daemon offline", T::Neutral)
-                    },
-                    Some(("Select Exit", id.into())),
-                ));
-            }
-        }
         PrivateFundsRailId::Aztec if st.aztec_handoff_qr.is_some() => {
             rows.push(PrivateListRow::new(
                 "aztec-zktls-live",

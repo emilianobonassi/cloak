@@ -1,8 +1,20 @@
 //! ONE shared schema-driven `PrivateRailShell` powered by `cloak-ui-kit` primitives.
 
+#[cfg(unix)]
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt as _;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cloak_core::security_profile::SecurityProfile;
+#[cfg(unix)]
+use cloak_core::tor::default_tor_unix_socket_path;
+use cloak_core::tor::locate_tor_binary;
 use cloak_desktop_service::LifecycleEvent;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateFundsPostureDecision, PrivateFundsRailId, PrivateTransportPolicy,
@@ -53,6 +65,71 @@ pub(super) fn choice_bar<T: Copy + PartialEq + 'static>(
 
 pub(super) fn input_strip(content: impl IntoElement) -> AnyElement {
     wrap_bar().px_3().py_2().child(content).into_any_element()
+}
+
+fn probe_socks5_stream(stream: &mut (impl std::io::Read + std::io::Write)) -> bool {
+    const GREETING: [u8; 4] = [0x05, 0x02, 0x00, 0x02];
+    if stream.write_all(&GREETING).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp).is_ok() && resp[0] == 0x05 && resp[1] != 0xFF
+}
+
+fn probe_live_tor_socks(data_dir: &Path) -> Option<String> {
+    const TIMEOUT: Duration = Duration::from_millis(250);
+    #[cfg(unix)]
+    {
+        let mut unix_cands = Vec::new();
+        if let Ok(env_sock) = std::env::var("CLOAK_TOR_SOCKS_UNIX") {
+            let trimmed = env_sock.trim();
+            if !trimmed.is_empty() {
+                unix_cands.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+        unix_cands.push(default_tor_unix_socket_path(data_dir));
+        for path in unix_cands {
+            let is_sock = fs::symlink_metadata(&path)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_socket());
+            if !is_sock {
+                continue;
+            }
+            if let Ok(mut stream) = UnixStream::connect(&path) {
+                let _ = stream.set_read_timeout(Some(TIMEOUT));
+                let _ = stream.set_write_timeout(Some(TIMEOUT));
+                if probe_socks5_stream(&mut stream) {
+                    return Some(format!("unix:{}", path.display()));
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
+
+    let mut ports = Vec::new();
+    if let Some(env_port) = std::env::var("CLOAK_TOR_SOCKS_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        ports.push(env_port);
+    }
+    for p in [9050u16, 9150u16] {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
+    for port in ports {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, TIMEOUT) {
+            let _ = stream.set_read_timeout(Some(TIMEOUT));
+            let _ = stream.set_write_timeout(Some(TIMEOUT));
+            if probe_socks5_stream(&mut stream) {
+                return Some(format!("socks5h://127.0.0.1:{port}"));
+            }
+        }
+    }
+    None
 }
 
 impl WorkspaceWindow {
@@ -223,7 +300,10 @@ impl WorkspaceWindow {
                 Btn::Ghost,
                 cx.listener(move |this, _, window, cx| {
                     let wid = this.window_id.clone();
-                    update_window_state(cx, &wid, |s| s.active_modal = m);
+                    update_window_state(cx, &wid, |s| {
+                        s.active_modal = m;
+                        s.pending_modal_focus = m != ActivePrivateModal::None;
+                    });
                     if m == ActivePrivateModal::ClearSign {
                         ensure_window_inputs(window, cx, &wid);
                     }
@@ -275,7 +355,9 @@ impl WorkspaceWindow {
                                 "private-lock-wipe",
                                 "Lock & Wipe",
                                 Btn::Danger,
-                                cx.listener(|this, _, _, cx| this.lock_and_wipe_private_funds(cx)),
+                                cx.listener(|this, _, window, cx| {
+                                    this.lock_and_wipe_private_funds(window, cx);
+                                }),
                             )),
                     ),
             )
@@ -294,6 +376,114 @@ impl WorkspaceWindow {
                 ))
             })
             .child(self.render_posture_banner(sess, posture, cx))
+    }
+
+    pub(super) fn request_private_funds_unlock(&mut self, cx: &mut Context<Self>) {
+        let _ = self
+            .service
+            .handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence);
+        self.funds.update(cx, |f, _| f.deactivated_message = None);
+        self.pf_update(cx, |s| {
+            s.status_banner = None;
+            s.error_banner = None;
+        });
+        self.refresh_all_stores(cx);
+        cx.notify();
+    }
+
+    pub(super) fn probe_private_funds_tor_circuit(&mut self, cx: &mut Context<Self>) {
+        let live = match self.service.snapshot() {
+            Ok(s) => s,
+            Err(err) => {
+                self.pf_update(cx, |s| {
+                    s.error_banner = Some(format!("Cannot inspect Private Funds session: {err}"));
+                });
+                return;
+            }
+        };
+        if live.locked
+            || live.offline_session_enforced
+            || live.security_profile == SecurityProfile::LocalOnly
+        {
+            self.pf_update(cx, |s| {
+                s.status_banner = None;
+                s.error_banner = Some(
+                    "Private Funds Tor probe blocked while locked, Offline Session, or Local only."
+                        .into(),
+                );
+            });
+            return;
+        }
+        let win_id = self.window_id.clone();
+        let probe_gen = with_window_state(cx, &win_id, |s| {
+            let g = s.bump_generation();
+            s.tor_probe_gen = Some(g);
+            s.error_banner = None;
+            s.status_banner = Some("Probing local Private Funds Tor SOCKS5 circuit…".into());
+            g
+        });
+        cx.notify();
+        let data_dir = self.service.data_dir();
+        let sgen = live.service_generation;
+        let epoch = live.policy_epoch;
+        cx.spawn(async move |weak, cx| {
+            let (endpoint, tor_bin_found) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        probe_live_tor_socks(&data_dir),
+                        locate_tor_binary().is_some(),
+                    )
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let Ok(now) = this.service.snapshot() else {
+                    return;
+                };
+                let still_valid = !now.locked
+                    && !now.offline_session_enforced
+                    && now.security_profile != SecurityProfile::LocalOnly
+                    && now.service_generation == sgen
+                    && now.policy_epoch == epoch
+                    && with_window_state(cx, &win_id, |s| {
+                        s.ui_generation == probe_gen && s.tor_probe_gen == Some(probe_gen)
+                    });
+                if !still_valid {
+                    return;
+                }
+                match endpoint {
+                    Some(ep) => {
+                        let _ = this
+                            .service
+                            .handle_lifecycle_event(LifecycleEvent::TorAvailabilityChanged(true));
+                        this.refresh_all_stores(cx);
+                        this.pf_update(cx, |s| {
+                            s.tor_probe_gen = None;
+                            s.error_banner = None;
+                            s.status_banner =
+                                Some(format!("Verified live Private Funds Tor SOCKS5 ({ep})."));
+                        });
+                    }
+                    None => {
+                        let hint = if tor_bin_found {
+                            "Managed Tor binary is installed, but no live SOCKS5 circuit answered \
+                             on the managed Unix socket, CLOAK_TOR_SOCKS_PORT, or 127.0.0.1:9050/9150. \
+                             Start Cloak's Tor daemon and retry; clearnet fallback stays blocked."
+                        } else {
+                            "No reachable local Tor SOCKS5 circuit found (and no bundled Tor binary \
+                             detected). Start a local Tor SOCKS5 daemon or reinstall Cloak's Tor \
+                             runtime; clearnet fallback stays blocked."
+                        };
+                        this.pf_update(cx, |s| {
+                            s.tor_probe_gen = None;
+                            s.status_banner = None;
+                            s.error_banner = Some(hint.into());
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn render_posture_banner(
@@ -327,11 +517,7 @@ impl WorkspaceWindow {
                             "Unlock with Fresh Owner Presence",
                             Btn::Primary,
                             cx.listener(|this, _, _, cx| {
-                                let _ = this.service.handle_lifecycle_event(
-                                    LifecycleEvent::UnlockWithFreshPresence,
-                                );
-                                this.refresh_all_stores(cx);
-                                cx.notify();
+                                this.request_private_funds_unlock(cx);
                             }),
                         ))
                         .child(quiet_value(
@@ -348,14 +534,10 @@ impl WorkspaceWindow {
                 |el| {
                     el.child(act_btn(
                         "private-start-tor",
-                        "Start Private Funds Tor Circuit",
+                        "Verify Private Funds Tor Circuit",
                         Btn::Primary,
                         cx.listener(|this, _, _, cx| {
-                            let _ = this.service.handle_lifecycle_event(
-                                LifecycleEvent::TorAvailabilityChanged(true),
-                            );
-                            this.refresh_all_stores(cx);
-                            cx.notify();
+                            this.probe_private_funds_tor_circuit(cx);
                         }),
                     ))
                 },
@@ -377,8 +559,7 @@ impl WorkspaceWindow {
         let active_rail = st.active_rail;
 
         let empty_sub: SharedString = if st.filter_query.is_empty() {
-            "Attach verified custody sidecar or switch Dev /break-ui mode to inspect stress rows."
-                .into()
+            "Attach a verified custody sidecar to inspect live entries.".into()
         } else {
             format!("No entries match \"{}\".", st.filter_query).into()
         };
@@ -398,18 +579,19 @@ impl WorkspaceWindow {
                                 let row = &list_rows[idx];
                                 let (pay, weak) = (row.action_payload.clone(), weak_self.clone());
                                 let right = h_flex()
+                                    .flex_shrink_0()
                                     .gap_1p5()
                                     .items_center()
                                     .child(
                                         v_flex()
-                                            .max_w(px(124.))
+                                            .max_w(px(156.))
                                             .overflow_hidden()
                                             .items_end()
                                             .gap_0p5()
                                             .child(
                                                 section_heading_xs(end_truncate(
                                                     &row.trailing_value,
-                                                    20,
+                                                    22,
                                                 ))
                                                 .whitespace_nowrap(),
                                             )

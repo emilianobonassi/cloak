@@ -6,10 +6,12 @@ mod rail_panels;
 mod shell;
 mod state;
 
+use std::collections::BTreeSet;
+
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::LifecycleEvent;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
-    PrivateClearSignRequest, PrivateFundsRailId,
+    HEGOTA_DEVNET_CHAIN_ID, PQAI_MAINNET_LOCKED, PrivateClearSignRequest, PrivateFundsRailId,
 };
 use cloak_platform::chrome::{CloakDestination, PrivateFundsSubRoute};
 use cloak_ui_kit::{
@@ -18,15 +20,15 @@ use cloak_ui_kit::{
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wallet_clear_sign_core::SafeTxInputCore;
+use wallet_clear_sign_core::{HoldKind, SafeTxInputCore, TxStatus};
 
 use crate::workspace::WorkspaceWindow;
 
 use self::models::rail_rows_for_mode;
 use self::state::{
-    ActivePrivateModal, MoneriumEnvChoice, PrivateFundsUiState, StagedConfirmEffect,
-    ensure_window_eviction, ensure_window_inputs, sync_inputs_for_rail, update_window_state,
-    with_window_state,
+    ActivePrivateModal, MoneriumEnvChoice, PqaiDevnetChoice, PrivateFundsUiState,
+    StagedConfirmEffect, ensure_window_eviction, ensure_window_inputs, sync_inputs_for_rail,
+    update_window_state, with_window_state,
 };
 
 #[derive(Clone)]
@@ -224,15 +226,26 @@ impl WorkspaceWindow {
             .id("private-funds-surface")
             .size_full()
             .overflow_hidden()
+            .when_some(st.inputs.as_ref(), |el, inp| {
+                el.track_focus(&inp.surface_focus)
+            })
             .child(window_mount_hook(move |w, cx| {
                 ensure_window_eviction(&win_hook, w, cx);
-                if let Some(rail) =
-                    with_window_state(cx, &win_hook, |s| s.pending_input_sync.take())
-                {
+                let (sync_rail, focus_modal) = with_window_state(cx, &win_hook, |s| {
+                    let rail = s.pending_input_sync.take();
+                    let fm = std::mem::take(&mut s.pending_modal_focus)
+                        .then(|| s.inputs.as_ref().map(|i| i.surface_focus.clone()))
+                        .flatten();
+                    (rail, fm)
+                });
+                if let Some(rail) = sync_rail {
                     let _ = weak_ws.update(cx, |_, cx| {
                         ensure_window_inputs(w, cx, &win_hook);
                         sync_inputs_for_rail(w, cx, &win_hook, rail);
                     });
+                }
+                if let Some(fh) = focus_modal {
+                    w.focus(&fh, cx);
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
@@ -257,69 +270,80 @@ impl WorkspaceWindow {
                         el.child(self.render_rail_sidebar(st.active_rail, cx))
                     })
                     .child(
-                        v_flex()
+                        div()
                             .id("private-funds-main-pane")
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
                             .h_full()
-                            .p_3()
-                            .gap_3()
                             .overflow_y_scroll()
-                            .child(toolbar_el)
-                            .when(st.break_ui_mode != BreakUiMode::Normal, |el| {
-                                el.child(dev_preview_banner(
-                                    st.break_ui_mode,
-                                    "Synthetic preview rows & hardware devices shown (not live balances).",
-                                    cx,
-                                ))
-                            })
-                            .when_some(funds.deactivated_message, |el, msg| {
-                                el.child(notice_banner(
-                                    NoticeTone::Neutral,
-                                    "Lifecycle Teardown",
-                                    Some(msg.into()),
-                                    cx,
-                                ))
-                            })
-                            .when_some(st.status_banner.clone(), |el, msg| {
-                                el.child(notice_banner(
-                                    NoticeTone::InfoBlue,
-                                    "Status",
-                                    Some(msg.into()),
-                                    cx,
-                                ))
-                            })
-                            .when_some(st.error_banner.clone(), |el, err| {
-                                el.child(notice_banner(
-                                    NoticeTone::ErrorRed,
-                                    "Action Blocked",
-                                    Some(err.into()),
-                                    cx,
-                                ))
-                            })
-                            .when_some(modal_el, |el, modal| el.child(modal))
-                            .child(content_el)
-                            .when_some(shared_list_el, |el, list| el.child(list)),
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_3()
+                                    .gap_3()
+                                    .child(toolbar_el)
+                                    .when(st.break_ui_mode != BreakUiMode::Normal, |el| {
+                                        el.child(dev_preview_banner(
+                                            st.break_ui_mode,
+                                            "Synthetic preview rows & hardware devices shown (not live balances).",
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(funds.deactivated_message, |el, msg| {
+                                        el.child(notice_banner(
+                                            NoticeTone::Neutral,
+                                            "Lifecycle Teardown",
+                                            Some(msg.into()),
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(st.status_banner.clone(), |el, msg| {
+                                        el.child(notice_banner(
+                                            NoticeTone::InfoBlue,
+                                            "Status",
+                                            Some(msg.into()),
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(st.error_banner.clone(), |el, err| {
+                                        el.child(notice_banner(
+                                            NoticeTone::ErrorRed,
+                                            "Action Blocked",
+                                            Some(err.into()),
+                                            cx,
+                                        ))
+                                    })
+                                    .when_some(modal_el, |el, modal| el.child(modal))
+                                    .child(content_el)
+                                    .when_some(shared_list_el, |el, list| el.child(list)),
+                            ),
                     ),
             )
-            .child(
-                h_flex()
-                    .id("private-break-ui-bar")
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .justify_end()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
-                    .child(break_ui_toolbar(
-                        "pf",
-                        st.break_ui_mode,
-                        cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                            this.pf_update(cx, |s| s.break_ui_mode = *mode);
-                        }),
-                        cx,
-                    )),
+            .when(
+                cfg!(any(debug_assertions, test, feature = "fixture-pilot")),
+                |el| {
+                    el.child(
+                        h_flex()
+                            .id("private-break-ui-bar")
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .justify_end()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .child(break_ui_toolbar(
+                                "pf",
+                                st.break_ui_mode,
+                                cx.listener(|this, mode: &BreakUiMode, _, cx| {
+                                    this.pf_update(cx, |s| s.break_ui_mode = *mode);
+                                }),
+                                cx,
+                            )),
+                    )
+                },
             )
             .into_any_element()
     }
@@ -354,6 +378,7 @@ impl WorkspaceWindow {
                 s.force_volatile_teardown(None, false);
                 s.filter_query.clear();
                 s.active_modal = ActivePrivateModal::None;
+                s.status_banner = None;
                 s.error_banner = None;
             }
             s.active_rail = target;
@@ -365,18 +390,213 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub(super) fn lock_and_wipe_private_funds(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn lock_and_wipe_private_funds(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let _ = self
             .service
             .handle_lifecycle_event(LifecycleEvent::SessionLock);
         self.active_review = None;
-        self.pf_update(cx, |s| {
+        let win_id = self.window_id.clone();
+        let active_rail = with_window_state(cx, &win_id, |s| {
             s.force_volatile_teardown(
-                Some("Locked and wiped viewing keys, pending previews, and owned clipboard."),
+                Some("Locked and wiped viewing keys, sensitive drafts, previews, and owned clipboard."),
                 true,
             );
+            s.pending_input_sync = None;
+            s.active_rail
         });
+        sync_inputs_for_rail(window, cx, &win_id, active_rail);
         self.refresh_all_stores(cx);
+        cx.notify();
+    }
+
+    pub(super) fn check_offline_pack_installed(&self, pack_id: &str) -> bool {
+        let snap = self.service.readonly_host_snapshot();
+        if snap
+            .offline_packs
+            .iter()
+            .any(|p| p.id == pack_id && p.total_files > 0 && p.installed_files >= p.total_files)
+        {
+            return true;
+        }
+        let manifest = self
+            .service
+            .data_dir()
+            .join("packs")
+            .join(pack_id)
+            .join("manifest.sha256");
+        std::fs::symlink_metadata(&manifest)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
+    }
+
+    pub(super) fn run_pqai_offline_structural_check(&mut self, cx: &mut Context<Self>) {
+        self.pf_update(cx, |s| {
+            if s.pqai_devnet == PqaiDevnetChoice::DaisugiArchived {
+                s.pqai_dry_run_note = Some(
+                    "daisugi-devnet-0 is archived (read-only); select hegota-devnet-0 for checks."
+                        .into(),
+                );
+                s.status_banner = None;
+                s.error_banner =
+                    Some("Archived devnet selected; dry-run structural check skipped.".into());
+                return;
+            }
+            let lock_str = if PQAI_MAINNET_LOCKED {
+                "Mainnet/Base/Sepolia compile-locked off"
+            } else {
+                "Mainnet audit override active"
+            };
+            s.error_banner = None;
+            s.pqai_dry_run_note = Some(format!(
+                "Offline structural policy check OK: hegota-devnet-0 (Chain {HEGOTA_DEVNET_CHAIN_ID}), \
+                 {lock_str}; no prover sidecar attached (zero broadcast)."
+            ));
+            s.status_banner = Some(
+                "PQAI offline structural policy verified (zero network I/O, zero broadcast).".into(),
+            );
+        });
+    }
+
+    /// Reconciles pending unknown-outcome items strictly against durable `DesktopService` ledger
+    /// receipts/holds. Never locally clears funds-at-risk pending flags without verified settlement.
+    pub(super) fn reconcile_private_rail_pending(
+        &mut self,
+        rail: PrivateFundsRailId,
+        tx_ref: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (is_prod, opted) = with_window_state(cx, &self.window_id, |s| {
+            (
+                s.monerium_env == MoneriumEnvChoice::Production,
+                s.monerium_prod_opted_in,
+            )
+        });
+        let posture = self
+            .service
+            .evaluate_rail_posture(rail, is_prod, opted, false);
+        if !posture.network_allowed {
+            self.pf_update(cx, |s| {
+                s.status_banner = None;
+                s.error_banner = Some(format!(
+                    "Cannot reconcile while offline, locked, or without Tor: {}",
+                    posture.detail
+                ));
+            });
+            return;
+        }
+        let snap = match self.service.snapshot() {
+            Ok(s) => s,
+            Err(err) => {
+                self.pf_update(cx, |s| {
+                    s.status_banner = None;
+                    s.error_banner = Some(format!(
+                        "Reconciliation blocked — could not read durable ledger: {err}"
+                    ));
+                });
+                return;
+            }
+        };
+        if snap.locked
+            || snap.offline_session_enforced
+            || snap.security_profile == SecurityProfile::LocalOnly
+        {
+            self.pf_update(cx, |s| {
+                s.status_banner = None;
+                s.error_banner = Some(
+                    "Reconciliation blocked while locked, Offline Session, or Local only.".into(),
+                );
+            });
+            return;
+        }
+
+        let unresolved_ops: BTreeSet<String> = snap
+            .positions
+            .iter()
+            .flat_map(|p| p.holds.iter())
+            .filter(|h| h.kind == HoldKind::UnknownOutcome)
+            .map(|h| h.operation_id.clone())
+            .collect();
+        let mut verified_settled_refs = BTreeSet::new();
+        for item in &snap.inbox {
+            let Ok(proj) = self.service.open_owner_review(&item.proposal_id) else {
+                continue;
+            };
+            let Some(op) = proj.operation else {
+                continue;
+            };
+            let terminal = matches!(
+                op.execution_stage.as_str(),
+                "confirmed" | "reverted_with_fees" | "cancelled_before_dispatch"
+            );
+            let still_held = op
+                .attempt_id
+                .as_ref()
+                .is_some_and(|aid| unresolved_ops.contains(aid));
+            if !terminal || still_held {
+                continue;
+            }
+            for tx in &op.transactions {
+                if tx.receipt_verified
+                    && matches!(tx.status, TxStatus::Confirmed | TxStatus::RevertedWithFees)
+                {
+                    verified_settled_refs.insert(tx.tx_ref.clone());
+                }
+            }
+        }
+
+        self.pf_update(cx, |s| match rail {
+            PrivateFundsRailId::PrivacyPoolsV2 => {
+                let matched = tx_ref
+                    .filter(|r| !r.is_empty())
+                    .is_some_and(|r| verified_settled_refs.contains(r));
+                if matched && unresolved_ops.is_empty() {
+                    s.ppv2_unknown_outcome_pending = false;
+                    s.error_banner = None;
+                    s.status_banner = Some(
+                        "Privacy Pools v2 pending exit verified settled in durable ledger.".into(),
+                    );
+                } else {
+                    s.status_banner = None;
+                    s.error_banner = Some(
+                        "Cannot mark Privacy Pools v2 pending exit settled: no verified custody \
+                         sidecar receipt confirmed settlement in the durable ledger. Pending guard \
+                         remains active to prevent duplicate exits; verify receipt over Tor first."
+                            .into(),
+                    );
+                }
+            }
+            PrivateFundsRailId::Zcash => {
+                let before = s.zcash_unknown_outcome_txs.len();
+                s.zcash_unknown_outcome_txs
+                    .retain(|tx| !verified_settled_refs.contains(tx));
+                let cleared = before.saturating_sub(s.zcash_unknown_outcome_txs.len());
+                if cleared > 0 && s.zcash_unknown_outcome_txs.is_empty() {
+                    s.error_banner = None;
+                    s.status_banner = Some(
+                        "Zcash pending transaction verified settled in durable ledger.".into(),
+                    );
+                } else {
+                    s.status_banner = None;
+                    s.error_banner = Some(
+                        "Cannot mark Zcash pending transaction(s) settled: no verified custody \
+                         sidecar receipt confirmed block inclusion in the durable ledger. Pending \
+                         holds remain protected; attach pinned cloak-zcash-wallet over Tor first."
+                            .into(),
+                    );
+                }
+            }
+            _ => {
+                s.status_banner = None;
+                s.error_banner = Some(format!(
+                    "Cannot mark {} item reconciled: no verified custody sidecar receipt confirmed \
+                     settlement in the durable ledger.",
+                    rail.spec().short_label
+                ));
+            }
+        });
     }
 
     pub(super) fn stage_rail_clear_sign(
@@ -431,6 +651,7 @@ impl WorkspaceWindow {
                 s.staged_effect = effect.map(|e| (rev, e));
                 s.error_banner = None;
                 s.active_modal = ActivePrivateModal::ClearSign;
+                s.pending_modal_focus = true;
             }
             Err(err) => {
                 s.staged_effect = None;
@@ -447,45 +668,30 @@ impl WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (is_prod, opted) = with_window_state(cx, &self.window_id, |s| {
-            (
-                s.monerium_env == MoneriumEnvChoice::Production,
-                s.monerium_prod_opted_in,
-            )
-        });
-        let posture = self
-            .service
-            .evaluate_rail_posture(rail, is_prod, opted, false);
-        self.pf_update(cx, |s| match (rail, action_label) {
+        match (rail, action_label) {
             (PrivateFundsRailId::GnosisVpn, "Select Exit") => {
-                s.gnosis_selected_dest = payload.to_owned();
-                s.status_banner = Some(format!("Selected HOPR exit destination {payload}."));
+                self.pf_update(cx, |s| {
+                    s.gnosis_selected_dest = payload.to_owned();
+                    s.error_banner = None;
+                    s.status_banner = Some(format!("Selected HOPR exit destination {payload}."));
+                });
             }
             (PrivateFundsRailId::PqaiEthereum, "Dry-Run") => {
-                s.pqai_dry_run_note =
-                    Some("Hegota EIP-8141/8182 dry-run verified locally (zero broadcast).".into());
+                self.run_pqai_offline_structural_check(cx);
             }
-            (_, "Reconcile") if !posture.network_allowed => {
-                s.error_banner = Some(format!(
-                    "Cannot reconcile while offline or locked: {}",
-                    posture.detail
-                ));
-            }
-            (PrivateFundsRailId::PrivacyPoolsV2, "Reconcile") => {
-                s.ppv2_unknown_outcome_pending = false;
-                s.status_banner = Some("Privacy Pools v2 pending exit reconciled.".into());
-            }
-            (PrivateFundsRailId::Zcash, "Reconcile") => {
-                s.zcash_unknown_outcome_txs.clear();
-                s.status_banner = Some("Zcash pending transaction reconciled.".into());
+            (_, "Reconcile") => {
+                self.reconcile_private_rail_pending(rail, Some(payload), cx);
             }
             _ => {
-                s.status_banner = Some(format!(
-                    "{}: {action_label} ({payload}) requires verified custody sidecar.",
-                    rail.spec().short_label
-                ));
+                self.pf_update(cx, |s| {
+                    s.error_banner = None;
+                    s.status_banner = Some(format!(
+                        "{}: {action_label} ({payload}) requires an attached verified custody sidecar.",
+                        rail.spec().short_label
+                    ));
+                });
             }
-        });
+        }
     }
 }
 

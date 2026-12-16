@@ -3,17 +3,25 @@
 //! and durable accounting.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use cloak_core::seal_exec::verify_backup_file;
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::sidecar_integrity::{locate_installed_sidecar, verify_sidecar_before_spawn};
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, MONERIUM_DEFAULT_DAILY_CAP_CENTS, MoneriumDailyCapLedger,
-    PrivateClearSignPlan, PrivateFundsRailId, SealBackupGate, contains_banking_pii_or_secret,
+    PrivateClearSignPlan, PrivateFundsRailId, PrivateTransportPolicy, SealBackupGate,
+    contains_banking_pii_or_secret,
 };
 use cloak_ui_kit::{
     BreakUiMode, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
+use wallet_clear_sign_core::{
+    U256, eip55_checksum, parse_checked_decimal, parse_eip55_or_hex_address,
+};
 
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
@@ -115,26 +123,77 @@ pub struct AllowanceItem {
     pub state: AllowanceBadgeState,
 }
 
-/// Side effect strictly bound to one Clear-Sign `revision` — never fires on unrelated plans.
+/// Validation hook strictly bound to one Clear-Sign `revision` — never mutates live state on dry-run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StagedConfirmEffect {
     MoneriumOrder {
         idem: String,
         cents: u64,
         is_prod: bool,
-        iban_display: String,
     },
-    AllowanceRevoke {
-        allowance_id: String,
-    },
-    ZamaFinalizeUnwrap,
-    ZamaSetAclGrant {
-        active: bool,
-    },
-    GnosisConnect {
-        dest: String,
-        connect_gen: u64,
-    },
+}
+
+pub fn parse_positive_decimal_units(raw: &str, decimals: u8) -> Result<U256, String> {
+    let units = parse_checked_decimal(raw, decimals).map_err(|e| e.to_string())?;
+    if units == U256::ZERO {
+        return Err("Amount must be greater than zero.".into());
+    }
+    Ok(units)
+}
+
+pub fn parse_positive_micro_usd(raw: &str) -> Result<u64, String> {
+    let units = parse_positive_decimal_units(raw, 6)?;
+    units
+        .to_dec_string()
+        .parse::<u64>()
+        .map_err(|_| "Amount exceeds u64 micro-USD limit.".into())
+}
+
+pub fn parse_nonzero_evm_addr(raw: &str) -> Result<String, String> {
+    let bytes = parse_eip55_or_hex_address(raw).map_err(|e| e.to_string())?;
+    if bytes == [0u8; 20] {
+        return Err("Zero EVM address is blocked.".into());
+    }
+    Ok(eip55_checksum(&bytes))
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+}
+
+fn find_regular_in_dirs(data_dir: &Path, subdirs: &[&str], names: &[&str]) -> Option<PathBuf> {
+    subdirs.iter().find_map(|sub| {
+        let dir = if sub.is_empty() {
+            data_dir.to_path_buf()
+        } else {
+            data_dir.join(sub)
+        };
+        names
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|p| is_regular_non_symlink(p))
+    })
+}
+
+pub fn locate_and_verify_sidecar_binary(
+    env_var: &str,
+    names: &[&str],
+    data_dir: &Path,
+    subdirs: &[&str],
+) -> Result<PathBuf, String> {
+    let found = locate_installed_sidecar(env_var, names, subdirs, subdirs, &[], false)
+        .filter(|p| is_regular_non_symlink(p))
+        .or_else(|| find_regular_in_dirs(data_dir, subdirs, names));
+    let Some(path) = found else {
+        return Err(format!(
+            "{} not installed (checked {} and {env_var}).",
+            names.first().copied().unwrap_or("sidecar"),
+            data_dir.display()
+        ));
+    };
+    verify_sidecar_before_spawn(&path)
+        .map_err(|e| format!("Sidecar verification failed for {}: {e}", path.display()))?;
+    Ok(path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +212,7 @@ pub struct SharedInputs {
     pub recipient: Entity<InputState>,
     pub memo: Entity<InputState>,
     pub safe_addr: Entity<InputState>,
+    pub surface_focus: FocusHandle,
 }
 
 #[derive(Clone)]
@@ -170,6 +230,7 @@ pub struct PrivateFundsUiState {
     pub last_offline: bool,
     pub last_locked: bool,
     pub last_tor_available: bool,
+    pub tor_probe_gen: Option<u64>,
     pub status_banner: Option<String>,
     pub error_banner: Option<String>,
     pub clear_sign_plan: Option<PrivateClearSignPlan>,
@@ -201,6 +262,7 @@ pub struct PrivateFundsUiState {
     pub pqai_dry_run_note: Option<String>,
     pub tacit_vanity_gen: u64,
     pub tacit_vanity_iterations: u64,
+    pub tacit_vanity_best: Option<(String, u8, String)>,
     pub tacit_prover_binary_verified: bool,
     pub tacit_pool_mining_opt_in: bool,
     pub seal_binary_sha256: Option<String>,
@@ -231,7 +293,6 @@ pub struct PrivateFundsUiState {
     pub monerium_prod_ledger: MoneriumDailyCapLedger,
     pub gnosis_selected_dest: String,
     pub gnosis_connected: bool,
-    pub gnosis_connecting_gen: Option<u64>,
     pub gnosis_binaries_verified: bool,
     pub signer_sub_tab: NativeSignerSubTab,
     pub defi_module: LocalDefiModule,
@@ -240,6 +301,7 @@ pub struct PrivateFundsUiState {
     pub allowances: Vec<AllowanceItem>,
     pub selected_item_id: Option<String>,
     pub pending_input_sync: Option<PrivateFundsRailId>,
+    pub pending_modal_focus: bool,
 }
 
 impl Default for PrivateFundsUiState {
@@ -261,7 +323,8 @@ impl Default for PrivateFundsUiState {
             last_profile: None,
             last_offline: false,
             last_locked: false,
-            last_tor_available: true,
+            last_tor_available: false,
+            tor_probe_gen: None,
             status_banner: None,
             error_banner: None,
             clear_sign_plan: None,
@@ -272,10 +335,10 @@ impl Default for PrivateFundsUiState {
             staged_effect: None,
             dry_run_records: Vec::new(),
             filter_query: String::new(),
-            amount_draft: "25.00".into(),
+            amount_draft: String::new(),
             recipient_draft: String::new(),
             memo_draft: String::new(),
-            safe_address_draft: "0x29fcB43b46531BcA003ddC8FCB67FFE91900C762".into(),
+            safe_address_draft: String::new(),
             inputs: None,
             rail_list_scroll: UniformListScrollHandle::new(),
             modal_allowance_scroll: UniformListScrollHandle::new(),
@@ -293,6 +356,7 @@ impl Default for PrivateFundsUiState {
             pqai_dry_run_note: None,
             tacit_vanity_gen: 0,
             tacit_vanity_iterations: 0,
+            tacit_vanity_best: None,
             tacit_prover_binary_verified: false,
             tacit_pool_mining_opt_in: false,
             seal_binary_sha256: None,
@@ -309,7 +373,7 @@ impl Default for PrivateFundsUiState {
             aztec_revtag: String::new(),
             aztec_handoff_qr: None,
             aztec_needs_reconcile: false,
-            zama_wrapper_valid: true,
+            zama_wrapper_valid: false,
             zama_wrapper_revoked: false,
             zama_unwrap_ready_to_finish: false,
             zama_interrupted_reconcile_count: 0,
@@ -317,13 +381,12 @@ impl Default for PrivateFundsUiState {
             monerium_env: MoneriumEnvChoice::Sandbox,
             monerium_prod_opted_in: false,
             monerium_oauth_connected: false,
-            monerium_iban_draft: "DE89 3704 0044 0532 0130 00".into(),
-            monerium_eur_draft: "125.50".into(),
+            monerium_iban_draft: String::new(),
+            monerium_eur_draft: String::new(),
             monerium_sandbox_ledger: mk_ledger(),
             monerium_prod_ledger: mk_ledger(),
-            gnosis_selected_dest: "ch-zurich-hopr-01".into(),
+            gnosis_selected_dest: String::new(),
             gnosis_connected: false,
-            gnosis_connecting_gen: None,
             gnosis_binaries_verified: false,
             signer_sub_tab: NativeSignerSubTab::Allowances,
             defi_module: LocalDefiModule::LadderCowTwap,
@@ -332,6 +395,7 @@ impl Default for PrivateFundsUiState {
             allowances: Vec::new(),
             selected_item_id: None,
             pending_input_sync: None,
+            pending_modal_focus: false,
         }
     }
 }
@@ -390,6 +454,7 @@ impl PrivateFundsUiState {
             self.force_volatile_teardown(None, false);
             self.filter_query.clear();
             self.active_modal = ActivePrivateModal::None;
+            self.status_banner = None;
             self.error_banner = None;
             self.active_rail = target;
             self.pending_input_sync = Some(target);
@@ -408,18 +473,14 @@ impl PrivateFundsUiState {
     }
 
     pub fn active_monerium_ledger(&self) -> &MoneriumDailyCapLedger {
-        if self.monerium_env == MoneriumEnvChoice::Production {
+        self.monerium_ledger_for(self.monerium_env == MoneriumEnvChoice::Production)
+    }
+
+    pub fn monerium_ledger_for(&self, is_prod: bool) -> &MoneriumDailyCapLedger {
+        if is_prod {
             &self.monerium_prod_ledger
         } else {
             &self.monerium_sandbox_ledger
-        }
-    }
-
-    pub fn active_monerium_ledger_mut(&mut self, is_prod: bool) -> &mut MoneriumDailyCapLedger {
-        if is_prod {
-            &mut self.monerium_prod_ledger
-        } else {
-            &mut self.monerium_sandbox_ledger
         }
     }
 
@@ -438,6 +499,16 @@ impl PrivateFundsUiState {
     }
 
     pub fn advance_aztec_stepper(&mut self) {
+        if self.break_ui_mode == BreakUiMode::Normal {
+            self.reset_aztec_handoff();
+            self.error_banner = None;
+            self.status_banner = Some(
+                "Handoff inputs passed PII and wire checks. Attach a verified Aztec custody \
+                 sidecar to sign a live mobile QR pointer."
+                    .into(),
+            );
+            return;
+        }
         self.aztec_revolut_step = if self.aztec_revolut_step >= 4 {
             1
         } else {
@@ -458,24 +529,138 @@ impl PrivateFundsUiState {
             self.monerium_prod_opted_in = false;
             MoneriumEnvChoice::Sandbox
         };
+        self.monerium_oauth_connected = false;
         self.invalidate_clear_sign("Monerium environment changed — re-stage order.");
     }
 
-    pub fn verify_seal_backup_on_disk(&mut self) {
-        match SealBackupGate::verify_files_on_disk(
-            std::path::Path::new("/nonexistent/seal-pinned-binary"),
-            self.seal_binary_sha256.as_deref().unwrap_or(""),
-            std::path::Path::new("/nonexistent/seal-sepolia.cloakseal"),
-        ) {
+    pub fn verify_seal_backup_on_disk(&mut self, data_dir: &Path) {
+        const SEAL_DIRS: &[&str] = &["seal-sepolia-dev", "seal-sepolia", "seal", "binaries", ""];
+        const BKP_DIRS: &[&str] = &["seal-sepolia-dev", "seal-sepolia", "seal", ""];
+        const BKP_NAMES: &[&str] = &["seal-sepolia-backup.json", "seal-sepolia.cloakseal"];
+        let bin_names: &[&str] = if cfg!(windows) {
+            &["seal.exe", "seal-cli.exe"]
+        } else {
+            &["seal", "seal-cli"]
+        };
+        let bin_path = locate_installed_sidecar(
+            "CLOAK_SEAL_BIN",
+            bin_names,
+            SEAL_DIRS,
+            SEAL_DIRS,
+            &[],
+            false,
+        )
+        .filter(|p| is_regular_non_symlink(p))
+        .or_else(|| find_regular_in_dirs(data_dir, SEAL_DIRS, bin_names));
+        let backup_path = std::env::var("CLOAK_SEAL_BACKUP_PATH")
+            .ok()
+            .map(|v| PathBuf::from(v.trim()))
+            .filter(|p| !p.as_os_str().is_empty() && is_regular_non_symlink(p))
+            .or_else(|| find_regular_in_dirs(data_dir, BKP_DIRS, BKP_NAMES));
+        let seal_dir = data_dir.join("seal-sepolia-dev");
+        let valid_backup = match backup_path {
+            Some(ref bkp) => {
+                let s = bkp.to_string_lossy();
+                match verify_backup_file(&s) {
+                    Ok(_) => {
+                        self.seal_backup_gate = SealBackupGate::ExportedUnverified {
+                            backup_path: s.into_owned(),
+                        };
+                        Some(bkp.clone())
+                    }
+                    Err(e) => {
+                        self.seal_backup_gate = SealBackupGate::NotExported;
+                        self.status_banner = None;
+                        self.error_banner =
+                            Some(format!("Invalid SEAL backup {}: {e}", bkp.display()));
+                        return;
+                    }
+                }
+            }
+            None => {
+                self.seal_backup_gate = SealBackupGate::NotExported;
+                None
+            }
+        };
+        let Some(bin) = bin_path else {
+            self.status_banner = None;
+            self.error_banner = Some(format!(
+                "SEAL binary not installed (checked {} and CLOAK_SEAL_BIN). \
+                 Install a SHA-256 pinned seal-cli binary and export a 0600 backup.",
+                seal_dir.display()
+            ));
+            return;
+        };
+        let env_sha = std::env::var("CLOAK_SEAL_BIN_SHA256").ok();
+        let expected_sha = self
+            .seal_binary_sha256
+            .as_deref()
+            .or(env_sha.as_deref())
+            .map(str::trim)
+            .unwrap_or("");
+        if expected_sha.is_empty() {
+            self.status_banner = None;
+            self.error_banner = Some(format!(
+                "SEAL binary found at {}, but no 64-hex SHA-256 pin is configured \
+                 (set CLOAK_SEAL_BIN_SHA256).",
+                bin.display()
+            ));
+            return;
+        }
+        let Some(bkp) = valid_backup else {
+            self.status_banner = None;
+            self.error_banner = Some(format!(
+                "No encrypted 0600 SEAL backup found under {} \
+                 (checked seal-sepolia-backup.json and seal-sepolia.cloakseal).",
+                seal_dir.display()
+            ));
+            return;
+        };
+        match SealBackupGate::verify_files_on_disk(&bin, expected_sha, &bkp) {
             Ok(v) => {
                 self.seal_backup_gate = v;
                 self.error_banner = None;
+                self.status_banner = Some(
+                    "Verified pinned SEAL binary SHA-256 and encrypted 0600 backup on disk.".into(),
+                );
             }
             Err(e) => {
-                self.error_banner = Some(format!(
-                    "{e} Attach real pinned SEAL binary & 0600 backup (never simulated)."
-                ));
+                self.status_banner = None;
+                self.error_banner = Some(e);
             }
+        }
+    }
+
+    pub fn check_gnosis_binaries_on_disk(&mut self, data_dir: &Path) {
+        const SUBS: &[&str] = &["gnosis-vpn", "binaries", ""];
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        let missing: Vec<String> = [
+            ("CLOAK_GNOSIS_VPN_CTL_BIN", format!("gnosis_vpn-ctl{ext}")),
+            ("CLOAK_GNOSIS_VPN_ROOT_BIN", format!("gnosis_vpn-root{ext}")),
+            (
+                "CLOAK_GNOSIS_VPN_WORKER_BIN",
+                format!("gnosis_vpn-worker{ext}"),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(env, name)| {
+            locate_and_verify_sidecar_binary(env, &[name.as_str()], data_dir, SUBS).err()
+        })
+        .collect();
+        if missing.is_empty() {
+            self.gnosis_binaries_verified = true;
+            self.error_banner = None;
+            self.status_banner =
+                Some("Verified SHA-256 pins for gnosis_vpn-{ctl,root,worker} on disk.".into());
+        } else {
+            self.gnosis_binaries_verified = false;
+            self.gnosis_connected = false;
+            self.status_banner = None;
+            self.error_banner = Some(format!(
+                "Gnosis VPN binaries not verified ({}/3 missing or unpinned): {}",
+                missing.len(),
+                missing[0]
+            ));
         }
     }
 
@@ -524,21 +709,38 @@ impl PrivateFundsUiState {
             }
         } else if tor_dropped {
             self.bump_generation();
+            self.tor_probe_gen = None;
             self.seal_quote_ready = None;
+            self.seal_quote_amount_snapshot.clear();
             self.ppv2_ens_resolved = None;
             self.clear_sign_acks.clear();
             self.clear_sign_dry_run_confirmed = false;
+            self.staged_effect = None;
+            if self.clear_sign_plan.as_ref().is_some_and(|p| {
+                p.rail.spec().transport_policy == PrivateTransportPolicy::MandatoryTor
+            }) {
+                self.clear_sign_mutated_banner =
+                    Some("Tor circuit dropped — acknowledgments cleared.".into());
+            }
             self.status_banner = Some("Tor circuit dropped: pending quotes paused.".into());
         } else if restricted || sess.locked {
             self.railgun_viewing_key_revealed = None;
             self.gnosis_connected = false;
+            self.monerium_oauth_connected = false;
+            self.monerium_prod_opted_in = false;
             self.clear_sign_acks.clear();
+            self.clear_sign_plan = None;
+            self.clear_sign_mutated_banner = None;
             self.staged_effect = None;
+            self.tor_probe_gen = None;
+            if self.active_modal == ActivePrivateModal::ClearSign {
+                self.active_modal = ActivePrivateModal::None;
+            }
         }
         if sess.security_profile != SecurityProfile::PrivateCloud || sess.offline_session_enforced {
             self.tacit_pool_mining_opt_in = false;
             self.gnosis_connected = false;
-            self.gnosis_connecting_gen = None;
+            self.monerium_oauth_connected = false;
         }
         self.last_service_generation = sess.service_generation;
         self.last_policy_epoch = sess.policy_epoch;
@@ -550,15 +752,30 @@ impl PrivateFundsUiState {
 
     pub fn force_volatile_teardown(&mut self, notice: Option<&str>, hard_disconnect: bool) {
         self.bump_generation();
+        self.tor_probe_gen = None;
         self.railgun_viewing_key_revealed = None;
+        self.railgun_self_link_warning = None;
+        self.ppv2_ens_resolved = None;
         self.clear_sign_acks.clear();
         self.clear_sign_dry_run_confirmed = false;
         self.staged_effect = None;
         self.seal_quote_ready = None;
-        self.gnosis_connecting_gen = None;
+        self.seal_quote_amount_snapshot.clear();
+        self.reset_aztec_handoff();
         if hard_disconnect {
             self.gnosis_connected = false;
+            self.monerium_oauth_connected = false;
+            self.monerium_prod_opted_in = false;
             self.clear_sign_plan = None;
+            self.clear_sign_mutated_banner = None;
+            self.amount_draft.clear();
+            self.recipient_draft.clear();
+            self.memo_draft.clear();
+            self.safe_address_draft.clear();
+            self.monerium_iban_draft.clear();
+            self.monerium_eur_draft.clear();
+            self.aztec_revtag.clear();
+            self.pending_input_sync = Some(self.active_rail);
             if self.active_modal == ActivePrivateModal::ClearSign {
                 self.active_modal = ActivePrivateModal::None;
             }
@@ -680,12 +897,14 @@ impl PrivateFundsUiState {
                 );
             }),
         ];
+        let surface_focus = cx.focus_handle();
         self.inputs = Some(SharedInputs {
             filter,
             amount,
             recipient,
             memo,
             safe_addr,
+            surface_focus,
         });
         subs
     }
@@ -771,13 +990,22 @@ pub fn sync_inputs_for_rail(
             PrivateFundsRailId::Aztec => s.aztec_revtag.clone(),
             _ => s.recipient_draft.clone(),
         };
-        Some((inp, amt, rec))
+        Some((
+            inp,
+            amt,
+            rec,
+            s.memo_draft.clone(),
+            s.safe_address_draft.clone(),
+        ))
     });
-    if let Some((inp, amt, rec)) = payload {
+    if let Some((inp, amt, rec, memo, safe_addr)) = payload {
         inp.filter
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         inp.amount.update(cx, |i, cx| i.set_value(amt, window, cx));
         inp.recipient
             .update(cx, |i, cx| i.set_value(rec, window, cx));
+        inp.memo.update(cx, |i, cx| i.set_value(memo, window, cx));
+        inp.safe_addr
+            .update(cx, |i, cx| i.set_value(safe_addr, window, cx));
     }
 }
