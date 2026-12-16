@@ -1,0 +1,440 @@
+//! 2-part Cloud Provider / Model Picker covering all 20+1 routes (Local Built-in, External
+//! Loopback, Blackthorn, Venice, NEAR, Pearl, Malibu, Phala, Surplus, Boundless, zkAPI, Orbio,
+//! OpenGradient, etc.), First-Turn Route Lock handoff banner, and Missing-Model inline guidance
+//! (`PRD §3.2, §4.1, §4.2, §7.3`).
+
+use super::state::ChatViewCtx;
+use cloak_desktop_service::{ConversationThread, domains::workspace_agent::catalog::ROUTE_CATALOG};
+use cloak_ui_kit::{NoticeTone, format_bytes, format_usd_micros, notice_banner};
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::Input,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+const PICKER_GROUPS: &[&str] = &[
+    "Local",
+    "Anonymous Cloud",
+    "Private Cloud",
+    "Orbio",
+    "OpenGradient",
+];
+
+/// Renders the 2-part Provider Group / Model Picker driven directly by `ROUTE_CATALOG`.
+pub(crate) fn render_two_part_route_picker(
+    thread: &ConversationThread,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &App,
+) -> Stateful<Div> {
+    let profile = view_ctx.sess.security_profile;
+    let offline = view_ctx.sess.offline_session_enforced;
+    let ui = view_ctx.ui;
+    let service = view_ctx.service;
+    let parent = view_ctx.parent;
+    let selected_group = ui.read(cx).picker_group.clone();
+    let group_routes: Vec<_> = ROUTE_CATALOG
+        .iter()
+        .filter(|r| r.provider_group == selected_group)
+        .collect();
+
+    v_flex()
+        .id("chat-two-part-route-picker")
+        .w_full()
+        .min_w_0()
+        .p_3()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child("Model & Route Picker (20+1 routes)"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    "Choose where inference runs. Changing routes after turn 1 starts a fresh chat.",
+                                ),
+                        ),
+                )
+                .child({
+                    let ui_c = ui.clone();
+                    Button::new("chat-picker-close")
+                        .xsmall()
+                        .ghost()
+                        .label("Done")
+                        .on_click(move |_, _, cx| {
+                            ui_c.update(cx, |u, cx| {
+                                u.picker_open = false;
+                                cx.notify();
+                            });
+                        })
+                }),
+        )
+        // Part 1: Provider group tabs
+        .child(
+            h_flex()
+                .w_full()
+                .gap_1()
+                .flex_wrap()
+                .children(PICKER_GROUPS.iter().copied().map(|grp| {
+                    let active = selected_group == grp;
+                    let ui_c = ui.clone();
+                    let grp_owned = grp.to_owned();
+                    let mut btn = Button::new(format!("chat-picker-grp-{grp}"))
+                        .xsmall()
+                        .label(grp)
+                        .on_click(move |_, _, cx| {
+                            ui_c.update(cx, |u, cx| {
+                                u.picker_group = grp_owned.clone();
+                                cx.notify();
+                            });
+                        });
+                    btn = if active { btn.primary() } else { btn.ghost() };
+                    btn
+                })),
+        )
+        // Part 2: Routes & Models inside selected group
+        .child(
+            v_flex()
+                .id("chat-picker-routes-scroll")
+                .max_h(px(220.))
+                .gap_1p5()
+                .overflow_y_scroll()
+                .children(group_routes.into_iter().map(|route| {
+                    let allowed = route.is_allowed(profile, offline);
+                    let tags = route.privacy_tags.join(" · ");
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p_2()
+                        .gap_1()
+                        .rounded_sm()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .child(route.display_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(if allowed {
+                                            format!("{tags} · {}", route.destination_host)
+                                        } else {
+                                            format!("Blocked in current profile · {tags}")
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(route.retention_summary),
+                        )
+                        .child(h_flex().w_full().gap_1().flex_wrap().children(
+                            route.models.iter().map(|m| {
+                                let is_sel = thread.selected_route_id == route.route_id
+                                    && thread.selected_model == m.display_name;
+                                let svc = service.clone();
+                                let par = parent.clone();
+                                let ui_c = ui.clone();
+                                let rid = route.route_id.to_owned();
+                                let mname = m.display_name.to_owned();
+                                let is_cloud = route.is_cloud;
+                                let cost_note = if m.input_micro_usd_per_1k == 0 {
+                                    "$0".to_owned()
+                                } else {
+                                    format!(
+                                        "{}/1k in",
+                                        format_usd_micros(m.input_micro_usd_per_1k)
+                                    )
+                                };
+                                let mut b = Button::new(format!("pick-{}-{}", route.route_id, m.id))
+                                    .xsmall()
+                                    .label(format!("{} · {cost_note}", m.display_name))
+                                    .disabled(!allowed)
+                                    .on_click(move |_, _, cx| {
+                                        let _ = svc.workspace_request_route_change(
+                                            &rid,
+                                            &mname,
+                                            is_cloud,
+                                        );
+                                        ui_c.update(cx, |u, cx| {
+                                            u.picker_open = false;
+                                            cx.notify();
+                                        });
+                                        par.update(cx, |_, cx| cx.notify());
+                                    });
+                                b = if is_sel { b.primary() } else { b.ghost() };
+                                b
+                            }),
+                        ))
+                })),
+        )
+}
+
+/// First-Turn Route Lock banner offering *Start a new chat* with an optional user-reviewed excerpt.
+pub(crate) fn render_route_lock_banner(
+    thread: &ConversationThread,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &App,
+) -> Option<Stateful<Div>> {
+    let ui = view_ctx.ui;
+    let chat_input = view_ctx.chat_input;
+    let service = view_ctx.service;
+    let parent = view_ctx.parent;
+    let prompt = thread.route_change_prompt.as_ref()?;
+    let pending = thread.pending_route_switch.clone();
+    let excerpt_inp = ui.read(cx).excerpt_input.clone();
+
+    Some(
+        v_flex()
+            .id("chat-route-lock-banner")
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "First-turn route lock protects your history",
+                Some(prompt.clone().into()),
+                cx,
+            ))
+            .when_some(pending, |el, (next_route, next_model)| {
+                let svc = service.clone();
+                let par = parent.clone();
+                let c_inp = chat_input.clone();
+                let e_inp = excerpt_inp.clone();
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            Input::new(&excerpt_inp)
+                                .id("chat-route-lock-excerpt")
+                                .flex_1(),
+                        )
+                        .child(
+                            Button::new("chat-route-lock-new-chat")
+                                .xsmall()
+                                .primary()
+                                .label(format!("Start a new chat on {next_model}"))
+                                .on_click(move |_, window, cx| {
+                                    let excerpt = e_inp.read(cx).value().to_string();
+                                    let _ = svc.workspace_start_new_chat_for_route(
+                                        &next_route,
+                                        &next_model,
+                                        Some(&excerpt),
+                                    );
+                                    c_inp.update(cx, |inp, cx| {
+                                        inp.set_value(excerpt.clone(), window, cx);
+                                    });
+                                    e_inp.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                    par.update(cx, |_, cx| cx.notify());
+                                }),
+                        ),
+                )
+            }),
+    )
+}
+
+/// Missing-model inline guidance card (`PRD §4.2`): one tested choice, size, available disk,
+/// full clickable wrapped source URL, local file import, and strict offline protection.
+pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<Div> {
+    let ws = view_ctx.ws;
+    let offline = view_ctx.sess.offline_session_enforced;
+    let ui = view_ctx.ui;
+    let service = view_ctx.service;
+    let parent = view_ctx.parent;
+    let rec = &ws.missing_model_guidance;
+    let show_import = ui.read(cx).show_model_import;
+    let import_inp = ui.read(cx).model_import_input.clone();
+    let url = rec.download_url.to_owned();
+
+    v_flex()
+        .id("chat-missing-model-card")
+        .w_full()
+        .min_w_0()
+        .p_3()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .child("No local model ready yet"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!(
+                    "Recommended tested model: {} ({}) · Size: {} · Available disk: {}",
+                    rec.display_name,
+                    rec.quant_label,
+                    format_bytes(rec.size_bytes),
+                    format_bytes(rec.available_disk_bytes),
+                )),
+        )
+        // Full clickable wrapped source URL (PRD §4.2 & §4.3)
+        .child({
+            let ui_c = ui.clone();
+            let url_copy = url.clone();
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .p_2()
+                .gap_1()
+                .rounded_sm()
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("Source URL ({}):", rec.sha256_prefix)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().primary)
+                        .child(url.clone()),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("chat-missing-model-copy-url")
+                                .xsmall()
+                                .ghost()
+                                .label("Copy full URL")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        url_copy.clone(),
+                                    ));
+                                    ui_c.update(cx, |u, cx| {
+                                        u.bump_gen_and_toast("Copied verified model URL.");
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child({
+                            let par = parent.clone();
+                            Button::new("chat-missing-model-open-local")
+                                .xsmall()
+                                .primary()
+                                .disabled(offline)
+                                .label(if offline {
+                                    "Download blocked (Offline)"
+                                } else {
+                                    "Open Local Models to install"
+                                })
+                                .on_click(move |_, window, cx| {
+                                    par.update(cx, |v, cx| {
+                                        let _ =
+                                            v.apply_deep_link("cloak://local-models", window, cx);
+                                    });
+                                })
+                        })
+                        .child({
+                            let ui_i = ui.clone();
+                            Button::new("chat-missing-model-import-toggle")
+                                .xsmall()
+                                .ghost()
+                                .label("Import local file")
+                                .on_click(move |_, _, cx| {
+                                    ui_i.update(cx, |u, cx| {
+                                        u.show_model_import = !u.show_model_import;
+                                        cx.notify();
+                                    });
+                                })
+                        }),
+                )
+        })
+        .when(offline, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(rec.offline_blocked_reason),
+            )
+        })
+        .when(show_import, |el| {
+            let svc = service.clone();
+            let par = parent.clone();
+            let ui_c = ui.clone();
+            let inp_c = import_inp.clone();
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Input::new(&import_inp)
+                            .id("chat-model-import-input")
+                            .flex_1(),
+                    )
+                    .child(
+                        Button::new("chat-model-import-submit")
+                            .xsmall()
+                            .primary()
+                            .label("Import offline")
+                            .on_click(move |_, window, cx| {
+                                let p = inp_c.read(cx).value().to_string();
+                                let _ = svc.workspace_import_local_model(&p);
+                                inp_c.update(cx, |s, cx| s.set_value("", window, cx));
+                                ui_c.update(cx, |u, cx| {
+                                    u.show_model_import = false;
+                                    u.bump_gen_and_toast("Imported local model offline.");
+                                    cx.notify();
+                                });
+                                par.update(cx, |_, cx| cx.notify());
+                            }),
+                    ),
+            )
+        })
+}
