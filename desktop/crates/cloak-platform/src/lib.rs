@@ -1,13 +1,22 @@
-//! Cross-OS platform adapter traits and capability descriptors for the Cloak GPUI shell.
-//!
-//! Concrete OS implementations (macOS Keychain/Secure Enclave/Touch ID/Sparkle, Windows
-//! DPAPI/Hello/AppContainer/tray-icon, Linux oo7/Polkit/bwrap+Landlock/pure D-Bus `ksni`
-//! with zero GTK3) drop into `src/{macos,windows,linux,migration_macos}.rs` in WP-1B.
+//! Cross-OS platform adapter traits, hardware custody, lifecycle hooks, PKCE handoff,
+//! lossless legacy migration, and shell chrome controllers for the Cloak GPUI desktop shell.
+
+pub mod chrome;
+pub mod linux;
+pub mod macos;
+pub mod migration;
+pub mod windows;
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+pub const MAX_DEEP_LINK_BYTES: usize = 2048;
+pub const DEFAULT_PKCE_TTL_SECS: u64 = 300;
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -19,6 +28,10 @@ pub enum PlatformError {
     SecretNotFound { service: String, account: String },
     #[error("platform storage error: {0}")]
     Storage(String),
+    #[error("secret store locked; refusing to rotate or overwrite existing keys: {0}")]
+    StoreLocked(String),
+    #[error("invalid platform input: {0}")]
+    InvalidInput(String),
     #[error("unsupported on {0}")]
     Unsupported(&'static str),
 }
@@ -40,7 +53,6 @@ pub enum SandboxBackend {
     None,
 }
 
-/// Compile-time and runtime OS capability snapshot exposed to service and UI layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformCapabilities {
@@ -55,48 +67,44 @@ pub struct PlatformCapabilities {
 impl PlatformCapabilities {
     pub const fn current() -> Self {
         #[cfg(target_os = "macos")]
-        {
-            Self {
-                os: "macos",
-                arch: std::env::consts::ARCH,
-                tray_backend: TrayBackend::TrayIconNative,
-                sandbox_backend: SandboxBackend::MacOsSeatbeltAndVirtualization,
-                supports_macos_keychain_migration: true,
-                requires_zero_gtk3: false,
-            }
-        }
+        let (os, tray, sandbox, mac_mig, zero_gtk) = (
+            "macos",
+            TrayBackend::TrayIconNative,
+            SandboxBackend::MacOsSeatbeltAndVirtualization,
+            true,
+            false,
+        );
         #[cfg(target_os = "windows")]
-        {
-            Self {
-                os: "windows",
-                arch: std::env::consts::ARCH,
-                tray_backend: TrayBackend::TrayIconNative,
-                sandbox_backend: SandboxBackend::WindowsAppContainer,
-                supports_macos_keychain_migration: false,
-                requires_zero_gtk3: false,
-            }
-        }
+        let (os, tray, sandbox, mac_mig, zero_gtk) = (
+            "windows",
+            TrayBackend::TrayIconNative,
+            SandboxBackend::WindowsAppContainer,
+            false,
+            false,
+        );
         #[cfg(target_os = "linux")]
-        {
-            Self {
-                os: "linux",
-                arch: std::env::consts::ARCH,
-                tray_backend: TrayBackend::LinuxKsniDbus,
-                sandbox_backend: SandboxBackend::LinuxBwrapLandlockAppArmor,
-                supports_macos_keychain_migration: false,
-                requires_zero_gtk3: true,
-            }
-        }
+        let (os, tray, sandbox, mac_mig, zero_gtk) = (
+            "linux",
+            TrayBackend::LinuxKsniDbus,
+            SandboxBackend::LinuxBwrapLandlockAppArmor,
+            false,
+            true,
+        );
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            Self {
-                os: std::env::consts::OS,
-                arch: std::env::consts::ARCH,
-                tray_backend: TrayBackend::HeadlessStub,
-                sandbox_backend: SandboxBackend::None,
-                supports_macos_keychain_migration: false,
-                requires_zero_gtk3: false,
-            }
+        let (os, tray, sandbox, mac_mig, zero_gtk) = (
+            std::env::consts::OS,
+            TrayBackend::HeadlessStub,
+            SandboxBackend::None,
+            false,
+            false,
+        );
+        Self {
+            os,
+            arch: std::env::consts::ARCH,
+            tray_backend: tray,
+            sandbox_backend: sandbox,
+            supports_macos_keychain_migration: mac_mig,
+            requires_zero_gtk3: zero_gtk,
         }
     }
 }
@@ -106,15 +114,137 @@ pub trait SecretVault: Send + Sync {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError>;
     fn set_secret(&self, service: &str, account: &str, value: &str) -> Result<(), PlatformError>;
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool, PlatformError>;
+
+    /// Non-interactive presence check; never creates or overwrites an unreadable store.
+    fn has_secret_non_interactive(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<bool, PlatformError> {
+        Ok(self.get_secret(service, account)?.is_some())
+    }
 }
 
-/// Abstract owner presence prompt (Touch ID / Windows Hello / Polkit-PAM).
+/// Hardware custody metadata matching `ShieldedWalletHardwareCustody.swift`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareCustodyMetadata {
+    pub custody_model: String,
+    pub vendor: String,
+    pub model: String,
+    pub transport: String,
+    pub firmware_version: String,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    pub account_index: u32,
+    pub derivation_path: String,
+    pub device_address: String,
+    pub secure_enclave_wrapped: bool,
+}
+
+/// Envelope written by macOS `ShieldedSecureEnclaveWrapper` (version 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShieldedSecureEnclaveEnvelope {
+    pub version: u32,
+    pub wrapped_with_secure_enclave: bool,
+    pub key_tag: String,
+    pub ciphertext_base64: String,
+    pub metadata: HardwareCustodyMetadata,
+}
+
+impl ShieldedSecureEnclaveEnvelope {
+    pub const FORMAT_VERSION: u32 = 1;
+    pub const ALGORITHM: &'static str = "eciesEncryptionCofactorX963SHA256AESGCM";
+
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        if self.version != Self::FORMAT_VERSION || !self.wrapped_with_secure_enclave {
+            return Err(PlatformError::InvalidInput(
+                "invalid Secure Enclave envelope header".into(),
+            ));
+        }
+        if self.key_tag.trim().is_empty() || self.ciphertext_base64.trim().is_empty() {
+            return Err(PlatformError::InvalidInput(
+                "Secure Enclave envelope missing keyTag or ciphertext".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub trait HardwareCustodyUnwrap: Send + Sync {
+    fn is_hardware_enclave_available(&self) -> bool;
+    fn unwrap_secure_enclave(
+        &self,
+        envelope: &ShieldedSecureEnclaveEnvelope,
+    ) -> Result<Vec<u8>, PlatformError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresenceMechanism {
+    TouchId,
+    WindowsHello,
+    PolkitPam,
+    PasscodeFallback,
+    Unavailable,
+}
+
+/// Abstract owner presence prompt (Touch ID / Windows Hello / Polkit-PAM -> `ApprovalBindingV3`).
 pub trait OwnerPresenceAuth: Send + Sync {
     fn verify_presence(
         &self,
         reason: &str,
         auth_generation: u64,
     ) -> Result<OwnerPresenceResult, PlatformError>;
+
+    fn verify_presence_evidence(
+        &self,
+        owner_principal_id: &str,
+        device_id: &str,
+        reason: &str,
+        auth_generation: u64,
+        nonce: &str,
+    ) -> Result<PresenceEvidencePayload, PlatformError> {
+        if owner_principal_id.trim().is_empty()
+            || device_id.trim().is_empty()
+            || nonce.trim().is_empty()
+        {
+            return Err(PlatformError::InvalidInput(
+                "owner presence evidence requires non-empty principal, device, and nonce".into(),
+            ));
+        }
+        let res = self.verify_presence(reason, auth_generation)?;
+        if !res.verified || res.auth_generation != auth_generation {
+            return Err(PlatformError::AuthDenied(
+                "owner presence did not match active authorization generation".into(),
+            ));
+        }
+        let lower = res.mechanism.to_ascii_lowercase();
+        let mechanism = if lower.contains("touch") {
+            PresenceMechanism::TouchId
+        } else if lower.contains("hello") {
+            PresenceMechanism::WindowsHello
+        } else if lower.contains("polkit") || lower.contains("pam") {
+            PresenceMechanism::PolkitPam
+        } else if lower.contains("passcode") {
+            PresenceMechanism::PasscodeFallback
+        } else {
+            return Err(PlatformError::Unavailable(
+                "unrecognized or unavailable owner presence mechanism".into(),
+            ));
+        };
+        Ok(PresenceEvidencePayload {
+            owner_principal_id: owner_principal_id.to_owned(),
+            device_id: device_id.to_owned(),
+            auth_generation: res.auth_generation,
+            verified: true,
+            mechanism,
+            attested_at_unix: now_unix_secs(),
+            nonce: nonce.to_owned(),
+            reason: None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,25 +254,540 @@ pub struct OwnerPresenceResult {
     pub mechanism: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceEvidencePayload {
+    pub owner_principal_id: String,
+    pub device_id: String,
+    pub auth_generation: u64,
+    pub verified: bool,
+    pub mechanism: PresenceMechanism,
+    pub attested_at_unix: u64,
+    pub nonce: String,
+    pub reason: Option<String>,
+}
+
 /// Abstract owned clipboard secret guard (Wayland-safe, clears only Cloak-owned secrets).
 pub trait ClipboardGuard: Send + Sync {
     fn write_owned_secret(&self, secret: &str) -> Result<(), PlatformError>;
     fn clear_owned_secret(&self) -> Result<bool, PlatformError>;
 }
 
-/// Abstract OS redacted notification sink.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardSafetyPosture {
+    pub backend: String,
+    pub tracks_ownership_sequence: bool,
+    pub excludes_os_history: bool,
+    pub wayland_data_control_restricted: bool,
+    pub summary: String,
+}
+
 pub trait NotificationSink: Send + Sync {
     fn post_redacted(&self, id: &str, title: &str, body: &str) -> Result<(), PlatformError>;
 }
 
-/// Non-persistent in-memory secret vault for offline fixtures and unit tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SystemLifecycleTrigger {
+    SystemSleep,
+    ScreenLock,
+    SessionLock,
+    UserSwitch,
+    WindowHidden,
+    ProfileDowngradedToLocal,
+    OfflineSessionEnabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeardownRecord {
+    pub generation: u64,
+    pub trigger: SystemLifecycleTrigger,
+    pub clipboard_cleared: bool,
+    pub pkce_purged: usize,
+    pub hooks_invoked: usize,
+}
+
+type TeardownHookFn = Arc<dyn Fn(SystemLifecycleTrigger, u64) + Send + Sync>;
+
+/// Unconditional Sleep/Lock/Hide teardown coordinator with monotonic generation fencing.
+#[derive(Default)]
+pub struct TeardownDispatcher {
+    generation: AtomicU64,
+    hooks: Mutex<Vec<TeardownHookFn>>,
+    history: Mutex<Vec<TeardownRecord>>,
+}
+
+impl TeardownDispatcher {
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn register_hook(&self, hook: TeardownHookFn) {
+        if let Ok(mut list) = self.hooks.lock() {
+            list.push(hook);
+        }
+    }
+
+    pub fn trigger(
+        &self,
+        trigger: SystemLifecycleTrigger,
+        clipboard: Option<&dyn ClipboardGuard>,
+        pkce_store: Option<&PkceHandoffStore>,
+    ) -> TeardownRecord {
+        let next_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let clipboard_cleared = clipboard
+            .and_then(|c| c.clear_owned_secret().ok())
+            .unwrap_or(false);
+        let pkce_purged = pkce_store.map(|s| s.purge_all()).unwrap_or(0);
+        let snapshot: Vec<TeardownHookFn> =
+            self.hooks.lock().map(|l| l.clone()).unwrap_or_default();
+        for hook in &snapshot {
+            hook(trigger, next_gen);
+        }
+        let rec = TeardownRecord {
+            generation: next_gen,
+            trigger,
+            clipboard_cleared,
+            pkce_purged,
+            hooks_invoked: snapshot.len(),
+        };
+        if let Ok(mut hist) = self.history.lock() {
+            if hist.len() >= 32 {
+                hist.remove(0);
+            }
+            hist.push(rec.clone());
+        }
+        rec
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalHotkeySpec {
+    pub action_id: String,
+    pub display_keys: String,
+    pub modifiers: Vec<String>,
+    pub key: String,
+    pub hold_flick_supported: bool,
+}
+
+impl GlobalHotkeySpec {
+    pub fn default_quick_bar() -> Self {
+        Self {
+            action_id: "quick_bar".into(),
+            display_keys: if cfg!(target_os = "macos") {
+                "⌥Space"
+            } else {
+                "Alt+Space"
+            }
+            .into(),
+            modifiers: vec!["alt".into()],
+            key: "space".into(),
+            hold_flick_supported: false,
+        }
+    }
+
+    pub fn default_command_wheel() -> Self {
+        Self {
+            action_id: "command_wheel".into(),
+            display_keys: if cfg!(target_os = "macos") {
+                "⌥⇧Space"
+            } else {
+                "Alt+Shift+Space"
+            }
+            .into(),
+            modifiers: vec!["alt".into(), "shift".into()],
+            key: "space".into(),
+            hold_flick_supported: true,
+        }
+    }
+
+    pub fn default_pop_out_chat() -> Self {
+        Self {
+            action_id: "pop_out_chat".into(),
+            display_keys: if cfg!(target_os = "macos") {
+                "⌘⇧P"
+            } else {
+                "Ctrl+Shift+P"
+            }
+            .into(),
+            modifiers: vec![
+                if cfg!(target_os = "macos") {
+                    "cmd"
+                } else {
+                    "ctrl"
+                }
+                .into(),
+                "shift".into(),
+            ],
+            key: "p".into(),
+            hold_flick_supported: false,
+        }
+    }
+
+    /// Canonical sorted lowercase modifier set for order-independent collision detection.
+    pub fn normalized_modifiers(&self) -> Vec<String> {
+        let set: BTreeSet<String> = self
+            .modifiers
+            .iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        set.into_iter().collect()
+    }
+
+    /// Canonical `(lowercase_key, sorted_lowercase_modifiers)` chord identity.
+    pub fn canonical_chord(&self) -> (String, Vec<String>) {
+        (
+            self.key.trim().to_ascii_lowercase(),
+            self.normalized_modifiers(),
+        )
+    }
+
+    pub fn validate(&self) -> Result<(), PlatformError> {
+        if self.action_id.trim().is_empty() || self.key.trim().is_empty() {
+            return Err(PlatformError::InvalidInput(
+                "shortcut requires an action and a key".into(),
+            ));
+        }
+        let mods = self.normalized_modifiers();
+        if mods.is_empty() {
+            return Err(PlatformError::InvalidInput(
+                "global shortcuts require at least one modifier key".into(),
+            ));
+        }
+        if mods.iter().any(|m| {
+            !matches!(
+                m.as_str(),
+                "cmd" | "ctrl" | "alt" | "shift" | "super" | "meta"
+            )
+        }) {
+            return Err(PlatformError::InvalidInput(
+                "global shortcut contains an unsupported modifier".into(),
+            ));
+        }
+        let lower_key = self.key.trim().to_ascii_lowercase();
+        let is_function_key = lower_key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=24).contains(&n));
+        if mods.len() == 1 && mods[0] == "shift" && !is_function_key {
+            return Err(PlatformError::InvalidInput(
+                "Shift alone cannot be bound as a global shortcut for text keys".into(),
+            ));
+        }
+        let reserved = (mods.len() == 1
+            && matches!(mods[0].as_str(), "cmd" | "ctrl")
+            && matches!(lower_key.as_str(), "q" | "w" | "c" | "v" | "x" | "tab"))
+            || (mods.len() == 1 && mods[0] == "alt" && lower_key == "f4");
+        if reserved {
+            return Err(PlatformError::InvalidInput(format!(
+                "shortcut '{}' conflicts with a reserved system shortcut",
+                self.display_keys
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub trait GlobalHotkeyRegistry: Send + Sync {
+    fn register(&self, spec: GlobalHotkeySpec) -> Result<(), PlatformError>;
+    fn unregister(&self, action_id: &str) -> Result<bool, PlatformError>;
+    fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec>;
+}
+
+#[derive(Default)]
+pub struct InMemoryHotkeyRegistry {
+    bindings: Mutex<BTreeMap<String, GlobalHotkeySpec>>,
+}
+
+impl GlobalHotkeyRegistry for InMemoryHotkeyRegistry {
+    fn register(&self, mut spec: GlobalHotkeySpec) -> Result<(), PlatformError> {
+        spec.modifiers = spec.normalized_modifiers();
+        spec.validate()?;
+        let mut g = self
+            .bindings
+            .lock()
+            .map_err(|_| PlatformError::Storage("hotkey registry poisoned".into()))?;
+        let chord = spec.canonical_chord();
+        for (existing_id, existing) in g.iter() {
+            if existing_id != &spec.action_id && existing.canonical_chord() == chord {
+                return Err(PlatformError::InvalidInput(format!(
+                    "shortcut '{}' is already bound to '{}'",
+                    spec.display_keys, existing_id
+                )));
+            }
+        }
+        g.insert(spec.action_id.clone(), spec);
+        Ok(())
+    }
+
+    fn unregister(&self, action_id: &str) -> Result<bool, PlatformError> {
+        let mut g = self
+            .bindings
+            .lock()
+            .map_err(|_| PlatformError::Storage("hotkey registry poisoned".into()))?;
+        Ok(g.remove(action_id).is_some())
+    }
+
+    fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec> {
+        self.bindings
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Strictly in-memory OAuth PKCE callback payload (never `Serialize`, redacted `Debug`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PkceDeepLinkCallback {
+    provider: String,
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    received_at_unix: u64,
+    ttl_secs: u64,
+}
+
+impl PkceDeepLinkCallback {
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+    pub fn state(&self) -> Option<&str> {
+        self.state.as_deref()
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    pub fn is_expired(&self, now_unix: u64) -> bool {
+        now_unix.saturating_sub(self.received_at_unix) > self.ttl_secs
+    }
+}
+
+impl fmt::Debug for PkceDeepLinkCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PkceDeepLinkCallback")
+            .field("provider", &self.provider)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("state", &self.state.as_ref().map(|_| "[REDACTED]"))
+            .field("error", &self.error.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Default)]
+pub struct PkceHandoffStore {
+    pending: Mutex<BTreeMap<String, PkceDeepLinkCallback>>,
+}
+
+impl PkceHandoffStore {
+    pub fn ingest_deep_link(&self, raw_url: &str) -> Result<String, PlatformError> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_DEEP_LINK_BYTES
+            || trimmed.chars().any(|c| c.is_control())
+            || trimmed.contains("..")
+        {
+            return Err(PlatformError::InvalidInput("invalid deep link URL".into()));
+        }
+        let rest = trimmed
+            .strip_prefix("cloak://")
+            .or_else(|| trimmed.strip_prefix("cloak-dev://"))
+            .ok_or_else(|| {
+                PlatformError::InvalidInput("only cloak:// and cloak-dev:// schemes allowed".into())
+            })?;
+        let without_frag = rest.split('#').next().unwrap_or("");
+        let (route, query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
+        let segs: Vec<String> = route
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if segs.len() != 3
+            || segs[0] != "oauth"
+            || !matches!(segs[1].as_str(), "orbio" | "monerium" | "openrouter")
+            || segs[2] != "callback"
+        {
+            return Err(PlatformError::InvalidInput(
+                "not an allowlisted OAuth PKCE callback route".into(),
+            ));
+        }
+        let (mut code, mut state, mut error) = (None, None, None);
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = percent_decode(raw_k).to_ascii_lowercase();
+            let v = percent_decode(raw_v);
+            if v.is_empty() {
+                continue;
+            }
+            match k.as_str() {
+                "code" if code.is_none() => code = Some(v),
+                "state" if state.is_none() => state = Some(v),
+                "error" if error.is_none() => error = Some(v),
+                _ => {}
+            }
+        }
+        if code.is_none() && error.is_none() {
+            return Err(PlatformError::InvalidInput(
+                "OAuth callback missing code or error parameter".into(),
+            ));
+        }
+        let provider = segs[1].clone();
+        let now = now_unix_secs();
+        let cb = PkceDeepLinkCallback {
+            provider: provider.clone(),
+            code,
+            state,
+            error,
+            received_at_unix: now,
+            ttl_secs: DEFAULT_PKCE_TTL_SECS,
+        };
+        let mut g = self
+            .pending
+            .lock()
+            .map_err(|_| PlatformError::Storage("pkce store poisoned".into()))?;
+        g.retain(|_, v| !v.is_expired(now));
+        g.insert(provider.clone(), cb);
+        Ok(provider)
+    }
+
+    pub fn take(&self, provider: &str) -> Option<PkceDeepLinkCallback> {
+        let now = now_unix_secs();
+        let mut g = self.pending.lock().ok()?;
+        g.retain(|_, v| !v.is_expired(now));
+        g.remove(&provider.to_ascii_lowercase())
+    }
+
+    pub fn purge_all(&self) -> usize {
+        self.pending
+            .lock()
+            .map(|mut g| {
+                let n = g.len();
+                g.clear();
+                n
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfinementStatus {
+    pub backend: SandboxBackend,
+    pub available: bool,
+    pub enforces_child_death_signal: bool,
+    pub network_isolation_supported: bool,
+    pub vm_hypervisor_label: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfinementPlan {
+    pub worker_name: String,
+    pub allow_loopback_only: bool,
+    pub unshare_network: bool,
+    pub read_only_paths: Vec<String>,
+    pub scratch_rw_paths: Vec<String>,
+    pub die_with_parent: bool,
+}
+
+pub trait ConfinementAdapter: Send + Sync {
+    fn probe_status(&self) -> ConfinementStatus;
+    fn validate_plan(&self, plan: &ConfinementPlan) -> Result<(), PlatformError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlatformAutomationAction {
+    StartCloak,
+    PauseCloak,
+    ToggleCoverTraffic,
+    OpenNewChat { mode_hint: Option<String> },
+    OpenFunds,
+    OpenWelcomeTour,
+    OpenSettings,
+    QueryStatus,
+    QueryIsRunning,
+    SwitchSecurityProfile { profile_wire: String },
+    ScrubClipboardSecrets,
+    OpenQuickBar,
+    UnloadLocalModels,
+    OpenVoiceNotes,
+    ShowAgents,
+    ShowDarkbloom,
+    ShowDetails,
+}
+
+/// Signed updater gate preserving `0.11.4` `AnonCloud` + `LocalOnly` + `Offline Session` parity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignedUpdaterGate {
+    pub check_allowed: bool,
+    pub auto_check_effective: bool,
+    pub paused_reason: Option<String>,
+    pub pq_verification_required: bool,
+}
+
+pub fn evaluate_signed_updater_gate(
+    profile_wire: &str,
+    offline_session_enforced: bool,
+    auto_check_requested: bool,
+) -> SignedUpdaterGate {
+    let paused = if offline_session_enforced {
+        Some("Signed update checks are paused while Offline Session is active.")
+    } else {
+        match profile_wire {
+            "localOnly" => Some("Signed update checks are paused under Local only."),
+            "anonCloud" => Some(
+                "Signed update checks use direct connections and are paused under Anonymous cloud.",
+            ),
+            "privateCloud" => None,
+            _ => Some("Unknown security profile; signed update checks paused."),
+        }
+    };
+    SignedUpdaterGate {
+        check_allowed: paused.is_none(),
+        auto_check_effective: paused.is_none() && auto_check_requested,
+        paused_reason: paused.map(ToOwned::to_owned),
+        pq_verification_required: true,
+    }
+}
+
 #[derive(Default)]
 pub struct InMemorySecretVault {
     entries: Mutex<BTreeMap<(String, String), String>>,
+    locked: Mutex<bool>,
+}
+
+impl InMemorySecretVault {
+    pub fn set_locked(&self, is_locked: bool) {
+        if let Ok(mut g) = self.locked.lock() {
+            *g = is_locked;
+        }
+    }
+
+    fn ensure_unlocked(&self) -> Result<(), PlatformError> {
+        let locked = self
+            .locked
+            .lock()
+            .map_err(|_| PlatformError::Storage("vault lock poisoned".into()))?;
+        if *locked {
+            return Err(PlatformError::StoreLocked("in-memory vault locked".into()));
+        }
+        Ok(())
+    }
 }
 
 impl SecretVault for InMemorySecretVault {
     fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
+        self.ensure_unlocked()?;
         let g = self
             .entries
             .lock()
@@ -151,6 +796,7 @@ impl SecretVault for InMemorySecretVault {
     }
 
     fn set_secret(&self, service: &str, account: &str, value: &str) -> Result<(), PlatformError> {
+        self.ensure_unlocked()?;
         let mut g = self
             .entries
             .lock()
@@ -160,6 +806,7 @@ impl SecretVault for InMemorySecretVault {
     }
 
     fn delete_secret(&self, service: &str, account: &str) -> Result<bool, PlatformError> {
+        self.ensure_unlocked()?;
         let mut g = self
             .entries
             .lock()
@@ -167,6 +814,178 @@ impl SecretVault for InMemorySecretVault {
         Ok(g.remove(&(service.to_owned(), account.to_owned()))
             .is_some())
     }
+
+    fn has_secret_non_interactive(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<bool, PlatformError> {
+        self.ensure_unlocked()?;
+        let g = self
+            .entries
+            .lock()
+            .map_err(|_| PlatformError::Storage("vault lock poisoned".into()))?;
+        if account.is_empty() {
+            Ok(g.keys().any(|(svc, _)| svc == service))
+        } else {
+            Ok(g.contains_key(&(service.to_owned(), account.to_owned())))
+        }
+    }
+}
+
+pub(crate) fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Zero-dependency FIPS 180-4 SHA-256 digest used for migration verification,
+/// clipboard ownership hashing, and macOS profile-hash Keychain accounts.
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = sha256_bytes(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(T[(b0 >> 2) as usize] as char);
+        out.push(T[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[cfg(test)]
