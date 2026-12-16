@@ -22,6 +22,8 @@ cloak-model-share.workspace = true
 cloak-platform.workspace = true
 cloak-preferences.workspace = true
 hex.workspace = true
+ort.workspace = true
+rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,6 +31,7 @@ sha2.workspace = true
 smol.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true
 wallet-clear-sign-core.workspace = true
 

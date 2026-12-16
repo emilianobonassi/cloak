@@ -641,10 +641,14 @@ impl WorkspaceWindow {
             .audio_backend
             .clone()
             .unwrap_or_else(|| "No local audio player found".to_owned());
-        let runtime_status = if snap.speech_output_capability.synthesis_runtime_staged {
-            "Local runtime binary staged"
+        let runtime_status = if snap.speech_output_capability.synthesis_runtime_ready {
+            if snap.speech_output_capability.audio_backend.is_some() {
+                "Built-in ONNX Runtime ready (in-process · offline)"
+            } else {
+                "Built-in ONNX Runtime ready; no local audio player detected"
+            }
         } else {
-            "Weights verified locally; synthesis binary not staged in this build"
+            "Offline synthesis runtime unavailable"
         };
 
         let controls =
@@ -716,7 +720,7 @@ impl WorkspaceWindow {
                     });
                 el.child(notice_banner(
                     NoticeTone::Neutral,
-                    "Synthesis Runtime Not Bundled Yet",
+                    "Local Audio Output Unavailable",
                     Some(msg.into()),
                     cx,
                 ))
@@ -846,7 +850,7 @@ impl WorkspaceWindow {
                     } else if snap.synthesis_available {
                         "Play Sample"
                     } else {
-                        "Runtime Not Bundled"
+                        "Audio Backend Missing"
                     },
                     Btn::Primary,
                     !sample_active && !snap.synthesis_available,

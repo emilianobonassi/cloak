@@ -638,12 +638,89 @@ fn resolve_macos_key_readonly(source: &MacOsLegacyKeySource) -> ResolvedMacOsKey
 fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> ResolvedMacOsKey {
     #[cfg(target_os = "macos")]
     {
-        use cloak_platform::macos::MacOsKeychainVault;
+        use cloak_platform::macos::{MACOS_KEYCHAIN_ACCESS_GROUP, MacOsKeychainVault};
+        use cloak_platform::macos_keychain::{
+            DataProtectionKeychainError, read_generic_password_data_protection,
+        };
+
         let vault = MacOsKeychainVault {
             is_dev: dev_namespace,
             read_only: true,
             ..MacOsKeychainVault::default()
         };
+        let service = vault.service_name(MACOS_CONVERSATION_KEYCHAIN_SERVICE);
+        let explicit_keychain_path =
+            std::env::var_os("CLOAK_MACOS_KEYCHAIN_PATH").filter(|v| !v.is_empty());
+
+        // Signed production 0.11.5 macOS installs store `sh.regents.cloak.conversations` in the
+        // Data Protection Keychain (`367G3Z7G3J.sh.regents.cloak`), which `/usr/bin/security`
+        // cannot read. Try read-only, non-interactive `SecItemCopyMatching` first before falling
+        // back to the legacy login keychain.
+        let mut dp_entitlement_unavailable = false;
+        if !dev_namespace && explicit_keychain_path.is_none() {
+            match read_generic_password_data_protection(
+                &service,
+                MACOS_CONVERSATION_KEYCHAIN_ACCOUNT,
+                Some(MACOS_KEYCHAIN_ACCESS_GROUP),
+            ) {
+                Ok(raw_bytes) => {
+                    if let Some(key) = decode_raw_keychain_key_bytes(&raw_bytes) {
+                        return ResolvedMacOsKey::Key(key);
+                    }
+                    return ResolvedMacOsKey::MissingOrLocked(
+                        format!(
+                            "Data Protection Keychain item '{service}' returned an unexpected key \
+                             length (expected 32 bytes)."
+                        ),
+                        concat!(
+                            "Verify the original 'sh.regents.cloak.conversations' Keychain item ",
+                            "from Cloak 0.11.5; source files were left untouched."
+                        )
+                        .into(),
+                    );
+                }
+                Err(DataProtectionKeychainError::NotFound) => {}
+                Err(DataProtectionKeychainError::EntitlementUnavailable { .. }) => {
+                    dp_entitlement_unavailable = true;
+                }
+                Err(DataProtectionKeychainError::Locked { .. }) => {
+                    return ResolvedMacOsKey::MissingOrLocked(
+                        "macOS Data Protection Keychain is locked and cannot prompt interactively."
+                            .into(),
+                        concat!(
+                            "Unlock your Mac session and retry import. Existing .conversation ",
+                            "files were left untouched and no replacement key was generated."
+                        )
+                        .into(),
+                    );
+                }
+                Err(DataProtectionKeychainError::AuthCanceled { .. }) => {
+                    return ResolvedMacOsKey::MissingOrLocked(
+                        "macOS Keychain access was cancelled.".into(),
+                        concat!(
+                            "Retry import and allow read-only Keychain access to decrypt ",
+                            "legacy conversations."
+                        )
+                        .into(),
+                    );
+                }
+                Err(DataProtectionKeychainError::OsStatus { status }) => {
+                    return ResolvedMacOsKey::MissingOrLocked(
+                        format!("macOS Data Protection Keychain read failed (OSStatus {status})."),
+                        concat!(
+                            "Unlock your Mac Keychain and retry import. Legacy .conversation ",
+                            "files remain untouched."
+                        )
+                        .into(),
+                    );
+                }
+                Err(
+                    DataProtectionKeychainError::InvalidInput(_)
+                    | DataProtectionKeychainError::Unsupported,
+                ) => {}
+            }
+        }
+
         if vault.should_skip_legacy_keychain() {
             return ResolvedMacOsKey::MissingOrLocked(
                 "macOS Keychain is unavailable in this isolated dev session.".into(),
@@ -654,7 +731,6 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                 .into(),
             );
         }
-        let service = vault.service_name(MACOS_CONVERSATION_KEYCHAIN_SERVICE);
         let mut cmd = std::process::Command::new("/usr/bin/security");
         cmd.args([
             "find-generic-password",
@@ -664,9 +740,7 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
             MACOS_CONVERSATION_KEYCHAIN_ACCOUNT,
             "-w",
         ]);
-        if let Some(kc_path) =
-            std::env::var_os("CLOAK_MACOS_KEYCHAIN_PATH").filter(|v| !v.is_empty())
-        {
+        if let Some(kc_path) = explicit_keychain_path {
             cmd.arg(kc_path);
         }
         let out = cmd.output();
@@ -692,14 +766,25 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                 let stderr = String::from_utf8_lossy(&res.stderr);
                 let code = res.status.code();
                 if stderr.contains("could not be found") || code == Some(44) {
-                    ResolvedMacOsKey::MissingOrLocked(
-                        format!("macOS Keychain key '{service}' was not found."),
+                    let guidance = if dp_entitlement_unavailable {
+                        format!(
+                            "Signed Cloak 0.11.5 builds store '{service}' in the macOS Data \
+                             Protection Keychain (access group {MACOS_KEYCHAIN_ACCESS_GROUP}), \
+                             which requires a signed Cloak bundle with the matching Keychain \
+                             access group entitlement. Existing .conversation files were kept \
+                             untouched and no replacement key was generated."
+                        )
+                    } else {
                         concat!(
                             "Restore your macOS Keychain backup containing ",
                             "'sh.regents.cloak.conversations' and retry. Existing .conversation ",
                             "files were kept untouched and no replacement key was generated."
                         )
-                        .into(),
+                        .into()
+                    };
+                    ResolvedMacOsKey::MissingOrLocked(
+                        format!("macOS Keychain key '{service}' was not found."),
+                        guidance,
                     )
                 } else if stderr.contains("User canceled") || code == Some(128) {
                     ResolvedMacOsKey::MissingOrLocked(
@@ -748,6 +833,16 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
             .into(),
         )
     }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_raw_keychain_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
+    if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(raw);
+        return Some(out);
+    }
+    decode_macos_keychain_key_bytes(raw)
 }
 
 #[cfg(target_os = "macos")]

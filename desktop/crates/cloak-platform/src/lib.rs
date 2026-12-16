@@ -4,6 +4,7 @@
 pub mod chrome;
 pub mod linux;
 pub mod macos;
+pub mod macos_keychain;
 pub mod migration;
 pub mod windows;
 
