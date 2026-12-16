@@ -235,9 +235,9 @@ public struct RedactionMap: Sendable {
     private static let aliasRegex = literalRegex(
         #"\[(?:ENTITY|EMAIL|ETH|ENS|PATH|IP|PERSON|ORG|PHONE|ADDRESS|ID|FIN|DOB|USER|SHIELDED_ADDR|NOTE_REF)_\d+\]"#
     )
-    private static let homePathRegex = literalRegex(#"(?<![A-Za-z0-9_])/(?:Users|home)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@%+-]+)*"#)
+    private static let homePathRegex = literalRegex(#"(?<![A-Za-z0-9_])/(?:Users|home)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@%+-]+)*(?<!\.)"#)
     private static let windowsHomePathRegex = literalRegex(
-        #"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\Users\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9._@%+-]+)*|/Users/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@%+-]+)*)"#,
+        #"(?<![A-Za-z0-9_])[A-Za-z]:(?:\\Users\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9._@%+-]+)*|/Users/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._@%+-]+)*)(?<!\.)"#,
         options: [.caseInsensitive]
     )
     private static let shieldedAddressRegex = literalRegex(
