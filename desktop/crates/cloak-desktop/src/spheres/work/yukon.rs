@@ -12,11 +12,15 @@
 //! so selected track & sub-tab persist across Work tab and sphere switches without touching
 //! `work/state.rs`.
 
+use super::schema::WorkTabId;
 use super::state::WorkWorkbenchView;
 use crate::state::{AppSession, CloakSphere};
 use crate::workspace::WorkspaceWindow;
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use cloak_core::security_profile::SecurityProfile;
+#[cfg(unix)]
+use cloak_core::storage::reject_symlink_path;
+#[cfg(unix)]
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_desktop_service::DesktopService;
 use cloak_desktop_service::domains::yukon::{
@@ -39,13 +43,13 @@ use gpui_kit::component::{
     ActiveTheme as _,
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -123,6 +127,7 @@ struct YukonPanelInputs {
     ledger_hypothesis: Entity<InputState>,
     ledger_target: Entity<InputState>,
     ledger_baseline: Entity<InputState>,
+    ledger_trials: Entity<InputState>,
     proposal_model: Entity<InputState>,
     proposal_harness: Entity<InputState>,
     proposal_note: Entity<InputState>,
@@ -135,6 +140,7 @@ pub(crate) struct YukonPanelView {
     service: DesktopService,
     session: Entity<AppSession>,
     workspace: WeakEntity<WorkspaceWindow>,
+    work_view: WeakEntity<WorkWorkbenchView>,
     break_ui_mode: BreakUiMode,
     active_sub_tab: YukonSubTab,
     track_filter: YukonTrackFilter,
@@ -146,6 +152,7 @@ pub(crate) struct YukonPanelView {
     load_state: YukonLoadState,
     live_synced_at: Option<String>,
     via_tor: bool,
+    rate_limited_until: Option<DateTime<Utc>>,
     fetch_gen: u64,
     active_fetch: Option<ActiveYukonFetch>,
     busy_label: Option<String>,
@@ -160,9 +167,11 @@ pub(crate) struct YukonPanelView {
     owner_confirmed_ops: BTreeSet<Uuid>,
     confirm_clear_armed: bool,
     last_policy_epoch: u64,
+    last_service_generation: u64,
     last_profile: SecurityProfile,
     last_offline: bool,
     last_locked: bool,
+    last_tor_available: bool,
     is_visible: bool,
     inputs: Option<YukonPanelInputs>,
     bound_window_id: Option<WindowId>,
@@ -189,6 +198,7 @@ impl YukonPanelView {
         service: DesktopService,
         session: Entity<AppSession>,
         workspace: WeakEntity<WorkspaceWindow>,
+        work_view: WeakEntity<WorkWorkbenchView>,
         break_ui_mode: BreakUiMode,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -196,7 +206,12 @@ impl YukonPanelView {
         // Strictly side-effect-free disk read on mount (creates 0 files/dirs on blank profiles).
         let offline_state = service.yukon_load_offline_state(None);
         let default_track = offline_state.cache.tracks.first().map(|t| t.id);
-        let load_state = classify_yukon_load_state(&offline_state.cache, default_track, None, None);
+        let load_state = classify_yukon_load_state(
+            &offline_state.cache,
+            default_track,
+            offline_state.error.as_deref(),
+            None,
+        );
 
         let sess_sub = cx.observe(&session, |this, s, cx| {
             let next = s.read(cx).clone();
@@ -206,12 +221,18 @@ impl YukonPanelView {
         });
         let mut subs = vec![sess_sub];
         if let Some(ws) = workspace.upgrade() {
-            let ws_sub = cx.observe(&ws, |this, w, cx| {
-                let wref = w.read(cx);
-                let now_vis = wref.active_sphere == CloakSphere::Work && !wref.help_open;
+            let ws_sub = cx.observe(&ws, |this, _, cx| {
+                let now_vis = this.compute_visibility(cx);
                 this.on_visibility_changed(now_vis, cx);
             });
             subs.push(ws_sub);
+        }
+        if let Some(wb) = work_view.upgrade() {
+            let wb_sub = cx.observe(&wb, |this, _, cx| {
+                let now_vis = this.compute_visibility(cx);
+                this.on_visibility_changed(now_vis, cx);
+            });
+            subs.push(wb_sub);
         }
 
         Self {
@@ -219,6 +240,7 @@ impl YukonPanelView {
             service,
             session,
             workspace,
+            work_view,
             break_ui_mode,
             active_sub_tab: YukonSubTab::Challenges,
             track_filter: YukonTrackFilter::All,
@@ -230,11 +252,12 @@ impl YukonPanelView {
             load_state,
             live_synced_at: None,
             via_tor: false,
+            rate_limited_until: None,
             fetch_gen: 1,
             active_fetch: None,
             busy_label: None,
             notice: None,
-            error: None,
+            error: offline_state.error,
             partial_warning: None,
             ledger_lens: YukonLedgerLens::Profiler,
             checkout_arm: true,
@@ -244,14 +267,28 @@ impl YukonPanelView {
             owner_confirmed_ops: BTreeSet::new(),
             confirm_clear_armed: false,
             last_policy_epoch: snap.policy_epoch,
+            last_service_generation: snap.service_generation,
             last_profile: snap.security_profile,
             last_offline: snap.offline_session_enforced,
             last_locked: snap.locked,
+            last_tor_available: snap.tor_available,
             is_visible: true,
             inputs: None,
             bound_window_id: None,
             _subscriptions: subs,
         }
+    }
+
+    fn compute_visibility(&self, cx: &App) -> bool {
+        let sphere_vis = self.workspace.upgrade().is_none_or(|ws| {
+            let wref = ws.read(cx);
+            wref.active_sphere == CloakSphere::Work && !wref.help_open
+        });
+        let tab_vis = self.work_view.upgrade().is_none_or(|wb| {
+            let wref = wb.read(cx);
+            wref.active_tab == WorkTabId::Yukon && wref.is_visible
+        });
+        sphere_vis && tab_vis
     }
 
     fn sync_break_ui_mode(&mut self, mode: BreakUiMode) {
@@ -275,13 +312,20 @@ impl YukonPanelView {
                     st
                 })
             };
+            let track_search = mk(
+                "Filter Yukon tracks by title, ID, or rule...",
+                "",
+                window,
+                cx,
+            );
+            let search_sub = cx.subscribe(&track_search, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            self._subscriptions.push(search_sub);
             self.inputs = Some(YukonPanelInputs {
-                track_search: mk(
-                    "Filter Yukon tracks by title, ID, or rule...",
-                    "",
-                    window,
-                    cx,
-                ),
+                track_search,
                 checkout_dir: mk("/path/to/local/yukon-checkout", "", window, cx),
                 editable_paths: mk(
                     "Optional comma-separated editablePaths (blank = labinius.fast pinned scope)",
@@ -297,6 +341,12 @@ impl YukonPanelView {
                 ),
                 ledger_target: mk("Target file (e.g. solution-arm/src/lib.rs)", "", window, cx),
                 ledger_baseline: mk("Baseline ms (unverified local estimate)", "", window, cx),
+                ledger_trials: mk(
+                    "Optional comma-separated local trial ms (e.g. 1.91, 1.88, 1.85)",
+                    "",
+                    window,
+                    cx,
+                ),
                 proposal_model: mk("Model attribution (e.g. claude-opus-4-6)", "", window, cx),
                 proposal_harness: mk("Harness attribution (e.g. cloak-agent-v1)", "", window, cx),
                 proposal_note: mk(
@@ -375,20 +425,40 @@ impl YukonPanelView {
         let tightened = sess.locked
             || sess.offline_session_enforced
             || sess.security_profile != SecurityProfile::PrivateCloud;
+        let tor_dropped = self.via_tor && !sess.tor_available && self.last_tor_available;
         let drifted = sess.policy_epoch != self.last_policy_epoch
+            || sess.service_generation != self.last_service_generation
             || sess.security_profile != self.last_profile
             || sess.offline_session_enforced != self.last_offline
-            || sess.locked != self.last_locked;
+            || sess.locked != self.last_locked
+            || sess.tor_available != self.last_tor_available;
         if !drifted {
             return false;
         }
+        let posture_or_gen_changed = sess.policy_epoch != self.last_policy_epoch
+            || sess.service_generation != self.last_service_generation
+            || sess.security_profile != self.last_profile
+            || sess.offline_session_enforced != self.last_offline
+            || sess.locked != self.last_locked;
         self.last_policy_epoch = sess.policy_epoch;
+        self.last_service_generation = sess.service_generation;
         self.last_profile = sess.security_profile;
         self.last_offline = sess.offline_session_enforced;
         self.last_locked = sess.locked;
+        self.last_tor_available = sess.tor_available;
         let had_active = self.active_fetch.is_some();
-        self.cancel_active_fetch();
-        if had_active && tightened {
+        if posture_or_gen_changed || tor_dropped {
+            self.cancel_active_fetch();
+        }
+        if had_active && tor_dropped {
+            self.notice = Some(
+                concat!(
+                    "Active Yukon Tor read cancelled because managed Tor stopped. ",
+                    "Saved offline cache remains readable."
+                )
+                .into(),
+            );
+        } else if had_active && tightened {
             self.notice = Some(
                 concat!(
                     "Active Yukon read cancelled due to privacy posture change. ",
@@ -408,12 +478,29 @@ impl YukonPanelView {
         let state = self
             .service
             .yukon_load_offline_state(self.selected_track_id);
-        if !state.cache.tracks.is_empty() || self.cache.tracks.is_empty() {
+        if let Some(err) = state.error {
+            self.error = Some(err);
+            if !state.cache.tracks.is_empty() {
+                self.cache = state.cache;
+            }
+            if !state.ledger.is_empty() {
+                self.ledger = state.ledger;
+            }
+            if !state.ops.is_empty() {
+                self.ops = state.ops;
+            }
+        } else {
             self.cache = state.cache;
+            self.ledger = state.ledger;
+            self.ops = state.ops;
         }
-        self.ledger = state.ledger;
-        self.ops = state.ops;
-        if self.selected_track_id.is_none() {
+        if self.selected_track_id.is_none()
+            || !self
+                .cache
+                .tracks
+                .iter()
+                .any(|t| Some(t.id) == self.selected_track_id)
+        {
             self.selected_track_id = self.cache.tracks.first().map(|t| t.id);
         }
         self.reclassify();
@@ -430,18 +517,28 @@ impl YukonPanelView {
         {
             return Some(format!("socks5h://127.0.0.1:{port}"));
         }
-        if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && Path::new(s).exists())
+        #[cfg(unix)]
         {
-            return Some(unix);
-        }
-        let sock = default_tor_unix_socket_path(&self.service.data_dir());
-        if sock.exists() {
-            return sock.to_str().map(str::to_owned);
+            if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| {
+                    let p = std::path::Path::new(s);
+                    !s.is_empty() && p.exists() && reject_symlink_path(p).is_ok()
+                })
+            {
+                return Some(unix);
+            }
+            let sock = default_tor_unix_socket_path(&self.service.data_dir());
+            if sock.exists() && reject_symlink_path(&sock).is_ok() {
+                return sock.to_str().map(str::to_owned);
+            }
         }
         None
+    }
+
+    fn is_rate_limited(&self) -> bool {
+        self.rate_limited_until.is_some_and(|u| Utc::now() < u)
     }
 
     fn is_online_allowed(&self, sess: &AppSession) -> bool {
@@ -451,8 +548,21 @@ impl YukonPanelView {
     }
 
     fn start_fetch(&mut self, kind: YukonFetchKind, label: &'static str, cx: &mut Context<Self>) {
+        if let Some(until) = self.rate_limited_until {
+            let rem = (until - Utc::now()).num_seconds();
+            if rem > 0 {
+                self.partial_warning = Some(format!(
+                    "Yukon API rate limit active — wait {rem}s before refreshing again."
+                ));
+                self.reclassify();
+                cx.notify();
+                return;
+            }
+            self.rate_limited_until = None;
+        }
         let sess = self.session.read(cx).clone();
-        let tor_proxy = if self.via_tor {
+        let captured_via_tor = self.via_tor;
+        let tor_proxy = if captured_via_tor {
             self.live_tor_proxy(&sess)
         } else {
             None
@@ -460,9 +570,10 @@ impl YukonPanelView {
         self.cancel_active_fetch();
         let captured_gen = self.fetch_gen;
         let captured_epoch = sess.policy_epoch;
+        let captured_sgen = sess.service_generation;
         let res = self
             .service
-            .yukon_start_fetch(captured_gen, kind, self.via_tor, tor_proxy);
+            .yukon_start_fetch(captured_gen, kind, captured_via_tor, tor_proxy);
         match res {
             Ok((handle, rx)) => {
                 self.active_fetch = Some(handle);
@@ -472,7 +583,14 @@ impl YukonPanelView {
                 cx.spawn(async move |weak, cx| {
                     let Ok(ev) = rx.recv().await else { return };
                     let _ = weak.update(cx, |this, cx| {
-                        this.handle_fetch_event(captured_gen, captured_epoch, ev, cx);
+                        this.handle_fetch_event(
+                            captured_gen,
+                            captured_epoch,
+                            captured_sgen,
+                            captured_via_tor,
+                            ev,
+                            cx,
+                        );
                     });
                 })
                 .detach();
@@ -489,13 +607,17 @@ impl YukonPanelView {
         &mut self,
         captured_gen: u64,
         captured_epoch: u64,
+        captured_sgen: u64,
+        captured_via_tor: bool,
         ev: YukonFetchEvent,
         cx: &mut Context<Self>,
     ) {
         let live = self.session.read(cx).clone();
         if self.fetch_gen != captured_gen
             || live.policy_epoch != captured_epoch
+            || live.service_generation != captured_sgen
             || !self.is_online_allowed(&live)
+            || (captured_via_tor && (!self.via_tor || !live.tor_available))
         {
             return;
         }
@@ -582,6 +704,8 @@ impl YukonPanelView {
                         retry_after_secs,
                         message,
                     } => {
+                        let clamped = retry_after_secs.clamp(1, 3600) as i64;
+                        self.rate_limited_until = Some(Utc::now() + Duration::seconds(clamped));
                         self.partial_warning =
                             Some(format!("{message} (retry after {retry_after_secs}s)."));
                     }
@@ -710,29 +834,48 @@ impl YukonPanelView {
             cx.notify();
             return;
         };
-        let (track_id, track_name, track_title, closes_at, max_bytes) = match track {
-            Some(t) => (
-                t.id,
-                t.name,
-                Some(t.title),
-                t.closes_at,
-                t.max_submission_bytes.and_then(|n| usize::try_from(n).ok()),
-            ),
-            None => (
-                Uuid::new_v4(),
-                "local-staging".into(),
-                Some("Local Staging Candidate".into()),
-                None,
-                None,
-            ),
-        };
+        let (track_id, track_name, track_title, eval_id, closes_at, base_rev, max_bytes) =
+            match track {
+                Some(t) => {
+                    let eval_id = t
+                        .eval_key
+                        .split(':')
+                        .next()
+                        .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
+                    let base_rev = t.rule_lines.iter().find_map(|line| {
+                        line.text
+                            .strip_prefix("Revision · ")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                    (
+                        t.id,
+                        t.name,
+                        Some(t.title),
+                        eval_id,
+                        t.closes_at,
+                        base_rev,
+                        t.max_submission_bytes.and_then(|n| usize::try_from(n).ok()),
+                    )
+                }
+                None => (
+                    Uuid::new_v4(),
+                    "local-staging".into(),
+                    Some("Local Staging Candidate".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
         let input = YukonStageCandidateInput {
             track_id,
             track_name,
             track_title,
-            evaluation_id: None,
+            evaluation_id: eval_id,
             closes_at,
-            base_rev: None,
+            base_rev,
             max_submission_bytes: max_bytes,
             inspection: insp,
         };
@@ -755,7 +898,12 @@ impl YukonPanelView {
         cx.notify();
     }
 
-    fn add_ledger_entry(&mut self, track: Option<YukonTrack>, cx: &mut Context<Self>) {
+    fn add_ledger_entry(
+        &mut self,
+        track: Option<YukonTrack>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(inputs) = &self.inputs else { return };
         let hyp = inputs.ledger_hypothesis.read(cx).value().trim().to_owned();
         if hyp.is_empty() {
@@ -764,14 +912,42 @@ impl YukonPanelView {
             return;
         }
         let target = inputs.ledger_target.read(cx).value().trim().to_owned();
-        let baseline = inputs
-            .ledger_baseline
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0);
+        let baseline_raw = inputs.ledger_baseline.read(cx).value().trim().to_owned();
+        let baseline = match parse_optional_positive_ms(&baseline_raw) {
+            Ok(v) => v,
+            Err(bad) => {
+                self.error = Some(format!(
+                    concat!(
+                        "Invalid baseline ms value '{}'. ",
+                        "Enter a positive number in ms (e.g. 2.40) — your inputs were preserved."
+                    ),
+                    bad
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let trials_raw = inputs.ledger_trials.read(cx).value().to_string();
+        let trials_ms = match parse_trial_ms_tokens(&trials_raw) {
+            Ok(v) => v,
+            Err(bad) => {
+                self.error = Some(format!(
+                    concat!(
+                        "Invalid trial ms token '{}'. Enter positive comma-separated numbers in ",
+                        "ms (e.g. 1.91, 1.88, 1.85) — your inputs were preserved."
+                    ),
+                    bad
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let trial_count = trials_ms.len();
+        let status = if trial_count == 0 {
+            "planned"
+        } else {
+            "measured"
+        };
         let track_id = track
             .as_ref()
             .map(|t| t.id.hyphenated().to_string())
@@ -784,19 +960,42 @@ impl YukonPanelView {
             hypothesis: hyp,
             target_file: target,
             baseline_ms: baseline,
-            trials_ms: Vec::new(),
-            status: "planned".into(),
+            trials_ms,
+            status: status.into(),
             notes: String::new(),
             recorded_by: Some("Owner".into()),
         };
         match self.service.yukon_upsert_shared_ledger(entry) {
-            Ok(_) => {
+            Ok(saved) => {
+                if let Some(inps) = &self.inputs {
+                    inps.ledger_hypothesis
+                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    inps.ledger_target
+                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    inps.ledger_baseline
+                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                    inps.ledger_trials
+                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                }
                 self.ledger = self
                     .service
                     .yukon_list_shared_ledger(None)
                     .unwrap_or_default();
                 self.error = None;
-                self.notice = Some("Recorded hypothesis to local owner-only Yukon ledger.".into());
+                let base_note = saved
+                    .baseline_ms
+                    .map(|b| format!(", baseline {b:.2} ms"))
+                    .unwrap_or_default();
+                self.notice = Some(if let Some(p50) = saved.median_ms() {
+                    format!(
+                        "Recorded hypothesis ({}, local dev p50 {p50:.2} ms{base_note}) to local Yukon ledger.",
+                        human_plural(trial_count, "trial", "trials")
+                    )
+                } else {
+                    format!(
+                        "Recorded hypothesis as planned (0 trials{base_note}) to local Yukon ledger."
+                    )
+                });
             }
             Err(err) => self.error = Some(err.message),
         }
@@ -992,6 +1191,22 @@ impl YukonPanelView {
         cx.notify();
     }
 
+    fn resolve_attention_op(&mut self, op_id: Uuid, cx: &mut Context<Self>) {
+        match self.service.yukon_resolve_needs_attention(
+            op_id,
+            None,
+            "Owner verified external submission status manually.",
+        ) {
+            Ok(op) => {
+                self.ops = self.service.yukon_list_ops(None).unwrap_or_default();
+                self.error = None;
+                self.notice = Some(format!("Resolved {} -> {:?}.", op.op_id, op.phase));
+            }
+            Err(err) => self.error = Some(err.message),
+        }
+        cx.notify();
+    }
+
     fn clear_saved_data(&mut self, cx: &mut Context<Self>) {
         if !self.confirm_clear_armed {
             self.confirm_clear_armed = true;
@@ -1040,56 +1255,40 @@ impl YukonPanelView {
             })
             .unwrap_or_default();
         if points.is_empty() {
+            let title = if leaderboard.is_some() {
+                "Frontier Progression (No Ranked Scalar Scores)"
+            } else {
+                "Frontier Progression (Not Loaded)"
+            };
             let reason = leaderboard
                 .and_then(|lb| lb.unranked_reason.clone())
                 .unwrap_or_else(|| {
                     "No comparable accepted scalar scores loaded yet. Refresh track history to plot frontier progression."
                         .into()
                 });
-            return empty_state_card(
-                "yukon-frontier-empty",
-                "Frontier Progression (Not Loaded)",
-                reason,
-                None,
-                cx,
-            )
-            .into_any_element();
+            return empty_state_card("yukon-frontier-empty", title, reason, None, cx)
+                .into_any_element();
         }
 
-        let unit = if track
+        let is_time_metric = track
             .pilot
             .as_deref()
-            .is_some_and(|p| p == "arm" || p == "x86")
-        {
-            " ms"
-        } else {
-            ""
-        };
+            .is_some_and(|p| p == "arm" || p == "x86");
+        let unit = if is_time_metric { " ms" } else { "" };
         let higher_wins = track.higher_is_better == Some(true);
         let record = points.iter().rev().find(|p| p.is_record).copied();
-        let vals: Vec<f64> = points
+        // Official range strictly reflects official accepted scores (never polluted by local dev ms).
+        let lo = points
             .iter()
             .map(|p| p.score_value)
-            .chain(local_p50_ms.filter(|v| v.is_finite()))
-            .collect();
-        let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
-        let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let span = (hi - lo).max(1e-9);
+            .fold(f64::INFINITY, f64::min);
+        let hi = points
+            .iter()
+            .map(|p| p.score_value)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let span = hi - lo;
         let max_bars = if compact { 8 } else { 14 };
-        let shown: Vec<&YukonFrontierPoint> = if points.len() <= max_bars {
-            points.clone()
-        } else {
-            let step = (points.len() / max_bars).max(1);
-            points
-                .iter()
-                .enumerate()
-                .filter(|(i, p)| {
-                    p.is_record || p.promoted || *i == 0 || *i == points.len() - 1 || i % step == 0
-                })
-                .map(|(_, p)| *p)
-                .take(max_bars)
-                .collect()
-        };
+        let shown = downsample_frontier_points(&points, max_bars, self.selected_receipt_id);
 
         let active_pt = self
             .selected_receipt_id
@@ -1112,7 +1311,11 @@ impl YukonPanelView {
         };
 
         let bars = shown.into_iter().enumerate().map(|(ix, pt)| {
-            let norm = ((pt.score_value - lo) / span).clamp(0.0, 1.0);
+            let norm = if span.abs() < 1e-12 {
+                0.5
+            } else {
+                ((pt.score_value - lo) / span).clamp(0.0, 1.0)
+            };
             let fill_frac = if higher_wins {
                 0.20 + 0.80 * norm
             } else {
@@ -1193,11 +1396,14 @@ impl YukonPanelView {
                         cx,
                     ))
                     .when_some(local_p50_ms, |bar, est| {
-                        bar.child(privacy_pill(
-                            format!("Local dev p50 {est:.2}{unit} (unverified)"),
-                            PrivacyBadgeTone::Caution,
-                            cx,
-                        ))
+                        let label = if is_time_metric {
+                            format!("Local dev p50 {est:.2} ms (unverified)")
+                        } else {
+                            format!(
+                                "Local dev p50 {est:.2} ms (unverified · non-time metric, not directly comparable)"
+                            )
+                        };
+                        bar.child(privacy_pill(label, PrivacyBadgeTone::Caution, cx))
                     }),
             )
             .into_any_element()
@@ -1390,6 +1596,7 @@ impl YukonPanelView {
         let leaderboard = ds.leaderboard.as_ref();
         let load_state = &ds.load_state;
         let online = self.is_online_allowed(sess);
+        let rate_limited = self.is_rate_limited();
         let search_q = self
             .inputs
             .as_ref()
@@ -1467,6 +1674,7 @@ impl YukonPanelView {
                         pick(self.busy_label.is_some(), "Loading…", "Refresh Challenges"),
                         Btn::Primary,
                         !online
+                            || rate_limited
                             || self.busy_label.is_some()
                             || self.break_ui_mode != BreakUiMode::Normal,
                         cx.listener(|this, _, _, cx| {
@@ -1483,6 +1691,7 @@ impl YukonPanelView {
                             "Refresh Track History",
                             Btn::Ghost,
                             !online
+                                || rate_limited
                                 || self.busy_label.is_some()
                                 || self.break_ui_mode != BreakUiMode::Normal,
                             cx.listener(move |this, _, _, cx| {
@@ -1617,6 +1826,44 @@ impl YukonPanelView {
                 ))
                 .child(self.render_frontier_chart(tr, leaderboard, local_p50, compact, cx))
                 .child(self.render_pareto_chart(tr, leaderboard, cx));
+            if let Some(rid) = self.selected_receipt_id
+                && let Some(rcpt) = submissions.iter().find(|r| r.id == rid)
+            {
+                let mut r_rows = vec![kv_sub(
+                    format!("{} · {}", rcpt.solver, rcpt.decision),
+                    format!(
+                        "Receipt {} · {}",
+                        rcpt.id,
+                        rcpt.created_at.as_deref().unwrap_or("timestamp unknown")
+                    ),
+                    rcpt.score.as_deref().unwrap_or("Unscored"),
+                    cx,
+                )];
+                if let Some(ref claimed) = rcpt.claimed_score_text {
+                    r_rows.push(kv_sub("Claimed Score", claimed, "Unverified claim", cx));
+                }
+                if let Some(ref promo) = rcpt.promotion_status {
+                    r_rows.push(kv_sub("Promotion Status", promo, "Official", cx));
+                }
+                for d in rcpt.details.iter().take(3) {
+                    r_rows.push(kv_sub(
+                        "Receipt Detail",
+                        &d.text,
+                        pick(d.mono, "Ref", "Info"),
+                        cx,
+                    ));
+                }
+                body = body.child(action_group(
+                    "yukon-selected-receipt-detail",
+                    "Selected Chart Point Receipt",
+                    Some(
+                        "Click any Frontier bar or Pareto row to inspect its public receipt."
+                            .into(),
+                    ),
+                    r_rows,
+                    cx,
+                ));
+            }
         }
         body.into_any_element()
     }
@@ -1781,12 +2028,13 @@ impl YukonPanelView {
                     .child(Input::new(&inputs.ledger_hypothesis))
                     .child(Input::new(&inputs.ledger_target))
                     .child(Input::new(&inputs.ledger_baseline))
+                    .child(Input::new(&inputs.ledger_trials))
                     .child(act_btn(
                         "yukon-add-ledger-btn",
                         "Record Hypothesis to Local Ledger",
                         Btn::Primary,
-                        cx.listener(move |this, _, _, cx| {
-                            this.add_ledger_entry(selected_c3.clone(), cx);
+                        cx.listener(move |this, _, w, cx| {
+                            this.add_ledger_entry(selected_c3.clone(), w, cx);
                         }),
                     ))
                     .into_any_element(),
@@ -1947,6 +2195,8 @@ impl YukonPanelView {
                     _ => "Attribution pending".into(),
                 };
                 let confirmed = self.owner_confirmed_ops.contains(&op_id);
+                let expired = op.is_approval_expired(Utc::now());
+                let trace_ok = self.trace_verdict.as_ref().is_some_and(|v| v.verified_off);
                 let subs_c = subs_owned.clone();
                 let actions = v_flex()
                     .gap_1p5()
@@ -1967,6 +2217,20 @@ impl YukonPanelView {
                                 cx,
                             )),
                     )
+                    .when_some(op.approval_digest.as_deref(), |c, digest| {
+                        let short_d = &digest[..18.min(digest.len())];
+                        let gate = if expired {
+                            "Approval EXPIRED — re-approve required"
+                        } else if trace_ok {
+                            "Trace policy OFF · CLI submit off by default"
+                        } else {
+                            "Verify trace policy OFF above before external submit"
+                        };
+                        c.child(quiet_value(
+                            format!("ApprovalBindingV3 {short_d}… · {gate}"),
+                            cx,
+                        ))
+                    })
                     .when_some(op.status_note.clone(), |c, note| {
                         c.child(quiet_value(note, cx))
                     })
@@ -2019,6 +2283,16 @@ impl YukonPanelView {
                                     Btn::Primary,
                                     cx.listener(move |this, _, _, cx| {
                                         this.reconcile_op(op_id, &subs_c, cx);
+                                    }),
+                                ))
+                            })
+                            .when(op.phase == YukonOpPhase::NeedsAttention, |b| {
+                                b.child(act_btn(
+                                    format!("yukon-resolve-op-{ix}"),
+                                    "Mark Verified Manually",
+                                    Btn::Ghost,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.resolve_attention_op(op_id, cx);
                                     }),
                                 ))
                             })
@@ -2128,8 +2402,11 @@ impl YukonPanelView {
                                 "Direct HTTPS",
                                 !self.via_tor,
                                 cx.listener(|this, _, _, cx| {
-                                    this.via_tor = false;
-                                    cx.notify();
+                                    if this.via_tor {
+                                        this.via_tor = false;
+                                        this.cancel_active_fetch();
+                                        cx.notify();
+                                    }
                                 }),
                             ))
                             .child(choice_btn(
@@ -2137,8 +2414,11 @@ impl YukonPanelView {
                                 "Via Managed Tor",
                                 self.via_tor,
                                 cx.listener(|this, _, _, cx| {
-                                    this.via_tor = true;
-                                    cx.notify();
+                                    if !this.via_tor {
+                                        this.via_tor = true;
+                                        this.cancel_active_fetch();
+                                        cx.notify();
+                                    }
                                 }),
                             )),
                         cx,
@@ -2389,11 +2669,101 @@ fn build_break_ui_preview_cache(mode: BreakUiMode) -> YukonOfflineCache {
     cache
 }
 
+fn parse_positive_ms_token(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err(trimmed.to_owned()),
+    }
+}
+
+fn parse_optional_positive_ms(raw: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_positive_ms_token(trimmed).map(Some)
+}
+
+fn parse_trial_ms_tokens(raw: &str) -> Result<Vec<f64>, String> {
+    let mut parsed = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if tok.is_empty() {
+            continue;
+        }
+        parsed.push(parse_positive_ms_token(tok)?);
+    }
+    Ok(parsed)
+}
+
+/// Downsamples frontier progression points while ALWAYS preserving the selected receipt (if any),
+/// the first point, the latest frontier record, and the final point in the timeline.
+fn downsample_frontier_points<'a>(
+    points: &[&'a YukonFrontierPoint],
+    max_bars: usize,
+    selected_receipt_id: Option<Uuid>,
+) -> Vec<&'a YukonFrontierPoint> {
+    if points.len() <= max_bars || max_bars == 0 {
+        return points.to_vec();
+    }
+    let selected_idx = selected_receipt_id.and_then(|rid| points.iter().position(|p| p.id == rid));
+    if max_bars == 1 {
+        return selected_idx
+            .map(|i| points[i])
+            .or_else(|| points.iter().rev().find(|p| p.is_record).copied())
+            .or_else(|| points.last().copied())
+            .into_iter()
+            .collect();
+    }
+    let last_idx = points.len() - 1;
+    let latest_rec_idx = points.iter().rposition(|p| p.is_record);
+    let mut keep = BTreeSet::new();
+    if let Some(si) = selected_idx {
+        keep.insert(si);
+    }
+    if keep.len() < max_bars {
+        keep.insert(last_idx);
+    }
+    if keep.len() < max_bars
+        && let Some(ri) = latest_rec_idx
+    {
+        keep.insert(ri);
+    }
+    if keep.len() < max_bars {
+        keep.insert(0usize);
+    }
+    // Prefer promoted & record points in reverse chronological order so recent milestones stay.
+    for idx in (0..points.len()).rev() {
+        if keep.len() >= max_bars {
+            break;
+        }
+        if points[idx].promoted || points[idx].is_record {
+            keep.insert(idx);
+        }
+    }
+    // Fill remaining slots evenly across the timeline.
+    if keep.len() < max_bars {
+        let slots = max_bars - keep.len();
+        for s in 1..=slots {
+            let idx = (s * last_idx) / (slots + 1);
+            keep.insert(idx);
+        }
+        for idx in (0..points.len()).rev() {
+            if keep.len() >= max_bars {
+                break;
+            }
+            keep.insert(idx);
+        }
+    }
+    keep.into_iter().map(|i| points[i]).collect()
+}
+
 fn yukon_panel_entity(
     window_id: &str,
     service: DesktopService,
     session: Entity<AppSession>,
     workspace: WeakEntity<WorkspaceWindow>,
+    work_view: WeakEntity<WorkWorkbenchView>,
     break_ui_mode: BreakUiMode,
     cx: &mut App,
 ) -> Entity<YukonPanelView> {
@@ -2405,8 +2775,17 @@ fn yukon_panel_entity(
         return existing;
     }
     let wid = window_id.to_owned();
-    let created = cx
-        .new(|cx| YukonPanelView::new(wid.clone(), service, session, workspace, break_ui_mode, cx));
+    let created = cx.new(|cx| {
+        YukonPanelView::new(
+            wid.clone(),
+            service,
+            session,
+            workspace,
+            work_view,
+            break_ui_mode,
+            cx,
+        )
+    });
     cx.global_mut::<YukonUiGlobal>()
         .windows
         .insert(wid, created.clone());
@@ -2420,6 +2799,7 @@ impl WorkWorkbenchView {
             self.service.clone(),
             self.session.clone(),
             self.workspace.clone(),
+            cx.entity().downgrade(),
             self.break_ui_mode,
             cx,
         )

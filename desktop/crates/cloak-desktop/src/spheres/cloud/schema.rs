@@ -303,12 +303,21 @@ pub fn build_provider_schemas(
         .map(|&key| {
             let cids = key.catalog_ids();
             let route_defs: Vec<_> = cids.iter().filter_map(|c| reg.get(c).cloned()).collect();
-            let modes = tax
+            let mut modes: Vec<_> = tax
                 .providers
                 .iter()
-                .filter(|p| p.provider_id == key.id() || cids.contains(&p.provider_id.as_str()))
+                .filter(|p| {
+                    p.provider_id == key.id()
+                        || cids.contains(&p.provider_id.as_str())
+                        || reg
+                            .get(&p.provider_id)
+                            .is_some_and(|d| cids.contains(&d.id.as_str()))
+                })
                 .flat_map(|p| p.modes.iter().cloned())
                 .collect();
+            if modes.is_empty() && !route_defs.is_empty() {
+                modes = reg.evaluated_modes_for(key.id(), ctx);
+            }
             let models = catalog
                 .models
                 .iter()
