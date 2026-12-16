@@ -27,9 +27,9 @@ Templates live under `desktop/packaging/linux/` and are strictly split by channe
 Layout for `.deb`, `.rpm`, and AppDir packages:
 
 - `/usr/bin/cloak-desktop`
+- `/usr/bin/cloak-share-worker` (adjacent to `cloak-desktop`, matching `share_worker_install_dirs("linux")`)
 - `/usr/lib/regents-cloak/cloak-agent`
-- `/usr/lib/regents-cloak/cloak-share-worker`
-- `/usr/lib/regents-cloak/manifest.json` (SHA-256 pins for every bundled helper)
+- `/usr/lib/regents-cloak/manifest.json` (SHA-256 pins for every bundled helper plus `"channel": "dev"` or `"prod"`)
 - `/usr/share/applications/sh.regents.cloak.desktop` (or `sh.regents.cloak-dev.desktop` for dev builds)
 - `/usr/share/icons/hicolor/128x128/apps/sh.regents.cloak.png` (from `windows/src-tauri/icons/128x128.png`)
 - Reuse `/etc/apparmor.d/regents-cloak` and `/usr/share/polkit-1/actions/sh.regents.cloak.policy` from `scripts/linux/` for `bubblewrap` userns confinement and Polkit presence prompts.
@@ -40,7 +40,7 @@ Templates live under `desktop/packaging/windows/`:
 
 - `cloak-desktop.manifest` — Per-Monitor V2 DPI, UTF-8 active code page, long-path support, and `asInvoker` execution level.
 - `cloak-gpui-installer.nsi.template` — Per-user NSIS installer parameterized by `!define CLOAK_CHANNEL` (`"dev"` by default, or `"prod"` for production cutover):
-  - **Dev channel:** installs to `%LOCALAPPDATA%\Programs\Regents Cloak Dev`, registers `HKCU\Software\Classes\cloak-dev` ONLY, uses `%LOCALAPPDATA%\Regents\CloakDev`, and uses dev-scoped Start Menu and Uninstall keys.
+  - **Dev channel:** installs to `%LOCALAPPDATA%\Programs\Regents Cloak Dev`, registers `HKCU\Software\Classes\cloak-dev` ONLY, uses `%LOCALAPPDATA%\Regents\CloakDev` (also enforced via `"channel": "dev"` in `manifest.json` even for custom install directories), and uses dev-scoped Start Menu and Uninstall keys.
   - **Prod channel:** installs to `%LOCALAPPDATA%\Programs\Regents Cloak`, registers `HKCU\Software\Classes\cloak`, and uses `%LOCALAPPDATA%\Regents\Cloak`.
   - **Safe uninstall:** verifies ownership of `Software\Classes\<scheme>\shell\open\command` before deleting the protocol registration, and strictly preserves all wallet vaults, ledgers, and journals.
 - For MSI/WiX distribution, reuse the `HKCU` PATH registration fragment in `windows/src-tauri/installer/path.wxs` and Authenticode-sign both `cloak-desktop.exe` and `binaries\*.exe` before generating `manifest.json` so `WinVerifyTrust` and SHA-256 verification both succeed before spawning helpers.

@@ -92,22 +92,29 @@ jobs:
           cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --all-targets -- -D warnings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo clippy --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Run GPUI desktop workspace tests
-        run: cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
+        run: |
+          cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Build cloak-desktop.exe release binary
+      - name: Build cloak-desktop.exe release binary & validate Windows packaging
         run: |
           cargo build --manifest-path desktop/Cargo.toml --locked --release --target x86_64-pc-windows-msvc -p cloak-desktop --bin cloak-desktop
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Item desktop/target/x86_64-pc-windows-msvc/release/cloak-desktop.exe
+          [void][xml](Get-Content -Raw desktop/packaging/windows/cloak-desktop.manifest)
+          & desktop/target/x86_64-pc-windows-msvc/release/cloak-desktop.exe --bundle-probe-json -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   linux-x64:
     name: Linux x64 Ubuntu 24.04 (GPUI Clippy, Tests & Release Build)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      GPUI_LINUX_APT_PKGS: build-essential cmake pkg-config libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libx11-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libssl-dev desktop-file-utils
+      CLOAK_ALLOW_PLAINTEXT_KEYFILE: "1"
+      GPUI_LINUX_APT_PKGS: build-essential cmake pkg-config libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev libx11-dev libx11-xcb-dev libwayland-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev libssl-dev desktop-file-utils
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -140,6 +147,7 @@ jobs:
         run: |
           cargo build --manifest-path desktop/Cargo.toml --locked --release --target x86_64-unknown-linux-gnu -p cloak-desktop --bin cloak-desktop
           ls -lh desktop/target/x86_64-unknown-linux-gnu/release/cloak-desktop
+          ./desktop/target/x86_64-unknown-linux-gnu/release/cloak-desktop --bundle-probe-json -
           desktop-file-validate desktop/packaging/linux/sh.regents.cloak.desktop
           desktop-file-validate desktop/packaging/linux/sh.regents.cloak-dev.desktop
           bash -n desktop/packaging/linux/AppRun.template

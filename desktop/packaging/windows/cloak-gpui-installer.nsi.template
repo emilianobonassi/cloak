@@ -74,6 +74,9 @@ Section "${CLOAK_DISPLAY_NAME}" SecMain
   WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}\DefaultIcon" "" "$INSTDIR\icon.ico,0"
   WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}\shell\open\command" "" '"$INSTDIR\cloak-desktop.exe" "%1"'
 
+  ; Restore working directory to $INSTDIR so Start Menu shortcut "Start in" is $INSTDIR.
+  SetOutPath "$INSTDIR"
+
   ; Start Menu shortcut & channel-scoped uninstall metadata
   CreateDirectory "${CLOAK_START_MENU_DIR}"
   CreateShortcut "${CLOAK_START_MENU_DIR}\${CLOAK_SHORTCUT_NAME}" "$INSTDIR\cloak-desktop.exe" "" "$INSTDIR\icon.ico" 0
@@ -81,11 +84,15 @@ Section "${CLOAK_DISPLAY_NAME}" SecMain
 
   WriteRegStr HKCU "${CLOAK_REG_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${CLOAK_REG_KEY}" "AppUserModelId" "${CLOAK_APP_ID}"
+  WriteRegStr HKCU "${CLOAK_REG_KEY}" "Channel" "${CLOAK_CHANNEL}"
   WriteRegStr HKCU "${CLOAK_REG_KEY}" "DefaultDataDir" "${CLOAK_DATA_DIR}"
   WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "DisplayName" "${CLOAK_DISPLAY_NAME}"
   WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "DisplayVersion" "${CLOAK_VERSION}"
+  WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\icon.ico,0"
   WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "Publisher" "Regents Labs"
   WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegDWORD HKCU "${CLOAK_UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${CLOAK_UNINSTALL_KEY}" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"

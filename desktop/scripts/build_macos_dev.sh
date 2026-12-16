@@ -20,6 +20,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 DEV_LABEL="${CLOAK_DEV_LABEL:-}"
+CLI_LABEL_SET=0
 BUILD_PROFILE="release"
 DO_INSTALL=1
 BUNDLE_HELPERS=1
@@ -48,7 +49,13 @@ for arg in "$@"; do
       exit 0
       ;;
     [A-Za-z])
+      if [ "$CLI_LABEL_SET" -eq 1 ]; then
+        echo "error: multiple dev letter labels supplied ('$DEV_LABEL' and '$arg'); provide exactly one A-Z." >&2
+        usage
+        exit 2
+      fi
       DEV_LABEL="$(printf '%s' "$arg" | tr '[:lower:]' '[:upper:]')"
+      CLI_LABEL_SET=1
       ;;
     *)
       echo "error: unrecognized argument '$arg'" >&2
@@ -77,6 +84,11 @@ INSTALL_APP="/Applications/${DISPLAY_NAME}.app"
 if [ "$INSTALL_APP" = "/Applications/Cloak.app" ] || [ "$INSTALL_APP" = "/Applications/Cloak Dev.app" ]; then
   echo "error: refusing unsafe install target '$INSTALL_APP'" >&2
   exit 2
+fi
+
+if [ -n "${CLOAK_DICTATION_BIN:-}" ] && [ ! -f "$CLOAK_DICTATION_BIN" ]; then
+  echo "error: CLOAK_DICTATION_BIN points to missing file '$CLOAK_DICTATION_BIN'" >&2
+  exit 1
 fi
 
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/cloak-gpui-swarm-target}"
@@ -130,6 +142,14 @@ if [ ! -f "$DESKTOP_BIN" ]; then
   echo "error: expected built binary at '$DESKTOP_BIN'" >&2
   exit 1
 fi
+if [ "$BUNDLE_HELPERS" -eq 1 ]; then
+  for req_bin in "$AGENT_BIN" "$SHARE_BIN"; do
+    if [ ! -f "$req_bin" ]; then
+      echo "error: expected built helper binary at '$req_bin'" >&2
+      exit 1
+    fi
+  done
+fi
 
 ICON_SRC="$ROOT/app/AppIcon.icns"
 PLIST_TEMPLATE="$ROOT/desktop/packaging/macos/Info.plist.template"
@@ -144,10 +164,18 @@ done
 
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cloak-gpui-stage.XXXXXX")"
 TMP_INSTALL=""
+OLD_INSTALL=""
 cleanup() {
   rm -rf "$STAGE_ROOT"
   if [ -n "$TMP_INSTALL" ] && [ -e "$TMP_INSTALL" ]; then
     rm -rf "$TMP_INSTALL"
+  fi
+  if [ -n "$OLD_INSTALL" ] && [ -e "$OLD_INSTALL" ]; then
+    if [ ! -e "$INSTALL_APP" ]; then
+      mv "$OLD_INSTALL" "$INSTALL_APP" 2>/dev/null || true
+    else
+      rm -rf "$OLD_INSTALL"
+    fi
   fi
 }
 trap cleanup EXIT
@@ -171,8 +199,14 @@ if [ "$BUNDLE_HELPERS" -eq 1 ]; then
 fi
 
 # Optional prebuilt Apple Speech helper (`cloak-dictate`) when staged locally.
-DICTATE_CANDIDATE="${CLOAK_DICTATION_BIN:-}"
-if [ -z "$DICTATE_CANDIDATE" ]; then
+DICTATE_CANDIDATE=""
+if [ -n "${CLOAK_DICTATION_BIN:-}" ]; then
+  if [ ! -f "$CLOAK_DICTATION_BIN" ]; then
+    echo "error: CLOAK_DICTATION_BIN points to missing file '$CLOAK_DICTATION_BIN'" >&2
+    exit 1
+  fi
+  DICTATE_CANDIDATE="$CLOAK_DICTATION_BIN"
+else
   for cand in "${BIN_DIR}/cloak-dictate" "$ROOT/desktop/build/cloak-dictate"; do
     if [ -f "$cand" ]; then
       DICTATE_CANDIDATE="$cand"
@@ -224,9 +258,17 @@ replacements = {
 }
 for key, val in replacements.items():
     xml = xml.replace(key, val)
+if "__" in xml:
+    raise SystemExit("rendered Info.plist still contains unreplaced '__' template placeholder")
 Path(out_path).write_text(xml, encoding="utf-8")
 
 parsed = plistlib.loads(Path(out_path).read_bytes())
+if parsed.get("CFBundleDisplayName") != display_name:
+    raise SystemExit(f"CFBundleDisplayName mismatch: {parsed.get('CFBundleDisplayName')!r}")
+if parsed.get("CFBundleName") != display_name:
+    raise SystemExit(f"CFBundleName mismatch: {parsed.get('CFBundleName')!r}")
+if parsed.get("CFBundleIdentifier") != bundle_id:
+    raise SystemExit(f"CFBundleIdentifier mismatch: {parsed.get('CFBundleIdentifier')!r}")
 schemes = [
     s
     for entry in parsed.get("CFBundleURLTypes", [])
@@ -314,6 +356,7 @@ for helper in sorted(helpers_dir.iterdir()):
     })
 
 manifest = {
+    "channel": "dev",
     "release": short_ver,
     "build": build_num,
     "pins": pins,
@@ -339,13 +382,17 @@ echo "==> Probing staged bundle helper discovery & manifest verification"
 PROBE_JSON="$("$STAGE_APP/Contents/MacOS/cloak-desktop" --bundle-probe-json -)"
 printf '%s\n' "$PROBE_JSON"
 
-python3 - "$DISPLAY_NAME" "$BUNDLE_ID" "$BUNDLE_HELPERS" "$PROBE_JSON" <<'PY'
+python3 - "$DISPLAY_NAME" "$BUNDLE_ID" "$DEV_LABEL" "$BUNDLE_HELPERS" "$PROBE_JSON" <<'PY'
 import json, sys
 
-display_name, bundle_id, bundle_helpers_flag, raw = sys.argv[1:5]
+display_name, bundle_id, dev_label, bundle_helpers_flag, raw = sys.argv[1:6]
 data = json.loads(raw)
+assert data["channel"] == "dev", f"expected dev channel: {data}"
 assert data["displayName"] == display_name, f"displayName mismatch: {data}"
 assert data["bundleId"] == bundle_id, f"bundleId mismatch: {data}"
+assert data["defaultDataDir"].endswith(f"Regents Cloak GPUI Dev {dev_label}"), (
+    f"unexpected dev defaultDataDir: {data}"
+)
 assert data["appIconExists"] is True, f"AppIcon.icns missing: {data}"
 assert data["manifestPath"], f"manifest.json not discovered: {data}"
 if bundle_helpers_flag == "1":
@@ -360,11 +407,18 @@ PY
 if [ "$DO_INSTALL" -eq 1 ]; then
   echo "==> Installing atomically to ${INSTALL_APP}"
   TMP_INSTALL="/Applications/.${DISPLAY_NAME}.app.staging.$$"
-  rm -rf "$TMP_INSTALL"
+  OLD_INSTALL="/Applications/.${DISPLAY_NAME}.app.previous.$$"
+  rm -rf "$TMP_INSTALL" "$OLD_INSTALL"
   ditto "$STAGE_APP" "$TMP_INSTALL"
-  rm -rf "$INSTALL_APP"
+  if [ -e "$INSTALL_APP" ]; then
+    mv "$INSTALL_APP" "$OLD_INSTALL"
+  fi
   mv "$TMP_INSTALL" "$INSTALL_APP"
   TMP_INSTALL=""
+  if [ -e "$OLD_INSTALL" ]; then
+    rm -rf "$OLD_INSTALL"
+  fi
+  OLD_INSTALL=""
 
   # Remove staged copy immediately so Spotlight indexes only /Applications/Cloak Dev <Letter>.app.
   rm -rf "$STAGE_ROOT"

@@ -104,6 +104,7 @@ struct BundleProbeReport {
     platform: &'static str,
     arch: &'static str,
     release_build: bool,
+    channel: &'static str,
     executable: Option<String>,
     bundle_id: Option<String>,
     display_name: Option<String>,
@@ -118,6 +119,7 @@ struct BundleContext {
     bundle_id: Option<String>,
     display_name: Option<String>,
     bundle_dir_name: Option<String>,
+    manifest_channel: Option<String>,
     exe_dir_is_dev: bool,
     helpers_dir: Option<PathBuf>,
     app_icon_path: Option<PathBuf>,
@@ -132,11 +134,33 @@ fn plist_string_value(xml: &str, key: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_owned())
 }
 
+fn manifest_channel_value(exe: Option<&Path>) -> Option<String> {
+    let path = locate_bundled_manifest(exe)?;
+    let raw = std::fs::read(&path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    parsed
+        .get("channel")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn is_cloak_url(arg: &str) -> bool {
+    arg.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("cloak://"))
+        || arg
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cloak-dev://"))
+}
+
 fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
+    let manifest_channel = manifest_channel_value(exe);
     let empty = BundleContext {
         bundle_id: None,
         display_name: None,
         bundle_dir_name: None,
+        manifest_channel: manifest_channel.clone(),
         exe_dir_is_dev: false,
         helpers_dir: None,
         app_icon_path: None,
@@ -169,6 +193,7 @@ fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
                 bundle_id,
                 display_name,
                 bundle_dir_name,
+                manifest_channel,
                 exe_dir_is_dev,
                 helpers_dir: helpers.is_dir().then_some(helpers),
                 app_icon_path: icon.is_file().then_some(icon),
@@ -225,6 +250,13 @@ impl BundleContext {
         {
             return true;
         }
+        if self
+            .manifest_channel
+            .as_deref()
+            .is_some_and(|ch| ch.eq_ignore_ascii_case("dev"))
+        {
+            return true;
+        }
         if self.exe_dir_is_dev {
             return true;
         }
@@ -278,7 +310,9 @@ impl BundleContext {
                 unsafe { std::env::set_var(var, path) };
             }
         };
-        if let Some(dictate) = self.bundled_helper("cloak-dictate") {
+        if let Some(dictate) = self.bundled_helper("cloak-dictate")
+            && verify_sidecar_before_spawn(&dictate).is_ok()
+        {
             set_if_unset("CLOAK_DICTATION_BIN", &dictate);
         }
         if cfg!(debug_assertions) {
@@ -292,14 +326,33 @@ impl BundleContext {
     }
 
     fn build_probe_report(&self, exe: Option<&Path>) -> BundleProbeReport {
-        let install_dirs: &[&str] = if cfg!(target_os = "macos") {
+        let agent_dirs: &[&str] = if cfg!(target_os = "macos") {
+            &["../Helpers", "Helpers", "agent-worker", "binaries", "."]
+        } else if cfg!(windows) {
+            &["binaries", "Helpers", "agent-worker", "."]
+        } else {
+            &[
+                "../lib/regents-cloak",
+                "../lib/Regents Cloak",
+                "helpers",
+                ".",
+            ]
+        };
+        let share_dirs: &[&str] = if cfg!(target_os = "macos") {
+            &["../Helpers", "."]
+        } else if cfg!(windows) {
+            &["binaries", ".", "helpers"]
+        } else {
+            &[".", "helpers"]
+        };
+        let dictate_dirs: &[&str] = if cfg!(target_os = "macos") {
             &["../Helpers", "."]
         } else if cfg!(windows) {
             &["binaries", "helpers", "."]
         } else {
             &["../lib/regents-cloak", "helpers", "."]
         };
-        let probe_one = |name: &'static str| -> BundledHelperStatus {
+        let probe_one = |name: &'static str, install_dirs: &[&str]| -> BundledHelperStatus {
             let win_name = format!("{name}.exe");
             let names: [&str; 1] = [if cfg!(windows) { &win_name } else { name }];
             let resolved = resolve_sidecar_path(
@@ -312,8 +365,7 @@ impl BundleContext {
                 &[],
                 false,
                 !cfg!(debug_assertions),
-            )
-            .or_else(|| self.bundled_helper(name));
+            );
             match resolved {
                 Some(path) => match verify_sidecar_before_spawn(&path) {
                     Ok(()) => BundledHelperStatus {
@@ -345,6 +397,7 @@ impl BundleContext {
             platform: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             release_build: !cfg!(debug_assertions),
+            channel: if self.is_dev_channel() { "dev" } else { "prod" },
             executable: exe.map(|p| p.display().to_string()),
             bundle_id: self.bundle_id.clone(),
             display_name: self.display_name.clone(),
@@ -353,9 +406,9 @@ impl BundleContext {
             app_icon_path: self.app_icon_path.as_ref().map(|p| p.display().to_string()),
             manifest_path,
             helpers: vec![
-                probe_one("cloak-agent"),
-                probe_one("cloak-share-worker"),
-                probe_one("cloak-dictate"),
+                probe_one("cloak-agent", agent_dirs),
+                probe_one("cloak-share-worker", share_dirs),
+                probe_one("cloak-dictate", dictate_dirs),
             ],
         }
     }
@@ -452,12 +505,8 @@ fn main() {
         .or_else(|| flag_value(&args, "--data-dir"))
         .map(PathBuf::from);
     let readonly_host_dir = flag_value(&args, "--readonly-host-dir").map(PathBuf::from);
-    let open_url = flag_value(&args, "--open-url").or_else(|| {
-        args.iter()
-            .skip(1)
-            .find(|a| a.starts_with("cloak://") || a.starts_with("cloak-dev://"))
-            .cloned()
-    });
+    let open_url = flag_value(&args, "--open-url")
+        .or_else(|| args.iter().skip(1).find(|a| is_cloak_url(a)).cloned());
     let smoke_json_path = flag_value(&args, "--smoke-window-json").map(PathBuf::from);
     let perf_bench_path = flag_value(&args, "--perf-bench-json").map(PathBuf::from);
     let wait_activation_path = flag_value(&args, "--wait-for-activation-json").map(PathBuf::from);
@@ -539,8 +588,15 @@ fn main() {
     let first_frame_ms = Arc::new(Mutex::new(None::<f64>));
     let first_frame_slot = Arc::clone(&first_frame_ms);
     let window_title = bundle.window_title(fixture_pilot);
+    let (open_url_tx, open_url_rx) = smol::channel::unbounded::<String>();
+    let app = gpui_kit::application().with_assets(Assets);
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            let _ = open_url_tx.try_send(url);
+        }
+    });
 
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
+    app.run(move |cx| {
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
         let owner_pid = cx.global::<HeldInstanceLock>().0.owner_pid();
         gpui_kit::init(cx);
@@ -602,6 +658,19 @@ fn main() {
                     });
                 });
             }
+            let url_view = view_entity.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(url) = open_url_rx.recv().await {
+                    cx.update(|cx| cx.activate(true));
+                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                        window.activate_window();
+                        url_view.update(cx, |view, cx| {
+                            let _ = view.apply_deep_link(&url, window, cx);
+                        });
+                    });
+                }
+            })
+            .detach();
 
             if smoke_path.is_some() || bench_path.is_some() || activation_path.is_some() {
                 for _ in 0..80 {
