@@ -291,12 +291,29 @@ public enum PrivacyShield {
     public static func detectSecretsStrict(in text: String) throws(Failure) -> [SecretFinding] {
         guard text.utf8.count >= 12 else { return [] }
         do { return try CloakFFI.invoke("privacy_shield.detect_secrets", params: TextReq(text: text)) }
-        catch { throw Failure(503, "secret_scan_unavailable", "Blocked before sending: secret scanner failed closed.") }
+        catch {
+            throw Failure(
+                503,
+                "secret_scan_unavailable",
+                "Blocked before sending: secret scanner could not complete."
+            )
+        }
     }
     public static func scanRequestJSONForSecretsStrict(_ body: Data) throws(Failure) -> [SecretFinding] {
         guard body.count >= 12 else { return [] }
-        do { return try CloakFFI.invoke("privacy_shield.scan_request_json", params: BodyReq(bodyBase64: body.base64EncodedString())) }
-        catch { throw Failure(503, "secret_scan_unavailable", "Blocked before sending: secret scanner failed closed.") }
+        do {
+            return try CloakFFI.invoke(
+                "privacy_shield.scan_request_json",
+                params: BodyReq(bodyBase64: body.base64EncodedString())
+            )
+        }
+        catch {
+            throw Failure(
+                503,
+                "secret_scan_unavailable",
+                "Blocked before sending: secret scanner could not complete."
+            )
+        }
     }
     public static func scrubSecrets(in text: String) -> (scrubbed: String, count: Int) {
         guard text.utf8.count >= 12, let r: ScrubRes = try? CloakFFI.invoke("privacy_shield.scrub_secrets", params: TextReq(text: text)), r.count > 0 else { return (text, 0) }

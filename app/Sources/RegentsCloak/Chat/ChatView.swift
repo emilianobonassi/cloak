@@ -251,8 +251,22 @@ private struct ChatDetailPane: View {
                 workspaceModeSelector
             }
             if isPopout || workspaceTab == .chat {
-                TitlebarModePill(chat: chat, kind: kind, conversation: activeConversation, isPopout: isPopout, showLlamaSettings: showLlamaSettings, showNearSettings: showNearSettings).layoutPriority(1)
-                if chat.isModeAllowed(kind) { ChatProviderModelPicker(chat: chat, kind: kind, isPopout: isPopout, showLlamaSettings: showLlamaSettings).fixedSize() }
+                TitlebarModePill(
+                    chat: chat,
+                    kind: kind,
+                    conversation: activeConversation,
+                    isPopout: isPopout,
+                    showLlamaSettings: showLlamaSettings,
+                    showNearSettings: showNearSettings
+                ).layoutPriority(1)
+                if chat.isModeAllowed(kind) {
+                    ChatProviderModelPicker(
+                        chat: chat,
+                        kind: kind,
+                        isPopout: isPopout,
+                        showLlamaSettings: showLlamaSettings
+                    ).fixedSize()
+                }
             }
             Spacer(minLength: 4); if !isPopout { RegentsAgentsButton() }; NetworkTrafficSigil(compact: isPopout)
             if kind != .llama && chat.settings.securityProfile.allowsAnyCloud {

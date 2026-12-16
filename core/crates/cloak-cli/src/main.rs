@@ -1015,11 +1015,19 @@ fn check_mcp_bridge_target_policy(
             "cloak mcp-bridge: refusing non-HTTPS remote MCP URL '{trimmed}'; remote targets require https://."
         ));
     }
-    let cfg = CloakConfig::load_or_default(
-        &config_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(CloakConfig::default_path),
-    );
+    let resolved_path = match config_path {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(format!(
+                    "cloak mcp-bridge: config file '{}' does not exist or is not a regular file.",
+                    p.display()
+                ));
+            }
+            p.to_path_buf()
+        }
+        None => CloakConfig::default_path(),
+    };
+    let cfg = CloakConfig::load_or_default(&resolved_path);
     if cfg.offline_session_enforced {
         return Err(
             "cloak mcp-bridge: Offline Session is active — remote MCP forwarding is blocked."
@@ -3027,6 +3035,15 @@ mod tests {
         assert!(
             err_http.contains("https://"),
             "expected https:// refusal, got: {err_http}"
+        );
+
+        // Non-existent explicit --config path MUST be rejected before falling back to defaults.
+        let missing_cfg = dir.path().join("does-not-exist.json");
+        let err_missing =
+            check_mcp_bridge_target_policy(remote, true, Some(&missing_cfg)).unwrap_err();
+        assert!(
+            err_missing.contains("does not exist"),
+            "expected missing config refusal, got: {err_missing}"
         );
     }
 }

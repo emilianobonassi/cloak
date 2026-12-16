@@ -48,7 +48,10 @@ import { AlertBanner, CollapsiblePills, CopyButton, KvList, ProgressBar, Section
 
 type GrantExpiryPreset = "24h" | "7d" | "30d" | "never" | "custom";
 type TmTab = "explore" | "myWork" | "request" | "agents";
-type TaskList = { tasks: TaskmarketRichTaskSummaryDto[]; error?: string };
+type TaskList = {
+  tasks: TaskmarketRichTaskSummaryDto[];
+  error?: string
+};
 type PostTaskMode = "claim" | "bounty" | "auction" | "pitch" | "benchmark" | "campaign";
 
 const CHAINS = [
@@ -209,7 +212,12 @@ const findToolByChoice = (tools: DetectedCodingTool[], raw?: string | null) =>
   raw ? (tools.find((d) => toolChoiceKey(d) === raw) ?? tools.find((d) => d.id === raw)) : undefined;
 const safeHttpsUrl = (raw: string | null | undefined): string | null => {
   if (!raw) return null;
-  try { const u = new URL(raw.trim()); return u.protocol === "https:" && u.hostname ? u.toString() : null; } catch { return null; }
+  try {
+    const u = new URL(raw.trim());
+    return u.protocol === "https:" && u.hostname ? u.toString() : null;
+  } catch {
+    return null;
+  }
 };
 const fmtEth = (wei: string): string => {
   const trimmed = wei.trim();
@@ -292,7 +300,10 @@ const isOsManagedBacking = (ws: TaskmarketSnapshotDto["walletStatus"]): boolean 
 const bidMicroAmount = (b: TaskmarketBidDto): number => {
   if (typeof b.priceMicroUsd === "number" && Number.isFinite(b.priceMicroUsd)) return b.priceMicroUsd;
   if (typeof b.amount === "number" && Number.isFinite(b.amount)) return b.amount;
-  if (typeof b.amount === "string") { const n = Number(b.amount); if (Number.isFinite(n)) return n; }
+  if (typeof b.amount === "string") {
+    const n = Number(b.amount);
+    if (Number.isFinite(n)) return n;
+  }
   return 0;
 };
 const cardActivityLabel = (t: TaskmarketRichTaskSummaryDto): string => {
@@ -319,8 +330,16 @@ const Row = ({ cls = "", children }: { cls?: string; children: ReactNode }) => (
 const Btn = ({
   id, primary, danger, sm, disabled, title, ariaLabel, cls = "", onClick, children,
 }: {
-  id?: string; primary?: boolean; danger?: boolean; sm?: boolean; disabled?: boolean;
-  title?: string; ariaLabel?: string; cls?: string; onClick: () => void; children: ReactNode;
+  id?: string;
+  primary?: boolean;
+  danger?: boolean;
+  sm?: boolean;
+  disabled?: boolean;
+  title?: string;
+  ariaLabel?: string;
+  cls?: string;
+  onClick: () => void;
+  children: ReactNode;
 }) => (
   <button
     type="button"
@@ -338,14 +357,23 @@ const Btn = ({
     {children}
   </button>
 );
-const EmptyOr = ({ empty, text, children }: { empty: boolean; text: string; children: ReactNode }) => (
+const EmptyOr = ({ empty, text, children }: {
+  empty: boolean;
+  text: string;
+  children: ReactNode
+}) => (
   empty ? <p dir="auto" className="text-[12px] text-sec">{text}</p> : <>{children}</>
 );
 const LabeledInput = ({
   label, value, placeholder, testId, cls = "", type = "text", onChange,
 }: {
-  label: string; value: string; placeholder: string; testId?: string;
-  cls?: string; type?: string; onChange: (v: string) => void;
+  label: string;
+  value: string;
+  placeholder: string;
+  testId?: string;
+  cls?: string;
+  type?: string;
+  onChange: (v: string) => void;
 }) => {
   const id = useId();
   return (
@@ -364,8 +392,14 @@ const LabeledInput = ({
   );
 };
 const LabeledSelect = ({ label, value, testId, disabled, cls = "", selectCls = "text-[12px]", onChange, children }: {
-  label: string; value: string | number; testId?: string; disabled?: boolean; cls?: string; selectCls?: string;
-  onChange: (v: string) => void; children: ReactNode;
+  label: string;
+  value: string | number;
+  testId?: string;
+  disabled?: boolean;
+  cls?: string;
+  selectCls?: string;
+  onChange: (v: string) => void;
+  children: ReactNode;
 }) => {
   const id = useId();
   return (
@@ -385,8 +419,14 @@ const LabeledSelect = ({ label, value, testId, disabled, cls = "", selectCls = "
   );
 };
 const PathPickerInput = ({ label, value, placeholder, testId, buttonLabel = "Browse…", disabled, onChange, onPick }: {
-  label: string; value: string; placeholder: string; testId?: string; buttonLabel?: string; disabled?: boolean;
-  onChange: (v: string) => void; onPick: () => void | Promise<void>;
+  label: string;
+  value: string;
+  placeholder: string;
+  testId?: string;
+  buttonLabel?: string;
+  disabled?: boolean;
+  onChange: (v: string) => void;
+  onPick: () => void | Promise<void>;
 }) => (
   <div className="flex items-end gap-1.5">
     <LabeledInput label={label} placeholder={placeholder} testId={testId} cls="min-w-0 flex-1" value={value} onChange={onChange} />
@@ -394,8 +434,13 @@ const PathPickerInput = ({ label, value, placeholder, testId, buttonLabel = "Bro
   </div>
 );
 const SettingSelectRow = ({ label, value, disabled, bordered = false, labelCls = "font-medium", onChange, children }: {
-  label: string; value: string | number; disabled?: boolean; bordered?: boolean; labelCls?: string;
-  onChange: (v: string) => void; children: ReactNode;
+  label: string;
+  value: string | number;
+  disabled?: boolean;
+  bordered?: boolean;
+  labelCls?: string;
+  onChange: (v: string) => void;
+  children: ReactNode;
 }) => (
   <div className={`flex flex-wrap items-center justify-between gap-2 text-[12px] ${bordered ? "border-t border-hairline pt-3" : ""}`}>
     <span className={labelCls}>{label}</span>
@@ -409,14 +454,24 @@ const SettingSelectRow = ({ label, value, disabled, bordered = false, labelCls =
     </select>
   </div>
 );
-const ModalFooterRow = ({ left, cls = "", children }: { left?: ReactNode; cls?: string; children: ReactNode }) => (
+const ModalFooterRow = ({ left, cls = "", children }: {
+  left?: ReactNode;
+  cls?: string;
+  children: ReactNode
+}) => (
   <div className={`flex flex-wrap items-center ${left ? "justify-between" : "justify-end"} gap-2 ${cls}`}>
     {left}
     <div className="flex flex-wrap justify-end gap-2">{children}</div>
   </div>
 );
 const LegalSectionTabs = ({ sections, activeKey, compact = false, onSelect }: {
-  sections: ReadonlyArray<{ key: string; title: string }>; activeKey: string; compact?: boolean; onSelect: (key: string) => void;
+  sections: ReadonlyArray<{
+    key: string;
+    title: string
+  }>;
+  activeKey: string;
+  compact?: boolean;
+  onSelect: (key: string) => void;
 }) => (
   <div className="flex flex-wrap gap-1">
     {([["__all__", `All (${sections.length})`], ...sections.map((s) => [s.key, s.title] as const)]).map(([k, l]) => (
@@ -438,13 +493,28 @@ const LegalSectionTabs = ({ sections, activeKey, compact = false, onSelect }: {
 );
 
 interface VirtualListProps<T> {
-  items: readonly T[]; getKey: (item: T, index: number) => string | number;
-  estimatedItemHeight: number; renderItem: (item: T, index: number) => ReactNode;
-  overscan?: number; gap?: number; maxHeight?: string; defaultViewportHeight?: number;
-  ariaLabel?: string; className?: string; testId?: string; resetKey?: unknown;
-  filterText?: (item: T) => string; filterPlaceholder?: string; filterTestId?: string;
-  filterThreshold?: number; emptyFilterText?: string;
-  table?: { testId?: string; colSpan: number; header: ReactNode };
+  items: readonly T[];
+  getKey: (item: T, index: number) => string | number;
+  estimatedItemHeight: number;
+  renderItem: (item: T, index: number) => ReactNode;
+  overscan?: number;
+  gap?: number;
+  maxHeight?: string;
+  defaultViewportHeight?: number;
+  ariaLabel?: string;
+  className?: string;
+  testId?: string;
+  resetKey?: unknown;
+  filterText?: (item: T) => string;
+  filterPlaceholder?: string;
+  filterTestId?: string;
+  filterThreshold?: number;
+  emptyFilterText?: string;
+  table?: {
+    testId?: string;
+    colSpan: number;
+    header: ReactNode
+  };
 }
 
 function VirtualList<T>({
@@ -468,7 +538,8 @@ function VirtualList<T>({
   useEffect(() => {
     if (prevResetRef.current === resetKey) return;
     prevResetRef.current = resetKey;
-    setQuery(""); setScrollTop(0);
+    setQuery("");
+    setScrollTop(0);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     if (heightsRef.current.size > 4000) heightsRef.current.clear();
   }, [resetKey]);
@@ -538,7 +609,8 @@ function VirtualList<T>({
       if (h <= 0) continue;
       const prev = cache.get(key) ?? estimatedItemHeight;
       if (Math.abs(h - prev) > 2) {
-        cache.set(key, h); changed = true;
+        cache.set(key, h);
+        changed = true;
         if (scrollTop > 0 && idx < offsets.length - 1 && offsets[idx + 1] <= scrollTop) deltaAbove += h - prev;
       }
     }
@@ -564,7 +636,13 @@ function VirtualList<T>({
             <Search aria-hidden="true" className="pointer-events-none absolute start-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted" />
             <input type="search" dir="auto" data-testid={filterTestId} aria-label={filterPlaceholder} placeholder={filterPlaceholder}
               value={query} className="cloak-input w-full ps-8 py-1 text-[11.5px]"
-              onChange={(e) => { setQuery(e.target.value); setScrollTop(0); if (scrollRef.current) scrollRef.current.scrollTop = 0; }} />
+              onChange={
+                (e) => {
+                  setQuery(e.target.value);
+                  setScrollTop(0);
+                  if (scrollRef.current) scrollRef.current.scrollTop = 0;
+                }
+              } />
           </div>
           <span className="shrink-0 text-[11px] text-muted tabular-nums">
             {trimmedQuery ? `${formatCount(count)} of ${formatCount(items.length)}` : formatCount(items.length)}
@@ -608,10 +686,17 @@ function SummaryListCard<T>({
   title, subtitle, items, emptyText, getKey, formatRow, filterPlaceholder,
   resetKey, mono = false, labelCls = "font-medium", valueCls = "font-semibold text-ok",
 }: {
-  title: string; subtitle?: string; items: readonly T[]; emptyText: string;
+  title: string;
+  subtitle?: string;
+  items: readonly T[];
+  emptyText: string;
   getKey: (item: T, index: number) => string | number;
   formatRow: (item: T, index: number) => readonly [string, string];
-  filterPlaceholder: string; resetKey?: unknown; mono?: boolean; labelCls?: string; valueCls?: string;
+  filterPlaceholder: string;
+  resetKey?: unknown;
+  mono?: boolean;
+  labelCls?: string;
+  valueCls?: string;
 }) {
   return (
     <SectionCard title={`${title} (${formatCount(items.length)})`} subtitle={subtitle}>
@@ -634,7 +719,11 @@ function SummaryListCard<T>({
 
 const OutcomePills = ({
   op, actionLabel = "Action", showVerified = false,
-}: { op: TaskmarketOperationDto; actionLabel?: string; showVerified?: boolean }) => {
+}: {
+  op: TaskmarketOperationDto;
+  actionLabel?: string;
+  showVerified?: boolean
+}) => {
   const [open, setOpen] = useState(false);
   const summary = op.errorClass
     ? lbl(ERROR_CLASS_LABEL, op.errorClass)
@@ -667,10 +756,15 @@ const OutcomePills = ({
 };
 
 function ArtifactPreviewStudio({ preview, loading, error, onCopy }: {
-  preview: TaskmarketArtifactPreviewDto | null; loading: boolean; error: string | null; onCopy: (text: string, label: string) => void;
+  preview: TaskmarketArtifactPreviewDto | null;
+  loading: boolean;
+  error: string | null;
+  onCopy: (text: string, label: string) => void;
 }) {
   const [imgBroken, setImgBroken] = useState(false);
-  useEffect(() => { setImgBroken(false); }, [preview?.artifactId, preview?.sha256]);
+  useEffect(() => {
+    setImgBroken(false);
+  }, [preview?.artifactId, preview?.sha256]);
   if (loading) return <SubtlePanel><p role="status" className="text-[12px] text-sec">Loading deliverable preview…</p></SubtlePanel>;
   if (error) return <AlertBanner tone="err" title="Preview unavailable"><p dir="auto">{error}</p></AlertBanner>;
   if (!preview) return null;
@@ -906,11 +1000,19 @@ export function TaskmarketWorkbench({
 
   // Wave C Submissions + Rich Preview Studio + Holdout Verdicts
   const [subs, setSubs] = useState<{
-    taskId: string; mode: string | null; escrowMicro: number | null; evaluator?: string | null; hasEvaluator?: boolean;
+    taskId: string;
+    mode: string | null;
+    escrowMicro: number | null;
+    evaluator?: string | null;
+    hasEvaluator?: boolean;
     list: TaskmarketSubmissionListDto | null;
-    manifest: TaskmarketSubmissionManifestDto | null; quarantined?: TaskmarketQuarantinedReportDto | null;
-    deabstract?: TaskmarketCleanRoomDeabstractResultDto | null; reintegration?: TaskmarketStagedApplyOutcomeDto | null;
-    holdoutVerdicts?: TaskmarketSandboxHoldoutVerdictDto[]; projectRoot?: string; note: string;
+    manifest: TaskmarketSubmissionManifestDto | null;
+    quarantined?: TaskmarketQuarantinedReportDto | null;
+    deabstract?: TaskmarketCleanRoomDeabstractResultDto | null;
+    reintegration?: TaskmarketStagedApplyOutcomeDto | null;
+    holdoutVerdicts?: TaskmarketSandboxHoldoutVerdictDto[];
+    projectRoot?: string;
+    note: string;
   } | null>(null);
   const [artifactPreview, setArtifactPreview] = useState<TaskmarketArtifactPreviewDto | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false), [previewError, setPreviewError] = useState<string | null>(null);
@@ -939,7 +1041,13 @@ export function TaskmarketWorkbench({
   const [holdoutMax, setHoldoutMax] = useState("");
   const [holdoutGlob, setHoldoutGlob] = useState("");
   const [holdoutItems, setHoldoutItems] = useState<Array<{
-    id: string; label: string; kind: string; target: string; expected: string; maxVal: string; fileGlob: string;
+    id: string;
+    label: string;
+    kind: string;
+    target: string;
+    expected: string;
+    maxVal: string;
+    fileGlob: string;
   }>>([]);
 
   // Modals & Pagination
@@ -957,7 +1065,9 @@ export function TaskmarketWorkbench({
   const [wiredAgents, setWiredAgents] = useState<Record<string, string>>({});
   const [detectedTools, setDetectedTools] = useState<DetectedCodingTool[]>([]);
   const [recoveryCodeModal, setRecoveryCodeModal] = useState<{
-    chainId: number; code: string; address: string;
+    chainId: number;
+    code: string;
+    address: string;
   } | null>(null);
   const [recoverySavedAck, setRecoverySavedAck] = useState(false);
   const [actionQueue, setActionQueue] = useState<TaskmarketActionQueueDto | null>(null);
@@ -1039,10 +1149,18 @@ export function TaskmarketWorkbench({
       setSelectedTaskId(null);
       setSelectedLink(null);
       setMobileShowDetail(false);
-      setBrief(null); setDetailError(""); setDetailLoading(false);
-      setRequesterStats(null); setEntryCheck(null);
-      setTaskBids([]); setTaskPitches([]); setCampaignEntries([]); setHookDetails({});
-      setPrivateViewers([]); setSolvePlan(null); setWorkspaceFiles([]);
+      setBrief(null);
+      setDetailError("");
+      setDetailLoading(false);
+      setRequesterStats(null);
+      setEntryCheck(null);
+      setTaskBids([]);
+      setTaskPitches([]);
+      setCampaignEntries([]);
+      setHookDetails({});
+      setPrivateViewers([]);
+      setSolvePlan(null);
+      setWorkspaceFiles([]);
       setUnlockedTaskIds(new Set());
     }
     const pin = s.config.withdrawalPins[String(s.config.chainId)], inferred = inferGrantPreset(s.config.grant.expiresAt);
@@ -1063,9 +1181,13 @@ export function TaskmarketWorkbench({
       autopilotMinMarginPct: String(s.config.autopilotMinMarginPct ?? 60),
     };
     setForm((p) => {
-      const next = { ...p }; let changed = false;
+      const next = { ...p };
+      let changed = false;
       for (const [k, v] of Object.entries(incoming) as Array<[FormKey, string]>) {
-        if (!dirtyRef.current.has(k) && p[k] !== v) { next[k] = v; changed = true; }
+        if (!dirtyRef.current.has(k) && p[k] !== v) {
+          next[k] = v;
+          changed = true;
+        }
       }
       return changed ? next : p;
     });
@@ -1088,7 +1210,10 @@ export function TaskmarketWorkbench({
 
   const refreshBalance = useCallback(async (addr?: string | null, cid?: number) => {
     const seq = balSeq.next();
-    if (!addr) { setBalLoading(false); return setBalance(null); }
+    if (!addr) {
+      setBalLoading(false);
+      return setBalance(null);
+    }
     setBalLoading(true);
     try {
       const next = await cloakIpc.taskmarketAction<TaskmarketWalletBalanceDto>(
@@ -1115,7 +1240,10 @@ export function TaskmarketWorkbench({
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; snapshotSeq.invalidate(); };
+    return () => {
+      mountedRef.current = false;
+      snapshotSeq.invalidate();
+    };
   }, [snapshotSeq]);
 
   useEffect(() => {
@@ -1192,9 +1320,15 @@ export function TaskmarketWorkbench({
   }, [tourOpen, tourStep, canBrowse, walletAddr, legalSeq]);
   useEffect(() => {
     if (canBrowse && walletAddr) void refreshBalance(walletAddr, chainId);
-    else if (state.offlineSessionEnforced) { balSeq.invalidate(); setBalLoading(false); }
+    else if (state.offlineSessionEnforced) {
+      balSeq.invalidate();
+      setBalLoading(false);
+    }
   }, [canBrowse, state.offlineSessionEnforced, walletAddr, chainId, refreshBalance, balSeq]);
-  useEffect(() => { setOverlapAck(false); setAdvisoryReview(null); }, [reviewOp?.opId]);
+  useEffect(() => {
+    setOverlapAck(false);
+    setAdvisoryReview(null);
+  }, [reviewOp?.opId]);
   useTauriEvent(cloakIpc.onTaskmarketProposal, () => {
     void refresh();
     onAnnounce("Agent proposed a Taskmarket action awaiting your approval");
@@ -1309,7 +1443,10 @@ export function TaskmarketWorkbench({
   const openLegalReview = async () => {
     suspendModalsForOverlay();
     const seq = legalSeq.next();
-    setError(null); setLegalSec("__all__"); setLegalHumanChecked(false); setLegalModalOpen(true);
+    setError(null);
+    setLegalSec("__all__");
+    setLegalHumanChecked(false);
+    setLegalModalOpen(true);
     const [st, doc] = await Promise.all([
       canBrowse ? cloakIpc.taskmarketAction<TaskmarketLegalStatusDto>("legal_status", {}).catch(() => null) : Promise.resolve(null),
       cloakIpc.taskmarketAction<TaskmarketCombinedLegalDocDto>("legal_documents", {}).catch(() => null),
@@ -1361,7 +1498,10 @@ export function TaskmarketWorkbench({
   const prepareAndReview = async (params: Record<string, unknown>, notice?: string): Promise<boolean> => {
     if (!(await ensureWriteReady())) return false;
     const op = await act<TaskmarketOperationDto>("prepare_op", params, notice);
-    if (op) { setReviewOp(op); return true; }
+    if (op) {
+      setReviewOp(op);
+      return true;
+    }
     return false;
   };
 
@@ -1374,11 +1514,14 @@ export function TaskmarketWorkbench({
       (result) => { if (current) setHighlights(result); },
       (e) => { if (current) setHighlights({ tasks: [], error: errText(e) }); },
     );
-    return () => { current = false; };
+    return () => {
+      current = false;
+    };
   }, [canBrowse, chainId, walletAddr, earnRefresh, highlightRetry]);
 
   useLayoutEffect(() => {
-    setLive(null); setTaskRecs({});
+    setLive(null);
+    setTaskRecs({});
     if (!canBrowse) return;
     let current = true;
     const bypassCache = manualRefreshGen > browseConsumedGenRef.current;
@@ -1414,7 +1557,9 @@ export function TaskmarketWorkbench({
           setLive({ tasks: [], error: errText(e) });
         }
       });
-    return () => { current = false; };
+    return () => {
+      current = false;
+    };
   }, [canBrowse, chainId, walletAddr, modeFilter, submittedQuery, earnRefresh, manualRefreshGen]);
 
   const rawTasks = live?.tasks ?? [];
@@ -1465,7 +1610,10 @@ export function TaskmarketWorkbench({
     const scopeChanged = lastProfileScopeRef.current !== null && lastProfileScopeRef.current !== scope;
     lastProfileScopeRef.current = scope;
     if (scopeChanged || !canBrowse) {
-      setAgentProfile(null); setMyWork(null); setSponsoredVaults(null); setWakeupFilters([]);
+      setAgentProfile(null);
+      setMyWork(null);
+      setSponsoredVaults(null);
+      setWakeupFilters([]);
     }
     if (scopeChanged) {
       clearDirty("displayNameDraft", "listingDesc", "listingSkills", "listingCapacity");
@@ -1476,7 +1624,8 @@ export function TaskmarketWorkbench({
         listingSkills: INIT_FORM.listingSkills,
         listingCapacity: INIT_FORM.listingCapacity,
       }));
-      setListingListed(true); setListingAvail("available");
+      setListingListed(true);
+      setListingAvail("available");
       setUnlockedTaskIds(new Set());
     }
     if (!canBrowse) return;
@@ -1502,7 +1651,9 @@ export function TaskmarketWorkbench({
           ...(!dirtyRef.current.has("listingSkills") ? { listingSkills: mergedSkills } : {}),
           ...(!dirtyRef.current.has("listingCapacity") ? { listingCapacity: String(prof.capacity ?? 2) } : {}),
         }));
-      }, () => { if (profileSeq.isCurrent(seq)) profileConsumedGenRef.current = manualRefreshGen; });
+      }, () => {
+        if (profileSeq.isCurrent(seq)) profileConsumedGenRef.current = manualRefreshGen;
+      });
       void cloakIpc.taskmarketAction<TaskmarketMyWorkOverviewDto>("my_work_overview", {}).then((ov) => {
         if (profileSeq.isCurrent(seq) && ov) setMyWork(ov);
       }, () => {});
@@ -1513,7 +1664,9 @@ export function TaskmarketWorkbench({
       }, () => {});
     } else {
       profileConsumedGenRef.current = manualRefreshGen;
-      setAgentProfile(null); setMyWork(null); setWakeupFilters([]);
+      setAgentProfile(null);
+      setMyWork(null);
+      setWakeupFilters([]);
     }
     void cloakIpc.taskmarketAction<TaskmarketSponsoredVaultsDto>("list_sponsored_vaults", {}).then((v) => {
       if (profileSeq.isCurrent(seq) && v) setSponsoredVaults(v);
@@ -1524,11 +1677,23 @@ export function TaskmarketWorkbench({
   useLayoutEffect(() => {
     const seq = detailSeq.next();
     detailEpochRef.current += 1;
-    setBrief(null); setDetailError(""); setRequesterStats(null); setEntryCheck(null);
-    setTaskBids([]); setTaskPitches([]); setCampaignEntries([]); setHookDetails({});
-    setPrivateViewers([]); setSolvePlan(null); setWorkspaceFiles([]);
-    setShowUpdateTask(false); setShowAppealForm(false);
-    if (!canBrowse || (!selectedTaskId && !selectedLink)) { setDetailLoading(false); return; }
+    setBrief(null);
+    setDetailError("");
+    setRequesterStats(null);
+    setEntryCheck(null);
+    setTaskBids([]);
+    setTaskPitches([]);
+    setCampaignEntries([]);
+    setHookDetails({});
+    setPrivateViewers([]);
+    setSolvePlan(null);
+    setWorkspaceFiles([]);
+    setShowUpdateTask(false);
+    setShowAppealForm(false);
+    if (!canBrowse || (!selectedTaskId && !selectedLink)) {
+      setDetailLoading(false);
+      return;
+    }
     setDetailLoading(true);
     const manualBypass = manualRefreshGen > detailConsumedGenRef.current;
     const unlockBypass = Boolean(selectedTaskId && unlockBypassTaskRef.current === selectedTaskId);
@@ -1608,10 +1773,13 @@ export function TaskmarketWorkbench({
       if (detailSeq.isCurrent(seq)) {
         detailConsumedGenRef.current = manualRefreshGen;
         if (unlockBypassTaskRef.current === selectedTaskId) unlockBypassTaskRef.current = null;
-        setDetailError(errText(e)); setDetailLoading(false);
+        setDetailError(errText(e));
+        setDetailLoading(false);
       }
     });
-    return () => { detailSeq.invalidate(); };
+    return () => {
+      detailSeq.invalidate();
+    };
   }, [canBrowse, selectedTaskId, selectedLink, chainId, walletAddr, earnRefresh, manualRefreshGen, detailSeq]);
 
   const selectTask = (t: TaskmarketRichTaskSummaryDto) => {
@@ -1829,7 +1997,8 @@ export function TaskmarketWorkbench({
   const handleWireAgentMcp = (toolId: string, label: string) => wireAct.run(toolId, async () => {
     setError(null);
     const r = await cloakIpc.taskmarketAction<{ configPath: string }>("wire_agent_mcp", { toolId });
-    setWiredAgents((p) => ({ ...p, [toolId]: r.configPath })); onAnnounce(`Connected ${label} to Taskmarket MCP (${r.configPath})`);
+    setWiredAgents((p) => ({ ...p, [toolId]: r.configPath }));
+    onAnnounce(`Connected ${label} to Taskmarket MCP (${r.configPath})`);
   });
 
   // Submissions & Rich Preview Studio
@@ -1944,7 +2113,9 @@ export function TaskmarketWorkbench({
     expectedSha256?: string | null,
   ) => {
     const seq = previewSeq.next();
-    setPreviewLoading(true); setPreviewError(null); setArtifactPreview(null);
+    setPreviewLoading(true);
+    setPreviewError(null);
+    setArtifactPreview(null);
     void cloakIpc.taskmarketAction<TaskmarketArtifactPreviewDto>("fetch_artifact_preview", {
       taskId,
       submissionId,
@@ -1953,8 +2124,18 @@ export function TaskmarketWorkbench({
       mimeType,
       ...(expectedSha256?.trim() ? { expectedSha256: expectedSha256.trim() } : {}),
     }).then(
-      (res) => { if (previewSeq.isCurrent(seq)) { setArtifactPreview(res); setPreviewLoading(false); } },
-      (e) => { if (previewSeq.isCurrent(seq)) { setPreviewError(errText(e)); setPreviewLoading(false); } },
+      (res) => {
+        if (previewSeq.isCurrent(seq)) {
+          setArtifactPreview(res);
+          setPreviewLoading(false);
+        }
+      },
+      (e) => {
+        if (previewSeq.isCurrent(seq)) {
+          setPreviewError(errText(e));
+          setPreviewLoading(false);
+        }
+      },
     );
   };
   const handleSubmissionDecision = async (params: Record<string, unknown>, notice?: string) => {
@@ -1966,9 +2147,13 @@ export function TaskmarketWorkbench({
     }
   };
   const jumpToAppealFromSubs = (taskId: string) => {
-    subsSeq.invalidate(); resetPreview(); setSubs(null);
-    setSelectedLink(null); setSelectedTaskId(taskId);
-    setShowAppealForm(true); setSubTab("explore");
+    subsSeq.invalidate();
+    resetPreview();
+    setSubs(null);
+    setSelectedLink(null);
+    setSelectedTaskId(taskId);
+    setShowAppealForm(true);
+    setSubTab("explore");
   };
   const stageDiff = () => {
     if (!subs?.quarantined) return;
@@ -2012,9 +2197,14 @@ export function TaskmarketWorkbench({
   const handleCompileCleanRoom = async () => {
     const b = form.postDesc.trim();
     if (!b) return setError("Enter a task description before auto-redacting private names.");
-    const customAliases: Array<{ original: string; alias: string; category: string }> = [], autoTerms: string[] = [];
+    const customAliases: Array<{
+      original: string;
+      alias: string;
+      category: string
+    }> = [], autoTerms: string[] = [];
     for (const raw of crAliasText.split(/\r?\n/)) {
-      const line = raw.trim(); if (!line) continue;
+      const line = raw.trim();
+      if (!line) continue;
       const m = line.split(/=>|->/);
       if (m.length >= 2 && m[0].trim() && m[1].trim()) {
         customAliases.push({ original: m[0].trim(), alias: m[1].trim(), category: "custom" });
@@ -2028,7 +2218,8 @@ export function TaskmarketWorkbench({
     );
     if (res) {
       if (crOriginalBackup === null) setCrOriginalBackup(form.postDesc);
-      setCrResult(res); setF({ postDesc: res.abstractedBrief });
+      setCrResult(res);
+      setF({ postDesc: res.abstractedBrief });
       onAnnounce(`Auto-redacted brief (${formatTaskmarketPlural(res.replacementsApplied, "replacement", "replacements")})`);
     }
   };
@@ -2056,14 +2247,28 @@ export function TaskmarketWorkbench({
       maxVal: maxV,
       fileGlob: holdoutGlob.trim(),
     }]);
-    setHoldoutLabel(""); setHoldoutExpected(""); setHoldoutMax(""); setError(null);
+    setHoldoutLabel("");
+    setHoldoutExpected("");
+    setHoldoutMax("");
+    setError(null);
   };
   const toWireHoldout = (item: {
-    id: string; label: string; kind: string; target: string; expected: string; maxVal: string; fileGlob: string;
+    id: string;
+    label: string;
+    kind: string;
+    target: string;
+    expected: string;
+    maxVal: string;
+    fileGlob: string;
   }) => {
     let spec: Record<string, unknown>;
     if (item.kind === "jsonPointerEquals") {
-      let exp: unknown = item.expected; try { exp = JSON.parse(item.expected); } catch { /* keep string */ }
+      let exp: unknown = item.expected;
+      try {
+        exp = JSON.parse(item.expected);
+      } catch {
+        /* keep string */
+      }
       spec = { kind: "jsonPointerEquals", pointer: item.target, expected: exp };
     } else if (item.kind === "jsonNumericRange") {
       spec = {
@@ -2093,8 +2298,14 @@ export function TaskmarketWorkbench({
     const postBal = checkTaskmarketBalanceSufficiency(parsedPostReward + feeMicro, balance, activeNetName);
     if (postBal.status === "insufficient") return setError(postBal.message);
     const modeExtra: Record<string, unknown> = {};
-    if (postMode === "auction") { const f = parseUsdToMicro(form.postFloorUsd); if (f && f > 0) modeExtra.auctionFloorPrice = String(f); }
-    if (postMode === "campaign") { const u = parseUsdToMicro(form.postUnitUsd); if (u && u > 0) modeExtra.unitPrice = String(u); }
+    if (postMode === "auction") {
+      const f = parseUsdToMicro(form.postFloorUsd);
+      if (f && f > 0) modeExtra.auctionFloorPrice = String(f);
+    }
+    if (postMode === "campaign") {
+      const u = parseUsdToMicro(form.postUnitUsd);
+      if (u && u > 0) modeExtra.unitPrice = String(u);
+    }
     if (postMode === "benchmark") {
       if (form.postMetricDesc.trim()) modeExtra.metricDescription = form.postMetricDesc.trim();
       if (form.postMetricTarget.trim()) modeExtra.metricTarget = form.postMetricTarget.trim();
@@ -2188,7 +2399,8 @@ export function TaskmarketWorkbench({
       const recCode = extractRecoveryCode(done.responseJson);
       if (done.kind === "setWithdrawalAddress" && recCode) {
         const dest = (done.responseJson as Record<string, unknown>)?.withdrawalAddress;
-        setReviewOp(null); setRecoverySavedAck(false);
+        setReviewOp(null);
+        setRecoverySavedAck(false);
         setRecoveryCodeModal({ chainId: done.chainId, code: recCode, address: typeof dest === "string" ? dest : form.pinAddr });
       } else {
         setReviewOp(done);
@@ -2212,7 +2424,10 @@ export function TaskmarketWorkbench({
       { displayName: name, ...(epoch != null ? { expectedPolicyEpoch: epoch } : {}) },
       reset ? "Display name reset" : "Agent display name updated",
     );
-    if (res) { clearDirty("displayNameDraft"); setEarnRefresh((n) => n + 1); }
+    if (res) {
+      clearDirty("displayNameDraft");
+      setEarnRefresh((n) => n + 1);
+    }
   };
   const handleSaveListing = async () => {
     const readySnap = await ensureWriteReady();
@@ -2233,7 +2448,10 @@ export function TaskmarketWorkbench({
       { change, ...(epoch != null ? { expectedPolicyEpoch: epoch } : {}) },
       "Agent storefront listing updated",
     );
-    if (res) { clearDirty("listingDesc", "listingSkills", "listingCapacity"); setEarnRefresh((n) => n + 1); }
+    if (res) {
+      clearDirty("listingDesc", "listingSkills", "listingCapacity");
+      setEarnRefresh((n) => n + 1);
+    }
   };
   const handleCreateWakeupFilter = async () => {
     const clean = form.wakeupName.trim();
@@ -2251,7 +2469,10 @@ export function TaskmarketWorkbench({
       { name: clean, matcher, ...(epoch != null ? { expectedPolicyEpoch: epoch } : {}) },
       `Created wakeup filter "${clean}"`,
     );
-    if (res) { setF({ wakeupName: "" }); setEarnRefresh((n) => n + 1); }
+    if (res) {
+      setF({ wakeupName: "" });
+      setEarnRefresh((n) => n + 1);
+    }
   };
   const handleUnlockPrivateTask = async (taskId: string) => {
     if (!form.accessPassword.trim()) return setError("Enter the task access password.");
@@ -2309,7 +2530,10 @@ export function TaskmarketWorkbench({
     if (!form.proCat.trim() || !form.proBase.trim() || !form.proAdp.trim()) {
       return setError("Category, base model ID, and LoRA adapter ID are required.");
     }
-    const parseMetric = (raw: string) => { const t = raw.trim(); return t === "" ? Number.NaN : Number(t); };
+    const parseMetric = (raw: string) => {
+      const t = raw.trim();
+      return t === "" ? Number.NaN : Number(t);
+    };
     const bp = parseMetric(form.proBasePass);
     const ap = parseMetric(form.proAdpPass);
     const bt = parseMetric(form.proBaseTps);
@@ -2323,7 +2547,11 @@ export function TaskmarketWorkbench({
       return setError("Enter valid finite metrics: pass rates between 0 and 100%, and throughput > 0 tok/s.");
     }
     const res = await act<{
-      decision: { promoteRecommended: boolean; qualityDeltaPct: number; summary: string };
+      decision: {
+        promoteRecommended: boolean;
+        qualityDeltaPct: number;
+        summary: string
+      };
     }>("promote_specialist_adapter", {
       category: form.proCat.trim(), baseModelId: form.proBase.trim(), adapterId: form.proAdp.trim(),
       datasetSha256: loraPrep?.category === form.proCat.trim() ? loraPrep.dataset.datasetSha256 : null,
@@ -2765,7 +2993,10 @@ export function TaskmarketWorkbench({
     "cloak taskmarket stage --task-id <TASK_ID> --file ./out.csv --json",
     "cloak taskmarket propose --kind submitWork --task-id <TASK_ID> --artifact-id <ARTIFACT_ID> --json",
   ].join("\n");
-  const syncFeed = () => { setManualRefreshGen((g) => g + 1); setEarnRefresh((n) => n + 1); };
+  const syncFeed = () => {
+    setManualRefreshGen((g) => g + 1);
+    setEarnRefresh((n) => n + 1);
+  };
   const renderImportKeyRow = (placeholder: string, inputId: string, submitLabel: string, submitId?: string, sm = false, cls = "") => (
     <div className={`flex flex-wrap gap-2 ${cls}`}>
       {inp("importKey", placeholder, inputId, "min-w-0 flex-1 font-mono-cloak text-[12px]", "password", "Private key hex")}
@@ -3972,8 +4203,10 @@ export function TaskmarketWorkbench({
                   />
                   <Btn primary sm disabled={busy} onClick={() => {
                     const body: Record<string, unknown> = {};
-                    const r = parseUsdToMicro(form.updateRewardUsd); if (r && r > 0) body.reward = String(r);
-                    const h = Number(form.updateHours); if (Number.isFinite(h) && h > 0) body.duration = Math.round(h * 3600);
+                    const r = parseUsdToMicro(form.updateRewardUsd);
+                    if (r && r > 0) body.reward = String(r);
+                    const h = Number(form.updateHours);
+                    if (Number.isFinite(h) && h > 0) body.duration = Math.round(h * 3600);
                     void prepareAndReview({
                       kind: "updateTask", taskId: t.id, body, escrowMicroUsd: r ?? 0, feeCeilingMicroUsd: 5000,
                     }, "Prepared task update");
@@ -4088,7 +4321,12 @@ export function TaskmarketWorkbench({
                 sm
                 disabled={state.offlineSessionEnforced}
                 title="Move Taskmarket USDC into Private Funds over Tor."
-                onClick={() => { suspendModalsForOverlay(); setSendPrivSource("taskmarket"); }}
+                onClick={
+                  () => {
+                    suspendModalsForOverlay();
+                    setSendPrivSource("taskmarket");
+                  }
+                }
               >
                 Deposit into Private Funds
               </Btn>
@@ -4353,7 +4591,12 @@ export function TaskmarketWorkbench({
                 <p dir="auto" className="text-[11px] text-sec">{op.exactEffect}</p>
               </div>
               <div className="flex gap-1.5 shrink-0">
-                <Btn primary sm onClick={() => { setError(null); setReviewOp(op); }}>
+                <Btn primary sm onClick={
+                  () => {
+                    setError(null);
+                    setReviewOp(op);
+                  }
+                }>
                   {op.phase === "approved" ? "Verify & Send…" : "Confirm & Send…"}
                 </Btn>
                 <Btn sm disabled={busy} onClick={() => void act("cancel_op", { opId: op.opId }, "Cancelled operation")}>Cancel</Btn>
@@ -4423,7 +4666,12 @@ export function TaskmarketWorkbench({
                 </div>
                 <form
                   className="flex flex-wrap items-center gap-2"
-                  onSubmit={(e) => { e.preventDefault(); if (canBrowse && !busy) searchTasks(); }}
+                  onSubmit={
+                    (e) => {
+                      e.preventDefault();
+                      if (canBrowse && !busy) searchTasks();
+                    }
+                  }
                 >
                   <div className="relative min-w-0 flex-1 basis-[180px]">
                     <Search
@@ -4435,7 +4683,14 @@ export function TaskmarketWorkbench({
                       value={form.browseQuery} onChange={(e) => setF({ browseQuery: e.target.value })} />
                   </div>
                   <button type="submit" className="cloak-btn-primary" data-testid="cloak-tm-browse-btn" disabled={busy}>Search</button>
-                  {submittedQuery && <Btn sm onClick={() => { setF({ browseQuery: "" }); setSubmittedQuery(""); }}>Clear</Btn>}
+                  {
+                    submittedQuery && <Btn sm onClick={
+                      () => {
+                        setF({ browseQuery: "" });
+                        setSubmittedQuery("");
+                      }
+                    }>Clear</Btn>
+                  }
                 </form>
               </div>
 
@@ -4453,7 +4708,13 @@ export function TaskmarketWorkbench({
                         <div className="flex gap-1.5">
                           <Btn
                             primary sm
-                            onClick={() => { setSelectedLink(null); setSelectedTaskId(a.taskId); setMobileShowDetail(true); }}
+                            onClick={
+                              () => {
+                                setSelectedLink(null);
+                                setSelectedTaskId(a.taskId);
+                                setMobileShowDetail(true);
+                              }
+                            }
                           >
                             Inspect
                           </Btn>
@@ -4735,7 +4996,12 @@ export function TaskmarketWorkbench({
                   label="Local file path" placeholder="Pick file or enter path"
                   testId="cloak-tm-art-path" buttonLabel="Pick…"
                   value={form.artPath} onChange={(v) => setF({ artPath: v })}
-                  onPick={async () => { const p = await pickLocalFile("Select deliverable"); if (p) setF({ artPath: p }); }}
+                  onPick={
+                    async () => {
+                      const p = await pickLocalFile("Select deliverable");
+                      if (p) setF({ artPath: p });
+                    }
+                  }
                 />
                 <LabeledInput label="File type" placeholder="text/csv" value={form.artMime} onChange={(v) => setF({ artMime: v })} />
               </div>
@@ -4885,7 +5151,13 @@ export function TaskmarketWorkbench({
                     </label>
                     <Btn sm disabled={busy || !form.postDesc.trim()} onClick={() => void handleCompileCleanRoom()}>Auto-Redact Brief</Btn>
                     {crOriginalBackup !== null && (
-                      <Btn sm onClick={() => { setF({ postDesc: crOriginalBackup }); setCrOriginalBackup(null); setCrResult(null); }}>
+                      <Btn sm onClick={
+                        () => {
+                          setF({ postDesc: crOriginalBackup });
+                          setCrOriginalBackup(null);
+                          setCrResult(null);
+                        }
+                      }>
                         Restore Original
                       </Btn>
                     )}
@@ -5399,7 +5671,12 @@ export function TaskmarketWorkbench({
                               title={state.offlineSessionEnforced
                                 ? "Turn off Offline Session to deposit into Private Funds"
                                 : "Move Taskmarket USDC into Private Funds over Tor"}
-                              onClick={() => { suspendModalsForOverlay(); setSendPrivSource("taskmarket"); }}
+                              onClick={
+                                () => {
+                                  suspendModalsForOverlay();
+                                  setSendPrivSource("taskmarket");
+                                }
+                              }
                             >
                               Deposit into Private Funds
                             </Btn>
@@ -5516,7 +5793,11 @@ export function TaskmarketWorkbench({
                         disabled={busy || !canBrowse}
                         title={!canBrowse ? "Go online (Cloud allowed) to verify against Taskmarket" : undefined}
                         onClick={async () => {
-                          const r = await act<{ verified: boolean; pinnedAddress?: string; reason?: string }>(
+                          const r = await act<{
+                            verified: boolean;
+                            pinnedAddress?: string;
+                            reason?: string
+                          }>(
                             "verify_withdrawal",
                             { chainId: cfg.chainId },
                           );
@@ -5764,7 +6045,12 @@ export function TaskmarketWorkbench({
                       />
                       <LabeledSelect
                         label="Max active tasks (1–5)" testId="cloak-tm-max-commitments" value={maxCommitDraft} disabled={busy}
-                        onChange={(v) => { dirtyRef.current.add("maxCommit"); setMaxCommitDraft(Number(v)); }}
+                        onChange={
+                          (v) => {
+                            dirtyRef.current.add("maxCommit");
+                            setMaxCommitDraft(Number(v));
+                          }
+                        }
                       >
                         {[1, 2, 3, 4, 5].map((n) => <option key={n} value={n}>{n} active max</option>)}
                       </LabeledSelect>
@@ -5776,7 +6062,12 @@ export function TaskmarketWorkbench({
                               key={id}
                               type="button"
                               data-testid={`cloak-tm-grant-preset-${id}`}
-                              onClick={() => { dirtyRef.current.add("grantPreset"); setGrantPreset(id); }}
+                              onClick={
+                                () => {
+                                  dirtyRef.current.add("grantPreset");
+                                  setGrantPreset(id);
+                                }
+                              }
                               className={
                                 "rounded-[5px] border px-2 py-1 text-[11px] font-medium cursor-pointer "
                                 + (grantPreset === id
@@ -5863,12 +6154,22 @@ export function TaskmarketWorkbench({
                           <PathPickerInput
                             label="CLI program path" placeholder="/usr/local/bin/taskmarket" testId="cloak-tm-cli-path"
                             value={form.cliPath} onChange={(v) => setF({ cliPath: v })}
-                            onPick={async () => { const p = await pickLocalFile("Select Taskmarket CLI"); if (p) setF({ cliPath: p }); }}
+                            onPick={
+                              async () => {
+                                const p = await pickLocalFile("Select Taskmarket CLI");
+                                if (p) setF({ cliPath: p });
+                              }
+                            }
                           />
                           <PathPickerInput
                             label="CLI wallet folder" placeholder="Outside workspaces" testId="cloak-tm-cli-wallet-dir"
                             value={form.cliWalletDir} onChange={(v) => setF({ cliWalletDir: v })}
-                            onPick={async () => { const p = await pickFolderDialog(); if (p) setF({ cliWalletDir: p }); }}
+                            onPick={
+                              async () => {
+                                const p = await pickFolderDialog();
+                                if (p) setF({ cliWalletDir: p });
+                              }
+                            }
                           />
                         </div>
                         <div className="flex justify-end">
@@ -5986,7 +6287,13 @@ export function TaskmarketWorkbench({
                         {(op.phase === "prepared" || op.phase === "approved") && (
                           <Btn
                             id={`cloak-tm-review-${op.opId}`} primary sm
-                            onClick={() => { setActivityOpen(false); setError(null); setReviewOp(op); }}
+                            onClick={
+                              () => {
+                                setActivityOpen(false);
+                                setError(null);
+                                setReviewOp(op);
+                              }
+                            }
                           >
                             Confirm &amp; Send
                           </Btn>
@@ -6258,7 +6565,15 @@ export function TaskmarketWorkbench({
         open={Boolean(subs)} busy={busy}
         title={`Review Submissions · ${subs?.taskId ?? ""}`}
         subtitle="Preview submitted deliverables, verify SHA-256 checksums, and check hidden grading verdicts before paying."
-        onClose={() => { if (!busy) { subsSeq.invalidate(); resetPreview(); setSubs(null); } }}
+        onClose={
+          () => {
+            if (!busy) {
+              subsSeq.invalidate();
+              resetPreview();
+              setSubs(null);
+            }
+          }
+        }
       >
         {subs && (
           <div data-testid="cloak-tm-review-submissions" className="space-y-3 text-[12.5px]">
@@ -6865,7 +7180,12 @@ export function TaskmarketWorkbench({
         securityProfile={state.offlineSessionEnforced ? "localOnly" : state.securityProfile}
         platform={state.platform}
         policyEpoch={snap?.policyEpoch}
-        onClose={() => { setSendPrivSource(null); restoreSuspendedModal(); }}
+        onClose={
+          () => {
+            setSendPrivSource(null);
+            restoreSuspendedModal();
+          }
+        }
         onStartTor={onStartTor}
         onOpenGeneral={onOpenGeneral}
         onCompleted={() => onOpenFunds()}

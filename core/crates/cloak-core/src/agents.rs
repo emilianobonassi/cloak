@@ -771,6 +771,30 @@ fn remove_yaml_mcp_mapping(
     Ok(true)
 }
 
+fn detect_yaml_sequence_indent<'a>(section_lines: &[&'a str]) -> &'a str {
+    for line in section_lines {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "-" || trimmed.starts_with("- ") {
+            let ws_len = line.len() - trimmed.len();
+            return &line[..ws_len];
+        }
+    }
+    "  "
+}
+
+fn reindent_yaml_sequence_block(indented_block: &str, item_indent: &str) -> Vec<String> {
+    indented_block
+        .lines()
+        .map(|line| {
+            let base = line.strip_prefix("  ").unwrap_or(line);
+            format!("{item_indent}{base}")
+        })
+        .collect()
+}
+
 fn upsert_yaml_mcp_sequence(
     target: &Path,
     top_key: &str,
@@ -783,27 +807,29 @@ fn upsert_yaml_mcp_sequence(
     let stripped = strip_yaml_marker_lines(&existing, start_marker, end_marker);
     let mut lines: Vec<String> = stripped.lines().map(ToString::to_string).collect();
     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let (updated, created_section) = if let Some((start, _end)) = find_yaml_top_section(&refs, top_key) {
-        let trimmed = lines[start].trim();
-        if trimmed == format!("{top_key}: []")
-            || trimmed == format!("{top_key}: null")
-            || trimmed == format!("{top_key}: ~")
-        {
-            lines[start] = format!("{top_key}:");
-        }
-        let block_lines: Vec<String> = indented_block.lines().map(ToString::to_string).collect();
-        lines.splice((start + 1)..(start + 1), block_lines);
-        let mut out = lines.join("\n").trim_end_matches('\n').to_string();
-        out.push('\n');
-        (out, false)
-    } else {
-        let mut out = stripped.trim_end_matches('\n').to_string();
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&format!("{top_key}:\n{indented_block}\n"));
-        (out, true)
-    };
+    let (updated, created_section) =
+        if let Some((start, end)) = find_yaml_top_section(&refs, top_key) {
+            let item_indent = detect_yaml_sequence_indent(&refs[(start + 1)..end]);
+            let block_lines = reindent_yaml_sequence_block(indented_block, item_indent);
+            let trimmed = lines[start].trim();
+            if trimmed == format!("{top_key}: []")
+                || trimmed == format!("{top_key}: null")
+                || trimmed == format!("{top_key}: ~")
+            {
+                lines[start] = format!("{top_key}:");
+            }
+            lines.splice((start + 1)..(start + 1), block_lines);
+            let mut out = lines.join("\n").trim_end_matches('\n').to_string();
+            out.push('\n');
+            (out, false)
+        } else {
+            let mut out = stripped.trim_end_matches('\n').to_string();
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("{top_key}:\n{indented_block}\n"));
+            (out, true)
+        };
     if !backup_file.exists() {
         let backup = YamlMcpBackup {
             config_existed: target.exists(),
@@ -1004,4 +1030,34 @@ mod tests { use super::*;
         assert_eq!((unsafe_prof.context_window, unsafe_prof.max_tokens, unsafe_prof.compat.supports_store, unsafe_prof.compat.send_session_affinity_headers, unsafe_prof.compat.max_tokens_field.as_str()), (4_096, 2_048, false, false, "max_tokens"));
         assert!(AgentAutoWirer::unwire("prime-agent", home, None).unwrap());
         assert_eq!(read_json_object(&target).unwrap()["providers"]["custom"]["apiKey"], "keep");
-        assert!(!AgentAutoWirer::sync_prime_agent_profile(openai, &near_prof, home, None).unwrap()); } }
+        assert!(!AgentAutoWirer::sync_prime_agent_profile(openai, &near_prof, home, None).unwrap()); }
+
+    #[test]
+    fn continue_yaml_mcp_sequence_matches_zero_indented_existing_entries() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let cfg_path = home.join(".continue/config.yaml");
+        let original = "name: My Assistant\nmcpServers:\n- name: existing\n  command: /usr/bin/foo\nmodels:\n  - name: local\n";
+        storage::write_owner_only_atomically(&cfg_path, original.as_bytes()).unwrap();
+
+        let mcp_url = "http://127.0.0.1:8742/v1/context/mcp";
+        let api_key = format!("cloak-{}", "e".repeat(64));
+        AgentAutoWirer::wire_context_mcp("continue", "Continue", mcp_url, &api_key, home, None)
+            .unwrap();
+        let wired = fs::read_to_string(&cfg_path).unwrap();
+        assert!(
+            wired.contains("mcpServers:\n# >>> cloak-managed:context-mcp >>>\n- name: cloak_context\n  command:"),
+            "expected 0-indented sequence entry to match sibling '- name: existing', got:\n{wired}"
+        );
+        assert!(wired.contains("\n- name: existing\n  command: /usr/bin/foo\n"));
+
+        // Re-wiring stays idempotent with matching 0-space indent.
+        AgentAutoWirer::wire_context_mcp("continue", "Continue", mcp_url, &api_key, home, None)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), wired);
+
+        // Unwiring restores the original file cleanly.
+        assert!(AgentAutoWirer::unwire_context_mcp("continue", home, None).unwrap());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original);
+    }
+}

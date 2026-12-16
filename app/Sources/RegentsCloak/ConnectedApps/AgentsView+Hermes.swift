@@ -309,6 +309,7 @@ extension AgentsView {
             if line != .open { return ("Waiting", .attention) }
             if !hasHermesApp { return ("Key missing", .attention) }
             if !firewallOn { return ("Mask off", .attention) }
+            if profile?.activeModelRouted != true { return ("Model not routed", .attention) }
             return ("Protected", .ready)
         }
         if status?.detected == true { return ("Ready", .off) }

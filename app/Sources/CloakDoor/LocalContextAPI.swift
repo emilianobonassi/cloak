@@ -479,7 +479,7 @@ enum LocalContextAPI {
                         return mcpError(
                             id: id,
                             code: -32003,
-                            message: "Blocked Remote MCP response: secret redaction failed closed."
+                            message: "Blocked Remote MCP response: secret redaction could not complete."
                         )
                     }
                     return mcpResult(id: id, result: ["content": [["type": "text", "text": text]], "isError": false])

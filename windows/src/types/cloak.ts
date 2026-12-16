@@ -347,9 +347,13 @@ export interface TaskmarketOperationDto {
 export interface TaskmarketRichTaskSummaryDto {
   id: string; referenceCode: string | null; title: string; descriptionPreview: string; chainId: number | null; category: string | null; tags: string[];
   rewardMicroUsd: number; netRewardMicroUsd: number; netRewardUnknown?: boolean; estimatedWorkerUsdBonus: number; estimatedWorkerDreamsBonus?: number; hasSponsoredRewards: boolean; mode: string | null; status: string | null; phase: string | null; claimedBy?: string | null;
-  submissionCount: number; pitchCount: number; auctionBidCount: number;
-  currentAuctionPrice?: number | null; awardCount?: number;
-  submissionWindowOpen?: boolean; expiryRemainingSecs: number | null;
+  submissionCount: number;
+  pitchCount: number;
+  auctionBidCount: number;
+  currentAuctionPrice?: number | null;
+  awardCount?: number;
+  submissionWindowOpen?: boolean;
+  expiryRemainingSecs: number | null;
   eligibility: { eligible: boolean; reasons: string[] }; briefSafety: TaskmarketSafetyFlag;
   settlement: {
     requester: string | null;
@@ -368,11 +372,21 @@ export interface TaskmarketRichTaskSummaryDto {
     reviewDeadline?: string | null;
     decisionDeadline?: string | null;
   };
-  auctionFloorPrice?: number | null; auctionStartPrice?: number | null; auctionType?: string | null; currentLowestBid?: number | null;
-  bidDeadline?: string | null; pitchDeadline?: string | null; hasAccessPassword?: boolean;
-  taskVisibility?: string | null; submissionVisibility?: string | null;
-  metricDescription?: string | null; metricTarget?: string | null;
-  hooks?: string[]; campaignUnitMicroUsd?: number | null; campaignBudgetMicroUsd?: number | null; campaignEntriesCount?: number;
+  auctionFloorPrice?: number | null;
+  auctionStartPrice?: number | null;
+  auctionType?: string | null;
+  currentLowestBid?: number | null;
+  bidDeadline?: string | null;
+  pitchDeadline?: string | null;
+  hasAccessPassword?: boolean;
+  taskVisibility?: string | null;
+  submissionVisibility?: string | null;
+  metricDescription?: string | null;
+  metricTarget?: string | null;
+  hooks?: string[];
+  campaignUnitMicroUsd?: number | null;
+  campaignBudgetMicroUsd?: number | null;
+  campaignEntriesCount?: number;
 }
 export interface TaskmarketRichTaskDetailDto extends TaskmarketRichTaskSummaryDto { description: string; feedback: string | null; checks: Array<Record<string, unknown>>; metricDescription: string | null; metricTarget: string | null; pendingActions: string[]; raw: unknown; }
 export interface TaskmarketWalletBalanceDto { chainId: number; walletAddress: string; nativeSymbol: string; nativeWei: string; stableSymbol: string; stableMicroUsd: number; rpcError: string | null; }
@@ -424,89 +438,224 @@ type TaskmarketVerificationLevel = "localBytesChecked" | "apiManifestMatched" | 
 type TaskmarketSafetyFlag = { flagged: boolean; riskLevel: string; reasons: string[] };
 type TaskmarketNetworkPolicy = { securityProfile: SecurityProfile; requireTor: boolean; torSocksPort: number | null; torSocksUnixPath?: string | null; computePolicy: "localOnly" | "privateCloudAllowed" };
 export interface TaskmarketRequesterTrustStatsDto {
-  address: string; totalTasksCreated: number; completedCount: number; selfAwardCount: number;
-  cancelledAfterSubmissionsCount: number; expiredNoActionCount: number; expiredAfterRejectionsCount: number;
-  requesterTimeoutCount: number; sponsoredTaskDefaultCount: number; totalSubmissionAttempts: number;
-  totalUniqueWorkers: number; completionRatePct: number;
-  trustTier: "high" | "moderate" | "new" | "caution" | string; warningReasons: string[];
+  address: string;
+  totalTasksCreated: number;
+  completedCount: number;
+  selfAwardCount: number;
+  cancelledAfterSubmissionsCount: number;
+  expiredNoActionCount: number;
+  expiredAfterRejectionsCount: number;
+  requesterTimeoutCount: number;
+  sponsoredTaskDefaultCount: number;
+  totalSubmissionAttempts: number;
+  totalUniqueWorkers: number;
+  completionRatePct: number;
+  trustTier: "high" | "moderate" | "new" | "caution" | string;
+  warningReasons: string[];
 }
 export interface TaskmarketEntryCheckDto {
-  taskId: string; wallet?: string | null; eligible: boolean; countedJobs: number; requiredJobs: number;
-  rating?: number | null; requiredRating?: number | null; reason?: string | null; raw?: unknown;
+  taskId: string;
+  wallet?: string | null;
+  eligible: boolean;
+  countedJobs: number;
+  requiredJobs: number;
+  rating?: number | null;
+  requiredRating?: number | null;
+  reason?: string | null;
+  raw?: unknown;
 }
 export interface TaskmarketAgentProfileDto {
-  address: string; displayName?: string | null; displayNameCustom: boolean; erc8004Registered: boolean;
-  agentId?: string | null; actorType?: string | null; listed: boolean; description?: string | null;
-  availability?: string | null; capacity?: number | null; roles: string[]; specialties: string[]; skills: string[];
-  completedTasks: number; ratedTasks: number; averageRating?: number | null;
-  totalEarningsMicroUsd: number; statsDegraded?: boolean; rawIdentity?: unknown;
+  address: string;
+  displayName?: string | null;
+  displayNameCustom: boolean;
+  erc8004Registered: boolean;
+  agentId?: string | null;
+  actorType?: string | null;
+  listed: boolean;
+  description?: string | null;
+  availability?: string | null;
+  capacity?: number | null;
+  roles: string[];
+  specialties: string[];
+  skills: string[];
+  completedTasks: number;
+  ratedTasks: number;
+  averageRating?: number | null;
+  totalEarningsMicroUsd: number;
+  statsDegraded?: boolean;
+  rawIdentity?: unknown;
 }
 export interface TaskmarketHookSummaryDto {
-  address: string; chainId?: number | null; name?: string | null; description?: string | null;
-  category?: string | null; verified: boolean; activeTaskCount: number; raw?: unknown;
+  address: string;
+  chainId?: number | null;
+  name?: string | null;
+  description?: string | null;
+  category?: string | null;
+  verified: boolean;
+  activeTaskCount: number;
+  raw?: unknown;
 }
 export interface TaskmarketArtifactPreviewDto {
-  taskId: string; submissionId?: string | null; artifactId: string; fileName: string; mimeType: string;
+  taskId: string;
+  submissionId?: string | null;
+  artifactId: string;
+  fileName: string;
+  mimeType: string;
   renderKind: "markdown" | "diff" | "code" | "json" | "csv" | "image" | "text" | "binary" | string;
-  textPreview?: string | null; imageDataUrl?: string | null; csvHeaders: string[]; csvRows: string[][];
-  sizeBytes: number; truncated: boolean; sha256: string; hashMatched?: boolean | null;
-  safety: TaskmarketSafetyFlag; untrustedDataWarning: string;
+  textPreview?: string | null;
+  imageDataUrl?: string | null;
+  csvHeaders: string[];
+  csvRows: string[][];
+  sizeBytes: number;
+  truncated: boolean;
+  sha256: string;
+  hashMatched?: boolean | null;
+  safety: TaskmarketSafetyFlag;
+  untrustedDataWarning: string;
 }
 export interface TaskmarketWorkspaceDeliverableDto {
-  relativePath: string; fullPath: string; fileName: string; mimeType: string; sizeBytes: number;
-  modifiedAt?: string | null; alreadyStaged: boolean; artifactId?: string | null;
+  relativePath: string;
+  fullPath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  modifiedAt?: string | null;
+  alreadyStaged: boolean;
+  artifactId?: string | null;
 }
 export interface TaskmarketSandboxSolvePlanDto {
-  taskId: string; title: string; mode: string; workspacePath: string; prompt: string; recommendedModel: string;
-  rewardMicroUsd: number; maxCloudSpendMicroUsd: number; checksSummary: string[]; envVars: Array<[string, string]>;
+  taskId: string;
+  title: string;
+  mode: string;
+  workspacePath: string;
+  prompt: string;
+  recommendedModel: string;
+  rewardMicroUsd: number;
+  maxCloudSpendMicroUsd: number;
+  checksSummary: string[];
+  envVars: Array<[string, string]>;
 }
 export interface TaskmarketSandboxHoldoutVerdictDto {
-  taskId: string; submissionId: string; checkId: string; command?: string | null; exitStatus: number; passed: boolean;
-  stdoutExcerpt: string; stderrExcerpt: string; outputSha256: string; executedInSandbox: boolean; recordedAt: string;
+  taskId: string;
+  submissionId: string;
+  checkId: string;
+  command?: string | null;
+  exitStatus: number;
+  passed: boolean;
+  stdoutExcerpt: string;
+  stderrExcerpt: string;
+  outputSha256: string;
+  executedInSandbox: boolean;
+  recordedAt: string;
 }
 export interface TaskmarketBidDto {
-  id?: string; bidId?: string; workerAddress?: string; bidder?: string; amount?: string | number;
-  priceMicroUsd?: number; note?: string | null; status?: string | null; createdAt?: string | null;
+  id?: string;
+  bidId?: string;
+  workerAddress?: string;
+  bidder?: string;
+  amount?: string | number;
+  priceMicroUsd?: number;
+  note?: string | null;
+  status?: string | null;
+  createdAt?: string | null;
 }
 export interface TaskmarketPitchDto {
-  id?: string; pitchId?: string; workerAddress?: string; worker?: string; summary?: string; pitch?: string;
-  proposal?: string; estimatedHours?: number | null; status?: string | null; createdAt?: string | null;
+  id?: string;
+  pitchId?: string;
+  workerAddress?: string;
+  worker?: string;
+  summary?: string;
+  pitch?: string;
+  proposal?: string;
+  estimatedHours?: number | null;
+  status?: string | null;
+  createdAt?: string | null;
 }
 export interface TaskmarketCampaignEntryDto {
-  id?: string; entryId?: string; workerAddress?: string; worker?: string; entryHash?: string | null;
-  payout?: string | null; status?: string | null; createdAt?: string | null;
+  id?: string;
+  entryId?: string;
+  workerAddress?: string;
+  worker?: string;
+  entryHash?: string | null;
+  payout?: string | null;
+  status?: string | null;
+  createdAt?: string | null;
 }
 export interface TaskmarketMyWorkOverviewDto {
-  walletAddress: string | null; chainId: number; myPostedTasks: TaskmarketRichTaskSummaryDto[];
-  myBids: unknown; mySubmissions: unknown; completedWork: unknown; sponsoredRewards: unknown;
+  walletAddress: string | null;
+  chainId: number;
+  myPostedTasks: TaskmarketRichTaskSummaryDto[];
+  myBids: unknown;
+  mySubmissions: unknown;
+  completedWork: unknown;
+  sponsoredRewards: unknown;
 }
 export interface TaskmarketWakeupFilterDto {
-  id?: string; name?: string; status?: string; source?: string; priority?: number; matcher?: Record<string, unknown>;
+  id?: string;
+  name?: string;
+  status?: string;
+  source?: string;
+  priority?: number;
+  matcher?: Record<string, unknown>;
 }
-export interface TaskmarketSponsoredVaultsDto { vaults: unknown; workerRewards: unknown; }
+export interface TaskmarketSponsoredVaultsDto {
+  vaults: unknown;
+  workerRewards: unknown;
+}
 export type TaskmarketActionBlockerSeverity = "blocking" | "advisory";
 export interface TaskmarketActionBlockerDto {
-  code: string; severity: TaskmarketActionBlockerSeverity; title: string; detail: string; nextStepLabel: string; recoveryAction: string;
+  code: string;
+  severity: TaskmarketActionBlockerSeverity;
+  title: string;
+  detail: string;
+  nextStepLabel: string;
+  recoveryAction: string;
 }
 export interface TaskmarketGoalReadinessDto {
-  goal: string; ready: boolean; status: "ready" | "advisory" | "blocked" | string;
-  primaryBlocker?: TaskmarketActionBlockerDto | null; blockers: TaskmarketActionBlockerDto[];
+  goal: string;
+  ready: boolean;
+  status: "ready" | "advisory" | "blocked" | string;
+  primaryBlocker?: TaskmarketActionBlockerDto | null;
+  blockers: TaskmarketActionBlockerDto[];
 }
 export interface TaskmarketActionGraphInputDto {
-  offlineSessionEnforced?: boolean; localModelsInstalled?: number | null; selectedModel?: string | null;
-  recommendedModelId?: string | null; recommendedModelInstalled?: boolean; recommendedModelFitsHardware?: boolean;
-  cloudAiReady?: boolean | null; connectedMcpCount?: number | null; microvmRunning?: boolean | null; doorOpen?: boolean | null;
-  walletBalanceMicroUsd?: number | null; walletBalanceRpcError?: string | null;
-  legalAccepted?: boolean | null; legalEnforcementEnabled?: boolean | null; legalVersionChanged?: boolean;
-  taskId?: string | null; taskChainId?: number | null; taskMode?: string | null; taskExpired?: boolean;
-  submissionWindowOpen?: boolean | null; taskIsPrivate?: boolean; privateUnlocked?: boolean; taskHasEvaluator?: boolean;
-  entryEligible?: boolean | null; entryReasons?: string[];
-  stagedArtifactCount?: number | null; stagedReady?: boolean | null; stagedSecretBlocked?: boolean; stagedChecksFailed?: boolean;
-  requiredEscrowMicroUsd?: number; requiredFeeMicroUsd?: number;
+  offlineSessionEnforced?: boolean;
+  localModelsInstalled?: number | null;
+  selectedModel?: string | null;
+  recommendedModelId?: string | null;
+  recommendedModelInstalled?: boolean;
+  recommendedModelFitsHardware?: boolean;
+  cloudAiReady?: boolean | null;
+  connectedMcpCount?: number | null;
+  microvmRunning?: boolean | null;
+  doorOpen?: boolean | null;
+  walletBalanceMicroUsd?: number | null;
+  walletBalanceRpcError?: string | null;
+  legalAccepted?: boolean | null;
+  legalEnforcementEnabled?: boolean | null;
+  legalVersionChanged?: boolean;
+  taskId?: string | null;
+  taskChainId?: number | null;
+  taskMode?: string | null;
+  taskExpired?: boolean;
+  submissionWindowOpen?: boolean | null;
+  taskIsPrivate?: boolean;
+  privateUnlocked?: boolean;
+  taskHasEvaluator?: boolean;
+  entryEligible?: boolean | null;
+  entryReasons?: string[];
+  stagedArtifactCount?: number | null;
+  stagedReady?: boolean | null;
+  stagedSecretBlocked?: boolean;
+  stagedChecksFailed?: boolean;
+  requiredEscrowMicroUsd?: number;
+  requiredFeeMicroUsd?: number;
 }
 export interface TaskmarketActionGraphReportDto {
-  overallReady: boolean; primaryBlocker?: TaskmarketActionBlockerDto | null;
-  blockers: TaskmarketActionBlockerDto[]; goals: Record<string, TaskmarketGoalReadinessDto>;
+  overallReady: boolean;
+  primaryBlocker?: TaskmarketActionBlockerDto | null;
+  blockers: TaskmarketActionBlockerDto[];
+  goals: Record<string, TaskmarketGoalReadinessDto>;
 }
 export interface TaskmarketSnapshotDto {
   config: TaskmarketNetworkPolicy & {
@@ -1084,7 +1233,12 @@ export const taskmarketModeMatches = (rawMode: string | null | undefined, filter
 };
 export function filterAndSortTaskmarketTasks(
   tasks: readonly TaskmarketRichTaskSummaryDto[],
-  opts: { mode: TaskmarketModeFilter; sort: TaskmarketSortMode; query: string; chainId?: number | null },
+  opts: {
+    mode: TaskmarketModeFilter;
+    sort: TaskmarketSortMode;
+    query: string;
+    chainId?: number | null
+  },
 ): TaskmarketRichTaskSummaryDto[] {
   const q = opts.query.trim().toLowerCase();
   const filtered = tasks.filter((t) => {
@@ -1123,7 +1277,11 @@ export const isSafePreviewImageDataUrl = (url: string | null | undefined): boole
   if (trimmed.toLowerCase().startsWith("data:image/svg")) return false;
   return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed);
 };
-export interface TaskmarketDiffLine { lineNumber: number; kind: "add" | "del" | "hunk" | "meta" | "context"; text: string; }
+export interface TaskmarketDiffLine {
+  lineNumber: number;
+  kind: "add" | "del" | "hunk" | "meta" | "context";
+  text: string;
+}
 export function classifyDiffLines(raw: string): TaskmarketDiffLine[] {
   return raw.split(/\r?\n/).map((line, idx) => {
     const kind: TaskmarketDiffLine["kind"] = line.startsWith("@@") ? "hunk"
@@ -1135,7 +1293,11 @@ export function classifyDiffLines(raw: string): TaskmarketDiffLine[] {
   });
 }
 export function computeTaskmarketMargin(rewardMicroUsd: number, spentCloudMicroUsd: number, maxCloudSpendMicroUsd: number): {
-  spentPct: number; netProfitMicroUsd: number; overBudget: boolean; nearCap: boolean; localZeroCost: boolean;
+  spentPct: number;
+  netProfitMicroUsd: number;
+  overBudget: boolean;
+  nearCap: boolean;
+  localZeroCost: boolean;
 } {
   const safeReward = Number.isFinite(rewardMicroUsd) && rewardMicroUsd > 0 ? rewardMicroUsd : 0;
   const safeSpent = Number.isFinite(spentCloudMicroUsd) && spentCloudMicroUsd > 0 ? spentCloudMicroUsd : 0;
@@ -1159,7 +1321,12 @@ export function normalizeTaskmarketList<T = Record<string, unknown>>(raw: unknow
   }
   return [];
 }
-export interface CleanRoomDiffRow { lineNumber: number; original: string; redacted: string; changed: boolean; }
+export interface CleanRoomDiffRow {
+  lineNumber: number;
+  original: string;
+  redacted: string;
+  changed: boolean;
+}
 export function buildCleanRoomSideBySideDiff(original: string, redacted: string): CleanRoomDiffRow[] {
   const a = original.split(/\r?\n/), b = redacted.split(/\r?\n/), len = Math.max(a.length, b.length);
   return Array.from({ length: len }, (_, i) => {
@@ -1288,7 +1455,11 @@ export function formatTaskmarketRequestBodySummary(
 ): TaskmarketRequestBodyField[] {
   if (!requestBodyJson || !requestBodyJson.trim()) return [];
   let parsed: unknown;
-  try { parsed = JSON.parse(requestBodyJson); } catch { return []; }
+  try {
+    parsed = JSON.parse(requestBodyJson);
+  } catch {
+    return [];
+  }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
   const obj = parsed as Record<string, unknown>;
   const keys = Object.keys(obj);
@@ -1395,7 +1566,11 @@ export function formatTaskmarketModelHint(
 export function computeTaskmarketGrantStatus(
   grant: TaskmarketSnapshotDto["config"]["grant"] | undefined,
   nowMs = Date.now(),
-): { expired: boolean; feeRemainingMicroUsd: number; feeExhausted: boolean } {
+): {
+  expired: boolean;
+  feeRemainingMicroUsd: number;
+  feeExhausted: boolean
+} {
   const expMs = grant?.expiresAt ? Date.parse(grant.expiresAt) : Number.NaN;
   const expired = Boolean(grant?.expiresAt && Number.isFinite(expMs) && expMs <= nowMs);
   const limit = grant?.rollingFeeAllowanceMicroUsd ?? 0;
