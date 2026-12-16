@@ -5,6 +5,7 @@ use crate::state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore,
     PreferencesStore, ReviewSession,
 };
+use cloak_core::FirewallRewriteMode;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::door_gateway::{DoorGatewayConfig, DoorGatewaySnapshot};
 use cloak_desktop_service::{
@@ -15,7 +16,7 @@ use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, RegentsSubRoute, SettingsSubRoute, ShellCommand,
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
-use cloak_ui_kit::{LucideIcon, lucide_icon, regents_crown_mark};
+use cloak_ui_kit::{BreakUiMode, LucideIcon, lucide_icon, regents_crown_mark};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -32,6 +33,22 @@ use std::time::{Duration, Instant};
 use wallet_clear_sign_core::ReviewSemantics;
 
 const MAX_ACTIVATIONS_PER_WAKE: usize = 64;
+
+fn is_headless_cli_probe() -> bool {
+    const PROBE_FLAGS: &[&str] = &[
+        "--smoke-window-json",
+        "--perf-bench-json",
+        "--wait-for-activation-json",
+        "--bundle-probe-json",
+        "--fixture-pilot",
+    ];
+    std::env::args_os().skip(1).any(|arg| {
+        let s = arg.to_string_lossy();
+        PROBE_FLAGS
+            .iter()
+            .any(|flag| s == *flag || s.starts_with(&format!("{flag}=")))
+    })
+}
 
 #[derive(Default)]
 struct StartupNativeHotkeysGlobal {
@@ -194,6 +211,7 @@ pub struct WorkspaceWindow {
     entered_chat_on_first_click: bool,
     traffic_inspector_open: bool,
     agents_popover_open: bool,
+    pub(crate) chat_break_ui_mode: BreakUiMode,
     door_action_gen: u64,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
@@ -363,12 +381,12 @@ impl WorkspaceWindow {
         }
         if !cfg!(test)
             && !service.is_fixture_mode()
-            && first_frame_probe.is_none()
+            && !is_headless_cli_probe()
             && !service.has_external_readonly_host()
             && std::env::var_os("CLOAK_DISABLE_DOOR_AUTOSTART").is_none()
         {
             let db_path = service.db_path();
-            let (boot_port, spend_enabled, daily_cap, rewrite_mode) =
+            let (boot_port, spend_enabled, daily_cap, monthly_cap, per_call_cap, rewrite_mode) =
                 Self::settings_door_bootstrap_prefs(&window_id, &db_path, cx);
             let svc_boot = service.clone();
             cx.spawn(async move |weak, cx| {
@@ -379,6 +397,8 @@ impl WorkspaceWindow {
                             boot_port,
                             spend_enabled,
                             daily_cap,
+                            monthly_cap,
+                            per_call_cap,
                             rewrite_mode,
                         )
                     })
@@ -485,6 +505,7 @@ impl WorkspaceWindow {
             entered_chat_on_first_click: false,
             traffic_inspector_open: false,
             agents_popover_open: false,
+            chat_break_ui_mode: BreakUiMode::Normal,
             door_action_gen: 0,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
@@ -1080,6 +1101,10 @@ impl WorkspaceWindow {
         }
     }
 
+    pub(crate) fn is_any_break_ui_active(&self, cx: &mut App) -> bool {
+        self.chat_break_ui_mode != BreakUiMode::Normal || self.is_settings_break_ui_active(cx)
+    }
+
     pub(crate) fn bump_door_action_gen(&mut self) -> u64 {
         self.door_action_gen = self.door_action_gen.saturating_add(1);
         self.door_action_gen
@@ -1109,13 +1134,16 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub(crate) fn apply_door_config_from_ui(
+    pub(crate) fn apply_door_config_with_pref_sync(
         &mut self,
         cfg: DoorGatewayConfig,
+        sync_cover: Option<bool>,
+        sync_rewrite: Option<FirewallRewriteMode>,
+        sync_spend_guard: Option<bool>,
         success_notice: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.is_settings_break_ui_active(cx) {
+        if self.is_any_break_ui_active(cx) {
             self.sync_settings_door_banner(
                 "BreakUI preview active — real CloakDoor state unchanged.".into(),
                 cx,
@@ -1130,22 +1158,44 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.door_gateway_apply_config(cfg) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if this.door_action_gen == my_gen
+                    && snap.last_error.is_none()
+                    && snap.policy_error.is_none()
+                    && (sync_cover.is_some()
+                        || sync_rewrite.is_some()
+                        || sync_spend_guard.is_some())
+                {
+                    this.persist_settings_door_toggles(
+                        sync_cover,
+                        sync_rewrite,
+                        sync_spend_guard,
+                        cx,
+                    );
+                }
                 this.finish_door_action_from_ui(my_gen, snap, success_notice, cx);
             });
         })
         .detach();
     }
 
+    pub(crate) fn apply_door_config_from_ui(
+        &mut self,
+        cfg: DoorGatewayConfig,
+        success_notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_door_config_with_pref_sync(cfg, None, None, None, success_notice, cx);
+    }
+
     pub(crate) fn toggle_paranoid_mode_from_ui(&mut self, enable: bool, cx: &mut Context<Self>) {
-        if self.is_settings_break_ui_active(cx) {
+        if self.is_any_break_ui_active(cx) {
             self.sync_settings_door_banner(
                 "BreakUI preview active — Paranoid Mode unchanged.".into(),
                 cx,
             );
             return;
         }
-        self.door_action_gen = self.door_action_gen.saturating_add(1);
-        let my_gen = self.door_action_gen;
+        let my_gen = self.bump_door_action_gen();
         let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let snap = cx
@@ -1161,7 +1211,9 @@ impl WorkspaceWindow {
                     snap.offline_session_enforced,
                     cx,
                 );
-                if let Some(note) = snap.paranoid.last_notice {
+                if let Some(err) = snap.last_error.or(snap.policy_error) {
+                    this.sync_settings_door_banner(err, cx);
+                } else if let Some(note) = snap.paranoid.last_notice {
                     this.sync_settings_door_banner(note, cx);
                 }
                 this.refresh_all_stores(cx);
@@ -1176,7 +1228,7 @@ impl WorkspaceWindow {
         prof: SecurityProfile,
         cx: &mut Context<Self>,
     ) {
-        if self.is_settings_break_ui_active(cx) {
+        if self.is_any_break_ui_active(cx) {
             self.sync_settings_door_banner(
                 "BreakUI preview active — Security Profile unchanged.".into(),
                 cx,
@@ -1200,7 +1252,12 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_sidebar(&self, narrow_collapse: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(
+        &self,
+        door: &DoorGatewaySnapshot,
+        narrow_collapse: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         const TOP_SPHERES: &[CloakSphere] = &[
             CloakSphere::Chat,
             CloakSphere::Local,
@@ -1216,7 +1273,6 @@ impl WorkspaceWindow {
         let compact = self.settings_pane_density_compact(cx);
         let rail_w = if compact { px(64.) } else { px(72.) };
 
-        let door = self.service.door_gateway_snapshot();
         let (profile_label, profile_dot_hex) = if door.paranoid.enabled {
             (
                 "Paranoid",
@@ -1570,6 +1626,8 @@ impl WorkspaceWindow {
         };
         let port_text = if door.running {
             format!("localhost:{door_port}")
+        } else if door.suspended {
+            format!("localhost:{door_port} · locked")
         } else if door.last_error.is_some() {
             format!("localhost:{door_port} · err")
         } else if door.paused {
@@ -1668,7 +1726,7 @@ impl WorkspaceWindow {
     ) -> Option<AnyElement> {
         if self.traffic_inspector_open {
             let door_port = door.bound_port.unwrap_or(door.configured_port);
-            let in_break_ui = self.is_settings_break_ui_active(cx);
+            let in_break_ui = self.is_any_break_ui_active(cx);
             let profile_name = if door.paranoid.enabled && sess.offline_session_enforced {
                 "Paranoid Mode armed · Strict Offline Session (zero network egress)"
             } else if door.paranoid.enabled {
@@ -1688,10 +1746,12 @@ impl WorkspaceWindow {
                 format!("listening · {} req", door.requests_handled)
             } else if door.offline_session_enforced {
                 "stopped (offline)".to_owned()
+            } else if door.suspended {
+                "suspended (locked)".to_owned()
             } else if door.paused {
                 "paused".to_owned()
             } else if door.last_error.is_some() {
-                "bind error".to_owned()
+                "error".to_owned()
             } else {
                 "stopped".to_owned()
             };
@@ -1710,15 +1770,13 @@ impl WorkspaceWindow {
             } else {
                 "Start Door"
             };
-            let posture_footer = h_flex()
+            let posture_footer = v_flex()
                 .w_full()
-                .gap_2()
+                .gap_1p5()
                 .pt_1p5()
                 .border_t_1()
                 .border_color(cx.theme().border)
-                .items_center()
-                .justify_between()
-                .flex_wrap()
+                .items_start()
                 .child(
                     h_flex().gap_1().flex_wrap().children(
                         [
@@ -1819,6 +1877,14 @@ impl WorkspaceWindow {
                                                 .child(err),
                                         )
                                     })
+                                    .when_some(door.suspend_reason.clone(), |el, reason| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().warning)
+                                                .child(reason),
+                                        )
+                                    })
                                     .when_some(
                                         door.paranoid
                                             .enabled
@@ -1846,7 +1912,11 @@ impl WorkspaceWindow {
                                     .child(
                                         Button::new("traffic-door-toggle")
                                             .xsmall()
-                                            .disabled(in_break_ui || sess.offline_session_enforced)
+                                            .disabled(
+                                                in_break_ui
+                                                    || sess.offline_session_enforced
+                                                    || door.suspended,
+                                            )
                                             .label(door_btn_label)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let snap = this.service.door_gateway_snapshot();
@@ -2006,12 +2076,12 @@ impl WorkspaceWindow {
 
     fn render_top_status_strip(
         &self,
+        door: &DoorGatewaySnapshot,
         window: &Window,
         narrow_collapse: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        let door = self.service.door_gateway_snapshot();
         let wheel_open = self.is_command_wheel_open(cx);
         let quick_bar_open = self.is_quick_bar_open(cx);
         let compact_bar = window.viewport_size().width < px(640.);
@@ -2138,7 +2208,7 @@ impl WorkspaceWindow {
                     .child(quick_bar_btn)
                     .child(wheel_btn)
                     .child(agents_btn)
-                    .child(self.render_network_traffic_sigil(&sess, &door, compact_bar, cx))
+                    .child(self.render_network_traffic_sigil(&sess, door, compact_bar, cx))
                     .when(sess.locked, |el| {
                         el.child(
                             Button::new("topbar-unlock")
@@ -2286,14 +2356,19 @@ impl Render for WorkspaceWindow {
                 h_flex()
                     .size_full()
                     .when(show_rail, |row| {
-                        row.child(self.render_sidebar(narrow_collapse, cx))
+                        row.child(self.render_sidebar(&door_snap, narrow_collapse, cx))
                     })
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.render_top_status_strip(window, narrow_collapse, cx))
+                            .child(self.render_top_status_strip(
+                                &door_snap,
+                                window,
+                                narrow_collapse,
+                                cx,
+                            ))
                             .when_some(popover, |col, p| col.child(p))
                             .when_some(breadcrumb, |col, b| col.child(b))
                             .child(div().flex_1().overflow_hidden().map(|el| {

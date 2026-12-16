@@ -1884,28 +1884,49 @@ impl SettingsGlobal {
                             _ => None,
                         };
                         if let Some(save) = save_fn {
-                            if field == SettingsInputField::DoorPort {
+                            if matches!(
+                                field,
+                                SettingsInputField::DoorPort | SettingsInputField::DailySpendUsd
+                            ) {
                                 let in_break = Self::ensure(&wid, &db, cx).0.break_ui_mode
-                                    != BreakUiMode::Normal;
+                                    != BreakUiMode::Normal
+                                    || weak
+                                        .read_with(cx, |v, _| {
+                                            v.chat_break_ui_mode != BreakUiMode::Normal
+                                        })
+                                        .unwrap_or(false);
                                 if in_break {
                                     Self::mutate_ui(&wid, &db, cx, |ui| {
                                         ui.d.status_banner = Some(
-                                            "BreakUI preview active — real CloakDoor port unchanged."
+                                            "BreakUI preview active — real CloakDoor settings unchanged."
                                                 .into(),
                                         );
                                     });
                                     let _ = weak.update(cx, |_, cx| cx.notify());
                                     return;
                                 }
-                                let (applied, saved) =
-                                    Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
-                                        let ok = save(ui, prefs);
-                                        (ok.then_some(prefs.door_port), ok)
-                                    });
-                                if saved && let Some(port) = applied {
-                                    let _ = weak.update(cx, |this, cx| {
-                                        this.apply_door_port_from_settings(port, cx);
-                                    });
+                                if field == SettingsInputField::DoorPort {
+                                    let (applied, saved) =
+                                        Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
+                                            let ok = save(ui, prefs);
+                                            (ok.then_some(prefs.door_port), ok)
+                                        });
+                                    if saved && let Some(port) = applied {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.apply_door_port_from_settings(port, cx);
+                                        });
+                                    }
+                                } else {
+                                    let (applied, saved) =
+                                        Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
+                                            let ok = save(ui, prefs);
+                                            (ok.then_some(prefs.daily_cap_micro_usd), ok)
+                                        });
+                                    if saved && let Some(cap) = applied {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.apply_daily_spend_from_settings(cap, cx);
+                                        });
+                                    }
                                 }
                                 let _ = weak.update(cx, |_, cx| cx.notify());
                             } else {

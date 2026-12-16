@@ -610,6 +610,9 @@ pub struct DoorGatewaySnapshot {
     pub enabled: bool,
     pub running: bool,
     pub paused: bool,
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_reason: Option<String>,
     pub bound_port: Option<u16>,
     pub configured_port: u16,
     pub active_policy: DoorGatewayPolicy,

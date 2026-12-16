@@ -536,7 +536,8 @@ impl WorkspaceWindow {
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
         let (prefs, inputs, break_mode) = (prefs.clone(), st.inputs.clone(), st.break_ui_mode);
-        let in_break_ui = break_mode != BreakUiMode::Normal;
+        let in_break_ui =
+            break_mode != BreakUiMode::Normal || self.chat_break_ui_mode != BreakUiMode::Normal;
         let door = self.service.door_gateway_snapshot();
         let active_port = door.bound_port.unwrap_or(door.configured_port);
         let door_label = door_gateway_short_status(&door);
@@ -600,13 +601,15 @@ impl WorkspaceWindow {
                     BtnStyle::Danger,
                     false,
                     |this, window, cx| {
-                        if this.is_settings_break_ui_active(cx) {
+                        if this.is_any_break_ui_active(cx) {
                             this.sync_settings_door_banner(
                                 "BreakUI preview active — defaults reset skipped.".into(),
                                 cx,
                             );
                             return;
                         }
+                        let default_save_history =
+                            super::schema::PersistedSettings::default().save_chat_history;
                         let (_, saved) = this
                             .update_settings_both_checked(cx, |ui, p| ((), ui.restore_defaults(p)));
                         if saved {
@@ -623,6 +626,9 @@ impl WorkspaceWindow {
                                     .spawn(async move {
                                         if svc_reset.door_gateway_snapshot().paranoid.enabled {
                                             let _ = svc_reset.door_gateway_set_paranoid_mode(false);
+                                            let _ = svc_reset.workspace_set_default_save_history(
+                                                default_save_history,
+                                            );
                                         }
                                         svc_reset.door_gateway_apply_config(DoorGatewayConfig {
                                             port: Some(cloak_core::DEFAULT_DOOR_PORT),
@@ -754,15 +760,17 @@ impl WorkspaceWindow {
                     .accessibility_label("Tor cover traffic")
                     .on_click(cx.listener(|this, val: &bool, _, cx| {
                         let next = *val;
-                        if this.is_settings_break_ui_active(cx) {
+                        if this.is_any_break_ui_active(cx) {
                             return;
                         }
-                        this.update_settings_prefs(cx, |p| p.cover_traffic = next);
-                        this.apply_door_config_from_ui(
+                        this.apply_door_config_with_pref_sync(
                             DoorGatewayConfig {
                                 cover_traffic: Some(next),
                                 ..DoorGatewayConfig::default()
                             },
+                            Some(next),
+                            None,
+                            None,
                             None,
                             cx,
                         );
@@ -772,10 +780,14 @@ impl WorkspaceWindow {
             text_note_row("settings-cover-traffic-honesty", cover_stats, false, cx),
         ];
 
+        let eff = if policy.offline {
+            SecurityProfile::LocalOnly
+        } else {
+            sess.security_profile
+        };
         let rw = &door.rewrite;
-        let rw_toggle_disabled = in_break_ui
-            || rw.locked_by_paranoid
-            || sess.security_profile.enforces_prompt_rewriting();
+        let rw_toggle_disabled =
+            in_break_ui || rw.locked_by_paranoid || eff.enforces_prompt_rewriting();
         let rw_mode_btns = h_flex().gap_1().flex_wrap().children(
             [
                 (
@@ -794,22 +806,23 @@ impl WorkspaceWindow {
             .map(|(mode, id, label)| {
                 let dis = in_break_ui
                     || (rw.locked_by_paranoid && mode != FirewallRewriteMode::Review)
-                    || (sess.security_profile.enforces_prompt_rewriting()
-                        && mode == FirewallRewriteMode::Off);
+                    || (eff.enforces_prompt_rewriting() && mode == FirewallRewriteMode::Off);
                 let btn = Button::new(id)
                     .xsmall()
                     .disabled(dis)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.is_settings_break_ui_active(cx) {
+                        if this.is_any_break_ui_active(cx) {
                             return;
                         }
-                        this.update_settings_prefs(cx, |p| p.rewrite_mode = mode);
-                        this.apply_door_config_from_ui(
+                        this.apply_door_config_with_pref_sync(
                             DoorGatewayConfig {
                                 rewrite_mode: Some(mode),
                                 ..DoorGatewayConfig::default()
                             },
+                            None,
+                            Some(mode),
+                            None,
                             None,
                             cx,
                         );
@@ -823,7 +836,7 @@ impl WorkspaceWindow {
         );
         let rw_sub = if rw.locked_by_paranoid {
             "Locked to Review before sending while Paranoid Mode is on."
-        } else if sess.security_profile.enforces_prompt_rewriting() {
+        } else if eff.enforces_prompt_rewriting() {
             "Required under Anonymous cloud (Tor); choose Review or Automatic."
         } else {
             "Rewords outbound cloud prompts locally with a grammar-constrained model."
@@ -838,7 +851,7 @@ impl WorkspaceWindow {
                     .disabled(rw_toggle_disabled)
                     .accessibility_label("Enable prompt rewriter")
                     .on_click(cx.listener(|this, val: &bool, _, cx| {
-                        if this.is_settings_break_ui_active(cx) {
+                        if this.is_any_break_ui_active(cx) {
                             return;
                         }
                         let mode = if *val {
@@ -846,12 +859,14 @@ impl WorkspaceWindow {
                         } else {
                             FirewallRewriteMode::Off
                         };
-                        this.update_settings_prefs(cx, |p| p.rewrite_mode = mode);
-                        this.apply_door_config_from_ui(
+                        this.apply_door_config_with_pref_sync(
                             DoorGatewayConfig {
                                 rewrite_mode: Some(mode),
                                 ..DoorGatewayConfig::default()
                             },
+                            None,
+                            Some(mode),
+                            None,
                             None,
                             cx,
                         );
@@ -906,8 +921,11 @@ impl WorkspaceWindow {
                         } else {
                             BtnStyle::Primary
                         },
-                        in_break_ui || policy.offline,
+                        in_break_ui || policy.offline || door.suspended,
                         |this, _, cx| {
+                            if this.is_any_break_ui_active(cx) {
+                                return;
+                            }
                             let snap = this.service.door_gateway_snapshot();
                             let cfg = if snap.running {
                                 DoorGatewayConfig {
@@ -930,8 +948,11 @@ impl WorkspaceWindow {
                         "settings-adv-door-restart",
                         "Restart",
                         BtnStyle::Ghost,
-                        in_break_ui || policy.offline,
+                        in_break_ui || policy.offline || door.suspended,
                         |this, _, cx| {
+                            if this.is_any_break_ui_active(cx) {
+                                return;
+                            }
                             let port = this.settings_door_port(cx);
                             this.apply_door_config_from_ui(
                                 DoorGatewayConfig {
@@ -980,7 +1001,7 @@ impl WorkspaceWindow {
                         BtnStyle::Default,
                         in_break_ui,
                         |this, _, cx| {
-                            if this.is_settings_break_ui_active(cx) {
+                            if this.is_any_break_ui_active(cx) {
                                 this.sync_settings_door_banner(
                                     "BreakUI preview active — real CloakDoor port unchanged."
                                         .into(),
@@ -1010,12 +1031,19 @@ impl WorkspaceWindow {
                     .p_2()
                     .child(banner(
                         NoticeTone::ErrorRed,
-                        "CloakDoor Listener Error",
+                        "CloakDoor Error",
                         err.clone(),
                         cx,
                     ))
                     .into_any_element(),
             );
+        } else if let Some(reason) = door.suspend_reason.as_ref() {
+            door_spend_rows.push(text_note_row(
+                "settings-door-suspended-note",
+                reason.clone(),
+                true,
+                cx,
+            ));
         }
         door_spend_rows.extend([
             row(
@@ -1032,13 +1060,18 @@ impl WorkspaceWindow {
                     .disabled(in_break_ui)
                     .accessibility_label("Enable Spend Guard")
                     .on_click(cx.listener(|this, val: &bool, _, cx| {
+                        if this.is_any_break_ui_active(cx) {
+                            return;
+                        }
                         let next = *val;
-                        this.update_settings_prefs(cx, |p| p.spend_guard_enabled = next);
-                        this.apply_door_config_from_ui(
+                        this.apply_door_config_with_pref_sync(
                             DoorGatewayConfig {
                                 spend_guard_enabled: Some(next),
                                 ..DoorGatewayConfig::default()
                             },
+                            None,
+                            None,
+                            Some(next),
                             None,
                             cx,
                         );
@@ -1067,19 +1100,20 @@ impl WorkspaceWindow {
                         BtnStyle::Default,
                         in_break_ui,
                         |this, _, cx| {
+                            if this.is_any_break_ui_active(cx) {
+                                this.sync_settings_door_banner(
+                                    "BreakUI preview active — real Spend Guard cap unchanged."
+                                        .into(),
+                                    cx,
+                                );
+                                return;
+                            }
                             let (cap, saved) = this.update_settings_both_checked(cx, |ui, p| {
                                 let ok = ui.save_daily_spend_cap(p);
                                 (ok.then_some(p.daily_cap_micro_usd), ok)
                             });
                             if saved && let Some(daily) = cap {
-                                this.apply_door_config_from_ui(
-                                    DoorGatewayConfig {
-                                        daily_cap_micro_usd: Some(daily),
-                                        ..DoorGatewayConfig::default()
-                                    },
-                                    None,
-                                    cx,
-                                );
+                                this.apply_daily_spend_from_settings(daily, cx);
                             }
                         },
                         cx,

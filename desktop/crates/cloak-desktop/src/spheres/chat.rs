@@ -953,7 +953,7 @@ fn render_top_workspace_bar(
                 // Dev-only `/break-ui` toggle (never ships in production release builds)
                 .when(
                     cfg!(any(debug_assertions, feature = "fixture-pilot")),
-                    |el| el.child(render_break_ui_bar(break_mode, narrow_320, ui, cx)),
+                    |el| el.child(render_break_ui_bar(break_mode, narrow_320, ui, parent, cx)),
                 ),
         )
 }
@@ -1046,6 +1046,7 @@ fn render_break_ui_bar(
     active: BreakUiMode,
     narrow_320: bool,
     ui: &Entity<ChatUiState>,
+    parent: &Entity<WorkspaceWindow>,
     cx: &App,
 ) -> Stateful<Div> {
     h_flex()
@@ -1060,6 +1061,7 @@ fn render_break_ui_bar(
         .border_color(cx.theme().border)
         .children(BreakUiMode::ALL.iter().copied().map(|mode| {
             let ui_c = ui.clone();
+            let par_c = parent.clone();
             let lbl = if mode == BreakUiMode::Huge {
                 "10k rows"
             } else {
@@ -1071,6 +1073,10 @@ fn render_break_ui_bar(
                 .on_click(move |_, _, cx| {
                     ui_c.update(cx, |u, cx| {
                         u.break_ui_mode = mode;
+                        cx.notify();
+                    });
+                    par_c.update(cx, |v, cx| {
+                        v.chat_break_ui_mode = mode;
                         cx.notify();
                     });
                 });
@@ -1171,6 +1177,13 @@ fn render_center_column(
         .when_some(paranoid_banner, |el, p| {
             let (tone, body) = match p.status.missing_prerequisite {
                 Some(ref prereq) => (NoticeTone::SecurityOrange, prereq.clone()),
+                None if view_ctx.sess.offline_session_enforced => (
+                    NoticeTone::InfoBlue,
+                    format!(
+                        "{} · {} Ephemeral history locked on.",
+                        p.status.live_readiness, p.status.reason
+                    ),
+                ),
                 None => (
                     NoticeTone::InfoBlue,
                     format!(

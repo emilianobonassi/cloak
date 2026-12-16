@@ -309,10 +309,12 @@ pub(super) fn door_gateway_short_status(door: &DoorGatewaySnapshot) -> &'static 
         "Listening"
     } else if door.offline_session_enforced {
         "Stopped · Offline"
+    } else if door.suspended {
+        "Suspended · Locked"
     } else if door.paused {
         "Paused"
     } else if door.last_error.is_some() {
-        "Bind error"
+        "Error"
     } else {
         "Stopped"
     }
@@ -421,14 +423,36 @@ impl WorkspaceWindow {
         window_id: &str,
         db_path: &std::path::Path,
         cx: &mut App,
-    ) -> (u16, bool, u64, FirewallRewriteMode) {
+    ) -> (u16, bool, u64, u64, u64, FirewallRewriteMode) {
         let prefs = SettingsGlobal::ensure(window_id, db_path, cx).1;
         (
             prefs.door_port,
             prefs.spend_guard_enabled,
             prefs.daily_cap_micro_usd,
+            prefs.monthly_cap_micro_usd,
+            prefs.per_call_cap_micro_usd,
             prefs.rewrite_mode,
         )
+    }
+
+    pub(crate) fn persist_settings_door_toggles(
+        &self,
+        cover_traffic: Option<bool>,
+        rewrite_mode: Option<FirewallRewriteMode>,
+        spend_guard_enabled: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings_prefs(cx, |p| {
+            if let Some(v) = cover_traffic {
+                p.cover_traffic = v;
+            }
+            if let Some(v) = rewrite_mode {
+                p.rewrite_mode = v;
+            }
+            if let Some(v) = spend_guard_enabled {
+                p.spend_guard_enabled = v;
+            }
+        });
     }
 
     pub(crate) fn notify_settings_posture_change(
@@ -444,7 +468,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn apply_door_port_from_settings(&mut self, port: u16, cx: &mut Context<Self>) {
-        if self.is_settings_break_ui_active(cx) {
+        if self.is_any_break_ui_active(cx) {
             self.sync_settings_door_banner(
                 "BreakUI preview active — real CloakDoor port unchanged.".into(),
                 cx,
@@ -457,6 +481,24 @@ impl WorkspaceWindow {
                 ..DoorGatewayConfig::default()
             },
             Some(format!("CloakDoor port updated to localhost:{port}.")),
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_daily_spend_from_settings(&mut self, daily: u64, cx: &mut Context<Self>) {
+        if self.is_any_break_ui_active(cx) {
+            self.sync_settings_door_banner(
+                "BreakUI preview active — real Spend Guard cap unchanged.".into(),
+                cx,
+            );
+            return;
+        }
+        self.apply_door_config_from_ui(
+            DoorGatewayConfig {
+                daily_cap_micro_usd: Some(daily),
+                ..DoorGatewayConfig::default()
+            },
+            None,
             cx,
         );
     }
@@ -520,7 +562,8 @@ impl WorkspaceWindow {
             prefs.auto_check_updates,
         );
         let door = self.service.door_gateway_snapshot();
-        let in_break_ui = break_mode != BreakUiMode::Normal;
+        let in_break_ui =
+            break_mode != BreakUiMode::Normal || self.chat_break_ui_mode != BreakUiMode::Normal;
         let profile_locked = door.paranoid.enabled || sess.offline_session_enforced || in_break_ui;
         let profile_btns = h_flex().gap_1().flex_wrap().children(
             [
@@ -910,6 +953,9 @@ impl WorkspaceWindow {
                     BtnStyle::Default,
                     in_break_ui,
                     |this, _, cx| {
+                        if this.is_any_break_ui_active(cx) {
+                            return;
+                        }
                         let cur = this.session.read(cx).clone();
                         let next = !cur.offline_session_enforced;
                         let _ = this
@@ -942,7 +988,7 @@ impl WorkspaceWindow {
                         "settings-toggle-pause",
                         door_toggle_label,
                         BtnStyle::Default,
-                        in_break_ui || sess.offline_session_enforced,
+                        in_break_ui || sess.offline_session_enforced || door.suspended,
                         |this, _, cx| {
                             let snap = this.service.door_gateway_snapshot();
                             let cfg = if snap.running {
@@ -966,7 +1012,7 @@ impl WorkspaceWindow {
                         "settings-door-restart",
                         "Restart",
                         BtnStyle::Ghost,
-                        in_break_ui || sess.offline_session_enforced,
+                        in_break_ui || sess.offline_session_enforced || door.suspended,
                         |this, _, cx| {
                             let port = this.settings_door_port(cx);
                             this.apply_door_config_from_ui(
@@ -989,6 +1035,9 @@ impl WorkspaceWindow {
                         BtnStyle::Danger,
                         in_break_ui,
                         |this, _, cx| {
+                            if this.is_any_break_ui_active(cx) {
+                                return;
+                            }
                             let _ = this
                                 .service
                                 .handle_lifecycle_event(LifecycleEvent::SystemSleep);
@@ -1047,6 +1096,13 @@ impl WorkspaceWindow {
                 "settings-general-door-error",
                 format!("CloakDoor error: {err}"),
                 false,
+                cx,
+            ));
+        } else if let Some(reason) = door.suspend_reason.as_ref() {
+            profile_rows.push(text_note_row(
+                "settings-general-door-suspended",
+                reason.clone(),
+                true,
                 cx,
             ));
         }

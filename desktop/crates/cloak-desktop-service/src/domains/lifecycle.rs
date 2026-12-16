@@ -502,25 +502,25 @@ impl DesktopService {
                 let reason = match event {
                     LifecycleEvent::SystemSleep | LifecycleEvent::ScreenSleep => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
-                            "CloakDoor stopped on system sleep. Unlock or resume to restart.",
+                            "CloakDoor stopped on system sleep. Unlock to restart.",
                         ));
                         "Locked when system went to sleep".to_owned()
                     }
                     LifecycleEvent::SessionLock => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
-                            "CloakDoor stopped on OS session lock. Unlock or resume to restart.",
+                            "CloakDoor stopped on OS session lock. Unlock to restart.",
                         ));
                         "Locked on OS session lock".to_owned()
                     }
                     LifecycleEvent::UserSwitch => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
-                            "CloakDoor stopped on OS user switch. Unlock or resume to restart.",
+                            "CloakDoor stopped on OS user switch. Unlock to restart.",
                         ));
                         "Locked on OS user switch".to_owned()
                     }
                     LifecycleEvent::EmergencyLockdown => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
-                            "CloakDoor stopped by Emergency Lockdown. Unlock or resume to restart.",
+                            "CloakDoor stopped by Emergency Lockdown. Unlock to restart.",
                         ));
                         "Locked by Emergency Lockdown".to_owned()
                     }
@@ -568,6 +568,9 @@ impl DesktopService {
                 let cur_off = g.meta.offline_session_enforced;
                 g.workspace_agent
                     .enforce_lifecycle_boundary(true, cur_prof, cur_off);
+                if g.door_gateway.is_paranoid_enabled() {
+                    g.workspace_agent.paranoid_mode = true;
+                }
                 let lock_msg = format!("Hard lock teardown at gen {live_gen} epoch {live_epoch}.");
                 let _ = g
                     .ledger
