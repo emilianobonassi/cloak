@@ -244,6 +244,7 @@ export const cloakIpc = {
   agentHomeAction: actionRpc("agent_home_action"),
   projectAgentAction: actionRpc<unknown>("project_agent_action"),
   orbioAction: actionRpc("orbio_action"),
+  moneriumAction: actionRpc("monerium_action"),
   opengradientAction: actionRpc("opengradient_action"),
   pearlAction: actionRpc("pearl_action"),
   visaAction: actionRpc("visa_action"),

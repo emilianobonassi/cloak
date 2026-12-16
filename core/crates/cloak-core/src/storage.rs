@@ -344,6 +344,8 @@ pub const FINANCIAL_STATE_REL_PATHS: &[&str] = &[
     "visa/work.seal",
     "visa/proposals.json",
     "visa/runtime",
+    "monerium/journal.json",
+    "monerium/accounting.json",
     "credentials.enc",
     "spend-ledger.json",
     "bridge-journal.json",

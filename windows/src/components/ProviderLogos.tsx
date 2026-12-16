@@ -3,7 +3,7 @@ import type { CloudProviderTab } from "../lib/navigation";
 type Provider = Exclude<CloudProviderTab, "wallets">;
 export type IntegrationLogoId =
   | Provider | "pearl" | "darkbloom" | "antseed" | "taskmarket" | "visa" | "poidh" | "arkhai"
-  | "yukon" | "bio" | "molecule" | "imd" | "privacyPools" | "railgun" | "zcash" | "techtree";
+  | "yukon" | "bio" | "molecule" | "imd" | "monerium" | "privacyPools" | "railgun" | "zcash" | "techtree";
 
 type LogoAssetSpec =
   | { file: string; mono?: true; tile?: "round" | "light" }
@@ -35,6 +35,7 @@ const ASSETS: Partial<Record<IntegrationLogoId, LogoAssetSpec>> = {
   bio: { file: "bio.png", tile: "round" },
   molecule: { file: "molecule.svg", mono: true },
   imd: { file: "imd.svg", tile: "light" },
+  monerium: { file: "monerium.svg", tile: "round" },
   privacyPools: { file: "privacy-pools.svg", mono: true },
   railgun: { file: "railgun.png" },
   zcash: { file: "zcash.svg" },

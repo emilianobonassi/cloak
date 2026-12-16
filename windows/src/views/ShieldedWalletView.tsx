@@ -38,6 +38,7 @@ const ShieldedVaultAuditPanel = lazy(() => import("../components/ShieldedVaultAu
 const ShieldedHardwareCustodyCard = lazy(() => import("../components/ShieldedHardwareCustodyCard").then((m) => ({ default: m.ShieldedHardwareCustodyCard })));
 const WalletSignerToolsPanel = lazy(() => import("../components/WalletSignerToolsPanel").then((m) => ({ default: m.WalletSignerToolsPanel })));
 const ZcashWalletView = lazy(() => import("./ZcashWalletView").then((m) => ({ default: m.ZcashWalletView })));
+const MoneriumView = lazy(() => import("./MoneriumView").then((m) => ({ default: m.MoneriumView })));
 
 type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "signerDeFi" | "vaultsAudit" | "pool" | "activity";
 type ActiveModal = null | "import" | "forget" | "export" | "terms";
@@ -50,7 +51,11 @@ const SUB_TABS: Array<{ id: SubTab; label: string; icon: typeof ShieldCheck }> =
 const PPV2_CHAINS = new Set<number>([1, 8453, 11155111]);
 const ACTIVITY_FILTERS = [{ value: "all" as const, label: "All" }, { value: "deposit" as const, label: "Shielded" }, { value: "send" as const, label: "Private sends" }, { value: "withdraw" as const, label: "Unshielded" }];
 const ENTRY_STATUS: Record<string, string> = { poi_standby: "Pending check", confirmed: "Confirmed", pending: "Pending", failed: "Failed" };
-const RAIL_OPTIONS = [{ value: "evm" as const, label: "EVM Shielded" }, { value: "zcash" as const, label: "Zcash (ZEC)" }];
+const RAIL_OPTIONS = [
+  { value: "evm" as const, label: "EVM Shielded" },
+  { value: "zcash" as const, label: "Zcash (ZEC)" },
+  { value: "monerium" as const, label: "Monerium (SEPA)" },
+];
 
 function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onForget, onError, onAnnounce }: {
   modal: "import" | "forget" | "export"; vaultName: string; dev: string; entries: ShieldedActivityEntryDto[];
@@ -101,7 +106,7 @@ type WalletProps = {
   onAnnounce: (msg: string) => void;
 };
 
-type FundsRail = "evm" | "zcash";
+type FundsRail = "evm" | "zcash" | "monerium";
 
 export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateUpdated, ...wallet }: WalletProps & {
   rail: FundsRail | null;
@@ -140,6 +145,17 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
               <span className="text-[14px] font-semibold">Zcash (ZEC)</span>
               <span className="text-[12px] text-sec">Shielded ZEC on the Zcash testnet</span>
             </button>
+            <button
+              type="button"
+              onClick={() => onSelectRail("monerium")}
+              className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover"
+            >
+              <IntegrationLogo id="monerium" className="h-5 w-5 shrink-0" />
+              <span className="text-[14px] font-semibold">Monerium (SEPA ↔ EURe)</span>
+              <span className="text-[12px] text-sec">
+                Self-custody Euro IBAN bridge for Gnosis, Base, Ethereum &amp; Polygon
+              </span>
+            </button>
           </div>
         </div>
       )}
@@ -147,6 +163,17 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
       {rail === "zcash" && (
         <Suspense fallback={<p role="status">Loading Zcash Private Funds…</p>}>
           <ZcashWalletView onOpenPrivateCloud={onOpenPrivateCloud} onStartTor={onStartTor} onOpenGeneral={onOpenGeneral} onAnnounce={onAnnounce} />
+        </Suspense>
+      )}
+      {rail === "monerium" && (
+        <Suspense fallback={<p role="status">Loading Monerium SEPA Bridge…</p>}>
+          <MoneriumView
+            isVisible={rail === "monerium"}
+            platform={platform}
+            onOpenGeneral={onOpenGeneral}
+            onSwitchRail={onSelectRail}
+            onAnnounce={onAnnounce}
+          />
         </Suspense>
       )}
     </div>

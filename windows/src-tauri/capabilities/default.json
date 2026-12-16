@@ -86,6 +86,9 @@
         { "url": "https://app.visacli.sh/docs/client-integrations" },
         { "url": "https://app.visacli.sh/agents" },
         { "url": "https://app.visacli.sh/wallet" },
+        { "url": "https://docs.monerium.com" },
+        { "url": "https://api.monerium.dev/*" },
+        { "url": "https://api.monerium.app/*" },
         { "url": "mailto:build@regents.sh?subject=*" }
       ]
     },

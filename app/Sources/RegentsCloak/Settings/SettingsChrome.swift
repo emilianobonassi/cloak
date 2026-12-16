@@ -277,6 +277,16 @@ enum SettingsSearchIndex {
                 keywords: ["aztec", "zkmoney", "zk.money", "oxide", "private", "bn254", "ultrahonk", "shielded", "testnet", "sandbox"]
             )
         )
+        privateFunds.append(
+            .init(
+                id: "priv.monerium",
+                title: "Monerium EURe & SEPA Instant",
+                subtitle: "Self-custody SEPA Instant IBAN bridged to EURe on Gnosis, Base, "
+                    + "Ethereum, and Polygon with ERC-7730 clear-signing",
+                destination: .privateFunds(.monerium),
+                keywords: ["monerium", "eure", "sepa", "iban", "euro", "gnosis", "base", "safe", "erc7730", "siwe"]
+            )
+        )
         let local: [SettingsSearchEntry] = [
             .init(
                 id: "local.swarm",

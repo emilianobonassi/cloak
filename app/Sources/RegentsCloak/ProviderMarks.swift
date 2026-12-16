@@ -8,14 +8,14 @@ enum BrandLogoAsset: String, CaseIterable {
     case darkbloom, darkbloomWordmark = "darkbloom-wordmark", antseed, taskmarket, visa, poidh, arkhai, yukon, bio, molecule, imd
     case privacyPools = "privacy-pools", railgun, zcash, aztec, techtree
     case tempo, base, qwen, thinkingMachines = "thinking-machines"
-    case tacit, seal
+    case tacit, seal, monerium
 
     private static let templates: Set<Self> = [
         .boundless, .chutes, .prime, .pearl, .akashMl, .darkbloomWordmark, .antseed, .visa,
         .arkhai, .molecule, .privacyPools, .tempo, .base, .qwen, .thinkingMachines,
     ]
     private static let tiled: Set<Self> = [
-        .near, .phala, .venice, .surplus, .malibu, .taskmarket, .poidh, .yukon, .bio, .imd, .techtree,
+        .near, .phala, .venice, .surplus, .malibu, .taskmarket, .poidh, .yukon, .bio, .imd, .techtree, .monerium,
     ]
     var isTemplate: Bool { Self.templates.contains(self) }
     var clipsTile: Bool { Self.tiled.contains(self) }

@@ -1,0 +1,846 @@
+import AppKit
+import CloakChat
+import CloakControl
+import SwiftUI
+
+private enum MoneriumActiveSheet: Identifiable {
+    case connectOAuth
+    case linkSiwe
+    case clearSignReview
+
+    var id: String {
+        switch self {
+        case .connectOAuth: "connectOAuth"
+        case .linkSiwe: "linkSiwe"
+        case .clearSignReview: "clearSignReview"
+        }
+    }
+}
+
+struct MoneriumWorkspaceView: View {
+    private static let docsURL = URL(string: "https://docs.monerium.com")!
+    private static let moneriumBlue = Color(red: 49.0 / 255.0, green: 109.0 / 255.0, blue: 244.0 / 255.0)
+
+    let isVisible: Bool
+    var onSwitchRail: (PrivateFundsRail) -> Void = { _ in }
+
+    @Bindable var store: MoneriumStore = .shared
+    private let settings = AppSettings.standard
+
+    @State private var selectedTab: MoneriumWorkspaceTab = .overview
+    @State private var activeSheet: MoneriumActiveSheet?
+    @State private var confirmExternalURL: URL?
+
+    // OAuth & SIWE form inputs
+    @State private var oauthClientID = ""
+    @State private var oauthEmail = ""
+    @State private var oauthCodeInput = ""
+    @State private var oauthStateInput = ""
+    @State private var siweAddressInput = ""
+    @State private var siweSignatureInput = ""
+
+    // Send SEPA form inputs
+    @State private var sourceAddressInput = ""
+    @State private var recipientNameInput = ""
+    @State private var recipientIbanInput = ""
+    @State private var amountEurInput = ""
+    @State private var memoInput = ""
+    @State private var reviewSignatureInput = ""
+    @State private var reviewRiskAck = false
+    @State private var reviewProductionAck = false
+
+    // Activity inline filter
+    @State private var activityFilter = ""
+    @State private var copiedTag: String?
+
+    private var ibanValid: Bool {
+        MoneriumIbanValidator.validate(recipientIbanInput) != nil
+    }
+
+    private var amountCents: UInt64? {
+        MoneriumAmountParser.parseEurToCents(amountEurInput)
+    }
+
+    private var filteredOrders: [MoneriumOrderDTO] {
+        let q = activityFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.orders }
+        return store.orders.filter { order in
+            order.id.lowercased().contains(q)
+                || order.kind.lowercased().contains(q)
+                || order.state.lowercased().contains(q)
+                || order.chain.lowercased().contains(q)
+                || order.amount.lowercased().contains(q)
+                || (order.memo?.lowercased().contains(q) ?? false)
+                || (order.counterpart?.details.name.lowercased().contains(q) ?? false)
+                || (order.counterpart?.identifier.iban.lowercased().contains(q) ?? false)
+        }
+    }
+
+    var body: some View {
+        Form {
+            headerSection
+            postureSection
+
+            if let err = store.lastError {
+                Section { ShieldedWalletProblemText(message: err) }
+            }
+
+            if let note = store.lastAttentionNotice {
+                Section {
+                    InlineNoticeBanner(text: note, tone: .attention, symbol: "info.circle.fill") {
+                        Button("Dismiss") { store.lastAttentionNotice = nil }
+                            .controlSize(.small)
+                    }
+                }
+            }
+
+            switch selectedTab {
+            case .overview:
+                overviewSections
+            case .send:
+                sendSepaSections
+            case .activity:
+                activitySections
+            }
+        }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .textSelection(.enabled)
+        .contentMargins(.top, 8, for: .scrollContent)
+        .cloakExternalBrowserSheet($confirmExternalURL)
+        .onAppear {
+            store.setVisible(isVisible)
+        }
+        .onChange(of: isVisible) { _, next in
+            store.setVisible(next)
+        }
+        .onDisappear {
+            store.setVisible(false)
+        }
+        .onChange(of: store.sessionToken.generation) { _, _ in
+            activeSheet = nil
+            confirmExternalURL = nil
+            reviewRiskAck = false
+            reviewProductionAck = false
+        }
+        .onChange(of: store.pendingReview != nil) { _, hasReview in
+            if hasReview {
+                reviewRiskAck = false
+                reviewProductionAck = false
+                reviewSignatureInput = ""
+                activeSheet = .clearSignReview
+            }
+        }
+        .sheet(item: $activeSheet) { sheet in
+            sheetContent(for: sheet)
+        }
+        .cloakAgentDetails(
+            CloakAgentDetailSpec(
+                elementID: "monerium.workspace.surface",
+                tier: .surface,
+                title: "Monerium EURe / SEPA Instant",
+                summary: "Self-custody SEPA Instant IBAN bridge to EURe on Gnosis, Base, "
+                    + "Ethereum, and Polygon with local ERC-7730 clear-signing.",
+                fields: [
+                    .init("API Base", store.environment.apiBaseURLString, monospaced: true),
+                    .init("API Header", "Accept: application/vnd.monerium.api-v2+json", monospaced: true),
+                    .init("Auth Flow", "OAuth 2.0 PKCE (S256) + EIP-4361 SIWE"),
+                    .init("Signing Gate", "ApprovalBindingV3 + PolicyEpoch + Touch ID"),
+                ],
+                mcpTools: [
+                    "cloak_monerium_status",
+                    "cloak_monerium_list_ibans",
+                    "cloak_monerium_list_orders",
+                    "cloak_monerium_draft_sepa_order",
+                ]
+            ),
+            settings: settings
+        )
+    }
+
+    private var headerSection: some View {
+        Section {
+            AdaptiveSplitRow(spacing: 10, verticalSpacing: 8, minSpacer: 8) {
+                HStack(spacing: 10) {
+                    BrandLogoView(asset: .monerium, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Monerium")
+                            .font(.headline)
+                        Text("SEPA Instant IBAN ↔ EURe · \(store.environment.displayName)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } trailing: {
+                HStack(spacing: 8) {
+                    Picker(
+                        "Monerium Environment",
+                        selection: Binding(
+                            get: { store.environment },
+                            set: { store.selectEnvironment($0) }
+                        )
+                    ) {
+                        Text("Sandbox").tag(MoneriumEnvironment.sandbox)
+                        Text("Production").tag(MoneriumEnvironment.production)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 170)
+                    .disabled(store.busy || store.signing)
+
+                    Button {
+                        confirmExternalURL = Self.docsURL
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Docs")
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.accentColor)
+                    .controlSize(.small)
+                }
+            }
+
+            Picker("Monerium Section", selection: $selectedTab) {
+                ForEach(MoneriumWorkspaceTab.allCases) { tab in
+                    Text(tabLabel(for: tab)).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            if store.environment.isProduction {
+                InlineNoticeBanner(
+                    text: store.productionOptedIn
+                        ? "Production is unlocked for this session. Outgoing SEPA transfers "
+                            + "burn real EURe and still require Touch ID."
+                        : "Production moves real EUR on mainnet. Sandbox is recommended "
+                            + "for testing; unlock Production with Touch ID when ready.",
+                    title: "Production Mainnet Safety Gate",
+                    tone: .attention,
+                    symbol: "exclamationmark.triangle.fill"
+                ) {
+                    if !store.productionOptedIn {
+                        Button("Unlock with Touch ID") {
+                            Task { await store.enableProductionWithTouchID() }
+                        }
+                        .controlSize(.small)
+                        .disabled(store.signing || !store.liveAllowed)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var postureSection: some View {
+        if !store.liveAllowed, let reason = store.transportDecision.reasonMessage {
+            Section {
+                InlineNoticeBanner(
+                    text: reason,
+                    title: "Network Paused by Global Connections",
+                    tone: .off,
+                    symbol: "lock.fill"
+                ) {
+                    Button("Connection Settings") {
+                        ArrivalCueStore.shared.pulse(.settingsConnections)
+                        AppDelegate.current?.showSettings(on: .general)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var overviewSections: some View {
+        Section("Account & Session") {
+            LabeledContent("Status") {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(store.isConnected ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 7, height: 7)
+                    Text(store.isConnected ? "Connected" : "Not connected")
+                        .foregroundStyle(store.isConnected ? .primary : .secondary)
+                }
+            }
+
+            if let email = store.status?.session.email {
+                LabeledContent("Monerium Account", value: email)
+            }
+            if let profileState = store.status?.session.profileState, !profileState.isEmpty {
+                LabeledContent("KYC Profile State", value: profileState.capitalized)
+            }
+
+            LabeledContent("Network Routing") {
+                Text(store.routingViaTor ? "Routed via Tor (socks5h)" : "Direct HTTPS (start Tor in Connections to hide IP)")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+
+            HStack(spacing: 8) {
+                if store.isConnected {
+                    Button(store.busy ? "Syncing…" : "Sync Now") {
+                        Task { await store.syncFromMonerium(silent: false) }
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .controlSize(.small)
+                    .disabled(store.busy || !store.liveAllowed)
+
+                    Button("Link Wallet (SIWE)…") {
+                        siweAddressInput = store.linkedAddressInput
+                        siweSignatureInput = ""
+                        activeSheet = .linkSiwe
+                    }
+                    .controlSize(.small)
+                    .disabled(store.busy || !store.liveAllowed)
+
+                    Spacer(minLength: 4)
+
+                    Button("Disconnect") {
+                        Task { await store.disconnectSession() }
+                    }
+                    .controlSize(.small)
+                    .disabled(store.busy)
+                } else {
+                    Button("Connect Monerium (OAuth PKCE)…") {
+                        activeSheet = .connectOAuth
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .controlSize(.small)
+                    .disabled(store.busy || !store.liveAllowed)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+
+        Section("Dedicated SEPA Instant IBAN") {
+            if store.ibans.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("No dedicated IBAN provisioned yet for \(store.environment.displayName).")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Picker(
+                            "Target Chain",
+                            selection: Binding(
+                                get: { store.selectedChain },
+                                set: { store.selectChain($0) }
+                            )
+                        ) {
+                            ForEach(MoneriumChain.allCases) { chain in
+                                Text(chain.displayName).tag(chain)
+                            }
+                        }
+                        .frame(maxWidth: 160)
+
+                        Button("Provision IBAN") {
+                            let target = store.linkedAddressInput.isEmpty ? sourceAddressInput : store.linkedAddressInput
+                            Task { await store.provisionIban(address: target) }
+                        }
+                        .controlSize(.small)
+                        .disabled(!store.isConnected || !store.liveAllowed || store.busy)
+                    }
+                }
+            } else {
+                ForEach(store.ibans) { iban in
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledContent("IBAN") {
+                            HStack(spacing: 6) {
+                                Text(MoneriumIbanValidator.formatGrouped(iban.iban))
+                                    .font(.system(.callout, design: .monospaced))
+                                copyButton(iban.iban, tag: "iban-\(iban.iban)")
+                            }
+                        }
+                        if !iban.bic.isEmpty {
+                            LabeledContent("BIC / SWIFT") {
+                                HStack(spacing: 6) {
+                                    Text(iban.bic).font(.system(.callout, design: .monospaced))
+                                    copyButton(iban.bic, tag: "bic-\(iban.iban)")
+                                }
+                            }
+                        }
+                        LabeledContent("Target Chain", value: iban.chain.capitalized)
+                        LabeledContent("Status", value: iban.state.isEmpty ? "Active" : iban.state.capitalized)
+                        LabeledContent("Linked Wallet") {
+                            ShieldedWalletAddress(address: iban.address, sensitive: false, copyLabel: "Copy wallet address")
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+
+        Section("EURe Balances & Private Routing") {
+            if store.balances.isEmpty {
+                Text("Connect and sync to inspect EURe balances across Gnosis, Base, Ethereum, and Polygon.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(store.balances) { bal in
+                    LabeledContent(bal.chain.capitalized) {
+                        Text("\(MoneriumAmountParser.formatCents(bal.amountCents)) EURe")
+                            .font(.system(.callout, design: .monospaced))
+                    }
+                }
+            }
+
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Shield EURe into Private Funds")
+                        .font(.callout.weight(.medium))
+                    Text("Route settled EURe into Privacy Pools v2 or RAILGUN over Tor.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } trailing: {
+                HStack(spacing: 8) {
+                    Button("Privacy Pools v2") { onSwitchRail(.privacyPools) }
+                        .controlSize(.small)
+                    Button("RAILGUN") { onSwitchRail(.railgun) }
+                        .controlSize(.small)
+                }
+            }
+        }
+
+        if let daily = store.status?.dailySpend {
+            Section("Durable Daily Outflow Limit") {
+                LabeledContent("Used Today (\(daily.utcDay))", value: daily.usedFormatted)
+                LabeledContent("Remaining Today", value: "\(daily.remainingFormatted) of \(daily.limitFormatted)")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sendSepaSections: some View {
+        if !store.pendingDrafts.isEmpty {
+            Section("Agent-Drafted SEPA Intents (Owner Approval Required)") {
+                ForEach(store.pendingDrafts) { draft in
+                    VStack(alignment: .leading, spacing: 6) {
+                        AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(draft.preview.amountEurFormatted) → \(draft.recipientName)")
+                                    .font(.callout.weight(.semibold))
+                                Text("\(MoneriumIbanValidator.formatGrouped(draft.recipientIban)) · drafted by \(draft.proposedBy)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } trailing: {
+                            HStack(spacing: 6) {
+                                Button("Review & Sign…") {
+                                    sourceAddressInput = draft.sourceAddress
+                                    recipientNameInput = draft.recipientName
+                                    recipientIbanInput = draft.recipientIban
+                                    amountEurInput = draft.preview.amountEurDecimal
+                                    memoInput = draft.memo ?? ""
+                                    Task {
+                                        await store.prepareSepaOrder(
+                                            sourceAddress: draft.sourceAddress,
+                                            recipientName: draft.recipientName,
+                                            recipientIban: draft.recipientIban,
+                                            amountEur: draft.preview.amountEurDecimal,
+                                            memo: draft.memo,
+                                            sourceDraftId: draft.draftId
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.cloakProminent)
+                                .controlSize(.small)
+
+                                Button("Dismiss") {
+                                    Task { await store.dismissDraft(draft.draftId) }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        if !draft.rationale.isEmpty {
+                            Text(draft.rationale)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+
+        Section("Prepare EURe → SEPA Instant Wire") {
+            Picker(
+                "Source Chain",
+                selection: Binding(get: { store.selectedChain }, set: { store.selectChain($0) })
+            ) {
+                ForEach(MoneriumChain.allCases) { chain in
+                    Text("\(chain.displayName) (Chain \(chain.chainID(for: store.environment)))").tag(chain)
+                }
+            }
+
+            Picker(
+                "Signing Account",
+                selection: Binding(get: { store.selectedAccountKind }, set: { store.selectAccountKind($0) })
+            ) {
+                ForEach(MoneriumAccountKind.allCases) { kind in
+                    Text(kind.displayName).tag(kind)
+                }
+            }
+
+            TextField("Source EVM / Safe Address (0x…)", text: $sourceAddressInput)
+                .font(.system(.callout, design: .monospaced))
+            TextField("Recipient Name", text: $recipientNameInput)
+            VStack(alignment: .leading, spacing: 3) {
+                TextField("Recipient SEPA IBAN", text: $recipientIbanInput)
+                    .font(.system(.callout, design: .monospaced))
+                if !recipientIbanInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(
+                        ibanValid
+                            ? "Valid IBAN: \(MoneriumIbanValidator.formatGrouped(recipientIbanInput))"
+                            : "Enter a valid ISO 13616 IBAN (MOD-97 checksum checked locally)."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(ibanValid ? Color.secondary : Color.orange)
+                }
+            }
+            TextField("Amount (EUR, e.g. 125.50)", text: $amountEurInput)
+                .font(.system(.callout, design: .monospaced))
+            TextField("SEPA Reference / Invoice Memo", text: $memoInput)
+
+            HStack {
+                if let cents = amountCents {
+                    Text("Exact wire: \(MoneriumAmountParser.formatCents(cents))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button("Review Clear-Sign Preview…") {
+                    Task {
+                        await store.prepareSepaOrder(
+                            sourceAddress: sourceAddressInput.trimmingCharacters(in: .whitespacesAndNewlines),
+                            recipientName: recipientNameInput,
+                            recipientIban: recipientIbanInput,
+                            amountEur: amountEurInput,
+                            memo: memoInput
+                        )
+                    }
+                }
+                .buttonStyle(.cloakProminent)
+                .disabled(
+                    store.busy
+                        || !ibanValid
+                        || amountCents == nil
+                        || recipientNameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || sourceAddressInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var activitySections: some View {
+        Section("SEPA & EURe Orders") {
+            if store.orders.count > 5 {
+                TextField("Filter by IBAN, recipient, chain, or memo…", text: $activityFilter)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            if filteredOrders.isEmpty {
+                Text(
+                    store.orders.isEmpty
+                        ? "No incoming SEPA Instant mints or outgoing wires recorded yet."
+                        : "No orders match “\(activityFilter)”."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(filteredOrders) { order in
+                            orderRow(order)
+                            Divider()
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(minHeight: 160, maxHeight: 360)
+            }
+
+            if !store.orders.isEmpty {
+                HStack {
+                    Text("\(filteredOrders.count) order(s)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Clear Displayed History") {
+                        Task { await store.clearDisplayHistory() }
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+
+        if !store.intents.isEmpty {
+            Section("Durable Pre-Broadcast Journal") {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(store.intents) { intent in
+                        LabeledContent("\(intent.preview.amountEurFormatted) → \(intent.recipientName)") {
+                            Text(intent.phase.capitalized)
+                                .font(.caption)
+                                .foregroundStyle(intent.phase == "reconciling" ? Color.orange : Color.secondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func orderRow(_ order: MoneriumOrderDTO) -> some View {
+        let isIncoming = order.kind.lowercased() == "issue"
+        return AdaptiveSplitRow(spacing: 8, verticalSpacing: 4, minSpacer: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(isIncoming ? "Incoming SEPA → EURe" : "Outgoing EURe → SEPA")
+                    .font(.callout.weight(.medium))
+                Text(
+                    [
+                        order.counterpart?.details.name,
+                        order.memo,
+                        order.chain.capitalized,
+                    ]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " · ")
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        } trailing: {
+            VStack(alignment: .trailing, spacing: 2) {
+                Text("\(isIncoming ? "+" : "−")€\(order.amount)")
+                    .font(.system(.callout, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(isIncoming ? Color.green : Color.primary)
+                Text(order.state.capitalized)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(for sheet: MoneriumActiveSheet) -> some View {
+        switch sheet {
+        case .connectOAuth:
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Connect Monerium (\(store.environment.displayName))")
+                    .font(.title3.weight(.semibold))
+                Text("Uses OAuth 2.0 PKCE (S256). Tokens are sealed in your macOS Keychain and never written in plaintext.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                TextField("Monerium OAuth Client ID (optional)", text: $oauthClientID)
+                    .textFieldStyle(.roundedBorder)
+                TextField("Pre-fill Email (optional)", text: $oauthEmail)
+                    .textFieldStyle(.roundedBorder)
+
+                HStack {
+                    Button("Open Monerium Sign-In ↗") {
+                        Task {
+                            if let url = await store.startOAuthSignIn(clientId: oauthClientID, email: oauthEmail) {
+                                oauthStateInput = store.pendingOAuth?.state ?? ""
+                                confirmExternalURL = url
+                            }
+                        }
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(store.busy)
+                    Spacer()
+                }
+
+                Divider()
+                Text("Finish Sign-In (paste code & state from redirect URL)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("Authorization Code", text: $oauthCodeInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.callout, design: .monospaced))
+                TextField("OAuth State", text: $oauthStateInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.callout, design: .monospaced))
+
+                HStack {
+                    Spacer()
+                    Button("Cancel") { activeSheet = nil }
+                    Button("Complete Sign-In") {
+                        Task {
+                            await store.completeOAuth(code: oauthCodeInput, state: oauthStateInput)
+                            if store.isConnected { activeSheet = nil }
+                        }
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(oauthCodeInput.isEmpty || oauthStateInput.isEmpty || store.busy)
+                }
+            }
+            .padding(20)
+            .frame(minWidth: 420)
+            .textSelection(.enabled)
+
+        case .linkSiwe:
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Link Self-Custody Wallet (EIP-4361 SIWE)")
+                    .font(.title3.weight(.semibold))
+                TextField("Wallet or Safe Address (0x…)", text: $siweAddressInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.callout, design: .monospaced))
+
+                Button("Generate SIWE & Ownership Message") {
+                    Task { await store.buildSiweChallenge(address: siweAddressInput) }
+                }
+                .controlSize(.small)
+                .disabled(siweAddressInput.isEmpty || store.busy)
+
+                if let ch = store.pendingSiwe {
+                    GroupBox("Ownership Proof Message") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(ch.ownershipMessage)
+                                .font(.system(.caption, design: .monospaced))
+                            Text("SIWE EIP-191 Digest: \(ch.siweEip191DigestHex)")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    TextField("Signed 0x… Signature", text: $siweSignatureInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.callout, design: .monospaced))
+                }
+
+                HStack {
+                    Spacer()
+                    Button("Cancel") { activeSheet = nil }
+                    Button("Link with Touch ID") {
+                        let pid = store.status?.session.defaultProfile ?? ""
+                        Task {
+                            await store.submitAddressLink(
+                                profileId: pid,
+                                address: siweAddressInput,
+                                signature: siweSignatureInput
+                            )
+                            if store.pendingSiwe == nil { activeSheet = nil }
+                        }
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(siweSignatureInput.isEmpty || store.signing)
+                }
+            }
+            .padding(20)
+            .frame(minWidth: 440)
+            .textSelection(.enabled)
+
+        case .clearSignReview:
+            if let review = store.pendingReview {
+                let preview = review.intent.preview
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(preview.action)
+                        .font(.title3.weight(.semibold))
+                    Text(preview.summary)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+
+                    GroupBox("ERC-7730 Clear-Sign Details") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(preview.fields) { field in
+                                LabeledContent(field.label) {
+                                    Text(field.value)
+                                        .font(field.monospaced ? .system(.caption, design: .monospaced) : .caption)
+                                }
+                            }
+                            Divider()
+                            Text("Signed Message: \(preview.placeOrderMessage)")
+                                .font(.system(.caption2, design: .monospaced))
+                            Text("ApprovalBindingV3 Digest: \(review.intent.approvalBinding.artifactOrArgsSha256)")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    ForEach(preview.risks) { flag in
+                        InlineNoticeBanner(
+                            text: flag.detail,
+                            title: flag.title,
+                            tone: flag.severity == "critical" ? .attention : .off,
+                            symbol: "exclamationmark.triangle.fill"
+                        ) {}
+                    }
+
+                    if preview.requiresProductionOptIn {
+                        Toggle("I confirm sending real live EUR on Production mainnet", isOn: $reviewProductionAck)
+                    }
+                    if preview.requiresRiskAck {
+                        Toggle("I verified the recipient name, IBAN, and EUR amount", isOn: $reviewRiskAck)
+                    }
+
+                    TextField("Wallet EIP-191 / Safe Signature (0x…)", text: $reviewSignatureInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(.callout, design: .monospaced))
+
+                    HStack {
+                        Spacer()
+                        Button("Cancel") {
+                            store.cancelPendingReview()
+                            activeSheet = nil
+                        }
+                        Button("Approve & Send (Touch ID)") {
+                            Task {
+                                await store.approveAndExecutePendingOrder(
+                                    signatureHex: reviewSignatureInput,
+                                    riskAcknowledged: reviewRiskAck || !preview.requiresRiskAck,
+                                    productionConfirmed: reviewProductionAck || !preview.requiresProductionOptIn,
+                                    submitRemote: true
+                                )
+                                if store.pendingReview == nil { activeSheet = nil }
+                            }
+                        }
+                        .buttonStyle(.cloakProminent)
+                        .disabled(
+                            store.signing
+                                || reviewSignatureInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || (preview.requiresRiskAck && !reviewRiskAck)
+                                || (preview.requiresProductionOptIn && !reviewProductionAck)
+                        )
+                    }
+                }
+                .padding(20)
+                .frame(minWidth: 480)
+                .textSelection(.enabled)
+            }
+        }
+    }
+
+    private func tabLabel(for tab: MoneriumWorkspaceTab) -> String {
+        switch tab {
+        case .overview:
+            return tab.rawValue
+        case .send:
+            let count = store.pendingDrafts.count
+            return count > 0 ? "Send SEPA (\(count) draft)" : tab.rawValue
+        case .activity:
+            let count = store.orders.count
+            return count > 0 ? "Activity (\(count))" : tab.rawValue
+        }
+    }
+
+    private func copyButton(_ value: String, tag: String) -> some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+            copiedTag = tag
+        } label: {
+            Image(systemName: copiedTag == tag ? "checkmark" : "doc.on.doc")
+                .font(.caption)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(copiedTag == tag ? Color.green : Self.moneriumBlue)
+        .accessibilityLabel("Copy value")
+    }
+}
