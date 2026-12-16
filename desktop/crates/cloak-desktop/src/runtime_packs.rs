@@ -18,7 +18,15 @@ use cloak_core::storage::{
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::trust_bundle::sha256_file_hex;
 use cloak_desktop_service::ServiceSnapshot;
-use cloak_desktop_service::domains::workspace_agent::execution_guest::current_host_supports_isolated_checks;
+use cloak_desktop_service::domains::workspace_agent::execution_guest::manifest::{
+    bundled_manifest_has_matching_linux_vm_pack, normalize_arch,
+};
+use cloak_desktop_service::domains::workspace_agent::execution_guest::{
+    HostIsolatedCheckAvailability, PINNED_BASE_INITRD_SHA256, PINNED_KERNEL_SHA256,
+    PINNED_SERVICE_SHA256, current_host_has_execution_backend,
+    current_host_supports_isolated_checks, host_isolated_check_availability,
+    static_linux_vm_pack_availability,
+};
 use cloak_ui_kit::{
     Btn, NoticeTone, act_btn, banner, btn, format_bytes, middle_truncate, window_mount_hook,
 };
@@ -105,6 +113,10 @@ pub(crate) fn find_spec(id: &str) -> Option<RuntimePackSpec> {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RuntimeManifestDoc {
+    #[serde(default, alias = "targetOs")]
+    target_os: Option<String>,
+    #[serde(default, alias = "targetArch")]
+    target_arch: Option<String>,
     #[serde(default)]
     pins: Vec<RuntimeManifestPin>,
     #[serde(default, alias = "runtimePacks")]
@@ -121,6 +133,10 @@ struct RuntimeManifestPin {
 #[derive(Debug, Clone, Deserialize)]
 struct RuntimeManifestPack {
     id: String,
+    #[serde(default, alias = "targetOs")]
+    target_os: Option<String>,
+    #[serde(default, alias = "targetArch")]
+    target_arch: Option<String>,
     #[serde(default, alias = "archiveUrl")]
     archive_url: String,
     #[serde(default, alias = "archiveSize")]
@@ -261,7 +277,9 @@ pub(crate) struct RuntimePackActionView {
 }
 
 pub(crate) fn pack_supported_on_host(pack_id: &str) -> bool {
-    pack_id != "linux_vm" || current_host_supports_isolated_checks()
+    pack_id != "linux_vm"
+        || current_host_supports_isolated_checks()
+        || (current_host_has_execution_backend() && bundled_manifest_has_matching_linux_vm_pack())
 }
 
 pub(crate) fn pack_action_view(
@@ -269,47 +287,59 @@ pub(crate) fn pack_action_view(
     st: &RuntimePackStatus,
     policy: PackPolicy,
 ) -> RuntimePackActionView {
-    pack_action_view_for_host(pack, st, policy, pack_supported_on_host(pack.id))
+    let availability = (pack.id == "linux_vm").then(static_linux_vm_pack_availability);
+    pack_action_view_for_availability(pack, st, policy, availability.as_ref())
 }
 
-pub(crate) fn pack_action_view_for_host(
+pub(crate) fn pack_action_view_for_availability(
     pack: RuntimePackSpec,
     st: &RuntimePackStatus,
     policy: PackPolicy,
-    host_supported: bool,
+    linux_vm_availability: Option<&HostIsolatedCheckAvailability>,
 ) -> RuntimePackActionView {
     let (on_disk, needs_reinstall) = (st.is_on_disk(), st.needs_reinstall());
     let has_disk_files = on_disk || needs_reinstall;
     let can_remove = !policy.locked && !st.is_busy() && has_disk_files;
     let (downloads_allowed, needs_tor_now) =
         (policy.downloads_allowed(), policy.requires_tor_for(pack));
-    let unsupported_linux_vm = pack.id == "linux_vm" && !host_supported;
-    let can_act = if unsupported_linux_vm {
+    let blocked_avail = linux_vm_availability.filter(|a| !a.can_download_pack());
+    let can_act = if blocked_avail.is_some() {
         !policy.locked && on_disk
     } else {
         !policy.locked
             && (on_disk || (downloads_allowed && (!needs_tor_now || policy.tor_available)))
     };
-    let status_label = if unsupported_linux_vm
+    let blocked_tag = blocked_avail.map(|avail| match avail {
+        HostIsolatedCheckAvailability::PackNotPublishedYet(_) => "Not yet published",
+        HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(_) => "Prerequisite needed",
+        HostIsolatedCheckAvailability::UnsupportedHost(reason)
+            if reason.contains("Apple Silicon") =>
+        {
+            "Apple Silicon only"
+        }
+        _ => "Unsupported host",
+    });
+    let status_label = if let Some(tag) = blocked_tag
         && !has_disk_files
         && !st.is_busy()
         && !matches!(st, RuntimePackStatus::Error(_))
     {
-        "Apple Silicon only".into()
+        tag.to_owned()
     } else {
         st.status_label()
     };
     let summary_note = match st {
         RuntimePackStatus::Error(err) => middle_truncate(err, 88),
-        RuntimePackStatus::InstalledNeedsReinstall { .. } if unsupported_linux_vm => {
-            "Apple Silicon macOS only (arm64 guest). Existing files cannot run here; use Remove to free space."
-                .into()
+        RuntimePackStatus::InstalledNeedsReinstall { .. } if blocked_avail.is_some() => {
+            "Existing guest files do not match this host or build; use Remove to free space.".into()
         }
         RuntimePackStatus::InstalledNeedsReinstall { reason, .. } => middle_truncate(reason, 88),
-        _ if unsupported_linux_vm => {
-            "Apple Silicon macOS only (arm64 guest). File review, apply, and undo stay available everywhere."
-                .into()
-        }
+        _ if blocked_avail.is_some() => format!(
+            "{} File review, apply, and undo stay available.",
+            blocked_avail
+                .and_then(HostIsolatedCheckAvailability::unavailable_message)
+                .unwrap_or_default()
+        ),
         RuntimePackStatus::InstalledVerified { .. }
         | RuntimePackStatus::InstalledUnverified { .. } => pack.note.to_owned(),
         _ => format!("~{} · {}", format_bytes(pack.size_bytes), pack.note),
@@ -317,8 +347,8 @@ pub(crate) fn pack_action_view_for_host(
     let detail = format!("{status_label} · {summary_note}");
     let button_label = if on_disk {
         "Verify Disk"
-    } else if unsupported_linux_vm {
-        "Apple Silicon only"
+    } else if let Some(tag) = blocked_tag {
+        tag
     } else if policy.offline {
         "Paused (Offline)"
     } else if !downloads_allowed {
@@ -616,7 +646,8 @@ fn part_install_permissions(part: &str) -> u32 {
     match part {
         "worker" | "vmlx_worker" | "nano_worker" | "nano_engine" | "ppv2_node" | "orbio_node"
         | "zcash_wallet" | "aztec_helper" | "aztec_prover" | "mlx_serve_bin" | "agent_worker"
-        | "tor" | "near" | "sender" | "zama_node" => 0o755,
+        | "tor" | "near" | "sender" | "zama_node" | "firecracker" | "check_service"
+        | "cloak_check_host" => 0o755,
         _ => 0o644,
     }
 }
@@ -630,7 +661,13 @@ fn default_pack_parts(id: &str) -> &'static [(&'static str, &'static str)] {
                 "worker/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib",
             ),
         ],
-        "linux_vm" => &[("kernel", "guest/Image"), ("initrd", "guest/initrd.gz")],
+        "linux_vm" => {
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                &[("kernel", "guest/vmlinux"), ("initrd", "guest/initrd.gz")]
+            } else {
+                &[("kernel", "guest/Image"), ("initrd", "guest/initrd.gz")]
+            }
+        }
         "orbio_incognito" => &[
             ("orbio_node", "orbio_incognito/node"),
             ("orbio_worker", "orbio_incognito/worker/src/worker.mjs"),
@@ -746,38 +783,112 @@ fn walk_pack_tree(root: &Path, strict_symlinks: bool) -> io::Result<u64> {
     Ok(total)
 }
 
+fn linux_vm_manifest_entry_matches_host(
+    doc: &RuntimeManifestDoc,
+    pack: &RuntimeManifestPack,
+) -> bool {
+    let decl_os = pack
+        .target_os
+        .as_deref()
+        .or(doc.target_os.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let decl_arch = pack
+        .target_arch
+        .as_deref()
+        .or(doc.target_arch.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let host_os = std::env::consts::OS;
+    let host_arch = normalize_arch(std::env::consts::ARCH);
+    let os_ok = decl_os.map(|s| s.eq_ignore_ascii_case(host_os));
+    let arch_ok = decl_arch.map(|s| !host_arch.is_empty() && normalize_arch(s) == host_arch);
+    if current_host_supports_isolated_checks() {
+        os_ok.unwrap_or(true) && arch_ok.unwrap_or(true)
+    } else {
+        os_ok == Some(true) && arch_ok == Some(true)
+    }
+}
+
+fn is_incompatible_macos_arm64_pin(sha_lower: &str, declared_os: Option<&str>) -> bool {
+    let is_macos_pin = matches!(
+        sha_lower,
+        PINNED_KERNEL_SHA256 | PINNED_BASE_INITRD_SHA256 | PINNED_SERVICE_SHA256
+    );
+    if !is_macos_pin {
+        return false;
+    }
+    if cfg!(target_arch = "x86_64") {
+        return true;
+    }
+    !current_host_supports_isolated_checks()
+        && declared_os
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|s| !s.eq_ignore_ascii_case(std::env::consts::OS))
+}
+
+fn manifest_doc_matches_host(doc: &RuntimeManifestDoc) -> bool {
+    let host_arch = normalize_arch(std::env::consts::ARCH);
+    let os_ok = doc
+        .target_os
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|s| s.eq_ignore_ascii_case(std::env::consts::OS));
+    let arch_ok = doc
+        .target_arch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|s| !host_arch.is_empty() && normalize_arch(s) == host_arch);
+    os_ok && arch_ok
+}
+
 fn resolve_pack_part_specs(
     pack_id: &str,
     manifest: Option<&RuntimeManifestDoc>,
 ) -> Vec<(String, String, Option<String>)> {
     if let Some(doc) = manifest {
-        let part_names: Vec<String> = doc
-            .runtime_packs
-            .iter()
-            .find(|p| p.id == pack_id)
-            .map(|p| p.parts.clone())
-            .filter(|parts| !parts.is_empty())
-            .unwrap_or_else(|| {
-                default_pack_parts(pack_id)
-                    .iter()
-                    .map(|(n, _)| (*n).to_owned())
-                    .collect()
-            });
-        let pinned: Vec<_> = part_names
-            .iter()
-            .filter_map(|name| {
-                doc.pins
-                    .iter()
-                    .find(|pin| pin.part == *name && is_safe_rel_path(&pin.path))
-                    .map(|pin| {
-                        let sha = is_valid_sha256_hex(&pin.sha256)
-                            .then(|| pin.sha256.trim().to_ascii_lowercase());
-                        (pin.part.clone(), pin.path.clone(), sha)
-                    })
-            })
-            .collect();
-        if !pinned.is_empty() && pinned.len() == part_names.len() {
-            return pinned;
+        let pack_entry = doc.runtime_packs.iter().find(|p| p.id == pack_id);
+        let entry_allowed = pack_id != "linux_vm"
+            || (manifest_doc_matches_host(doc)
+                && pack_entry.is_none_or(|p| linux_vm_manifest_entry_matches_host(doc, p)));
+        if entry_allowed {
+            let part_names: Vec<String> = pack_entry
+                .map(|p| p.parts.clone())
+                .filter(|parts| !parts.is_empty())
+                .unwrap_or_else(|| {
+                    default_pack_parts(pack_id)
+                        .iter()
+                        .map(|(n, _)| (*n).to_owned())
+                        .collect()
+                });
+            let pinned: Vec<_> = part_names
+                .iter()
+                .filter_map(|name| {
+                    doc.pins
+                        .iter()
+                        .find(|pin| pin.part == *name && is_safe_rel_path(&pin.path))
+                        .map(|pin| {
+                            let sha = is_valid_sha256_hex(&pin.sha256)
+                                .then(|| pin.sha256.trim().to_ascii_lowercase())
+                                .filter(|s| {
+                                    pack_id != "linux_vm"
+                                        || !is_incompatible_macos_arm64_pin(
+                                            s,
+                                            pack_entry
+                                                .and_then(|p| p.target_os.as_deref())
+                                                .or(doc.target_os.as_deref()),
+                                        )
+                                });
+                            (pin.part.clone(), pin.path.clone(), sha)
+                        })
+                })
+                .collect();
+            if !pinned.is_empty() && pinned.len() == part_names.len() {
+                return pinned;
+            }
         }
     }
     default_pack_parts(pack_id)
@@ -827,9 +938,17 @@ fn scan_pack_disk_parts(
     let total_parts = parts.len();
     let present_files: Vec<_> = parts
         .iter()
-        .filter_map(|(_, rel, sha)| {
+        .filter_map(|(part, rel, sha)| {
             locate_existing_part_file(data_dir, bundle_dir, pack_id, rel)
                 .map(|(path, sz)| (path, sz, sha.clone()))
+                .or_else(|| {
+                    (pack_id == "linux_vm" && part == "kernel" && rel == "guest/vmlinux")
+                        .then(|| {
+                            locate_existing_part_file(data_dir, bundle_dir, pack_id, "guest/Image")
+                                .map(|(path, sz)| (path, sz, None))
+                        })
+                        .flatten()
+                })
         })
         .collect();
     let dir_bytes = if is_directory_pack(pack_id) && present_files.len() == total_parts {
@@ -862,7 +981,12 @@ fn card_meta_from_scan(
 ) -> PackCardMeta {
     let source_url = manifest_pair
         .as_ref()
-        .and_then(|(_, doc)| doc.runtime_packs.iter().find(|p| p.id == pack_id))
+        .and_then(|(_, doc)| {
+            doc.runtime_packs
+                .iter()
+                .find(|p| p.id == pack_id)
+                .filter(|p| pack_id != "linux_vm" || linux_vm_manifest_entry_matches_host(doc, p))
+        })
         .map(|p| p.archive_url.trim().to_owned())
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| RELEASES_FALLBACK_URL.to_owned());
@@ -1470,6 +1594,14 @@ async fn download_and_install_pack(
     let mpack = doc.runtime_packs.iter().find(|p| p.id == pack.id).ok_or_else(|| {
         format!("Release archive URL and pinned SHA-256 digest for '{title}' are not configured in this build's manifest yet.")
     })?;
+    if pack.id == "linux_vm" && !linux_vm_manifest_entry_matches_host(doc, mpack) {
+        return Err(format!(
+            "Refused downloading '{title}': manifest entry does not explicitly match {}/{}.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+        .into());
+    }
     let archive_url = mpack.archive_url.trim();
     let expected_archive_sha = mpack.archive_sha256.trim().to_ascii_lowercase();
     validate_pack_https_url(archive_url, title)?;
@@ -1503,6 +1635,20 @@ async fn download_and_install_pack(
         return Err(
             format!("Refused installing '{title}': manifest is missing valid SHA-256 pins for one or more pack files.").into(),
         );
+    }
+    if pack.id == "linux_vm"
+        && required_pins.iter().any(|p| {
+            is_incompatible_macos_arm64_pin(
+                &p.sha256.trim().to_ascii_lowercase(),
+                mpack.target_os.as_deref().or(doc.target_os.as_deref()),
+            )
+        })
+    {
+        return Err(format!(
+            "Refused downloading '{title}': manifest pins match the macOS arm64 guest image, not {}.",
+            std::env::consts::ARCH
+        )
+        .into());
     }
 
     let runtimes_dir = data_dir.join("runtimes");
@@ -1899,11 +2045,22 @@ impl WorkspaceWindow {
             }
         } else {
             let runtimes_root = data_dir.join("runtimes");
-            let parts = resolve_pack_part_specs(pack.id, manifest_pair.as_ref().map(|(_, m)| m));
+            let mut rel_paths: Vec<String> =
+                resolve_pack_part_specs(pack.id, manifest_pair.as_ref().map(|(_, m)| m))
+                    .into_iter()
+                    .map(|(_, rel, _)| rel)
+                    .collect();
+            if pack.id == "linux_vm" {
+                for alt in ["guest/Image", "guest/vmlinux", "guest/initrd.gz"] {
+                    if !rel_paths.iter().any(|r| r == alt) {
+                        rel_paths.push(alt.to_owned());
+                    }
+                }
+            }
             if reject_symlink_path(&runtimes_root).is_err() {
                 refused_symlink = true;
             } else {
-                for (_, rel, _) in parts {
+                for rel in rel_paths {
                     if !is_safe_rel_path(&rel) {
                         continue;
                     }
@@ -1994,15 +2151,25 @@ impl WorkspaceWindow {
         }
         let is_network_download =
             force_reinstall || !inspect_single_pack_readonly(&data_dir, pack.id).is_on_disk();
-        if is_network_download && !pack_supported_on_host(pack.id) {
-            return self.emit_runtime_pack_notice(
-                Some(
-                    "Execution-Only Linux Guest Pack requires Apple Silicon macOS (arm64). \
-                     File review, apply, and undo stay available everywhere."
-                        .into(),
-                ),
-                cx,
-            );
+        if is_network_download && pack.id == "linux_vm" {
+            let live_avail = host_isolated_check_availability(&data_dir);
+            let blocked_reason = if !pack_supported_on_host(pack.id) {
+                live_avail
+                    .unavailable_message()
+                    .or_else(|| static_linux_vm_pack_availability().unavailable_message())
+            } else if !current_host_supports_isolated_checks() && !live_avail.can_download_pack() {
+                live_avail.unavailable_message()
+            } else {
+                None
+            };
+            if let Some(reason) = blocked_reason {
+                return self.emit_runtime_pack_notice(
+                    Some(format!(
+                        "{reason} File review, apply, and undo stay available everywhere."
+                    )),
+                    cx,
+                );
+            }
         }
         let must_use_tor = policy.requires_tor_for(pack);
         if is_network_download
