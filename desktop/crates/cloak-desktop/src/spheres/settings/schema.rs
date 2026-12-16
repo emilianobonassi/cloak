@@ -1458,6 +1458,82 @@ impl SettingsGlobal {
             .is_some_and(|ui| ui.d.recording_shortcut_id.is_some())
     }
 
+    /// Intercepts native OS global hotkey events while any Settings window is actively recording
+    /// a shortcut so pressing an already-bound chord feeds the recorder instead of summoning
+    /// Quick Bar / Command Wheel / Pop-Out over Settings.
+    pub fn handle_native_hotkey_while_recording(action_id: &str, cx: &mut App) -> bool {
+        if !cx.has_global::<Self>() {
+            return false;
+        }
+        let target: Option<(String, PathBuf, String, Option<WeakEntity<WorkspaceWindow>>)> =
+            cx.global::<Self>().windows.iter().find_map(|(wid, ui)| {
+                ui.d.recording_shortcut_id.as_ref().map(|rec| {
+                    (
+                        wid.clone(),
+                        ui.prefs_path.clone(),
+                        rec.clone(),
+                        ui.parent.clone(),
+                    )
+                })
+            });
+        let Some((wid, pkey, recording_id, parent)) = target else {
+            return false;
+        };
+        let mut notify_parent = parent;
+        cx.update_global::<Self, _>(|g, _| {
+            let pressed_spec = g
+                .prefs_by_path
+                .get(&pkey)
+                .and_then(|p| p.shortcuts.iter().find(|s| s.action_id == action_id))
+                .cloned();
+            if recording_id == action_id {
+                if let Some(spec) = pressed_spec {
+                    if let Some(mgr) = g.hotkey_manager.clone() {
+                        match mgr.rebind_atomic(spec) {
+                            Ok(()) => {
+                                g.hotkey_errors.remove(action_id);
+                                if let Some(ui) = g.windows.get_mut(&wid) {
+                                    ui.d.recording_shortcut_id = None;
+                                    ui.d.shortcut_error = None;
+                                }
+                            }
+                            Err(err) => {
+                                g.hotkey_errors
+                                    .insert(action_id.to_owned(), err.to_string());
+                                if let Some(ui) = g.windows.get_mut(&wid) {
+                                    ui.d.recording_shortcut_id = None;
+                                    ui.d.shortcut_error = Some(format!(
+                                        "{err} Kept previous working shortcut binding."
+                                    ));
+                                }
+                            }
+                        }
+                    } else if let Some(ui) = g.windows.get_mut(&wid) {
+                        ui.d.recording_shortcut_id = None;
+                        ui.d.shortcut_error = None;
+                    }
+                }
+            } else if let Some(ui) = g.windows.get_mut(&wid) {
+                let label = pressed_spec
+                    .as_ref()
+                    .map(|s| s.display_keys.as_str())
+                    .unwrap_or(action_id);
+                ui.d.shortcut_error = Some(format!(
+                    "Shortcut '{label}' is already used by '{action_id}'."
+                ));
+                if notify_parent.is_none() {
+                    notify_parent = ui.parent.clone();
+                }
+            }
+        });
+        if let Some(p) = notify_parent {
+            cx.defer(move |cx| {
+                let _ = p.update(cx, |_, cx| cx.notify());
+            });
+        }
+        true
+    }
+
     pub fn shortcut_display_for(
         window_id: &str,
         db_path: &Path,
@@ -1533,6 +1609,15 @@ impl SettingsGlobal {
             mgr.rebind_atomic(target.clone())
                 .map_err(|e| e.to_string())?;
             errors.remove(&target.action_id);
+            return Ok(());
+        }
+        if changed.is_empty() && !removed_any && !errors.is_empty() {
+            for spec in next {
+                if errors.contains_key(&spec.action_id) {
+                    mgr.rebind_atomic(spec.clone()).map_err(|e| e.to_string())?;
+                    errors.remove(&spec.action_id);
+                }
+            }
             return Ok(());
         }
         mgr.sync_bindings(next).map_err(|e| e.to_string())?;
@@ -1903,15 +1988,24 @@ impl SettingsGlobal {
                 let prev_banner = ui.d.status_banner.clone();
                 let prev_drafts = ui.d.drafts.clone();
                 let prev_mask = ui.d.sync_inputs_mask;
+                let prev_recording = ui.d.recording_shortcut_id.clone();
                 let (out, dirty) = f(ui, &mut candidate);
                 if !dirty {
                     return (out, true, Vec::new());
                 }
+                let recording_committed =
+                    prev_recording.is_some() && ui.d.recording_shortcut_id.is_none();
                 let shortcuts_changed = candidate.shortcuts != prev_prefs.shortcuts;
-                if shortcuts_changed {
+                let retry_errored_hotkey = recording_committed
+                    && prev_recording
+                        .as_deref()
+                        .is_some_and(|aid| g.hotkey_errors.contains_key(aid));
+                let sync_hotkeys = shortcuts_changed || retry_errored_hotkey;
+                let prev_hotkey_errors = g.hotkey_errors.clone();
+                if sync_hotkeys {
                     ensure_canonical_shortcuts(&mut candidate.shortcuts);
                     if let Some(mgr) = g.hotkey_manager.clone() {
-                        let mut next_errors = g.hotkey_errors.clone();
+                        let mut next_errors = prev_hotkey_errors.clone();
                         if let Err(err) = Self::apply_native_shortcut_update(
                             &mgr,
                             &prev_prefs.shortcuts,
@@ -1934,7 +2028,7 @@ impl SettingsGlobal {
                     Ok(()) => {
                         let old_fields = synced_pref_fields(&prev_prefs);
                         let new_fields = synced_pref_fields(&candidate);
-                        if shortcuts_changed {
+                        if sync_hotkeys {
                             sync_shortcuts_mirror(&candidate.shortcuts);
                         }
                         g.prefs_by_path.insert(pkey.clone(), candidate);
@@ -1964,8 +2058,11 @@ impl SettingsGlobal {
                         (out, true, peer_parents)
                     }
                     Err(err) => {
-                        if shortcuts_changed && let Some(mgr) = g.hotkey_manager.clone() {
-                            let _ = mgr.sync_bindings(&prev_prefs.shortcuts);
+                        if sync_hotkeys {
+                            if let Some(mgr) = g.hotkey_manager.clone() {
+                                let _ = mgr.sync_bindings(&prev_prefs.shortcuts);
+                            }
+                            g.hotkey_errors = prev_hotkey_errors;
                         }
                         let ui = g.windows.get_mut(window_id).expect("ui");
                         ui.d.status_banner = prev_banner;
@@ -2195,7 +2292,10 @@ fn format_shortcut_display(mods: &[String], key: &str) -> String {
     let parts: Vec<&str> = mods
         .iter()
         .map(|m| match m.as_str() {
-            "cmd" => "⌘",
+            "cmd" | "super" | "meta" if cfg!(target_os = "macos") => "⌘",
+            "cmd" | "super" | "meta" if cfg!(target_os = "windows") => "Win+",
+            "cmd" | "super" | "meta" => "Super+",
+            "ctrl" if cfg!(target_os = "macos") => "⌃",
             "ctrl" => "Ctrl+",
             "alt" if cfg!(target_os = "macos") => "⌥",
             "alt" => "Alt+",

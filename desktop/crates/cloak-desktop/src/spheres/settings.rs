@@ -49,6 +49,10 @@ pub(crate) fn init_native_hotkeys(
 ) -> Option<smol::channel::Receiver<GlobalHotkeyEvent>> {
     SettingsGlobal::init_native_hotkeys(window_id, db_path, cx)
 }
+
+pub(crate) fn handle_native_hotkey_while_recording(action_id: &str, cx: &mut App) -> bool {
+    SettingsGlobal::handle_native_hotkey_while_recording(action_id, cx)
+}
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,

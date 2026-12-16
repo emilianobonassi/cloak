@@ -149,13 +149,15 @@ impl RenderOnce for ChatSphereSurface {
                     )
                 })
         });
-        // Preserve prior thread's draft on external thread switch (e.g. Work -> Chat handoff)
-        // AND restore any draft rolled back by an async `NotSent` runtime failure.
+        // Preserve prior thread's draft on external thread switch (e.g. Work -> Chat handoff),
+        // resync composer after a bound pop-out closes/docks, AND restore any draft rolled back
+        // by an async `NotSent` runtime failure.
         if break_mode == BreakUiMode::Normal {
             let prev_draft_tid = ui.read(cx).active_draft_thread_id.clone();
             let restored_gen = ui.read(cx).restored_draft_run_gen;
             let live_draft = self.chat_input.read(cx).value().to_string();
             let active_srv = ws.active_thread.as_deref();
+            let popout_returned = popout::take_returned_draft_resync(&ws.active_thread_id, cx);
             if prev_draft_tid != ws.active_thread_id {
                 if ui.read(cx).dictation_generation.is_some() {
                     let _ = self.service.voice_stop_dictation();
@@ -166,22 +168,24 @@ impl RenderOnce for ChatSphereSurface {
                 }
                 let next_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
                 if !prev_draft_tid.is_empty() {
-                    self.service
-                        .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
+                    if !popout::is_thread_popped_out(&prev_draft_tid, cx) {
+                        self.service
+                            .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
+                    }
                     self.chat_input.update(cx, |inp, cx| {
                         inp.set_value(next_draft, window, cx);
                     });
                 } else if let Some(prev_srv_tid) = ws.previous_active_thread_id.as_deref()
                     && prev_srv_tid != ws.active_thread_id
                 {
-                    if !live_draft.is_empty() {
+                    if !live_draft.is_empty() && !popout::is_thread_popped_out(prev_srv_tid, cx) {
                         self.service
                             .workspace_save_thread_draft(prev_srv_tid, &live_draft);
                     }
                     self.chat_input.update(cx, |inp, cx| {
                         inp.set_value(next_draft, window, cx);
                     });
-                } else if live_draft.is_empty() && !next_draft.is_empty() {
+                } else if (live_draft.is_empty() && !next_draft.is_empty()) || popout_returned {
                     self.chat_input.update(cx, |inp, cx| {
                         inp.set_value(next_draft, window, cx);
                     });
@@ -190,6 +194,13 @@ impl RenderOnce for ChatSphereSurface {
                     u.active_draft_thread_id = ws.active_thread_id.clone();
                     u.restored_draft_run_gen = active_srv.map_or(0, |t| t.active_run_generation);
                 });
+            } else if popout_returned {
+                let fresh_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
+                if live_draft != fresh_draft {
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(fresh_draft, window, cx);
+                    });
+                }
             } else if let Some(t) = active_srv
                 && t.active_run_generation != restored_gen
                 && live_draft.is_empty()
@@ -209,24 +220,29 @@ impl RenderOnce for ChatSphereSurface {
                 });
             }
             // Refresh whole-thread Unicode sidebar search cache ONLY when query, thread revision,
-            // active thread ID, or live active composer draft changes (off-lock scan with live
-            // draft override so erasing a saved draft immediately eliminates ghost matches).
+            // active thread ID, pop-out ownership, or live active composer draft changes (off-lock
+            // scan with live draft override so erasing a saved draft eliminates ghost matches).
             let search_raw = ui.read(cx).search_input.read(cx).value().to_string();
             let draft_now = self.chat_input.read(cx).value().to_string();
+            let active_popped_out = !ws.active_thread_id.is_empty()
+                && popout::is_thread_popped_out(&ws.active_thread_id, cx);
             let needs_search_refresh = {
                 let u = ui.read(cx);
                 u.search_cache_query != search_raw
                     || u.search_cache_revision != ws.search_revision
                     || (!search_raw.trim().is_empty()
                         && (u.search_cache_live_draft != draft_now
-                            || u.search_cache_active_thread_id != ws.active_thread_id))
+                            || u.search_cache_active_thread_id != ws.active_thread_id
+                            || u.search_cache_active_popped_out != active_popped_out))
             };
             if needs_search_refresh {
                 let q_norm = normalize_search_text(&search_raw);
                 let matched = if q_norm.is_empty() {
                     None
                 } else {
-                    let active_override = (!ws.active_thread_id.is_empty())
+                    // When the active thread is popped out, its live draft lives in the pop-out
+                    // window (synced into service `t.draft`), NOT in the hidden main `chat_input`.
+                    let active_override = (!ws.active_thread_id.is_empty() && !active_popped_out)
                         .then_some((ws.active_thread_id.as_str(), draft_now.as_str()));
                     Some(
                         self.service
@@ -238,6 +254,7 @@ impl RenderOnce for ChatSphereSurface {
                     u.search_cache_revision = ws.search_revision;
                     u.search_cache_live_draft = draft_now;
                     u.search_cache_active_thread_id = ws.active_thread_id.clone();
+                    u.search_cache_active_popped_out = active_popped_out;
                     u.search_cache_matched_ids = matched;
                 });
             }

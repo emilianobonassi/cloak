@@ -2641,10 +2641,14 @@ fn bind_project_grant_locked(
 ) {
     let grant_id = grant.id.clone();
     g.workspace_agent.grants.insert(grant_id.clone(), grant);
+    let mut title_changed = false;
     if let Some(t) = g.workspace_agent.active_thread_mut() {
         t.mode = ChatMode::Agent;
-        if let Some(title) = thread_title {
+        if let Some(title) = thread_title
+            && t.title != title
+        {
             t.title = title.to_owned();
+            title_changed = true;
         }
         t.project_grant_id = Some(grant_id);
         t.pending_mode_upgrade_prompt = None;
@@ -2652,6 +2656,9 @@ fn bind_project_grant_locked(
         t.run_state = AgentRunState::Ready;
         t.log_event("grant", log_msg);
         t.updated_at = short_now();
+    }
+    if title_changed {
+        g.workspace_agent.bump_search_revision();
     }
 }
 

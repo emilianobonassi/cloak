@@ -124,17 +124,19 @@ struct ShellOverlayWindowState {
     chat_input_subscribed: bool,
     pending_chat_input: Option<PendingChatInputOwner>,
     quick_bar_poll_task: Option<Task<()>>,
-    native_hotkey_task: Option<Task<()>>,
     native_hotkey_started: bool,
     pending_quick_bar_input_clear: bool,
     wheel_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     bound_window_id: Option<WindowId>,
+    window_handle: Option<AnyWindowHandle>,
+    workspace_entity: Option<WeakEntity<WorkspaceWindow>>,
     _subs: Vec<Subscription>,
 }
 
 #[derive(Default)]
 struct ShellOverlayGlobal {
     windows: BTreeMap<String, ShellOverlayWindowState>,
+    native_hotkey_task: Option<Task<()>>,
 }
 
 impl Global for ShellOverlayGlobal {}
@@ -164,11 +166,12 @@ impl ShellOverlayGlobal {
                         chat_input_subscribed: false,
                         pending_chat_input: None,
                         quick_bar_poll_task: None,
-                        native_hotkey_task: None,
                         native_hotkey_started: false,
                         pending_quick_bar_input_clear: false,
                         wheel_canvas_bounds: Rc::new(Cell::new(None)),
                         bound_window_id: None,
+                        window_handle: None,
+                        workspace_entity: None,
                         _subs: Vec::new(),
                     });
             });
@@ -364,8 +367,20 @@ impl WorkspaceWindow {
         });
     }
 
+    pub(crate) fn is_chat_sphere_visited(&self, cx: &App) -> bool {
+        cx.try_global::<ShellOverlayGlobal>()
+            .and_then(|g| g.windows.get(&self.window_id))
+            .is_some_and(|st| st.chat_sphere_visited)
+    }
+
     fn ensure_native_global_hotkeys_mounted(&self, window: &mut Window, cx: &mut Context<Self>) {
         ShellOverlayGlobal::bind_window_close(&self.window_id, window, cx);
+        let live_handle = window.window_handle();
+        let weak_ent = cx.weak_entity();
+        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
+            st.window_handle = Some(live_handle);
+            st.workspace_entity = Some(weak_ent);
+        });
         let already_started = cx
             .global::<ShellOverlayGlobal>()
             .windows
@@ -376,28 +391,69 @@ impl WorkspaceWindow {
         }
         let db_path = self.service.db_path();
         let rx_opt = crate::spheres::settings::init_native_hotkeys(&self.window_id, &db_path, cx);
-        let win_handle = window.window_handle();
         let task = rx_opt.map(|rx| {
-            cx.spawn(async move |weak_self, cx| {
+            cx.spawn(async move |_weak_self, cx| {
                 while let Ok(ev) = rx.recv().await {
                     let action_id = ev.action_id;
-                    let res = cx.update_window(win_handle, |_, window, cx| {
-                        cx.activate(true);
-                        window.activate_window();
-                        let _ = weak_self.update(cx, |this, cx| {
-                            let _ = this.dispatch_shortcut_action(&action_id, window, cx);
+                    let keep_going = cx.update(|cx| {
+                        if crate::spheres::settings::handle_native_hotkey_while_recording(
+                            &action_id, cx,
+                        ) {
+                            return true;
+                        }
+                        if action_id == "pop_out_chat"
+                            && crate::spheres::chat::popout::dock_focused_popout_if_active(cx)
+                        {
+                            return true;
+                        }
+                        if !cx.has_global::<ShellOverlayGlobal>() {
+                            return false;
+                        }
+                        let targets: Vec<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> = cx
+                            .global::<ShellOverlayGlobal>()
+                            .windows
+                            .values()
+                            .filter_map(|st| {
+                                Some((st.window_handle?, st.workspace_entity.clone()?))
+                            })
+                            .collect();
+                        if targets.is_empty() {
+                            return false;
+                        }
+                        let chosen = targets
+                            .iter()
+                            .find(|(h, _)| {
+                                cx.update_window(*h, |_, w, _| w.is_window_active())
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| targets.first())
+                            .cloned();
+                        let Some((target_handle, target_ent)) = chosen else {
+                            return false;
+                        };
+                        let _ = cx.update_window(target_handle, |_, window, cx| {
+                            cx.activate(true);
+                            window.activate_window();
+                            let _ = target_ent.update(cx, |this, cx| {
+                                if !this.session.read(cx).locked {
+                                    let _ = this.dispatch_shortcut_action(&action_id, window, cx);
+                                }
+                            });
                         });
+                        true
                     });
-                    if res.is_err() {
+                    if !keep_going {
                         break;
                     }
                 }
             })
         });
-        ShellOverlayGlobal::mutate(&self.window_id, cx, |st| {
-            st.native_hotkey_started = true;
+        cx.update_global::<ShellOverlayGlobal, _>(|g, _| {
+            if let Some(st) = g.windows.get_mut(&self.window_id) {
+                st.native_hotkey_started = true;
+            }
             if task.is_some() {
-                st.native_hotkey_task = task;
+                g.native_hotkey_task = task;
             }
         });
     }
@@ -720,7 +776,9 @@ impl WorkspaceWindow {
                     (!cur_active.is_empty()).then(|| cur_active.clone())
                 }
             });
-        if let Some(ref owner_id) = owner_opt {
+        if let Some(ref owner_id) = owner_opt
+            && !crate::spheres::chat::popout::is_thread_popped_out(owner_id, cx)
+        {
             self.service
                 .workspace_save_thread_draft(owner_id, &live_draft);
         }

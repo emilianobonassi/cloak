@@ -243,7 +243,11 @@ impl OfflineGuideCatalog {
     /// Searches bundled offline guide pages against pre-normalized title, aliases, headings,
     /// excerpt, and full bundled Markdown (zero per-call full-body lowercasing).
     pub fn search(&self, query: &str) -> Vec<GuideSearchHit> {
-        let q = query.trim().to_lowercase();
+        let q = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         if q.is_empty() {
             return self
                 .pages
@@ -561,7 +565,8 @@ fn build_prepared_entries(
         .collect()
 }
 
-fn heading_anchor_slug(raw_heading: &str) -> String {
+/// Computes a GitHub / offline-manifest compatible heading slug shared with the Help reader.
+pub fn guide_heading_anchor_slug(raw_heading: &str) -> String {
     let mut cleaned = String::with_capacity(raw_heading.len());
     for ch in raw_heading.trim().chars() {
         let low = ch.to_ascii_lowercase();
@@ -585,7 +590,9 @@ fn heading_anchor_slug(raw_heading: &str) -> String {
     slug.trim_end_matches('-').to_owned()
 }
 
-fn parse_atx_heading(trimmed: &str) -> Option<(String, Option<String>)> {
+/// Parses an ATX Markdown heading line (`# .. ######`) and extracts `(clean_line, title, explicit_anchor)`.
+/// Shared between offline guide full-text indexing and the F1 Help reader so section anchors never drift.
+pub fn parse_guide_heading_line(trimmed: &str) -> Option<(String, String, Option<String>)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
@@ -620,7 +627,8 @@ fn parse_atx_heading(trimmed: &str) -> Option<(String, Option<String>)> {
     if title.is_empty() {
         return None;
     }
-    Some((title, explicit))
+    let clean_line = format!("{} {title}", &trimmed[..hashes]);
+    Some((clean_line, title, explicit))
 }
 
 fn parse_prepared_sections(md: &str) -> Vec<PreparedSection> {
@@ -653,7 +661,7 @@ fn parse_prepared_sections(md: &str) -> Vec<PreparedSection> {
             in_fence = Some("~~~");
             continue;
         }
-        if let Some((title, explicit_anchor)) = parse_atx_heading(trimmed) {
+        if let Some((_, title, explicit_anchor)) = parse_guide_heading_line(trimmed) {
             if !cur_lines.is_empty() || cur_heading_raw.is_some() {
                 sections.push(PreparedSection {
                     anchor: cur_anchor.take(),
@@ -662,7 +670,7 @@ fn parse_prepared_sections(md: &str) -> Vec<PreparedSection> {
                     lines: std::mem::take(&mut cur_lines),
                 });
             }
-            let base = explicit_anchor.unwrap_or_else(|| heading_anchor_slug(&title));
+            let base = explicit_anchor.unwrap_or_else(|| guide_heading_anchor_slug(&title));
             let unique_slug = if base.is_empty() {
                 None
             } else {
@@ -767,8 +775,34 @@ fn find_best_passage(
     (best_anchor, best_snippet)
 }
 
+fn strip_markdown_links(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open_br) = rest.find('[') {
+        out.push_str(&rest[..open_br]);
+        let after_open = &rest[open_br + 1..];
+        let Some(close_br) = after_open.find("](") else {
+            out.push('[');
+            rest = after_open;
+            continue;
+        };
+        let label = &after_open[..close_br];
+        let after_paren = &after_open[close_br + 2..];
+        if let Some(close_paren) = after_paren.find(')') {
+            out.push_str(label);
+            rest = &after_paren[close_paren + 1..];
+        } else {
+            out.push('[');
+            rest = after_open;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn clean_snippet(raw: &str) -> String {
-    let stripped = raw
+    let delinked = strip_markdown_links(raw);
+    let stripped = delinked
         .trim()
         .trim_start_matches(['#', '>', '-', '*', ' '])
         .replace("**", "")

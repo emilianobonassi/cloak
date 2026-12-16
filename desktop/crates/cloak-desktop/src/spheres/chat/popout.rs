@@ -93,6 +93,7 @@ struct PopOutLaunchSpec {
     parent_entity: WeakEntity<WorkspaceWindow>,
     parent_handle: AnyWindowHandle,
     initial_scroll: Option<ListOffset>,
+    frame_path: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -102,6 +103,7 @@ struct PopOutChatGlobal {
     lock_generation: u64,
     main_scroll_tops: BTreeMap<String, ListOffset>,
     returned_scroll_tops: BTreeMap<String, ListOffset>,
+    returned_draft_resync: BTreeSet<String>,
 }
 
 impl Global for PopOutChatGlobal {}
@@ -255,12 +257,51 @@ pub(crate) fn record_main_scroll_top(thread_id: &str, offset: ListOffset, cx: &m
     });
 }
 
-/// Consumes any scroll position returned by a recently docked pop-out window for `thread_id`.
+/// Consumes any scroll position returned by a recently docked/closed pop-out window for `thread_id`.
 pub(crate) fn take_returned_scroll_top(thread_id: &str, cx: &mut App) -> Option<ListOffset> {
     if !cx.has_global::<PopOutChatGlobal>() {
         return None;
     }
     cx.update_global::<PopOutChatGlobal, _>(|g, _| g.returned_scroll_tops.remove(thread_id))
+}
+
+/// Returns `true` once after a pop-out window bound to `thread_id` closes or docks so main
+/// Chat immediately resynchronizes its `chat_input` from the authoritative service `t.draft`.
+pub(crate) fn take_returned_draft_resync(thread_id: &str, cx: &mut App) -> bool {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return false;
+    }
+    cx.update_global::<PopOutChatGlobal, _>(|g, _| g.returned_draft_resync.remove(thread_id))
+}
+
+/// If any live pop-out chat window currently has OS window focus, docks THAT pop-out cleanly back
+/// into the main window and returns `true` (used by native global hotkey dispatch for `pop_out_chat`).
+pub(crate) fn dock_focused_popout_if_active(cx: &mut App) -> bool {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return false;
+    }
+    let candidates: Vec<(AnyWindowHandle, WeakEntity<PopOutChatWindow>)> = cx
+        .global::<PopOutChatGlobal>()
+        .entries
+        .values()
+        .map(|e| (e.handle, e.view.clone()))
+        .collect();
+    for (handle, view) in candidates {
+        let docked = cx
+            .update_window(handle, |_, win, cx| {
+                if win.is_window_active() {
+                    let _ = view.update(cx, |v, cx| v.dock_self(win, cx));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if docked {
+            return true;
+        }
+    }
+    false
 }
 
 /// Closes any pop-out window bound to `thread_id` (e.g. immediately when a thread is deleted).
@@ -272,6 +313,7 @@ pub(crate) fn close_popout_for_thread(thread_id: &str, cx: &mut App) {
         g.opening_threads.remove(thread_id);
         g.main_scroll_tops.remove(thread_id);
         g.returned_scroll_tops.remove(thread_id);
+        g.returned_draft_resync.remove(thread_id);
         g.entries.remove(thread_id)
     });
     if let Some(entry) = removed {
@@ -384,6 +426,11 @@ fn dock_thread_from_main(
     if let Some(off) = returned_scroll {
         cx.update_global::<PopOutChatGlobal, _>(|g, _| {
             g.returned_scroll_tops.insert(thread_id.to_owned(), off);
+            g.returned_draft_resync.insert(thread_id.to_owned());
+        });
+    } else {
+        cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+            g.returned_draft_resync.insert(thread_id.to_owned());
         });
     }
     let prev_active = workspace
@@ -391,11 +438,13 @@ fn dock_thread_from_main(
         .workspace_agent_snapshot()
         .active_thread_id;
     let same_active = prev_active == thread_id;
-    if !same_active && !prev_active.is_empty() {
+    if !same_active && !prev_active.is_empty() && !is_thread_popped_out(&prev_active, cx) {
         let prev_draft = workspace.chat_input.read(cx).value().to_string();
-        workspace
-            .service
-            .workspace_save_thread_draft(&prev_active, &prev_draft);
+        if workspace.is_chat_sphere_visited(cx) || !prev_draft.is_empty() {
+            workspace
+                .service
+                .workspace_save_thread_draft(&prev_active, &prev_draft);
+        }
     }
     let next = workspace.service.workspace_select_thread(thread_id);
     if same_active {
@@ -455,16 +504,19 @@ fn popout_or_focus_thread(
         return true;
     }
 
-    // Flush main Chat composer draft before detaching if `thread_id` is currently active.
+    // Flush main Chat composer draft before detaching ONLY when Chat has been visited or the
+    // composer holds non-empty text (never clobber a persisted/Work draft with pre-visit `""`).
     let active_now = workspace
         .service
         .workspace_agent_snapshot()
         .active_thread_id;
     if active_now == thread_id {
         let live_draft = workspace.chat_input.read(cx).value().to_string();
-        workspace
-            .service
-            .workspace_save_thread_draft(thread_id, &live_draft);
+        if workspace.is_chat_sphere_visited(cx) || !live_draft.is_empty() {
+            workspace
+                .service
+                .workspace_save_thread_draft(thread_id, &live_draft);
+        }
     }
 
     let thread_title = workspace
@@ -488,6 +540,7 @@ fn popout_or_focus_thread(
     let parent_for_view = parent_entity.clone();
     let parent_win_id_view = parent_win_id.clone();
     let svc_for_view = svc.clone();
+    let frame_path_for_view = frame_path.clone();
 
     let open_task = gpui_kit::open_window(
         WindowOptions {
@@ -510,6 +563,7 @@ fn popout_or_focus_thread(
                         parent_entity: parent_for_view,
                         parent_handle,
                         initial_scroll,
+                        frame_path: frame_path_for_view,
                     },
                     window,
                     cx,
@@ -537,6 +591,12 @@ fn popout_or_focus_thread(
                 });
                 return;
             }
+            let initial_frame = cx
+                .update_window(win_handle, |_, w, _| {
+                    PopOutWindowFrame::from_bounds(w.window_bounds().get_bounds())
+                })
+                .ok()
+                .flatten();
             let live_win_id = win_handle.window_id();
             let tid_close = tid.clone();
             let parent_close = parent_entity.clone();
@@ -548,6 +608,7 @@ fn popout_or_focus_thread(
                             .get(&tid_close)
                             .is_some_and(|e| e.window_id == closed_id);
                         if matches {
+                            g.returned_draft_resync.insert(tid_close.clone());
                             g.entries.remove(&tid_close)
                         } else {
                             None
@@ -572,7 +633,7 @@ fn popout_or_focus_thread(
                         window_id: live_win_id,
                         view: view_entity.downgrade(),
                         parent_window: parent_entity.clone(),
-                        last_frame: None,
+                        last_frame: initial_frame,
                         frame_path,
                         _close_sub: close_sub,
                     },
@@ -593,10 +654,13 @@ struct PopOutChatWindow {
     parent_window_id: String,
     parent_entity: WeakEntity<WorkspaceWindow>,
     parent_handle: AnyWindowHandle,
+    frame_path: Option<PathBuf>,
+    closed_cleanly: bool,
     focus_handle: FocusHandle,
     input: Entity<InputState>,
     scroller: Entity<MessageScrollerState>,
     scroller_count: usize,
+    restored_draft_run_gen: u64,
     status_notice: Option<String>,
     subscriber: Arc<Mutex<EventSubscriber>>,
     _stream_task: Option<Task<()>>,
@@ -612,6 +676,7 @@ impl PopOutChatWindow {
             parent_entity,
             parent_handle,
             initial_scroll,
+            frame_path,
         } = spec;
         let initial_thread = service.workspace_thread_by_id(&thread_id);
         let initial_draft = initial_thread
@@ -619,6 +684,9 @@ impl PopOutChatWindow {
             .map(|t| t.draft.clone())
             .unwrap_or_default();
         let initial_count = initial_thread.as_deref().map_or(0, |t| t.messages.len());
+        let initial_run_gen = initial_thread
+            .as_deref()
+            .map_or(0, |t| t.active_run_generation);
 
         let focus_handle = cx.focus_handle();
         let input = cx.new(|cx| {
@@ -677,6 +745,27 @@ impl PopOutChatWindow {
             }
         });
 
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            if let Some(frame) = PopOutWindowFrame::from_bounds(window.window_bounds().get_bounds())
+                && cx.has_global::<PopOutChatGlobal>()
+            {
+                let tid = this.thread_id.clone();
+                cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                    if let Some(e) = g.entries.get_mut(&tid) {
+                        e.last_frame = Some(frame);
+                    }
+                });
+            }
+        });
+
+        let weak_should_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_should_close.update(cx, |this, cx| {
+                this.flush_before_os_close(window, cx);
+            });
+            true
+        });
+
         let stream_task = cx.spawn(async move |weak_self, cx| {
             while wakeup_rx.recv().await.is_ok() {
                 let keep_going = cx.update_window(my_handle, |_, window, cx| {
@@ -711,15 +800,59 @@ impl PopOutChatWindow {
             parent_window_id,
             parent_entity,
             parent_handle,
+            frame_path,
+            closed_cleanly: false,
             focus_handle,
             input,
             scroller,
             scroller_count: initial_count,
+            restored_draft_run_gen: initial_run_gen,
             status_notice: None,
             subscriber,
             _stream_task: Some(stream_task),
-            _subs: vec![input_sub, close_sub],
+            _subs: vec![input_sub, close_sub, bounds_sub],
         }
+    }
+
+    fn flush_before_os_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed_cleanly {
+            return;
+        }
+        self.closed_cleanly = true;
+        let live_draft = self.input.read(cx).value().to_string();
+        if self
+            .service
+            .workspace_thread_by_id(&self.thread_id)
+            .is_some()
+        {
+            self.service
+                .workspace_save_thread_draft(&self.thread_id, &live_draft);
+        }
+        let scroll_top = self.scroller.read(cx).logical_scroll_top();
+        let current_frame = PopOutWindowFrame::from_bounds(window.window_bounds().get_bounds());
+        let tid = self.thread_id.clone();
+        let removed = if cx.has_global::<PopOutChatGlobal>() {
+            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                g.returned_scroll_tops.insert(tid.clone(), scroll_top);
+                g.returned_draft_resync.insert(tid.clone());
+                g.entries.remove(&tid)
+            })
+        } else {
+            None
+        };
+        let path_opt = removed
+            .as_ref()
+            .and_then(|e| e.frame_path.as_ref())
+            .or(self.frame_path.as_ref());
+        let frame_opt = current_frame.or_else(|| removed.as_ref().and_then(|e| e.last_frame));
+        if let (Some(path), Some(frame)) = (path_opt, frame_opt) {
+            save_popout_frame_atomic(path, frame);
+        }
+        self._stream_task = None;
+        let par = self.parent_entity.clone();
+        cx.defer(move |cx| {
+            let _ = par.update(cx, |_, cx| cx.notify());
+        });
     }
 
     fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -759,6 +892,10 @@ impl PopOutChatWindow {
     }
 
     fn dock_self(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed_cleanly {
+            return;
+        }
+        self.closed_cleanly = true;
         let live_draft = self.input.read(cx).value().to_string();
         self.service
             .workspace_save_thread_draft(&self.thread_id, &live_draft);
@@ -771,15 +908,18 @@ impl PopOutChatWindow {
         let removed = if cx.has_global::<PopOutChatGlobal>() {
             cx.update_global::<PopOutChatGlobal, _>(|g, _| {
                 g.returned_scroll_tops.insert(tid.clone(), scroll_top);
+                g.returned_draft_resync.insert(tid.clone());
                 g.entries.remove(&tid)
             })
         } else {
             None
         };
-        if let Some(entry) = removed
-            && let (Some(path), Some(frame)) =
-                (&entry.frame_path, current_frame.or(entry.last_frame))
-        {
+        let path_opt = removed
+            .as_ref()
+            .and_then(|e| e.frame_path.as_ref())
+            .or(self.frame_path.as_ref());
+        let frame_opt = current_frame.or_else(|| removed.as_ref().and_then(|e| e.last_frame));
+        if let (Some(path), Some(frame)) = (path_opt, frame_opt) {
             save_popout_frame_atomic(path, frame);
         }
 
@@ -793,10 +933,15 @@ impl PopOutChatWindow {
                 let _ = parent_entity.update(cx, |ws, cx| {
                     let prev_active = ws.service.workspace_agent_snapshot().active_thread_id;
                     let same_active = prev_active == tid;
-                    if !same_active && !prev_active.is_empty() {
+                    if !same_active
+                        && !prev_active.is_empty()
+                        && !is_thread_popped_out(&prev_active, cx)
+                    {
                         let prev_draft = ws.chat_input.read(cx).value().to_string();
-                        ws.service
-                            .workspace_save_thread_draft(&prev_active, &prev_draft);
+                        if ws.is_chat_sphere_visited(cx) || !prev_draft.is_empty() {
+                            ws.service
+                                .workspace_save_thread_draft(&prev_active, &prev_draft);
+                        }
                     }
                     let _ = ws.service.workspace_select_thread(&tid);
                     if same_active {
@@ -875,10 +1020,31 @@ impl Render for PopOutChatWindow {
             });
         }
 
+        if self.service.snapshot().is_ok_and(|s| s.locked) {
+            self._stream_task = None;
+            window.remove_window();
+            return div().id("popout-chat-locked").size_full();
+        }
         let Some(thread) = self.service.workspace_thread_by_id(&self.thread_id) else {
+            self._stream_task = None;
             window.remove_window();
             return div().id("popout-chat-closed").size_full();
         };
+
+        // Restore unsent draft rolled back by an async `NotSent` runtime failure (parity with `chat.rs`).
+        if thread.active_run_generation != self.restored_draft_run_gen
+            && self.input.read(cx).value().is_empty()
+            && !thread.draft.is_empty()
+            && matches!(
+                thread.run_state,
+                AgentRunState::NeedsReview { .. } | AgentRunState::Ready
+            )
+        {
+            let restored = thread.draft.clone();
+            self.restored_draft_run_gen = thread.active_run_generation;
+            self.input
+                .update(cx, |inp, cx| inp.set_value(restored, window, cx));
+        }
 
         let msg_count = thread.messages.len();
         self.sync_scroller_count(msg_count, cx);

@@ -1328,11 +1328,23 @@ mod windows_hotkeys {
             }
             return Ok(());
         }
-        let fresh_id = ctx.next_id;
-        ctx.next_id = if ctx.next_id >= 0xBFFE {
-            1
-        } else {
-            ctx.next_id + 1
+        let mut fresh_id = None;
+        for _ in 0..0xBFFE {
+            let cand = ctx.next_id;
+            ctx.next_id = if ctx.next_id >= 0xBFFE {
+                1
+            } else {
+                ctx.next_id + 1
+            };
+            if !ctx.id_to_action.contains_key(&cand) {
+                fresh_id = Some(cand);
+                break;
+            }
+        }
+        let Some(fresh_id) = fresh_id else {
+            return Err(PlatformError::Unavailable(
+                "Windows global hotkey ID table exhausted".into(),
+            ));
         };
         let ok = unsafe { RegisterHotKey(ptr::null_mut(), fresh_id, mods | MOD_NOREPEAT, vk) };
         if ok == 0 {

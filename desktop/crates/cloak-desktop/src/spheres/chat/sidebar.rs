@@ -103,8 +103,10 @@ pub(crate) fn render_thread_sidebar(
                         .primary()
                         .label("+ New")
                         .on_click(move |_, window, cx| {
-                            let cur_draft = inp.read(cx).value().to_string();
-                            svc.workspace_save_thread_draft(&cur_id, &cur_draft);
+                            if !cur_id.is_empty() && !popout::is_thread_popped_out(&cur_id, cx) {
+                                let cur_draft = inp.read(cx).value().to_string();
+                                svc.workspace_save_thread_draft(&cur_id, &cur_draft);
+                            }
                             let next = svc.workspace_new_thread(ChatMode::Ask, None);
                             inp.update(cx, |s, cx| s.set_value("", window, cx));
                             ui_c.update(cx, |u, _| {
@@ -251,8 +253,14 @@ pub(crate) fn render_thread_sidebar(
                                             if tid == prev_id {
                                                 return;
                                             }
-                                            let cur_draft = inp.read(cx).value().to_string();
-                                            svc.workspace_save_thread_draft(&prev_id, &cur_draft);
+                                            if !prev_id.is_empty()
+                                                && !popout::is_thread_popped_out(&prev_id, cx)
+                                            {
+                                                let cur_draft = inp.read(cx).value().to_string();
+                                                svc.workspace_save_thread_draft(
+                                                    &prev_id, &cur_draft,
+                                                );
+                                            }
                                             let next = svc.workspace_select_thread(&tid);
                                             let fresh_draft = next
                                                 .active_thread
@@ -409,10 +417,15 @@ pub(crate) fn render_thread_sidebar(
                                             .ghost()
                                             .label("Fork")
                                             .on_click(move |_, window, cx| {
-                                                let cur_draft = inp_f.read(cx).value().to_string();
-                                                svc_f.workspace_save_thread_draft(
-                                                    &cur_f, &cur_draft,
-                                                );
+                                                if !cur_f.is_empty()
+                                                    && !popout::is_thread_popped_out(&cur_f, cx)
+                                                {
+                                                    let cur_draft =
+                                                        inp_f.read(cx).value().to_string();
+                                                    svc_f.workspace_save_thread_draft(
+                                                        &cur_f, &cur_draft,
+                                                    );
+                                                }
                                                 let next =
                                                     svc_f.workspace_fork_thread(&tid_fork, None);
                                                 inp_f.update(cx, |s, cx| {

@@ -11,6 +11,7 @@
 use crate::spheres::settings::ExternalConfirmOrigin;
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::GuideLinkTarget;
+use cloak_desktop_service::offline_docs::{guide_heading_anchor_slug, parse_guide_heading_line};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -126,31 +127,6 @@ struct MarkdownSection {
     markdown: String,
 }
 
-/// Computes a GitHub / offline-manifest compatible heading slug matching `docs/offline/manifest.json`.
-fn heading_anchor_slug(raw_heading: &str) -> String {
-    let mut cleaned = String::with_capacity(raw_heading.len());
-    for ch in raw_heading.trim().chars() {
-        let low = ch.to_ascii_lowercase();
-        if low.is_ascii_alphanumeric() || low == '-' || low.is_whitespace() {
-            cleaned.push(low);
-        }
-    }
-    let mut slug = String::with_capacity(cleaned.len());
-    let mut prev_dash = false;
-    for ch in cleaned.chars() {
-        if ch.is_whitespace() || ch == '-' {
-            if !slug.is_empty() && !prev_dash {
-                slug.push('-');
-                prev_dash = true;
-            }
-        } else {
-            slug.push(ch);
-            prev_dash = false;
-        }
-    }
-    slug.trim_end_matches('-').to_owned()
-}
-
 /// Splits Markdown into heading-delimited sections (ignoring fenced code blocks) so each
 /// `#anchor` (auto-slugged or explicit `{#anchor}`) maps to a scrollable child index.
 fn split_markdown_sections(md: &str) -> Vec<MarkdownSection> {
@@ -180,7 +156,7 @@ fn split_markdown_sections(md: &str) -> Vec<MarkdownSection> {
             continue;
         }
 
-        if let Some((clean_line, title, explicit_anchor)) = parse_atx_heading(trimmed) {
+        if let Some((clean_line, title, explicit_anchor)) = parse_guide_heading_line(trimmed) {
             if !current_lines.is_empty() {
                 sections.push(MarkdownSection {
                     anchor: current_anchor.take(),
@@ -188,7 +164,7 @@ fn split_markdown_sections(md: &str) -> Vec<MarkdownSection> {
                 });
                 current_lines.clear();
             }
-            let base = explicit_anchor.unwrap_or_else(|| heading_anchor_slug(&title));
+            let base = explicit_anchor.unwrap_or_else(|| guide_heading_anchor_slug(&title));
             let unique_slug = if base.is_empty() {
                 None
             } else {
@@ -215,45 +191,6 @@ fn split_markdown_sections(md: &str) -> Vec<MarkdownSection> {
         });
     }
     sections
-}
-
-fn parse_atx_heading(trimmed: &str) -> Option<(String, String, Option<String>)> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let rest = &trimmed[hashes..];
-    if !rest.starts_with(' ') && !rest.starts_with('\t') {
-        return None;
-    }
-    let raw_title = rest.trim().trim_end_matches('#').trim();
-    if raw_title.is_empty() {
-        return None;
-    }
-    let (title, explicit) = if let Some(start) = raw_title.rfind("{#")
-        && raw_title.ends_with('}')
-    {
-        let cand = raw_title[start + 2..raw_title.len() - 1].trim();
-        let valid = !cand.is_empty()
-            && cand
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-        if valid {
-            (
-                raw_title[..start].trim().to_owned(),
-                Some(cand.to_ascii_lowercase()),
-            )
-        } else {
-            (raw_title.to_owned(), None)
-        }
-    } else {
-        (raw_title.to_owned(), None)
-    };
-    if title.is_empty() {
-        return None;
-    }
-    let clean_line = format!("{} {title}", &trimmed[..hashes]);
-    Some((clean_line, title, explicit))
 }
 
 #[derive(IntoElement)]

@@ -59,6 +59,9 @@ fn validate_relative_page_path(rel: &str) -> Result<(), String> {
     if rel.trim().is_empty() {
         return Err("path is empty".into());
     }
+    if rel.contains('\\') || rel.contains('\0') {
+        return Err("path contains disallowed separator or NUL byte".into());
+    }
     let path = Path::new(rel);
     if path.is_absolute() {
         return Err("path must be relative".into());
@@ -101,6 +104,7 @@ fn parse_manifest_pages(input: &str) -> Result<Vec<(String, String)>, String> {
         return Err("manifest 'pages' field must be an array".into());
     };
     let mut out = Vec::with_capacity(items.len());
+    let mut seen_keys = std::collections::BTreeSet::new();
     for (idx, item) in items.into_iter().enumerate() {
         let JsonValue::Object(fields) = item else {
             return Err(format!("pages[{idx}] must be an object"));
@@ -121,15 +125,24 @@ fn parse_manifest_pages(input: &str) -> Result<Vec<(String, String)>, String> {
             }
         }
         let k = key.ok_or_else(|| format!("pages[{idx}] missing 'key'"))?;
+        if k.trim().is_empty() {
+            return Err(format!("pages[{idx}].key must not be empty"));
+        }
+        if !seen_keys.insert(k.clone()) {
+            return Err(format!("duplicate page key '{k}' at pages[{idx}]"));
+        }
         let r = rel.ok_or_else(|| format!("pages[{idx}] missing 'relativeFile'"))?;
         out.push((k, r));
     }
     Ok(out)
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -140,7 +153,11 @@ impl<'a> JsonParser<'a> {
         } else {
             0
         };
-        Self { bytes, pos }
+        Self {
+            bytes,
+            pos,
+            depth: 0,
+        }
     }
 
     fn is_eof(&self) -> bool {
@@ -240,52 +257,74 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.expect_byte(b'[')?;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonValue::Array(items));
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeded at offset {}",
+                self.pos
+            ));
         }
-        loop {
-            items.push(self.parse_value()?);
+        self.depth += 1;
+        let res = (|| {
+            self.expect_byte(b'[')?;
             self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Array(items));
-                }
-                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(JsonValue::Array(items));
             }
-        }
+            loop {
+                items.push(self.parse_value()?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Array(items));
+                    }
+                    _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+                }
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.expect_byte(b'{')?;
-        self.skip_ws();
-        let mut fields = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonValue::Object(fields));
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeded at offset {}",
+                self.pos
+            ));
         }
-        loop {
+        self.depth += 1;
+        let res = (|| {
+            self.expect_byte(b'{')?;
             self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            let val = self.parse_value()?;
-            fields.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(JsonValue::Object(fields));
-                }
-                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            let mut fields = Vec::new();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(JsonValue::Object(fields));
             }
-        }
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                self.expect_byte(b':')?;
+                let val = self.parse_value()?;
+                fields.push((key, val));
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(JsonValue::Object(fields));
+                    }
+                    _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+                }
+            }
+        })();
+        self.depth -= 1;
+        res
     }
 
     fn parse_string(&mut self) -> Result<String, String> {

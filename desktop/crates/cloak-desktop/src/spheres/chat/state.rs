@@ -103,6 +103,7 @@ pub(crate) struct ChatUiState {
     pub search_cache_revision: u64,
     pub search_cache_live_draft: String,
     pub search_cache_active_thread_id: String,
+    pub search_cache_active_popped_out: bool,
     pub search_cache_matched_ids: Option<BTreeSet<String>>,
     pub rename_input: Entity<InputState>,
     pub renaming_thread_id: Option<String>,
@@ -166,6 +167,7 @@ impl ChatUiState {
             search_cache_revision: 0,
             search_cache_live_draft: String::new(),
             search_cache_active_thread_id: String::new(),
+            search_cache_active_popped_out: false,
             search_cache_matched_ids: None,
             rename_input,
             renaming_thread_id: None,
@@ -211,11 +213,6 @@ impl ChatUiState {
     ) {
         if let Some(off) = returned_scroll {
             self.saved_scroll_tops.insert(thread_key.to_owned(), off);
-            if self.scroller_thread_key == thread_key && off.item_ix < item_count {
-                self.scroller.update(cx, |sc, cx| {
-                    sc.scroll_to_offset(off, cx);
-                });
-            }
         }
         if self.scroller_thread_key != thread_key {
             if !self.scroller_thread_key.is_empty() {
@@ -236,16 +233,25 @@ impl ChatUiState {
                     sc.scroll_to_end(cx);
                 }
             });
-        } else if self.scroller_count != item_count {
-            let prev = self.scroller_count;
-            self.scroller_count = item_count;
-            self.scroller.update(cx, |sc, cx| {
-                if item_count > prev && item_count - prev <= 16 {
-                    sc.append(item_count - prev, cx);
-                } else {
-                    sc.reset(item_count, cx);
-                }
-            });
+        } else {
+            if self.scroller_count != item_count {
+                let prev = self.scroller_count;
+                self.scroller_count = item_count;
+                self.scroller.update(cx, |sc, cx| {
+                    if item_count > prev && item_count - prev <= 16 {
+                        sc.append(item_count - prev, cx);
+                    } else {
+                        sc.reset(item_count, cx);
+                    }
+                });
+            }
+            if let Some(off) = returned_scroll
+                && off.item_ix < item_count
+            {
+                self.scroller.update(cx, |sc, cx| {
+                    sc.scroll_to_offset(off, cx);
+                });
+            }
         }
     }
 

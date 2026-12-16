@@ -759,6 +759,10 @@ mod linux_hotkeys {
     const MOD2_MASK: u32 = 1 << 4;
     const RELEVANT_MOD_MASK: u32 = (1 << 0) | (1 << 2) | (1 << 3) | (1 << 6);
     const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const POLLNVAL: i16 = 0x0020;
+    const POLL_FATAL: i16 = POLLERR | POLLHUP | POLLNVAL;
     const BAD_ACCESS: c_int = 10;
 
     #[repr(C)]
@@ -947,7 +951,7 @@ mod linux_hotkeys {
 
     impl X11Worker {
         fn try_start(callback: HotkeyEventCallback) -> Option<Self> {
-            let mut fds = [-1 as c_int; 2];
+            let mut fds: [c_int; 2] = [-1, -1];
             if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
                 return None;
             }
@@ -1037,6 +1041,7 @@ mod linux_hotkeys {
             snapshot: &snapshot,
         };
         let mut should_exit = false;
+        let mut x_disconnected = false;
 
         while !should_exit {
             let mut pfds = [
@@ -1054,6 +1059,13 @@ mod linux_hotkeys {
             let pr = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
             if pr < 0 {
                 continue;
+            }
+            if (pfds[0].revents & POLL_FATAL) != 0 {
+                x_disconnected = true;
+                break;
+            }
+            if (pfds[1].revents & POLL_FATAL) != 0 {
+                break;
             }
             if (pfds[1].revents & POLLIN) != 0 {
                 let mut drain = [0u8; 32];
@@ -1082,6 +1094,7 @@ mod linux_hotkeys {
                                     prev.keycode,
                                     prev.mods,
                                 );
+                                unsafe { (ctx.x11.sync)(ctx.dpy, 0) };
                                 if let Ok(mut s) = ctx.snapshot.lock() {
                                     s.remove(&action_id);
                                 }
@@ -1115,11 +1128,13 @@ mod linux_hotkeys {
             }
         }
 
-        for (_, prev) in bindings {
-            ungrab_variants(&x11, dpy, root, prev.keycode, prev.mods);
+        if !x_disconnected {
+            for (_, prev) in bindings {
+                ungrab_variants(&x11, dpy, root, prev.keycode, prev.mods);
+            }
+            unsafe { (x11.sync)(dpy, 0) };
+            unsafe { (x11.close_display)(dpy) };
         }
-        unsafe { (x11.sync)(dpy, 0) };
-        unsafe { (x11.close_display)(dpy) };
         if let Ok(mut s) = snapshot.lock() {
             s.clear();
         }
@@ -1156,8 +1171,8 @@ mod linux_hotkeys {
                 )));
             }
         }
-        let keycode =
-            c_int::from(unsafe { (ctx.x11.keysym_to_keycode)(ctx.dpy, keysym as c_ulong) });
+        let keysym_native = c_ulong::try_from(keysym).unwrap_or(0);
+        let keycode = c_int::from(unsafe { (ctx.x11.keysym_to_keycode)(ctx.dpy, keysym_native) });
         if keycode == 0 {
             return Err(PlatformError::InvalidInput(format!(
                 "key '{}' is not mapped on the current X11 keyboard layout",

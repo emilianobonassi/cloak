@@ -476,7 +476,8 @@ impl GlobalHotkeySpec {
     }
 
     pub fn validate(&self) -> Result<(), PlatformError> {
-        if self.action_id.trim().is_empty() || self.key.trim().is_empty() {
+        let lower_key = normalize_hotkey_key_name(&self.key);
+        if self.action_id.trim().is_empty() || lower_key.is_empty() {
             return Err(PlatformError::InvalidInput(
                 "shortcut requires an action and a key".into(),
             ));
@@ -497,7 +498,6 @@ impl GlobalHotkeySpec {
                 "global shortcut contains an unsupported modifier".into(),
             ));
         }
-        let lower_key = self.key.trim().to_ascii_lowercase();
         let is_function_key = lower_key
             .strip_prefix('f')
             .and_then(|n| n.parse::<u8>().ok())
