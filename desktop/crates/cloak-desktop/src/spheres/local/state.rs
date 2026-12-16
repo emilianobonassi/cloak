@@ -2,7 +2,8 @@
 //!
 //! Stored in a GPUI `Global` keyed by `window_id` so multiple windows never collide and
 //! `workspace.rs` stays strictly untouched. Enforces:
-//! - Monotonic generation tokens (`download_gen`, `scan_gen`, `import_gen`, `benchmark_gen`, `pqc_audit_gen`)
+//! - Monotonic generation tokens (`download_gen`, `scan_gen`, `import_gen`, `benchmark_gen`,
+//!   `bench_submit_gen`, `legacy_import_gen`, `pqc_audit_gen`)
 //! - Unconditional teardown when policy downgrades to `Local only` or `Offline Session`
 //! - Read-only snapshot access (zero mutation during listing/rendering)
 
@@ -13,6 +14,11 @@ use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
 use crate::state::LocalSubTab;
 use cloak_core::models::{CatalogModelSpec, InstalledModelStatus};
 use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::domains::benchmarks::{
+    ActiveBenchmarkHandle, ActiveBenchmarkSubmitHandle, BenchProgress, BenchmarkSubmitPreview,
+    StoredBenchReceipt,
+};
+use cloak_desktop_service::domains::legacy_chat_import::{LegacyChatImportReport, LegacyStoreKind};
 use cloak_desktop_service::domains::preferences::OnefoldImportPreviewWithConflicts;
 use cloak_ui_kit::BreakUiMode;
 use gpui_kit::component::VirtualListScrollHandle;
@@ -21,6 +27,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// Sub-workbench tabs inside `Local -> Models`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -97,6 +104,8 @@ pub(crate) struct LocalUiState {
     pub scan_gen: u64,
     pub import_gen: u64,
     pub benchmark_gen: u64,
+    pub bench_submit_gen: u64,
+    pub legacy_import_gen: u64,
     pub pqc_audit_gen: u64,
 
     // Transient notices & cross-sphere return link
@@ -124,6 +133,12 @@ pub(crate) struct LocalUiState {
     pub last_server_scan: Option<String>,
     pub bench_suite: &'static str,
     pub bench_running: bool,
+    pub bench_receipts_loaded: bool,
+    pub bench_receipts: Vec<StoredBenchReceipt>,
+    pub active_benchmark: Option<ActiveBenchmarkHandle>,
+    pub bench_progress: Option<BenchProgress>,
+    pub active_bench_submit: Option<ActiveBenchmarkSubmitHandle>,
+    pub bench_pending_submit_preview: Option<BenchmarkSubmitPreview>,
     pub bench_scroll: VirtualListScrollHandle,
     pub models_scroll: VirtualListScrollHandle,
 
@@ -146,16 +161,21 @@ pub(crate) struct LocalUiState {
     pub notebook_launch_notice: Option<String>,
     pub recipe_format: &'static str,
 
-    // Voice & Media
+    // Voice & Media (keep `voice_supertonic_ready` & `voice_translate_pair` intact for Wave 3D)
     pub voice_supertonic_ready: bool,
     pub voice_translate_pair: &'static str,
     pub media_scroll: VirtualListScrollHandle,
 
     // Inbox, AI Profile (Onefold v0.2.3), Memory & Projects
     pub inbox_items: Vec<LocalInboxEntry>,
+    pub inbox_disk_loaded: bool,
+    pub inbox_file_stamp: Option<(SystemTime, u64)>,
+    pub inbox_corrupt_notice: Option<String>,
+    pub inbox_selected_id: Option<String>,
     pub inbox_refused_notice: Option<String>,
     pub inbox_scroll: VirtualListScrollHandle,
     pub snapshots: Vec<SnapshotRow>,
+    pub snapshots_disk_loaded: bool,
     pub snapshots_scroll: VirtualListScrollHandle,
     pub prefs_scroll: VirtualListScrollHandle,
     pub active_pending_guide_id: Option<String>,
@@ -173,6 +193,10 @@ pub(crate) struct LocalUiState {
     pub swarm_filter_input: Option<Entity<InputState>>,
     pub rag_filter_input: Option<Entity<InputState>>,
     pub website_url_input: Option<Entity<InputState>>,
+    pub bench_endpoint_input: Option<Entity<InputState>>,
+    pub bench_model_input: Option<Entity<InputState>>,
+    pub inbox_note_input: Option<Entity<InputState>>,
+    pub legacy_import_path_input: Option<Entity<InputState>>,
 
     // Secrets & SSH + nested Local PQC Audit (always run off UI thread)
     pub secrets_broker_running: bool,
@@ -181,9 +205,13 @@ pub(crate) struct LocalUiState {
     pub pqc_audit_report: Option<LocalPqcAuditReport>,
     pub pqc_scroll: VirtualListScrollHandle,
 
-    // Offline Packs, Archive v2, Local Access
+    // Offline Packs, Archive v2, Legacy Chat Continuity, Local Access
     pub offline_pack_levels: BTreeMap<String, u8>,
     pub packs_scroll: VirtualListScrollHandle,
+    pub legacy_import_running: bool,
+    pub legacy_import_kind: Option<LegacyStoreKind>,
+    pub legacy_import_report: Option<LegacyChatImportReport>,
+    pub legacy_import_error: Option<String>,
 }
 
 impl Default for LocalUiState {
@@ -208,6 +236,8 @@ impl Default for LocalUiState {
             scan_gen: 1,
             import_gen: 1,
             benchmark_gen: 1,
+            bench_submit_gen: 1,
+            legacy_import_gen: 1,
             pqc_audit_gen: 1,
             status_notice: None,
             return_deep_link: None,
@@ -231,6 +261,12 @@ impl Default for LocalUiState {
             last_server_scan: None,
             bench_suite: "speed-mem-v1",
             bench_running: false,
+            bench_receipts_loaded: false,
+            bench_receipts: Vec::new(),
+            active_benchmark: None,
+            bench_progress: None,
+            active_bench_submit: None,
+            bench_pending_submit_preview: None,
             bench_scroll: VirtualListScrollHandle::new(),
             models_scroll: VirtualListScrollHandle::new(),
             swarm_transport: SwarmTransportMode::ParallelHttps8x,
@@ -241,18 +277,7 @@ impl Default for LocalUiState {
             swarm_scroll: VirtualListScrollHandle::new(),
             rag_scroll: VirtualListScrollHandle::new(),
             rag_renewal_notice: None,
-            saved_websites: vec![
-                (
-                    "https://docs.python.org/3.12/".into(),
-                    "Python 3.12 Library Reference".into(),
-                    "Saved offline · 142 pages · searchable".into(),
-                ),
-                (
-                    "https://docs.marimo.io/".into(),
-                    "marimo Reactive Notebooks Guide".into(),
-                    "Saved offline · 38 pages · searchable".into(),
-                ),
-            ],
+            saved_websites: Vec::new(),
             websites_scroll: VirtualListScrollHandle::new(),
             notebook_selected_id: "bioemu2-mlx".into(),
             notebook_diff_mode: DiffMode::Unified,
@@ -262,45 +287,15 @@ impl Default for LocalUiState {
             voice_supertonic_ready: false,
             voice_translate_pair: "English -> Spanish (offline)",
             media_scroll: VirtualListScrollHandle::new(),
-            inbox_items: vec![
-                LocalInboxEntry {
-                    id: "inb-seed-1".into(),
-                    title: "Juniper Pottery weekend workshop update".into(),
-                    preview: "Saturday wheel-throwing workshop moved from 10 am to 2 pm.".into(),
-                    source_label: "note".into(),
-                    status: "Inbox",
-                    promoted: false,
-                },
-                LocalInboxEntry {
-                    id: "inb-seed-2".into(),
-                    title: "Local model benchmarks checklist".into(),
-                    preview: "Run speed-mem-v1 and tool-call-v1 against Nemotron-3.5-Decision-8B."
-                        .into(),
-                    source_label: "voice_transcript".into(),
-                    status: "Inbox",
-                    promoted: false,
-                },
-            ],
+            inbox_items: Vec::new(),
+            inbox_disk_loaded: false,
+            inbox_file_stamp: None,
+            inbox_corrupt_notice: None,
+            inbox_selected_id: None,
             inbox_refused_notice: None,
             inbox_scroll: VirtualListScrollHandle::new(),
-            snapshots: vec![
-                SnapshotRow {
-                    id: "snap-init-1".into(),
-                    kind: "Combined",
-                    label: "Initial local workspace checkpoint".into(),
-                    sha256_short: "a1b2c3d4e5f60718".into(),
-                    created_at: "Today".into(),
-                    bytes: 12_480,
-                },
-                SnapshotRow {
-                    id: "snap-init-2".into(),
-                    kind: "Profile",
-                    label: "Before Onefold preference review".into(),
-                    sha256_short: "7e6f5d4c3b2a1908".into(),
-                    created_at: "Today".into(),
-                    bytes: 4_210,
-                },
-            ],
+            snapshots: Vec::new(),
+            snapshots_disk_loaded: false,
             snapshots_scroll: VirtualListScrollHandle::new(),
             prefs_scroll: VirtualListScrollHandle::new(),
             active_pending_guide_id: None,
@@ -316,6 +311,10 @@ impl Default for LocalUiState {
             swarm_filter_input: None,
             rag_filter_input: None,
             website_url_input: None,
+            bench_endpoint_input: None,
+            bench_model_input: None,
+            inbox_note_input: None,
+            legacy_import_path_input: None,
             secrets_broker_running: false,
             git_signing_only: true,
             pqc_audit_running: false,
@@ -323,6 +322,10 @@ impl Default for LocalUiState {
             pqc_scroll: VirtualListScrollHandle::new(),
             offline_pack_levels,
             packs_scroll: VirtualListScrollHandle::new(),
+            legacy_import_running: false,
+            legacy_import_kind: None,
+            legacy_import_report: None,
+            legacy_import_error: None,
         }
     }
 }
@@ -333,8 +336,25 @@ impl LocalUiState {
             dl.cancel_and_abort();
         }
         self.download_gen = self.download_gen.saturating_add(1);
+        if let Some(mut sub) = self.active_bench_submit.take() {
+            sub.cancel_and_abort();
+        }
+        self.bench_submit_gen = self.bench_submit_gen.saturating_add(1);
+        self.bench_pending_submit_preview = None;
         self.swarm_seeding_enabled = false;
         self.swarm_pending_p2p_repo = None;
+    }
+
+    fn cancel_all_jobs(&mut self) {
+        self.cancel_online_jobs();
+        if let Some(mut bench) = self.active_benchmark.take() {
+            bench.request_cancel();
+        }
+        self.benchmark_gen = self.benchmark_gen.saturating_add(1);
+        self.bench_running = false;
+        self.bench_progress = None;
+        self.legacy_import_gen = self.legacy_import_gen.saturating_add(1);
+        self.legacy_import_running = false;
     }
 
     pub fn enforce_policy_teardown(
@@ -344,7 +364,10 @@ impl LocalUiState {
         offline_enforced: bool,
     ) -> Option<(CatalogModelSpec, PathBuf)> {
         let online_allowed = direct_downloads_allowed(profile, offline_enforced);
+        let has_bench_submit =
+            self.active_bench_submit.is_some() || self.bench_pending_submit_preview.is_some();
         let has_online = self.active_download.is_some()
+            || has_bench_submit
             || self.swarm_seeding_enabled
             || self.swarm_pending_p2p_repo.is_some();
         let downgraded = (self.last_online_allowed && !online_allowed)
@@ -357,26 +380,36 @@ impl LocalUiState {
         if downgraded {
             let had_dl = self.active_download.is_some();
             let had_swarm = self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
+            let had_submit = has_bench_submit;
             if let Some(mut dl) = self.active_download.take() {
                 dl.cancel_and_abort();
                 aborted_model = Some((dl.spec.clone(), dl.models_dir.clone()));
             }
             self.download_gen = self.download_gen.saturating_add(1);
+            if let Some(mut sub) = self.active_bench_submit.take() {
+                sub.cancel_and_abort();
+            }
+            self.bench_submit_gen = self.bench_submit_gen.saturating_add(1);
+            self.bench_pending_submit_preview = None;
             self.swarm_seeding_enabled = false;
             self.swarm_pending_p2p_repo = None;
-            self.status_notice = match (had_dl, had_swarm) {
-                (true, true) => Some(
+            self.status_notice = match (had_dl, had_swarm, had_submit) {
+                (true, true, _) => Some(
                     "Privacy mode tightened: cancelled model download and stopped P2P seeding."
                         .into(),
                 ),
-                (true, false) => {
+                (true, false, _) => {
                     Some("Privacy mode tightened: cancelled active model download.".into())
                 }
-                (false, true) => Some(
+                (false, true, _) => Some(
                     "Privacy mode tightened: stopped P2P seeding and cleared pending P2P request."
                         .into(),
                 ),
-                (false, false) => self.status_notice.take(),
+                (false, false, true) => Some(
+                    "Privacy mode tightened: cancelled opt-in benchmark submission immediately."
+                        .into(),
+                ),
+                (false, false, false) => self.status_notice.take(),
             };
         }
         self.last_policy_epoch = policy_epoch;
@@ -457,7 +490,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         )
     };
     if rebound {
-        entity.update(cx, |st, _| st.cancel_online_jobs());
+        entity.update(cx, |st, _| st.cancel_all_jobs());
         entity = cx.new(|_| LocalUiState::default());
         cx.global_mut::<LocalWorkspaceGlobal>()
             .windows
@@ -491,6 +524,26 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         window,
         cx,
     );
+    let bench_endpoint_input = mk(
+        "Loopback endpoint (default http://127.0.0.1:8742, localhost, or [::1])",
+        window,
+        cx,
+    );
+    let bench_model_input = mk(
+        "Optional model ID (leave blank to auto-discover via /v1/models)",
+        window,
+        cx,
+    );
+    let inbox_note_input = mk(
+        "Capture a local note into Private Inbox (saved to private-inbox/items.json)...",
+        window,
+        cx,
+    );
+    let legacy_import_path_input = mk(
+        "Optional legacy 0.11.5 data folder (blank uses default OS Cloak path)",
+        window,
+        cx,
+    );
 
     let win_key = window_id.to_owned();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
@@ -506,7 +559,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
                 .windows
                 .remove(&win_key)
         {
-            ent.update(cx, |st, _| st.cancel_online_jobs());
+            ent.update(cx, |st, _| st.cancel_all_jobs());
         }
     });
 
@@ -520,6 +573,10 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
             st.swarm_filter_input = Some(swarm_filter_input);
             st.rag_filter_input = Some(rag_filter_input);
             st.website_url_input = Some(website_url_input);
+            st.bench_endpoint_input = Some(bench_endpoint_input);
+            st.bench_model_input = Some(bench_model_input);
+            st.inbox_note_input = Some(inbox_note_input);
+            st.legacy_import_path_input = Some(legacy_import_path_input);
             cx.notify();
         }
     });

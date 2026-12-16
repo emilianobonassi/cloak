@@ -39,6 +39,11 @@ pub(crate) struct BenchmarkReceiptRow {
     pub headline: String,
     pub sha256_short: String,
     pub submitted: bool,
+    pub verified_signature: bool,
+    pub evidence_tier: String,
+    pub signer_key_short: Option<String>,
+    pub permalink: Option<String>,
+    pub is_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -46,9 +51,13 @@ pub(crate) struct LocalInboxEntry {
     pub id: String,
     pub title: String,
     pub preview: String,
+    pub content: String,
     pub source_label: String,
     pub status: &'static str,
+    pub created_at: String,
     pub promoted: bool,
+    pub promoted_to: Vec<String>,
+    pub is_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -273,10 +282,8 @@ pub(crate) fn swarm_rows_for_mode(mode: BreakUiMode) -> Vec<SwarmCatalogRow> {
 }
 
 pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
-    const NORMAL: &[&str] = &[
+    const SAMPLE_ONE: &[&str] = &[
         "rag-n1|juniper-pottery/workshop.md|workshop.md:L1-L12|Updated workshop time: Saturday at 2 pm.|#events #schedule",
-        "rag-n2|docs/offline-architecture.md|offline-architecture.md:L42-L68|Owner-only SQLite FTS5 with zero cloud sync.|#privacy",
-        "rag-n3|notes/quarterly-checklist.md|quarterly-checklist.md:L14-L29|Export encrypted .cloaklibrary v2 before OS upgrades.|#backup",
     ];
     let parse = |rows: &[&str]| {
         pipe_parse(rows, 5, |p| RagHitRow {
@@ -288,9 +295,8 @@ pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
         })
     };
     match mode {
-        BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => parse(&[NORMAL[0]]),
-        BreakUiMode::Normal => parse(NORMAL),
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => parse(SAMPLE_ONE),
         BreakUiMode::WorstCase => vec![
             RagHitRow {
                 id: "rag-w1".into(),
@@ -322,25 +328,33 @@ pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
     }
 }
 
-pub(crate) fn benchmark_receipts_for_mode(mode: BreakUiMode) -> Vec<BenchmarkReceiptRow> {
-    const NORMAL: &[&str] = &[
-        "rcpt-nemotron|NVIDIA Nemotron-3.5-Decision-8B|tool-call-v1 (12/12)|148.2 tok/s · TTFT 118 ms · 6.2 GB|sha256:8a4f2c91e0b3|0",
-        "rcpt-qwen4|Qwen4 35B-A3B (Vision · MoE)|speed-mem-v1|94.6 tok/s · TTFT 210 ms · 21.4 GB|sha256:c93e56b88723|0",
-    ];
-    let parse = |rows: &[&str]| {
-        pipe_parse(rows, 6, |p| BenchmarkReceiptRow {
-            id: p[0].into(),
-            model_name: p[1].into(),
-            suite: p[2].into(),
-            headline: p[3].into(),
-            sha256_short: p[4].into(),
-            submitted: p[5] == "1",
-        })
+pub(crate) fn benchmark_receipts_for_mode(
+    live: &[BenchmarkReceiptRow],
+    mode: BreakUiMode,
+) -> Vec<BenchmarkReceiptRow> {
+    let sample_one = || BenchmarkReceiptRow {
+        id: "rcpt-nemotron".into(),
+        model_name: "NVIDIA Nemotron-3.5-Decision-8B".into(),
+        suite: "tool-call-v1 (12/12)".into(),
+        headline: "148.2 tok/s · TTFT 118 ms · 6.2 GB".into(),
+        sha256_short: "sha256:8a4f2c91e0b3".into(),
+        submitted: false,
+        verified_signature: true,
+        evidence_tier: "cloak_signed".into(),
+        signer_key_short: Some("ed25519:3c81ab90".into()),
+        permalink: None,
+        is_live: false,
     };
     match mode {
+        BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => parse(&[NORMAL[0]]),
-        BreakUiMode::Normal => parse(NORMAL),
+        BreakUiMode::One => {
+            if let Some(first) = live.first() {
+                vec![first.clone()]
+            } else {
+                vec![sample_one()]
+            }
+        }
         BreakUiMode::WorstCase => vec![BenchmarkReceiptRow {
             id: "rcpt-worst".into(),
             model_name: WORST_REPO_ID.into(),
@@ -348,6 +362,11 @@ pub(crate) fn benchmark_receipts_for_mode(mode: BreakUiMode) -> Vec<BenchmarkRec
             headline: "1,284.5 tok/s · TTFT 9,999 ms · 128.4 GB peak".into(),
             sha256_short: "sha256:9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f".into(),
             submitted: true,
+            verified_signature: true,
+            evidence_tier: "cloak_signed".into(),
+            signer_key_short: Some("ed25519:9f8e7d6c5b4a".into()),
+            permalink: Some("https://regents.sh/cloak/benchmarks/worst".into()),
+            is_live: false,
         }],
         BreakUiMode::Huge => (0..1_284usize)
             .map(|i| BenchmarkReceiptRow {
@@ -361,6 +380,11 @@ pub(crate) fn benchmark_receipts_for_mode(mode: BreakUiMode) -> Vec<BenchmarkRec
                 ),
                 sha256_short: format!("sha256:{i:012x}"),
                 submitted: i % 13 == 0,
+                verified_signature: true,
+                evidence_tier: "cloak_signed".into(),
+                signer_key_short: Some(format!("ed25519:{i:08x}")),
+                permalink: None,
+                is_live: false,
             })
             .collect(),
     }
@@ -370,26 +394,52 @@ pub(crate) fn inbox_items_for_mode(
     live: &[LocalInboxEntry],
     mode: BreakUiMode,
 ) -> Vec<LocalInboxEntry> {
+    let sample_one = || LocalInboxEntry {
+        id: "inb-preview-1".into(),
+        title: "Juniper Pottery weekend workshop update".into(),
+        preview: "Saturday wheel-throwing workshop moved from 10 am to 2 pm.".into(),
+        content: "Saturday wheel-throwing workshop moved from 10 am to 2 pm.".into(),
+        source_label: "note".into(),
+        status: "Inbox",
+        created_at: "Preview".into(),
+        promoted: false,
+        promoted_to: Vec::new(),
+        is_live: false,
+    };
     match mode {
         BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => live.iter().take(1).cloned().collect(),
+        BreakUiMode::One => {
+            if let Some(first) = live.first() {
+                vec![first.clone()]
+            } else {
+                vec![sample_one()]
+            }
+        }
         BreakUiMode::WorstCase => vec![
             LocalInboxEntry {
                 id: "inb-w1".into(),
                 title: WORST_LONG_NAME.into(),
                 preview: format!("Email from {WORST_EMAIL} referencing {WORST_URL}."),
+                content: format!("Email from {WORST_EMAIL} referencing {WORST_URL}."),
                 source_label: "voice_transcript · long-recording-2026-12-16.wav".into(),
                 status: "Inbox",
+                created_at: "2026-12-16 UTC".into(),
                 promoted: false,
+                promoted_to: Vec::new(),
+                is_live: false,
             },
             LocalInboxEntry {
                 id: "inb-w2".into(),
                 title: "Q".into(),
                 preview: "Single character title test.".into(),
+                content: "Single character title test.".into(),
                 source_label: "note".into(),
                 status: "Triaged",
+                created_at: "2026-12-16 UTC".into(),
                 promoted: true,
+                promoted_to: vec!["library:q.md".into()],
+                is_live: false,
             },
         ],
         BreakUiMode::Huge => (0..1_284usize)
@@ -397,19 +447,37 @@ pub(crate) fn inbox_items_for_mode(
                 id: format!("inb-huge-{i:04}"),
                 title: format!("Captured Local Note #{:04}", i + 1),
                 preview: "Triage locally or promote into an approved Library folder.".into(),
+                content: format!("Captured Local Note #{:04} body.", i + 1),
                 source_label: pick(i % 3 == 0, "voice_transcript", "note").into(),
                 status: pick(i % 4 == 0, "Triaged", "Inbox"),
+                created_at: "2026-12-16 UTC".into(),
                 promoted: i % 4 == 0,
+                promoted_to: Vec::new(),
+                is_live: false,
             })
             .collect(),
     }
 }
 
 pub(crate) fn snapshots_for_mode(live: &[SnapshotRow], mode: BreakUiMode) -> Vec<SnapshotRow> {
+    let sample_one = || SnapshotRow {
+        id: "snap-preview-1".into(),
+        kind: "Combined",
+        label: "Sample workspace checkpoint".into(),
+        sha256_short: "a1b2c3d4e5f60718".into(),
+        created_at: "Preview".into(),
+        bytes: 12_480,
+    };
     match mode {
         BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => live.iter().take(1).cloned().collect(),
+        BreakUiMode::One => {
+            if let Some(first) = live.first() {
+                vec![first.clone()]
+            } else {
+                vec![sample_one()]
+            }
+        }
         BreakUiMode::WorstCase => vec![SnapshotRow {
             id: "snap-worst".into(),
             kind: "Combined",
@@ -441,26 +509,15 @@ pub(crate) fn media_items_for_mode(mode: BreakUiMode) -> Vec<MediaItemRow> {
             size_bytes,
         }
     };
-    let n1 = mk(
-        "med-n1",
-        "workshop-flyer.png".into(),
-        "Image · OCR",
-        "Detected: Saturday Workshop 2 pm".into(),
-        1_840_000,
-    );
     match mode {
-        BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![n1],
-        BreakUiMode::Normal => vec![
-            n1,
-            mk(
-                "med-n2",
-                "studio-voice-memo.m4a".into(),
-                "Audio · Transcript",
-                "Update homepage before Friday.".into(),
-                4_120_000,
-            ),
-        ],
+        BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+        BreakUiMode::One => vec![mk(
+            "med-n1",
+            "workshop-flyer.png".into(),
+            "Image · OCR",
+            "Detected: Saturday Workshop 2 pm".into(),
+            1_840_000,
+        )],
         BreakUiMode::WorstCase => vec![mk(
             "med-w1",
             format!("IMG_20261216_{WORST_LONG_NAME}_v12.heic"),
@@ -534,10 +591,23 @@ pub(crate) fn websites_for_mode(
     live: &[(String, String, String)],
     mode: BreakUiMode,
 ) -> Vec<(String, String, String)> {
+    let sample_one = || {
+        (
+            "https://docs.python.org/3.12/".into(),
+            "Python 3.12 Library Reference".into(),
+            "Saved offline · 142 pages · searchable".into(),
+        )
+    };
     match mode {
         BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => live.iter().take(1).cloned().collect(),
+        BreakUiMode::One => {
+            if let Some(first) = live.first() {
+                vec![first.clone()]
+            } else {
+                vec![sample_one()]
+            }
+        }
         BreakUiMode::WorstCase => vec![
             (
                 WORST_URL.into(),

@@ -86,6 +86,20 @@ pub enum GateStoreError {
     Storage(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportedSessionOutcome {
+    Inserted,
+    AlreadyPresent,
+    SkippedTombstoned,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct LegacyGateMetaPayload {
+    chat_saving_enabled: Option<bool>,
+    #[serde(default)]
+    chat_saving_imported: bool,
+}
+
 #[derive(Debug, Clone)]
 struct GateSessionBucket {
     retention: GateSessionRetention,
@@ -98,30 +112,157 @@ struct GateSessionBucket {
     last_error: Option<String>,
 }
 
-pub(crate) struct HostGateStore {
+pub struct HostGateStore {
+    workspace_root: PathBuf,
     root_dir: PathBuf,
     secret_store: SecretStore,
     sessions: BTreeMap<String, GateSessionBucket>,
     tombstoned_sessions: BTreeSet<String>,
     shared_blobs: BTreeMap<String, (Vec<u8>, usize)>,
     load_errors: Vec<String>,
+    legacy_chat_saving: Option<bool>,
+    legacy_chat_saving_imported: bool,
 }
 
 impl HostGateStore {
-    pub(crate) fn new(workspace_root: &Path) -> Self {
+    pub fn new(workspace_root: &Path) -> Self {
         let mut store = Self {
+            workspace_root: workspace_root.to_path_buf(),
             root_dir: workspace_root.join("gate_store"),
             secret_store: SecretStore::new(workspace_root),
             sessions: BTreeMap::new(),
             tombstoned_sessions: BTreeSet::new(),
             shared_blobs: BTreeMap::new(),
             load_errors: Vec::new(),
+            legacy_chat_saving: None,
+            legacy_chat_saving_imported: false,
         };
         store.reload_sealed_sessions();
         store
     }
 
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn legacy_chat_saving(&self) -> Option<bool> {
+        self.legacy_chat_saving
+    }
+
+    pub fn legacy_chat_saving_imported(&self) -> bool {
+        self.legacy_chat_saving_imported
+    }
+
+    /// Persists the legacy `chat_saving` preference ONLY on first-time import.
+    /// Returns `Ok(true)` if applied on first import, `Ok(false)` if already imported so
+    /// repeat/resume imports never overwrite the user's live GPUI preference.
+    pub fn import_legacy_chat_saving_once(
+        &mut self,
+        enabled: bool,
+    ) -> Result<bool, GateStoreError> {
+        if self.legacy_chat_saving_imported || self.legacy_chat_saving.is_some() {
+            return Ok(false);
+        }
+        let payload = LegacyGateMetaPayload {
+            chat_saving_enabled: Some(enabled),
+            chat_saving_imported: true,
+        };
+        let path = self.legacy_meta_path();
+        fs::create_dir_all(&self.root_dir)
+            .map_err(|e| GateStoreError::Storage(format!("create gate_store dir: {e}")))?;
+        self.secret_store
+            .save_sealed_json(&path, &payload, Self::legacy_meta_aad().as_bytes())
+            .map_err(|e| GateStoreError::Storage(e.to_string()))?;
+        self.legacy_chat_saving = Some(enabled);
+        self.legacy_chat_saving_imported = true;
+        Ok(true)
+    }
+
+    pub fn session_records(&self, session_id: &str) -> Option<&[GateRecordEntry]> {
+        self.sessions.get(session_id).map(|b| b.records.as_slice())
+    }
+
+    /// Inserts an imported legacy session strictly once.
+    /// If `session_id` already has persisted/live records in `HostGateStore`, treats the existing
+    /// session as authoritative (`AlreadyPresent`) and NEVER replaces `bucket.records` wholesale
+    /// or wipes native GPUI events appended after initial import.
+    pub fn upsert_imported_session(
+        &mut self,
+        session_id: &str,
+        snapshot_json: String,
+        attachment_records_json: Vec<String>,
+    ) -> Result<ImportedSessionOutcome, GateStoreError> {
+        if self.tombstoned_sessions.contains(session_id) {
+            return Ok(ImportedSessionOutcome::SkippedTombstoned);
+        }
+        if self
+            .sessions
+            .get(session_id)
+            .is_some_and(|existing| !existing.records.is_empty())
+        {
+            return Ok(ImportedSessionOutcome::AlreadyPresent);
+        }
+
+        self.ensure_session(session_id, GateSessionRetention::SavedEncrypted)?;
+        let now = Utc::now().to_rfc3339();
+        if let Some(bucket) = self.sessions.get_mut(session_id) {
+            bucket.retention = GateSessionRetention::SavedEncrypted;
+            let mut next_seq = bucket.last_seq.saturating_add(1);
+            let mut next_epoch = bucket.epoch.saturating_add(1);
+            bucket.records.push(GateRecordEntry {
+                record_id: format!("rec-{session_id}-{next_seq}"),
+                session_id: session_id.to_owned(),
+                seq: next_seq,
+                epoch: next_epoch,
+                kind: GateRecordKind::Snapshot,
+                payload_json: snapshot_json,
+                blob_refs: Vec::new(),
+                created_at: now.clone(),
+            });
+            for att_json in attachment_records_json {
+                next_seq = next_seq.saturating_add(1);
+                next_epoch = next_epoch.saturating_add(1);
+                bucket.records.push(GateRecordEntry {
+                    record_id: format!("rec-{session_id}-{next_seq}"),
+                    session_id: session_id.to_owned(),
+                    seq: next_seq,
+                    epoch: next_epoch,
+                    kind: GateRecordKind::Attachment,
+                    payload_json: att_json,
+                    blob_refs: Vec::new(),
+                    created_at: now.clone(),
+                });
+            }
+            bucket.last_seq = next_seq;
+            bucket.epoch = next_epoch;
+            bucket.ram_bytes = bucket
+                .records
+                .iter()
+                .map(|r| r.payload_json.len().saturating_add(128))
+                .sum();
+        }
+        self.flush_encrypted_session(session_id)?;
+        Ok(ImportedSessionOutcome::Inserted)
+    }
+
     fn reload_sealed_sessions(&mut self) {
+        let meta_path = self.legacy_meta_path();
+        if meta_path.is_file() {
+            match self.secret_store.load_sealed_json::<LegacyGateMetaPayload>(
+                &meta_path,
+                Self::legacy_meta_aad().as_bytes(),
+            ) {
+                Ok(Some(meta)) => {
+                    self.legacy_chat_saving = meta.chat_saving_enabled;
+                    self.legacy_chat_saving_imported =
+                        meta.chat_saving_imported || meta.chat_saving_enabled.is_some();
+                }
+                Ok(None) => {}
+                Err(e) => self.load_errors.push(format!(
+                    "Could not decrypt saved legacy import preferences: {e}"
+                )),
+            }
+        }
         let entries = match fs::read_dir(&self.root_dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -204,7 +345,7 @@ impl HostGateStore {
         }
     }
 
-    pub(crate) fn loaded_sessions(&self) -> Vec<(&str, u64, u64, &[GateRecordEntry])> {
+    pub fn loaded_sessions(&self) -> Vec<(&str, u64, u64, &[GateRecordEntry])> {
         self.sessions
             .iter()
             .filter(|(_, b)| b.retention == GateSessionRetention::SavedEncrypted)
@@ -212,7 +353,7 @@ impl HostGateStore {
             .collect()
     }
 
-    pub(crate) fn load_errors(&self) -> &[String] {
+    pub fn load_errors(&self) -> &[String] {
         &self.load_errors
     }
 
@@ -450,6 +591,14 @@ impl HostGateStore {
 
     fn session_aad(safe_session_id: &str) -> String {
         format!("cloak.gatestore.v1|{safe_session_id}")
+    }
+
+    fn legacy_meta_aad() -> &'static str {
+        "cloak.gatestore.v1|legacy_meta"
+    }
+
+    fn legacy_meta_path(&self) -> PathBuf {
+        self.root_dir.join("legacy-import-meta.sealed")
     }
 
     fn sealed_path(&self, session_id: &str) -> PathBuf {
