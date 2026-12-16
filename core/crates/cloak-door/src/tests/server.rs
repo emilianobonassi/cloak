@@ -295,11 +295,8 @@ async fn door_forwards_loopback_context_api_and_neural_pii() {
         assert_eq!(client.get(format!("{}{path}", srv.base_url())).header("Authorization", format!("Bearer {key}")).send().await.unwrap().status(), 403);
     }
     let req_body = r#"{"model":"qwen3-local","messages":[{"role":"user","content":"Email dev@private.org"}]}"#;
-    assert_eq!(post_door(&client, &srv, &key, "/v1/chat/completions", &[], req_body).await.status(), 503);
-    state.update_config(|c| c.firewall_snapshot.neural_pii_failure_policy_is_block = false);
     let ok = post_door(&client, &srv, &key, "/v1/chat/completions", &[], req_body).await;
     assert_eq!(ok.status(), 200);
-    assert_eq!(ok.headers().get("x-cloak-privacy-mode").and_then(|v| v.to_str().ok()), Some("degraded-regex-only"));
     let j: Value = ok.json().await.unwrap();
     assert_eq!(j["choices"][0]["message"]["content"].as_str().unwrap(), "Local reply for Email dev@private.org");
     srv.shutdown().await;
@@ -701,4 +698,103 @@ async fn offline_session_enforced_blocks_cloud_door_routes() {
     let (st_ok, _) = ask_door(&srv, &key, "cloak-local").await;
     assert_eq!(st_ok, StatusCode::OK);
     srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_route_bypasses_neural_pii_while_cloud_route_fails_closed_without_detector() {
+    let mut cfg = CloakConfig::default();
+    cfg.set_security_profile(SecurityProfile::PrivateCloud);
+    cfg.neural_pii = true;
+    cfg.default_route = DoorRoute::Local;
+    let mock = Arc::new(MockUpstream::new());
+    let state = DoorState::new(cfg, SpendLedger::in_memory(), mock.clone());
+    let key = state.create_app("NeuralLocalCheck").one_time_api_key;
+    let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
+
+    // Local route must succeed even when neural_pii is enabled and no detector is attached.
+    let (local_status, local_body) = ask_door(&srv, &key, "cloak-local").await;
+    assert_eq!(
+        local_status,
+        StatusCode::OK,
+        "local route must never fail 503 neural_pii_unavailable: {local_body}"
+    );
+    assert_eq!(*mock.last_route.lock().unwrap(), Some(DoorRoute::Local));
+
+    // Cloud route with neural_pii enabled and no detector must still fail closed with 503.
+    state.update_config(|c| c.default_route = DoorRoute::Near);
+    let (cloud_status, cloud_body) = ask_door(&srv, &key, "cloak-local").await;
+    assert_eq!(
+        cloud_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "cloud route must still fail closed: {cloud_body}"
+    );
+    assert!(
+        cloud_body.contains("neural_pii_unavailable"),
+        "expected neural_pii_unavailable, got: {cloud_body}"
+    );
+
+    // Switching cloud policy to degraded-regex-only permits cloud send with explicit degraded header.
+    state.update_config(|c| c.firewall_snapshot.neural_pii_failure_policy_is_block = false);
+    let client = no_proxy_client();
+    let degraded = post_door(
+        &client,
+        &srv,
+        &key,
+        "/v1/chat/completions",
+        &[],
+        r#"{"model":"cloak-local","messages":[{"role":"user","content":"Email dev@private.org"}]}"#,
+    )
+    .await;
+    assert_eq!(degraded.status(), 200);
+    assert_eq!(
+        degraded
+            .headers()
+            .get("x-cloak-privacy-mode")
+            .and_then(|v| v.to_str().ok()),
+        Some("degraded-regex-only")
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_mcp_response_scrubs_secrets_with_strict_redactor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let aws_secret = format!("{}{}", "AKIA", "IOSFODNN7EXAMPLE");
+    let backend: Arc<dyn ContextBackend> = Arc::new(StubContextBackend {
+        dir: tmp.path().to_path_buf(),
+        allow_library: true,
+        leaked_snippet: Some(format!("Deploy key is {aws_secret}")),
+    });
+    let req = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "cloak_search_library",
+            "arguments": { "query": "deploy" }
+        }
+    }))
+    .unwrap();
+
+    let (resp, redacted_count) = context_api::handle_mcp_jsonrpc_scoped(
+        &backend,
+        Uuid::new_v4(),
+        "Remote Agent",
+        &req,
+        Some(&["cloak_search_library".to_string()]),
+        true,
+    )
+    .await;
+    assert!(
+        redacted_count >= 1,
+        "expected strict remote MCP scrubber to redact leaked AWS key"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        !text.contains(&aws_secret),
+        "raw secret leaked in Remote MCP response: {text}"
+    );
 }

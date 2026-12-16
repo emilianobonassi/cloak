@@ -179,8 +179,9 @@ pub use remote_mcp::{
     REMOTE_MCP_SCIENCE_PROPOSE_TOOLS, REMOTE_MCP_SCIENCE_READ_TOOLS,
     REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS, REMOTE_MCP_TASKMARKET_READ_TOOLS, REMOTE_MCP_TOKEN_PREFIX,
     RemoteMcpCreateOutcome, RemoteMcpLeaseOptions, RemoteMcpLeaseSummary, RemoteMcpStatus,
-    RemoteMcpValidated, create_remote_mcp_lease, forward_mcp_jsonrpc_http, is_remote_mcp_safe_tool,
-    record_remote_mcp_call, remote_mcp_status, revoke_remote_mcp_lease, validate_remote_mcp_token,
+    RemoteMcpValidated, create_remote_mcp_lease, forward_mcp_jsonrpc_http, is_https_url,
+    is_remote_mcp_safe_tool, record_remote_mcp_call, redact_remote_mcp_json_secrets_strict,
+    remote_mcp_status, revoke_remote_mcp_lease, validate_remote_mcp_token,
 };
 pub use arkhai::*;
 pub use notebooks::{
@@ -232,7 +233,7 @@ pub use hermes::{
     is_hermes_context_mcp_wired, is_hermes_wired, read_active_profile,
     record_hermes_remote_mcp_call, redact_remote_mcp_json_secrets, revoke_hermes_remote_mcp_lease,
     unwire_hermes, unwire_hermes_context_mcp, validate_hermes_remote_mcp_token, wire_hermes,
-    wire_hermes_context_mcp, wired_hermes_api_key,
+    wire_hermes_context_mcp, wired_hermes_api_key, wired_hermes_api_key_for_profile,
 };
 pub use attachments::{
     PdfPages, extract_docx_text, extract_odt_text, extract_rtf_text, inspect_image_attachment,

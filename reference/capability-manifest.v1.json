@@ -565,11 +565,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+        "liveFilesSha256": "sha256:fc9f034bdc726da403da0cf4bc8f5086502eb9f0195254371787f43083850229",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fc9f034bdc726da403da0cf4bc8f5086502eb9f0195254371787f43083850229",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -577,7 +577,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fc9f034bdc726da403da0cf4bc8f5086502eb9f0195254371787f43083850229",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -585,7 +585,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fc9f034bdc726da403da0cf4bc8f5086502eb9f0195254371787f43083850229",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -593,7 +593,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:4164a0c21637524200d044ee280fd0981876ba5bf962fdf601eac507de4f231c",
+            "expectedFilesSha256": "sha256:fc9f034bdc726da403da0cf4bc8f5086502eb9f0195254371787f43083850229",
             "command": null,
             "suite": null,
             "configuration": null,
