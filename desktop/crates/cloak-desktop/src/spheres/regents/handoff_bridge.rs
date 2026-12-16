@@ -233,10 +233,7 @@ impl HandoffBridge {
             return Ok(key);
         }
         if self.data_dir.join(HANDOFF_STORE_FILE).exists() {
-            return Err(
-                "Companion pairing store exists but its sealed key is missing — refusing to overwrite."
-                    .into(),
-            );
+            return Err("Companion pairing store exists but its sealed key is missing — refusing to overwrite.".into());
         }
         if !allow_create {
             return Err("Companion key not initialized yet.".into());

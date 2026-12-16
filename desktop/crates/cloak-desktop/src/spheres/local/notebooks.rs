@@ -19,7 +19,7 @@ use cloak_core::storage::{read_bounded_regular_file_if_present, reject_symlink_p
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, banner, btn_pair, grouped_rows, header_bar, human_plural,
     input_bar, page_header, pick, quiet_value, row_sub, row_wrap, section_sub, selectable_row,
-    view_btn, view_choice, wrap_bar,
+    v_btn, v_choice, v_primary, wrap_bar,
 };
 use gpui_kit::component::{
     ActiveTheme as _,
@@ -569,35 +569,33 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let rev = doc.local_document_revision;
-        let rt_btns = row_wrap().children(
-            [
-                (
-                    NotebookRuntimeKind::LocalPython,
-                    NotebookTrustLevel::LocalTrusted,
-                    "Local Python",
-                ),
-                (
-                    NotebookRuntimeKind::SealedVm,
-                    NotebookTrustLevel::Sealed,
-                    "Sealed VM",
-                ),
-                (NotebookRuntimeKind::Wasm, NotebookTrustLevel::Wasm, "WASM"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(ix, (rk, trust, lbl))| {
+        let rts = [
+            (
+                NotebookRuntimeKind::LocalPython,
+                NotebookTrustLevel::LocalTrusted,
+                "Local Python",
+            ),
+            (
+                NotebookRuntimeKind::SealedVm,
+                NotebookTrustLevel::Sealed,
+                "Sealed VM",
+            ),
+            (NotebookRuntimeKind::Wasm, NotebookTrustLevel::Wasm, "WASM"),
+        ];
+        let rt_btns =
+            row_wrap().children(rts.into_iter().enumerate().map(|(ix, (rk, trust, lbl))| {
                 let id_c = doc.document_id.clone();
-                view_choice(
+                let active = doc.runtime_kind == rk && trust_allows_runtime(doc.trust_state, rk);
+                v_choice(
                     format!("nb-runtime-opt-{ix}"),
                     lbl,
-                    doc.runtime_kind == rk && trust_allows_runtime(doc.trust_state, rk),
+                    active,
                     move |t, cx| {
                         t.update_selected_notebook_runtime(id_c.clone(), rev, rk, trust, cx)
                     },
                     cx,
                 )
-            }),
-        );
+            }));
         let mut rows = vec![
             selectable_row(
                 "nb-selected-source-meta",
@@ -623,22 +621,17 @@ impl WorkspaceWindow {
             ),
         ];
         if let Some(prop) = doc.proposed_edits.iter().find(|p| !p.committed) {
-            let (dc, pc, dd, pd) = (
-                doc.document_id.clone(),
-                prop.proposal_id.clone(),
-                doc.document_id.clone(),
-                prop.proposal_id.clone(),
-            );
+            let (dc, pc) = (doc.document_id.clone(), prop.proposal_id.clone());
+            let (dd, pd) = (dc.clone(), pc.clone());
             let acts = btn_pair(
-                view_btn(
+                v_primary(
                     "nb-commit-proposal-btn",
                     "Commit Edit",
-                    Btn::Primary,
                     locked,
                     move |t, cx| t.resolve_notebook_proposal(dc.clone(), rev, pc.clone(), true, cx),
                     cx,
                 ),
-                view_btn(
+                v_btn(
                     "nb-dismiss-proposal-btn",
                     "Dismiss",
                     Btn::Ghost,
@@ -701,7 +694,7 @@ impl WorkspaceWindow {
                 ]
                 .into_iter()
                 .map(|(m, id, lbl)| {
-                    view_choice(
+                    v_choice(
                         id,
                         lbl,
                         diff_mode == m,
@@ -712,7 +705,7 @@ impl WorkspaceWindow {
             )
             .into_any_element();
         let hdr_actions = row_wrap()
-            .child(view_btn(
+            .child(v_btn(
                 "notebook-reload-btn",
                 "Reload Library",
                 Btn::Ghost,
@@ -720,7 +713,7 @@ impl WorkspaceWindow {
                 |t, cx| t.sync_notebooks_readonly(true, cx),
                 cx,
             ))
-            .child(view_btn(
+            .child(v_btn(
                 "notebook-create-template-btn",
                 "Save Template to Library",
                 Btn::Ghost,
@@ -728,10 +721,9 @@ impl WorkspaceWindow {
                 |t, cx| t.create_notebook_from_selected_template(cx),
                 cx,
             ))
-            .child(view_btn(
+            .child(v_primary(
                 "notebook-launch-external-btn",
                 "Open in External Browser",
-                Btn::Primary,
                 locked,
                 |t, cx| t.open_notebook_in_external_browser_checked(cx),
                 cx,
@@ -760,7 +752,7 @@ impl WorkspaceWindow {
                     } else {
                         String::new()
                     };
-                    let sel_b = view_choice(
+                    let sel_b = v_choice(
                         format!("nb-select-doc-{}", doc.document_id),
                         pick(is_sel, "Selected", "Inspect"),
                         is_sel,
@@ -796,7 +788,9 @@ impl WorkspaceWindow {
 
         local_page_shell("local-notebooks-page")
             .child(page_header(
-                format!("Notebooks · marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION})"),
+                format!(
+                    "Notebooks · marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION})"
+                ),
                 Some(
                     "Inspect real saved marimo notebooks and pending cell edits inline via GPUI \
                      Diff; live sessions open only in an external browser when a loopback server \
@@ -827,7 +821,7 @@ impl WorkspaceWindow {
             .child(input_bar(
                 "notebook-import-path-input",
                 import_in.as_ref(),
-                view_btn("notebook-import-btn", "Import .ipynb / .py", Btn::Ghost, locked, |t, cx| t.import_notebook_from_input(cx), cx),
+                v_btn("notebook-import-btn", "Import .ipynb / .py", Btn::Ghost, locked, |t, cx| t.import_notebook_from_input(cx), cx),
             ))
             .child(section_sub(
                 format!("Saved Local Notebooks ({})", human_plural(saved_docs.len(), "notebook", "notebooks")),
@@ -838,28 +832,20 @@ impl WorkspaceWindow {
             .when_some(sel_doc.as_ref(), |el, doc| el.child(self.render_selected_notebook_panel(doc, locked, cx)))
             .child(section_sub(
                 "Template Previews (Unsaved — Read-Only)",
-                "Select a template to preview its real generated marimo source before saving to your library.",
+                "Select a template to preview its real generated marimo source before saving to \
+                 your library.",
                 cx,
             ))
             .child(wrap_bar().gap_1p5().children(notebook_template_catalog().into_iter().map(|tpl| {
                 let slug = tpl.id.to_ascii_lowercase();
                 let active = sel_doc.is_none() && sel_tpl == slug;
                 let slug_c = slug.clone();
-                view_choice(
-                    format!("notebook-tpl-{slug}"),
-                    tpl.title,
-                    active,
-                    move |t, cx| {
-                        t.update_notebook_diff_ui(
-                            |s| {
-                                s.notebook_selected_doc_id = None;
-                                s.notebook_selected_id = slug_c.clone();
-                            },
-                            cx,
-                        );
-                    },
-                    cx,
-                )
+                v_choice(format!("notebook-tpl-{slug}"), tpl.title, active, move |t, cx| {
+                    t.update_notebook_diff_ui(|s| {
+                        s.notebook_selected_doc_id = None;
+                        s.notebook_selected_id = slug_c.clone();
+                    }, cx);
+                }, cx)
             })))
             .child(header_bar(
                 if diff_label.is_empty() { format!("Template Preview (unsaved) · {sel_tpl}.py") } else { diff_label },

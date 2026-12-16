@@ -6,22 +6,21 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::storage::reject_symlink_path;
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, btn, card_box, clamped_sheet, compact_label, quiet_value, row_wrap,
+    Btn, NoticeTone, act_btn, card_box, clamped_sheet, compact_label, quiet_value, row_wrap,
     section_heading_xs, selectable_mono, selectable_text, wrap_bar,
 };
-use gpui_kit::component::{ActiveTheme as _, input::InputState, v_flex};
+use gpui_kit::component::{ActiveTheme as _, button::Button, input::InputState, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(super) type ClickCallback = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
-pub(super) type CardBtn = (&'static str, &'static str, bool, ClickCallback);
+pub(super) type ClickCb = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 pub(super) fn ws_cb(
     f: impl Fn(&mut WorkspaceWindow, &mut Context<WorkspaceWindow>) + 'static,
     cx: &mut Context<WorkspaceWindow>,
-) -> ClickCallback {
+) -> ClickCb {
     Box::new(cx.listener(move |this, _, _, cx| f(this, cx)))
 }
 
@@ -69,7 +68,7 @@ pub(super) fn bordered_alert_card(
     right: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
-    let header = match right {
+    let hdr = match right {
         Some(el) => wrap_bar()
             .justify_between()
             .child(section_heading_xs(title))
@@ -86,7 +85,7 @@ pub(super) fn bordered_alert_card(
         .bg(cx.theme().secondary)
         .border_1()
         .border_color(rgb(tone.border_hex(cx.theme().is_dark())))
-        .child(header)
+        .child(hdr)
         .child(selectable_text(text_id, body, cx));
     match id {
         Some(eid) => card.id(eid).into_any_element(),
@@ -102,16 +101,16 @@ pub(super) struct ClampedPreviewCard {
     mono_line: String,
     body: String,
     mono_body: bool,
-    primary_btn: Option<CardBtn>,
-    secondary_btn: Option<CardBtn>,
-    dismiss: (&'static str, &'static str, ClickCallback),
+    primary_btn: Option<Button>,
+    secondary_btn: Option<Button>,
+    dismiss: (&'static str, &'static str, ClickCb),
 }
 
 impl ClampedPreviewCard {
     pub(super) fn new(
         prefix: &'static str,
         text: (String, String, String, String),
-        dismiss: (&'static str, &'static str, ClickCallback),
+        dismiss: (&'static str, &'static str, ClickCb),
     ) -> Self {
         Self {
             prefix,
@@ -131,12 +130,12 @@ impl ClampedPreviewCard {
         self
     }
 
-    pub(super) fn primary(mut self, btn: Option<CardBtn>) -> Self {
+    pub(super) fn primary(mut self, btn: Option<Button>) -> Self {
         self.primary_btn = btn;
         self
     }
 
-    pub(super) fn secondary(mut self, btn: Option<CardBtn>) -> Self {
+    pub(super) fn secondary(mut self, btn: Option<Button>) -> Self {
         self.secondary_btn = btn;
         self
     }
@@ -147,12 +146,8 @@ impl RenderOnce for ClampedPreviewCard {
         let p = self.prefix;
         let (d_full, d_short, on_dismiss) = self.dismiss;
         let controls = row_wrap()
-            .when_some(self.primary_btn, |bar, (id, lbl, dis, cb)| {
-                bar.child(btn(id, lbl, Btn::Primary, dis, cb))
-            })
-            .when_some(self.secondary_btn, |bar, (id, lbl, dis, cb)| {
-                bar.child(btn(id, lbl, Btn::Ghost, dis, cb))
-            })
+            .when_some(self.primary_btn, |bar, b| bar.child(b))
+            .when_some(self.secondary_btn, |bar, b| bar.child(b))
             .child(act_btn(
                 format!("{p}-dismiss-btn"),
                 compact_label(window, d_full, d_short),

@@ -19,8 +19,8 @@ pub use widgets::{
     muted_card_box, padded_notice, padded_quiet, pick, pipe_parse, progress_bar, qr_code_card,
     row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs, section_kv,
     section_sub, selectable_mono, selectable_row, selectable_text, selectable_vlist_row,
-    sidebar_rail, status_pill, sub_surface, switch_row, v_scroll, view_act, view_action_row,
-    view_btn, view_choice, virtual_list_frame, vlist_flex_frame, vlist_row, window_mount_hook,
+    sidebar_rail, status_pill, sub_surface, switch_row, v_btn, v_choice, v_ghost, v_primary,
+    v_row_btn, v_scroll, virtual_list_frame, vlist_flex_frame, vlist_row, window_mount_hook,
     wrap_bar,
 };
 

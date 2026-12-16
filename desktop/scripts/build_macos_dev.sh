@@ -217,6 +217,51 @@ DICTATE_STATUS="skipped (--no-helpers)"
 CHECK_HOST_STATUS="skipped (--no-helpers)"
 WEB_TOOLS_STATUS="skipped (--no-helpers)"
 
+# Discover signing identity before staging optional helpers so web-tools/build.py
+# receives --codesign-identity when building with a Developer ID certificate.
+SIGN_IDENTITY="${CLOAK_SIGN_IDENTITY:-}"
+SIGN_MODE="adhoc"
+AVAILABLE_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+if [ -z "$SIGN_IDENTITY" ] && [ -f "$ROOT/app/release.json" ]; then
+  RELEASE_ID="$(plutil -extract identity raw "$ROOT/app/release.json" 2>/dev/null || true)"
+  if [ -n "$RELEASE_ID" ] && printf '%s\n' "$AVAILABLE_IDS" | grep -Fq "$RELEASE_ID"; then
+    SIGN_IDENTITY="$RELEASE_ID"
+  fi
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
+    | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
+    | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)"
+fi
+if [ -z "$SIGN_IDENTITY" ]; then
+  SIGN_IDENTITY="-"
+fi
+
+case "$SIGN_IDENTITY" in
+  "Developer ID Application:"*) SIGN_MODE="developer_id" ;;
+  "Apple Development:"*) SIGN_MODE="apple_dev" ;;
+  "-") SIGN_MODE="adhoc" ;;
+  *) SIGN_MODE="custom" ;;
+esac
+
+sign_target() {
+  case "$SIGN_MODE" in
+    developer_id)
+      codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "$@"
+      ;;
+    apple_dev|custom)
+      codesign --force --sign "$SIGN_IDENTITY" --options runtime "$@"
+      ;;
+    adhoc)
+      codesign --force --sign - "$@"
+      ;;
+  esac
+}
+
 if [ "$BUNDLE_HELPERS" -eq 1 ]; then
   install -m 0755 "$AGENT_BIN" "$STAGE_APP/Contents/Helpers/cloak-agent"
   install -m 0755 "$SHARE_BIN" "$STAGE_APP/Contents/Helpers/cloak-share-worker"
@@ -306,6 +351,8 @@ if [ "$BUNDLE_HELPERS" -eq 1 ] && [ -x "$ROOT/desktop/helpers/macos-check-host/b
     CHECK_HOST_STATUS="skipped (macos-check-host build failed)"
     echo "warning: optional macos-check-host build failed; continuing without check host." >&2
   fi
+elif [ "$BUNDLE_HELPERS" -eq 1 ]; then
+  CHECK_HOST_STATUS="skipped (macos-check-host builder not found)"
 fi
 
 # Build or stage offline website capture helpers (`cloak-web` + `firecrawl-local`) into
@@ -316,7 +363,7 @@ if [ -n "${CLOAK_WEB_TOOLS_DIR:-}" ]; then
   WEB_TOOLS_SRC="$CLOAK_WEB_TOOLS_DIR"
   WEB_TOOLS_STATUS="staged from CLOAK_WEB_TOOLS_DIR -> Contents/Resources/web-tools/"
 elif [ "$BUNDLE_HELPERS" -eq 1 ]; then
-  for cand_dir in "$ROOT/web-tools/build/dist" "$ROOT/windows/src-tauri/target/web-tools"; do
+  for cand_dir in "$ROOT/web-tools/build/dist" "$ROOT/web-tools/dist"; do
     if [ -f "$cand_dir/cloak-web" ] && [ -f "$cand_dir/firecrawl-local" ]; then
       WEB_TOOLS_SRC="$cand_dir"
       WEB_TOOLS_STATUS="staged prebuilt ${cand_dir} -> Contents/Resources/web-tools/"
@@ -426,51 +473,6 @@ if schemes != ["cloak-dev"]:
 PY
 
 plutil -lint "$STAGE_APP/Contents/Info.plist" >/dev/null
-
-# Discover signing identity (explicit override -> app/release.json Developer ID ->
-# Keychain Developer ID -> Apple Development -> ad-hoc fallback).
-SIGN_IDENTITY="${CLOAK_SIGN_IDENTITY:-}"
-SIGN_MODE="adhoc"
-AVAILABLE_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-
-if [ -z "$SIGN_IDENTITY" ] && [ -f "$ROOT/app/release.json" ]; then
-  RELEASE_ID="$(plutil -extract identity raw "$ROOT/app/release.json" 2>/dev/null || true)"
-  if [ -n "$RELEASE_ID" ] && printf '%s\n' "$AVAILABLE_IDS" | grep -Fq "$RELEASE_ID"; then
-    SIGN_IDENTITY="$RELEASE_ID"
-  fi
-fi
-if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
-    | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)"
-fi
-if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="$(printf '%s\n' "$AVAILABLE_IDS" \
-    | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)"
-fi
-if [ -z "$SIGN_IDENTITY" ]; then
-  SIGN_IDENTITY="-"
-fi
-
-case "$SIGN_IDENTITY" in
-  "Developer ID Application:"*) SIGN_MODE="developer_id" ;;
-  "Apple Development:"*) SIGN_MODE="apple_dev" ;;
-  "-") SIGN_MODE="adhoc" ;;
-  *) SIGN_MODE="custom" ;;
-esac
-
-sign_target() {
-  case "$SIGN_MODE" in
-    developer_id)
-      codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "$@"
-      ;;
-    apple_dev|custom)
-      codesign --force --sign "$SIGN_IDENTITY" --options runtime "$@"
-      ;;
-    adhoc)
-      codesign --force --sign - "$@"
-      ;;
-  esac
-}
 
 echo "==> Signing bundle inside-out (identity=${SIGN_IDENTITY}, mode=${SIGN_MODE})"
 for helper in ${STAGED_HELPERS[@]+"${STAGED_HELPERS[@]}"}; do

@@ -27,8 +27,8 @@ use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::{CloakDestination, LocalSubRoute};
 use cloak_preferences::PreferenceStatus;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, agent_details_strip, break_ui_toolbar, choice_btn,
-    notice_banner, pick, quiet_value,
+    BreakUiMode, NoticeTone, agent_details_strip, break_ui_toolbar, notice_banner, pick,
+    quiet_value, v_choice, v_ghost,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -154,60 +154,59 @@ impl WorkspaceWindow {
         let active_spec = page_spec(active_page);
         let active_pillar = pillar_spec(active_spec.pillar);
         let attention = pending_prefs + inbox_n;
+        let nav_bar = |id: &'static str, py_dense: bool, cx: &App| {
+            let b = h_flex()
+                .id(id)
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .gap_1p5()
+                .flex_wrap()
+                .border_b_1()
+                .border_color(cx.theme().border);
+            if py_dense {
+                b.py_1p5().bg(cx.theme().secondary)
+            } else {
+                b.py_2()
+            }
+        };
 
         v_flex()
             .id("local-sphere-root")
             .size_full()
             .min_w_0()
             .child(
-                h_flex()
-                    .id("local-pillar-bar")
-                    .w_full()
-                    .min_w_0()
-                    .px_3()
-                    .py_2()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .children(LOCAL_PILLARS.iter().map(|pillar| {
+                nav_bar("local-pillar-bar", false, cx).children(LOCAL_PILLARS.iter().map(
+                    |pillar| {
                         let target = pillar.default_page;
                         let label = if pillar.id == LocalPillar::InboxProfile && attention > 0 {
                             format!("{} ({attention})", pillar.label)
                         } else {
                             pillar.label.to_owned()
                         };
-                        choice_btn(
+                        v_choice(
                             pillar.element_id,
                             label,
                             pillar.id == active_pillar.id,
-                            cx.listener(move |this, _, _, cx| this.navigate_local_page(target, cx)),
+                            move |t, cx| t.navigate_local_page(target, cx),
+                            cx,
                         )
-                    })),
+                    },
+                )),
             )
             .when(active_pillar.pages.len() > 1, |el| {
-                el.child(
-                    h_flex()
-                        .id("local-subpage-bar")
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .py_1p5()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .bg(cx.theme().secondary)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .children(active_pillar.pages.iter().copied().map(|pg| {
-                            let spec = page_spec(pg);
-                            choice_btn(
-                                spec.element_id,
-                                spec.title,
-                                pg == active_page,
-                                cx.listener(move |this, _, _, cx| this.navigate_local_page(pg, cx)),
-                            )
-                        })),
-                )
+                el.child(nav_bar("local-subpage-bar", true, cx).children(
+                    active_pillar.pages.iter().copied().map(|pg| {
+                        let spec = page_spec(pg);
+                        v_choice(
+                            spec.element_id,
+                            spec.title,
+                            pg == active_page,
+                            move |t, cx| t.navigate_local_page(pg, cx),
+                            cx,
+                        )
+                    }),
+                ))
             })
             .when(show_spec, |el| {
                 let spec_md = active_spec.agent_details.markdown_summary();
@@ -219,7 +218,7 @@ impl WorkspaceWindow {
                         .child(agent_details_strip(
                             &active_spec.agent_details,
                             move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(spec_md.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(spec_md.clone()))
                             },
                             cx,
                         ))
@@ -239,13 +238,11 @@ impl WorkspaceWindow {
                             Some(msg.into()),
                             cx,
                         )))
-                        .child(act_btn(
+                        .child(v_ghost(
                             "local-status-dismiss",
                             "Dismiss",
-                            Btn::Ghost,
-                            cx.listener(|this, _, _, cx| {
-                                this.update_local_ui(cx, |s| s.status_notice = None);
-                            }),
+                            |t, cx| t.update_local_ui(cx, |s| s.status_notice = None),
+                            cx,
                         )),
                 )
             })
@@ -324,7 +321,7 @@ impl WorkspaceWindow {
                 move |mode, _, cx| {
                     let m = *mode;
                     let _ = entity.update(cx, |this, cx| {
-                        this.update_local_ui(cx, |s| s.break_ui_mode = m);
+                        this.update_local_ui(cx, |s| s.break_ui_mode = m)
                     });
                 },
                 cx,
@@ -332,25 +329,23 @@ impl WorkspaceWindow {
             .child(
                 h_flex()
                     .gap_1()
-                    .child(choice_btn(
+                    .child(v_choice(
                         "local-break-ui-agent-spec",
                         pick(show_spec, "Agent Spec: ON", "Agent Spec"),
                         show_spec,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_local_ui(cx, |s| {
-                                s.show_agent_details = !s.show_agent_details
-                            });
-                        }),
+                        |t, cx| {
+                            t.update_local_ui(cx, |s| s.show_agent_details = !s.show_agent_details)
+                        },
+                        cx,
                     ))
-                    .child(choice_btn(
+                    .child(v_choice(
                         "local-break-ui-320px",
                         pick(narrow_320, "320px: ON", "320px pane"),
                         narrow_320,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_local_ui(cx, |s| {
-                                s.narrow_320_preview = !s.narrow_320_preview
-                            });
-                        }),
+                        |t, cx| {
+                            t.update_local_ui(cx, |s| s.narrow_320_preview = !s.narrow_320_preview)
+                        },
+                        cx,
                     )),
             )
     }

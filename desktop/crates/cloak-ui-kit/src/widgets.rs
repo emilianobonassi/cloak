@@ -191,11 +191,11 @@ pub fn act_btn(
     btn(id, label, kind, false, on_click)
 }
 
-pub fn view_btn<V: 'static>(
+pub fn v_btn<V: 'static>(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     kind: Btn,
-    disabled: bool,
+    dis: bool,
     f: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> Button {
@@ -203,45 +203,55 @@ pub fn view_btn<V: 'static>(
         id,
         label,
         kind,
-        disabled,
+        dis,
         cx.listener(move |v, _, _, cx| f(v, cx)),
     )
 }
 
-pub fn view_act<V: 'static>(
+pub fn v_ghost<V: 'static>(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
-    kind: Btn,
     f: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> Button {
-    view_btn(id, label, kind, false, f, cx)
+    v_btn(id, label, Btn::Ghost, false, f, cx)
 }
 
-pub fn view_choice<V: 'static>(
+pub fn v_primary<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    dis: bool,
+    f: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Button {
+    v_btn(id, label, Btn::Primary, dis, f, cx)
+}
+
+pub fn v_choice<V: 'static>(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
     f: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> Button {
-    view_act(
+    v_btn(
         id,
         label,
         if active { Btn::Primary } else { Btn::Ghost },
+        false,
         f,
         cx,
     )
 }
 
-pub fn view_action_row<V: 'static>(
+pub fn v_row_btn<V: 'static>(
     title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
     action: (impl Into<ElementId>, impl Into<SharedString>, Btn, bool),
     f: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> AnyElement {
-    let b = view_btn(action.0, action.1, action.2, action.3, f, cx);
+    let b = v_btn(action.0, action.1, action.2, action.3, f, cx);
     row_sub(title, subtitle, b, cx)
 }
 
@@ -1062,8 +1072,24 @@ pub struct QrMatrix {
 
 impl QrMatrix {
     #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.size > 0
+            && self
+                .size
+                .checked_mul(self.size)
+                .is_some_and(|n| self.modules.len() == n)
+    }
+
+    #[inline]
     pub fn get(&self, x: usize, y: usize) -> bool {
-        self.modules[y * self.size + x]
+        if x >= self.size || y >= self.size {
+            return false;
+        }
+        y.checked_mul(self.size)
+            .and_then(|row| row.checked_add(x))
+            .and_then(|idx| self.modules.get(idx))
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -1080,7 +1106,8 @@ pub fn encode_qr(payload: &[u8]) -> Option<Arc<QrMatrix>> {
         .into_iter()
         .map(|c| c == qrcode::Color::Dark)
         .collect();
-    Some(Arc::new(QrMatrix { size, modules }))
+    let matrix = QrMatrix { size, modules };
+    matrix.is_valid().then(|| Arc::new(matrix))
 }
 
 /// Renders a pre-encoded, camera-scannable monochrome QR symbol on a solid white card with a full
@@ -1091,12 +1118,17 @@ pub fn qr_code_card(
     target_px: f32,
     cx: &App,
 ) -> AnyElement {
-    let Some(matrix) = matrix else {
+    let Some(matrix) = matrix.filter(|m| m.is_valid()) else {
         return quiet_value("QR payload exceeds capacity — copy link instead.", cx)
             .into_any_element();
     };
+    let safe_target = if target_px.is_finite() && target_px > 0.0 {
+        target_px
+    } else {
+        160.0
+    };
     let total_mods = matrix.size + QR_QUIET_MODULES * 2;
-    let cell_px = (target_px / total_mods as f32).floor().max(2.0);
+    let cell_px = (safe_target / total_mods as f32).floor().max(2.0);
     let side_px = cell_px * total_mods as f32;
 
     let qr_canvas = canvas(

@@ -9,7 +9,7 @@ use cloak_core::privacy_shield::PrivacyShield;
 use cloak_desktop_service::ConversationThread;
 use cloak_ui_kit::{
     Btn, NoticeTone, PrivacyBadgeTone, banner, format_bytes, grouped_rows, human_plural,
-    metrics_rows, page_header, pick, view_action_row,
+    metrics_rows, page_header, pick, v_primary, v_row_btn,
 };
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -78,7 +78,6 @@ pub(crate) fn build_scrubbed_recipe_preview(
         }
         thread_count += 1;
         raw_turn_count += msgs.len();
-
         let (mut pending_sys, mut ix) = (None::<String>, 0usize);
         while ix < msgs.len() {
             let (role, content) = &msgs[ix];
@@ -186,7 +185,7 @@ impl WorkspaceWindow {
             move |_| build_scrubbed_recipe_preview(fmt, &threads),
             move |s, res, _| {
                 s.recipe_running = false;
-                let notice = if res.raw_turn_count == 0 {
+                s.status_notice = Some(if res.raw_turn_count == 0 {
                     format!("No local conversation turns available for {fmt} preview (0 threads with messages). Start a local chat first.")
                 } else {
                     format!(
@@ -199,9 +198,8 @@ impl WorkspaceWindow {
                         format_bytes(res.output_bytes as u64),
                         human_plural(res.approx_tokens, "token", "tokens"),
                     )
-                };
+                });
                 s.recipe_preview = Some(res);
-                s.status_notice = Some(notice);
             },
             cx,
         );
@@ -218,8 +216,7 @@ impl WorkspaceWindow {
                 NoticeTone::InfoBlue,
                 "No Local Conversation Turns to Export",
                 format!(
-                    "Inspected local workspace threads for {} (0 threads with messages). Start a \
-                     local conversation in Chat first.",
+                    "Inspected local workspace threads for {} (0 threads with messages). Start a local conversation in Chat first.",
                     res.format
                 ),
                 cx,
@@ -231,6 +228,23 @@ impl WorkspaceWindow {
             res.truncated_preview,
             " Preview shows complete leading JSONL lines; Copy copies full scrubbed JSONL.",
             "",
+        );
+        let copy_btn = v_primary(
+            "recipe-preview-copy-btn",
+            "Copy Scrubbed JSONL",
+            false,
+            move |t, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_jsonl.clone()));
+                t.set_local_status_notice(
+                    "Copied full scrubbed recipe JSONL to clipboard.".into(),
+                    cx,
+                );
+            },
+            cx,
+        );
+        let clear_cb = ws_cb(
+            |t, cx| t.update_local_ui(cx, |s| s.recipe_preview = None),
+            cx,
         );
         v_flex()
             .w_full()
@@ -284,31 +298,10 @@ impl WorkspaceWindow {
                         ),
                         res.preview_excerpt,
                     ),
-                    (
-                        "Clear Preview",
-                        "Clear",
-                        ws_cb(
-                            |t, cx| t.update_local_ui(cx, |s| s.recipe_preview = None),
-                            cx,
-                        ),
-                    ),
+                    ("Clear Preview", "Clear", clear_cb),
                 )
                 .mono_body()
-                .primary(Some((
-                    "recipe-preview-copy-btn",
-                    "Copy Scrubbed JSONL",
-                    false,
-                    ws_cb(
-                        move |t, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_jsonl.clone()));
-                            t.set_local_status_notice(
-                                "Copied full scrubbed recipe JSONL to clipboard.".into(),
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                ))),
+                .primary(Some(copy_btn)),
             )
             .into_any_element()
     }
@@ -328,7 +321,12 @@ impl WorkspaceWindow {
         let threads = ws.thread_summaries.len();
         let msgs: usize = ws.thread_summaries.iter().map(|t| t.message_count).sum();
         let preview_el = preview.map(|r| self.render_recipe_preview_section(r, cx));
-
+        const FMTS: &[(&str, &str)] = &[
+            ("ChatML JSONL", "ChatML JSONL"),
+            ("ShareGPT JSONL", "ShareGPT JSONL"),
+            ("DPO JSONL", "DPO JSONL"),
+            ("GRPO JSONL", "GRPO JSONL"),
+        ];
         local_page_shell("local-recipes-page")
             .child(page_header(
                 "Local Recipes & Data Builders",
@@ -349,16 +347,7 @@ impl WorkspaceWindow {
                     self.local_choice_row(
                         "Export Dataset Format",
                         "Secrets are scrubbed with PrivacyShield::scrub_secrets before formatting.",
-                        (
-                            "recipe-fmt",
-                            &[
-                                ("ChatML JSONL", "ChatML JSONL"),
-                                ("ShareGPT JSONL", "ShareGPT JSONL"),
-                                ("DPO JSONL", "DPO JSONL"),
-                                ("GRPO JSONL", "GRPO JSONL"),
-                            ],
-                            fmt,
-                        ),
+                        ("recipe-fmt", FMTS, fmt),
                         |s, lbl| {
                             if s.recipe_format != lbl {
                                 s.recipe_format = lbl;
@@ -367,7 +356,7 @@ impl WorkspaceWindow {
                         },
                         cx,
                     ),
-                    view_action_row(
+                    v_row_btn(
                         "Generate Scrubbed Recipe Preview",
                         format!(
                             "Target format: {fmt} · Live workspace: {} ({}).",

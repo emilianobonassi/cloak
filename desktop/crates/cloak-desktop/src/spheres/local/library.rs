@@ -4,7 +4,7 @@
 
 use crate::spheres::local::break_ui::{media_items_for_mode, rag_hits_for_mode};
 use crate::spheres::local::content_tools::{
-    ClampedPreviewCard, ClickCallback, bordered_alert_card, read_input_raw,
+    ClampedPreviewCard, ClickCb, bordered_alert_card, read_input_raw,
     reject_windows_reparse_points, ws_cb,
 };
 use crate::spheres::local::registry::{
@@ -19,7 +19,8 @@ use cloak_desktop_service::ProjectGrant;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, banner, btn, btn_pair, compact_label,
     end_truncate, format_bytes, human_plural, metrics_rows, middle_truncate, page_header, pick,
-    quiet_value, row_wrap, selectable_mono, selectable_text, view_act, view_btn, window_mount_hook,
+    quiet_value, row_wrap, selectable_mono, selectable_text, v_btn, v_ghost, v_primary,
+    window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -296,8 +297,7 @@ pub(super) fn ensure_library_rag_observers(
     if mask == 0b111 {
         return;
     }
-    let mut new_subs = Vec::new();
-    let mut added = 0u8;
+    let (mut new_subs, mut added) = (Vec::new(), 0u8);
     if mask & 1 == 0 {
         added |= 1;
         new_subs.push(cx.observe(&ws.session, |this, session, cx| {
@@ -325,17 +325,13 @@ pub(super) fn ensure_library_rag_observers(
             let ui = local_ui_entity(&ws.window_id, cx).read(cx);
             (ui.rag_filter_input.clone(), ui.website_search_input.clone())
         };
-        if mask & 2 == 0
-            && let Some(s) = sub_input_notify(rag_inp, cx)
-        {
-            added |= 2;
-            new_subs.push(s);
-        }
-        if mask & 4 == 0
-            && let Some(s) = sub_input_notify(web_inp, cx)
-        {
-            added |= 4;
-            new_subs.push(s);
+        for (bit, inp) in [(2u8, rag_inp), (4u8, web_inp)] {
+            if mask & bit == 0
+                && let Some(s) = sub_input_notify(inp, cx)
+            {
+                added |= bit;
+                new_subs.push(s);
+            }
         }
     }
     if added != 0 {
@@ -431,11 +427,12 @@ fn scan_approved_folder_off_thread(
     root: PathBuf,
     active: Arc<AtomicBool>,
 ) -> Result<Option<FolderIndexHandle>, String> {
-    if !active.load(Ordering::Acquire) {
+    let alive = || active.load(Ordering::Acquire);
+    if !alive() {
         return Ok(None);
     }
     let canon = inspect_approved_folder_safe(&root)?;
-    if !active.load(Ordering::Acquire) {
+    if !alive() {
         return Ok(None);
     }
     let mut db = LocalFolderRagIndex::in_memory()
@@ -444,12 +441,12 @@ fn scan_approved_folder_off_thread(
         .add_and_index_folder(&canon)
         .map_err(|e| format!("Could not index folder '{grant_name}': {e}"))?;
     let mut media = Vec::new();
-    if active.load(Ordering::Acquire)
+    if alive()
         && let Ok(col) = MediaCollection::open(&canon)
         && let Ok((paths, _)) = col.paths()
     {
         for (ix, rel) in paths.into_iter().take(MAX_MEDIA_DIGEST_FILES).enumerate() {
-            if !active.load(Ordering::Acquire) {
+            if !alive() {
                 return Ok(None);
             }
             let Ok(bytes) = col.source(&rel) else {
@@ -470,15 +467,13 @@ fn scan_approved_folder_off_thread(
             });
         }
     }
-    Ok(active
-        .load(Ordering::Acquire)
-        .then(|| FolderIndexHandle::Ready {
-            grant_name,
-            folder_root: canon,
-            summary,
-            index: Arc::new(Mutex::new(db)),
-            media,
-        }))
+    Ok(alive().then(|| FolderIndexHandle::Ready {
+        grant_name,
+        folder_root: canon,
+        summary,
+        index: Arc::new(Mutex::new(db)),
+        media,
+    }))
 }
 
 fn run_live_rag_query(
@@ -486,10 +481,11 @@ fn run_live_rag_query(
     query: String,
     active: Arc<AtomicBool>,
 ) -> Vec<LiveRagHit> {
+    let alive = || active.load(Ordering::Acquire);
     let trimmed = query.trim();
     let mut scored: Vec<(f64, LiveRagHit)> = Vec::new();
     for (gid, gname, root, fid, index) in handles {
-        if !active.load(Ordering::Acquire) {
+        if !alive() {
             return Vec::new();
         }
         let Ok(db) = index.lock() else { continue };
@@ -499,7 +495,7 @@ fn run_live_rag_query(
             };
             'browse: for doc in docs {
                 for (p_ix, p) in doc.passages.into_iter().enumerate() {
-                    if !active.load(Ordering::Acquire) {
+                    if !alive() {
                         return Vec::new();
                     }
                     scored.push((
@@ -525,7 +521,7 @@ fn run_live_rag_query(
             }
         } else if let Ok(hits) = db.scoped_search(Some(&fid), trimmed, MAX_SEARCH_HITS) {
             for (ix, h) in hits.into_iter().enumerate() {
-                if !active.load(Ordering::Acquire) {
+                if !alive() {
                     return Vec::new();
                 }
                 let tags = h
@@ -562,18 +558,16 @@ fn run_live_rag_query(
 }
 
 fn run_renewal_audit_off_thread(grants: Vec<PathBuf>, active: Arc<AtomicBool>) -> Option<String> {
-    if !active.load(Ordering::Acquire) {
+    let alive = || active.load(Ordering::Acquire);
+    if !alive() {
         return None;
     }
     if grants.is_empty() {
-        return Some(
-            "Renewal report: 0 approved folders granted. Grant a folder in Memory & Projects first."
-                .into(),
-        );
+        return Some("Renewal report: 0 approved folders granted. Grant a folder in Memory & Projects first.".into());
     }
     let (mut ok, mut flagged, mut files, mut chunks) = (0, 0, 0, 0);
     for path in grants {
-        if !active.load(Ordering::Acquire) {
+        if !alive() {
             return None;
         }
         match inspect_approved_folder_safe(&path).and_then(|c| {
@@ -589,7 +583,7 @@ fn run_renewal_audit_off_thread(grants: Vec<PathBuf>, active: Arc<AtomicBool>) -
             Err(_) => flagged += 1,
         }
     }
-    active.load(Ordering::Acquire).then(|| {
+    alive().then(|| {
         format!(
             "Renewal audit complete: {} readable, {flagged} flagged/symlinked, {} indexed ({}), .env & key files excluded.",
             human_plural(ok, "folder", "folders"),
@@ -603,7 +597,7 @@ fn run_renewal_audit_off_thread(grants: Vec<PathBuf>, active: Arc<AtomicBool>) -
 struct ResponsiveRescanButton {
     id: &'static str,
     disabled: bool,
-    on_click: ClickCallback,
+    on_click: ClickCb,
 }
 
 impl RenderOnce for ResponsiveRescanButton {
@@ -940,8 +934,7 @@ impl WorkspaceWindow {
         if !self.grant_still_active_for_root(&root) {
             return self.record_freshness_failure(
                 &rag,
-                "Approved folder access was revoked. Re-grant and rescan before using this citation."
-                    .into(),
+                "Approved folder access was revoked. Re-grant and rescan before using this citation.".into(),
                 cx,
             );
         }
@@ -957,8 +950,7 @@ impl WorkspaceWindow {
                 if !this.grant_still_active_for_root(&root) {
                     return this.record_freshness_failure(
                         rag_done,
-                        "Approved folder access was revoked while verifying. Re-grant and rescan first."
-                            .into(),
+                        "Approved folder access was revoked while verifying. Re-grant and rescan first.".into(),
                         cx,
                     );
                 }
@@ -987,10 +979,10 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> (Option<AnyElement>, Option<AnyElement>) {
         let err_el = err.map(|msg| {
-            let btn = view_act(
+            let b = v_primary(
                 err_meta.0,
                 "Rescan Folders",
-                Btn::Primary,
+                false,
                 |t, cx| t.trigger_manual_rag_rescan(cx),
                 cx,
             );
@@ -1000,13 +992,20 @@ impl WorkspaceWindow {
                 err_meta.2,
                 err_meta.1,
                 msg,
-                Some(btn.into_any_element()),
+                Some(b.into_any_element()),
                 cx,
             )
         });
         let ex_el = excerpt.map(|ex| {
             let rag_d = rag.clone();
             let pfx = pick(ex.is_media, "Verified Media Digest", "Verified Passage");
+            let close_cb = ws_cb(
+                move |_, cx| {
+                    rag_d.update(cx, |st, _| st.verified_excerpt = None);
+                    cx.notify();
+                },
+                cx,
+            );
             ClampedPreviewCard::new(
                 "rag-verified-excerpt",
                 (
@@ -1015,17 +1014,7 @@ impl WorkspaceWindow {
                     ex.citation_or_digest,
                     ex.body,
                 ),
-                (
-                    "Close Preview",
-                    "Close",
-                    ws_cb(
-                        move |_, cx| {
-                            rag_d.update(cx, |st, _| st.verified_excerpt = None);
-                            cx.notify();
-                        },
-                        cx,
-                    ),
-                ),
+                ("Close Preview", "Close", close_cb),
             )
             .into_any_element()
         });
@@ -1234,7 +1223,7 @@ impl WorkspaceWindow {
                 sess.locked || grants.is_empty(),
                 cx,
             ))
-            .child(view_btn(
+            .child(v_btn(
                 "library-renewal-report-btn",
                 pick(ren_run, "Auditing…", "Renewal Report"),
                 Btn::Ghost,
@@ -1242,18 +1231,18 @@ impl WorkspaceWindow {
                 |t, cx| t.trigger_renewal_audit(cx),
                 cx,
             ))
-            .child(view_act(
+            .child(v_primary(
                 "library-open-archive-btn",
                 "Export .cloaklibrary",
-                Btn::Primary,
+                false,
                 |t, cx| t.navigate_local_page(LocalPage::Archive, cx),
                 cx,
             ))
             .into_any_element();
-        let empty_act = view_act(
+        let empty_act = v_primary(
             "library-empty-open-projects",
             "Manage Approved Folders",
-            Btn::Primary,
+            false,
             |t, cx| t.navigate_local_page(LocalPage::MemoryProjects, cx),
             cx,
         )
@@ -1352,10 +1341,9 @@ impl WorkspaceWindow {
             .into_iter()
             .map(|(pfx, lbl, act)| {
                 let h = hit.clone();
-                view_act(
+                v_ghost(
                     format!("{pfx}{}", hit.id),
                     lbl,
-                    Btn::Ghost,
                     move |t, cx| t.handle_rag_hit_action(&h, act, cx),
                     cx,
                 )
@@ -1506,17 +1494,15 @@ impl WorkspaceWindow {
                     MediaRowItem::Live(m) => {
                         let (mc, ma) = (m.clone(), m.clone());
                         let btns = btn_pair(
-                            view_act(
+                            v_ghost(
                                 format!("media-verify-copy-{}", m.id),
                                 "Verify & Copy",
-                                Btn::Ghost,
                                 move |t, cx| t.handle_media_action(&mc, CitationAction::Copy, cx),
                                 cx,
                             ),
-                            view_act(
+                            v_ghost(
                                 format!("media-attach-{}", m.id),
                                 "Attach",
-                                Btn::Ghost,
                                 move |t, cx| t.handle_media_action(&ma, CitationAction::Attach, cx),
                                 cx,
                             ),

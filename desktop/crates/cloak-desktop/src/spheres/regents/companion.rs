@@ -14,7 +14,7 @@ use cloak_ui_kit::{
     Btn, NoticeTone, QrMatrix, act_btn, action_row, banner, btn, btn_pair, col, end_truncate,
     grouped_rows, human_plural, input_bar, kv_sub, middle_truncate, modal_frame, muted_card_box,
     padded_notice, pick, qr_code_card, quiet_value, row_sub, row_wrap, section_heading_xs,
-    section_sub, view_act, view_action_row, view_btn, view_choice,
+    section_sub, v_btn, v_choice, v_ghost, v_primary, v_row_btn,
 };
 use gpui_kit::component::{ActiveTheme as _, button::Button, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -65,10 +65,9 @@ impl RegentsWorkbenchView {
         notice: &'static str,
         cx: &mut Context<Self>,
     ) -> Button {
-        view_act(
+        v_ghost(
             id,
             label,
-            Btn::Ghost,
             move |t, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
                 t.status_notice = Some(notice.into());
@@ -87,7 +86,7 @@ impl RegentsWorkbenchView {
         let now = chrono::Utc::now().timestamp();
         let mut acct_rows: Vec<AnyElement> = Vec::new();
         match &self.account_state {
-            PkceDeviceLinkState::Disconnected => acct_rows.push(view_action_row(
+            PkceDeviceLinkState::Disconnected => acct_rows.push(v_row_btn(
                 "Link Regents Account",
                 "Not connected · Single-use RFC 7636 PKCE S256 device code",
                 (
@@ -117,7 +116,7 @@ impl RegentsWorkbenchView {
                 } else {
                     "PKCE challenge expired — cancel and prepare a fresh link.".into()
                 };
-                acct_rows.push(view_action_row(
+                acct_rows.push(v_row_btn(
                     "PKCE S256 Challenge Prepared",
                     sub,
                     ("regents-cancel-pkce", "Cancel", Btn::Ghost, false),
@@ -162,10 +161,9 @@ impl RegentsWorkbenchView {
                 _ => format!("{} · {}", order.payment_rail, order.verdict),
             };
             let right = if order.package_ready {
-                view_btn(
+                v_primary(
                     format!("tt-download-{}", order.id),
                     "Verify Digest",
-                    Btn::Primary,
                     !allowed || sess.locked,
                     move |t, cx| t.verify_and_download_techtree_order(&oid, cx),
                     cx,
@@ -243,7 +241,7 @@ impl RegentsWorkbenchView {
         };
         let hdr_btns = row_wrap()
             .gap_1()
-            .child(view_btn(
+            .child(v_btn(
                 "phone-refresh-status",
                 "Refresh",
                 Btn::Ghost,
@@ -251,10 +249,9 @@ impl RegentsWorkbenchView {
                 |t, cx| t.refresh_companion_status(false, cx),
                 cx,
             ))
-            .child(view_btn(
+            .child(v_primary(
                 "phone-create-qr",
                 pick(comp.invite.is_some(), "Regenerate QR", "Prepare 5m QR"),
-                Btn::Primary,
                 !can_pair,
                 |t, cx| t.start_companion_pairing_invite(cx),
                 cx,
@@ -274,25 +271,24 @@ impl RegentsWorkbenchView {
             let rem = inv.expires_at_unix - now;
             if rem <= 0 {
                 let acts = btn_pair(
-                    view_btn(
+                    v_primary(
                         "phone-regen-expired-qr",
                         "Regenerate",
-                        Btn::Primary,
                         !can_pair,
                         |t, cx| t.start_companion_pairing_invite(cx),
                         cx,
                     ),
-                    view_act(
+                    v_ghost(
                         "phone-clear-qr",
                         "Cancel",
-                        Btn::Ghost,
                         |t, cx| t.cancel_companion_invite(cx),
                         cx,
                     ),
                 );
                 rows.push(row_sub(
                     "Pairing QR Expired",
-                    "This 5-minute pairing invitation expired. Generate a fresh QR to pair your phone.",
+                    "This 5-minute pairing invitation expired. Generate a fresh QR to pair your \
+                     phone.",
                     acts,
                     cx,
                 ));
@@ -309,14 +305,13 @@ impl RegentsWorkbenchView {
                     .unwrap_or("LAN");
                 let qr_acts = row_wrap()
                     .gap_1()
-                    .child(view_act(
+                    .child(v_ghost(
                         "phone-copy-qr-link",
                         "Copy Pairing Link",
-                        Btn::Ghost,
                         |t, cx| t.copy_companion_invite_url(cx),
                         cx,
                     ))
-                    .child(view_btn(
+                    .child(v_btn(
                         "phone-regen-qr",
                         "Regenerate",
                         Btn::Ghost,
@@ -324,10 +319,9 @@ impl RegentsWorkbenchView {
                         |t, cx| t.start_companion_pairing_invite(cx),
                         cx,
                     ))
-                    .child(view_act(
+                    .child(v_ghost(
                         "phone-clear-qr",
                         "Cancel",
-                        Btn::Ghost,
                         |t, cx| t.cancel_companion_invite(cx),
                         cx,
                     ));
@@ -355,15 +349,14 @@ impl RegentsWorkbenchView {
                 .map(|r| middle_truncate(r, 18))
                 .unwrap_or_else(|| "pending".into());
             let acts = btn_pair(
-                view_btn(
+                v_primary(
                     "phone-approve-pending",
                     "Allow",
-                    Btn::Primary,
                     !can_pair,
                     |t, cx| t.resolve_pending_companion_device(true, cx),
                     cx,
                 ),
-                view_btn(
+                v_btn(
                     "phone-deny-pending",
                     "Deny",
                     Btn::Ghost,
@@ -392,7 +385,7 @@ impl RegentsWorkbenchView {
             };
             let short_id: String = dev.id.chars().take(8).collect();
             let kind = pick(dev.device_kind.is_empty(), "phone", &dev.device_kind);
-            rows.push(view_action_row(
+            rows.push(v_row_btn(
                 format!("{} ({kind})", dev.name),
                 format!(
                     "ID {} · {caps_txt} · key={}",
@@ -410,7 +403,7 @@ impl RegentsWorkbenchView {
             ));
         }
         if comp.devices.is_empty() && (comp.paired_device.is_some() || persisted) {
-            rows.push(view_action_row(
+            rows.push(v_row_btn(
                 "Paired Companion Session",
                 "Disconnect removes the paired phone token from the encrypted companion store.",
                 ("phone-unpair-all", "Unpair", Btn::Ghost, unpair_dis),
@@ -471,7 +464,7 @@ impl RegentsWorkbenchView {
         for peer in &self.mesh_peers {
             let pid = peer.id.clone();
             let state = pick(!online, "Paused", pick(peer.enabled, "Ready", "Disabled"));
-            rows.push(view_action_row(
+            rows.push(v_row_btn(
                 format!("{} ({})", peer.name, peer.id),
                 format!(
                     "{} · spki:{}… · ed25519:{}… · {state}",
@@ -514,7 +507,7 @@ impl RegentsWorkbenchView {
                 ),
                 cx,
             ))
-            .child(view_btn(
+            .child(v_btn(
                 "aztec-create-handoff",
                 "New Intent",
                 Btn::Ghost,
@@ -578,16 +571,15 @@ impl RegentsWorkbenchView {
                 row_wrap()
                     .gap_1()
                     .when_some(valid_url.clone(), |r, u| {
-                        r.child(view_act(
+                        r.child(v_ghost(
                             format!("aztec-qr-toggle-{}", h.session_id),
                             pick(qr_open, "Hide QR", "Show QR"),
-                            Btn::Ghost,
                             move |t, cx| t.toggle_aztec_qr(sid_q.clone(), &u, cx),
                             cx,
                         ))
                     })
                     .when(!h.local_proof_verified, |r| {
-                        r.child(view_btn(
+                        r.child(v_btn(
                             format!("aztec-proof-{}", h.session_id),
                             "Stage Proof",
                             Btn::Ghost,
@@ -596,15 +588,14 @@ impl RegentsWorkbenchView {
                             cx,
                         ))
                     })
-                    .child(view_btn(
+                    .child(v_primary(
                         format!("aztec-approve-{}", h.session_id),
                         pick(staged, "Staged", "Stage Settlement"),
-                        Btn::Primary,
                         !can_approve,
                         move |t, cx| t.reconcile_aztec_handoff(&sid, true, cx),
                         cx,
                     ))
-                    .child(view_btn(
+                    .child(v_btn(
                         format!("aztec-decline-{}", h.session_id),
                         "Decline",
                         Btn::Ghost,
@@ -669,14 +660,13 @@ impl RegentsWorkbenchView {
         let now = chrono::Utc::now().timestamp();
         let comp_rows = self.build_companion_status_rows(sess, online, now, cx);
         let aztec_rows = self.build_aztec_queue_rows(sess, caps.os == "macos", now, cx);
-
         col()
             .id("regents-phone-companion-card")
             .child(section_sub(
                 "Phone Companion (cloak-handoff) & aztec-zktls Revolut Queue",
                 format!(
-                    "Bonjour {CLOAK_HANDOFF_BONJOUR_SERVICE} (port {CLOAK_HANDOFF_DEFAULT_PORT}) · \
-                     iOS (29229ad8) & Android (75f398ec)."
+                    "Bonjour {CLOAK_HANDOFF_BONJOUR_SERVICE} (port {CLOAK_HANDOFF_DEFAULT_PORT}) \
+                     · iOS (29229ad8) & Android (75f398ec)."
                 ),
                 cx,
             ))
@@ -736,7 +726,7 @@ impl RegentsWorkbenchView {
                     } else {
                         a.name.clone()
                     };
-                    view_choice(
+                    v_choice(
                         format!("siwa-select-{}", a.agent_id),
                         lbl,
                         self.selected_siwa_id.as_deref() == Some(a.agent_id.as_str()),

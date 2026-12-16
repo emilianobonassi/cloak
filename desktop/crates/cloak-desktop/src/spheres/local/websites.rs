@@ -19,6 +19,7 @@ use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use chrono::{SecondsFormat, Utc};
 use cloak_core::rag::LocalFolderRagIndex;
+use cloak_core::sidecar_integrity::verify_sidecar_before_spawn;
 use cloak_core::storage::{
     make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path, with_file_lock,
     write_owner_only_atomically,
@@ -26,14 +27,14 @@ use cloak_core::storage::{
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, banner, btn, btn_pair, end_truncate,
     grouped_rows, human_plural, input_bar, kv_sub, middle_truncate, page_header, pick, quiet_value,
-    row_sub, row_wrap, section_sub, selectable_row, view_act, view_btn,
+    row_sub, row_wrap, section_sub, selectable_row, v_btn, v_ghost, v_primary,
 };
 use gpui_kit::component::{input::Input, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -138,13 +139,13 @@ pub(crate) fn parse_website_import_url(raw: &str) -> Result<ParsedWebsiteUrl, St
         _ => return Err("Use an http or https website address without login details.".into()),
     };
     let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let bad = || "Enter a valid http:// or https:// website address.".to_owned();
     if auth.is_empty() || auth.contains('\\') {
-        return Err("Enter a valid http:// or https:// website address.".into());
+        return Err(bad());
     }
     if auth.contains('@') {
         return Err("Use an http or https website address without login details.".into());
     }
-    let bad = || "Enter a valid http:// or https:// website address.".to_owned();
     let (host_raw, port_raw, bracketed) = if let Some(after) = auth.strip_prefix('[') {
         let (inside, tail) = after.split_once(']').ok_or_else(bad)?;
         let port = match tail {
@@ -239,6 +240,28 @@ fn check_dns_ssrf_safe(parsed: &ParsedWebsiteUrl) -> Result<(), String> {
     Ok(())
 }
 
+fn bundled_cloak_web_candidates(bin: &str) -> Vec<PathBuf> {
+    let Ok(exe) = std::env::current_exe() else {
+        return Vec::new();
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return Vec::new();
+    };
+    let mut cands = vec![exe_dir.join("web-tools").join(bin)];
+    if let Some(p) = exe_dir.parent() {
+        for rel in [
+            "Resources/web-tools",
+            "Helpers/web-tools",
+            "Helpers",
+            "lib/regents-cloak/web-tools",
+            "lib/Regents Cloak/web-tools",
+        ] {
+            cands.push(p.join(rel).join(bin));
+        }
+    }
+    cands
+}
+
 /// Locates `cloak-web` across macOS (`Contents/Resources/web-tools/`), Windows
 /// (`$INSTDIR/web-tools/`), and Linux (`usr/lib/regents-cloak/web-tools/`).
 pub(crate) fn find_cloak_web_helper(data_dir: &Path) -> Option<PathBuf> {
@@ -249,24 +272,11 @@ pub(crate) fn find_cloak_web_helper(data_dir: &Path) -> Option<PathBuf> {
             .filter(|p| is_regular_non_symlink(p));
     }
     let bin = pick(cfg!(windows), "cloak-web.exe", "cloak-web");
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(exe_dir) = exe.parent()
+    if let Some(found) = bundled_cloak_web_candidates(bin)
+        .into_iter()
+        .find(|c| is_regular_non_symlink(c))
     {
-        let mut cands = vec![exe_dir.join("web-tools").join(bin)];
-        if let Some(p) = exe_dir.parent() {
-            for rel in [
-                "Resources/web-tools",
-                "Helpers/web-tools",
-                "Helpers",
-                "lib/regents-cloak/web-tools",
-                "lib/Regents Cloak/web-tools",
-            ] {
-                cands.push(p.join(rel).join(bin));
-            }
-        }
-        if let Some(found) = cands.into_iter().find(|c| is_regular_non_symlink(c)) {
-            return Some(found);
-        }
+        return Some(found);
     }
     let data_cand = data_dir.join("web-tools").join(bin);
     if is_regular_non_symlink(&data_cand) {
@@ -275,6 +285,28 @@ pub(crate) fn find_cloak_web_helper(data_dir: &Path) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(bin))
         .find(|c| c.is_file())
+}
+
+fn is_bundled_helper_path(helper: &Path) -> bool {
+    let bin = pick(cfg!(windows), "cloak-web.exe", "cloak-web");
+    bundled_cloak_web_candidates(bin)
+        .iter()
+        .any(|c| c == helper)
+}
+
+fn verify_bundled_web_tools(helper: &Path) -> Result<(), String> {
+    verify_sidecar_before_spawn(helper)
+        .map_err(|e| format!("Website capture helper integrity check failed: {e}"))?;
+    let fc_name = pick(cfg!(windows), "firecrawl-local.exe", "firecrawl-local");
+    if let Some(fc) = helper
+        .parent()
+        .map(|d| d.join(fc_name))
+        .filter(|p| p.is_file())
+    {
+        verify_sidecar_before_spawn(&fc)
+            .map_err(|e| format!("Bundled firecrawl-local integrity check failed: {e}"))?;
+    }
+    Ok(())
 }
 
 fn build_cloak_web_command(helper: &Path, args: &[String]) -> Command {
@@ -297,6 +329,11 @@ fn build_cloak_web_command(helper: &Path, args: &[String]) -> Command {
     }
     let mut cmd = Command::new(helper);
     cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd
 }
 
@@ -309,6 +346,7 @@ fn terminate_web_child(child: &mut Child, job: Option<&cloak_core::ProcessJobObj
 }
 
 /// Runs `cloak-web` off the UI thread with SSRF checks, bounded output, and cancellation.
+/// Keeps `stdin` piped open because `web-tools/cloak_web.py` treats stdin EOF as `"cancel"`.
 pub(crate) fn run_cloak_web_import(
     data_dir: &Path,
     raw_url: &str,
@@ -320,6 +358,9 @@ pub(crate) fn run_cloak_web_import(
         return Ok(None);
     }
     let helper = find_cloak_web_helper(data_dir).ok_or_else(|| HELPER_MISSING_MSG.to_owned())?;
+    if is_bundled_helper_path(&helper) {
+        verify_bundled_web_tools(&helper)?;
+    }
     check_dns_ssrf_safe(&parsed)?;
     if cancel.load(Ordering::Acquire) {
         return Ok(None);
@@ -332,7 +373,7 @@ pub(crate) fn run_cloak_web_import(
         parsed.normalized.clone(),
     ];
     let mut child = build_cloak_web_command(&helper, &args)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -344,6 +385,7 @@ pub(crate) fn run_cloak_web_import(
             }
         })?;
     let job = cloak_core::ProcessJobObject::attach_pid(child.id()).ok();
+    let mut stdin_pipe = child.stdin.take();
     let stdout = child
         .stdout
         .take()
@@ -373,12 +415,17 @@ pub(crate) fn run_cloak_web_import(
     let deadline = Instant::now() + WEBSITE_IMPORT_TIMEOUT;
     let status = loop {
         if cancel.load(Ordering::Acquire) {
+            if let Some(mut s) = stdin_pipe.take() {
+                let _ = s.write_all(b"cancel\n");
+                let _ = s.flush();
+            }
             terminate_web_child(&mut child, job.as_ref());
             return Ok(None);
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if Instant::now() >= deadline => {
+                drop(stdin_pipe.take());
                 terminate_web_child(&mut child, job.as_ref());
                 return Err(
                     "Website capture timed out before finishing. Check the URL and retry.".into(),
@@ -386,11 +433,13 @@ pub(crate) fn run_cloak_web_import(
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(25)),
             Err(e) => {
+                drop(stdin_pipe.take());
                 terminate_web_child(&mut child, job.as_ref());
                 return Err(format!("Website capture failed while waiting: {e}"));
             }
         }
     };
+    drop(stdin_pipe);
     if let Some(j) = &job {
         j.disarm();
     }
@@ -496,7 +545,8 @@ pub(crate) fn load_saved_websites_readonly(
     data_dir: &Path,
 ) -> (Vec<SavedWebsiteRecord>, Option<String>) {
     let legacy = is_regular_non_symlink(&data_dir.join("websites.sqlite3")).then(|| {
-        "Legacy websites.sqlite3 detected on disk (left untouched). GPUI snapshots persist to websites/library.json and websites/pages/."
+        "Legacy websites.sqlite3 detected on disk (left untouched). GPUI snapshots persist to \
+         websites/library.json and websites/pages/."
             .to_owned()
     });
     let paths = WebsitePaths::from(data_dir);
@@ -734,7 +784,7 @@ pub(crate) fn remove_saved_website(
         Err(e) => return Err(format!("inspect saved website pages before removal: {e}")),
     }
     update_website_library_locked(&paths.library, |recs| {
-        recs.retain(|r| r.id != id && is_safe_website_id(&r.id));
+        recs.retain(|r| r.id != id && is_safe_website_id(&r.id))
     })
     .map_err(|e| format!("update websites library: {e}"))
 }
@@ -742,6 +792,25 @@ pub(crate) fn remove_saved_website(
 enum SiteRowItem {
     Live(SavedWebsiteRecord),
     Preview(String, String, String),
+}
+
+fn site_row_parts(item: &SiteRowItem, ix: usize, url_cap: usize) -> (String, String, String) {
+    match item {
+        SiteRowItem::Live(r) => (
+            format!("website-row-{}", r.id),
+            end_truncate(&r.title, 64),
+            format!(
+                "{} · {}",
+                middle_truncate(&r.url, url_cap),
+                website_record_meta(r)
+            ),
+        ),
+        SiteRowItem::Preview(u, t, m) => (
+            format!("website-row-{ix}"),
+            end_truncate(t, 64),
+            format!("{} · {m}", middle_truncate(u, url_cap)),
+        ),
+    }
 }
 
 impl WorkspaceWindow {
@@ -860,6 +929,11 @@ impl WorkspaceWindow {
     }
 
     fn commit_website_preview(&self, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.update_local_ui(cx, |s| {
+                s.status_notice = Some("Unlock Cloak before saving a website snapshot.".into())
+            });
+        }
         let mut extracted = None;
         let exp_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
             if let WebsiteImportPhase::Preview {
@@ -882,7 +956,7 @@ impl WorkspaceWindow {
         cx.notify();
         self.spawn_local_bg_guarded(
             (|s| &mut s.website_save_gen, exp_gen),
-            |_| true,
+            |sess| !sess.locked,
             move |dir| save_website_snapshot(&dir, &url, &preview),
             |s, saved, _| match saved {
                 Ok((rec, all)) => {
@@ -940,6 +1014,11 @@ impl WorkspaceWindow {
     }
 
     fn delete_saved_website(&self, id: String, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return self.update_local_ui(cx, |s| {
+                s.status_notice = Some("Unlock Cloak before removing a saved website.".into())
+            });
+        }
         let exp_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
             s.website_delete_gen = s.website_delete_gen.saturating_add(1);
             s.website_delete_gen
@@ -947,7 +1026,7 @@ impl WorkspaceWindow {
         let id_bg = id.clone();
         self.spawn_local_bg_guarded(
             (|s| &mut s.website_delete_gen, exp_gen),
-            |_| true,
+            |sess| !sess.locked,
             move |dir| remove_saved_website(&dir, &id_bg),
             move |s, removed, _| match removed {
                 Ok(all) => {
@@ -1040,20 +1119,20 @@ impl WorkspaceWindow {
         self.select_sphere(CloakSphere::Chat, window, cx);
     }
 
-    fn website_row_buttons(rec: &SavedWebsiteRecord, cx: &mut Context<Self>) -> Div {
+    fn website_row_buttons(rec: &SavedWebsiteRecord, locked: bool, cx: &mut Context<Self>) -> Div {
         let (ro, rid) = (rec.clone(), rec.id.clone());
         btn_pair(
-            view_act(
+            v_ghost(
                 format!("website-open-{}", rec.id),
                 "Open",
-                Btn::Ghost,
                 move |t, cx| t.open_saved_website(ro.clone(), 0, cx),
                 cx,
             ),
-            view_act(
+            v_btn(
                 format!("website-remove-{}", rec.id),
                 "Remove",
                 Btn::Ghost,
+                locked,
                 move |t, cx| t.delete_saved_website(rid.clone(), cx),
                 cx,
             ),
@@ -1063,6 +1142,7 @@ impl WorkspaceWindow {
     fn render_website_phase_card(
         &self,
         online_ok: bool,
+        locked: bool,
         cx: &mut Context<Self>,
     ) -> (bool, Option<AnyElement>) {
         let snap = match &local_ui_entity(&self.window_id, cx)
@@ -1098,20 +1178,17 @@ impl WorkspaceWindow {
         };
         let card = match snap {
             Err((retry_url, sc, msg)) => {
-                let dis = !online_ok || retry_url.trim().is_empty();
                 let acts = btn_pair(
-                    view_btn(
+                    v_primary(
                         "website-retry-btn",
                         "Retry",
-                        Btn::Primary,
-                        dis,
+                        !online_ok || retry_url.trim().is_empty(),
                         move |t, cx| t.start_website_import(retry_url.clone(), sc, cx),
                         cx,
                     ),
-                    view_act(
+                    v_ghost(
                         "website-failed-dismiss-btn",
                         "Dismiss",
-                        Btn::Ghost,
                         |t, cx| {
                             t.update_local_ui(cx, |s| {
                                 s.website_import_phase = WebsiteImportPhase::Idle
@@ -1145,6 +1222,23 @@ impl WorkspaceWindow {
                 } else {
                     format!(" Warnings: {}", preview.warnings.join(" "))
                 };
+                let save_btn = v_primary(
+                    "website-save-preview-btn",
+                    pick(saving, "Saving & Indexing…", "Save Snapshot"),
+                    saving || locked,
+                    |t, cx| t.commit_website_preview(cx),
+                    cx,
+                );
+                let discard_cb = ws_cb(
+                    |t, cx| {
+                        t.update_local_ui(cx, |s| {
+                            s.website_import_phase = WebsiteImportPhase::Idle;
+                            s.status_notice =
+                                Some("Discarded website preview without saving.".into());
+                        })
+                    },
+                    cx,
+                );
                 ClampedPreviewCard::new(
                     "website-preview",
                     (
@@ -1153,26 +1247,9 @@ impl WorkspaceWindow {
                         url,
                         excerpt,
                     ),
-                    (
-                        "Discard Preview",
-                        "Discard",
-                        ws_cb(
-                            |t, cx| {
-                                t.update_local_ui(cx, |s| {
-                                    s.website_import_phase = WebsiteImportPhase::Idle;
-                                    s.status_notice = Some("Discarded website preview without saving.".into());
-                                });
-                            },
-                            cx,
-                        ),
-                    ),
+                    ("Discard Preview", "Discard", discard_cb),
                 )
-                .primary(Some((
-                    "website-save-preview-btn",
-                    pick(saving, "Saving & Indexing…", "Save Snapshot"),
-                    saving,
-                    ws_cb(|t, cx| t.commit_website_preview(cx), cx),
-                )))
+                .primary(Some(save_btn))
                 .into_any_element()
             }
         };
@@ -1209,22 +1286,33 @@ impl WorkspaceWindow {
         };
         let next_btn = (total > 1).then(|| {
             let next_ix = (ix + 1) % total;
-            (
+            v_primary(
                 "website-reader-next-page-btn",
                 "Next Page",
                 false,
-                ws_cb(
-                    move |t, cx| {
-                        t.update_local_ui(cx, |s| {
-                            if let Some(open) = &mut s.website_opened {
-                                open.selected_page_ix = next_ix;
-                            }
-                        });
-                    },
-                    cx,
-                ),
+                move |t, cx| {
+                    t.update_local_ui(cx, |s| {
+                        if let Some(open) = &mut s.website_opened {
+                            open.selected_page_ix = next_ix;
+                        }
+                    });
+                },
+                cx,
             )
         });
+        let copy_btn = v_ghost(
+            "website-reader-copy-btn",
+            "Copy Markdown",
+            move |t, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
+                t.set_local_status_notice("Copied saved website Markdown to clipboard.".into(), cx);
+            },
+            cx,
+        );
+        let close_cb = ws_cb(
+            |t, cx| t.update_local_ui(cx, |s| s.website_opened = None),
+            cx,
+        );
         let q_click = q_in.clone();
         v_flex()
             .w_full()
@@ -1243,31 +1331,10 @@ impl WorkspaceWindow {
                         url,
                         body,
                     ),
-                    (
-                        "Close Reader",
-                        "Close",
-                        ws_cb(
-                            |t, cx| t.update_local_ui(cx, |s| s.website_opened = None),
-                            cx,
-                        ),
-                    ),
+                    ("Close Reader", "Close", close_cb),
                 )
                 .primary(next_btn)
-                .secondary(Some((
-                    "website-reader-copy-btn",
-                    "Copy Markdown",
-                    false,
-                    ws_cb(
-                        move |t, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
-                            t.set_local_status_notice(
-                                "Copied saved website Markdown to clipboard.".into(),
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                ))),
+                .secondary(Some(copy_btn)),
             )
             .child(input_bar(
                 "website-ask-ai-input",
@@ -1330,7 +1397,7 @@ impl WorkspaceWindow {
             .map(|(ix, hit)| {
                 let rec = by_id.get(hit.record_id.as_str()).copied().cloned();
                 let pix = hit.page_ix;
-                let open_b = view_btn(
+                let open_b = v_btn(
                     format!("website-search-open-{ix}"),
                     "Open Page",
                     Btn::Ghost,
@@ -1396,7 +1463,7 @@ impl WorkspaceWindow {
         );
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
-        let (importing, phase_card) = self.render_website_phase_card(online_ok, cx);
+        let (importing, phase_card) = self.render_website_phase_card(online_ok, sess.locked, cx);
         let reader_card = opened.map(|v| self.render_website_reader(v, q_in, sess.locked, cx));
         let search_card = (mode == BreakUiMode::Normal)
             .then(|| self.render_website_search_results(&raw_q, searching, &records, hits, cx))
@@ -1415,6 +1482,7 @@ impl WorkspaceWindow {
                 .collect()
         };
         let count = items.len();
+        let locked = sess.locked;
         let list_body: AnyElement = if items.is_empty() {
             render_empty_state(
                 "websites-empty",
@@ -1434,48 +1502,31 @@ impl WorkspaceWindow {
                 320.0,
                 &scroll,
                 cx,
-                move |_, ix, _, cx| match &rows[ix] {
-                    SiteRowItem::Live(r) => vrow_line(
-                        format!("website-row-{}", r.id),
-                        end_truncate(&r.title, 64),
-                        format!(
-                            "{} · {}",
-                            middle_truncate(&r.url, 56),
-                            website_record_meta(r)
-                        ),
-                        Self::website_row_buttons(r, cx),
-                        cx,
-                    ),
-                    SiteRowItem::Preview(u, t, m) => vrow_line(
-                        format!("website-row-{ix}"),
-                        end_truncate(t, 64),
-                        format!("{} · {m}", middle_truncate(u, 56)),
-                        quiet_value("BreakUI preview", cx),
-                        cx,
-                    ),
+                move |_, ix, _, cx| {
+                    let (id, title, sub) = site_row_parts(&rows[ix], ix, 56);
+                    match &rows[ix] {
+                        SiteRowItem::Live(r) => {
+                            vrow_line(id, title, sub, Self::website_row_buttons(r, locked, cx), cx)
+                        }
+                        SiteRowItem::Preview(..) => {
+                            vrow_line(id, title, sub, quiet_value("BreakUI preview", cx), cx)
+                        }
+                    }
                 },
             )
             .into_any_element()
         } else {
             let rows: Vec<AnyElement> = items
                 .iter()
-                .map(|item| match item {
-                    SiteRowItem::Live(r) => row_sub(
-                        end_truncate(&r.title, 64),
-                        format!(
-                            "{} · {}",
-                            middle_truncate(&r.url, 56),
-                            website_record_meta(r)
-                        ),
-                        Self::website_row_buttons(r, cx),
-                        cx,
-                    ),
-                    SiteRowItem::Preview(u, t, m) => kv_sub(
-                        t.clone(),
-                        format!("{} · {m}", middle_truncate(u, 64)),
-                        "BreakUI preview",
-                        cx,
-                    ),
+                .enumerate()
+                .map(|(ix, item)| {
+                    let (_, title, sub) = site_row_parts(item, ix, 64);
+                    match item {
+                        SiteRowItem::Live(r) => {
+                            row_sub(title, sub, Self::website_row_buttons(r, locked, cx), cx)
+                        }
+                        SiteRowItem::Preview(..) => kv_sub(title, sub, "BreakUI preview", cx),
+                    }
                 })
                 .collect();
             grouped_rows("websites-saved-group", rows, cx).into_any_element()
@@ -1483,18 +1534,16 @@ impl WorkspaceWindow {
 
         let url_c = url_in.clone();
         let cap_btn = if importing {
-            view_act(
+            v_ghost(
                 "website-cancel-btn",
                 "Cancel Capture",
-                Btn::Ghost,
                 |t, cx| t.cancel_website_import(cx),
                 cx,
             )
         } else {
-            view_btn(
+            v_primary(
                 "website-capture-btn",
                 "Import Preview",
-                Btn::Primary,
                 !online_ok,
                 move |t, cx| {
                     let raw = read_input_trimmed(&url_c, cx);
@@ -1505,10 +1554,9 @@ impl WorkspaceWindow {
             )
         };
         let hdr_right = row_wrap()
-            .child(view_act(
+            .child(v_ghost(
                 "websites-reload-btn",
                 "Reload",
-                Btn::Ghost,
                 |t, cx| t.sync_websites_readonly(true, cx),
                 cx,
             ))

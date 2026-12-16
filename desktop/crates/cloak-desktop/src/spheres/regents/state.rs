@@ -380,8 +380,7 @@ impl RegentsWorkbenchView {
                 };
                 if !still_ok {
                     this.companion.teardown();
-                    cx.notify();
-                    return;
+                    return cx.notify();
                 }
                 on_done(this, op_gen, out, cx);
             });
@@ -511,10 +510,7 @@ impl RegentsWorkbenchView {
                 let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
                 let ts = saved_ts.or_else(|| bridge.saved_tailscale_origin());
                 if lan.is_none() && ts.is_none() {
-                    return Err(
-                        "Connect to Wi-Fi / LAN (or configure an HTTPS Tailscale address) before generating a pairing QR."
-                            .into(),
-                    );
+                    return Err("Connect to Wi-Fi / LAN (or configure an HTTPS Tailscale address) before generating a pairing QR.".into());
                 }
                 let fp = bridge.fingerprint(true)?;
                 let mut cmd = json!({ "command": "invite", "fingerprint": fp });
@@ -526,15 +522,10 @@ impl RegentsWorkbenchView {
                 }
                 let raw = bridge.exchange(&cmd, true)?;
                 let str_field = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_owned);
-                let url = str_field("url")
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        "Pairing URL missing from `cloak-handoff` response.".to_owned()
-                    })?;
-                let qr = encode_qr(url.as_bytes()).ok_or_else(|| {
-                    "Pairing URL from `cloak-handoff` exceeded scannable QR capacity.".to_owned()
-                })?;
+                let url = str_field("url").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Pairing URL missing from `cloak-handoff` response.".to_owned())?;
+                let qr = encode_qr(url.as_bytes())
+                    .ok_or_else(|| "Pairing URL from `cloak-handoff` exceeded scannable QR capacity.".to_owned())?;
                 let exp = raw
                     .get("expiresAt")
                     .and_then(Value::as_str)
@@ -1146,7 +1137,8 @@ impl RegentsWorkbenchView {
                         .is_some_and(|s| !s.is_empty());
                 self.ok_note(
                     if ok {
-                        "Defend offline schema validated (regents.repair-record.v1 · read-only local check)."
+                        "Defend offline schema validated (regents.repair-record.v1 · read-only \
+                         local check)."
                     } else {
                         "Defend sample record failed schema validation."
                     },
@@ -1209,10 +1201,17 @@ impl RegentsWorkbenchView {
             .is_some_and(|(id, _)| id == &session_id)
         {
             self.expanded_aztec_qr = None;
+            cx.notify();
+        } else if let Some(m) = encode_qr(qr_url.as_bytes()) {
+            self.expanded_aztec_qr = Some((session_id, m));
+            cx.notify();
         } else {
-            self.expanded_aztec_qr = encode_qr(qr_url.as_bytes()).map(|m| (session_id, m));
+            self.expanded_aztec_qr = None;
+            self.fail(
+                "Aztec handoff URL exceeded QR capacity — copy the link instead.",
+                cx,
+            );
         }
-        cx.notify();
     }
 
     pub(crate) fn verify_and_download_techtree_order(
@@ -1396,8 +1395,7 @@ impl RegentsWorkbenchView {
         );
         let req_json = json!({
             "action": act, "fiatCurrency": cur, "fiatAmountMinor": minor, "targetAsset": "OXDAI",
-            "network": net, "zkTlsScheme": scheme, "revolutRevtag": "@revolut-preview-escrow",
-            "memoTag": "desktop-handoff",
+            "network": net, "zkTlsScheme": scheme, "revolutRevtag": "@revolut-preview-escrow", "memoTag": "desktop-handoff",
         });
         let intent_hash = cloak_core::jcs::sha256_prefixed_jcs(&req_json)
             .unwrap_or_else(|_| sha256_prefixed(&sid));
@@ -1418,13 +1416,7 @@ impl RegentsWorkbenchView {
         );
         session.memo_tag = Some("desktop-handoff".into());
         self.aztec_handoffs.insert(0, session);
-        self.ok_note(
-            format!(
-                "Created aztec-zktls Revolut intent preview {} (regentsmobile://aztec-handoff QR ready).",
-                &sid[..8]
-            ),
-            cx,
-        );
+        self.ok_note(format!("Created aztec-zktls Revolut intent preview {} (regentsmobile://aztec-handoff QR ready).", &sid[..8]), cx);
     }
 
     pub(crate) fn submit_aztec_zktls_proof(&mut self, session_id: &str, cx: &mut Context<Self>) {

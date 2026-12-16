@@ -66,7 +66,7 @@ jobs:
       - name: Run GPUI desktop workspace tests
         run: cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot
 
-      - name: Verify macOS dev bundle structure, cloak-handoff, cloak-web & ad-hoc signing
+      - name: Verify macOS dev bundle structure, cloak-handoff, web-tools syntax check & ad-hoc signing
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/desktop/target
           CLOAK_SIGN_IDENTITY: "-"

@@ -76,6 +76,7 @@ Section "${CLOAK_DISPLAY_NAME}" SecMain
   File /nonfatal "${CLOAK_STAGE_DIR}\web-tools\cloak-web.exe"
   File /nonfatal "${CLOAK_STAGE_DIR}\web-tools\firecrawl-local.exe"
   File /nonfatal "${CLOAK_STAGE_DIR}\web-tools\*-LICENSE"
+  File /nonfatal "${CLOAK_STAGE_DIR}\web-tools\firecrawl-local-*.crate"
 
   ; Register channel-scoped per-user protocol handler (cloak-dev:// for dev, cloak:// for prod).
   WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}" "" "URL:${CLOAK_DISPLAY_NAME} Protocol"
@@ -119,6 +120,7 @@ Section "Uninstall"
   Delete "$INSTDIR\web-tools\cloak-web.exe"
   Delete "$INSTDIR\web-tools\firecrawl-local.exe"
   Delete "$INSTDIR\web-tools\*-LICENSE"
+  Delete "$INSTDIR\web-tools\firecrawl-local-*.crate"
   RMDir "$INSTDIR\web-tools"
   Delete "$INSTDIR\cloak-desktop.exe"
   Delete "$INSTDIR\manifest.json"
