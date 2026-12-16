@@ -5,8 +5,9 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::LifecycleEvent;
 use cloak_ui_kit::{
-    AgentDetailsSpec, Btn, ElementTier, NoticeTone, PrivacyBadgeTone, act_btn, check_row,
-    choice_strip, col, notice_banner, privacy_pill, quiet_value, virtual_list_frame, wrap_bar,
+    AgentDetailsSpec, Btn, ElementTier, LucideIcon, NoticeTone, PrivacyBadgeTone, act_btn,
+    check_row, choice_strip, col, notice_banner, privacy_pill, quiet_value, virtual_list_frame,
+    wrap_bar,
 };
 use gpui_kit::component::{
     ActiveTheme as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
@@ -32,6 +33,7 @@ pub(crate) enum LocalPillar {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum LocalPage {
+    #[default]
     Models,
     Benchmarks,
     Swarm,
@@ -42,7 +44,6 @@ pub(crate) enum LocalPage {
     Voice,
     Media,
     Inbox,
-    #[default]
     AiProfile,
     MemoryProjects,
     SecretsBroker,
@@ -57,6 +58,7 @@ pub(crate) struct PillarSpec {
     pub id: LocalPillar,
     pub element_id: &'static str,
     pub label: &'static str,
+    pub icon: LucideIcon,
     pub default_page: LocalPage,
     pub pages: &'static [LocalPage],
 }
@@ -79,6 +81,7 @@ const fn pillar(
     id: LocalPillar,
     element_id: &'static str,
     label: &'static str,
+    icon: LucideIcon,
     default_page: LocalPage,
     pages: &'static [LocalPage],
 ) -> PillarSpec {
@@ -86,10 +89,21 @@ const fn pillar(
         id,
         element_id,
         label,
+        icon,
         default_page,
         pages,
     }
 }
+
+#[cfg(any(debug_assertions, feature = "fixture-pilot"))]
+const VOICE_MEDIA_PAGES: &[LocalPage] = &[Pg::Voice, Pg::Media];
+#[cfg(not(any(debug_assertions, feature = "fixture-pilot")))]
+const VOICE_MEDIA_PAGES: &[LocalPage] = &[Pg::Voice];
+
+#[cfg(any(debug_assertions, feature = "fixture-pilot"))]
+const VOICE_MEDIA_LABEL: &str = "Voice & Media";
+#[cfg(not(any(debug_assertions, feature = "fixture-pilot")))]
+const VOICE_MEDIA_LABEL: &str = "Voice";
 
 const fn page(
     id: LocalPage,
@@ -119,6 +133,7 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         Pl::Models,
         "local-pillar-models",
         "Models",
+        LucideIcon::Cpu,
         Pg::Models,
         &[Pg::Models, Pg::Benchmarks],
     ),
@@ -126,6 +141,7 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         Pl::Swarm,
         "local-pillar-swarm",
         "Swarm",
+        LucideIcon::GitBranch,
         Pg::Swarm,
         &[Pg::Swarm],
     ),
@@ -133,27 +149,31 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         Pl::Files,
         "local-pillar-files",
         "Files",
+        LucideIcon::Library,
         Pg::Library,
         &[Pg::Library, Pg::Websites, Pg::Notebooks, Pg::Recipes],
     ),
     pillar(
         Pl::VoiceMedia,
         "local-pillar-voice-media",
-        "Voice & Media",
+        VOICE_MEDIA_LABEL,
+        LucideIcon::AudioWaveform,
         Pg::Voice,
-        &[Pg::Voice, Pg::Media],
+        VOICE_MEDIA_PAGES,
     ),
     pillar(
         Pl::InboxProfile,
         "local-pillar-inbox-profile",
         "Inbox & Profile",
-        Pg::AiProfile,
+        LucideIcon::Inbox,
+        Pg::Inbox,
         &[Pg::Inbox, Pg::AiProfile, Pg::MemoryProjects],
     ),
     pillar(
         Pl::SecretsBroker,
         "local-pillar-secrets",
         "Secrets & SSH",
+        LucideIcon::KeyRound,
         Pg::SecretsBroker,
         &[Pg::SecretsBroker],
     ),
@@ -161,6 +181,7 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         Pl::OfflinePacks,
         "local-pillar-offline-packs",
         "Offline Packs",
+        LucideIcon::HardDrive,
         Pg::Datasets,
         &[Pg::Datasets, Pg::Archive, Pg::LocalAccess, Pg::Overview],
     ),
@@ -202,7 +223,7 @@ pub(crate) const LOCAL_PAGES: &[PageSpec] = &[
         Pl::Swarm,
         (
             "local-page-swarm",
-            "Swarm · OpenFace 10x Hub",
+            "Swarm",
             "Offline Ed25519 witnessed catalog search, 8x HTTPS vs confined P2P, CoW cross-seeding, and cache export.",
         ),
         &["swarm", "openface", "pirateface"],
@@ -502,10 +523,14 @@ pub(crate) fn page_spec(page: LocalPage) -> &'static PageSpec {
 
 pub(crate) fn resolve_page_from_route_alias(alias: &str) -> Option<LocalPage> {
     let needle = alias.trim().to_ascii_lowercase();
-    LOCAL_PAGES
+    let page = LOCAL_PAGES
         .iter()
         .find(|spec| spec.deep_link_aliases.iter().any(|a| *a == needle))
-        .map(|spec| spec.id)
+        .map(|spec| spec.id)?;
+    if page == LocalPage::Media && !cfg!(any(debug_assertions, feature = "fixture-pilot")) {
+        return Some(LocalPage::Voice);
+    }
+    Some(page)
 }
 
 pub(crate) fn direct_downloads_allowed(profile: SecurityProfile, offline_enforced: bool) -> bool {

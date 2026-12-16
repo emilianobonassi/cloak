@@ -4,7 +4,7 @@ use super::schema::{
     RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal, SettingsInputField,
     effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
 };
-use super::tabs_primary::settings_section;
+use super::tabs_primary::{settings_pane_squircle_header, settings_section};
 use super::{
     BoolPrefRow, BtnStyle, InputSubmitSpec, enum_seg_btns, md_preview_row, row, seg_btns,
     settings_pane, text_note_row, virtual_two_line_row, wide_row,
@@ -209,6 +209,12 @@ impl WorkspaceWindow {
         }
 
         settings_pane("settings-pane-status-proofs")
+            .child(settings_pane_squircle_header(
+                "settings-tab-status-proofs",
+                "Status & Proofs",
+                "Live posture, canonical Trust & Proofs verification, and formal verification catalog.",
+                cx,
+            ))
             .child(metrics_rows(
                 [
                     (
@@ -450,34 +456,54 @@ impl WorkspaceWindow {
             cx,
         ));
 
-        let mut privacy_rows =
-            self.toggle_rows(&ADV_PRIVACY_TOGGLES[..1], &prefs, narrow, false, cx);
+        let privacy_rows = self.toggle_rows(ADV_PRIVACY_TOGGLES, &prefs, narrow, false, cx);
+        let cover_configured = !policy.offline
+            && (sess.security_profile == SecurityProfile::AnonCloud
+                || (prefs.cover_traffic && sess.security_profile == SecurityProfile::PrivateCloud));
         let cover_sub = match (policy.offline, sess.security_profile) {
-            (true, _) => "Off while Offline Session is active.",
+            (true, _) => "Paused while Offline Session is active.",
             (_, SecurityProfile::LocalOnly) => "Off while Local only is active.",
-            (_, SecurityProfile::AnonCloud) => "Locked on under Anonymous cloud.",
-            _ => "Periodically fetches public pages over isolated Tor circuits.",
+            (_, SecurityProfile::AnonCloud) => "Required under Anonymous cloud.",
+            _ => {
+                "Saves your Tor cover-traffic preference for public page fetches over isolated circuits."
+            }
         };
-        privacy_rows.push(row(
-            narrow,
-            "Tor Cover Traffic",
-            cover_sub,
-            self.pref_switch(
-                "settings-cover-traffic",
-                !policy.offline
-                    && (sess.security_profile == SecurityProfile::AnonCloud
-                        || (prefs.cover_traffic
-                            && sess.security_profile == SecurityProfile::PrivateCloud)),
-                sess.security_profile != SecurityProfile::PrivateCloud || policy.offline,
-                "Tor cover traffic",
-                |p, v| p.cover_traffic = v,
+        let cover_rows = vec![
+            row(
+                narrow,
+                "Tor Cover Traffic",
+                cover_sub,
+                self.pref_switch(
+                    "settings-cover-traffic",
+                    cover_configured,
+                    sess.security_profile != SecurityProfile::PrivateCloud || policy.offline,
+                    "Tor cover traffic",
+                    |p, v| p.cover_traffic = v,
+                    cx,
+                ),
                 cx,
             ),
-            cx,
-        ));
-        privacy_rows.extend(self.toggle_rows(&ADV_PRIVACY_TOGGLES[1..], &prefs, narrow, false, cx));
+            text_note_row(
+                "settings-cover-traffic-honesty",
+                format!(
+                    concat!(
+                        "Preference: {} · Live background cover-traffic scheduler wiring follows ",
+                        "in Wave 8 (no background cover requests are emitted yet)."
+                    ),
+                    pick(cover_configured, "Configured ON", "Configured OFF")
+                ),
+                false,
+                cx,
+            ),
+        ];
 
         settings_pane("settings-pane-advanced")
+            .child(settings_pane_squircle_header(
+                "settings-tab-advanced",
+                "Advanced",
+                "CloakDoor port, spend caps, Cover Traffic, Agent Tooltips, runtime packs, and diagnostics.",
+                cx,
+            ))
             .child(settings_section(
                 "settings-group-door-spend",
                 "CloakDoor Port & Spend Guard",
@@ -542,6 +568,13 @@ impl WorkspaceWindow {
                         cx,
                     ),
                 ],
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-cover-traffic",
+                "Cover Traffic",
+                Some("Tor cover-traffic policy and honest engine scheduling status.".into()),
+                cover_rows,
                 cx,
             ))
             .child(settings_section(
@@ -1025,7 +1058,154 @@ impl WorkspaceWindow {
             cx,
         );
 
+        let chat_chunks = self.chat.read(cx).replay.total_chunks_emitted;
+        let host_store = self.host_readonly.read(cx).clone();
+        let ws_agent = self.service.workspace_agent_snapshot();
+        let live_diag_rows = vec![
+            row(
+                narrow,
+                "Policy Epoch · Service Gen · Accounting Rev",
+                "Live service counters moved out of permanent sidebar chrome.",
+                quiet_value(
+                    format!(
+                        "Epoch {} · Gen {} · Rev {}",
+                        sess.policy_epoch, sess.service_generation, sess.accounting_revision
+                    ),
+                    cx,
+                ),
+                cx,
+            ),
+            row(
+                narrow,
+                "Chat Stream Chunks & Thread State",
+                &format!(
+                    "Window {} · {} saved threads · active sphere {}",
+                    self.window_id,
+                    ws_agent.thread_summaries.len(),
+                    self.active_sphere.full_title()
+                ),
+                quiet_value(format!("{chat_chunks} chunks"), cx),
+                cx,
+            ),
+        ];
+
+        let helper_rows: Vec<AnyElement> = [
+            ("cloak-agent", "Confined local project agent worker"),
+            ("cloak-share-worker", "Local share & export helper"),
+            ("cloak-dictate", "On-device speech dictation helper"),
+            ("cloak-handoff", "Phone Companion pairing & handoff sidecar"),
+            ("cloak-web", "Offline website Markdown capture helper"),
+        ]
+        .into_iter()
+        .map(|(bin_name, desc)| {
+            let found = std::env::current_exe().ok().and_then(|e| {
+                cloak_core::sidecar_integrity::resolve_sidecar_path(
+                    Some(&e),
+                    None,
+                    None,
+                    None,
+                    &[bin_name],
+                    &[
+                        ".",
+                        "../Helpers",
+                        "../Resources/web-tools",
+                        "binaries",
+                        "web-tools",
+                        "../lib/regents-cloak",
+                        "../lib/regents-cloak/web-tools",
+                    ],
+                    &[],
+                    false,
+                    false,
+                )
+            });
+            let status_txt = match found {
+                Some(p) => format!("Staged ({})", middle_truncate(&p.display().to_string(), 34)),
+                None => "Not staged in this build".into(),
+            };
+            row(narrow, bin_name, desc, quiet_value(status_txt, cx), cx)
+        })
+        .collect();
+
+        let mut session_log_lines = vec![format!(
+            "posture={} offline={} locked={} tor={} door=127.0.0.1:{} epoch={} gen={} rev={}",
+            profile_wire_str(sess.security_profile),
+            sess.offline_session_enforced,
+            sess.locked,
+            sess.tor_available,
+            door_port,
+            sess.policy_epoch,
+            sess.service_generation,
+            sess.accounting_revision,
+        )];
+        if let Some(ref note) = sess.last_notice {
+            session_log_lines.push(format!("notice: {note}"));
+        }
+        if !sess.last_announcement.trim().is_empty() {
+            session_log_lines.push(format!("announcement: {}", sess.last_announcement));
+        }
+        if let Some(ref dl) = host_store.last_deep_link {
+            session_log_lines.push(format!("deep_link: {dl}"));
+        }
+        if let Some(ref n) = host_store.last_notification {
+            session_log_lines.push(format!("notification [{}]: {}", n.category, n.title));
+        }
+        let redacted_session_log = redact_diagnostic_text(&session_log_lines.join("\n"));
+        let copy_log = redacted_session_log.clone();
+        let session_log_rows = vec![
+            row(
+                narrow,
+                "Redacted Live Session Log",
+                "Strips secrets, bearer tokens, and keys locally before display or copy.",
+                self.action_btn(
+                    "dev-copy-session-log",
+                    "Copy Redacted Log",
+                    BtnStyle::Ghost,
+                    false,
+                    move |this, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_log.clone()));
+                        this.update_settings_ui(cx, |s| {
+                            s.d.status_banner = Some("Copied redacted session log.".into());
+                        });
+                    },
+                    cx,
+                ),
+                cx,
+            ),
+            md_preview_row(
+                "dev-session-log-preview",
+                format!("```\n{redacted_session_log}\n```"),
+            ),
+        ];
+
         settings_pane("settings-pane-developer")
+            .child(settings_pane_squircle_header(
+                "settings-tab-developer",
+                "Developer",
+                "Live diagnostics, spawned helper inventory, session log, BreakUI, and migration tools.",
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-live-diagnostics",
+                "Live Epoch, Generation & Stream Diagnostics",
+                Some("Diagnostic counters kept out of normal workspace chrome.".into()),
+                live_diag_rows,
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-spawned-commands",
+                "Spawned Commands & Bundled Helpers",
+                Some("Honest read-only probe of local helper binaries and active worker state.".into()),
+                helper_rows,
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-session-log",
+                "Session Log",
+                Some("Redacted in-memory lifecycle and routing trace for this window.".into()),
+                session_log_rows,
+                cx,
+            ))
             .child(settings_section(
                 "settings-group-break-ui",
                 "BreakUI Worst-Case Stress Mode (Dev-Only)",
@@ -1184,6 +1364,12 @@ impl WorkspaceWindow {
             .collect();
 
         settings_pane("settings-pane-feedback")
+            .child(settings_pane_squircle_header(
+                "settings-tab-feedback",
+                "Feedback",
+                "Secret-scrubbed bug reports, redacted diagnostics, and external support links.",
+                cx,
+            ))
             .child(settings_section(
                 "settings-group-feedback-form",
                 "Secret-Scrubbed Feedback & Bug Report",

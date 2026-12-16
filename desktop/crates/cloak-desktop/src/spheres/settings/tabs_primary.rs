@@ -12,11 +12,17 @@ use super::{
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::domains::voice::VoicePackState;
 use cloak_desktop_service::{LifecycleEvent, TrayMenuAction, build_redacted_notification};
-use cloak_platform::evaluate_signed_updater_gate;
+use cloak_platform::chrome::{
+    AppsSubRoute, CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute,
+    SettingsSubRoute, WorkSubRoute,
+};
+use cloak_platform::{PlatformCapabilities, evaluate_signed_updater_gate};
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, banner, btn_pair, col, human_plural, middle_truncate, pick,
-    quiet_value, row_wrap, section_header, section_sub, settings_group,
+    quiet_value, row_wrap, section_header, section_sub, settings_group, settings_squircle_spec,
+    squircle_icon,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -26,8 +32,79 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use wallet_clear_sign_core::DisplayLocale;
+
+struct SidebarBehaviorPrefGlobal {
+    auto_collapse: bool,
+}
+
+impl Default for SidebarBehaviorPrefGlobal {
+    fn default() -> Self {
+        Self {
+            auto_collapse: true,
+        }
+    }
+}
+
+impl Global for SidebarBehaviorPrefGlobal {}
+
+/// Cross-sphere search entry matching Cloak Stable's `SettingsSearchIndex`.
+pub(crate) struct CrossSphereSearchEntry {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub sphere_label: &'static str,
+    pub destination: fn() -> CloakDestination,
+}
+
+/// Cross-sphere jump targets matching `SettingsSearchIndex` in `SettingsChrome.swift`.
+pub(crate) const CROSS_SPHERE_SEARCH_TARGETS: &[CrossSphereSearchEntry] = &[
+    CrossSphereSearchEntry {
+        id: "cross-local-swarm",
+        title: "Local · Swarm",
+        subtitle: "Offline witnessed model catalog, 8x HTTPS vs confined P2P, and cache export",
+        sphere_label: "Local",
+        destination: || CloakDestination::Local {
+            sub: LocalSubRoute::Swarm,
+        },
+    },
+    CrossSphereSearchEntry {
+        id: "cross-cloud-zkapi",
+        title: "Cloud · Anon Inference",
+        subtitle: "Unlinkable one-time tickets over Tor via Sealed VM",
+        sphere_label: "Cloud AI",
+        destination: || CloakDestination::Cloud {
+            sub: CloudSubRoute::ZkApi,
+        },
+    },
+    CrossSphereSearchEntry {
+        id: "cross-cloud-near",
+        title: "Cloud · NEAR AI",
+        subtitle: "Whole-body E2EE with hardware TDX/GPU attestation and signed receipts",
+        sphere_label: "Cloud AI",
+        destination: || CloakDestination::Cloud {
+            sub: CloudSubRoute::Near,
+        },
+    },
+    CrossSphereSearchEntry {
+        id: "cross-private-ppv2",
+        title: "Private Funds · Privacy Pools v2",
+        subtitle: "Shielded deposits and relayed withdrawals over isolated Tor",
+        sphere_label: "Private Funds",
+        destination: || CloakDestination::PrivateFunds {
+            sub: PrivateFundsSubRoute::PrivacyPools,
+        },
+    },
+    CrossSphereSearchEntry {
+        id: "cross-work-taskmarket",
+        title: "Work · Taskmarket & Idle Compute",
+        subtitle: "Confined work tabs, bounties, and compute scheduling",
+        sphere_label: "Work",
+        destination: || CloakDestination::work(WorkSubRoute::Taskmarket),
+    },
+];
 
 const WALLET_BOUNDARIES: &[(&str, Option<&str>, &str)] = &[
     (
@@ -120,7 +197,78 @@ pub(super) fn settings_section(
         .child(group_rows(id, rows, cx))
 }
 
+/// Renders Stable's gradient squircle badge alongside the tab heading inside each Settings pane.
+pub(super) fn settings_pane_squircle_header(
+    tab_id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    cx: &App,
+) -> Div {
+    let (icon, top_rgb, bottom_rgb) = settings_squircle_spec(tab_id);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2p5()
+        .items_center()
+        .pb_1()
+        .child(squircle_icon(icon, top_rgb, bottom_rgb, 28.0))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(div().text_base().font_semibold().child(title))
+                .child(quiet_value(subtitle, cx)),
+        )
+}
+
 impl WorkspaceWindow {
+    /// Returns `true` while Settings -> Shortcuts is actively recording a key chord so
+    /// `WorkspaceWindow::capture_key_down` does not intercept the chord before the recorder runs.
+    pub(crate) fn is_settings_recording_shortcut(&self, cx: &mut App) -> bool {
+        if !cx.has_global::<SettingsGlobal>() {
+            return false;
+        }
+        let db_path = self.service.db_path();
+        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
+            .0
+            .d
+            .recording_shortcut_id
+            .is_some()
+    }
+
+    pub(crate) fn settings_hidden_spheres(&self, cx: &mut App) -> BTreeSet<String> {
+        let db_path = self.service.db_path();
+        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
+            .1
+            .hidden_spheres
+            .clone()
+    }
+
+    pub(crate) fn settings_pane_density_compact(&self, cx: &mut App) -> bool {
+        let db_path = self.service.db_path();
+        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
+            .1
+            .pane_density
+            == PaneDensityPref::Compact
+    }
+
+    pub(crate) fn settings_door_port(&self, cx: &mut App) -> u16 {
+        let db_path = self.service.db_path();
+        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
+            .1
+            .door_port
+    }
+
+    pub(crate) fn settings_sidebar_auto_collapse(&self, cx: &App) -> bool {
+        cx.try_global::<SidebarBehaviorPrefGlobal>()
+            .is_none_or(|g| g.auto_collapse)
+    }
+
+    pub(crate) fn set_sidebar_auto_collapse(&self, auto_collapse: bool, cx: &mut Context<Self>) {
+        cx.set_global(SidebarBehaviorPrefGlobal { auto_collapse });
+        cx.notify();
+    }
     pub(super) fn ext_link_row(
         &self,
         narrow: bool,
@@ -353,7 +501,65 @@ impl WorkspaceWindow {
         ];
         device_rows.extend(self.toggle_rows(GENERAL_TOGGLES, &prefs, narrow, false, cx));
 
+        let caps = PlatformCapabilities::current();
+        let voice_snap = self.service.voice_snapshot();
+        let tts_status = match &voice_snap.pack_state {
+            VoicePackState::Ready { loaded: true } => "Supertonic 3 verified & resident",
+            VoicePackState::Ready { loaded: false } => "Supertonic 3 verified on device",
+            VoicePackState::Downloading { .. } => "Supertonic 3 downloading…",
+            VoicePackState::Paused { .. } => "Supertonic 3 download paused",
+            VoicePackState::Failed { .. } => "Supertonic 3 needs re-verification",
+            VoicePackState::NotInstalled => "Supertonic 3 not installed yet",
+        };
+        let voice_input_status = if voice_snap.dictation_capability.live_mic_available {
+            format!("{} ready", voice_snap.dictation_capability.engine_name)
+        } else if voice_snap.dictation_capability.local_wav_import_available {
+            format!(
+                "{} (WAV import ready; live mic helper not staged)",
+                voice_snap.dictation_capability.engine_name
+            )
+        } else {
+            voice_snap.dictation_capability.engine_name.clone()
+        };
+
+        let cross_sphere_rows: Vec<AnyElement> = CROSS_SPHERE_SEARCH_TARGETS
+            .iter()
+            .map(|entry| {
+                let dest_fn = entry.destination;
+                row(
+                    narrow,
+                    entry.title,
+                    entry.subtitle,
+                    self.action_btn(
+                        entry.id,
+                        format!("{} ›", entry.sphere_label),
+                        BtnStyle::Ghost,
+                        false,
+                        move |this, w, cx| {
+                            this.navigate_with_return(
+                                "Settings",
+                                CloakDestination::Settings {
+                                    sub: SettingsSubRoute::General,
+                                },
+                                dest_fn(),
+                                w,
+                                cx,
+                            );
+                        },
+                        cx,
+                    ),
+                    cx,
+                )
+            })
+            .collect();
+
         settings_pane("settings-pane-general")
+            .child(settings_pane_squircle_header(
+                "settings-tab-general",
+                "General",
+                "Global privacy profile, connections, voice, updates, and wallet boundaries.",
+                cx,
+            ))
             .child(settings_section(
                 "settings-group-profile",
                 "Connections & Global Security Profile",
@@ -442,6 +648,81 @@ impl WorkspaceWindow {
                         .gap_1(),
                         cx,
                     ),
+                    row(
+                        narrow,
+                        "Firewall & Connected Apps",
+                        "Inspect per-app routing, secret masking rules, and pending Agent Home requests.",
+                        self.action_btn(
+                            "settings-jump-firewall",
+                            "Apps & Rules ›",
+                            BtnStyle::Ghost,
+                            false,
+                            |this, w, cx| {
+                                this.navigate_with_return(
+                                    "Settings",
+                                    CloakDestination::Settings {
+                                        sub: SettingsSubRoute::General,
+                                    },
+                                    CloakDestination::Apps {
+                                        sub: AppsSubRoute::AppsAndRules,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ),
+                    responsive_row(
+                        narrow,
+                        false,
+                        "Client Info",
+                        Some(
+                            format!(
+                                "OS {}/{} · Loopback 127.0.0.1:{} · Catalog rev {}",
+                                caps.os, caps.arch, prefs.door_port, store.host.catalog_revision
+                            )
+                            .into(),
+                        ),
+                        quiet_value("GPUI 1.0", cx),
+                        cx,
+                    ),
+                ],
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-voice",
+                "Voice",
+                Some("On-device read-aloud and dictation stay completely local on your computer.".into()),
+                [
+                    responsive_row(
+                        narrow,
+                        false,
+                        "Speech Output & Dictation Status",
+                        Some(format!("{tts_status} · Input: {voice_input_status}").into()),
+                        self.action_btn(
+                            "settings-jump-voice",
+                            "Local → Voice ›",
+                            BtnStyle::Ghost,
+                            false,
+                            |this, w, cx| {
+                                this.navigate_with_return(
+                                    "Settings",
+                                    CloakDestination::Settings {
+                                        sub: SettingsSubRoute::General,
+                                    },
+                                    CloakDestination::Local {
+                                        sub: LocalSubRoute::Voice,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ),
                 ],
                 cx,
             ))
@@ -461,6 +742,13 @@ impl WorkspaceWindow {
                 "Wallet Backup Boundaries",
                 Some("Keys remain strictly on this device with zero cloud sync.".into()),
                 kv_rows(narrow, WALLET_BOUNDARIES, cx),
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-cross-sphere-jumps",
+                "Other Workspace Controls",
+                Some("Jump directly to Local, Cloud, Private Funds, and Work controls with one-click Return.".into()),
+                cross_sphere_rows,
                 cx,
             ))
     }
@@ -633,6 +921,12 @@ impl WorkspaceWindow {
         );
 
         settings_pane("settings-pane-remote-hosts")
+            .child(settings_pane_squircle_header(
+                "settings-tab-remote-hosts",
+                "Remote Hosts",
+                "Connect HTTP, HTTPS, or SSH-tunneled inference hosts across your devices.",
+                cx,
+            ))
             .child(section_sub(
                 format!(
                     "Configured Remote Hosts ({})",
@@ -729,6 +1023,21 @@ impl WorkspaceWindow {
                 this.update_settings_prefs(cx, |p| p.interface_style = style);
             },
         );
+        let sidebar_auto = self.settings_sidebar_auto_collapse(cx);
+        let sidebar_btns = seg_btns(
+            [
+                (true, "iface-sidebar-auto".into(), "Auto-collapse"),
+                (false, "iface-sidebar-always".into(), "Always visible"),
+            ],
+            sidebar_auto,
+            cx,
+            |this, auto, _, cx| {
+                this.set_sidebar_auto_collapse(auto, cx);
+                if !auto {
+                    this.rail_peek_open = false;
+                }
+            },
+        );
         let density_btns = enum_seg_btns(
             PaneDensityPref::ALL,
             "iface-density-",
@@ -772,6 +1081,12 @@ impl WorkspaceWindow {
             .collect();
 
         settings_pane("settings-pane-interface")
+            .child(settings_pane_squircle_header(
+                "settings-tab-interface",
+                "Interface",
+                "Appearance, sidebar behavior, visible workspaces, and pane density.",
+                cx,
+            ))
             .child(settings_section(
                 "settings-group-appearance",
                 "Appearance & Chrome",
@@ -793,9 +1108,30 @@ impl WorkspaceWindow {
                     ),
                     row(
                         narrow,
+                        "Sidebar",
+                        "Auto-collapse tucks the left rail behind a peek button below 940px width.",
+                        sidebar_btns,
+                        cx,
+                    ),
+                    row(
+                        narrow,
                         "Pane Density",
-                        "Compact tightens vertical rhythm for split-screen coding.",
+                        "Compact tightens the app rail (64px) and vertical rhythm for split-screen coding.",
                         density_btns,
+                        cx,
+                    ),
+                    row(
+                        narrow,
+                        "Tint Accent with Theme",
+                        "Applies subtle palette accents while keeping neutral 90% surface discipline.",
+                        self.pref_switch(
+                            "iface-tint-theme",
+                            prefs.tint_with_theme,
+                            false,
+                            "Tint accent with theme",
+                            |p, v| p.tint_with_theme = v,
+                            cx,
+                        ),
                         cx,
                     ),
                     row(
@@ -816,8 +1152,8 @@ impl WorkspaceWindow {
             ))
             .child(settings_section(
                 "settings-group-sidebar-spheres",
-                "Customize Sidebar Workspaces",
-                Some("Chat and Settings stay visible; hide spheres you do not use.".into()),
+                "Visible Spheres",
+                Some("Chat and Settings stay visible; hide workspaces you do not use.".into()),
                 sphere_rows,
                 cx,
             ))
@@ -829,7 +1165,12 @@ impl WorkspaceWindow {
         let prefs = prefs.clone();
         let is_dark = cx.theme().is_dark();
 
-        let mut pane = settings_pane("settings-pane-themes");
+        let mut pane = settings_pane("settings-pane-themes").child(settings_pane_squircle_header(
+            "settings-tab-themes",
+            "Themes",
+            "Curated Light and Dark reading palettes with verified high-contrast surfaces.",
+            cx,
+        ));
         for (title, id, opts, selected, dark_target) in [
             (
                 pick(is_dark, "Light Mode Palette", "Light Mode Palette — Active"),
@@ -1027,6 +1368,12 @@ impl WorkspaceWindow {
             .collect();
 
         settings_pane("settings-pane-shortcuts")
+            .child(settings_pane_squircle_header(
+                "settings-tab-shortcuts",
+                "Shortcuts",
+                "Record global hotkeys for Quick Bar, Command Wheel, and pop-out windows.",
+                cx,
+            ))
             .when_some(err, |el, msg| {
                 el.child(banner(NoticeTone::SecurityOrange, "Shortcut Refused", msg, cx))
             })
@@ -1097,6 +1444,12 @@ impl WorkspaceWindow {
         ));
 
         settings_pane("settings-pane-notifications")
+            .child(settings_pane_squircle_header(
+                "settings-tab-notifications",
+                "Notifications",
+                "Redacted OS notification categories, sound, and alert delivery tests.",
+                cx,
+            ))
             .child(settings_section(
                 "settings-group-notif-master",
                 "General Notifications",

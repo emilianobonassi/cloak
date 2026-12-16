@@ -18,13 +18,180 @@ use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, SingleInstanceLock, current_process_rss_mib,
     sample_process_memory_mib,
 };
-use gpui_kit::assets::Assets;
+use cloak_ui_kit::CloakAssets;
 use gpui_kit::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const MAIN_WINDOW_MIN_W: f32 = 860.0;
+const MAIN_WINDOW_MIN_H: f32 = 540.0;
+const MAIN_WINDOW_DEFAULT_W: f32 = 1080.0;
+const MAIN_WINDOW_DEFAULT_H: f32 = 680.0;
+const WINDOW_FRAME_FILE: &str = "window-frame.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedWindowFrame {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl PersistedWindowFrame {
+    fn from_bounds(bounds: Bounds<Pixels>) -> Option<Self> {
+        let frame = Self {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        };
+        frame.is_sane().then_some(frame)
+    }
+
+    fn is_sane(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 200.0
+            && self.height >= 200.0
+    }
+}
+
+fn default_main_window_bounds(cx: &App) -> WindowBounds {
+    WindowBounds::Windowed(Bounds::centered(
+        None,
+        size(px(MAIN_WINDOW_DEFAULT_W), px(MAIN_WINDOW_DEFAULT_H)),
+        cx,
+    ))
+}
+
+fn rect_overlap_area(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> f32 {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    (x1 - x0).max(0.0) * (y1 - y0).max(0.0)
+}
+
+fn load_clamped_window_bounds(data_dir: &Path, cx: &App) -> WindowBounds {
+    let path = data_dir.join(WINDOW_FRAME_FILE);
+    let Ok(raw) = std::fs::read(&path) else {
+        return default_main_window_bounds(cx);
+    };
+    let Ok(saved) = serde_json::from_slice::<PersistedWindowFrame>(&raw) else {
+        return default_main_window_bounds(cx);
+    };
+    if !saved.is_sane() {
+        return default_main_window_bounds(cx);
+    }
+
+    let displays = cx.displays();
+    let saved_rect = (saved.x, saved.y, saved.width, saved.height);
+    let Some(display) = displays
+        .iter()
+        .max_by(|a, b| {
+            let va = a.visible_bounds();
+            let vb = b.visible_bounds();
+            let oa = rect_overlap_area(
+                saved_rect,
+                (
+                    f32::from(va.origin.x),
+                    f32::from(va.origin.y),
+                    f32::from(va.size.width),
+                    f32::from(va.size.height),
+                ),
+            );
+            let ob = rect_overlap_area(
+                saved_rect,
+                (
+                    f32::from(vb.origin.x),
+                    f32::from(vb.origin.y),
+                    f32::from(vb.size.width),
+                    f32::from(vb.size.height),
+                ),
+            );
+            oa.total_cmp(&ob)
+        })
+        .filter(|d| {
+            let v = d.visible_bounds();
+            rect_overlap_area(
+                saved_rect,
+                (
+                    f32::from(v.origin.x),
+                    f32::from(v.origin.y),
+                    f32::from(v.size.width),
+                    f32::from(v.size.height),
+                ),
+            ) > 0.0
+        })
+        .cloned()
+    else {
+        return default_main_window_bounds(cx);
+    };
+    let vis = display.visible_bounds();
+    let (vx, vy, vw, vh) = (
+        f32::from(vis.origin.x),
+        f32::from(vis.origin.y),
+        f32::from(vis.size.width),
+        f32::from(vis.size.height),
+    );
+    if !vx.is_finite()
+        || !vy.is_finite()
+        || !vw.is_finite()
+        || !vh.is_finite()
+        || vw < 200.0
+        || vh < 200.0
+    {
+        return default_main_window_bounds(cx);
+    }
+    let w = saved.width.max(MAIN_WINDOW_MIN_W).min(vw);
+    let h = saved.height.max(MAIN_WINDOW_MIN_H).min(vh);
+    let max_x = (vx + vw - w).max(vx);
+    let max_y = (vy + vh - h).max(vy);
+    let x = saved.x.clamp(vx, max_x);
+    let y = saved.y.clamp(vy, max_y);
+    WindowBounds::Windowed(Bounds::new(point(px(x), px(y)), size(px(w), px(h))))
+}
+
+fn save_window_frame_atomic(data_dir: &Path, frame: PersistedWindowFrame) {
+    if !frame.is_sane() {
+        return;
+    }
+    let Ok(json) = serde_json::to_vec_pretty(&frame) else {
+        return;
+    };
+    if std::fs::create_dir_all(data_dir).is_err() {
+        return;
+    }
+    let final_path = data_dir.join(WINDOW_FRAME_FILE);
+    let tmp_path = data_dir.join(format!("{WINDOW_FRAME_FILE}.tmp.{}", std::process::id()));
+    let write_ok = std::fs::File::create(&tmp_path).and_then(|mut f| {
+        f.write_all(&json)?;
+        f.sync_all()
+    });
+    if write_ok.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if std::fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = std::fs::remove_file(&final_path);
+        if std::fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
 
 struct HeldInstanceLock(Arc<SingleInstanceLock>);
 
@@ -352,6 +519,38 @@ impl BundleContext {
         } else {
             &["../lib/regents-cloak", "helpers", "."]
         };
+        let handoff_dirs: &[&str] = if cfg!(target_os = "macos") {
+            &[".", "../Helpers", "Helpers", "binaries"]
+        } else if cfg!(windows) {
+            &["binaries", ".", "helpers"]
+        } else {
+            &[
+                "../lib/regents-cloak",
+                "../lib/Regents Cloak",
+                "helpers",
+                ".",
+            ]
+        };
+        let web_dirs: &[&str] = if cfg!(target_os = "macos") {
+            &[
+                "../Resources/web-tools",
+                "../Helpers/web-tools",
+                "../Helpers",
+                "web-tools",
+                ".",
+            ]
+        } else if cfg!(windows) {
+            &["web-tools", "binaries", "helpers", "."]
+        } else {
+            &[
+                "../lib/regents-cloak/web-tools",
+                "../lib/Regents Cloak/web-tools",
+                "../lib/regents-cloak",
+                "web-tools",
+                "helpers",
+                ".",
+            ]
+        };
         let probe_one = |name: &'static str, install_dirs: &[&str]| -> BundledHelperStatus {
             let win_name = format!("{name}.exe");
             let names: [&str; 1] = [if cfg!(windows) { &win_name } else { name }];
@@ -409,6 +608,8 @@ impl BundleContext {
                 probe_one("cloak-agent", agent_dirs),
                 probe_one("cloak-share-worker", share_dirs),
                 probe_one("cloak-dictate", dictate_dirs),
+                probe_one("cloak-handoff", handoff_dirs),
+                probe_one("cloak-web", web_dirs),
             ],
         }
     }
@@ -589,12 +790,18 @@ fn main() {
     let first_frame_slot = Arc::clone(&first_frame_ms);
     let window_title = bundle.window_title(fixture_pilot);
     let (open_url_tx, open_url_rx) = smol::channel::unbounded::<String>();
-    let app = gpui_kit::application().with_assets(Assets);
+    let app = gpui_kit::application().with_assets(CloakAssets);
     app.on_open_urls(move |urls| {
         for url in urls {
             let _ = open_url_tx.try_send(url);
         }
     });
+
+    let persist_window_frame = !fixture_pilot
+        && smoke_json_path.is_none()
+        && perf_bench_path.is_none()
+        && wait_activation_path.is_none();
+    let frame_data_dir = db_dir.clone();
 
     app.run(move |cx| {
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
@@ -607,14 +814,17 @@ fn main() {
         let activation_path = wait_activation_path.clone();
         let initial_url = open_url.clone();
         let frame_slot = Arc::clone(&first_frame_slot);
+        let initial_bounds = if persist_window_frame {
+            load_clamped_window_bounds(&frame_data_dir, cx)
+        } else {
+            default_main_window_bounds(cx)
+        };
+        let frame_dir_for_win = frame_data_dir.clone();
 
         let open_task = gpui_kit::open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1200.), px(820.)),
-                    cx,
-                ))),
+                window_bounds: Some(initial_bounds),
+                window_min_size: Some(size(px(MAIN_WINDOW_MIN_W), px(MAIN_WINDOW_MIN_H))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(window_title.into()),
                     ..Default::default()
@@ -625,7 +835,7 @@ fn main() {
             move |window, cx| {
                 let slot = Arc::clone(&frame_slot);
                 let win_lock = Arc::clone(&lock_for_win);
-                cx.new(|cx| {
+                let entity = cx.new(|cx| {
                     WorkspaceWindow::new_with_first_frame_probe(
                         svc_for_win,
                         if fixture_pilot {
@@ -638,7 +848,80 @@ fn main() {
                         window,
                         cx,
                     )
-                })
+                });
+                if persist_window_frame {
+                    let latest_frame = Arc::new(Mutex::new(PersistedWindowFrame::from_bounds(
+                        window.bounds(),
+                    )));
+                    let last_saved = Arc::new(Mutex::new(None::<PersistedWindowFrame>));
+                    let save_seq = Arc::new(AtomicU64::new(0));
+                    let dir_obs = frame_dir_for_win.clone();
+                    let latest_obs = Arc::clone(&latest_frame);
+                    let saved_obs = Arc::clone(&last_saved);
+                    let seq_obs = Arc::clone(&save_seq);
+                    entity.update(cx, |_, cx| {
+                        cx.observe_window_bounds(window, move |_, window, cx| {
+                            if let Some(frame) = PersistedWindowFrame::from_bounds(window.bounds())
+                            {
+                                if let Ok(mut g) = latest_obs.lock() {
+                                    *g = Some(frame);
+                                }
+                                let my_seq = seq_obs.fetch_add(1, Ordering::SeqCst) + 1;
+                                let dir_t = dir_obs.clone();
+                                let saved_t = Arc::clone(&saved_obs);
+                                let seq_t = Arc::clone(&seq_obs);
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        smol::Timer::after(Duration::from_millis(300)).await;
+                                        if seq_t.load(Ordering::SeqCst) != my_seq {
+                                            return;
+                                        }
+                                        let already =
+                                            saved_t.lock().ok().and_then(|g| *g) == Some(frame);
+                                        if !already {
+                                            save_window_frame_atomic(&dir_t, frame);
+                                            if let Ok(mut g) = saved_t.lock() {
+                                                *g = Some(frame);
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                            }
+                        })
+                        .detach();
+                    });
+                    let dir_close = frame_dir_for_win.clone();
+                    let saved_close = Arc::clone(&last_saved);
+                    window.on_window_should_close(cx, move |window, _| {
+                        if let Some(frame) = PersistedWindowFrame::from_bounds(window.bounds()) {
+                            let already = saved_close.lock().ok().and_then(|g| *g) == Some(frame);
+                            if !already {
+                                save_window_frame_atomic(&dir_close, frame);
+                                if let Ok(mut g) = saved_close.lock() {
+                                    *g = Some(frame);
+                                }
+                            }
+                        }
+                        true
+                    });
+                    let win_id = window.window_handle().window_id();
+                    let dir_closed = frame_dir_for_win.clone();
+                    cx.on_window_closed(move |_, closed_id| {
+                        if closed_id == win_id
+                            && let Some(frame) = latest_frame.lock().ok().and_then(|g| *g)
+                        {
+                            let already = last_saved.lock().ok().and_then(|g| *g) == Some(frame);
+                            if !already {
+                                save_window_frame_atomic(&dir_closed, frame);
+                                if let Ok(mut g) = last_saved.lock() {
+                                    *g = Some(frame);
+                                }
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                entity
             },
         );
 

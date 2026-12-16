@@ -19,8 +19,8 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{DispatchFaultInjector, PresenceEvidence};
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, break_ui_toolbar, btn, card_box, choice_btn,
-    dev_preview_banner, end_truncate, middle_truncate, notice_banner, quiet_value,
+    BreakUiMode, Btn, LucideIcon, NoticeTone, act_btn, break_ui_toolbar, btn, card_box,
+    dev_preview_banner, end_truncate, icon_choice_btn, middle_truncate, notice_banner, quiet_value,
     window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
@@ -534,25 +534,44 @@ impl WorkspaceWindow {
             .border_color(cx.theme().border)
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
+                    .items_center()
                     .flex_wrap()
-                    .children(AppsSubTab::ALL.into_iter().map(|(tab, id, label)| {
-                        let active = ui.active_tab == tab && self.active_review.is_none();
-                        choice_btn(
-                            id,
-                            label,
-                            active,
-                            cx.listener(move |this, _, window, cx| {
-                                if this.active_review.is_some() {
-                                    this.close_review(window, cx);
-                                }
-                                this.update_apps_ui(cx, |st| {
-                                    st.active_tab = tab;
-                                    st.status_notice = None;
-                                });
-                            }),
-                        )
-                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .p(px(2.))
+                            .rounded(px(8.))
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .flex_wrap()
+                            .children(AppsSubTab::ALL.into_iter().map(|(tab, id, label)| {
+                                let active = ui.active_tab == tab && self.active_review.is_none();
+                                let icon = match tab {
+                                    AppsSubTab::AppsAndRules => LucideIcon::Cable,
+                                    AppsSubTab::AgentHome => LucideIcon::Bot,
+                                    AppsSubTab::LiveActivity => LucideIcon::Activity,
+                                    AppsSubTab::Permissions => LucideIcon::KeyRound,
+                                };
+                                icon_choice_btn(
+                                    id,
+                                    icon,
+                                    label,
+                                    active,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if this.active_review.is_some() {
+                                            this.close_review(window, cx);
+                                        }
+                                        this.update_apps_ui(cx, |st| {
+                                            st.active_tab = tab;
+                                            st.status_notice = None;
+                                        });
+                                    }),
+                                )
+                            })),
+                    )
                     .child(act_btn(
                         "apps-toggle-inbox-rail",
                         if ui.inbox_rail_collapsed {

@@ -81,6 +81,7 @@ impl StampedNote {
 #[derive(Debug, Clone)]
 pub struct CloudUiState {
     pub active_tab: CloudTab,
+    pub providers_menu_open: bool,
     pub selected_tags: BTreeSet<CloudPrivacyTag>,
     pub analytics_range: ActivityRangeFilter,
     pub break_ui_mode: BreakUiMode,
@@ -150,6 +151,7 @@ impl Default for CloudUiState {
     fn default() -> Self {
         Self {
             active_tab: CloudTab::Overview,
+            providers_menu_open: false,
             selected_tags: BTreeSet::new(),
             analytics_range: ActivityRangeFilter::ThirtyDays,
             break_ui_mode: BreakUiMode::Normal,
@@ -259,6 +261,7 @@ impl CloudUiState {
         };
         let tab_changed = self.active_tab != target;
         self.active_tab = target;
+        self.providers_menu_open = false;
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             self.selected_item_id = Some(id.to_owned());
         } else if tab_changed {
@@ -370,6 +373,7 @@ impl CloudUiState {
         let clear = offline || profile == SecurityProfile::LocalOnly;
         if clear || !is_cloud_tab_allowed(self.active_tab, profile, offline) {
             self.active_tab = CloudTab::Overview;
+            self.providers_menu_open = false;
             self.selected_item_id = None;
         }
         if clear || self.near_proof_verified_stamp != Some(stamp) || (self.near_via_tor && !tor) {

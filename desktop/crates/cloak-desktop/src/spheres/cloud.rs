@@ -18,13 +18,101 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, break_ui_toolbar, card_box, choice_btn, dev_preview_banner,
-    notice_banner, quiet_value, window_mount_hook,
+    BrandLogo, BreakUiMode, LucideIcon, NoticeTone, PrivacyBadgeTone, brand_logo, break_ui_toolbar,
+    card_box, dev_preview_banner, icon_choice_btn, lucide_icon, notice_banner, privacy_pill,
+    quiet_value, window_mount_hook, zk_api_circle_mark,
 };
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+const fn cloud_provider_display_label(key: CloudProviderKey) -> &'static str {
+    match key {
+        CloudProviderKey::Zkapi => "Anon Inference",
+        _ => key.short_label(),
+    }
+}
+
+fn cloud_provider_mark(key: CloudProviderKey, size_px: f32, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let logo = match key {
+        CloudProviderKey::Zkapi => return zk_api_circle_mark(size_px, cx),
+        CloudProviderKey::Near => BrandLogo::Near,
+        CloudProviderKey::Phala => BrandLogo::Phala,
+        CloudProviderKey::Orbio => BrandLogo::Orbio,
+        CloudProviderKey::OpenGradient => BrandLogo::OpenGradient,
+        CloudProviderKey::Venice => BrandLogo::Venice,
+        CloudProviderKey::Surplus => BrandLogo::Surplus,
+        CloudProviderKey::Pearl => BrandLogo::Pearl,
+        CloudProviderKey::Boundless => BrandLogo::Boundless,
+        CloudProviderKey::PrimeInference => BrandLogo::Prime,
+        CloudProviderKey::OpenRouter => BrandLogo::OpenRouter,
+        CloudProviderKey::Engy => BrandLogo::Engy,
+        CloudProviderKey::DeepInfra => BrandLogo::DeepInfra,
+        CloudProviderKey::AkashMl => BrandLogo::AkashMl,
+        CloudProviderKey::Malibu => BrandLogo::Malibu,
+        CloudProviderKey::Antseed => BrandLogo::Antseed,
+        CloudProviderKey::Chutes => BrandLogo::Chutes,
+        CloudProviderKey::Blackthorn => {
+            return lucide_icon(LucideIcon::Cpu, size_px)
+                .text_color(cx.theme().foreground)
+                .into_any_element();
+        }
+    };
+    brand_logo(logo, size_px, is_dark)
+}
+
+const CLOUD_PROVIDER_TIERS: &[(&str, PrivacyBadgeTone, &str, &[CloudProviderKey])] = &[
+    (
+        "Anonymous & Unlinkable",
+        PrivacyBadgeTone::AnonymousTor,
+        "Unlinkable · Tor",
+        &[CloudProviderKey::Zkapi],
+    ),
+    (
+        "Encrypted & Attested",
+        PrivacyBadgeTone::LocalOnly,
+        "TEE · E2EE",
+        &[
+            CloudProviderKey::Near,
+            CloudProviderKey::Phala,
+            CloudProviderKey::Orbio,
+            CloudProviderKey::Blackthorn,
+        ],
+    ),
+    (
+        "Zero-Retention & Oblivious",
+        PrivacyBadgeTone::PrivateCloud,
+        "OHTTP / ZDR",
+        &[
+            CloudProviderKey::OpenGradient,
+            CloudProviderKey::Venice,
+            CloudProviderKey::Surplus,
+        ],
+    ),
+    (
+        "Direct & Gateway",
+        PrivacyBadgeTone::Neutral,
+        "Direct / Gateway",
+        &[
+            CloudProviderKey::Pearl,
+            CloudProviderKey::Boundless,
+            CloudProviderKey::Engy,
+            CloudProviderKey::OpenRouter,
+            CloudProviderKey::PrimeInference,
+            CloudProviderKey::DeepInfra,
+            CloudProviderKey::Chutes,
+            CloudProviderKey::AkashMl,
+            CloudProviderKey::Malibu,
+            CloudProviderKey::Antseed,
+        ],
+    ),
+];
 
 impl WorkspaceWindow {
     pub(super) fn update_cloud_ui(
@@ -139,7 +227,7 @@ impl WorkspaceWindow {
             .child(window_mount_hook(move |window, cx| {
                 CloudSphereGlobal::ensure_window_eviction(&win_id_evict, window, cx);
             }))
-            .child(self.render_cloud_header_bar(&ui, &tabs, &host.catalog_revision, cx))
+            .child(self.render_cloud_header_bar(&ui, &tabs, cx))
             .when(ui.break_ui_mode != BreakUiMode::Normal, |el| {
                 el.child(div().px_4().pt_2().child(dev_preview_banner(
                     ui.break_ui_mode,
@@ -151,7 +239,11 @@ impl WorkspaceWindow {
                 el.child(div().px_4().pt_2().child(notice_banner(NoticeTone::InfoBlue, note, None, cx)))
             })
             .when(tabs.is_empty(), |el| {
-                let names = CloudProviderKey::ALL.iter().map(|k| k.short_label()).collect::<Vec<_>>().join(" · ");
+                let names = CloudProviderKey::ALL
+                    .iter()
+                    .map(|k| cloud_provider_display_label(*k))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 el.child(
                     v_flex()
                         .p_4()
@@ -168,7 +260,7 @@ impl WorkspaceWindow {
                                 concat!(
                                     "All cloud inference providers, funding rails, and cross-rail ",
                                     "bridges are disabled and cleared. Switch Security Profile in ",
-                                    "Settings to enable Anonymous cloud (zkAPI) or Private cloud."
+                                    "Settings to enable Anonymous cloud (Anon Inference) or Private cloud."
                                 )
                                 .into(),
                             ),
@@ -204,10 +296,44 @@ impl WorkspaceWindow {
         &self,
         ui: &state::CloudUiState,
         tabs: &[CloudTab],
-        catalog_rev: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let show_break_ui = cfg!(any(debug_assertions, test, feature = "fixture-pilot"));
+        let active_provider = match ui.active_tab {
+            CloudTab::Provider(k) => Some(k),
+            _ => None,
+        };
+        let providers_trigger = {
+            let icon_el: AnyElement = match active_provider {
+                Some(key) => cloud_provider_mark(key, 14.0, cx),
+                None => lucide_icon(LucideIcon::Cloud, 13.0).into_any_element(),
+            };
+            let label = match active_provider {
+                Some(key) => cloud_provider_display_label(key),
+                None => "Providers",
+            };
+            let b = Button::new("cloud-providers-menu-toggle")
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_cloud_ui(cx, |st| {
+                        st.providers_menu_open = !st.providers_menu_open;
+                    });
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(icon_el)
+                        .child(div().text_xs().font_medium().child(label))
+                        .child(lucide_icon(LucideIcon::ChevronDown, 12.0)),
+                );
+            if active_provider.is_some() || ui.providers_menu_open {
+                b.primary()
+            } else {
+                b.ghost()
+            }
+        };
+
         v_flex()
             .id("cloud-sphere-tabs-header")
             .w_full()
@@ -225,14 +351,54 @@ impl WorkspaceWindow {
                     .justify_between()
                     .gap_2()
                     .flex_wrap()
-                    .child(quiet_value(
-                        format!(
-                            "Catalog rev {catalog_rev} · {} cloud groups · Gen {}",
-                            CloudProviderKey::ALL.len(),
-                            ui.refresh_generation
-                        ),
-                        cx,
-                    ))
+                    .when(!tabs.is_empty(), |row| {
+                        row.child(
+                            h_flex()
+                                .id("cloud-tab-strip")
+                                .items_center()
+                                .gap_1()
+                                .p(px(2.))
+                                .rounded(px(8.))
+                                .bg(cx.theme().secondary)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .child(icon_choice_btn(
+                                    "cloud-tab-overview",
+                                    LucideIcon::LayoutGrid,
+                                    "Overview",
+                                    ui.active_tab == CloudTab::Overview,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.update_cloud_ui(cx, |st| {
+                                            st.active_tab = CloudTab::Overview;
+                                            st.providers_menu_open = false;
+                                            st.selected_item_id = None;
+                                            st.status_notice = None;
+                                        });
+                                    }),
+                                ))
+                                .child(providers_trigger)
+                                .child(icon_choice_btn(
+                                    "cloud-tab-activity",
+                                    LucideIcon::Activity,
+                                    "Activity",
+                                    ui.active_tab == CloudTab::Activity,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.update_cloud_ui(cx, |st| {
+                                            st.active_tab = CloudTab::Activity;
+                                            st.providers_menu_open = false;
+                                            st.selected_item_id = None;
+                                            st.status_notice = None;
+                                        });
+                                    }),
+                                )),
+                        )
+                    })
+                    .when(tabs.is_empty(), |row| {
+                        row.child(quiet_value(
+                            "Cloud providers paused in current privacy mode",
+                            cx,
+                        ))
+                    })
                     .when(show_break_ui, |row| {
                         row.child(break_ui_toolbar(
                             "cloud",
@@ -244,38 +410,89 @@ impl WorkspaceWindow {
                         ))
                     }),
             )
-            .when(!tabs.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .id("cloud-tab-strip")
-                        .w_full()
-                        .min_w_0()
-                        .gap_1()
-                        .flex_wrap()
-                        .children(tabs.iter().copied().map(|tab| {
-                            let (id, label) = match tab {
-                                CloudTab::Overview => ("cloud-tab-overview".to_owned(), "Overview"),
-                                CloudTab::Activity => ("cloud-tab-activity".to_owned(), "Activity"),
-                                CloudTab::Provider(k) => {
-                                    (format!("cloud-tab-{}", k.id()), k.short_label())
-                                }
-                            };
-                            choice_btn(
-                                id,
-                                label,
-                                ui.active_tab == tab,
-                                cx.listener(move |this, _, _, cx| {
+            .when(!tabs.is_empty() && ui.providers_menu_open, |el| {
+                el.child(self.render_cloud_providers_menu(ui, tabs, cx))
+            })
+    }
+
+    fn render_cloud_providers_menu(
+        &self,
+        ui: &state::CloudUiState,
+        tabs: &[CloudTab],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut sections: Vec<AnyElement> = Vec::new();
+        for &(tier_name, badge_tone, badge_label, keys) in CLOUD_PROVIDER_TIERS {
+            let allowed: Vec<CloudProviderKey> = keys
+                .iter()
+                .copied()
+                .filter(|k| tabs.contains(&CloudTab::Provider(*k)))
+                .collect();
+            if allowed.is_empty() {
+                continue;
+            }
+            sections.push(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tier_name),
+                            )
+                            .child(privacy_pill(badge_label, badge_tone, cx)),
+                    )
+                    .child(h_flex().w_full().gap_1p5().flex_wrap().children(
+                        allowed.into_iter().map(|key| {
+                            let selected = ui.active_tab == CloudTab::Provider(key);
+                            let b = Button::new(format!("cloud-tab-{}", key.id()))
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.update_cloud_ui(cx, |st| {
-                                        if st.active_tab != tab {
+                                        if st.active_tab != CloudTab::Provider(key) {
                                             st.selected_item_id = None;
                                         }
-                                        st.active_tab = tab;
+                                        st.active_tab = CloudTab::Provider(key);
+                                        st.providers_menu_open = false;
                                         st.status_notice = None;
                                     });
-                                }),
-                            )
-                        })),
-                )
-            })
+                                }))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(cloud_provider_mark(key, 14.0, cx))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .child(cloud_provider_display_label(key)),
+                                        ),
+                                );
+                            if selected { b.primary() } else { b.ghost() }
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        v_flex()
+            .id("cloud-providers-menu")
+            .w_full()
+            .min_w_0()
+            .p_3()
+            .gap_3()
+            .rounded(px(10.))
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().border)
+            .children(sections)
     }
 }

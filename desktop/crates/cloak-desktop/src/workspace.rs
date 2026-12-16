@@ -10,13 +10,15 @@ use cloak_desktop_service::{
     DesktopService, EventSubscriber, LifecycleEvent, OfflineGuideCatalog, ServiceEventKind,
     SingleInstanceLock,
 };
-use cloak_platform::chrome::ShellCommand;
+use cloak_platform::chrome::{
+    AppsSubRoute, CloakDestination, RegentsSubRoute, SettingsSubRoute, ShellCommand,
+};
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
-use cloak_ui_kit::{PrivacyBadgeTone, privacy_pill};
+use cloak_ui_kit::{LucideIcon, lucide_icon, regents_crown_mark};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState},
     v_flex,
@@ -28,6 +30,119 @@ use std::time::{Duration, Instant};
 use wallet_clear_sign_core::ReviewSemantics;
 
 const MAX_ACTIVATIONS_PER_WAKE: usize = 64;
+
+struct RailItemSpec {
+    id: &'static str,
+    label: &'static str,
+    icon: AnyElement,
+    selected: bool,
+    compact: bool,
+    badge: Option<(usize, u32)>,
+    unread_dot: bool,
+}
+
+fn rail_item_button(
+    spec: RailItemSpec,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Button {
+    let RailItemSpec {
+        id,
+        label,
+        icon,
+        selected,
+        compact,
+        badge,
+        unread_dot,
+    } = spec;
+    let primary = cx.theme().primary;
+    let label_color = if selected {
+        cx.theme().foreground
+    } else {
+        cx.theme().muted_foreground
+    };
+
+    let icon_box = div()
+        .relative()
+        .w(px(28.))
+        .h(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon)
+        .when_some(badge.filter(|(n, _)| *n > 0), |el, (count, hex)| {
+            let text = if count > 99 {
+                "99+".to_owned()
+            } else {
+                count.to_string()
+            };
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(-4.))
+                    .right(px(-5.))
+                    .px(px(4.))
+                    .py(px(0.5))
+                    .rounded_full()
+                    .bg(rgb(hex))
+                    .text_color(rgb(0xFFFFFF))
+                    .text_size(px(9.))
+                    .font_semibold()
+                    .child(text),
+            )
+        })
+        .when(badge.is_none_or(|(n, _)| n == 0) && unread_dot, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .top(px(-1.))
+                    .right(px(1.))
+                    .w(px(6.5))
+                    .h(px(6.5))
+                    .rounded_full()
+                    .bg(primary),
+            )
+        });
+
+    let content = v_flex()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .gap(px(2.5))
+        .py(px(if compact { 3.5 } else { 5.0 }))
+        .child(icon_box)
+        .child(
+            div()
+                .text_size(px(10.))
+                .line_height(px(12.))
+                .when(selected, |d| d.font_semibold())
+                .when(!selected, |d| d.font_medium())
+                .text_color(label_color)
+                .truncate()
+                .child(label),
+        );
+
+    let b = Button::new(id)
+        .w_full()
+        .h_auto()
+        .px(px(2.))
+        .py(px(1.))
+        .rounded(px(10.))
+        .accessibility_label(label)
+        .on_click(on_click)
+        .child(content);
+    if selected {
+        b.outline().custom(
+            ButtonCustomVariant::new(cx)
+                .color(primary)
+                .foreground(cx.theme().foreground)
+                .hover(primary.opacity(0.22))
+                .active(primary.opacity(0.26)),
+        )
+    } else {
+        b.ghost()
+    }
+}
 
 pub struct WorkspaceWindow {
     pub(crate) service: DesktopService,
@@ -61,6 +176,12 @@ pub struct WorkspaceWindow {
     resync_retry_task: Option<Task<()>>,
     pub(crate) presence_request_gen: u64,
     pub(crate) pending_presence_task: Option<Task<()>>,
+    pub(crate) rail_peek_open: bool,
+    pub(crate) return_link: Option<(String, CloakDestination)>,
+    pub(crate) chat_sidebar_toggle_seq: u64,
+    entered_chat_on_first_click: bool,
+    traffic_inspector_open: bool,
+    agents_popover_open: bool,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
 }
@@ -244,8 +365,93 @@ impl WorkspaceWindow {
             resync_retry_task: None,
             presence_request_gen: 0,
             pending_presence_task: None,
+            rail_peek_open: false,
+            return_link: None,
+            chat_sidebar_toggle_seq: 0,
+            entered_chat_on_first_click: false,
+            traffic_inspector_open: false,
+            agents_popover_open: false,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
+        }
+    }
+
+    /// Navigates across spheres while recording a one-click `ReturnBreadcrumbBar` link back.
+    pub(crate) fn navigate_with_return(
+        &mut self,
+        return_label: impl Into<String>,
+        return_dest: CloakDestination,
+        target: CloakDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.return_link = Some((return_label.into(), return_dest));
+        self.traffic_inspector_open = false;
+        self.agents_popover_open = false;
+        let _ = self.navigate_destination(target, window, cx);
+    }
+
+    pub(crate) fn follow_return_link(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, dest)) = self.return_link.take() else {
+            return false;
+        };
+        let _ = self.navigate_destination(dest, window, cx);
+        true
+    }
+
+    fn current_sphere_return_dest(&self) -> CloakDestination {
+        match self.active_sphere {
+            CloakSphere::Chat => CloakDestination::Chat { item_id: None },
+            CloakSphere::Local => CloakDestination::Local {
+                sub: cloak_platform::chrome::LocalSubRoute::Models,
+            },
+            CloakSphere::Cloud => CloakDestination::Cloud {
+                sub: cloak_platform::chrome::CloudSubRoute::Overview,
+            },
+            CloakSphere::Apps => CloakDestination::Apps {
+                sub: AppsSubRoute::AppsAndRules,
+            },
+            CloakSphere::PrivateFunds => CloakDestination::PrivateFunds {
+                sub: cloak_platform::chrome::PrivateFundsSubRoute::Overview,
+            },
+            CloakSphere::Work => {
+                CloakDestination::work(cloak_platform::chrome::WorkSubRoute::Overview)
+            }
+            CloakSphere::Regents => CloakDestination::regents(RegentsSubRoute::Gallery),
+            CloakSphere::Settings => CloakDestination::Settings {
+                sub: SettingsSubRoute::General,
+            },
+        }
+    }
+
+    fn sphere_rail_icon(sphere: CloakSphere, color: Hsla) -> AnyElement {
+        match sphere {
+            CloakSphere::Chat => lucide_icon(LucideIcon::MessageSquare, 17.0)
+                .text_color(color)
+                .into_any_element(),
+            CloakSphere::Local => lucide_icon(LucideIcon::Laptop, 17.0)
+                .text_color(color)
+                .into_any_element(),
+            CloakSphere::Cloud => lucide_icon(LucideIcon::Cloud, 17.0)
+                .text_color(color)
+                .into_any_element(),
+            CloakSphere::Apps => lucide_icon(LucideIcon::Cable, 17.0)
+                .text_color(color)
+                .into_any_element(),
+            CloakSphere::PrivateFunds => lucide_icon(LucideIcon::Shield, 17.0)
+                .text_color(color)
+                .into_any_element(),
+            CloakSphere::Work => lucide_icon(LucideIcon::Briefcase, 17.0)
+                .text_color(color)
+                .into_any_element(),
+            CloakSphere::Regents => regents_crown_mark(18.0, color).into_any_element(),
+            CloakSphere::Settings => lucide_icon(LucideIcon::Settings, 17.0)
+                .text_color(color)
+                .into_any_element(),
         }
     }
 
@@ -683,26 +889,110 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, narrow_collapse: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        const TOP_SPHERES: &[CloakSphere] = &[
+            CloakSphere::Chat,
+            CloakSphere::Local,
+            CloakSphere::Cloud,
+            CloakSphere::Apps,
+            CloakSphere::PrivateFunds,
+            CloakSphere::Work,
+            CloakSphere::Regents,
+        ];
         let pending = self.inbox.read(cx).pending_count();
+        let chat_chunks = self.chat.read(cx).replay.total_chunks_emitted;
         let sess = self.session.read(cx).clone();
-        let viewport_w = window.viewport_size().width;
-        let ultra_narrow = viewport_w < px(460.);
-        let rail_w = if ultra_narrow {
-            px(100.)
-        } else if viewport_w < px(640.) {
-            px(148.)
-        } else {
-            px(196.)
-        };
-        let profile_label = if sess.offline_session_enforced {
-            "Offline"
+        let hidden = self.settings_hidden_spheres(cx);
+        let compact = self.settings_pane_density_compact(cx);
+        let rail_w = if compact { px(64.) } else { px(72.) };
+
+        let (profile_label, profile_dot_hex) = if sess.offline_session_enforced {
+            ("Offline", 0x8E8E93u32)
         } else {
             match sess.security_profile {
-                SecurityProfile::LocalOnly => "Local",
-                SecurityProfile::AnonCloud => "Anon",
-                SecurityProfile::PrivateCloud => "All",
+                SecurityProfile::LocalOnly => ("Local", 0x34C759u32),
+                SecurityProfile::AnonCloud => ("Anon", 0x56B4E9u32),
+                SecurityProfile::PrivateCloud => ("All", 0xFF9500u32),
             }
+        };
+        let profile_pill_bg = cx.theme().foreground.opacity(0.06);
+        let profile_pill_hover = cx.theme().foreground.opacity(0.11);
+
+        let top_items: Vec<AnyElement> = TOP_SPHERES
+            .iter()
+            .copied()
+            .filter(|sphere| {
+                *sphere == CloakSphere::Chat
+                    || *sphere == self.active_sphere
+                    || !hidden.contains(sphere.id())
+            })
+            .map(|sphere| {
+                let selected = !self.help_open && self.active_sphere == sphere;
+                let icon_color = if selected {
+                    cx.theme().primary
+                } else {
+                    cx.theme().muted_foreground
+                };
+                let badge =
+                    (sphere == CloakSphere::Apps && pending > 0).then_some((pending, 0xFF9500u32));
+                let unread_dot = sphere == CloakSphere::Chat
+                    && chat_chunks > 0
+                    && self.active_sphere != CloakSphere::Chat;
+                rail_item_button(
+                    RailItemSpec {
+                        id: sphere.id(),
+                        label: sphere.rail_label(),
+                        icon: Self::sphere_rail_icon(sphere, icon_color),
+                        selected,
+                        compact,
+                        badge,
+                        unread_dot,
+                    },
+                    cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        this.traffic_inspector_open = false;
+                        this.agents_popover_open = false;
+                        if sphere == CloakSphere::Chat {
+                            let is_double =
+                                ev.click_count() >= 2 && ev.click_count().is_multiple_of(2);
+                            if is_double && this.active_sphere == CloakSphere::Chat {
+                                if this.entered_chat_on_first_click {
+                                    this.entered_chat_on_first_click = false;
+                                } else {
+                                    this.chat_sidebar_toggle_seq =
+                                        this.chat_sidebar_toggle_seq.saturating_add(1);
+                                }
+                                cx.notify();
+                            } else {
+                                this.entered_chat_on_first_click =
+                                    this.active_sphere != CloakSphere::Chat;
+                                this.return_link = None;
+                                this.select_sphere(CloakSphere::Chat, window, cx);
+                            }
+                        } else {
+                            this.entered_chat_on_first_click = false;
+                            this.return_link = None;
+                            this.select_sphere(sphere, window, cx);
+                        }
+                        if narrow_collapse {
+                            this.rail_peek_open = false;
+                        }
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            })
+            .collect();
+
+        let settings_selected = !self.help_open && self.active_sphere == CloakSphere::Settings;
+        let settings_color = if settings_selected {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
+        };
+        let help_color = if self.help_open {
+            cx.theme().primary
+        } else {
+            cx.theme().muted_foreground
         };
 
         v_flex()
@@ -710,126 +1000,499 @@ impl WorkspaceWindow {
             .w(rail_w)
             .flex_shrink_0()
             .h_full()
-            .when(ultra_narrow, |el| el.p_1p5())
-            .when(!ultra_narrow, |el| el.p_3())
-            .gap_1()
-            .overflow_hidden()
+            .px(px(if compact { 4. } else { 6. }))
+            .pt_2()
+            .pb_2p5()
+            .gap(px(if compact { 3. } else { 4. }))
+            .overflow_y_scroll()
             .border_r_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().secondary)
-            .child(
-                v_flex()
-                    .pb_2()
-                    .mb_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .truncate()
-                            .child(if ultra_narrow {
-                                "Cloak"
-                            } else {
-                                "Regents Cloak"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(if ultra_narrow {
-                                profile_label.to_owned()
-                            } else {
-                                format!("GPUI 1.0 · {profile_label}")
-                            }),
-                    ),
-            )
-            .children(CloakSphere::ALL.iter().copied().map(|sphere| {
-                let selected = self.active_sphere == sphere;
-                let label = if sphere == CloakSphere::Apps && pending > 0 {
-                    format!("{} ({pending})", sphere.rail_label())
-                } else {
-                    sphere.rail_label().to_owned()
-                };
-                let mut btn = Button::new(sphere.id())
-                    .small()
-                    .w_full()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_sphere(sphere, window, cx);
-                    }));
-                btn = if selected { btn.primary() } else { btn.ghost() };
-                btn
-            }))
+            .children(top_items)
             .child(
                 v_flex()
                     .mt_auto()
                     .pt_2()
-                    .gap_1()
+                    .gap(px(if compact { 4. } else { 6. }))
+                    .items_center()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .child(
-                        Button::new("sidebar-open-help")
+                        Button::new("rail-security-profile-pill")
                             .xsmall()
-                            .w_full()
-                            .ghost()
-                            .label(if ultra_narrow {
-                                "Help (F1)"
-                            } else {
-                                "Help · Cloak Guide (F1)"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_help_guide(None, window, cx);
-                            })),
+                            .h_auto()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .rounded(px(999.))
+                            .accessibility_label(format!("Security Profile: {profile_label}"))
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(profile_pill_bg)
+                                    .foreground(cx.theme().muted_foreground)
+                                    .hover(profile_pill_hover)
+                                    .active(profile_pill_hover),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let label = this.active_sphere.rail_label().to_owned();
+                                let from = this.current_sphere_return_dest();
+                                if this.active_sphere != CloakSphere::Settings {
+                                    this.navigate_with_return(
+                                        label,
+                                        from,
+                                        CloakDestination::Settings {
+                                            sub: SettingsSubRoute::General,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.select_sphere(CloakSphere::Settings, window, cx);
+                                }
+                                if narrow_collapse {
+                                    this.rail_peek_open = false;
+                                }
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(profile_dot_hex)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.5))
+                                            .font_medium()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(profile_label),
+                                    ),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(if ultra_narrow {
-                                format!(
-                                    "E{}·G{}·R{}",
-                                    sess.policy_epoch,
-                                    sess.service_generation,
-                                    sess.accounting_revision
-                                )
-                            } else {
-                                format!(
-                                    "Epoch {} · Gen {} · Rev {}",
-                                    sess.policy_epoch,
-                                    sess.service_generation,
-                                    sess.accounting_revision
-                                )
-                            }),
-                    ),
+                    .child(rail_item_button(
+                        RailItemSpec {
+                            id: "sidebar-open-help",
+                            label: "Help",
+                            icon: lucide_icon(LucideIcon::CircleQuestionMark, 16.0)
+                                .text_color(help_color)
+                                .into_any_element(),
+                            selected: self.help_open,
+                            compact,
+                            badge: None,
+                            unread_dot: false,
+                        },
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_help_guide(None, window, cx);
+                            if narrow_collapse {
+                                this.rail_peek_open = false;
+                            }
+                        }),
+                        cx,
+                    ))
+                    .child(rail_item_button(
+                        RailItemSpec {
+                            id: CloakSphere::Settings.id(),
+                            label: "Settings",
+                            icon: Self::sphere_rail_icon(CloakSphere::Settings, settings_color),
+                            selected: settings_selected,
+                            compact,
+                            badge: None,
+                            unread_dot: false,
+                        },
+                        cx.listener(move |this, _, window, cx| {
+                            let prev = this.active_sphere;
+                            if prev != CloakSphere::Settings {
+                                let from = this.current_sphere_return_dest();
+                                this.return_link = Some((prev.rail_label().to_owned(), from));
+                            }
+                            this.select_sphere(CloakSphere::Settings, window, cx);
+                            if narrow_collapse {
+                                this.rail_peek_open = false;
+                            }
+                        }),
+                        cx,
+                    )),
             )
     }
 
-    fn render_top_status_strip(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sess = self.session.read(cx).clone();
-        let chat_chunks = self.chat.read(cx).replay.total_chunks_emitted;
-        let wheel_open = self.is_command_wheel_open(cx);
-        let quick_bar_open = self.is_quick_bar_open(cx);
-        let compact_bar = window.viewport_size().width < px(560.);
-        let (pill_label, pill_tone) = if sess.offline_session_enforced {
-            ("Strict Offline", PrivacyBadgeTone::LocalOnly)
+    fn render_return_breadcrumb_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (label, _) = self.return_link.as_ref()?;
+        let text = format!("Return to {label}");
+        Some(
+            h_flex()
+                .id("return-breadcrumb-bar")
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .bg(cx.theme().secondary)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(
+                    Button::new("return-breadcrumb-go")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.follow_return_link(window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(lucide_icon(LucideIcon::ChevronLeft, 13.0))
+                                .child(div().text_xs().font_medium().child(text)),
+                        ),
+                )
+                .child(
+                    Button::new("return-breadcrumb-dismiss")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.return_link = None;
+                            cx.notify();
+                        }))
+                        .child(lucide_icon(LucideIcon::X, 12.0)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_network_traffic_sigil(
+        &self,
+        sess: &crate::state::AppSession,
+        door_port: u16,
+        compact_bar: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let (icon, label, dot_hex, up_active, down_active) = if sess.offline_session_enforced {
+            (LucideIcon::WifiOff, "Offline", 0x8E8E93u32, false, false)
         } else {
             match sess.security_profile {
-                SecurityProfile::LocalOnly => ("On this device", PrivacyBadgeTone::LocalOnly),
-                SecurityProfile::AnonCloud => ("Anonymous cloud", PrivacyBadgeTone::AnonymousTor),
-                SecurityProfile::PrivateCloud => ("Cloud allowed", PrivacyBadgeTone::PrivateCloud),
+                SecurityProfile::LocalOnly => (
+                    LucideIcon::Lock,
+                    "Local",
+                    0x34C759u32,
+                    false,
+                    !sess.apps_paused,
+                ),
+                SecurityProfile::AnonCloud => (
+                    LucideIcon::Shield,
+                    if sess.tor_available { "Tor" } else { "Tor off" },
+                    if sess.tor_available {
+                        0x56B4E9u32
+                    } else {
+                        0xFF9500u32
+                    },
+                    sess.tor_available,
+                    !sess.apps_paused,
+                ),
+                SecurityProfile::PrivateCloud => (
+                    LucideIcon::Radio,
+                    "Cloud",
+                    0x0A84FFu32,
+                    true,
+                    !sess.apps_paused,
+                ),
             }
         };
+        let b = Button::new("topbar-network-traffic-sigil")
+            .xsmall()
+            .rounded(px(999.))
+            .accessibility_label(format!("Network posture: {label}"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.traffic_inspector_open = !this.traffic_inspector_open;
+                this.agents_popover_open = false;
+                cx.notify();
+            }))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(dot_hex)))
+                    .child(lucide_icon(icon, 12.0).text_color(cx.theme().foreground))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(label),
+                    )
+                    .when(!compact_bar, |el| {
+                        el.child(
+                            h_flex()
+                                .gap(px(2.))
+                                .items_end()
+                                .h(px(10.))
+                                .child(
+                                    div()
+                                        .w(px(2.5))
+                                        .h(px(if down_active { 9. } else { 4. }))
+                                        .rounded_sm()
+                                        .bg(if down_active {
+                                            Hsla::from(rgb(0x34C759))
+                                        } else {
+                                            cx.theme().muted_foreground.opacity(0.35)
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(2.5))
+                                        .h(px(if up_active { 7. } else { 3. }))
+                                        .rounded_sm()
+                                        .bg(if up_active {
+                                            Hsla::from(rgb(dot_hex))
+                                        } else {
+                                            cx.theme().muted_foreground.opacity(0.35)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(":{door_port}")),
+                        )
+                    }),
+            );
+        if self.traffic_inspector_open {
+            b.outline().custom(
+                ButtonCustomVariant::new(cx)
+                    .color(cx.theme().primary)
+                    .foreground(cx.theme().foreground)
+                    .hover(cx.theme().primary.opacity(0.22)),
+            )
+        } else {
+            b.outline().ghost()
+        }
+    }
+
+    fn render_topbar_popovers(
+        &self,
+        sess: &crate::state::AppSession,
+        door_port: u16,
+        pending_proposals: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.traffic_inspector_open {
+            let profile_name = if sess.offline_session_enforced {
+                "Strict Offline Session (zero network egress)"
+            } else {
+                match sess.security_profile {
+                    SecurityProfile::LocalOnly => "Local only (127.0.0.1 loopback only)",
+                    SecurityProfile::AnonCloud => {
+                        "Anonymous cloud (Tor-routed anonymous inference)"
+                    }
+                    SecurityProfile::PrivateCloud => "Private cloud (configured providers allowed)",
+                }
+            };
+            return Some(
+                h_flex()
+                    .id("network-traffic-inspector-bar")
+                    .w_full()
+                    .min_w_0()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .bg(cx.theme().secondary)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_xs().font_semibold().child(profile_name))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "CloakDoor 127.0.0.1:{door_port} ({}) · Tor {}",
+                                        if sess.apps_paused {
+                                            "paused"
+                                        } else {
+                                            "listening"
+                                        },
+                                        if sess.tor_available {
+                                            "available"
+                                        } else {
+                                            "not running"
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("traffic-open-proofs")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Status & Proofs ›")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let label = this.active_sphere.rail_label().to_owned();
+                                        let from = this.current_sphere_return_dest();
+                                        this.navigate_with_return(
+                                            label,
+                                            from,
+                                            CloakDestination::Settings {
+                                                sub: SettingsSubRoute::StatusAndProofs,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("traffic-close")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.traffic_inspector_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(LucideIcon::X, 12.0)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if self.agents_popover_open {
+            return Some(
+                h_flex()
+                    .id("regents-agents-popover-bar")
+                    .w_full()
+                    .min_w_0()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .bg(cx.theme().secondary)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(regents_crown_mark(16.0, cx.theme().primary))
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .child("Regents Agents & Connected Apps"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(format!(
+                                                "{} pending proposal{} awaiting review",
+                                                pending_proposals,
+                                                if pending_proposals == 1 { "" } else { "s" }
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Button::new("agents-pop-open-home")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Agent Home ›")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let label = this.active_sphere.rail_label().to_owned();
+                                        let from = this.current_sphere_return_dest();
+                                        this.navigate_with_return(
+                                            label,
+                                            from,
+                                            CloakDestination::Apps {
+                                                sub: AppsSubRoute::AgentHome,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("agents-pop-open-regents")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Open Regents ›")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let label = this.active_sphere.rail_label().to_owned();
+                                        let from = this.current_sphere_return_dest();
+                                        this.navigate_with_return(
+                                            label,
+                                            from,
+                                            CloakDestination::regents(RegentsSubRoute::Gallery),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("agents-pop-close")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.agents_popover_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide_icon(LucideIcon::X, 12.0)),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        None
+    }
+
+    fn render_top_status_strip(
+        &self,
+        window: &Window,
+        narrow_collapse: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sess = self.session.read(cx).clone();
+        let door_port = self.settings_door_port(cx);
+        let wheel_open = self.is_command_wheel_open(cx);
+        let quick_bar_open = self.is_quick_bar_open(cx);
+        let compact_bar = window.viewport_size().width < px(640.);
+
         let quick_bar_btn = {
             let b = Button::new("topbar-quick-bar")
                 .xsmall()
-                .label(if compact_bar { "Quick" } else { "Quick Bar" })
                 .on_click(cx.listener(|this, _, window, cx| {
                     let _ = this.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
-                }));
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(lucide_icon(LucideIcon::Search, 13.0))
+                        .when(!compact_bar, |el| el.child(div().text_xs().child("Quick"))),
+                );
             if quick_bar_open {
                 b.primary()
             } else {
@@ -839,17 +1502,41 @@ impl WorkspaceWindow {
         let wheel_btn = {
             let b = Button::new("topbar-command-wheel")
                 .xsmall()
-                .label(if compact_bar {
-                    "Wheel"
-                } else {
-                    "Command Wheel"
-                })
                 .on_click(cx.listener(|this, _, window, cx| {
                     let _ =
                         this.dispatch_shell_command(ShellCommand::ToggleCommandWheel, window, cx);
-                }));
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(lucide_icon(LucideIcon::Compass, 13.0))
+                        .when(!compact_bar, |el| el.child(div().text_xs().child("Wheel"))),
+                );
             if wheel_open { b.primary() } else { b.ghost() }
         };
+        let agents_btn = {
+            let b = Button::new("topbar-regents-agents")
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.agents_popover_open = !this.agents_popover_open;
+                    this.traffic_inspector_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(regents_crown_mark(13.0, cx.theme().foreground))
+                        .when(!compact_bar, |el| el.child(div().text_xs().child("Agents"))),
+                );
+            if self.agents_popover_open {
+                b.primary()
+            } else {
+                b.ghost()
+            }
+        };
+
         h_flex()
             .id("cloak-top-status-bar")
             .w_full()
@@ -865,9 +1552,20 @@ impl WorkspaceWindow {
             .child(
                 h_flex()
                     .min_w_0()
-                    .gap_1p5()
+                    .gap_2()
                     .items_center()
-                    .flex_wrap()
+                    .when(narrow_collapse, |el| {
+                        el.child(
+                            Button::new("topbar-rail-peek")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.rail_peek_open = !this.rail_peek_open;
+                                    cx.notify();
+                                }))
+                                .child(lucide_icon(LucideIcon::PanelLeft, 14.0)),
+                        )
+                    })
                     .child(
                         div()
                             .min_w_0()
@@ -875,9 +1573,12 @@ impl WorkspaceWindow {
                             .when(compact_bar, |el| el.text_sm())
                             .when(!compact_bar, |el| el.text_base())
                             .font_semibold()
-                            .child(self.active_sphere.full_title()),
-                    )
-                    .child(privacy_pill(pill_label, pill_tone, cx)),
+                            .child(if self.help_open {
+                                "Cloak Guide"
+                            } else {
+                                self.active_sphere.full_title()
+                            }),
+                    ),
             )
             .child(
                 h_flex()
@@ -887,14 +1588,8 @@ impl WorkspaceWindow {
                     .flex_wrap()
                     .child(quick_bar_btn)
                     .child(wheel_btn)
-                    .when(self.service.is_fixture_mode(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("Chat stream chunks: {chat_chunks}")),
-                        )
-                    })
+                    .child(agents_btn)
+                    .child(self.render_network_traffic_sigil(&sess, door_port, compact_bar, cx))
                     .when(sess.locked, |el| {
                         el.child(
                             Button::new("topbar-unlock")
@@ -936,6 +1631,18 @@ impl Render for WorkspaceWindow {
             }
         }
 
+        let narrow_collapse =
+            self.settings_sidebar_auto_collapse(cx) && window.viewport_size().width < px(940.);
+        if !narrow_collapse && self.rail_peek_open {
+            self.rail_peek_open = false;
+        }
+        let show_rail = !narrow_collapse || self.rail_peek_open;
+        let sess_snap = self.session.read(cx).clone();
+        let door_port = self.settings_door_port(cx);
+        let pending_proposals = self.inbox.read(cx).pending_count();
+        let breadcrumb = self.render_return_breadcrumb_bar(cx);
+        let popover = self.render_topbar_popovers(&sess_snap, door_port, pending_proposals, cx);
+
         div()
             .id("cloak-desktop-root")
             .relative()
@@ -944,6 +1651,9 @@ impl Render for WorkspaceWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.is_settings_recording_shortcut(cx) {
+                    return;
+                }
                 if Self::is_explicit_shell_overlay_chord(&ev.keystroke)
                     && this.handle_shell_shortcut(&ev.keystroke, window, cx)
                 {
@@ -951,6 +1661,9 @@ impl Render for WorkspaceWindow {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.is_settings_recording_shortcut(cx) {
+                    return;
+                }
                 if this.handle_shell_shortcut(&ev.keystroke, window, cx) {
                     cx.stop_propagation();
                     return;
@@ -963,26 +1676,53 @@ impl Render for WorkspaceWindow {
                     }
                     return;
                 }
-                if ev.keystroke.key == "escape" && this.help_open {
-                    this.close_help_guide(window, cx);
-                    return;
+                if ev.keystroke.key == "escape" {
+                    if this.traffic_inspector_open || this.agents_popover_open {
+                        this.traffic_inspector_open = false;
+                        this.agents_popover_open = false;
+                        cx.notify();
+                        return;
+                    }
+                    if this.help_open {
+                        this.close_help_guide(window, cx);
+                        return;
+                    }
+                    if this.active_review.is_some() {
+                        this.close_review(window, cx);
+                        return;
+                    }
                 }
-                if ev.keystroke.key == "escape" && this.active_review.is_some() {
-                    this.close_review(window, cx);
-                    return;
+                let mods = ev.keystroke.modifiers;
+                if (mods.platform || mods.control)
+                    && !mods.alt
+                    && !mods.shift
+                    && ev.keystroke.key == "["
+                {
+                    if this.active_sphere == CloakSphere::PrivateFunds
+                        && this.private_funds_back_to_overview(window, cx)
+                    {
+                        return;
+                    }
+                    if this.follow_return_link(window, cx) {
+                        return;
+                    }
                 }
                 let _ = this.try_handle_sphere_shortcut(ev, window, cx);
             }))
             .child(
                 h_flex()
                     .size_full()
-                    .child(self.render_sidebar(window, cx))
+                    .when(show_rail, |row| {
+                        row.child(self.render_sidebar(narrow_collapse, cx))
+                    })
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(self.render_top_status_strip(window, cx))
+                            .child(self.render_top_status_strip(window, narrow_collapse, cx))
+                            .when_some(popover, |col, p| col.child(p))
+                            .when_some(breadcrumb, |col, b| col.child(b))
                             .child(div().flex_1().overflow_hidden().map(|el| {
                                 if self.help_open {
                                     el.child(self.render_help_guide_surface(cx))

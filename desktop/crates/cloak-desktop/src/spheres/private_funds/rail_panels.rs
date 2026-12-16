@@ -18,16 +18,43 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     parse_eur_cents, validate_aztec_revolut_handoff, validate_iban_mod97,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, action_group, banner, btn, btn_pair, col, end_truncate,
-    format_usd_micros, grouped_rows, header_bar, human_plural, kv_sub, metrics_rows,
-    middle_truncate, pick, quiet_value, row_wrap, selectable_row, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, QrMatrix, WindowStateStore, WindowStoreGlobal, act_btn,
+    action_group, banner, btn, btn_pair, col, encode_qr, end_truncate,
+    ensure_global_window_eviction, format_usd_micros, grouped_rows, header_bar, human_plural,
+    kv_sub, metrics_rows, middle_truncate, pick, qr_code_card, quiet_value, row_wrap,
+    selectable_row, window_mount_hook, wrap_bar,
 };
 use gpui_kit::component::{
     button::Button,
+    h_flex,
     input::{Input, InputState},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::Arc;
+
+#[derive(Clone, Default)]
+struct PrivateFundsQrSlot {
+    card_key: String,
+    payload: String,
+    matrix: Option<Arc<QrMatrix>>,
+}
+
+#[derive(Default)]
+struct PrivateFundsQrGlobal(WindowStateStore<Option<PrivateFundsQrSlot>>);
+
+impl Global for PrivateFundsQrGlobal {}
+
+impl WindowStoreGlobal<Option<PrivateFundsQrSlot>> for PrivateFundsQrGlobal {
+    fn store(&self) -> &WindowStateStore<Option<PrivateFundsQrSlot>> {
+        &self.0
+    }
+
+    fn store_mut(&mut self) -> &mut WindowStateStore<Option<PrivateFundsQrSlot>> {
+        &mut self.0
+    }
+}
 use wallet_clear_sign_core::{
     SAFE_MULTISEND_CALL_ONLY_V141_HEX, SafeTxInputCore, format_exact_decimal,
 };
@@ -80,6 +107,98 @@ fn rail_stack(
 }
 
 impl WorkspaceWindow {
+    /// Renders a toggleable receive/deposit QR card backed strictly by a pre-encoded `Arc<QrMatrix>`
+    /// cached on user click (zero per-render QR encoding).
+    fn render_receive_qr_row(
+        &self,
+        key: &'static str,
+        title: impl Into<SharedString>,
+        payload: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cached = cx
+            .try_global::<PrivateFundsQrGlobal>()
+            .and_then(|g| g.0.windows.get(&self.window_id))
+            .and_then(|opt| opt.as_ref())
+            .filter(|slot| slot.card_key == key && slot.payload == payload)
+            .map(|slot| slot.matrix.clone());
+        let is_open = cached.is_some();
+        let payload_owned = payload.to_owned();
+        let copy_payload = payload.to_owned();
+        let win_hook = self.window_id.clone();
+        let toggle = act_btn(
+            format!("pf-qr-toggle-{key}"),
+            pick(is_open, "Hide QR", "Show Receive QR"),
+            Btn::Ghost,
+            cx.listener(move |this, _, _, cx| {
+                let win_id = this.window_id.clone();
+                let already = cx
+                    .try_global::<PrivateFundsQrGlobal>()
+                    .and_then(|g| g.0.windows.get(&win_id))
+                    .and_then(|opt| opt.as_ref())
+                    .is_some_and(|slot| slot.card_key == key && slot.payload == payload_owned);
+                let slot = cx
+                    .default_global::<PrivateFundsQrGlobal>()
+                    .0
+                    .entry_mut(&win_id);
+                if already {
+                    *slot = None;
+                } else {
+                    let matrix = encode_qr(payload_owned.as_bytes());
+                    *slot = Some(PrivateFundsQrSlot {
+                        card_key: key.to_owned(),
+                        payload: payload_owned.clone(),
+                        matrix,
+                    });
+                }
+                cx.notify();
+            }),
+        );
+        let mut wrap = v_flex()
+            .w_full()
+            .min_w_0()
+            .child(window_mount_hook(move |window, cx| {
+                ensure_global_window_eviction::<Option<PrivateFundsQrSlot>, PrivateFundsQrGlobal>(
+                    &win_hook, window, cx,
+                );
+            }))
+            .child(selectable_row(
+                format!("pf-qr-addr-{key}"),
+                title,
+                payload.to_owned(),
+                true,
+                btn_pair(
+                    act_btn(
+                        format!("pf-qr-copy-{key}"),
+                        "Copy",
+                        Btn::Ghost,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
+                        }),
+                    ),
+                    toggle,
+                ),
+                cx,
+            ));
+        if let Some(matrix) = cached {
+            wrap = wrap.child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .pb_3()
+                    .gap_3()
+                    .items_center()
+                    .flex_wrap()
+                    .child(qr_code_card(format!("pf-qr-card-{key}"), matrix, 136.0, cx))
+                    .child(quiet_value(
+                        "Verify address characters carefully before sending funds.",
+                        cx,
+                    )),
+            );
+        }
+        wrap.into_any_element()
+    }
+
     pub(super) fn render_active_rail_content(
         &self,
         st: &PrivateFundsUiState,
@@ -289,7 +408,7 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let h = st.privacy_shield_hidden;
         let is_prod = st.monerium_env == MoneriumEnvChoice::Production;
-        let pos_rows: Vec<AnyElement> = match st.break_ui_mode {
+        let mut pos_rows: Vec<AnyElement> = match st.break_ui_mode {
             BreakUiMode::Empty => vec![kv_sub(
                 "Observed Local Positions",
                 "Zero custody positions synced.",
@@ -342,6 +461,17 @@ impl WorkspaceWindow {
                 })
                 .collect(),
         };
+        if st.break_ui_mode == BreakUiMode::Normal
+            && let Some(first_pos) = funds.positions.first()
+            && !first_pos.account_id.trim().is_empty()
+        {
+            pos_rows.push(self.render_receive_qr_row(
+                "overview-receive",
+                "Observed Receive Address QR",
+                first_pos.account_id.trim(),
+                cx,
+            ));
+        }
         let summary_val = match st.break_ui_mode {
             BreakUiMode::Empty => "0 positions".into(),
             BreakUiMode::One => "1 preview position".into(),
@@ -545,6 +675,14 @@ impl WorkspaceWindow {
                 cx,
             ),
         ];
+        if let Ok(ref valid_addr) = addr_res {
+            rows.push(self.render_receive_qr_row(
+                "ppv2-target",
+                format!("Target Address QR ({chain})"),
+                valid_addr,
+                cx,
+            ));
+        }
         if st.ppv2_unknown_outcome_pending {
             rows.push(pf_row(
                 "Pending Exit Reconciliation",
@@ -1050,6 +1188,12 @@ impl WorkspaceWindow {
                     quiet_value("Zero ASPs", cx),
                     cx,
                 ),
+                self.render_receive_qr_row(
+                    "seal-sepolia-pool",
+                    "Sepolia Pool Deposit Address QR",
+                    SEPOLIA_POOL,
+                    cx,
+                ),
                 selectable_row(
                     "seal-backup-receipt",
                     "Verified-Binary Encrypted Backup Gate",
@@ -1172,6 +1316,54 @@ impl WorkspaceWindow {
             "—",
             st.amount_draft.trim(),
         );
+        let mut stepper_rows = vec![
+            pf_row(
+                format!(
+                    "Step {} of 4 · Currency & zkTLS Scheme",
+                    st.aztec_revolut_step
+                ),
+                format!(
+                    "{} {amt_shown} → {} · {}",
+                    st.aztec_fiat_currency, st.aztec_target_asset, st.aztec_zktls_scheme
+                ),
+                choice_bar(
+                    "aztec-cur",
+                    st.aztec_fiat_currency,
+                    &[("EUR", "EUR"), ("GBP", "GBP"), ("USD", "USD")],
+                    &self.window_id,
+                    |s, c| {
+                        s.aztec_fiat_currency = c;
+                        s.reset_aztec_handoff();
+                    },
+                    cx,
+                ),
+                cx,
+            ),
+            input_strip(inp_el),
+            selectable_row(
+                "aztec-handoff-diag",
+                "Banking PII Guard & Signed QR Pointer",
+                pii_sub,
+                st.aztec_handoff_qr.is_some(),
+                self.sbtn(
+                    "aztec-advance-stepper",
+                    step_lbl,
+                    true,
+                    !p.network_allowed || val.is_err() || st.aztec_needs_reconcile,
+                    PrivateFundsUiState::advance_aztec_stepper,
+                    cx,
+                ),
+                cx,
+            ),
+        ];
+        if let Some(ref qr_payload) = st.aztec_handoff_qr {
+            stepper_rows.push(self.render_receive_qr_row(
+                "aztec-handoff",
+                "Signed Aztec Revolut Handoff QR",
+                qr_payload,
+                cx,
+            ));
+        }
         rail_stack(
             Some((
                 NoticeTone::SecurityOrange,
@@ -1236,46 +1428,7 @@ impl WorkspaceWindow {
             "aztec-revolut-stepper",
             "4-Step Revolut → zkTLS → Aztec Handoff (Wire v1)",
             Some("Aligned with iOS 29229ad8 & Android 75f398ec.".into()),
-            [
-                pf_row(
-                    format!(
-                        "Step {} of 4 · Currency & zkTLS Scheme",
-                        st.aztec_revolut_step
-                    ),
-                    format!(
-                        "{} {amt_shown} → {} · {}",
-                        st.aztec_fiat_currency, st.aztec_target_asset, st.aztec_zktls_scheme
-                    ),
-                    choice_bar(
-                        "aztec-cur",
-                        st.aztec_fiat_currency,
-                        &[("EUR", "EUR"), ("GBP", "GBP"), ("USD", "USD")],
-                        &self.window_id,
-                        |s, c| {
-                            s.aztec_fiat_currency = c;
-                            s.reset_aztec_handoff();
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                input_strip(inp_el),
-                selectable_row(
-                    "aztec-handoff-diag",
-                    "Banking PII Guard & Signed QR Pointer",
-                    pii_sub,
-                    st.aztec_handoff_qr.is_some(),
-                    self.sbtn(
-                        "aztec-advance-stepper",
-                        step_lbl,
-                        true,
-                        !p.network_allowed || val.is_err() || st.aztec_needs_reconcile,
-                        PrivateFundsUiState::advance_aztec_stepper,
-                        cx,
-                    ),
-                    cx,
-                ),
-            ],
+            stepper_rows,
             cx,
         ))
     }
