@@ -117,7 +117,11 @@ impl DesktopService {
             readonly_host_dir: readonly_host_dir.map(Path::to_path_buf),
             readonly_host_snapshot,
             pending_oauth_callbacks: BTreeMap::new(),
-            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf(), false),
+            workspace_agent: WorkspaceAgentState::new(
+                dir.to_path_buf(),
+                readonly_host_dir.map(Path::to_path_buf),
+                false,
+            ),
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -211,7 +215,7 @@ impl DesktopService {
             readonly_host_dir: None,
             readonly_host_snapshot,
             pending_oauth_callbacks: BTreeMap::new(),
-            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf(), true),
+            workspace_agent: WorkspaceAgentState::new(dir.to_path_buf(), None, true),
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),

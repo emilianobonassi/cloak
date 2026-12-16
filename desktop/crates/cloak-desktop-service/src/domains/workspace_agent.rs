@@ -12,7 +12,7 @@ pub mod runtime;
 use chrono::Utc;
 use cloak_core::approval_contract::ApprovalBindingV3;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_door::{ManagedLlamaRuntime, shutdown_near_helper};
+use cloak_door::{ManagedLlamaRuntime, is_loopback_url, shutdown_near_helper};
 use cloak_preferences::ResolveRequest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-use self::catalog::{MissingModelRecommendation, ROUTE_CATALOG, route_by_id};
+use self::catalog::{LocalPickerModel, MissingModelRecommendation, ROUTE_CATALOG, route_by_id};
 use self::execution_guest::{
     ExecutionGuestController, ExecutionGuestStatus, GuestLaunchOutcome, ObservedGuestExit,
     build_workspace_approval_binding,
@@ -33,8 +33,10 @@ use self::gate_store::{
 };
 use self::protocol::WorkerLaunchContract;
 use self::runtime::{
-    ActiveRunCancel, AgentTurnTask, AskPrepareInput, AskTurnTask, prepare_agent_dispatch,
-    prepare_ask_dispatch, probe_available_disk_bytes, spawn_agent_turn, spawn_ask_turn,
+    ActiveRunCancel, AgentTurnTask, AskPrepareInput, AskTurnTask, LocalModelChoice,
+    collect_live_local_models, prepare_agent_dispatch, prepare_ask_dispatch,
+    probe_available_disk_bytes, resolve_default_local_model_choice, spawn_agent_turn,
+    spawn_ask_turn,
 };
 use crate::domains::types::{LifecycleEvent, ServiceError};
 use crate::service::{
@@ -60,10 +62,56 @@ impl ChatMode {
     }
 }
 
+/// Typed result of submitting a chat turn so callers (Chat, Quick Bar, tests) can never
+/// mistake a pre-dispatch refusal for a dispatched turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnSubmissionOutcome {
+    Dispatched {
+        thread_id: String,
+        run_gen: u64,
+        snapshot: Box<WorkspaceAgentSnapshot>,
+    },
+    Queued {
+        thread_id: String,
+        snapshot: Box<WorkspaceAgentSnapshot>,
+    },
+    AwaitingDisclosure {
+        thread_id: String,
+        snapshot: Box<WorkspaceAgentSnapshot>,
+    },
+    Rejected {
+        thread_id: String,
+        reason: String,
+        snapshot: Box<WorkspaceAgentSnapshot>,
+    },
+}
+
+impl TurnSubmissionOutcome {
+    pub fn snapshot(&self) -> &WorkspaceAgentSnapshot {
+        match self {
+            Self::Dispatched { snapshot, .. }
+            | Self::Queued { snapshot, .. }
+            | Self::AwaitingDisclosure { snapshot, .. }
+            | Self::Rejected { snapshot, .. } => snapshot,
+        }
+    }
+
+    pub fn into_snapshot(self) -> WorkspaceAgentSnapshot {
+        match self {
+            Self::Dispatched { snapshot, .. }
+            | Self::Queued { snapshot, .. }
+            | Self::AwaitingDisclosure { snapshot, .. }
+            | Self::Rejected { snapshot, .. } => *snapshot,
+        }
+    }
+}
+
 /// First-turn route lock preventing silent cross-provider context leakage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteLock {
     pub route_id: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
     pub model_name: String,
     pub privacy_label: String,
     pub is_cloud: bool,
@@ -386,6 +434,7 @@ pub struct ConversationThread {
     pub thread_generation: u64,
     pub active_run_generation: u64,
     pub selected_route_id: String,
+    pub selected_model_id: Option<String>,
     pub selected_model: String,
     pub locked_route: Option<RouteLock>,
     pub exclude_personal_context: bool,
@@ -394,6 +443,7 @@ pub struct ConversationThread {
     pub work_source_context: Option<String>,
     pub route_change_prompt: Option<String>,
     pub pending_route_switch: Option<(String, String)>,
+    pub pending_route_switch_model_id: Option<String>,
     pub pending_mode_upgrade_prompt: Option<String>,
     pub project_grant_id: Option<String>,
     pub messages: Arc<[WorkspaceMessage]>,
@@ -403,6 +453,7 @@ pub struct ConversationThread {
     pub queued_followups: Vec<String>,
     pub compacted_summary: Option<String>,
     pub run_state: AgentRunState,
+    pub last_submission_rejected: Option<String>,
     pub staged_patch: Option<StagedPatch>,
     pub preference_audit: TurnPreferenceAudit,
     pub tool_chronology: Vec<ToolChronologyItem>,
@@ -563,6 +614,7 @@ pub struct WorkspaceAgentSnapshot {
     pub paranoid_mode: bool,
     pub missing_local_model: bool,
     pub missing_model_guidance: MissingModelRecommendation,
+    pub local_models: Vec<LocalPickerModel>,
     pub active_gate_store: GateStoreStatus,
     pub storage_load_error: Option<String>,
     pub execution_guest: ExecutionGuestStatus,
@@ -576,6 +628,8 @@ struct PersistedThreadMeta {
     pinned: bool,
     parent_thread_id: Option<String>,
     selected_route_id: String,
+    #[serde(default)]
+    selected_model_id: Option<String>,
     selected_model: String,
     locked_route: Option<RouteLock>,
     exclude_personal_context: bool,
@@ -595,6 +649,7 @@ impl PersistedThreadMeta {
             pinned: t.pinned,
             parent_thread_id: t.parent_thread_id.clone(),
             selected_route_id: t.selected_route_id.clone(),
+            selected_model_id: t.selected_model_id.clone(),
             selected_model: t.selected_model.clone(),
             locked_route: t.locked_route.clone(),
             exclude_personal_context: t.exclude_personal_context,
@@ -611,6 +666,7 @@ impl PersistedThreadMeta {
         t.pinned = self.pinned;
         t.parent_thread_id = self.parent_thread_id;
         t.selected_route_id = self.selected_route_id;
+        t.selected_model_id = self.selected_model_id;
         t.selected_model = self.selected_model;
         t.locked_route = self.locked_route;
         t.exclude_personal_context = self.exclude_personal_context;
@@ -664,7 +720,13 @@ fn reconstruct_thread_from_records(
     if records.is_empty() {
         return None;
     }
-    let mut t = new_empty_thread("Saved conversation", ChatMode::Ask, true, None);
+    let mut t = new_empty_thread(
+        "Saved conversation",
+        ChatMode::Ask,
+        true,
+        None,
+        LocalModelChoice::unselected(),
+    );
     t.id = session_id.to_owned();
     t.gate_store_seq = last_seq;
     t.gate_store_epoch = epoch;
@@ -731,9 +793,10 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) deleted_thread_ids: BTreeSet<String>,
     pub(crate) grants: BTreeMap<String, ProjectGrant>,
     pub(crate) workspace_root: PathBuf,
+    pub(crate) readonly_host_dir: Option<PathBuf>,
     pub(crate) next_msg_id: u64,
     pub(crate) paranoid_mode: bool,
-    pub(crate) missing_local_model: bool,
+    pub(crate) missing_local_model_override: Option<bool>,
     pub(crate) fixture_mode: bool,
     pub(crate) gate_store: HostGateStore,
     pub(crate) execution_guest: ExecutionGuestController,
@@ -746,7 +809,24 @@ pub(crate) struct WorkspaceAgentState {
 }
 
 impl WorkspaceAgentState {
-    pub(crate) fn new(workspace_root: PathBuf, fixture_mode: bool) -> Self {
+    pub(crate) fn new(
+        workspace_root: PathBuf,
+        readonly_host_dir: Option<PathBuf>,
+        fixture_mode: bool,
+    ) -> Self {
+        let managed_llama = Arc::new(ManagedLlamaRuntime::new());
+        let imported_local_models = BTreeMap::new();
+        let initial_locals: Vec<LocalPickerModel> = collect_live_local_models(
+            &workspace_root,
+            readonly_host_dir.as_deref(),
+            &managed_llama,
+            &imported_local_models,
+        )
+        .into_iter()
+        .map(|e| e.picker)
+        .collect();
+        let default_local = resolve_default_local_model_choice(&initial_locals);
+
         let mut gate_store = HostGateStore::new(&workspace_root);
         let mut threads: Vec<Arc<ConversationThread>> = gate_store
             .loaded_sessions()
@@ -773,13 +853,37 @@ impl WorkspaceAgentState {
         let active_id = if let Some(first) = threads.first() {
             first.id.clone()
         } else {
-            let initial = new_empty_thread("New conversation", ChatMode::Ask, true, None);
+            let initial = new_empty_thread(
+                "New conversation",
+                ChatMode::Ask,
+                true,
+                None,
+                default_local.clone(),
+            );
             let id = initial.id.clone();
             let _ = gate_store.ensure_session(&id, GateSessionRetention::SavedEncrypted);
             threads.push(Arc::new(initial));
             id
         };
 
+        let worker_contract = {
+            let active = threads.iter().find(|t| t.id == active_id);
+            let route = active
+                .map(|t| t.selected_route_id.as_str())
+                .unwrap_or("local");
+            let model = active
+                .and_then(|t| {
+                    t.selected_model_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            (!t.selected_model.trim().is_empty())
+                                .then_some(t.selected_model.as_str())
+                        })
+                })
+                .unwrap_or("");
+            WorkerLaunchContract::for_project_agent(route, model, true)
+        };
         let initial_disk_bytes = probe_available_disk_bytes(&workspace_root);
         Self {
             save_history_enabled: true,
@@ -789,22 +893,129 @@ impl WorkspaceAgentState {
             deleted_thread_ids: BTreeSet::new(),
             grants: BTreeMap::new(),
             workspace_root,
+            readonly_host_dir,
             next_msg_id,
             paranoid_mode: false,
-            missing_local_model: false,
+            missing_local_model_override: None,
             fixture_mode,
             gate_store,
             execution_guest: ExecutionGuestController::new(),
-            worker_contract: WorkerLaunchContract::for_project_agent(
-                "local",
-                "Qwen3 8B (Local)",
-                true,
-            ),
+            worker_contract,
             applied_patch_outcomes: BTreeMap::new(),
             active_cancels: BTreeMap::new(),
-            managed_llama: Arc::new(ManagedLlamaRuntime::new()),
-            imported_local_models: BTreeMap::new(),
+            managed_llama,
+            imported_local_models,
             disk_probe_cache: Mutex::new((Instant::now(), initial_disk_bytes)),
+        }
+    }
+
+    pub(crate) fn live_local_models(&self) -> Vec<LocalPickerModel> {
+        collect_live_local_models(
+            &self.workspace_root,
+            self.readonly_host_dir.as_deref(),
+            &self.managed_llama,
+            &self.imported_local_models,
+        )
+        .into_iter()
+        .map(|e| e.picker)
+        .collect()
+    }
+
+    pub(crate) fn resolve_default_local_model_choice(&self) -> LocalModelChoice {
+        let locals = self.live_local_models();
+        resolve_default_local_model_choice(&locals)
+    }
+
+    pub(crate) fn effective_missing_local_model(&self, local_models: &[LocalPickerModel]) -> bool {
+        if let Some(ov) = self.missing_local_model_override {
+            return ov;
+        }
+        let env_ready = std::env::var("CLOAK_LOCAL_SERVER_URL")
+            .ok()
+            .is_some_and(|u| is_loopback_url(&u));
+        if env_ready {
+            return false;
+        }
+        !local_models
+            .iter()
+            .any(|m| m.running || (m.installed && m.runnable_on_host))
+    }
+
+    pub(crate) fn sync_readonly_host_dir(&mut self, dir: Option<PathBuf>) {
+        self.readonly_host_dir = dir;
+        let choice = self.resolve_default_local_model_choice();
+        if choice.model_id.is_none() {
+            return;
+        }
+        if let Some(t) = self.active_thread_mut()
+            && t.messages.is_empty()
+            && t.locked_route.is_none()
+            && t.selected_route_id == "local"
+            && t.selected_model_id.is_none()
+            && t.selected_model.trim().is_empty()
+        {
+            t.selected_model_id = choice.model_id;
+            t.selected_model = choice.display_name;
+        }
+    }
+
+    fn resolve_explicit_selection(
+        &self,
+        route_id: &str,
+        model_id: Option<&str>,
+        model_name: &str,
+    ) -> LocalModelChoice {
+        let req_id = model_id.map(str::trim).filter(|s| !s.is_empty());
+        let req_name = (!model_name.trim().is_empty()).then_some(model_name.trim());
+        if route_id == "local" {
+            let locals = self.live_local_models();
+            if req_id.is_none() && req_name.is_none() {
+                return resolve_default_local_model_choice(&locals);
+            }
+            if let Some(found) = locals.iter().find(|m| {
+                req_id.is_some_and(|id| {
+                    id.eq_ignore_ascii_case(&m.model_id)
+                        || id.eq_ignore_ascii_case(&m.manifest_name)
+                }) || req_name.is_some_and(|n| {
+                    n.eq_ignore_ascii_case(&m.model_id)
+                        || n.eq_ignore_ascii_case(&m.manifest_name)
+                        || n.eq_ignore_ascii_case(&m.display_name)
+                })
+            }) {
+                return LocalModelChoice {
+                    model_id: Some(found.model_id.clone()),
+                    display_name: found.display_name.clone(),
+                };
+            }
+            return LocalModelChoice {
+                model_id: req_id.or(req_name).map(str::to_owned),
+                display_name: req_name.or(req_id).unwrap_or("").to_owned(),
+            };
+        }
+
+        let def = route_by_id(route_id);
+        if req_id.is_none() && req_name.is_none() {
+            return def
+                .models
+                .first()
+                .map(|m| LocalModelChoice {
+                    model_id: Some(m.id.to_owned()),
+                    display_name: m.display_name.to_owned(),
+                })
+                .unwrap_or_else(LocalModelChoice::unselected);
+        }
+        if let Some(m) = def.models.iter().find(|m| {
+            req_id.is_some_and(|id| m.id == id)
+                || req_name.is_some_and(|n| m.display_name == n || m.id == n)
+        }) {
+            return LocalModelChoice {
+                model_id: Some(m.id.to_owned()),
+                display_name: m.display_name.to_owned(),
+            };
+        }
+        LocalModelChoice {
+            model_id: req_id.or(req_name).map(str::to_owned),
+            display_name: req_name.or(req_id).unwrap_or("").to_owned(),
         }
     }
 
@@ -870,11 +1081,11 @@ impl WorkspaceAgentState {
         thread_id: &str,
         mode: ChatMode,
         trimmed: &str,
-        route_and_model: (&str, &str),
+        route_and_model: (&str, Option<&str>, &str),
         pref_audit: TurnPreferenceAudit,
         upgrade_prompt: Option<String>,
     ) -> Result<(u64, WorkspaceMessage, u64), ServiceError> {
-        let (route_id, model_name) = route_and_model;
+        let (route_id, model_id, model_name) = route_and_model;
         let route_def = route_by_id(route_id);
         let user_msg_id = self.next_msg_id;
         let asst_msg_id = user_msg_id + 1;
@@ -905,6 +1116,7 @@ impl WorkspaceAgentState {
         if t.locked_route.is_none() {
             t.locked_route = Some(RouteLock {
                 route_id: route_id.to_owned(),
+                model_id: model_id.map(str::to_owned),
                 model_name: model_name.to_owned(),
                 privacy_label: route_def.privacy_label.to_owned(),
                 is_cloud: route_def.is_cloud,
@@ -916,10 +1128,12 @@ impl WorkspaceAgentState {
         t.preference_audit = pref_audit;
         t.route_change_prompt = None;
         t.pending_route_switch = None;
+        t.pending_route_switch_model_id = None;
         t.pending_mode_upgrade_prompt = upgrade_prompt;
         t.cloud_inspector = None;
         t.pending_cloud_prompt = None;
         t.draft.clear();
+        t.last_submission_rejected = None;
         t.run_state = AgentRunState::Preparing;
         t.push_message(user_msg.clone());
         t.push_message(placeholder);
@@ -940,6 +1154,7 @@ impl WorkspaceAgentState {
                 t.draft = draft.to_owned();
                 t.active_run_generation = t.active_run_generation.saturating_add(1);
             }
+            t.last_submission_rejected = Some(msg.clone());
             t.run_state = AgentRunState::NeedsReview {
                 reason: msg.clone(),
             };
@@ -1105,6 +1320,8 @@ impl WorkspaceAgentState {
         let active_gate_store = self
             .gate_store
             .status_for(&self.active_thread_id, active_saved);
+        let local_models = self.live_local_models();
+        let missing_local_model = self.effective_missing_local_model(&local_models);
         WorkspaceAgentSnapshot {
             save_history_enabled: self.save_history_enabled,
             active_thread_id: self.active_thread_id.clone(),
@@ -1119,10 +1336,11 @@ impl WorkspaceAgentState {
             active_policy_epoch: policy_epoch,
             host_execution_backend: self.execution_guest.backend().display_name.to_owned(),
             paranoid_mode: self.paranoid_mode,
-            missing_local_model: self.missing_local_model,
+            missing_local_model,
             missing_model_guidance: MissingModelRecommendation::tested_default(
                 self.cached_available_disk_bytes(),
             ),
+            local_models,
             active_gate_store,
             storage_load_error: self.gate_store.load_errors().first().cloned(),
             execution_guest: self.execution_guest.status(),
@@ -1255,6 +1473,7 @@ fn new_empty_thread(
     mode: ChatMode,
     saved: bool,
     parent_thread_id: Option<String>,
+    local_choice: LocalModelChoice,
 ) -> ConversationThread {
     ConversationThread {
         id: format!("thr-{}", &Uuid::new_v4().simple().to_string()[..10]),
@@ -1266,7 +1485,8 @@ fn new_empty_thread(
         thread_generation: 1,
         active_run_generation: 1,
         selected_route_id: "local".into(),
-        selected_model: "Qwen3 8B (Local)".into(),
+        selected_model_id: local_choice.model_id,
+        selected_model: local_choice.display_name,
         locked_route: None,
         exclude_personal_context: false,
         return_destination: None,
@@ -1274,6 +1494,7 @@ fn new_empty_thread(
         work_source_context: None,
         route_change_prompt: None,
         pending_route_switch: None,
+        pending_route_switch_model_id: None,
         pending_mode_upgrade_prompt: None,
         project_grant_id: None,
         messages: Arc::from(Vec::new()),
@@ -1283,6 +1504,7 @@ fn new_empty_thread(
         queued_followups: Vec::new(),
         compacted_summary: None,
         run_state: AgentRunState::Ready,
+        last_submission_rejected: None,
         staged_patch: None,
         preference_audit: TurnPreferenceAudit::default(),
         tool_chronology: Vec::new(),
@@ -1728,11 +1950,13 @@ impl DesktopService {
     ) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let saved = g.workspace_agent.save_history_enabled && !g.workspace_agent.paranoid_mode;
+        let choice = g.workspace_agent.resolve_default_local_model_choice();
         let t = new_empty_thread(
             title.as_deref().unwrap_or("New conversation"),
             mode,
             saved,
             None,
+            choice,
         );
         let id = g.workspace_agent.insert_and_activate_thread(t, 0);
         broadcast_workspace_update(&mut g, Some(id));
@@ -1765,12 +1989,15 @@ impl DesktopService {
         };
         let title: String = title_raw.chars().take(120).collect();
 
-        let mut t = new_empty_thread(&title, ChatMode::Ask, saved, None);
+        let choice = g.workspace_agent.resolve_default_local_model_choice();
+        let mut t = new_empty_thread(&title, ChatMode::Ask, saved, None, choice.clone());
         t.selected_route_id = "local".into();
-        t.selected_model = "Qwen3 8B (Local)".into();
+        t.selected_model_id = choice.model_id.clone();
+        t.selected_model = choice.display_name.clone();
         t.locked_route = Some(RouteLock {
             route_id: "local".into(),
-            model_name: "Qwen3 8B (Local)".into(),
+            model_id: choice.model_id,
+            model_name: choice.display_name,
             privacy_label: "Local only · Isolated Work".into(),
             is_cloud: false,
         });
@@ -1812,6 +2039,18 @@ impl DesktopService {
             g.workspace_agent.active_thread_id = thread_id.to_owned();
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
+    }
+
+    /// Reads any conversation thread by ID independent of `active_thread_id` (`O(1)` clone,
+    /// strictly side-effect free) so secondary surfaces like Quick Bar can render their own
+    /// live stream/completion/error state without switching main Chat.
+    pub fn workspace_thread_by_id(&self, thread_id: &str) -> Option<Arc<ConversationThread>> {
+        let g = self.inner.lock().expect("service lock");
+        g.workspace_agent
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .cloned()
     }
 
     pub fn workspace_save_thread_draft(&self, thread_id: &str, draft: &str) {
@@ -1890,8 +2129,10 @@ impl DesktopService {
                 src.mode,
                 saved,
                 Some(src.id.clone()),
+                LocalModelChoice::unselected(),
             );
             forked.selected_route_id = src.selected_route_id;
+            forked.selected_model_id = src.selected_model_id;
             forked.selected_model = src.selected_model;
             forked.locked_route = src.locked_route;
             forked.exclude_personal_context = src.exclude_personal_context;
@@ -1997,7 +2238,8 @@ impl DesktopService {
         g.workspace_agent.threads.retain(|t| t.id != thread_id);
         if g.workspace_agent.threads.is_empty() {
             let saved = g.workspace_agent.save_history_enabled && !g.workspace_agent.paranoid_mode;
-            let fresh = new_empty_thread("New conversation", ChatMode::Ask, saved, None);
+            let choice = g.workspace_agent.resolve_default_local_model_choice();
+            let fresh = new_empty_thread("New conversation", ChatMode::Ask, saved, None, choice);
             let _ = g.workspace_agent.insert_and_activate_thread(fresh, 0);
         } else if g.workspace_agent.active_thread_id == thread_id {
             g.workspace_agent.active_thread_id = g.workspace_agent.threads[0].id.clone();
@@ -2081,12 +2323,16 @@ impl DesktopService {
                 .workspace_agent
                 .gate_store
                 .set_session_retention(&active_id, GateSessionRetention::UnsavedRamOnly);
+            let fallback_local = g.workspace_agent.resolve_default_local_model_choice();
             if let Some(t) = g.workspace_agent.active_thread_mut() {
                 t.pending_cloud_prompt = None;
                 t.cloud_inspector = None;
-                if t.locked_route.is_none() {
+                let needs_local_default = t.selected_route_id != "local"
+                    || (t.selected_model_id.is_none() && t.selected_model.trim().is_empty());
+                if t.locked_route.is_none() && needs_local_default {
                     t.selected_route_id = "local".into();
-                    t.selected_model = "Qwen3 8B (Local)".into();
+                    t.selected_model_id = fallback_local.model_id;
+                    t.selected_model = fallback_local.display_name;
                 }
                 match retention_res {
                     Ok(()) => {
@@ -2123,8 +2369,14 @@ impl DesktopService {
         let (route_id, model_id) = g
             .workspace_agent
             .active_thread()
-            .map(|t| (t.selected_route_id.clone(), t.selected_model.clone()))
-            .unwrap_or_else(|| ("local".into(), "Qwen3 8B (Local)".into()));
+            .map(|t| {
+                let mid = t
+                    .selected_model_id
+                    .clone()
+                    .unwrap_or_else(|| t.selected_model.clone());
+                (t.selected_route_id.clone(), mid)
+            })
+            .unwrap_or_else(|| ("local".into(), String::new()));
         g.workspace_agent.worker_contract =
             WorkerLaunchContract::for_project_agent(&route_id, &model_id, mode == ChatMode::Agent);
 
@@ -2183,6 +2435,17 @@ impl DesktopService {
         model_name: &str,
         is_cloud: bool,
     ) -> WorkspaceAgentSnapshot {
+        self.workspace_request_route_change_with_id(route_id, None, model_name, is_cloud)
+    }
+
+    /// Route/model switch carrying an explicit stable `model_id` alongside display `model_name`.
+    pub fn workspace_request_route_change_with_id(
+        &self,
+        route_id: &str,
+        model_id: Option<&str>,
+        model_name: &str,
+        is_cloud: bool,
+    ) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let profile = wire_to_profile(&g.meta.security_profile);
         let offline = g.meta.offline_session_enforced;
@@ -2202,30 +2465,80 @@ impl DesktopService {
                     if offline { "ON" } else { "OFF" }
                 ));
                 t.pending_route_switch = None;
+                t.pending_route_switch_model_id = None;
             }
             return g.workspace_agent.snapshot(g.meta.policy_epoch);
         }
+        let chosen = g
+            .workspace_agent
+            .resolve_explicit_selection(route_id, model_id, model_name);
         let mut new_contract = None;
         if let Some(t) = g.workspace_agent.active_thread_mut() {
-            if let Some(locked) = &t.locked_route {
-                if locked.route_id != route_id || locked.model_name != model_name {
+            let empty_unselected_local_lock = t.messages.is_empty()
+                && route_id == "local"
+                && t.locked_route.as_ref().is_some_and(|l| {
+                    l.route_id == "local" && l.model_id.is_none() && l.model_name.trim().is_empty()
+                });
+            if empty_unselected_local_lock {
+                t.selected_route_id = "local".into();
+                t.selected_model_id = chosen.model_id.clone();
+                t.selected_model = chosen.display_name.clone();
+                if let Some(locked) = t.locked_route.as_mut() {
+                    locked.model_id = chosen.model_id.clone();
+                    locked.model_name = chosen.display_name.clone();
+                }
+                t.route_change_prompt = None;
+                t.pending_route_switch = None;
+                t.pending_route_switch_model_id = None;
+                let tools_on = t.mode == ChatMode::Agent && def.supports_tools;
+                let contract_m = chosen
+                    .model_id
+                    .as_deref()
+                    .unwrap_or(chosen.display_name.as_str());
+                new_contract = Some(WorkerLaunchContract::for_project_agent(
+                    route_id, contract_m, tools_on,
+                ));
+            } else if let Some(locked) = &t.locked_route {
+                let same_model = match (&locked.model_id, &chosen.model_id) {
+                    (Some(lid), Some(cid)) => lid.eq_ignore_ascii_case(cid),
+                    _ => locked.model_name == chosen.display_name,
+                };
+                if locked.route_id != route_id || !same_model {
+                    let target_label = if chosen.display_name.is_empty() {
+                        chosen.model_id.as_deref().unwrap_or(def.display_name)
+                    } else {
+                        chosen.display_name.as_str()
+                    };
+                    let locked_label = if locked.model_name.trim().is_empty() {
+                        "On this device"
+                    } else {
+                        locked.model_name.as_str()
+                    };
                     t.route_change_prompt = Some(format!(
-                        "This thread is locked to {} ({}). Start a new chat on {} without forwarding prior history.",
-                        locked.model_name, locked.privacy_label, model_name
+                        "This thread is locked to {locked_label} ({}). Start a new chat on {} without forwarding prior history.",
+                        locked.privacy_label, target_label
                     ));
-                    t.pending_route_switch = Some((route_id.to_owned(), model_name.to_owned()));
+                    t.pending_route_switch = Some((route_id.to_owned(), target_label.to_owned()));
+                    t.pending_route_switch_model_id = chosen.model_id.clone();
                 } else {
                     t.route_change_prompt = None;
                     t.pending_route_switch = None;
+                    t.pending_route_switch_model_id = None;
                 }
             } else {
                 t.selected_route_id = route_id.to_owned();
-                t.selected_model = model_name.to_owned();
+                t.selected_model_id = chosen.model_id.clone();
+                t.selected_model = chosen.display_name.clone();
                 t.route_change_prompt = None;
                 t.pending_route_switch = None;
+                t.pending_route_switch_model_id = None;
                 let tools_on = t.mode == ChatMode::Agent && def.supports_tools;
+                let contract_m = chosen
+                    .model_id
+                    .as_deref()
+                    .unwrap_or(chosen.display_name.as_str());
                 new_contract = Some(WorkerLaunchContract::for_project_agent(
-                    route_id, model_name, tools_on,
+                    route_id, contract_m, tools_on,
                 ));
             }
         }
@@ -2243,6 +2556,23 @@ impl DesktopService {
         model_name: &str,
         reviewed_excerpt: Option<&str>,
     ) -> WorkspaceAgentSnapshot {
+        self.workspace_start_new_chat_for_route_with_id(
+            route_id,
+            None,
+            model_name,
+            reviewed_excerpt,
+        )
+    }
+
+    /// Starts a fresh chat on a new route carrying an explicit stable `model_id` (or empty to
+    /// resolve the runnable local default when `route_id == "local"`).
+    pub fn workspace_start_new_chat_for_route_with_id(
+        &self,
+        route_id: &str,
+        model_id: Option<&str>,
+        model_name: &str,
+        reviewed_excerpt: Option<&str>,
+    ) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
         let profile = wire_to_profile(&g.meta.security_profile);
         let offline = g.meta.offline_session_enforced;
@@ -2250,6 +2580,9 @@ impl DesktopService {
         if !def.is_allowed(profile, offline) {
             return g.workspace_agent.snapshot(g.meta.policy_epoch);
         }
+        let chosen = g
+            .workspace_agent
+            .resolve_explicit_selection(route_id, model_id, model_name);
         let mut inherited_exclude = false;
         let mut inherited_ret = None;
         let mut inherited_task = None;
@@ -2257,6 +2590,7 @@ impl DesktopService {
         if let Some(prev) = g.workspace_agent.active_thread_mut() {
             prev.route_change_prompt = None;
             prev.pending_route_switch = None;
+            prev.pending_route_switch_model_id = None;
             inherited_exclude = prev.exclude_personal_context;
             inherited_ret = prev.return_destination.clone();
             inherited_task = prev.work_task_id.clone();
@@ -2268,9 +2602,11 @@ impl DesktopService {
             ChatMode::Ask,
             saved,
             None,
+            LocalModelChoice::unselected(),
         );
         fresh.selected_route_id = route_id.to_owned();
-        fresh.selected_model = model_name.to_owned();
+        fresh.selected_model_id = chosen.model_id.clone();
+        fresh.selected_model = chosen.display_name.clone();
         fresh.exclude_personal_context = inherited_exclude;
         fresh.return_destination = inherited_ret;
         fresh.work_task_id = inherited_task;
@@ -2278,11 +2614,16 @@ impl DesktopService {
         if let Some(ex) = reviewed_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
             fresh.draft = ex.chars().take(1200).collect();
         }
+        let log_label = if chosen.display_name.is_empty() {
+            "no local model installed yet"
+        } else {
+            chosen.display_name.as_str()
+        };
         fresh.log_event(
             "route",
             format!(
-                "Started fresh chat on {} ({}). Zero prior conversation history forwarded.",
-                def.display_name, model_name
+                "Started fresh chat on {} ({log_label}). Zero prior conversation history forwarded.",
+                def.display_name
             ),
         );
         let id = g.workspace_agent.insert_and_activate_thread(fresh, 0);
@@ -2515,7 +2856,7 @@ impl DesktopService {
 
     pub fn workspace_set_missing_local_model(&self, missing: bool) -> WorkspaceAgentSnapshot {
         let mut g = self.inner.lock().expect("service lock");
-        g.workspace_agent.missing_local_model = missing;
+        g.workspace_agent.missing_local_model_override = Some(missing);
         let fresh_disk = probe_available_disk_bytes(&g.workspace_agent.workspace_root);
         if let Ok(mut cache) = g.workspace_agent.disk_probe_cache.lock() {
             *cache = (Instant::now(), fresh_disk);
@@ -2577,16 +2918,37 @@ impl DesktopService {
             .map(|n| n.to_string_lossy().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Imported Local GGUF".into());
+        let base_key = format!("imported:{label}");
+        let import_key = match g.workspace_agent.imported_local_models.get(&base_key) {
+            Some(existing) if existing != &canon => {
+                let tag = &sha256_hex(canon.to_string_lossy().as_bytes())[..8];
+                format!("imported:{label}#{tag}")
+            }
+            _ => base_key,
+        };
         let display_label = format!("{label} (Local import)");
         g.workspace_agent
             .imported_local_models
-            .insert(label.clone(), canon);
-        g.workspace_agent.missing_local_model = false;
+            .insert(import_key.clone(), canon);
+        g.workspace_agent.missing_local_model_override = None;
         if let Some(t) = g.workspace_agent.active_thread_mut() {
-            if t.locked_route.is_none() {
+            let empty_local_lock = t.messages.is_empty()
+                && t.locked_route.as_ref().is_some_and(|l| {
+                    l.route_id == "local" && l.model_id.is_none() && l.model_name.trim().is_empty()
+                });
+            if t.locked_route.is_none() || empty_local_lock {
                 t.selected_route_id = "local".into();
-                t.selected_model = display_label;
+                t.selected_model_id = Some(import_key.clone());
+                t.selected_model = display_label.clone();
+                if let Some(locked) = t.locked_route.as_mut() {
+                    locked.model_id = Some(import_key);
+                    locked.model_name = display_label;
+                }
             }
+            if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
+                t.run_state = AgentRunState::Ready;
+            }
+            t.last_submission_rejected = None;
             t.log_event(
                 "model",
                 format!("Imported local model '{label}' offline (zero network traffic)."),
@@ -2601,6 +2963,7 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         if let Some(t) = g.workspace_agent.active_thread_mut() {
             t.active_run_generation = t.active_run_generation.saturating_add(1);
+            t.last_submission_rejected = None;
             t.run_state = AgentRunState::Running {
                 activity: activity.to_owned(),
                 step: 1,
@@ -2735,7 +3098,9 @@ impl DesktopService {
             (prompt, active_id)
         };
         if let Some(prompt) = pending_prompt {
-            return self.execute_turn_internal(&active_id, &prompt, true);
+            return self
+                .execute_turn_internal(&active_id, &prompt, true)
+                .map(TurnSubmissionOutcome::into_snapshot);
         }
         Ok(self.workspace_agent_snapshot())
     }
@@ -2747,10 +3112,16 @@ impl DesktopService {
         &self,
         raw_prompt: &str,
     ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let trimmed = raw_prompt.trim();
-        if trimmed.is_empty() {
-            return Ok(self.workspace_agent_snapshot());
-        }
+        self.workspace_submit_turn_checked(raw_prompt)
+            .map(TurnSubmissionOutcome::into_snapshot)
+    }
+
+    /// Submits a user message on the active thread and returns a typed `TurnSubmissionOutcome`
+    /// so callers can never mistake a pre-dispatch refusal for a dispatched turn.
+    pub fn workspace_submit_turn_checked(
+        &self,
+        raw_prompt: &str,
+    ) -> Result<TurnSubmissionOutcome, ServiceError> {
         let active_id = self
             .inner
             .lock()
@@ -2758,7 +3129,25 @@ impl DesktopService {
             .workspace_agent
             .active_thread_id
             .clone();
-        self.execute_turn_internal(&active_id, trimmed, false)
+        self.workspace_submit_turn_for_thread_checked(&active_id, raw_prompt)
+    }
+
+    /// Submits a user message directly to a specific `thread_id` (independent of
+    /// `active_thread_id`, e.g. for Quick Bar) and returns a typed `TurnSubmissionOutcome`.
+    pub fn workspace_submit_turn_for_thread_checked(
+        &self,
+        thread_id: &str,
+        raw_prompt: &str,
+    ) -> Result<TurnSubmissionOutcome, ServiceError> {
+        let trimmed = raw_prompt.trim();
+        if trimmed.is_empty() {
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason: "Message is empty.".into(),
+                snapshot: Box::new(self.workspace_agent_snapshot()),
+            });
+        }
+        self.execute_turn_internal(thread_id, trimmed, false)
     }
 
     fn execute_turn_internal(
@@ -2766,7 +3155,7 @@ impl DesktopService {
         thread_id: &str,
         trimmed: &str,
         cloud_disclosure_approved: bool,
-    ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
+    ) -> Result<TurnSubmissionOutcome, ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
         if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
             return Err(ServiceError::ExecutionBlocked(
@@ -2784,7 +3173,8 @@ impl DesktopService {
         let (
             mode,
             route_id,
-            model_name,
+            mut model_id,
+            mut model_name,
             has_unsupported_att,
             grant_opt,
             active_state,
@@ -2798,6 +3188,10 @@ impl DesktopService {
             (
                 t.mode,
                 t.selected_route_id.clone(),
+                t.locked_route
+                    .as_ref()
+                    .and_then(|l| l.model_id.clone())
+                    .or_else(|| t.selected_model_id.clone()),
                 t.selected_model.clone(),
                 t.attachments.iter().any(|a| !a.supported),
                 t.project_grant_id
@@ -2809,18 +3203,54 @@ impl DesktopService {
             )
         };
 
+        // If an untouched initial local thread started in the unselected state before any model
+        // was installed, resolve a newly installed/running local default now (NEVER substituting
+        // when the user already selected or locked a specific model).
+        if route_id == "local"
+            && model_id.is_none()
+            && model_name.trim().is_empty()
+            && history.is_empty()
+        {
+            let resolved = g.workspace_agent.resolve_default_local_model_choice();
+            if resolved.model_id.is_some() {
+                model_id = resolved.model_id.clone();
+                model_name = resolved.display_name.clone();
+                if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+                    t.selected_model_id = resolved.model_id.clone();
+                    t.selected_model = resolved.display_name.clone();
+                    if let Some(locked) = t.locked_route.as_mut()
+                        && locked.route_id == "local"
+                        && locked.model_id.is_none()
+                        && locked.model_name.trim().is_empty()
+                    {
+                        locked.model_id = resolved.model_id;
+                        locked.model_name = resolved.display_name;
+                    }
+                }
+            }
+        }
+
         // Gate 0: One active turn per thread (`PRD §6.3, §4.1`).
         if matches!(
             active_state,
             AgentRunState::Applying | AgentRunState::Stopping
         ) {
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            let reason = "Wait for the current action to finish before sending.".to_owned();
+            if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+                t.last_submission_rejected = Some(reason.clone());
+            }
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason,
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
         if matches!(
             active_state,
             AgentRunState::Preparing | AgentRunState::Running { .. }
         ) {
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
+                t.last_submission_rejected = None;
                 t.push_queued_followup(trimmed);
                 t.log_event(
                     "steer",
@@ -2830,52 +3260,82 @@ impl DesktopService {
                 );
                 t.updated_at = short_now();
             }
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::Queued {
+                thread_id: thread_id.to_owned(),
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
 
         let route_def = route_by_id(&route_id);
         // Gate 1: Reject unsupported attachments BEFORE sending (`PRD §7.1`).
         if has_unsupported_att {
+            let reason = "Remove unsupported attachments before sending. Your draft was preserved."
+                .to_owned();
             g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
-                "Remove unsupported attachments before sending. Your draft was preserved.",
+                reason.clone(),
                 None,
                 Some(trimmed),
             );
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason,
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
 
         // Gate 2: Re-verify SecurityProfile + Strict Offline BEFORE every dispatch (`PRD §7.3`).
         if !route_def.is_allowed(profile, offline) {
+            let reason = format!(
+                concat!(
+                    "{} is blocked under the current privacy posture. ",
+                    "Switch to Local in a new chat or adjust Security Profile in Settings."
+                ),
+                route_def.display_name
+            );
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
                 t.draft = trimmed.to_owned();
-                t.route_change_prompt = Some(format!(
-                    concat!(
-                        "{} is blocked under the current privacy posture. ",
-                        "Switch to Local in a new chat or adjust Security Profile in Settings."
-                    ),
-                    route_def.display_name
-                ));
+                t.route_change_prompt = Some(reason.clone());
+                t.last_submission_rejected = Some(reason.clone());
                 t.run_state = AgentRunState::Stopped;
             }
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason,
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
 
         // Gate 3: Local missing-model check (never silently falls back to cloud!).
-        if route_id == "local" && g.workspace_agent.missing_local_model {
+        let local_models_now = g.workspace_agent.live_local_models();
+        let missing_local_now = g
+            .workspace_agent
+            .effective_missing_local_model(&local_models_now);
+        let is_disposable_fixture_preview = mode == ChatMode::Agent
+            && g.workspace_agent.fixture_mode
+            && grant_opt.as_ref().is_some_and(|gr| gr.disposable_sample)
+            && g.workspace_agent.missing_local_model_override != Some(true);
+        if route_id == "local" && missing_local_now && !is_disposable_fixture_preview {
+            let reason = concat!(
+                "No local model is ready yet. Install a curated model in Local Models ",
+                "or import a local GGUF file below — Cloak will never silently switch ",
+                "to cloud. Your draft was preserved."
+            )
+            .to_owned();
             g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
-                concat!(
-                    "No local model is ready yet. Install or import a local model below ",
-                    "— Cloak will never silently switch to cloud. Your draft was preserved."
-                ),
+                reason.clone(),
                 None,
                 Some(trimmed),
             );
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason,
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
 
         // Gate 4: Explicit Cloud Folder Disclosure before transmitting any folder data (`PRD §4.2`).
@@ -2899,6 +3359,7 @@ impl DesktopService {
             );
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
                 t.draft.clear();
+                t.last_submission_rejected = None;
                 t.pending_cloud_prompt = Some(trimmed.to_owned());
                 t.cloud_inspector = Some(CloudRequestPreview {
                     operation_id: op_id,
@@ -2928,13 +3389,16 @@ impl DesktopService {
                 };
                 t.updated_at = short_now();
             }
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::AwaitingDisclosure {
+                thread_id: thread_id.to_owned(),
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
 
         // Verify hardened worker launch contract before dispatch.
         g.workspace_agent.worker_contract = WorkerLaunchContract::for_project_agent(
             &route_id,
-            &model_name,
+            model_id.as_deref().unwrap_or(&model_name),
             mode == ChatMode::Agent && route_def.supports_tools,
         );
         g.workspace_agent
@@ -2955,6 +3419,7 @@ impl DesktopService {
             let managed_llama = Arc::clone(&g.workspace_agent.managed_llama);
             let prepared = match prepare_ask_dispatch(AskPrepareInput {
                 route_id: &route_id,
+                selected_model_id: model_id.as_deref(),
                 selected_model: &model_name,
                 prompt: trimmed,
                 history: &history,
@@ -2975,19 +3440,23 @@ impl DesktopService {
                     }
                     g.workspace_agent.fail_pre_dispatch_with_draft(
                         thread_id,
-                        reason,
+                        reason.clone(),
                         Some("runtime_unavailable"),
                         restore_unsent,
                     );
                     broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-                    return Ok(g.workspace_agent.snapshot(policy_epoch));
+                    return Ok(TurnSubmissionOutcome::Rejected {
+                        thread_id: thread_id.to_owned(),
+                        reason,
+                        snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+                    });
                 }
             };
             let (run_gen, user_msg, asst_msg_id) = g.workspace_agent.begin_async_turn(
                 thread_id,
                 mode,
                 trimmed,
-                (&route_id, &model_name),
+                (&route_id, model_id.as_deref(), &model_name),
                 pref_audit,
                 upgrade_note,
             )?;
@@ -3021,56 +3490,77 @@ impl DesktopService {
                     managed_llama,
                 },
             );
-            return Ok(snap);
+            return Ok(TurnSubmissionOutcome::Dispatched {
+                thread_id: thread_id.to_owned(),
+                run_gen,
+                snapshot: Box::new(snap),
+            });
         }
 
         // Agent mode: require tool-capable route + active non-revoked folder grant.
         if !route_def.supports_tools {
+            let reason = format!(
+                concat!(
+                    "{} is text-only and does not support Agent tool calling. ",
+                    "Use Ask mode or switch to a tool-capable local model — your draft was preserved."
+                ),
+                route_def.display_name
+            );
             g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
-                format!(
-                    concat!(
-                        "{} is text-only and does not support Agent tool calling. ",
-                        "Use Ask mode or switch to a tool-capable local model — your draft was preserved."
-                    ),
-                    route_def.display_name
-                ),
+                reason.clone(),
                 None,
                 restore_unsent,
             );
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason,
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
         let Some(grant) = grant_opt else {
+            let reason = concat!(
+                "Choose a project folder (or Try a sample in fixture mode) first ",
+                "so Agent has an explicit, scoped folder grant. Your draft was preserved."
+            )
+            .to_owned();
             g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
-                concat!(
-                    "Choose a project folder (or Try a sample in fixture mode) first ",
-                    "so Agent has an explicit, scoped folder grant. Your draft was preserved."
-                ),
+                reason.clone(),
                 None,
                 restore_unsent,
             );
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason,
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         };
         if grant.revoked {
+            let reason = format!(
+                "Access to '{}' was revoked. Grant a folder again before running Agent — your draft was preserved.",
+                grant.name
+            );
             g.workspace_agent.fail_pre_dispatch_with_draft(
                 thread_id,
-                format!(
-                    "Access to '{}' was revoked. Grant a folder again before running Agent — your draft was preserved.",
-                    grant.name
-                ),
+                reason.clone(),
                 None,
                 restore_unsent,
             );
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-            return Ok(g.workspace_agent.snapshot(policy_epoch));
+            return Ok(TurnSubmissionOutcome::Rejected {
+                thread_id: thread_id.to_owned(),
+                reason,
+                snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+            });
         }
 
         let managed_llama = Arc::clone(&g.workspace_agent.managed_llama);
         let agent_prepared = prepare_agent_dispatch(
             &route_id,
+            model_id.as_deref(),
             &model_name,
             &workspace_root,
             readonly_host_dir.as_deref(),
@@ -3085,7 +3575,7 @@ impl DesktopService {
                     thread_id,
                     mode,
                     trimmed,
-                    (&route_id, &model_name),
+                    (&route_id, model_id.as_deref(), &model_name),
                     pref_audit,
                     None,
                 )?;
@@ -3114,7 +3604,11 @@ impl DesktopService {
                         managed_llama,
                     },
                 );
-                Ok(snap)
+                Ok(TurnSubmissionOutcome::Dispatched {
+                    thread_id: thread_id.to_owned(),
+                    run_gen,
+                    snapshot: Box::new(snap),
+                })
             }
             // Strictly opt-in Juniper disposable sample ONLY inside explicit fixture mode.
             Err(_) if grant.disposable_sample && g.workspace_agent.fixture_mode => {
@@ -3156,12 +3650,15 @@ impl DesktopService {
                     .thread_mut_by_id(thread_id)
                     .ok_or_else(|| ServiceError::NotFound("active thread".into()))?;
                 t.active_run_generation = t.active_run_generation.saturating_add(1);
+                let run_gen = t.active_run_generation;
                 t.draft.clear();
+                t.last_submission_rejected = None;
                 t.cloud_inspector = None;
                 t.pending_cloud_prompt = None;
                 if t.locked_route.is_none() {
                     t.locked_route = Some(RouteLock {
                         route_id,
+                        model_id,
                         model_name,
                         privacy_label: route_def.privacy_label.to_owned(),
                         is_cloud: route_def.is_cloud,
@@ -3259,7 +3756,11 @@ impl DesktopService {
                     Some(receipt),
                 );
                 broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-                Ok(g.workspace_agent.snapshot(policy_epoch))
+                Ok(TurnSubmissionOutcome::Dispatched {
+                    thread_id: thread_id.to_owned(),
+                    run_gen,
+                    snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+                })
             }
             Err(reason) => {
                 if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
@@ -3269,12 +3770,16 @@ impl DesktopService {
                 }
                 g.workspace_agent.fail_pre_dispatch_with_draft(
                     thread_id,
-                    reason,
+                    reason.clone(),
                     Some("runtime_unavailable"),
                     restore_unsent,
                 );
                 broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
-                Ok(g.workspace_agent.snapshot(policy_epoch))
+                Ok(TurnSubmissionOutcome::Rejected {
+                    thread_id: thread_id.to_owned(),
+                    reason,
+                    snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
+                })
             }
         }
     }
@@ -3401,12 +3906,47 @@ impl DesktopService {
     }
 
     pub fn workspace_stop_active_run(&self) -> WorkspaceAgentSnapshot {
+        let active_id = self
+            .inner
+            .lock()
+            .expect("service lock")
+            .workspace_agent
+            .active_thread_id
+            .clone();
+        self.workspace_stop_thread_run(&active_id, None)
+            .unwrap_or_else(|_| self.workspace_agent_snapshot())
+    }
+
+    /// Stops a specific `(thread_id, expected_run_gen)` run without switching or disturbing
+    /// `active_thread_id` (enabling Quick Bar and secondary surfaces to cancel their own run
+    /// with generation fencing).
+    pub fn workspace_stop_thread_run(
+        &self,
+        thread_id: &str,
+        expected_run_gen: Option<u64>,
+    ) -> Result<WorkspaceAgentSnapshot, String> {
         let mut g = self.inner.lock().expect("service lock");
-        let active_id = g.workspace_agent.active_thread_id.clone();
+        if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
+            return Err(format!("Thread '{thread_id}' was deleted."));
+        }
+        let Some(live_gen) = g
+            .workspace_agent
+            .thread_by_id(thread_id)
+            .map(|t| t.active_run_generation)
+        else {
+            return Err(format!("Thread '{thread_id}' not found."));
+        };
+        if let Some(expected) = expected_run_gen
+            && live_gen != expected
+        {
+            return Err(format!(
+                "Stale run generation for '{thread_id}': expected {expected}, active is {live_gen}."
+            ));
+        }
         let stopping_async = g
             .workspace_agent
-            .halt_thread_run(&active_id, "user_stop", false);
-        if let Some(t) = g.workspace_agent.active_thread_mut() {
+            .halt_thread_run(thread_id, "user_stop", false);
+        if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
             if stopping_async {
                 t.run_state = AgentRunState::Stopping;
                 t.log_event(
@@ -3419,8 +3959,8 @@ impl DesktopService {
             }
             t.updated_at = short_now();
         }
-        broadcast_workspace_update(&mut g, Some(active_id));
-        g.workspace_agent.snapshot(g.meta.policy_epoch)
+        broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
+        Ok(g.workspace_agent.snapshot(g.meta.policy_epoch))
     }
 
     /// Toggles selection of one staged file and invalidates any prior guest check or approval!

@@ -18,11 +18,12 @@ pub mod preferences;
 pub mod runtime_bridge;
 pub mod service;
 
+pub use domains::workspace_agent::catalog::LocalPickerModel;
 pub use domains::workspace_agent::{
     AgentRunState, AppliedUndoRecord, ChatMode, ConversationThread, GuestCheckState, ProjectGrant,
     RouteLock, StagedFileEdit, StagedFileStatus, StagedPatch, ThreadSidebarSummary,
-    ToolChronologyItem, TurnPreferenceAudit, TurnReceipt, UsageKind, WorkspaceAgentSnapshot,
-    WorkspaceMessage, build_unified_diff, validate_scoped_rel_path,
+    ToolChronologyItem, TurnPreferenceAudit, TurnReceipt, TurnSubmissionOutcome, UsageKind,
+    WorkspaceAgentSnapshot, WorkspaceMessage, build_unified_diff, validate_scoped_rel_path,
 };
 #[cfg(any(test, feature = "fixture-pilot"))]
 pub use fake_worker::{FakeCustodyWorker, WorkerDispatchBehavior, WorkerPrepBehavior};

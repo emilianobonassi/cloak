@@ -23,6 +23,8 @@ impl DesktopService {
         let snap = inspect_readonly_host_dir(Some(host_dir));
         let mut g = self.inner.lock().expect("service lock");
         g.readonly_host_dir = Some(host_dir.to_path_buf());
+        g.workspace_agent
+            .sync_readonly_host_dir(Some(host_dir.to_path_buf()));
         if snap.config_found {
             g.meta.security_profile = profile_to_wire(snap.security_profile).to_owned();
             g.meta.apps_paused = snap.door_paused;

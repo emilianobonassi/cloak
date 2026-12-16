@@ -4,8 +4,11 @@
 //! (`PRD §3.2, §4.1, §4.2, §7.3`).
 
 use super::state::ChatViewCtx;
-use cloak_desktop_service::{ConversationThread, domains::workspace_agent::catalog::ROUTE_CATALOG};
-use cloak_ui_kit::{NoticeTone, format_bytes, format_usd_micros, notice_banner};
+use cloak_desktop_service::{
+    AgentRunState, ConversationThread, LocalPickerModel,
+    domains::workspace_agent::catalog::ROUTE_CATALOG,
+};
+use cloak_ui_kit::{NoticeTone, end_truncate, format_bytes, format_usd_micros, notice_banner};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -31,6 +34,7 @@ pub(crate) fn render_two_part_route_picker(
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
+    let ws = view_ctx.ws;
     let profile = view_ctx.sess.security_profile;
     let offline = view_ctx.sess.offline_session_enforced;
     let ui = view_ctx.ui;
@@ -119,12 +123,15 @@ pub(crate) fn render_two_part_route_picker(
         .child(
             v_flex()
                 .id("chat-picker-routes-scroll")
-                .max_h(px(220.))
+                .max_h(px(260.))
                 .gap_1p5()
                 .overflow_y_scroll()
                 .children(group_routes.into_iter().map(|route| {
                     let allowed = route.is_allowed(profile, offline);
                     let tags = route.privacy_tags.join(" · ");
+                    let is_builtin_local = route.route_id == "local";
+                    let has_installed_local =
+                        ws.local_models.iter().any(|m| m.running || m.installed);
                     v_flex()
                         .w_full()
                         .min_w_0()
@@ -165,46 +172,176 @@ pub(crate) fn render_two_part_route_picker(
                                 .text_color(cx.theme().muted_foreground)
                                 .child(route.retention_summary),
                         )
-                        .child(h_flex().w_full().gap_1().flex_wrap().children(
-                            route.models.iter().map(|m| {
-                                let is_sel = thread.selected_route_id == route.route_id
-                                    && thread.selected_model == m.display_name;
-                                let svc = service.clone();
-                                let par = parent.clone();
-                                let ui_c = ui.clone();
-                                let rid = route.route_id.to_owned();
-                                let mname = m.display_name.to_owned();
-                                let is_cloud = route.is_cloud;
-                                let cost_note = if m.input_micro_usd_per_1k == 0 {
-                                    "$0".to_owned()
-                                } else {
-                                    format!(
-                                        "{}/1k in",
-                                        format_usd_micros(m.input_micro_usd_per_1k)
+                        .when(is_builtin_local && !has_installed_local, |el| {
+                            let par_loc = parent.clone();
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(concat!(
+                                                "No local model installed yet. Download any ",
+                                                "curated model in Local → Models or import a GGUF file."
+                                            )),
                                     )
-                                };
-                                let mut b = Button::new(format!("pick-{}-{}", route.route_id, m.id))
-                                    .xsmall()
-                                    .label(format!("{} · {cost_note}", m.display_name))
-                                    .disabled(!allowed)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = svc.workspace_request_route_change(
-                                            &rid,
-                                            &mname,
-                                            is_cloud,
-                                        );
-                                        ui_c.update(cx, |u, cx| {
-                                            u.picker_open = false;
-                                            cx.notify();
-                                        });
-                                        par.update(cx, |_, cx| cx.notify());
-                                    });
-                                b = if is_sel { b.primary() } else { b.ghost() };
-                                b
-                            }),
-                        ))
+                                    .child(
+                                        Button::new("chat-picker-open-local-models")
+                                            .xsmall()
+                                            .ghost()
+                                            .label("Open Local Models")
+                                            .on_click(move |_, window, cx| {
+                                                par_loc.update(cx, |v, cx| {
+                                                    let _ = v.apply_deep_link(
+                                                        "cloak://local-models",
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                            )
+                        })
+                        .child(if is_builtin_local {
+                            render_live_local_model_buttons(
+                                thread,
+                                &ws.local_models,
+                                allowed,
+                                service,
+                                ui,
+                                parent,
+                            )
+                            .into_any_element()
+                        } else {
+                            h_flex()
+                                .w_full()
+                                .gap_1()
+                                .flex_wrap()
+                                .children(route.models.iter().map(|m| {
+                                    let is_sel = thread.selected_route_id == route.route_id
+                                        && (thread.selected_model_id.as_deref() == Some(m.id)
+                                            || thread.selected_model == m.display_name);
+                                    let svc = service.clone();
+                                    let par = parent.clone();
+                                    let ui_c = ui.clone();
+                                    let rid = route.route_id.to_owned();
+                                    let mid = m.id.to_owned();
+                                    let mname = m.display_name.to_owned();
+                                    let is_cloud = route.is_cloud;
+                                    let cost_note = if m.input_micro_usd_per_1k == 0 {
+                                        "$0".to_owned()
+                                    } else {
+                                        format!(
+                                            "{}/1k in",
+                                            format_usd_micros(m.input_micro_usd_per_1k)
+                                        )
+                                    };
+                                    let mut b =
+                                        Button::new(format!("pick-{}-{}", route.route_id, m.id))
+                                            .xsmall()
+                                            .label(format!("{} · {cost_note}", m.display_name))
+                                            .disabled(!allowed)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = svc
+                                                    .workspace_request_route_change_with_id(
+                                                        &rid,
+                                                        Some(&mid),
+                                                        &mname,
+                                                        is_cloud,
+                                                    );
+                                                ui_c.update(cx, |u, cx| {
+                                                    u.picker_open = false;
+                                                    cx.notify();
+                                                });
+                                                par.update(cx, |_, cx| cx.notify());
+                                            });
+                                    b = if is_sel { b.primary() } else { b.ghost() };
+                                    b
+                                }))
+                                .into_any_element()
+                        })
                 })),
         )
+}
+
+fn local_model_status_badge(m: &LocalPickerModel) -> &'static str {
+    if m.running {
+        "Running"
+    } else if m.imported && m.installed {
+        if m.runnable_on_host {
+            "Imported"
+        } else {
+            "Imported · External runtime"
+        }
+    } else if m.installed {
+        if m.runnable_on_host {
+            "Installed"
+        } else {
+            "Installed · External runtime"
+        }
+    } else if !m.runnable_on_host {
+        "Not installed · External runtime"
+    } else {
+        "Not installed"
+    }
+}
+
+fn render_live_local_model_buttons(
+    thread: &ConversationThread,
+    local_models: &[LocalPickerModel],
+    allowed: bool,
+    service: &cloak_desktop_service::DesktopService,
+    ui: &Entity<super::state::ChatUiState>,
+    parent: &Entity<crate::workspace::WorkspaceWindow>,
+) -> Stateful<Div> {
+    h_flex()
+        .id("chat-picker-live-local-models")
+        .w_full()
+        .gap_1()
+        .flex_wrap()
+        .children(local_models.iter().map(|m| {
+            let is_sel = thread.selected_route_id == "local"
+                && (thread.selected_model_id.as_deref().is_some_and(|sid| {
+                    sid.eq_ignore_ascii_case(&m.model_id)
+                        || sid.eq_ignore_ascii_case(&m.manifest_name)
+                }) || (thread.selected_model_id.is_none()
+                    && !thread.selected_model.trim().is_empty()
+                    && thread.selected_model == m.display_name));
+            let badge = local_model_status_badge(m);
+            let label = format!("{} · {badge}", end_truncate(&m.display_name, 34));
+            let svc = service.clone();
+            let par = parent.clone();
+            let ui_c = ui.clone();
+            let mid = m.model_id.clone();
+            let mname = m.display_name.clone();
+            let mut b = Button::new(format!("pick-local-{}", m.model_id))
+                .xsmall()
+                .label(label)
+                .disabled(!allowed)
+                .on_click(move |_, _, cx| {
+                    let _ = svc.workspace_request_route_change_with_id(
+                        "local",
+                        Some(&mid),
+                        &mname,
+                        false,
+                    );
+                    ui_c.update(cx, |u, cx| {
+                        u.picker_open = false;
+                        cx.notify();
+                    });
+                    par.update(cx, |_, cx| cx.notify());
+                });
+            b = if is_sel { b.primary() } else { b.ghost() };
+            b
+        }))
 }
 
 /// First-Turn Route Lock banner offering *Start a new chat* with an optional user-reviewed excerpt.
@@ -219,6 +356,7 @@ pub(crate) fn render_route_lock_banner(
     let parent = view_ctx.parent;
     let prompt = thread.route_change_prompt.as_ref()?;
     let pending = thread.pending_route_switch.clone();
+    let pending_model_id = thread.pending_route_switch_model_id.clone();
     let excerpt_inp = ui.read(cx).excerpt_input.clone();
 
     Some(
@@ -261,8 +399,9 @@ pub(crate) fn render_route_lock_banner(
                                     let cur_draft = c_inp.read(cx).value().to_string();
                                     svc.workspace_save_thread_draft(&prev_id, &cur_draft);
                                     let excerpt = e_inp.read(cx).value().to_string();
-                                    let next = svc.workspace_start_new_chat_for_route(
+                                    let next = svc.workspace_start_new_chat_for_route_with_id(
                                         &next_route,
+                                        pending_model_id.as_deref(),
                                         &next_model,
                                         Some(&excerpt),
                                     );
@@ -299,7 +438,7 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
     let rec = &ws.missing_model_guidance;
     let show_import = ui.read(cx).show_model_import;
     let import_inp = ui.read(cx).model_import_input.clone();
-    let url = rec.download_url.to_owned();
+    let url = rec.download_url.clone();
 
     v_flex()
         .id("chat-missing-model-card")
@@ -322,13 +461,25 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(format!(
-                    "Recommended tested model: {} ({}) · Size: {} · Available disk: {}",
+                    "Recommended curated model: {} [{}] ({}) · Size: {} · Available disk: {}",
                     rec.display_name,
+                    rec.model_id,
                     rec.quant_label,
                     format_bytes(rec.size_bytes),
                     format_bytes(rec.available_disk_bytes),
                 )),
         )
+        .when(!rec.alternative_models.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Also curated in Local → Models: {}",
+                        rec.alternative_models.join(" · ")
+                    )),
+            )
+        })
         // Full clickable wrapped source URL (PRD §4.2 & §4.3)
         .child({
             let ui_c = ui.clone();
@@ -440,7 +591,10 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                             .on_click(move |_, window, cx| {
                                 let p = inp_c.read(cx).value().to_string();
                                 let snap = svc.workspace_import_local_model(&p);
-                                if !snap.missing_local_model {
+                                let import_failed = snap.active_thread.as_deref().is_some_and(|t| {
+                                    matches!(t.run_state, AgentRunState::NeedsReview { .. })
+                                });
+                                if !import_failed {
                                     inp_c.update(cx, |s, cx| s.set_value("", window, cx));
                                     ui_c.update(cx, |u, cx| {
                                         u.show_model_import = false;
@@ -450,7 +604,7 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                 } else {
                                     ui_c.update(cx, |u, cx| {
                                         u.bump_gen_and_toast(
-                                            "Model path not found on disk — check the file path.",
+                                            "Model path not found or unsupported — choose a .gguf file or MLX folder.",
                                         );
                                         cx.notify();
                                     });

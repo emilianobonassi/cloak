@@ -18,7 +18,7 @@ use cloak_agent_client::{
     SessionPhase, SourceExcerpt, StagedProposal, locate_agent_worker_binary,
 };
 use cloak_core::agent_home::PolicySnapshot;
-use cloak_core::models::scan_installed_models;
+use cloak_core::models::{CatalogModelSpec, load_curated_catalog, scan_all_installed_models};
 use cloak_core::security_profile::{DoorRoute, SecurityProfile};
 use cloak_core::state::CloakConfig;
 use cloak_core::storage::SecretStore;
@@ -43,7 +43,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-use super::catalog::{RouteCatalogDef, route_by_id};
+use super::catalog::{LocalPickerModel, RouteCatalogDef, route_by_id};
 use super::{
     AgentRunState, GuestCheckState, ProjectGrant, StagedFileEdit, StagedFileStatus, StagedPatch,
     TurnReceipt, UsageKind, WorkspaceAgentState, WorkspaceMessage, build_unified_diff,
@@ -176,15 +176,20 @@ pub(crate) fn map_route_to_door(route_id: &str) -> Option<DoorRoute> {
     })
 }
 
-/// Resolves a catalog display name or raw model string to the exact upstream wire model ID
-/// WITHOUT corrupting colon-tagged models like `qwen3:8b`, `claude-sonnet-4.5:zdr`, or `:free`.
-fn wire_model_id(route_id: &str, selected_model: &str) -> String {
+/// Resolves a catalog display name, stable model ID, or raw model string to the exact upstream
+/// wire model ID WITHOUT corrupting colon-tagged models like `qwen3:8b`, `claude-sonnet-4.5:zdr`,
+/// or `:free`.
+fn wire_model_id(route_id: &str, selected_model_id: Option<&str>, selected_model: &str) -> String {
+    let trimmed_id = selected_model_id.map(str::trim).filter(|s| !s.is_empty());
     let trimmed = selected_model.trim();
-    if let Some(m) = route_by_id(route_id)
-        .models
-        .iter()
-        .find(|m| m.display_name == trimmed || m.id == trimmed)
+    if route_id == "local"
+        && let Some(id) = trimmed_id
     {
+        return id.to_owned();
+    }
+    if let Some(m) = route_by_id(route_id).models.iter().find(|m| {
+        trimmed_id.is_some_and(|id| m.id == id) || m.display_name == trimmed || m.id == trimmed
+    }) {
         let pfx = format!("{route_id}:");
         let stripped =
             m.id.strip_prefix(&pfx)
@@ -196,7 +201,8 @@ fn wire_model_id(route_id: &str, selected_model: &str) -> String {
                 .unwrap_or(m.id);
         return stripped.to_owned();
     }
-    let clean = trimmed
+    let source = trimmed_id.unwrap_or(trimmed);
+    let clean = source
         .trim_end_matches("(Local import)")
         .trim_end_matches("(Local)")
         .trim();
@@ -227,10 +233,432 @@ fn models_match(requested_display: &str, requested_wire: &str, candidate: &str) 
     }
     let disp = normalize_model_key(requested_display);
     let wire = normalize_model_key(requested_wire);
-    cand == disp
-        || cand == wire
+    (!disp.is_empty() && cand == disp)
+        || (!wire.is_empty() && cand == wire)
         || (!wire.is_empty() && cand.ends_with(&format!("/{wire}")))
         || (!wire.is_empty() && cand.ends_with(&format!(":{wire}")))
+}
+
+pub(crate) fn is_gguf_engine(engine: &str) -> bool {
+    engine.eq_ignore_ascii_case("llama.cpp") || engine.eq_ignore_ascii_case("gguf")
+}
+
+fn is_mlx_engine(engine: &str) -> bool {
+    engine.eq_ignore_ascii_case("mlx") || engine.eq_ignore_ascii_case("vmlx")
+}
+
+fn host_supports_mlx() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
+fn spec_runnable_on_host(spec: &CatalogModelSpec) -> bool {
+    if spec.is_external_decision_runtime() {
+        return false;
+    }
+    if spec.is_gguf || is_gguf_engine(&spec.engine) {
+        return true;
+    }
+    if is_mlx_engine(&spec.engine) {
+        return host_supports_mlx();
+    }
+    false
+}
+
+/// Live local model catalog entry pairing UI-safe `LocalPickerModel` with host weight paths.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedLocalModel {
+    pub(crate) picker: LocalPickerModel,
+    pub(crate) weights_path: Option<PathBuf>,
+    pub(crate) mmproj_path: Option<PathBuf>,
+}
+
+/// Default local model choice returned by `resolve_default_local_model_choice`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalModelChoice {
+    pub(crate) model_id: Option<String>,
+    pub(crate) display_name: String,
+}
+
+impl LocalModelChoice {
+    pub(crate) fn unselected() -> Self {
+        Self {
+            model_id: None,
+            display_name: String::new(),
+        }
+    }
+}
+
+fn inspect_imported_model(
+    path: &Path,
+) -> (
+    bool,
+    bool,
+    &'static str,
+    u64,
+    Option<PathBuf>,
+    Option<PathBuf>,
+) {
+    if path.is_file() {
+        let is_gguf = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if is_gguf {
+            let bytes = fs::metadata(path).map_or(0, |m| m.len());
+            return (
+                true,
+                true,
+                "llama.cpp",
+                bytes,
+                Some(path.to_path_buf()),
+                None,
+            );
+        }
+        return (false, false, "unknown", 0, None, None);
+    }
+    if path.is_dir() {
+        let mut weights = None;
+        let mut mmproj = None;
+        let mut has_safetensors = false;
+        let mut total_bytes = 0u64;
+        if let Ok(entries) = fs::read_dir(path) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                let Ok(meta) = fs::metadata(&p) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(meta.len());
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if name.ends_with(".gguf") {
+                    if name.contains("mmproj") {
+                        if mmproj.is_none() {
+                            mmproj = Some(p);
+                        }
+                    } else if !name.contains("lora") && !name.contains("draft") && weights.is_none()
+                    {
+                        weights = Some(p);
+                    }
+                } else if name.ends_with(".safetensors") {
+                    has_safetensors = true;
+                }
+            }
+        }
+        if weights.is_some() {
+            return (true, true, "llama.cpp", total_bytes, weights, mmproj);
+        }
+        if has_safetensors {
+            return (true, host_supports_mlx(), "mlx", total_bytes, None, None);
+        }
+    }
+    (false, false, "unknown", 0, None, None)
+}
+
+fn running_matches_entry(
+    running_id: Option<&str>,
+    running_name: Option<&str>,
+    model_id: &str,
+    manifest_name: &str,
+    display_name: &str,
+) -> bool {
+    if let Some(rid) = running_id {
+        if rid.eq_ignore_ascii_case(model_id)
+            || (!manifest_name.is_empty() && rid.eq_ignore_ascii_case(manifest_name))
+        {
+            return true;
+        }
+        if let Some(stripped) = model_id.strip_prefix("imported:")
+            && rid.eq_ignore_ascii_case(stripped)
+        {
+            return true;
+        }
+    }
+    if let Some(rname) = running_name
+        && (rname.eq_ignore_ascii_case(display_name)
+            || rname.eq_ignore_ascii_case(model_id)
+            || (!manifest_name.is_empty() && rname.eq_ignore_ascii_case(manifest_name)))
+    {
+        return true;
+    }
+    false
+}
+
+/// Builds the single authoritative live local model list from:
+/// 1. `cloak_core::models::load_curated_catalog(None)`
+/// 2. `cloak_core::models::scan_all_installed_models(&models_dir, None)` across
+///    `workspace_root/models` and optional `readonly_host_dir/models` (strictly read-only)
+/// 3. `imported_local_models`
+/// 4. Live `ManagedLlamaRuntime::status()`
+pub(crate) fn collect_live_local_models(
+    workspace_root: &Path,
+    readonly_host_dir: Option<&Path>,
+    managed_llama: &ManagedLlamaRuntime,
+    imported_local_models: &BTreeMap<String, PathBuf>,
+) -> Vec<ResolvedLocalModel> {
+    let st = managed_llama.status();
+    let running_id = st
+        .running
+        .then(|| st.model_id.as_deref().unwrap_or("").trim())
+        .filter(|s| !s.is_empty());
+    let running_name = st
+        .running
+        .then(|| st.model_name.as_deref().unwrap_or("").trim())
+        .filter(|s| !s.is_empty());
+
+    let mut entries: Vec<ResolvedLocalModel> = Vec::new();
+    let mut key_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+
+    for spec in load_curated_catalog(None).unwrap_or_default() {
+        let runnable = spec_runnable_on_host(&spec);
+        let running = running_matches_entry(
+            running_id,
+            running_name,
+            &spec.id,
+            &spec.manifest_name,
+            &spec.display_name,
+        );
+        let idx = entries.len();
+        key_to_idx.insert(spec.id.clone(), idx);
+        key_to_idx.insert(spec.manifest_name.clone(), idx);
+        entries.push(ResolvedLocalModel {
+            picker: LocalPickerModel {
+                model_id: spec.id,
+                manifest_name: spec.manifest_name,
+                display_name: spec.display_name,
+                engine: spec.engine,
+                total_bytes: spec.total_bytes,
+                context_tokens: spec.context_tokens,
+                installed: false,
+                runnable_on_host: runnable,
+                running,
+                imported: false,
+            },
+            weights_path: None,
+            mmproj_path: None,
+        });
+    }
+
+    for dir in [Some(workspace_root), readonly_host_dir]
+        .into_iter()
+        .flatten()
+    {
+        let mdir = dir.join("models");
+        if !mdir.is_dir() {
+            continue;
+        }
+        let Ok(scanned) = scan_all_installed_models(&mdir, None) else {
+            continue;
+        };
+        for item in scanned {
+            if let Some(&idx) = key_to_idx
+                .get(&item.spec.id)
+                .or_else(|| key_to_idx.get(&item.spec.manifest_name))
+            {
+                if !entries[idx].picker.installed && item.installed {
+                    entries[idx].picker.installed = true;
+                    entries[idx].weights_path = item.weights_path;
+                    entries[idx].mmproj_path = item.mmproj_path;
+                }
+            } else if item.installed {
+                let runnable = spec_runnable_on_host(&item.spec);
+                let running = running_matches_entry(
+                    running_id,
+                    running_name,
+                    &item.spec.id,
+                    &item.spec.manifest_name,
+                    &item.spec.display_name,
+                );
+                let idx = entries.len();
+                key_to_idx.insert(item.spec.id.clone(), idx);
+                key_to_idx.insert(item.spec.manifest_name.clone(), idx);
+                entries.push(ResolvedLocalModel {
+                    picker: LocalPickerModel {
+                        model_id: item.spec.id,
+                        manifest_name: item.spec.manifest_name,
+                        display_name: item.spec.display_name,
+                        engine: item.spec.engine,
+                        total_bytes: item.spec.total_bytes,
+                        context_tokens: item.spec.context_tokens,
+                        installed: true,
+                        runnable_on_host: runnable,
+                        running,
+                        imported: false,
+                    },
+                    weights_path: item.weights_path,
+                    mmproj_path: item.mmproj_path,
+                });
+            }
+        }
+    }
+
+    for (key, path) in imported_local_models {
+        if key_to_idx.contains_key(key) {
+            continue;
+        }
+        let (installed, runnable, engine, total_bytes, weights_path, mmproj_path) =
+            inspect_imported_model(path);
+        if !installed {
+            continue;
+        }
+        let base_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| key.strip_prefix("imported:").unwrap_or(key).to_owned());
+        let display_name = format!("{base_name} (Local import)");
+        let running =
+            running_matches_entry(running_id, running_name, key, &base_name, &display_name);
+        let idx = entries.len();
+        key_to_idx.insert(key.clone(), idx);
+        entries.push(ResolvedLocalModel {
+            picker: LocalPickerModel {
+                model_id: key.clone(),
+                manifest_name: base_name,
+                display_name,
+                engine: engine.to_owned(),
+                total_bytes,
+                context_tokens: 0,
+                installed: true,
+                runnable_on_host: runnable,
+                running,
+                imported: true,
+            },
+            weights_path,
+            mmproj_path,
+        });
+    }
+
+    // If `managed_llama` is running a model not present in catalog/imports, expose it honestly.
+    if st.running
+        && !entries.iter().any(|e| e.picker.running)
+        && let Some(rid) = running_id.or(running_name)
+    {
+        let rname = running_name.unwrap_or(rid);
+        entries.push(ResolvedLocalModel {
+            picker: LocalPickerModel {
+                model_id: rid.to_owned(),
+                manifest_name: rid.to_owned(),
+                display_name: rname.to_owned(),
+                engine: "llama.cpp".into(),
+                total_bytes: 0,
+                context_tokens: 0,
+                installed: true,
+                runnable_on_host: true,
+                running: true,
+                imported: false,
+            },
+            weights_path: None,
+            mmproj_path: None,
+        });
+    }
+
+    // Stable rank sort: Running -> Installed curated runnable -> Imported runnable ->
+    // Installed non-host -> Downloadable host-runnable -> Downloadable external-runtime.
+    entries.sort_by_key(|e| {
+        let p = &e.picker;
+        if p.running {
+            0u8
+        } else if p.installed && p.runnable_on_host && !p.imported {
+            1
+        } else if p.installed && p.runnable_on_host && p.imported {
+            2
+        } else if p.installed {
+            3
+        } else if p.runnable_on_host {
+            4
+        } else {
+            5
+        }
+    });
+    entries
+}
+
+/// Resolves the default local model for new Local threads and isolated Work handoffs:
+/// 1. Already running built-in local model (`running == true`).
+/// 2. Genuinely runnable installed local model (preferring curated GGUF, then imported GGUF,
+///    then any other host-runnable installed model).
+/// 3. Honest unselected state (`None` / `""`) when zero runnable local models are installed.
+pub(crate) fn resolve_default_local_model_choice(models: &[LocalPickerModel]) -> LocalModelChoice {
+    if let Some(m) = models.iter().find(|m| m.running) {
+        return LocalModelChoice {
+            model_id: Some(m.model_id.clone()),
+            display_name: m.display_name.clone(),
+        };
+    }
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.installed && m.runnable_on_host && !m.imported && is_gguf_engine(&m.engine))
+    {
+        return LocalModelChoice {
+            model_id: Some(m.model_id.clone()),
+            display_name: m.display_name.clone(),
+        };
+    }
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.installed && m.runnable_on_host && m.imported && is_gguf_engine(&m.engine))
+    {
+        return LocalModelChoice {
+            model_id: Some(m.model_id.clone()),
+            display_name: m.display_name.clone(),
+        };
+    }
+    if let Some(m) = models.iter().find(|m| m.installed && m.runnable_on_host) {
+        return LocalModelChoice {
+            model_id: Some(m.model_id.clone()),
+            display_name: m.display_name.clone(),
+        };
+    }
+    LocalModelChoice::unselected()
+}
+
+/// Exact-first model matcher preferring stable `model_id` and `manifest_name` aliases before
+/// falling back to normalized display-string matching for legacy threads without `model_id`.
+pub(crate) fn local_model_matches(
+    requested_id: Option<&str>,
+    requested_display: &str,
+    requested_wire: &str,
+    candidate_id: &str,
+    candidate_manifest: &str,
+    candidate_display: &str,
+) -> bool {
+    if let Some(req_id) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if req_id.eq_ignore_ascii_case(candidate_id)
+            || (!candidate_manifest.is_empty() && req_id.eq_ignore_ascii_case(candidate_manifest))
+        {
+            return true;
+        }
+        if let Some(stripped) = req_id.strip_prefix("imported:")
+            && !stripped.is_empty()
+            && (stripped.eq_ignore_ascii_case(candidate_id)
+                || (!candidate_manifest.is_empty()
+                    && stripped.eq_ignore_ascii_case(candidate_manifest)))
+        {
+            return true;
+        }
+        if let Some(stripped_cand) = candidate_id.strip_prefix("imported:")
+            && !stripped_cand.is_empty()
+            && req_id.eq_ignore_ascii_case(stripped_cand)
+        {
+            return true;
+        }
+        // When both sides carry distinct stable IDs, never let fuzzy display matching cross-match.
+        if !candidate_id.is_empty() {
+            return false;
+        }
+    }
+    models_match(requested_display, requested_wire, candidate_id)
+        || (!candidate_manifest.is_empty()
+            && models_match(requested_display, requested_wire, candidate_manifest))
+        || (!candidate_display.is_empty()
+            && models_match(requested_display, requested_wire, candidate_display))
 }
 
 fn load_readonly_config(workspace_root: &Path, readonly_host_dir: Option<&Path>) -> CloakConfig {
@@ -312,13 +740,14 @@ fn route_wants_tor(
 
 type InstalledGguf = (String, String, PathBuf, Option<PathBuf>);
 
-enum LocalEndpointPlan {
+pub(crate) enum LocalEndpointPlan {
     Running { url: String, observed_model: String },
     AutoStart(InstalledGguf),
     EnvLoopback { url: String, model_id: String },
 }
 
-fn resolve_builtin_local_endpoint(
+pub(crate) fn resolve_builtin_local_endpoint(
+    selected_model_id: Option<&str>,
     selected_model: &str,
     wire_model: &str,
     workspace_root: &Path,
@@ -326,21 +755,74 @@ fn resolve_builtin_local_endpoint(
     managed_llama: &ManagedLlamaRuntime,
     imported_local_models: &BTreeMap<String, PathBuf>,
 ) -> Result<LocalEndpointPlan, String> {
+    let live_models = collect_live_local_models(
+        workspace_root,
+        readonly_host_dir,
+        managed_llama,
+        imported_local_models,
+    );
+    let req_id_clean = selected_model_id.map(str::trim).filter(|s| !s.is_empty());
+    let req_disp_clean = selected_model.trim();
+    let req_label = if !req_disp_clean.is_empty() {
+        req_disp_clean
+    } else {
+        req_id_clean.unwrap_or("")
+    };
+
+    if let Ok(env_url) = std::env::var("CLOAK_LOCAL_SERVER_URL")
+        && is_loopback_url(&env_url)
+    {
+        let env_model = if !wire_model.trim().is_empty() {
+            wire_model.to_owned()
+        } else {
+            req_id_clean.unwrap_or("local").to_owned()
+        };
+        return Ok(LocalEndpointPlan::EnvLoopback {
+            url: env_url,
+            model_id: env_model,
+        });
+    }
+
+    if req_id_clean.is_none() && req_disp_clean.is_empty() {
+        return Err(concat!(
+            "No local model is installed or selected yet. ",
+            "Download a curated model in Local Models or import a local GGUF file ",
+            "— your draft was preserved."
+        )
+        .into());
+    }
+
     let st = managed_llama.status();
     if st.running
         && let Some(url) = st.base_url
     {
         let running_id = st.model_id.as_deref().unwrap_or("");
         let running_name = st.model_name.as_deref().unwrap_or(running_id);
-        let matches = models_match(selected_model, wire_model, running_id)
-            || models_match(selected_model, wire_model, running_name);
+        let running_entry = live_models.iter().find(|e| e.picker.running);
+        let matches = running_entry.is_some_and(|e| {
+            local_model_matches(
+                req_id_clean,
+                req_disp_clean,
+                wire_model,
+                &e.picker.model_id,
+                &e.picker.manifest_name,
+                &e.picker.display_name,
+            )
+        }) || local_model_matches(
+            req_id_clean,
+            req_disp_clean,
+            wire_model,
+            running_id,
+            running_id,
+            running_name,
+        );
         if !matches && !running_name.is_empty() {
             return Err(format!(
                 concat!(
                     "Built-in local engine is running '{}', not '{}'. ",
                     "Switch models in Local Models or select '{}' — your draft was preserved."
                 ),
-                running_name, selected_model, running_name
+                running_name, req_label, running_name
             ));
         }
         return Ok(LocalEndpointPlan::Running {
@@ -352,65 +834,65 @@ fn resolve_builtin_local_endpoint(
             },
         });
     }
-    if let Ok(env_url) = std::env::var("CLOAK_LOCAL_SERVER_URL")
-        && is_loopback_url(&env_url)
+
+    if let Some(entry) = live_models.iter().find(|e| {
+        local_model_matches(
+            req_id_clean,
+            req_disp_clean,
+            wire_model,
+            &e.picker.model_id,
+            &e.picker.manifest_name,
+            &e.picker.display_name,
+        )
+    }) && entry.picker.installed
     {
-        return Ok(LocalEndpointPlan::EnvLoopback {
-            url: env_url,
-            model_id: wire_model.to_owned(),
-        });
-    }
-    if locate_llama_server().is_some() {
-        let mut installed: Vec<InstalledGguf> = Vec::new();
-        for dir in [Some(workspace_root), readonly_host_dir]
-            .into_iter()
-            .flatten()
+        if let Some(weights) = entry.weights_path.clone()
+            && weights.is_file()
         {
-            let mdir = dir.join("models");
-            if mdir.is_dir()
-                && let Ok(list) = scan_installed_models(&mdir, None)
-            {
-                for m in list {
-                    if m.installed
-                        && let Some(w) = m.weights_path
-                        && w.is_file()
-                    {
-                        installed.push((m.spec.id, m.spec.display_name, w, m.mmproj_path));
-                    }
-                }
+            if locate_llama_server().is_some() {
+                return Ok(LocalEndpointPlan::AutoStart((
+                    entry.picker.model_id.clone(),
+                    entry.picker.display_name.clone(),
+                    weights,
+                    entry.mmproj_path.clone(),
+                )));
             }
-        }
-        for (label, path) in imported_local_models {
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-            {
-                installed.push((label.clone(), label.clone(), path.clone(), None));
-            }
-        }
-        if let Some(exact) = installed.iter().find(|(id, name, _, _)| {
-            models_match(selected_model, wire_model, id)
-                || models_match(selected_model, wire_model, name)
-        }) {
-            return Ok(LocalEndpointPlan::AutoStart(exact.clone()));
-        }
-        if !installed.is_empty() {
-            let avail: Vec<&str> = installed.iter().map(|(_, n, _, _)| n.as_str()).collect();
             return Err(format!(
                 concat!(
-                    "Requested local model '{}' is not installed (installed: {}). ",
-                    "Select an installed model or install it in Local Models — your draft was preserved."
+                    "Local model '{}' is installed, but the built-in llama-server runtime ",
+                    "is not installed on this device yet. Install the Local AI runtime in ",
+                    "Local Models or use External Local Server — your draft was preserved."
                 ),
-                selected_model,
-                avail.join(", ")
+                entry.picker.display_name
             ));
         }
+        return Err(format!(
+            concat!(
+                "Local model '{}' uses '{}' and cannot auto-start in built-in llama-server. ",
+                "Start its loopback server and select External Local Server — your draft was preserved."
+            ),
+            entry.picker.display_name, entry.picker.engine
+        ));
+    }
+
+    let avail: Vec<&str> = live_models
+        .iter()
+        .filter(|e| e.picker.installed && e.picker.runnable_on_host)
+        .map(|e| e.picker.display_name.as_str())
+        .collect();
+    if !avail.is_empty() {
+        return Err(format!(
+            concat!(
+                "Requested local model '{}' is not installed (installed: {}). ",
+                "Select an installed model or install it in Local Models — your draft was preserved."
+            ),
+            req_label,
+            avail.join(", ")
+        ));
     }
     Err(concat!(
-        "No built-in local model is running on this computer. ",
-        "Download or import a local model in Local Models, or pick an external local server ",
+        "No built-in local model is installed on this computer yet. ",
+        "Download a curated model in Local Models or import a local GGUF file ",
         "— your draft was preserved."
     )
     .into())
@@ -444,6 +926,7 @@ fn build_openai_messages(
 
 pub(crate) struct AskPrepareInput<'a> {
     pub route_id: &'a str,
+    pub selected_model_id: Option<&'a str>,
     pub selected_model: &'a str,
     pub prompt: &'a str,
     pub history: &'a [WorkspaceMessage],
@@ -513,10 +996,15 @@ pub(crate) fn prepare_ask_dispatch(
         ));
     }
     let cfg = load_readonly_config(input.workspace_root, input.readonly_host_dir);
-    let model_id = wire_model_id(input.route_id, input.selected_model);
+    let model_id = wire_model_id(
+        input.route_id,
+        input.selected_model_id,
+        input.selected_model,
+    );
 
     if input.route_id == "local" {
         let plan = resolve_builtin_local_endpoint(
+            input.selected_model_id,
             input.selected_model,
             &model_id,
             input.workspace_root,
@@ -1626,6 +2114,7 @@ pub(crate) struct PreparedAgentDispatch {
 
 pub(crate) fn prepare_agent_dispatch(
     route_id: &str,
+    selected_model_id: Option<&str>,
     selected_model: &str,
     workspace_root: &Path,
     readonly_host_dir: Option<&Path>,
@@ -1648,7 +2137,7 @@ pub(crate) fn prepare_agent_dispatch(
         )
         .into());
     };
-    let wire_model = wire_model_id(route_id, selected_model);
+    let wire_model = wire_model_id(route_id, selected_model_id, selected_model);
     if route_id == "external_local" {
         let cfg = load_readonly_config(workspace_root, readonly_host_dir);
         let configured = cfg
@@ -1665,6 +2154,7 @@ pub(crate) fn prepare_agent_dispatch(
         });
     }
     let plan = resolve_builtin_local_endpoint(
+        selected_model_id,
         selected_model,
         &wire_model,
         workspace_root,

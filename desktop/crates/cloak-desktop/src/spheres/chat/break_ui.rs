@@ -192,6 +192,10 @@ pub(crate) fn build_worst_case_data(
             base.saved = false;
             base.pinned = true;
             base.mode = ChatMode::Agent;
+            base.selected_model_id = Some(
+                "openrouter:anthropic/claude-sonnet-4.5-20261216-extended-context-enterprise-eu"
+                    .into(),
+            );
             base.selected_model =
                 "openrouter:anthropic/claude-sonnet-4.5-20261216-extended-context-enterprise-eu"
                     .into();

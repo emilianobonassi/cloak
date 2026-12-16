@@ -19,7 +19,8 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
-    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant, WorkspaceMessage,
+    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant,
+    TurnSubmissionOutcome, WorkspaceMessage,
 };
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, PrivacyBadgeTone, end_truncate, format_bytes, format_thousands,
@@ -47,26 +48,12 @@ impl WorkspaceWindow {
         if draft.trim().is_empty() {
             return;
         }
-        let before = self.service.workspace_agent_snapshot();
-        let before_id = before.active_thread_id.clone();
-        let before_msg_len = before
-            .active_thread
-            .as_deref()
-            .filter(|t| t.id == before_id)
-            .map_or(0, |t| t.messages.len());
-        let accepted = match self.service.workspace_submit_turn(&draft) {
-            Ok(after) => after
-                .active_thread
-                .as_deref()
-                .filter(|t| t.id == before_id)
-                .is_some_and(|t| {
-                    t.messages.len() > before_msg_len
-                        || t.pending_cloud_prompt.is_some()
-                        || t.queued_followups.last().map(String::as_str) == Some(draft.trim())
-                        || t.queued_followup.as_deref() == Some(draft.trim())
-                }),
-            Err(_) => false,
-        };
+        let accepted = matches!(
+            self.service.workspace_submit_turn_checked(&draft),
+            Ok(TurnSubmissionOutcome::Dispatched { .. }
+                | TurnSubmissionOutcome::Queued { .. }
+                | TurnSubmissionOutcome::AwaitingDisclosure { .. })
+        );
         // Preserve draft whenever a turn is blocked by offline/policy/missing-model/attachment.
         // `workspace_agent` is the single authoritative turn handler; `ChatReplayState` /
         // `append_chat_user_message` stay reserved for explicit perf/replay benchmarking.
@@ -366,8 +353,14 @@ fn render_top_workspace_bar(
     let (posture_text, posture_tone) =
         build_posture_summary(thread, grant, sess, ws.paranoid_mode, narrow_320);
     let model_label = thread
-        .map(|t| end_truncate(&t.selected_model, 26))
-        .unwrap_or_else(|| "Qwen3 8B (Local)".into());
+        .map(|t| {
+            if t.selected_model.trim().is_empty() {
+                "No local model".to_owned()
+            } else {
+                end_truncate(&t.selected_model, 26)
+            }
+        })
+        .unwrap_or_else(|| "No local model".into());
     let details_open = ui_read.details_open;
     let sidebar_open = ui_read.sidebar_open;
     let break_mode = ui_read.break_ui_mode;
@@ -785,7 +778,7 @@ fn render_center_column(
                                                 .workspace_resolve_cloud_disclosure(false, false);
                                             let next = svc_loc.workspace_start_new_chat_for_route(
                                                 "local",
-                                                "Qwen3 8B (Local)",
+                                                "",
                                                 pending_txt.as_deref(),
                                             );
                                             let next_draft = next
@@ -911,10 +904,11 @@ fn render_center_column(
                 ))
             },
         )
-        // Missing-model inline guidance (when local model missing)
-        .when(ws.missing_local_model, |el| {
-            el.child(render_missing_model_card(view_ctx, cx))
-        })
+        // Missing-model inline guidance (when local route has no local model ready yet)
+        .when(
+            ws.missing_local_model && thread.is_none_or(|t| t.selected_route_id == "local"),
+            |el| el.child(render_missing_model_card(view_ctx, cx)),
+        )
         // Main Transcript Area: Empty state OR Virtualized `MessageScroller` (handles 10k rows!)
         .child(
             v_flex()

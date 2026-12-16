@@ -4,10 +4,12 @@
 //! Resolves canonical provider metadata (`auth_type`, `required_profile`, `tor_support`, `base_url`)
 //! from `cloak_core::ProviderRegistry::bundled()` by stable `route_id` (never positional index).
 
+use cloak_core::models::{CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, load_curated_catalog};
 use cloak_core::provider_registry::{
     ProviderAuthType, ProviderDefinition, ProviderRegistry, TorSupportPolicy,
 };
 use cloak_core::security_profile::SecurityProfile;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteModelDef {
@@ -70,30 +72,126 @@ impl RouteCatalogDef {
     }
 }
 
+/// Live built-in / imported local model surfaced in Chat's model picker and default selection.
+/// Backed directly by `cloak_core::models::load_curated_catalog(None)`,
+/// `scan_all_installed_models(&models_dir, None)`, `imported_local_models`, and
+/// `ManagedLlamaRuntime::status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalPickerModel {
+    pub model_id: String,
+    pub manifest_name: String,
+    pub display_name: String,
+    pub engine: String,
+    pub total_bytes: u64,
+    pub context_tokens: u32,
+    pub installed: bool,
+    pub runnable_on_host: bool,
+    pub running: bool,
+    pub imported: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingModelRecommendation {
-    pub display_name: &'static str,
-    pub quant_label: &'static str,
+    pub model_id: String,
+    pub display_name: String,
+    pub quant_label: String,
     pub size_bytes: u64,
     pub available_disk_bytes: u64,
-    pub download_url: &'static str,
-    pub sha256_prefix: &'static str,
+    pub download_url: String,
+    pub sha256_prefix: String,
+    pub alternative_models: Vec<String>,
     pub offline_blocked_reason: &'static str,
+}
+
+const RECOMMENDED_CURATED_IDS: &[&str] =
+    &["qwen3-4b", "smollm2-360m-instruct", "qwen4-35b-a3b-ud-q3"];
+
+fn find_spec<'a>(catalog: &'a [CatalogModelSpec], id: &str) -> Option<&'a CatalogModelSpec> {
+    catalog.iter().find(|m| m.id == id || m.manifest_name == id)
 }
 
 impl MissingModelRecommendation {
     pub fn tested_default(available_disk_bytes: u64) -> Self {
+        let catalog = load_curated_catalog(None).unwrap_or_default();
+        let qwen3_4b = find_spec(&catalog, "qwen3-4b");
+        let smol = find_spec(&catalog, "smollm2-360m-instruct");
+        let primary = if available_disk_bytes > 0
+            && qwen3_4b.is_some_and(|s| available_disk_bytes < s.total_bytes)
+        {
+            smol.or(qwen3_4b)
+        } else {
+            qwen3_4b.or(smol)
+        }
+        .or_else(|| catalog.iter().find(|m| m.is_gguf))
+        .or_else(|| catalog.first());
+
+        let offline_blocked_reason = concat!(
+            "Offline mode is active — downloads are blocked. ",
+            "Import a local GGUF or MLX folder from disk instead."
+        );
+
+        let Some(spec) = primary else {
+            return Self {
+                model_id: "qwen3-4b".into(),
+                display_name: "Qwen3 4B".into(),
+                quant_label: "GGUF · llama.cpp".into(),
+                size_bytes: 2_497_280_256,
+                available_disk_bytes,
+                download_url: concat!(
+                    "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/",
+                    "bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf"
+                )
+                .into(),
+                sha256_prefix: "sha256:7485fe6f...verified".into(),
+                alternative_models: vec![
+                    "SmolLM2 360M Instruct (smollm2-360m-instruct)".into(),
+                    "Qwen4 35B-A3B (Vision · MoE) (qwen4-35b-a3b-ud-q3)".into(),
+                ],
+                offline_blocked_reason,
+            };
+        };
+
+        let weights_file = spec
+            .files
+            .iter()
+            .find(|f| f.is_weights_gguf())
+            .or_else(|| spec.files.first());
+        let download_url = weights_file
+            .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/{}/tree/{}",
+                    DEFAULT_HUGGINGFACE_BASE_URL, spec.repo, spec.revision
+                )
+            });
+        let sha256_prefix = weights_file
+            .map(|f| {
+                let prefix = &f.sha256[..8.min(f.sha256.len())];
+                format!("sha256:{prefix}...verified")
+            })
+            .unwrap_or_else(|| "Pinned SHA-256 verified".into());
+        let quant_label = format!(
+            "{} · {} · Pinned SHA-256",
+            if spec.is_gguf { "GGUF" } else { &spec.engine },
+            spec.engine
+        );
+        let alternative_models = RECOMMENDED_CURATED_IDS
+            .iter()
+            .filter(|&&cid| cid != spec.id)
+            .filter_map(|&cid| find_spec(&catalog, cid))
+            .map(|alt| format!("{} ({})", alt.display_name, alt.id))
+            .collect();
+
         Self {
-            display_name: "Qwen3 8B Instruct (Tested for Ask & Agent)",
-            quant_label: "Q4_K_M · Tool calling verified",
-            size_bytes: 5_261_334_937,
+            model_id: spec.id.clone(),
+            display_name: spec.display_name.clone(),
+            quant_label,
+            size_bytes: spec.total_bytes,
             available_disk_bytes,
-            download_url: "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/main/Qwen3-8B-Q4_K_M.gguf",
-            sha256_prefix: "sha256:9c4a7b1e...verified",
-            offline_blocked_reason: concat!(
-                "Offline mode is active — downloads are blocked. ",
-                "Import a local GGUF or MLX folder from disk instead."
-            ),
+            download_url,
+            sha256_prefix,
+            alternative_models,
+            offline_blocked_reason,
         }
     }
 }
@@ -156,18 +254,9 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         requires_tor: false,
         supports_tools: true,
         privacy_tags: &["On this device"],
-        models: &[
-            m("qwen3-8b-local", "Qwen3 8B (Local)", 32, 0, 0, true),
-            m("gemma-3-12b-local", "Gemma 3 12B (Local)", 32, 0, 0, true),
-            m(
-                "nemotron-decision-8b",
-                "Nemotron-3.5 Decision 8B (Local)",
-                32,
-                0,
-                0,
-                true,
-            ),
-        ],
+        // Built-in local models are projected live on `WorkspaceAgentSnapshot.local_models`
+        // directly from `cloak_core::models` + disk scans + `imported_local_models`.
+        models: &[],
     },
     RouteCatalogDef {
         route_id: "external_local",

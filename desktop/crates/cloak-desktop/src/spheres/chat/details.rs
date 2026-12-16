@@ -107,11 +107,22 @@ fn render_summary_tab(
     cx: &App,
 ) -> Div {
     let lock_text = match &thread.locked_route {
-        Some(l) => format!("Locked to {} ({})", l.model_name, l.privacy_label),
-        None => format!(
-            "Unlocked · {} ({})",
-            thread.selected_model, thread.selected_route_id
-        ),
+        Some(l) => {
+            let label = if l.model_name.trim().is_empty() {
+                "No local model selected"
+            } else {
+                l.model_name.as_str()
+            };
+            format!("Locked to {label} ({})", l.privacy_label)
+        }
+        None => {
+            let label = if thread.selected_model.trim().is_empty() {
+                "No local model selected"
+            } else {
+                thread.selected_model.as_str()
+            };
+            format!("Unlocked · {label} ({})", thread.selected_route_id)
+        }
     };
     let binding_note = thread
         .staged_patch
