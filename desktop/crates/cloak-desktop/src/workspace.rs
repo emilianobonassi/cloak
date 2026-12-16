@@ -360,6 +360,7 @@ impl WorkspaceWindow {
             }
         }
         let weak_close = cx.weak_entity();
+        let close_win_key = window_id.clone();
         let close_sub = cx.on_window_closed(move |cx, closed_id| {
             if closed_id == my_win_id {
                 if cx.has_global::<StartupNativeHotkeysGlobal>() {
@@ -367,6 +368,7 @@ impl WorkspaceWindow {
                         g.targets.remove(&closed_id);
                     });
                 }
+                crate::spheres::settings::evict_kv_toggle_state(&close_win_key, cx);
                 let weak = weak_close.clone();
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, _| {
@@ -534,15 +536,22 @@ impl WorkspaceWindow {
     }
 
     fn sync_chat_unread_state(&mut self, event_thread_id: Option<&str>, cx: &App) {
-        let reply_seq = self.service.workspace_completed_assistant_replies();
-        if self.active_sphere == CloakSphere::Chat && !self.help_open {
+        let (reply_seq, last_reply_tid) = self.service.workspace_completed_assistant_reply_state();
+        let chat_visible = self.active_sphere == CloakSphere::Chat
+            && !self.help_open
+            && !self.session.read(cx).locked;
+        if chat_visible {
             self.last_seen_reply_seq = reply_seq;
             self.has_unread_answer = false;
             return;
         }
         if reply_seq > self.last_seen_reply_seq {
             self.last_seen_reply_seq = reply_seq;
-            if !crate::spheres::chat::popout::is_popout_chat_focused(event_thread_id, cx) {
+            let target_tid = event_thread_id.or(last_reply_tid.as_deref());
+            let focused_in_popout = target_tid.is_some_and(|tid| {
+                crate::spheres::chat::popout::is_popout_chat_focused(Some(tid), cx)
+            });
+            if !focused_in_popout {
                 self.has_unread_answer = true;
             }
         }
@@ -1102,7 +1111,10 @@ impl WorkspaceWindow {
                         if sphere == CloakSphere::Chat {
                             let is_double =
                                 ev.click_count() >= 2 && ev.click_count().is_multiple_of(2);
-                            if is_double && this.active_sphere == CloakSphere::Chat {
+                            if is_double
+                                && this.active_sphere == CloakSphere::Chat
+                                && !this.help_open
+                            {
                                 if this.entered_chat_on_first_click {
                                     this.entered_chat_on_first_click = false;
                                 } else {
@@ -1112,7 +1124,7 @@ impl WorkspaceWindow {
                                 cx.notify();
                             } else {
                                 this.entered_chat_on_first_click =
-                                    this.active_sphere != CloakSphere::Chat;
+                                    this.active_sphere != CloakSphere::Chat || this.help_open;
                                 this.return_link = None;
                                 this.select_sphere(CloakSphere::Chat, window, cx);
                             }

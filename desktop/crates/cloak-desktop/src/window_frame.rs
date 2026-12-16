@@ -287,6 +287,18 @@ pub fn persist_window_frame_if_changed(
     }
 }
 
+/// Attaches debounced resize/move persistence plus quit/close flushes without registering
+/// `window.on_window_should_close` (so callers like Pop-Out Chat can keep their own close hook).
+/// Store the returned subscriptions on the view so they are dropped when the window closes.
+pub fn attach_window_frame_debounced_quit<V: 'static>(
+    data_dir: std::path::PathBuf,
+    spec: WindowFrameSpec,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Vec<Subscription> {
+    attach_frame_observers(data_dir, spec, false, window, cx)
+}
+
 /// Attaches debounced resize/move persistence plus close/quit flushes for a managed window.
 pub fn attach_window_frame_persistence<V: 'static>(
     entity: &Entity<V>,
@@ -295,6 +307,21 @@ pub fn attach_window_frame_persistence<V: 'static>(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let subs = entity.update(cx, |_, cx| {
+        attach_frame_observers(data_dir, spec, true, window, cx)
+    });
+    for sub in subs {
+        sub.detach();
+    }
+}
+
+fn attach_frame_observers<V: 'static>(
+    data_dir: std::path::PathBuf,
+    spec: WindowFrameSpec,
+    register_should_close: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Vec<Subscription> {
     let latest_frame = Arc::new(Mutex::new(PersistedWindowFrame::capture_windowed(
         window, cx,
     )));
@@ -305,43 +332,42 @@ pub fn attach_window_frame_persistence<V: 'static>(
     let latest_obs = Arc::clone(&latest_frame);
     let saved_obs = Arc::clone(&last_saved);
     let seq_obs = Arc::clone(&save_seq);
-    entity.update(cx, |_, cx| {
-        cx.observe_window_bounds(window, move |_, window, cx| {
-            if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx) {
-                if let Ok(mut g) = latest_obs.lock() {
-                    *g = Some(frame.clone());
-                }
-                let my_seq = seq_obs.fetch_add(1, Ordering::SeqCst) + 1;
-                let dir_t = dir_obs.clone();
-                let saved_t = Arc::clone(&saved_obs);
-                let seq_t = Arc::clone(&seq_obs);
-                cx.background_executor()
-                    .spawn(async move {
-                        smol::Timer::after(Duration::from_millis(300)).await;
-                        if seq_t.load(Ordering::SeqCst) != my_seq {
-                            return;
-                        }
-                        persist_window_frame_if_changed(&dir_t, spec, &frame, &saved_t);
-                    })
-                    .detach();
+    let bounds_sub = cx.observe_window_bounds(window, move |_, window, cx| {
+        if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx) {
+            if let Ok(mut g) = latest_obs.lock() {
+                *g = Some(frame.clone());
             }
-        })
-        .detach();
+            let my_seq = seq_obs.fetch_add(1, Ordering::SeqCst) + 1;
+            let dir_t = dir_obs.clone();
+            let saved_t = Arc::clone(&saved_obs);
+            let seq_t = Arc::clone(&seq_obs);
+            cx.background_executor()
+                .spawn(async move {
+                    smol::Timer::after(Duration::from_millis(300)).await;
+                    if seq_t.load(Ordering::SeqCst) != my_seq {
+                        return;
+                    }
+                    persist_window_frame_if_changed(&dir_t, spec, &frame, &saved_t);
+                })
+                .detach();
+        }
     });
 
-    let dir_close = data_dir.clone();
-    let saved_close = Arc::clone(&last_saved);
-    let latest_close = Arc::clone(&latest_frame);
-    let seq_close = Arc::clone(&save_seq);
-    window.on_window_should_close(cx, move |window, cx| {
-        seq_close.fetch_add(1, Ordering::SeqCst);
-        let frame = PersistedWindowFrame::capture_windowed(window, cx)
-            .or_else(|| latest_close.lock().ok().and_then(|g| g.clone()));
-        if let Some(frame) = frame {
-            persist_window_frame_if_changed(&dir_close, spec, &frame, &saved_close);
-        }
-        true
-    });
+    if register_should_close {
+        let dir_close = data_dir.clone();
+        let saved_close = Arc::clone(&last_saved);
+        let latest_close = Arc::clone(&latest_frame);
+        let seq_close = Arc::clone(&save_seq);
+        window.on_window_should_close(cx, move |window, cx| {
+            seq_close.fetch_add(1, Ordering::SeqCst);
+            let frame = PersistedWindowFrame::capture_windowed(window, cx)
+                .or_else(|| latest_close.lock().ok().and_then(|g| g.clone()));
+            if let Some(frame) = frame {
+                persist_window_frame_if_changed(&dir_close, spec, &frame, &saved_close);
+            }
+            true
+        });
+    }
 
     let latest_settled = Arc::clone(&latest_frame);
     window.on_next_frame(move |window, cx| {
@@ -356,23 +382,23 @@ pub fn attach_window_frame_persistence<V: 'static>(
     let latest_quit = Arc::clone(&latest_frame);
     let saved_quit = Arc::clone(&last_saved);
     let seq_quit = Arc::clone(&save_seq);
-    cx.on_app_quit(move |_| {
+    let quit_sub = cx.on_app_quit(move |_, _| {
         seq_quit.fetch_add(1, Ordering::SeqCst);
         if let Some(frame) = latest_quit.lock().ok().and_then(|g| g.clone()) {
             persist_window_frame_if_changed(&dir_quit, spec, &frame, &saved_quit);
         }
         async {}
-    })
-    .detach();
+    });
 
     let win_id = window.window_handle().window_id();
-    cx.on_window_closed(move |_, closed_id| {
+    let close_sub = cx.on_window_closed(move |_, closed_id| {
         if closed_id == win_id {
             save_seq.fetch_add(1, Ordering::SeqCst);
             if let Some(frame) = latest_frame.lock().ok().and_then(|g| g.clone()) {
                 persist_window_frame_if_changed(&data_dir, spec, &frame, &last_saved);
             }
         }
-    })
-    .detach();
+    });
+
+    vec![bounds_sub, quit_sub, close_sub]
 }

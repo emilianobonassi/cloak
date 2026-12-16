@@ -301,6 +301,10 @@ pub(crate) fn pack_action_view_for_host(
     };
     let summary_note = match st {
         RuntimePackStatus::Error(err) => middle_truncate(err, 88),
+        RuntimePackStatus::InstalledNeedsReinstall { .. } if unsupported_linux_vm => {
+            "Apple Silicon macOS only (arm64 guest). Existing files cannot run here; use Remove to free space."
+                .into()
+        }
         RuntimePackStatus::InstalledNeedsReinstall { reason, .. } => middle_truncate(reason, 88),
         _ if unsupported_linux_vm => {
             "Apple Silicon macOS only (arm64 guest). File review, apply, and undo stay available everywhere."
@@ -1880,14 +1884,14 @@ impl WorkspaceWindow {
         let data_dir = self.service.data_dir();
         let manifest_pair = load_runtime_manifest_readonly(&data_dir);
         let mut removed_any = false;
+        let mut refused_symlink = false;
         let mut remove_err: Option<String> = None;
         if is_directory_pack(pack.id) {
             let root = data_dir.join("runtime-packs");
             let dir = root.join(pack.id);
-            if reject_symlink_path(&root).is_ok()
-                && reject_symlink_path(&dir).is_ok()
-                && dir.is_dir()
-            {
+            if reject_symlink_path(&root).is_err() || reject_symlink_path(&dir).is_err() {
+                refused_symlink = true;
+            } else if dir.is_dir() {
                 match fs::remove_dir_all(&dir) {
                     Ok(()) => removed_any = true,
                     Err(e) => remove_err = Some(e.to_string()),
@@ -1896,14 +1900,20 @@ impl WorkspaceWindow {
         } else {
             let runtimes_root = data_dir.join("runtimes");
             let parts = resolve_pack_part_specs(pack.id, manifest_pair.as_ref().map(|(_, m)| m));
-            if reject_symlink_path(&runtimes_root).is_ok() {
+            if reject_symlink_path(&runtimes_root).is_err() {
+                refused_symlink = true;
+            } else {
                 for (_, rel, _) in parts {
                     if !is_safe_rel_path(&rel) {
                         continue;
                     }
                     let path = runtimes_root.join(&rel);
                     let parent_safe = path.parent().is_none_or(|p| reject_symlink_path(p).is_ok());
-                    if parent_safe && reject_symlink_path(&path).is_ok() && path.is_file() {
+                    if !parent_safe || reject_symlink_path(&path).is_err() {
+                        refused_symlink = true;
+                        continue;
+                    }
+                    if path.is_file() {
                         match fs::remove_file(&path) {
                             Ok(()) => removed_any = true,
                             Err(e) => remove_err = Some(e.to_string()),
@@ -1918,6 +1928,11 @@ impl WorkspaceWindow {
         }
         let notice = if let Some(err) = remove_err {
             format!("Could not remove '{}' from disk: {err}", pack.title)
+        } else if refused_symlink && !removed_any {
+            format!(
+                "Refused to remove '{}' because the path contains a symlink.",
+                pack.title
+            )
         } else if removed_any {
             format!("Removed '{}' from user data directory.", pack.title)
         } else {

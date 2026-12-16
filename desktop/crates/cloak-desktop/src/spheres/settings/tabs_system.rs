@@ -18,7 +18,7 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::trust_bundle::formal_verification_catalog;
-use cloak_desktop_service::domains::kv_cache::KvCacheMode;
+use cloak_desktop_service::domains::kv_cache::{KvCacheMode, KvCacheRuntimeSnapshot};
 use cloak_platform::chrome::{
     CommandWheelContext, DoorStatusKind, LocalModelTraySlot, RadialCommandWheelSnapshot,
     ShellCommand, TransientSurfaceKind, TrayPanelInput, TrayPanelModel, TripwireDecision,
@@ -88,6 +88,32 @@ impl SettingsKvToggleGlobal {
             .and_then(|g| g.pending_by_window.get(window_id).copied())
             .unwrap_or(false)
     }
+
+    pub(super) fn evict_window(window_id: &str, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|g, _| {
+                g.gen_by_window.remove(window_id);
+                g.pending_by_window.remove(window_id);
+            });
+        }
+    }
+}
+
+pub(super) fn evict_kv_toggle_state(window_id: &str, cx: &mut App) {
+    SettingsKvToggleGlobal::evict_window(window_id, cx);
+}
+
+fn sync_local_kv_snapshot(window_id: &str, snap: KvCacheRuntimeSnapshot, cx: &mut App) {
+    let ent = crate::spheres::local::local_ui_entity(window_id, cx);
+    ent.update(cx, |s, cx| {
+        s.kv_cache_gen = s.kv_cache_gen.saturating_add(1);
+        s.kv_cache_entries = snap.entry_count;
+        s.kv_cache_bytes = snap.used_bytes;
+        s.kv_cache_sealed = snap.active_mode == KvCacheMode::Sealed;
+        s.kv_cache_snapshot = Some(snap);
+        s.kv_cache_busy = false;
+        cx.notify();
+    });
 }
 
 const fn map_pack_group(group: RuntimePackGroup) -> SharedPackGroup {
@@ -228,6 +254,7 @@ impl WorkspaceWindow {
                     Ok(snap) => {
                         let req = snap.requested_sealed_persist;
                         let mode_lbl = snap.active_mode.label();
+                        sync_local_kv_snapshot(&win_id, snap, cx);
                         this.update_settings_prefs(cx, |p| p.persist_kv_cache = req);
                         this.update_settings_ui(cx, |ui| {
                             ui.d.status_banner = Some(format!(
@@ -237,7 +264,9 @@ impl WorkspaceWindow {
                         });
                     }
                     Err(err) => {
-                        let req = this.service.kv_cache_snapshot().requested_sealed_persist;
+                        let snap = this.service.kv_cache_snapshot();
+                        let req = snap.requested_sealed_persist;
+                        sync_local_kv_snapshot(&win_id, snap, cx);
                         this.update_settings_prefs(cx, |p| p.persist_kv_cache = req);
                         this.update_settings_ui(cx, |ui| {
                             ui.d.status_banner = Some(err);
@@ -563,7 +592,9 @@ impl WorkspaceWindow {
                         let (_, saved) = this
                             .update_settings_both_checked(cx, |ui, p| ((), ui.restore_defaults(p)));
                         if saved {
-                            if this.service.kv_cache_snapshot().requested_sealed_persist {
+                            if this.service.kv_cache_snapshot().requested_sealed_persist
+                                || SettingsKvToggleGlobal::is_pending(&this.window_id, cx)
+                            {
                                 this.set_kv_cache_persist_from_settings(false, cx);
                             }
                             Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);

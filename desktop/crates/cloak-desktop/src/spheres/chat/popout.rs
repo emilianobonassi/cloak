@@ -5,8 +5,8 @@
 
 use crate::state::CloakSphere;
 use crate::window_frame::{
-    POPOUT_WINDOW_FRAME, PersistedWindowFrame, default_window_bounds, load_clamped_window_bounds,
-    save_window_frame_atomic,
+    POPOUT_WINDOW_FRAME, PersistedWindowFrame, attach_window_frame_debounced_quit,
+    default_window_bounds, load_clamped_window_bounds, save_window_frame_atomic,
 };
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
@@ -655,6 +655,15 @@ impl PopOutChatWindow {
         let input_fh = input.focus_handle(cx);
         window.focus(&input_fh, cx);
 
+        let mut subs = vec![input_sub, close_sub, bounds_sub];
+        if let Some(dir) = frame_data_dir.clone() {
+            subs.extend(attach_window_frame_debounced_quit(
+                dir,
+                POPOUT_WINDOW_FRAME,
+                window,
+                cx,
+            ));
+        }
         Self {
             service,
             thread_id,
@@ -671,7 +680,7 @@ impl PopOutChatWindow {
             status_notice: None,
             subscriber,
             _stream_task: Some(stream_task),
-            _subs: vec![input_sub, close_sub, bounds_sub],
+            _subs: subs,
         }
     }
 
@@ -836,6 +845,8 @@ impl PopOutChatWindow {
                             inp.set_value(live_draft.clone(), main_win, cx);
                         });
                     }
+                    ws.dismiss_command_wheel(main_win, cx);
+                    ws.dismiss_quick_bar(main_win, cx);
                     ws.select_sphere(CloakSphere::Chat, main_win, cx);
                     cx.notify();
                 });

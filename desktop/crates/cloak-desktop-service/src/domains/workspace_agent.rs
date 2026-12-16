@@ -40,9 +40,10 @@ use self::project_commit::{
 use self::protocol::WorkerLaunchContract;
 use self::runtime::{
     ActiveRunCancel, AgentTurnTask, AskPrepareInput, AskTurnTask, LocalModelChoice,
-    ResolvedLocalModel, collect_live_local_models, imported_model_labels, inspect_imported_model,
-    local_model_matches, prepare_agent_dispatch, prepare_ask_dispatch, probe_available_disk_bytes,
-    resolve_default_local_model_choice, spawn_agent_turn, spawn_ask_turn,
+    OffRuntimeServiceHandle, ResolvedLocalModel, collect_live_local_models, imported_model_labels,
+    inspect_imported_model, local_model_matches, prepare_agent_dispatch, prepare_ask_dispatch,
+    probe_available_disk_bytes, resolve_default_local_model_choice, spawn_agent_turn,
+    spawn_ask_turn,
 };
 use crate::domains::types::{LifecycleEvent, ServiceError};
 use crate::service::{
@@ -1135,6 +1136,7 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) local_models_refresh_gen: u64,
     pub(crate) search_revision: u64,
     pub(crate) completed_assistant_replies: u64,
+    pub(crate) last_completed_reply_thread_id: Option<String>,
 }
 
 fn env_local_server_url_ready() -> bool {
@@ -1403,6 +1405,7 @@ impl WorkspaceAgentState {
             local_models_refresh_gen: 1,
             search_revision: 1,
             completed_assistant_replies: 0,
+            last_completed_reply_thread_id: None,
         };
         state.sync_worker_contract_for_active();
         state
@@ -2758,6 +2761,16 @@ impl DesktopService {
             .completed_assistant_replies
     }
 
+    /// Monotonic reply count paired with the thread ID of the most recently completed reply
+    /// so UI unread tracking never suppresses thread B because thread A's pop-out is focused.
+    pub fn workspace_completed_assistant_reply_state(&self) -> (u64, Option<String>) {
+        let g = self.lock_inner();
+        (
+            g.workspace_agent.completed_assistant_replies,
+            g.workspace_agent.last_completed_reply_thread_id.clone(),
+        )
+    }
+
     pub fn workspace_new_thread(
         &self,
         mode: ChatMode,
@@ -3904,10 +3917,20 @@ impl DesktopService {
         });
         if guest_awaiting {
             t.cancel_pending_guest_check(true);
+            t.check_plan_preview = None;
             changed = true;
         }
         if matches!(t.run_state, AgentRunState::AwaitingApproval { .. }) {
-            t.run_state = AgentRunState::Ready;
+            let has_pending_patch = t.staged_patch.as_ref().is_some_and(|p| {
+                p.edits
+                    .iter()
+                    .any(|e| e.status == StagedFileStatus::Pending)
+            });
+            t.run_state = if has_pending_patch {
+                AgentRunState::ReviewReady
+            } else {
+                AgentRunState::Ready
+            };
             t.last_submission_rejected = None;
             changed = true;
         }
@@ -4395,7 +4418,7 @@ impl DesktopService {
             spawn_ask_turn(
                 self.runtime_bridge(),
                 AskTurnTask {
-                    service: self.clone(),
+                    service: OffRuntimeServiceHandle::new(self.clone()),
                     inner: Arc::downgrade(&self.inner),
                     data_dir,
                     thread_id: thread_id.to_owned(),
@@ -4490,7 +4513,7 @@ impl DesktopService {
                 spawn_agent_turn(
                     self.runtime_bridge(),
                     AgentTurnTask {
-                        service: self.clone(),
+                        service: OffRuntimeServiceHandle::new(self.clone()),
                         inner: Arc::downgrade(&self.inner),
                         thread_id: thread_id.to_owned(),
                         run_gen,

@@ -524,13 +524,22 @@ fn chat_route_brand_mark(route_id: &str, size_px: f32, cx: &App) -> AnyElement {
 fn render_picker_brand_strip(
     thread: &ConversationThread,
     selected_group: &str,
+    view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
+    let profile = view_ctx.sess.security_profile;
+    let offline = view_ctx.sess.offline_session_enforced;
     let active_route = thread
         .locked_route
         .as_ref()
         .map(|l| l.route_id.as_str())
         .unwrap_or(thread.selected_route_id.as_str());
+    let first_local = view_ctx
+        .ws
+        .local_models
+        .iter()
+        .find(|m| m.running || (m.installed && m.runnable_on_host))
+        .or_else(|| view_ctx.ws.local_models.first());
     h_flex()
         .id("chat-picker-brand-strip")
         .w_full()
@@ -550,27 +559,58 @@ fn render_picker_brand_strip(
                 .filter(|r| r.provider_group == selected_group)
                 .map(|r| {
                     let is_active = r.route_id == active_route;
-                    h_flex()
-                        .id(format!("chat-picker-brand-{}", r.route_id))
-                        .px_2()
-                        .py_0p5()
-                        .gap_1p5()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(cx.theme().background)
-                        .border_1()
-                        .border_color(if is_active {
-                            cx.theme().primary
-                        } else {
-                            cx.theme().border
+                    let allowed = r.is_allowed(profile, offline);
+                    let target_model: Option<(String, String)> = if r.route_id == "local" {
+                        first_local.map(|m| (m.model_id.clone(), m.display_name.clone()))
+                    } else {
+                        r.models
+                            .first()
+                            .map(|m| (m.id.to_owned(), m.display_name.to_owned()))
+                    };
+                    let can_select = allowed && target_model.is_some();
+                    let svc = view_ctx.service.clone();
+                    let par = view_ctx.parent.clone();
+                    let ui_c = view_ctx.ui.clone();
+                    let rid = r.route_id.to_owned();
+                    let is_cloud = r.is_cloud;
+                    let mut chip = Button::new(format!("chat-picker-brand-{}", r.route_id))
+                        .xsmall()
+                        .disabled(!can_select)
+                        .accessibility_label(r.display_name)
+                        .on_click(move |_, _, cx| {
+                            if let Some((mid, mname)) = target_model.as_ref() {
+                                let _ = svc.workspace_request_route_change_with_id(
+                                    &rid,
+                                    Some(mid),
+                                    mname,
+                                    is_cloud,
+                                );
+                                ui_c.update(cx, |u, cx| {
+                                    u.picker_open = false;
+                                    cx.notify();
+                                });
+                                par.update(cx, |_, cx| cx.notify());
+                            }
                         })
-                        .child(chat_route_brand_mark(r.route_id, 14.0, cx))
                         .child(
-                            div()
-                                .text_xs()
-                                .when(is_active, |d| d.font_semibold())
-                                .child(r.display_name),
-                        )
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(!allowed, |d| d.opacity(0.45))
+                                .child(chat_route_brand_mark(r.route_id, 14.0, cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .when(is_active, |d| d.font_semibold())
+                                        .child(r.display_name),
+                                ),
+                        );
+                    chip = if is_active {
+                        chip.primary()
+                    } else {
+                        chip.ghost()
+                    };
+                    chip
                 }),
         )
 }
@@ -1078,7 +1118,7 @@ fn render_center_column(
                         .w_full()
                         .min_w_0()
                         .gap_1p5()
-                        .child(render_picker_brand_strip(t, &selected_group, cx))
+                        .child(render_picker_brand_strip(t, &selected_group, view_ctx, cx))
                         .child(render_two_part_route_picker(t, view_ctx, cx)),
                 )
             } else {
