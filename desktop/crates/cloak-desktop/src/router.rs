@@ -13,9 +13,8 @@ use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute,
     RegentsSubRoute, SettingsSubRoute, ShellCommand, ShellSecurityProfile, WorkSubRoute,
 };
-use cloak_ui_kit::mark_deep_link_consumed;
 use gpui_kit::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub fn to_core_profile(profile: ShellSecurityProfile) -> SecurityProfile {
     match profile {
@@ -33,9 +32,158 @@ pub fn from_core_profile(profile: SecurityProfile) -> ShellSecurityProfile {
     }
 }
 
+const MAX_NAV_HISTORY: usize = 50;
+
+fn destination_sphere(dest: &CloakDestination) -> Option<CloakSphere> {
+    match dest {
+        CloakDestination::Chat { .. } => Some(CloakSphere::Chat),
+        CloakDestination::Local { .. } => Some(CloakSphere::Local),
+        CloakDestination::Cloud { .. } => Some(CloakSphere::Cloud),
+        CloakDestination::Apps { .. } => Some(CloakSphere::Apps),
+        CloakDestination::PrivateFunds { .. } => Some(CloakSphere::PrivateFunds),
+        CloakDestination::Work { .. } => Some(CloakSphere::Work),
+        CloakDestination::Regents { .. } => Some(CloakSphere::Regents),
+        CloakDestination::Settings { .. } | CloakDestination::OAuthCallbackRedacted { .. } => {
+            Some(CloakSphere::Settings)
+        }
+        CloakDestination::Help { .. } => None,
+    }
+}
+
+fn default_destination_for_sphere(sphere: CloakSphere) -> CloakDestination {
+    match sphere {
+        CloakSphere::Chat => CloakDestination::Chat { item_id: None },
+        CloakSphere::Local => CloakDestination::Local {
+            sub: LocalSubRoute::AiProfile,
+        },
+        CloakSphere::Cloud => CloakDestination::Cloud {
+            sub: CloudSubRoute::Overview,
+        },
+        CloakSphere::Apps => CloakDestination::Apps {
+            sub: AppsSubRoute::AppsAndRules,
+        },
+        CloakSphere::PrivateFunds => CloakDestination::PrivateFunds {
+            sub: PrivateFundsSubRoute::Overview,
+        },
+        CloakSphere::Work => CloakDestination::work(WorkSubRoute::Overview),
+        CloakSphere::Regents => CloakDestination::regents(RegentsSubRoute::Gallery),
+        CloakSphere::Settings => CloakDestination::Settings {
+            sub: SettingsSubRoute::General,
+        },
+    }
+}
+
+fn is_live_destination(dest: &CloakDestination, live_thread_ids: &BTreeSet<String>) -> bool {
+    match dest {
+        CloakDestination::Chat { item_id: Some(tid) } => live_thread_ids.contains(tid),
+        _ => true,
+    }
+}
+
+fn dedup_adjacent(stack: &mut Vec<CloakDestination>) {
+    stack.dedup();
+}
+
+/// Per-window back/forward/recent navigation history with deleted-chat hygiene.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct NavHistory {
+    pub current: Option<CloakDestination>,
+    pub back: Vec<CloakDestination>,
+    pub forward: Vec<CloakDestination>,
+    pub recent_by_sphere: HashMap<CloakSphere, CloakDestination>,
+}
+
+impl NavHistory {
+    pub fn record_visit(&mut self, dest: CloakDestination) {
+        if let Some(sphere) = destination_sphere(&dest) {
+            self.recent_by_sphere.insert(sphere, dest.clone());
+        }
+        if self.current.as_ref() == Some(&dest) {
+            return;
+        }
+        if let Some(prev) = self.current.replace(dest) {
+            self.back.push(prev);
+            if self.back.len() > MAX_NAV_HISTORY {
+                self.back.remove(0);
+            }
+        }
+        self.forward.clear();
+    }
+
+    pub fn step(&mut self, forward: bool) -> Option<CloakDestination> {
+        let next = if forward {
+            self.forward.pop()
+        } else {
+            self.back.pop()
+        }?;
+        if let Some(prev) = self.current.replace(next.clone()) {
+            if forward {
+                self.back.push(prev);
+                if self.back.len() > MAX_NAV_HISTORY {
+                    self.back.remove(0);
+                }
+            } else {
+                self.forward.push(prev);
+                if self.forward.len() > MAX_NAV_HISTORY {
+                    self.forward.remove(0);
+                }
+            }
+        }
+        if let Some(sphere) = destination_sphere(&next) {
+            self.recent_by_sphere.insert(sphere, next.clone());
+        }
+        Some(next)
+    }
+
+    /// Removes every visit referencing a deleted chat thread from back/forward/recent stacks
+    /// and clears a deleted current thread ID so Back/Forward can never revisit a ghost thread.
+    pub fn prune_deleted_chat_visits(&mut self, live_thread_ids: &BTreeSet<String>) -> usize {
+        let mut pruned = self
+            .back
+            .iter()
+            .filter(|d| !is_live_destination(d, live_thread_ids))
+            .count();
+        self.back
+            .retain(|d| is_live_destination(d, live_thread_ids));
+        dedup_adjacent(&mut self.back);
+
+        pruned += self
+            .forward
+            .iter()
+            .filter(|d| !is_live_destination(d, live_thread_ids))
+            .count();
+        self.forward
+            .retain(|d| is_live_destination(d, live_thread_ids));
+        dedup_adjacent(&mut self.forward);
+
+        let recent_before = self.recent_by_sphere.len();
+        self.recent_by_sphere.retain(|sphere, dest| {
+            *sphere != CloakSphere::Chat || is_live_destination(dest, live_thread_ids)
+        });
+        pruned += recent_before - self.recent_by_sphere.len();
+
+        if let Some(cur) = self.current.as_ref()
+            && !is_live_destination(cur, live_thread_ids)
+        {
+            self.current = Some(CloakDestination::Chat { item_id: None });
+            pruned += 1;
+        }
+        if let Some(cur) = self.current.as_ref() {
+            while self.back.last() == Some(cur) {
+                self.back.pop();
+            }
+            while self.forward.last() == Some(cur) {
+                self.forward.pop();
+            }
+        }
+        pruned
+    }
+}
+
 struct RouterWindowState {
     last_destination: Option<(u64, CloakDestination)>,
     consumed_nav_seq: u64,
+    history: NavHistory,
     bound_window_id: Option<WindowId>,
     _close_sub: Option<Subscription>,
 }
@@ -88,12 +236,7 @@ pub(crate) fn consume_destination_for_window(
 }
 
 impl RouterGlobal {
-    fn record_destination(
-        window_id: &str,
-        dest: CloakDestination,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> u64 {
+    fn ensure_window_bound(window_id: &str, window: &mut Window, cx: &mut App) {
         if !cx.has_global::<Self>() {
             cx.set_global(Self::default());
         }
@@ -103,39 +246,64 @@ impl RouterGlobal {
             .windows
             .get(window_id)
             .is_none_or(|st| st.bound_window_id != Some(live_win_id));
-        let close_sub = needs_bind.then(|| {
-            let win_key = window_id.to_owned();
-            cx.on_window_closed(move |cx, closed_id| {
-                if closed_id == live_win_id && cx.has_global::<Self>() {
-                    let should_remove = cx
-                        .global::<Self>()
-                        .windows
-                        .get(&win_key)
-                        .is_some_and(|st| st.bound_window_id == Some(closed_id));
-                    if should_remove {
-                        cx.update_global::<Self, _>(|g, _| {
-                            let removed_seq = g
+        if !needs_bind {
+            return;
+        }
+        let win_key = window_id.to_owned();
+        let close_sub = cx.on_window_closed(move |cx, closed_id| {
+            if closed_id == live_win_id && cx.has_global::<Self>() {
+                let should_remove = cx
+                    .global::<Self>()
+                    .windows
+                    .get(&win_key)
+                    .is_some_and(|st| st.bound_window_id == Some(closed_id));
+                if should_remove {
+                    cx.update_global::<Self, _>(|g, _| {
+                        let removed_seq = g
+                            .windows
+                            .remove(&win_key)
+                            .and_then(|w| w.last_destination.map(|(s, _)| s));
+                        if g.windows.is_empty() {
+                            g.latest = None;
+                        } else if g
+                            .latest
+                            .as_ref()
+                            .is_some_and(|(s, _)| Some(*s) == removed_seq)
+                        {
+                            g.latest = g
                                 .windows
-                                .remove(&win_key)
-                                .and_then(|w| w.last_destination.map(|(s, _)| s));
-                            if g.windows.is_empty() {
-                                g.latest = None;
-                            } else if g
-                                .latest
-                                .as_ref()
-                                .is_some_and(|(s, _)| Some(*s) == removed_seq)
-                            {
-                                g.latest = g
-                                    .windows
-                                    .values()
-                                    .filter_map(|w| w.last_destination.clone())
-                                    .max_by_key(|(s, _)| *s);
-                            }
-                        });
-                    }
+                                .values()
+                                .filter_map(|w| w.last_destination.clone())
+                                .max_by_key(|(s, _)| *s);
+                        }
+                    });
                 }
-            })
+            }
         });
+        cx.update_global::<Self, _>(|g, _| {
+            let entry =
+                g.windows
+                    .entry(window_id.to_owned())
+                    .or_insert_with(|| RouterWindowState {
+                        last_destination: None,
+                        consumed_nav_seq: 0,
+                        history: NavHistory::default(),
+                        bound_window_id: None,
+                        _close_sub: None,
+                    });
+            entry.bound_window_id = Some(live_win_id);
+            entry._close_sub = Some(close_sub);
+        });
+    }
+
+    fn record_destination(
+        window_id: &str,
+        dest: CloakDestination,
+        push_history: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> u64 {
+        Self::ensure_window_bound(window_id, window, cx);
         cx.update_global::<Self, u64>(|g, _| {
             g.nav_seq = g.nav_seq.saturating_add(1);
             let seq = g.nav_seq;
@@ -146,15 +314,89 @@ impl RouterGlobal {
                     .or_insert_with(|| RouterWindowState {
                         last_destination: None,
                         consumed_nav_seq: 0,
+                        history: NavHistory::default(),
                         bound_window_id: None,
                         _close_sub: None,
                     });
-            entry.last_destination = Some((seq, dest));
-            if let Some(sub) = close_sub {
-                entry.bound_window_id = Some(live_win_id);
-                entry._close_sub = Some(sub);
+            entry.last_destination = Some((seq, dest.clone()));
+            if push_history {
+                entry.history.record_visit(dest);
             }
             seq
+        })
+    }
+
+    fn record_sphere_visit(
+        window_id: &str,
+        sphere: CloakSphere,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::ensure_window_bound(window_id, window, cx);
+        cx.update_global::<Self, _>(|g, _| {
+            let entry =
+                g.windows
+                    .entry(window_id.to_owned())
+                    .or_insert_with(|| RouterWindowState {
+                        last_destination: None,
+                        consumed_nav_seq: 0,
+                        history: NavHistory::default(),
+                        bound_window_id: None,
+                        _close_sub: None,
+                    });
+            let dest = entry
+                .history
+                .recent_by_sphere
+                .get(&sphere)
+                .cloned()
+                .unwrap_or_else(|| default_destination_for_sphere(sphere));
+            entry.history.record_visit(dest);
+        });
+    }
+
+    fn prune_deleted_chat_visits(
+        window_id: &str,
+        live_thread_ids: &BTreeSet<String>,
+        cx: &mut App,
+    ) -> usize {
+        if !cx.has_global::<Self>() {
+            return 0;
+        }
+        cx.update_global::<Self, usize>(|g, _| {
+            let Some(st) = g.windows.get_mut(window_id) else {
+                return 0;
+            };
+            let own_seq = st.last_destination.as_ref().map(|(s, _)| *s);
+            if let Some((_, dest)) = st.last_destination.as_mut()
+                && !is_live_destination(dest, live_thread_ids)
+            {
+                *dest = CloakDestination::Chat { item_id: None };
+            }
+            if let Some((latest_seq, dest)) = g.latest.as_mut()
+                && own_seq == Some(*latest_seq)
+                && !is_live_destination(dest, live_thread_ids)
+            {
+                *dest = CloakDestination::Chat { item_id: None };
+            }
+            st.history.prune_deleted_chat_visits(live_thread_ids)
+        })
+    }
+
+    fn history_snapshot(window_id: &str, cx: &App) -> NavHistory {
+        cx.try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .map(|st| st.history.clone())
+            .unwrap_or_default()
+    }
+
+    fn step_history(window_id: &str, forward: bool, cx: &mut App) -> Option<CloakDestination> {
+        if !cx.has_global::<Self>() {
+            return None;
+        }
+        cx.update_global::<Self, Option<CloakDestination>>(|g, _| {
+            g.windows
+                .get_mut(window_id)
+                .and_then(|st| st.history.step(forward))
         })
     }
 }
@@ -168,12 +410,67 @@ impl WorkspaceWindow {
         latest_destination_for_window(&self.window_id, cx)
     }
 
+    pub fn nav_history_snapshot(&self, cx: &App) -> NavHistory {
+        RouterGlobal::history_snapshot(&self.window_id, cx)
+    }
+
+    fn live_chat_thread_ids(&self) -> BTreeSet<String> {
+        self.service
+            .workspace_agent_snapshot()
+            .thread_summaries
+            .into_iter()
+            .map(|t| t.id)
+            .collect()
+    }
+
+    /// Prunes deleted chat threads from this window's back/forward/recent navigation stacks.
+    pub fn prune_deleted_chat_visits(
+        &mut self,
+        live_thread_ids: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        RouterGlobal::prune_deleted_chat_visits(&self.window_id, live_thread_ids, cx)
+    }
+
+    /// Synchronizes navigation history against live conversation threads in `DesktopService`.
+    pub fn sync_live_chat_nav_history(&mut self, cx: &mut Context<Self>) -> usize {
+        let live = self.live_chat_thread_ids();
+        self.prune_deleted_chat_visits(&live, cx)
+    }
+
+    pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.sync_live_chat_nav_history(cx);
+        let Some(target) = RouterGlobal::step_history(&self.window_id, false, cx) else {
+            return false;
+        };
+        self.navigate_destination_inner(target, false, window, cx)
+    }
+
+    pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.sync_live_chat_nav_history(cx);
+        let Some(target) = RouterGlobal::step_history(&self.window_id, true, cx) else {
+            return false;
+        };
+        self.navigate_destination_inner(target, false, window, cx)
+    }
+
     pub fn select_sphere(
         &mut self,
         target: CloakSphere,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_sphere_inner(target, true, window, cx);
+    }
+
+    fn select_sphere_inner(
+        &mut self,
+        target: CloakSphere,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_sphere = self.active_sphere;
         if self.active_sphere == CloakSphere::PrivateFunds
             && target != CloakSphere::PrivateFunds
             && let Ok(ack) = self
@@ -192,6 +489,17 @@ impl WorkspaceWindow {
             self.clear_shared_external_browser_confirm(ExternalConfirmOrigin::Help, cx);
         }
         self.active_sphere = target;
+        self.sync_live_chat_nav_history(cx);
+        if record_history {
+            if RouterGlobal::history_snapshot(&self.window_id, cx)
+                .current
+                .is_none()
+                && prev_sphere != target
+            {
+                RouterGlobal::record_sphere_visit(&self.window_id, prev_sphere, window, cx);
+            }
+            RouterGlobal::record_sphere_visit(&self.window_id, target, window, cx);
+        }
         if target == CloakSphere::Chat {
             self.mark_chat_sphere_visited(cx);
         } else if target == CloakSphere::Local {
@@ -306,8 +614,27 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.navigate_destination_inner(dest, true, window, cx)
+    }
+
+    fn navigate_destination_inner(
+        &mut self,
+        mut dest: CloakDestination,
+        push_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.dismiss_command_wheel(window, cx);
         self.dismiss_quick_bar(window, cx);
+        let live_threads = self.live_chat_thread_ids();
+        self.prune_deleted_chat_visits(&live_threads, cx);
+        if let CloakDestination::Chat {
+            item_id: Some(ref tid),
+        } = dest
+            && !live_threads.contains(tid)
+        {
+            dest = CloakDestination::Chat { item_id: None };
+        }
         match &dest {
             CloakDestination::Chat { item_id } => {
                 if let Some(tid) = item_id.as_deref() {
@@ -316,30 +643,30 @@ impl WorkspaceWindow {
                 }
                 let sub = item_id.as_deref().unwrap_or("default");
                 self.record_deep_link_summary(CloakSphere::Chat, sub, cx);
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
-                self.select_sphere(CloakSphere::Chat, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
+                self.select_sphere_inner(CloakSphere::Chat, false, window, cx);
                 true
             }
             CloakDestination::Local { sub } => {
                 let slug = sub.canonical_slug();
                 self.record_deep_link_summary(CloakSphere::Local, slug, cx);
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
                 self.sync_local_from_router(cx);
-                self.select_sphere(CloakSphere::Local, window, cx);
+                self.select_sphere_inner(CloakSphere::Local, false, window, cx);
                 true
             }
             CloakDestination::Cloud { sub } => {
                 self.record_deep_link_summary(CloakSphere::Cloud, sub.canonical_slug(), cx);
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
                 self.sync_cloud_from_router(cx);
-                self.select_sphere(CloakSphere::Cloud, window, cx);
+                self.select_sphere_inner(CloakSphere::Cloud, false, window, cx);
                 true
             }
             CloakDestination::Apps { sub } => {
                 self.record_deep_link_summary(CloakSphere::Apps, sub.canonical_slug(), cx);
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
                 self.sync_apps_from_router(cx);
-                self.select_sphere(CloakSphere::Apps, window, cx);
+                self.select_sphere_inner(CloakSphere::Apps, false, window, cx);
                 true
             }
             CloakDestination::PrivateFunds { sub } => {
@@ -349,9 +676,9 @@ impl WorkspaceWindow {
                     cx.notify();
                 });
                 self.record_deep_link_summary(CloakSphere::PrivateFunds, slug, cx);
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
                 self.sync_private_funds_from_router(window, cx);
-                self.select_sphere(CloakSphere::PrivateFunds, window, cx);
+                self.select_sphere_inner(CloakSphere::PrivateFunds, false, window, cx);
                 true
             }
             CloakDestination::Work { sub, item_id } => {
@@ -368,9 +695,9 @@ impl WorkspaceWindow {
                         cx.notify();
                     });
                 }
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
                 self.sync_work_from_router(cx);
-                self.select_sphere(CloakSphere::Work, window, cx);
+                self.select_sphere_inner(CloakSphere::Work, false, window, cx);
                 true
             }
             CloakDestination::Regents { sub, item_id } => {
@@ -379,7 +706,7 @@ impl WorkspaceWindow {
                     Some(id) => format!("{slug}/{id}"),
                     None => slug.to_owned(),
                 };
-                self.record_consumed_deep_link_summary(CloakSphere::Regents, &summary_sub, cx);
+                self.record_deep_link_summary(CloakSphere::Regents, &summary_sub, cx);
                 if let Some(id) = item_id.as_deref() {
                     let notice = format!("Opened Regents ({slug}) item {id}.");
                     self.session.update(cx, |s, cx| {
@@ -387,17 +714,17 @@ impl WorkspaceWindow {
                         cx.notify();
                     });
                 }
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
                 self.sync_regents_from_router(cx);
-                self.select_sphere(CloakSphere::Regents, window, cx);
+                self.select_sphere_inner(CloakSphere::Regents, false, window, cx);
                 true
             }
             CloakDestination::Settings { sub } => {
                 let sub_copy = *sub;
                 self.record_deep_link_summary(CloakSphere::Settings, sub_copy.canonical_slug(), cx);
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
                 self.sync_settings_from_router(window, cx);
-                self.select_sphere(CloakSphere::Settings, window, cx);
+                self.select_sphere_inner(CloakSphere::Settings, false, window, cx);
                 true
             }
             CloakDestination::Help { page_key, anchor } => {
@@ -427,7 +754,13 @@ impl WorkspaceWindow {
                     h.last_deep_link = Some(format!("Deep link routed to Help ({label})"));
                     cx.notify();
                 });
-                RouterGlobal::record_destination(&self.window_id, normalized_dest, window, cx);
+                RouterGlobal::record_destination(
+                    &self.window_id,
+                    normalized_dest,
+                    push_history,
+                    window,
+                    cx,
+                );
                 self.open_help_guide_at(resolved_key.as_deref(), anchor_copy, window, cx);
                 true
             }
@@ -446,8 +779,8 @@ impl WorkspaceWindow {
                     ));
                     cx.notify();
                 });
-                RouterGlobal::record_destination(&self.window_id, dest, window, cx);
-                self.select_sphere(CloakSphere::Settings, window, cx);
+                RouterGlobal::record_destination(&self.window_id, dest, push_history, window, cx);
+                self.select_sphere_inner(CloakSphere::Settings, false, window, cx);
                 true
             }
         }
@@ -573,22 +906,6 @@ impl WorkspaceWindow {
         });
     }
 
-    fn record_consumed_deep_link_summary(
-        &mut self,
-        sphere: CloakSphere,
-        sub: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let summary = mark_deep_link_consumed(&format!(
-            "Deep link routed to {} ({sub})",
-            sphere.full_title()
-        ));
-        self.host_readonly.update(cx, |h, cx| {
-            h.last_deep_link = Some(summary);
-            cx.notify();
-        });
-    }
-
     /// Executes a platform-agnostic Tray / Menu action model command.
     pub fn execute_tray_action(
         &mut self,
@@ -708,6 +1025,12 @@ impl WorkspaceWindow {
         if primary && !mods.alt && !mods.shift && ev.keystroke.key == "," {
             self.select_sphere(CloakSphere::Settings, window, cx);
             return true;
+        }
+        if primary && !mods.alt && !mods.shift && ev.keystroke.key == "[" {
+            return self.navigate_back(window, cx);
+        }
+        if primary && !mods.alt && !mods.shift && ev.keystroke.key == "]" {
+            return self.navigate_forward(window, cx);
         }
         false
     }

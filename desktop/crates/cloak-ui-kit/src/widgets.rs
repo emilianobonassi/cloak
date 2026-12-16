@@ -4,7 +4,7 @@ use crate::{
     BreakUiMode, NoticeTone, labeled_stack, metric_tile, notice_banner, quiet_value,
     rounded_surface, row_divider, section_header, settings_group,
 };
-use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::{SelectableText, StyledExt as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -818,6 +818,93 @@ pub fn sidebar_rail(id: impl Into<ElementId>, width_px: f32, cx: &App) -> Statef
 
 pub fn mark_deep_link_consumed(dl: &str) -> String {
     format!("{dl} · opened")
+}
+
+/// Renders natively selectable, word-wrapping body text (`SelectableText`).
+pub fn selectable_text(id: impl Into<SharedString>, text: impl Into<String>, cx: &App) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .text_sm()
+        .line_height(rems(1.38))
+        .text_color(cx.theme().foreground)
+        .child(SelectableText::new(id.into(), text.into()))
+}
+
+/// Renders natively selectable monospace text for hashes, addresses, endpoints, and receipts.
+pub fn selectable_mono(id: impl Into<SharedString>, text: impl Into<String>, cx: &App) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_xs()
+        .line_height(rems(1.32))
+        .text_color(cx.theme().foreground)
+        .child(SelectableText::new(id.into(), text.into()))
+}
+
+/// Renders an adaptive settings row whose detail text is natively selectable.
+pub fn selectable_row(
+    id: impl Into<SharedString>,
+    title: impl Into<SharedString>,
+    detail: impl Into<String>,
+    mono: bool,
+    right: impl IntoElement,
+    cx: &App,
+) -> AnyElement {
+    let body = if mono {
+        selectable_mono(id, detail, cx)
+    } else {
+        selectable_text(id, detail, cx)
+    };
+    let left = v_flex()
+        .flex_1()
+        .min_w(px(140.))
+        .gap_0p5()
+        .child(
+            div()
+                .text_sm()
+                .font_medium()
+                .text_color(cx.theme().foreground)
+                .child(title.into()),
+        )
+        .child(body);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2p5()
+        .gap_2()
+        .items_start()
+        .justify_between()
+        .flex_wrap()
+        .child(left)
+        .child(row_wrap().flex_shrink_0().max_w_full().child(right))
+        .into_any_element()
+}
+
+/// Clamps modal/sheet vertical scroll height against the live viewport and rem size
+/// so controls stay reachable on short windows or zoomed fonts.
+pub fn clamped_sheet(id: impl Into<ElementId>, window: &Window) -> Stateful<Div> {
+    let vh = window.viewport_size().height;
+    let max_h = (vh * 0.66)
+        .min(vh - px(136.) - window.rem_size() * 2.5)
+        .max(px(80.));
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .max_h(max_h)
+        .overflow_y_scroll()
+}
+
+/// Picks a compact label when viewport width drops below `20rem` (adapts to font zoom).
+pub fn compact_label(window: &Window, full: &'static str, short: &'static str) -> &'static str {
+    if window.viewport_size().width < window.rem_size() * 20. {
+        short
+    } else {
+        full
+    }
 }
 
 pub struct WindowStateStore<T> {
