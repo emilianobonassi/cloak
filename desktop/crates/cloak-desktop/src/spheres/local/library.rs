@@ -630,7 +630,7 @@ fn grants_signature(grants: &[ProjectGrant]) -> Vec<(String, PathBuf, u64)> {
 }
 
 impl WorkspaceWindow {
-    fn active_project_grants(&self) -> Vec<ProjectGrant> {
+    pub(super) fn active_project_grants(&self) -> Vec<ProjectGrant> {
         self.service
             .workspace_agent_snapshot()
             .grants
@@ -849,7 +849,7 @@ impl WorkspaceWindow {
         );
     }
 
-    fn grant_still_active_for_root(&self, root: &Path) -> bool {
+    pub(super) fn grant_still_active_for_root(&self, root: &Path) -> bool {
         let Ok(target) = fs::canonicalize(root) else {
             return false;
         };

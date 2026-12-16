@@ -18,6 +18,17 @@ pub mod preferences;
 pub mod runtime_bridge;
 pub mod service;
 
+pub use domains::kv_cache::{
+    BUILTIN_RENEWAL_RECIPE_ID, CloudRecipeBriefPreview, DocumentRecipe, KvCacheMode,
+    KvCacheRuntimeSnapshot, KvCacheShredOutcome, LocalInferencePolicy, LocalSpeculativeStrategy,
+    PersistedImportedModel, RecipeClauseHit, RecipeComparisonEntry, RecipeComparisonReport,
+    RecipeDocumentMatch, RecipePhraseCoverage, RecipeReadinessCheckItem, RecipeRunResult,
+    SAMPLE_RECIPE_BRIEFS, SecretsBrokerRuntimeSnapshot, build_recipe_comparison,
+    delete_document_recipe, draft_recipe_locally_from_brief, export_recipe_report_atomic,
+    format_recipe_report_json, format_recipe_report_markdown, list_document_recipes_readonly,
+    load_persisted_imported_models_readonly, prepare_cloud_recipe_brief_preview,
+    run_document_recipe_on_folder, save_document_recipe,
+};
 pub use domains::workspace_agent::catalog::LocalPickerModel;
 pub use domains::workspace_agent::{
     AgentRunState, AppliedUndoRecord, ChatMode, ConversationThread, GuestCheckState, ProjectGrant,

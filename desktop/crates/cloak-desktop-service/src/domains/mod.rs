@@ -3,6 +3,7 @@
 pub mod benchmarks;
 pub mod chat;
 pub mod host_projection;
+pub mod kv_cache;
 pub mod legacy_chat_import;
 pub mod lifecycle;
 pub mod model_share;
