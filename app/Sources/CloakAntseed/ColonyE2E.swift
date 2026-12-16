@@ -33,23 +33,23 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
     }
 
     public func addressFromPrivateKey(_ privateKeyHex: String) throws -> String {
-        struct In: Encodable { let privateKeyHex: String }
         struct Out: Decodable { let address: String }
-        let out: Out = try CloakFFI.invoke("colony_crypto.address_from_key", params: In(privateKeyHex: privateKeyHex))
+        let out: Out = try CloakFFI.invoke("colony_crypto.address_from_key", params: ["privateKeyHex": privateKeyHex])
         return out.address
     }
 
     public func keccak256Hex(_ data: Data) throws -> String {
-        struct In: Encodable { let dataBase64: String }
         struct Out: Decodable { let hashHex: String }
-        let out: Out = try CloakFFI.invoke("colony_crypto.keccak256", params: In(dataBase64: data.base64EncodedString()))
+        let out: Out = try CloakFFI.invoke("colony_crypto.keccak256", params: ["dataBase64": data.base64EncodedString()])
         return out.hashHex
     }
 
     public func personalSignUTF8(privateKeyHex: String, message: String) throws -> String {
-        struct In: Encodable { let privateKeyHex, message: String }
         struct Out: Decodable { let signatureHex: String }
-        let out: Out = try CloakFFI.invoke("colony_crypto.personal_sign", params: In(privateKeyHex: privateKeyHex, message: message))
+        let out: Out = try CloakFFI.invoke(
+            "colony_crypto.personal_sign",
+            params: ["privateKeyHex": privateKeyHex, "message": message]
+        )
         return out.signatureHex
     }
 
@@ -58,17 +58,16 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
     ) throws -> (valid: Bool, bindingHex: String?) {
         struct In: Encodable {
             let workers: [String]
-            let channelHex: String
+            let channelHex, ciphertextBase64, sigHex, claimedBuyer: String
             let exp: UInt64
-            let ciphertextBase64, sigHex, claimedBuyer: String
         }
         struct Out: Decodable {
             let valid: Bool
             let bindingHex: String?
         }
         let out: Out = try CloakFFI.invoke("colony_crypto.verify_buyer_binding", params: In(
-            workers: workers, channelHex: channelHex, exp: exp,
-            ciphertextBase64: ciphertext.base64EncodedString(), sigHex: sigHex, claimedBuyer: claimedBuyer
+            workers: workers, channelHex: channelHex,
+            ciphertextBase64: ciphertext.base64EncodedString(), sigHex: sigHex, claimedBuyer: claimedBuyer, exp: exp
         ))
         return (out.valid, out.bindingHex)
     }
@@ -78,15 +77,14 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
         buyer: String, worker: String, deposit: UInt64, chainId: UInt64, channelsAddress: String
     ) throws -> (attributed: UInt64, cumulative: UInt64) {
         struct In: Encodable {
-            let channelHex, cumulativeAmount, metadataHex, signatureHex, buyer, worker: String
+            let channelHex, cumulativeAmount, metadataHex, signatureHex, buyer, worker, channelsAddress: String
             let deposit, chainId: UInt64
-            let channelsAddress: String
         }
         struct Out: Decodable { let attributed, cumulative: UInt64 }
         let out: Out = try CloakFFI.invoke("colony_crypto.verify_spending_auth", params: In(
             channelHex: channelHex, cumulativeAmount: cumulativeAmount, metadataHex: metadataHex,
-            signatureHex: signatureHex, buyer: buyer, worker: worker, deposit: deposit,
-            chainId: chainId, channelsAddress: channelsAddress
+            signatureHex: signatureHex, buyer: buyer, worker: worker, channelsAddress: channelsAddress,
+            deposit: deposit, chainId: chainId
         ))
         return (out.attributed, out.cumulative)
     }
@@ -95,24 +93,20 @@ public struct LiveColonyCryptoClient: ColonyCryptoClient {
         privateKeyHex: String, chainId: UInt64, pool: String, worker: String, payout: String, nonce: UInt64, deadline: UInt64
     ) throws -> ColonyPayoutLink {
         struct In: Encodable {
-            let privateKeyHex: String
-            let chainId: UInt64
-            let pool, worker, payout: String
-            let nonce, deadline: UInt64
+            let privateKeyHex, pool, worker, payout: String
+            let chainId, nonce, deadline: UInt64
         }
         struct Payload: Decodable {
-            let chainId: UInt64
-            let pool, worker, payout: String
-            let deadline: UInt64
-            let signature: String
+            let chainId, deadline: UInt64
+            let pool, worker, payout, signature: String
         }
         struct Out: Decodable {
             let code: String
             let payload: Payload
         }
         let out: Out = try CloakFFI.invoke("colony_crypto.sign_payout_auth", params: In(
-            privateKeyHex: privateKeyHex, chainId: chainId, pool: pool, worker: worker,
-            payout: payout, nonce: nonce, deadline: deadline
+            privateKeyHex: privateKeyHex, pool: pool, worker: worker, payout: payout,
+            chainId: chainId, nonce: nonce, deadline: deadline
         ))
         return ColonyPayoutLink(
             chainId: out.payload.chainId, pool: out.payload.pool, worker: out.payload.worker,
@@ -207,22 +201,26 @@ public struct ColonyWorkerKeys: Sendable {
 
         // Secure Enclave keys when signed + SE available; software P-256 otherwise.
         if signed && SecureEnclave.isAvailable {
-            let encKey = try loadOrCreateSEAgreement(service: service, account: "e2e-p256")
-            let attKey = try loadOrCreateSESigning(service: service, account: "attest-p256")
+            let encKey = try loadOrCreateSEKey(
+                service: service, account: "e2e-p256", label: "Cloak Colony E2EE Key",
+                parse: { try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: $0) },
+                create: { try SecureEnclave.P256.KeyAgreement.PrivateKey() },
+                encode: \.dataRepresentation
+            )
+            let attKey = try loadOrCreateSEKey(
+                service: service, account: "attest-p256", label: "Cloak Colony Attestation Key",
+                parse: { try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: $0) },
+                create: { try SecureEnclave.P256.Signing.PrivateKey() },
+                encode: \.dataRepresentation
+            )
             return ColonyWorkerKeys(
-                privateKeyHex: privHex,
-                address: addr,
-                encryption: encKey,
-                attestation: ColonyAttestationSigner(attKey),
-                appBound: true
+                privateKeyHex: privHex, address: addr, encryption: encKey,
+                attestation: ColonyAttestationSigner(attKey), appBound: true
             )
         }
         return ColonyWorkerKeys(
-            privateKeyHex: privHex,
-            address: addr,
-            encryption: P256.KeyAgreement.PrivateKey(),
-            attestation: ColonyAttestationSigner(P256.Signing.PrivateKey()),
-            appBound: false
+            privateKeyHex: privHex, address: addr, encryption: P256.KeyAgreement.PrivateKey(),
+            attestation: ColonyAttestationSigner(P256.Signing.PrivateKey()), appBound: false
         )
     }
 
@@ -242,7 +240,10 @@ public struct ColonyWorkerKeys: Sendable {
         return ColonyWorkerKeys(privateKeyHex: priv, address: addr, encryption: encryption, attestation: attestation, appBound: false)
     }
 
-    private static func loadOrCreateSEAgreement(service: String, account: String) throws -> SecureEnclave.P256.KeyAgreement.PrivateKey {
+    private static func loadOrCreateSEKey<K>(
+        service: String, account: String, label: String,
+        parse: (Data) throws -> K, create: () throws -> K, encode: (K) -> Data
+    ) throws -> K {
         let q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -250,34 +251,12 @@ public struct ColonyWorkerKeys: Sendable {
         ]
         let read = KeychainStore.readData(matching: q)
         if read.status == errSecSuccess, let blob = read.data {
-            guard let key = try? SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: blob) else {
-                throw KeyError.corruptKeyMaterial
-            }
+            guard let key = try? parse(blob) else { throw KeyError.corruptKeyMaterial }
             return key
         }
         guard read.status == errSecItemNotFound else { throw KeyError.keychainUnavailable(read.status) }
-        let fresh = try SecureEnclave.P256.KeyAgreement.PrivateKey()
-        let saved = KeychainStore.addUnique(base: q, label: "Cloak Colony E2EE Key", data: fresh.dataRepresentation)
-        guard saved == errSecSuccess else { throw KeyError.keychainUnavailable(saved) }
-        return fresh
-    }
-
-    private static func loadOrCreateSESigning(service: String, account: String) throws -> SecureEnclave.P256.Signing.PrivateKey {
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        let read = KeychainStore.readData(matching: q)
-        if read.status == errSecSuccess, let blob = read.data {
-            guard let key = try? SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: blob) else {
-                throw KeyError.corruptKeyMaterial
-            }
-            return key
-        }
-        guard read.status == errSecItemNotFound else { throw KeyError.keychainUnavailable(read.status) }
-        let fresh = try SecureEnclave.P256.Signing.PrivateKey()
-        let saved = KeychainStore.addUnique(base: q, label: "Cloak Colony Attestation Key", data: fresh.dataRepresentation)
+        let fresh = try create()
+        let saved = KeychainStore.addUnique(base: q, label: label, data: encode(fresh))
         guard saved == errSecSuccess else { throw KeyError.keychainUnavailable(saved) }
         return fresh
     }
@@ -544,11 +523,13 @@ public final class ColonyResponseSealer: @unchecked Sendable {
         return try JSONSerialization.data(withJSONObject: body)
     }
 
-    public func sealEvent(_ event: String, status: Int, usage: [String: Any]? = nil) throws -> Data {
+    private func sealSSEFrame(_ plaintext: Data, status: Int, end: Bool, usage: [String: Any]?) throws -> Data {
         let current = seq
         seq += 1
-        let ct = try ColonyE2E.sealGCM(key, seq: current, aad: ColonyE2E.responseAAD(status: status, current, end: false), Data(event.utf8))
+        let aad = ColonyE2E.responseAAD(status: status, current, end: end)
+        let ct = try ColonyE2E.sealGCM(key, seq: current, aad: aad, plaintext)
         var envelope: [String: Any] = ["v": 3, "seq": current, "ct": ct.base64EncodedString()]
+        if end { envelope["end"] = true }
         if current == 0 {
             envelope["salt"] = salt.base64EncodedString()
             envelope["worker"] = worker
@@ -559,17 +540,12 @@ public final class ColonyResponseSealer: @unchecked Sendable {
         return Data("data: ".utf8) + json + Data("\n\n".utf8)
     }
 
+    public func sealEvent(_ event: String, status: Int, usage: [String: Any]? = nil) throws -> Data {
+        try sealSSEFrame(Data(event.utf8), status: status, end: false, usage: usage)
+    }
+
     public func finish(status: Int) throws -> Data {
-        let current = seq
-        seq += 1
-        let ct = try ColonyE2E.sealGCM(key, seq: current, aad: ColonyE2E.responseAAD(status: status, current, end: true), Data())
-        var envelope: [String: Any] = ["v": 3, "seq": current, "end": true, "ct": ct.base64EncodedString()]
-        if current == 0 {
-            envelope["salt"] = salt.base64EncodedString()
-            envelope["worker"] = worker
-        }
-        let json = try JSONSerialization.data(withJSONObject: ["antseed_e2e": envelope])
-        return Data("data: ".utf8) + json + Data("\n\n".utf8)
+        try sealSSEFrame(Data(), status: status, end: true, usage: nil)
     }
 }
 
@@ -735,8 +711,8 @@ public enum ColonyUsageParser {
 }
 
 extension Data {
-    var colonyHex: String { map { String(format: "%02x", $0) }.joined() }
-    var colonyPrefixedHex: String { "0x" + colonyHex }
+    var colonyHex: String { cloakHexString }
+    var colonyPrefixedHex: String { "0x" + cloakHexString }
 
     init?(colonyHexString raw: String) {
         let clean = raw.hasPrefix("0x") || raw.hasPrefix("0X") ? String(raw.dropFirst(2)) : raw

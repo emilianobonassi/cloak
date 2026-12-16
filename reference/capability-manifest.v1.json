@@ -311,11 +311,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+        "liveFilesSha256": "sha256:ae0f82e3d786ddd616ee116904ea742b6d0f299bf15770416bf04b0d1030c6a2",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+            "expectedFilesSha256": "sha256:ae0f82e3d786ddd616ee116904ea742b6d0f299bf15770416bf04b0d1030c6a2",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -323,7 +323,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+            "expectedFilesSha256": "sha256:ae0f82e3d786ddd616ee116904ea742b6d0f299bf15770416bf04b0d1030c6a2",
             "command": null,
             "suite": null,
             "configuration": null,

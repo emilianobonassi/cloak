@@ -91,14 +91,12 @@ struct AntseedMarketSection: View {
         fileprivate var load = Workload()
         fileprivate var comparison: [Offer.Key] = []
         fileprivate var expanded: Offer.Key?
-        fileprivate var limit = 20
         fileprivate var editingLoad = false
 
         mutating func showFreeOffers() {
             page = .offers
             filter = Filter()
             filter.free = true
-            limit = 20
         }
     }
     @Binding var browser: Browser
@@ -183,11 +181,10 @@ struct AntseedMarketSection: View {
             if !offers.isEmpty {
                 bar(Double(spare) / Double(offers.count), tint: .teal)
             }
-            let spareText = Text(verbatim: "\(spare.formatted()) with spare capacity").monospacedDigit()
-            ViewThatFits(in: .horizontal) {
-                HStack { spareText; Spacer(); freshness }
-                VStack(alignment: .leading, spacing: 4) { spareText.fixedSize(horizontal: false, vertical: true); freshness }
-            }.font(.caption).foregroundStyle(.secondary)
+            AntseedAdaptiveRow {
+                Text(verbatim: "\(spare.formatted()) with spare capacity").monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            } trailing: { freshness }.font(.caption).foregroundStyle(.secondary)
             if offers.count < market.totals.activeOfferings {
                 let total = market.totals.activeOfferings
                 Text(verbatim: "Showing \(offers.count.formatted()) of \(total.formatted()) reported \(total == 1 ? "offer" : "offers"). Counts reflect this snapshot.")
@@ -246,12 +243,14 @@ struct AntseedMarketSection: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } label: {
-            let title = Label("Job cost", systemImage: "function").fontWeight(.medium)
-            let terms = Text(verbatim: "\(browser.load.input.formatted()) in · \(browser.load.output.formatted()) out · \(browser.load.cachedPercent)% cached")
-                .font(.callout).monospacedDigit().foregroundStyle(.secondary)
-            ViewThatFits(in: .horizontal) {
-                HStack { title; Spacer(); terms }
-                VStack(alignment: .leading, spacing: 2) { title; terms.fixedSize(horizontal: false, vertical: true) }
+            AntseedAdaptiveRow {
+                Label("Job cost", systemImage: "function").fontWeight(.medium)
+            } trailing: {
+                let load = browser.load
+                let summary = "\(load.input.formatted()) in · \(load.output.formatted()) out · \(load.cachedPercent)% cached"
+                Text(verbatim: summary)
+                    .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -336,10 +335,7 @@ struct AntseedMarketSection: View {
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear search")
                 }
             }.padding(8).background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-            ViewThatFits(in: .horizontal) {
-                HStack { toggles; Spacer(); menus(categories) }
-                VStack(alignment: .leading, spacing: 8) { toggles; menus(categories) }
-            }
+            AntseedAdaptiveRow { toggles } trailing: { menus(categories) }
             if !browser.filter.provider.isEmpty || !browser.filter.service.isEmpty {
                 let seller = market.offerings.first { $0.sellerAddress == browser.filter.provider }
                 let chip = [browser.filter.service, seller?.marketSeller ?? browser.filter.provider].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -353,9 +349,6 @@ struct AntseedMarketSection: View {
                 }
             }
         }.controlSize(.small).padding(.vertical, 4)
-            .onChange(of: browser.filter) { browser.limit = 20 }
-            .onChange(of: browser.page) { browser.limit = 20 }
-            .onChange(of: browser.sort) { browser.limit = 20 }
             .onChange(of: categories, initial: true) {
                 if !categories.contains(browser.filter.category) { browser.filter.category = "" }
             }
@@ -415,46 +408,44 @@ struct AntseedMarketSection: View {
         } else if browser.page == .offers {
             Text(verbatim: "\(matches.count.formatted()) \(matches.count == 1 ? "offer" : "offers") · estimated per job")
                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-            ForEach(sorted.prefix(browser.limit), id: \.key) { offer in
-                offerRow(offer, seller: sellers[offer.sellerAddress.lowercased()])
+            AntseedBoundedList(count: sorted.count, threshold: 10, height: 420, spacing: 6) {
+                ForEach(sorted, id: \.key) { offer in
+                    offerRow(offer, seller: sellers[offer.sellerAddress.lowercased()])
+                    Divider()
+                }
             }
-            more(matches.count)
         } else {
             let groups = Dictionary(grouping: sorted) { browser.page == .models ? $0.service : $0.sellerAddress }
             let heads = groups.values.compactMap(\.first).sorted(by: ranked)
             let kind = browser.page == .models ? "model" : "provider"
             Text(verbatim: "\(groups.count.formatted()) \(kind)\(groups.count == 1 ? "" : "s") · ranked by \(browser.sort.rawValue.lowercased())")
                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-            ForEach(heads.prefix(browser.limit), id: \.key) { offer in
-                let group = groups[browser.page == .models ? offer.service : offer.sellerAddress] ?? []
-                let title = browser.page == .models ? offer.marketTitle : offer.marketSeller
-                let sub = "\(group.count.formatted()) \(group.count == 1 ? "offer" : "offers") · \(group.filter(\.spare).count.formatted()) with capacity"
-                Button {
-                    browser.filter.service = browser.page == .models ? offer.service : ""
-                    browser.filter.provider = browser.page == .providers ? offer.sellerAddress : ""
-                    browser.page = .offers
-                } label: {
-                    let info = VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: title).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(title)
-                        Text(verbatim: sub).monospacedDigit().foregroundStyle(.secondary).font(.caption)
-                    }.fixedSize(horizontal: false, vertical: true)
-                    let chevron = Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary).flipsForRightToLeftLayoutDirection(true)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 8) { info; Spacer(minLength: 8); price(offer); chevron }
+            AntseedBoundedList(count: heads.count, threshold: 10, height: 420, spacing: 6) {
+                ForEach(heads, id: \.key) { offer in
+                    let group = groups[browser.page == .models ? offer.service : offer.sellerAddress] ?? []
+                    let title = browser.page == .models ? offer.marketTitle : offer.marketSeller
+                    let capCount = group.filter(\.spare).count.formatted()
+                    let sub = "\(group.count.formatted()) \(group.count == 1 ? "offer" : "offers") · \(capCount) with capacity"
+                    Button {
+                        browser.filter.service = browser.page == .models ? offer.service : ""
+                        browser.filter.provider = browser.page == .providers ? offer.sellerAddress : ""
+                        browser.page = .offers
+                    } label: {
                         HStack(alignment: .top, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 4) { info; price(offer) }
-                            Spacer(minLength: 8)
-                            chevron
-                        }
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                            AntseedAdaptiveRow(alignment: .top) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(verbatim: title).fontWeight(.medium).lineLimit(2).truncationMode(.middle).help(title)
+                                    Text(verbatim: sub).monospacedDigit().foregroundStyle(.secondary).font(.caption)
+                                }.fixedSize(horizontal: false, vertical: true)
+                            } trailing: { price(offer) }
+                            Image(systemName: "chevron.right")
+                                .font(.caption).foregroundStyle(.tertiary).flipsForRightToLeftLayoutDirection(true)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                    Divider()
+                }
             }
-            more(groups.count)
         }
-    }
-
-    @ViewBuilder private func more(_ count: Int) -> some View {
-        AntseedMoreButton(total: count, limit: $browser.limit)
     }
 
     @ViewBuilder private func price(_ offer: Offer) -> some View {
@@ -472,32 +463,26 @@ struct AntseedMarketSection: View {
                 Button {
                     browser.expanded = selected ? nil : offer.key
                 } label: {
-                    let indicator = Image(systemName: selected ? "chevron.down" : "chevron.right")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .flipsForRightToLeftLayoutDirection(!selected)
-                        .padding(.top, 3)
-                    let names = VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: offer.marketTitle).fontWeight(.semibold).lineLimit(selected ? nil : 2).truncationMode(.middle).help(offer.marketTitle)
-                        Text(verbatim: offer.sellerRoute).font(.callout).foregroundStyle(.secondary).lineLimit(selected ? nil : 2).truncationMode(.middle).help(offer.sellerRoute)
-                    }.fixedSize(horizontal: false, vertical: true)
-                    let capacity = Label { Text(verbatim: offer.capacity).monospacedDigit() } icon: {
-                        Image(systemName: offer.spare ? "circle.fill" : "circle")
-                    }.font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .top, spacing: 10) {
-                            indicator
-                            names
-                            Spacer(minLength: 8)
-                            VStack(alignment: .trailing, spacing: 4) { price(offer); capacity.multilineTextAlignment(.trailing) }
-                        }
-                        HStack(alignment: .top, spacing: 8) {
-                            indicator
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: selected ? "chevron.down" : "chevron.right")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .flipsForRightToLeftLayoutDirection(!selected).padding(.top, 3)
+                        AntseedAdaptiveRow(alignment: .top) {
                             VStack(alignment: .leading, spacing: 4) {
-                                names
+                                Text(verbatim: offer.marketTitle)
+                                    .fontWeight(.semibold).lineLimit(selected ? nil : 2)
+                                    .truncationMode(.middle).help(offer.marketTitle)
+                                Text(verbatim: offer.sellerRoute)
+                                    .font(.callout).foregroundStyle(.secondary).lineLimit(selected ? nil : 2)
+                                    .truncationMode(.middle).help(offer.sellerRoute)
+                            }.fixedSize(horizontal: false, vertical: true)
+                        } trailing: {
+                            VStack(alignment: .leading, spacing: 4) {
                                 price(offer)
-                                capacity
+                                Label { Text(verbatim: offer.capacity).monospacedDigit() } icon: {
+                                    Image(systemName: offer.spare ? "circle.fill" : "circle")
+                                }.font(.caption).foregroundStyle(.secondary).lineLimit(2)
                             }
-                            Spacer(minLength: 0)
                         }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityHint("Show rates, reputation and route")
@@ -636,7 +621,7 @@ struct AntseedSnapshotTime: View {
                     } else { Text("Time unknown").fixedSize(horizontal: false, vertical: true) }
                 }
                 if stale {
-                    Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
+                    AntseedDot()
                     CalmStatusLabel("Stale", .attention)
                 }
             }

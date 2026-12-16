@@ -83,6 +83,11 @@ test("M7: every reference/provider-catalog.v1.json provider aligns with DoorRout
           );
         }
       }
+    } else if (binding.desktopUiStatus === "work_workspace") {
+      assert.ok(
+        binding.localWorkTab && LOCAL_WORK_TABS.includes(binding.localWorkTab),
+        `Work workspace provider ${cat.id} must map to a LocalWorkTab`,
+      );
     }
   }
 });
@@ -148,6 +153,7 @@ test("M2: portable frontend test discovery includes every test suite with zero s
   const discovered = discoverFrontendTests(WINDOWS_ROOT);
   for (const required of [
     "src/tests/stateMachines.test.mjs",
+    "tests/antseed.test.ts",
     "tests/arkhai.test.ts",
     "tests/regentsGuard.test.ts",
     "tests/navigation.test.ts",

@@ -353,64 +353,45 @@ public struct AntseedCapabilityProvider: CloakCapabilityProvider {
 
     /// Full lattice authority check mirroring Rust `agent_home::evaluate_authority_inner`.
     private func validateDispatch(opId: String, context: CapabilityContext, now: Date = .now) throws -> OperationDescriptor {
+        func require(_ condition: Bool, _ words: String, detail: String = opId) throws {
+            if !condition { throw AntseedFailure(words, detail: detail) }
+        }
         guard !Self.isForbiddenPostureMutation(opId) else { throw AntseedPostureBlock.postureMutationForbidden }
         guard let desc = Self.staticDescriptors.first(where: { $0.opId == opId }) else {
             throw AntseedFailure("Unknown Antseed operation", detail: opId)
         }
         let isLocalTeardown = desc.networkRequirement == .none && opId == "antseed.release_reservation"
-        if context.policy.appsPaused && context.principal.kind != .owner && !isLocalTeardown {
-            throw AntseedFailure("Connected apps are paused by owner", detail: opId)
-        }
+        let blockedByPause = context.policy.appsPaused
+            && context.principal.kind != .owner
+            && !isLocalTeardown
+        try require(!blockedByPause, "Connected apps are paused by owner")
         if context.principal.kind == .remoteMcpLease {
-            guard context.policy.allowsRemoteBridge else {
-                throw AntseedFailure("Remote MCP Bridge blocked by current security posture", detail: opId)
-            }
-            guard desc.remoteSafe else {
-                throw AntseedFailure("Operation not permitted over Remote MCP", detail: opId)
-            }
+            try require(context.policy.allowsRemoteBridge, "Remote MCP Bridge blocked by current security posture")
+            try require(desc.remoteSafe, "Operation not permitted over Remote MCP")
         }
         var requireTorOverride = false
         if context.principal.kind != .owner {
-            guard let grant = context.grant else {
-                throw AntseedFailure("Explicit AgentGrant required", detail: opId)
-            }
-            guard grant.principalId == context.principal.principalId else {
-                throw AntseedFailure("Grant principal mismatch", detail: opId)
-            }
-            guard grant.revokedAt == nil, grant.expiresAt.map({ now < $0 }) ?? true else {
-                throw AntseedFailure("Grant revoked or expired", detail: opId)
-            }
-            guard grant.remainingUses.map({ $0 > 0 }) ?? true else {
-                throw AntseedFailure("Grant remaining uses exhausted", detail: opId)
-            }
-            guard grant.usedSteps < grant.maxSteps else {
-                throw AntseedFailure("Grant step ceiling reached", detail: opId)
-            }
-            guard grant.allowedOperations.isEmpty || grant.allowedOperations.contains(opId) else {
-                throw AntseedFailure("Operation outside grant allowlist", detail: opId)
-            }
+            guard let grant = context.grant else { throw AntseedFailure("Explicit AgentGrant required", detail: opId) }
+            try require(grant.principalId == context.principal.principalId, "Grant principal mismatch")
+            try require(grant.revokedAt == nil && (grant.expiresAt.map({ now < $0 }) ?? true), "Grant revoked or expired")
+            try require(grant.remainingUses.map({ $0 > 0 }) ?? true, "Grant remaining uses exhausted")
+            try require(grant.usedSteps < grant.maxSteps, "Grant step ceiling reached")
+            try require(grant.allowedOperations.isEmpty || grant.allowedOperations.contains(opId), "Operation outside grant allowlist")
             if let boundProject = grant.projectId {
-                guard context.projectPack?.projectId == boundProject else {
-                    throw AntseedFailure("Grant project mismatch", detail: opId)
-                }
+                try require(context.projectPack?.projectId == boundProject, "Grant project mismatch")
             }
             let missing = desc.requiredScopes.filter { $0.isHardBlocked || !grant.scopes.contains($0) }
-            guard missing.isEmpty else {
-                throw AntseedFailure("Missing required scope", detail: missing.map(\.rawValue).joined(separator: ", "))
-            }
+            try require(missing.isEmpty, "Missing required scope", detail: missing.map(\.rawValue).joined(separator: ", "))
             requireTorOverride = grant.requireTor
         }
         switch desc.networkRequirement {
-        case .none, .loopbackOnly:
-            break
+        case .none, .loopbackOnly: break
         case .torRequired:
-            if case .failure(let block) = context.policy.evaluateAntseedAntscanAccess(requireTorOverride: requireTorOverride) {
-                throw block
-            }
+            let check = context.policy.evaluateAntseedAntscanAccess(requireTorOverride: requireTorOverride)
+            if case .failure(let block) = check { throw block }
         case .externalAllowed:
-            if case .failure(let block) = context.policy.evaluateAntseedSubprocessAccess(requireTorOverride: requireTorOverride) {
-                throw block
-            }
+            let check = context.policy.evaluateAntseedSubprocessAccess(requireTorOverride: requireTorOverride)
+            if case .failure(let block) = check { throw block }
         }
         return desc
     }

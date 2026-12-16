@@ -173,9 +173,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             requireTor: { AppSettings.standard.tokenTor },
             torSocket: { Launch.supervisor.torSocket },
             localModels: {
-                await LocalServerDiscovery.discover().filter { $0.server != .darkbloomLocal }.map {
+                var discovered = await LocalServerDiscovery.discover().filter { $0.server != .darkbloomLocal }.map {
                     AntseedLocalModel(server: $0.server.rawValue, baseURL: $0.baseURL.absoluteString, model: $0.modelID)
                 }
+                if let managed = await MainActor.run(body: { Launch.supervisor.activeManagedMlxEndpoint }) {
+                    let cloakModel = AntseedLocalModel(
+                        server: "mlx-serve (Cloak)",
+                        baseURL: managed.baseURL.absoluteString,
+                        model: managed.modelID,
+                        managedByCloak: true
+                    )
+                    if !discovered.contains(where: { $0.id == cloakModel.id }) {
+                        discovered.insert(cloakModel, at: 0)
+                    }
+                }
+                return discovered
             },
             openURL: { NSWorkspace.shared.open($0) },
             loadProcesses: { UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode([String: AntseedProcess].self, from: $0) } ?? [:] },
@@ -211,7 +223,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let hash = (try? dims.localPreviewDigest().rawValue) ?? "preview-sha256:unavailable"
                 return (epoch: 0, postureHash: hash)
             },
-            agentRuntimeDirectory: Launch.layout.support
+            agentRuntimeDirectory: Launch.layout.support,
+            downloadedModels: { [weak self] in
+                guard let self, Launch.supervisor.runtimePacks.state(for: .mlxServe).isReady else { return [] }
+                return self.downloads
+                    .filter { $0.state == .installed && $0.fits && $0.model.engine == .vmlx }
+                    .map {
+                        AntseedDownloadedModel(
+                            id: $0.model.name,
+                            name: $0.model.label,
+                            sizeBytes: UInt64(max(0, $0.total)),
+                            memoryBytes: $0.model.memory
+                        )
+                    }
+            },
+            startDownloadedModel: { modelID in
+                let started = try await Launch.supervisor.startManagedMlxForWork(modelID: modelID)
+                return AntseedLocalModel(
+                    server: "mlx-serve (Cloak)",
+                    baseURL: started.baseURL.absoluteString,
+                    model: started.modelID,
+                    managedByCloak: true
+                )
+            }
         ), colonyDefaults: .standard)
         Launch.supervisor.registerWorkLeasePreemptionHandler(for: .antseed) { [weak mode] leaseId in
             guard let mode else { return false }

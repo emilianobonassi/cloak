@@ -79,10 +79,11 @@ export interface ProviderCatalogBinding {
   catalogId: string;
   doorRoute: DoorRoute;
   cloudTab: CloudProviderId | null;
+  localWorkTab?: LocalWorkTab;
   clientPlatforms: ProviderPlatformSupport;
   runtimePlatforms?: ProviderPlatformSupport;
   hostingPlatforms?: ProviderPlatformSupport;
-  desktopUiStatus: "active" | "local" | "pending_workspace";
+  desktopUiStatus: "active" | "local" | "work_workspace" | "pending_workspace";
 }
 const ALL_OS: ProviderPlatformSupport = { macos: true, linux: true, windows: true };
 const MAC_ONLY: ProviderPlatformSupport = { macos: true, linux: false, windows: false };
@@ -99,7 +100,10 @@ export const PROVIDER_CATALOG_REGISTRY: readonly ProviderCatalogBinding[] = [
   { catalogId: "deepinfra", doorRoute: "deepinfra", cloudTab: "deepinfra", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "akashml", doorRoute: "akashml", cloudTab: "akashml", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "malibu", doorRoute: "malibu", cloudTab: "malibu", clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "active" },
-  { catalogId: "antseed", doorRoute: "antseed", cloudTab: null, clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "pending_workspace" },
+  {
+    catalogId: "antseed", doorRoute: "antseed", cloudTab: null, localWorkTab: "antseed",
+    clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "work_workspace",
+  },
   { catalogId: "chutes", doorRoute: "chutes", cloudTab: "chutes", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "phala", doorRoute: "phala", cloudTab: "phala", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "pearl", doorRoute: "pearl", cloudTab: "pearl", clientPlatforms: ALL_OS, desktopUiStatus: "active" },

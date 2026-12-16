@@ -2,8 +2,9 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { AlertTriangle, Briefcase, CheckCircle2, Copy, Download, FileCheck2, MessageSquare, RefreshCw, Scale, ShieldAlert, ShieldCheck, Wallet, XCircle } from "lucide-react";
 import { cloakIpc, pickFolderDialog, pickLocalFile, plural } from "../lib/ipc";
 import { errText, formatBytes, formatCountdown, formatDateTime, humanizeToken, shortMiddle } from "../lib/format";
-import { useAsyncAction, useCopyText, useKeyedAsync, usePolling, useSeqGuard, useTauriEvent } from "../lib/hooks";
+import { useAsyncAction, useCopyText, useKeyedAsync, useSeqGuard, useTauriEvent } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
+import { AntseedView } from "./AntseedView";
 import { ArkhaiView } from "./ArkhaiView";
 import { PearlView } from "./PearlView";
 import { YukonView } from "./YukonView";
@@ -197,51 +198,6 @@ export function LocalWorkView({
   const [postMode, setPostMode] = useState<"claim" | "bounty">("claim"), [postTermsPreset, setPostTermsPreset] = useState<(typeof TERMS_PRESETS)[number]>("standard");
   const [grantPreset, setGrantPreset] = useState<GrantExpiryPreset>("24h"), [maxCommitDraft, setMaxCommitDraft] = useState(1);
   const [artRole, setArtRole] = useState<(typeof ARTIFACT_ROLES)[number]>("final");
-  type Antscan = Awaited<ReturnType<typeof cloakIpc.fetchAntscanMarketplace>>;
-  const [antscan, setAntscan] = useState<Antscan | null>(null);
-  const [antscanBusy, setAntscanBusy] = useState(false), [antscanErr, setAntscanErr] = useState<string | null>(null);
-  const [antscanQuery, setAntscanQuery] = useState(""), [antscanFreeOnly, setAntscanFreeOnly] = useState(false), [antscanTick, setAntscanTick] = useState(() => Date.now());
-  const antscanAllowed = !state.offlineSessionEnforced && state.securityProfile === "privateCloud";
-  const antscanSeq = useSeqGuard();
-  useLayoutEffect(() => {
-    setAntscanBusy(false);
-    if (tab === "antseed") setAntscanTick(Date.now());
-    return antscanSeq.invalidate;
-  }, [antscanSeq, tab, antscanAllowed, state.activeProjectId, state.firewallSnapshot.tokenTor]);
-
-  const loadAntscan = useCallback(async () => {
-    const request = antscanSeq.next();
-    setAntscanBusy(true);
-    try {
-      const next = await cloakIpc.fetchAntscanMarketplace();
-      if (!antscanSeq.isCurrent(request)) return;
-      if (!Array.isArray(next?.offerings) || typeof next.updatedAt !== "number" ||
-          !Number.isFinite(next.updatedAt) || next.updatedAt <= 0 || next.updatedAt > Date.now() + 300_000) {
-        setAntscanErr("Antscan could not confirm current offers.");
-      } else if (next.offerings.some(o => !o || typeof o.id !== "string" || !o.id.trim() ||
-          typeof o.service !== "string" || [o.peerId, o.serviceDisplayName, o.sellerName, o.provider]
-            .some(value => value != null && typeof value !== "string"))) {
-        setAntscanErr("Antscan returned an unreadable offer. Try refreshing again.");
-      } else if (antscan?.updatedAt != null && next.updatedAt < antscan.updatedAt) {
-        setAntscanErr("Antscan returned an older snapshot.");
-      } else if (next.status !== "live") {
-        setAntscan(previous => previous ?? next);
-        setAntscanErr("Antscan could not confirm current offers.");
-      } else {
-        setAntscan(next);
-        setAntscanErr(null);
-        setAntscanTick(Date.now());
-      }
-    } catch (e) {
-      if (antscanSeq.isCurrent(request)) setAntscanErr(errText(e) || "Antscan is unavailable.");
-    } finally {
-      if (antscanSeq.isCurrent(request)) setAntscanBusy(false);
-    }
-  }, [antscanSeq, antscan?.updatedAt]);
-  useEffect(() => {
-    if (tab === "antseed" && antscanAllowed && !antscan && !antscanBusy && !antscanErr) void loadAntscan();
-  }, [tab, antscanAllowed, antscan, antscanBusy, antscanErr, loadAntscan]);
-  usePolling(tab === "antseed", 60_000, () => setAntscanTick(Date.now()));
   const [showImport, setShowImport] = useState(false), [pinStatus, setPinStatus] = useState<string | null>(null), [pbAccepted, setPbAccepted] = useState(true);
   const [artChecks, setArtChecks] = useState<Record<string, boolean>>({ nonEmptyText: true, csvNormalized: true, jsonValid: false, fileSizeBounds: true });
   const [scrubMetadata, setScrubMetadata] = useState(true);
@@ -785,93 +741,15 @@ export function LocalWorkView({
         </div>
       </Row>
 
-      {tab === "antseed" && (() => {
-        const q = antscanQuery.trim().toLowerCase();
-        type Offer = NonNullable<Antscan["offerings"]>[number];
-        const validCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-        const routeFor = (o: Offer) => {
-          const peer = o.peerId?.trim(), service = o.service.trim();
-          return peer && service ? `${peer}@${service}` : null;
-        };
-        const offers = antscan?.offerings ?? [];
-        const routeCounts = new Map<string, number>();
-        for (const offer of offers) {
-          const route = routeFor(offer);
-          if (route) routeCounts.set(route, (routeCounts.get(route) ?? 0) + 1);
-        }
-        const isFreeOffer = (o: Offer) => o.service.trim() !== "" && o.inputUsdPerMillion === 0 && o.outputUsdPerMillion === 0 &&
-          (o.cachedInputUsdPerMillion ?? 0) === 0 && (o.hasPricedUnits == null || o.hasPricedUnits === false);
-        const validRate = (rate: unknown): rate is number => typeof rate === "number" && Number.isFinite(rate) && rate >= 0;
-        const usd = (rate: number) => rate > 0 && rate < 0.000001 ? "<$0.000001" : "$" + rate.toLocaleString(undefined, { maximumFractionDigits: 12 });
-        const price = (o: Offer) => {
-          if (!o.service.trim()) return "Price unknown";
-          if (o.hasPricedUnits === true) return "Unit pricing";
-          if (isFreeOffer(o)) return "Free";
-          const { inputUsdPerMillion: input, outputUsdPerMillion: output, cachedInputUsdPerMillion: cached } = o;
-          if (!validRate(input) || !validRate(output) || (cached != null && !validRate(cached)) || (o.hasPricedUnits != null && o.hasPricedUnits !== false)) return "Price unknown";
-          return `${usd(input)} in · ${usd(output)} out${cached == null ? "" : ` · ${usd(cached)} cached`} per 1M`;
-        };
-        const allFiltered = offers.filter((o) => {
-          if (antscanFreeOnly && !isFreeOffer(o)) return false;
-          if (!q) return true;
-          return [o.service ?? "", o.serviceDisplayName ?? "", o.sellerName ?? "", o.provider ?? "", o.peerId ?? ""].some((s) => s.toLowerCase().includes(q));
-        });
-        const filtered = allFiltered.slice(0, 60);
-        const ageMins = Math.max(0, Math.floor((antscanTick - (antscan?.updatedAt ?? antscanTick)) / 60_000));
-        const stale = Boolean(antscan && (!antscanAllowed || antscanErr || ageMins >= 10));
-        return (
-          <div className="space-y-4">
-            <SectionCard className="max-sm:px-[8px]" title="Antscan Network" icon={<IntegrationLogo id="antseed" className="h-4 w-4 shrink-0" />} subtitle={`Antseed provider & model index · Read-only on ${platformLabel(state.platform)}.`}
-              badge={stale ? <span className="text-[12px] font-semibold text-warn [overflow-wrap:anywhere]">Last known</span> : undefined}
-              actions={<Btn sm disabled={antscanBusy || !antscanAllowed} onClick={() => void loadAntscan()}><RefreshCw aria-hidden="true" className={`mr-1 inline h-3.5 w-3.5 ${antscanBusy ? "animate-spin" : ""}`} />Refresh</Btn>}>
-              {!antscanAllowed && <AlertBanner tone="warn" title={state.offlineSessionEnforced ? "Offline Session is on" : "Cloud connections disabled"} actions={<Btn primary sm onClick={onOpenGeneral}>Open Settings…</Btn>}><p dir="auto">{state.offlineSessionEnforced ? "Turn off Offline Session to browse live Antscan offers." : <>Switch Allowed connections to <strong>Cloud allowed</strong> to browse live Antscan offers.</>}</p></AlertBanner>}
-              {antscanErr && <AlertBanner tone="err" title="Couldn't refresh Antscan" actions={<Btn sm disabled={antscanBusy || !antscanAllowed} onClick={() => void loadAntscan()}>Retry</Btn>}><p dir="auto">{antscanErr}</p></AlertBanner>}
-              <div className="flex flex-wrap items-center gap-2">
-                <input type="search" value={antscanQuery} onChange={(e) => setAntscanQuery(e.target.value)} placeholder="Filter offers" title="Model, provider, seller, or peer ID" aria-label="Filter Antscan offers" className="cloak-input min-w-0 basis-44 grow" />
-                <label className="inline-flex items-center gap-1.5 text-[12px] cursor-pointer"><input type="checkbox" checked={antscanFreeOnly} onChange={(e) => setAntscanFreeOnly(e.target.checked)} />Free offers only</label>
-                <OutsideLink href="https://antscan.co/" label="Open Antscan" />
-              </div>
-              {antscan && <p dir="auto" className="text-[11.5px] text-sec tabular-nums [overflow-wrap:anywhere]">
-                {validCount(antscan.totals?.activeOfferings) ? plural(antscan.totals.activeOfferings, "offer", "offers")
-                  : `${plural(offers.length, "offer", "offers")} listed`}
-                {validCount(antscan.totals?.uniqueServices) && ` · ${plural(antscan.totals.uniqueServices, "model", "models")}`}
-                {validCount(antscan.totals?.sellerCount) && ` · ${plural(antscan.totals.sellerCount, "seller", "sellers")}`}
-                {allFiltered.length > filtered.length && ` · Showing ${filtered.length} of ${formatCount(allFiltered.length)} matches`}
-                {` · ${stale ? "Last known" : "Updated"} ${formatDateTime(antscan.updatedAt, { dateStyle: "medium", timeStyle: "short" })}`}
-              </p>}
-              {filtered.some(routeFor) && <p dir="auto" className="text-[12px] text-sec">A copied route identifies the peer and model. It doesn’t lock in a provider or price.</p>}
-              {antscanBusy && !antscan ? <p dir="auto" role="status" className="text-[12px] text-sec">Loading Antscan offers…</p>
-                : !antscan ? null
-                : filtered.length === 0 ? <p dir="auto" className="text-[12px] text-sec">{offers.length ? "No offers match your filter." : "No offers listed."}</p>
-                : <div className="divide-y divide-hairline max-h-[26rem] overflow-y-auto pr-1">{filtered.map((o) => {
-                    const isFree = isFreeOffer(o);
-                    const route = routeFor(o);
-                    const shared = route ? routeCounts.get(route) ?? 0 : 0;
-                    const load = validCount(o.currentLoad) && validCount(o.maxConcurrency) && o.maxConcurrency > 0
-                      ? ` · Load ${formatCount(o.currentLoad)}/${formatCount(o.maxConcurrency)}` : "";
-                    return (
-                      <div key={JSON.stringify([o.id, o.peerId, o.provider, o.service])} className="space-y-1.5 py-2 text-[12px]">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0 basis-40 grow [overflow-wrap:anywhere]">
-                            <p dir="auto" className="font-semibold">{o.serviceDisplayName?.trim() || o.service.trim() || "Unknown service"}</p>
-                            <p dir="auto" className="text-[11px] text-sec">{o.sellerName?.trim() || "Seller"}{o.provider ? ` · ${o.provider}` : ""}{load}</p>
-                          </div>
-                          <span dir="ltr" className={`text-[11.5px] font-medium tabular-nums [overflow-wrap:anywhere] ${isFree ? "text-ok" : "text-sec"}`}>{price(o)}</span>
-                        </div>
-                        {route ? (
-                          <div dir="ltr" className="[&>div]:flex-wrap [&_code]:basis-32 max-sm:[&>div]:px-[6px] max-sm:[&_button]:px-[6px] max-sm:[&_svg]:size-[14px]">
-                            {stale && <p className="text-[11px] text-sec">Last known route</p>}
-                            {shared > 1 && <p className="text-[12px] text-warn">{formatCount(shared)} offers share this route.</p>}
-                            <CopySnippet key={`${route}:${antscan.updatedAt}:${stale}`} multiline label={stale ? "last known route" : "route"} value={route} onCopied={onAnnounce} />
-                          </div>
-                        ) : <p dir="auto" className="text-[11px] text-sec">Route unavailable. The peer ID or service is missing.</p>}
-                      </div>
-                    );
-                  })}</div>}
-            </SectionCard>
-          </div>
-        );
-      })()}
+      {tab === "antseed" && (
+        <AntseedView
+          state={state}
+          onOpenGeneral={onOpenGeneral}
+          onStartTor={onStartTor}
+          onOpenFunds={onOpenFunds}
+          onAnnounce={onAnnounce}
+        />
+      )}
 
       {tab === "arkhai" && (
         <ArkhaiView state={state} chatAvailable={chatAvailable} openChat={onOpenInChat} onAnnounce={onAnnounce} />

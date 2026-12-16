@@ -57,14 +57,34 @@ impl OpenAiCompatHooks for AntseedHooks {
                 "Antseed request body must be a JSON object.",
             ));
         };
-        if let Some(model) = obj.get("model").and_then(Value::as_str)
-            && model.trim().is_empty()
-        {
-            return Err(DoorFailure::new(
-                StatusCode::BAD_REQUEST,
-                "antseed_model_required",
-                "Specify a model offered by your running Antseed buyer.",
-            ));
+        if let Some(model) = obj.get("model").and_then(Value::as_str) {
+            let trimmed = model.trim();
+            if trimmed.is_empty() {
+                return Err(DoorFailure::new(
+                    StatusCode::BAD_REQUEST,
+                    "antseed_model_required",
+                    "Specify a model or peerId@service route offered by your running Antseed buyer.",
+                ));
+            }
+            if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(DoorFailure::new(
+                    StatusCode::BAD_REQUEST,
+                    "antseed_invalid_route",
+                    "Antseed model or peerId@service route must not contain whitespace or control characters.",
+                ));
+            }
+            if let Some((peer, service)) = trimmed.split_once('@')
+                && (peer.is_empty() || service.is_empty() || service.contains('@'))
+            {
+                return Err(DoorFailure::new(
+                    StatusCode::BAD_REQUEST,
+                    "antseed_invalid_route",
+                    "Pinned Antseed routes must use peerId@service with non-empty peer and service IDs.",
+                ));
+            }
+            if trimmed != model {
+                obj.insert("model".into(), Value::String(trimmed.to_string()));
+            }
         }
         Ok(())
     }
@@ -96,6 +116,16 @@ impl OpenAiCompatHooks for AntseedHooks {
                 StatusCode::NOT_FOUND,
                 "antseed_model_not_found",
                 format!("No connected Antseed peer currently serves the requested model.{suffix}"),
+            ),
+            408 | 504 => DoorFailure::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "antseed_peer_timeout",
+                format!("Antseed serving peer timed out before completing the reply.{suffix}"),
+            ),
+            429 => DoorFailure::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "antseed_peer_at_capacity",
+                format!("Pinned Antseed peer is at full concurrency. Pick another offer with spare capacity.{suffix}"),
             ),
             502 | 503 => DoorFailure::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -142,11 +172,30 @@ mod tests {
     }
 
     #[test]
-    fn maps_402_and_503_honestly() {
+    fn maps_402_429_503_and_504_honestly() {
         let hooks = AntseedHooks;
         let e402 = hooks.map_http_error(402, br#"{"error":{"message":"low deposit"}}"#);
         assert_eq!(e402.code, "antseed_deposit_exhausted");
+        let e429 = hooks.map_http_error(429, br#"{"message":"busy"}"#);
+        assert_eq!(e429.code, "antseed_peer_at_capacity");
         let e503 = hooks.map_http_error(503, b"");
         assert_eq!(e503.code, "antseed_buyer_unavailable");
+        let e504 = hooks.map_http_error(504, b"");
+        assert_eq!(e504.code, "antseed_peer_timeout");
+    }
+
+    #[test]
+    fn validates_pinned_peer_service_routes() {
+        let hooks = AntseedHooks;
+        let mut ok_pinned = serde_json::json!({ "model": "peer123@qwen3.5-9b" });
+        assert!(hooks.prepare_chat_body(&mut ok_pinned).is_ok());
+        let mut ok_trimmed = serde_json::json!({ "model": " qwen3.5-9b " });
+        assert!(hooks.prepare_chat_body(&mut ok_trimmed).is_ok());
+        assert_eq!(ok_trimmed["model"], "qwen3.5-9b");
+        for bad in ["@qwen3.5-9b", "peer123@", "a@b@c", "peer 123@qwen"] {
+            let mut body = serde_json::json!({ "model": bad });
+            let err = hooks.prepare_chat_body(&mut body).unwrap_err();
+            assert_eq!(err.code, "antseed_invalid_route", "bad route: {bad}");
+        }
     }
 }

@@ -748,5 +748,84 @@ struct NativeColonyWorkerTests {
         let emptyColonySteps = AntseedActionGraph.colonySteps(worker: ColonyWorker(parts: parts, defaults: nil), localModels: [], chosenModel: nil, chatModel: nil)
         #expect(emptyColonySteps.contains { $0.id == "colony.pool" && $0.intent == .importColonyJoin })
         #expect(emptyColonySteps.contains { $0.id == "colony.model" && $0.intent == .openLocalModels })
+        let dlModel = AntseedDownloadedModel(id: "qwen3.5-9b", name: "Qwen3.5 9B", sizeBytes: 5_000_000_000, memoryBytes: 6_500_000_000)
+        let reuseSteps = AntseedActionGraph.colonySteps(
+            worker: ColonyWorker(parts: parts, defaults: nil),
+            localModels: [], chosenModel: nil, chatModel: nil, downloadedModels: [dlModel]
+        )
+        #expect(reuseSteps.contains { $0.id == "colony.model" && $0.intent == .startDownloadedModel })
+    }
+
+    @Test @MainActor func managedCloakModelUsesOverheadLeaseAndHostSafetyGuardPausesSharing() async throws {
+        let crypto = LiveColonyCryptoClient()
+        let transport = MockColonyTransport()
+        let testKeys = try ColonyWorkerKeys.ephemeral(
+            privateKeyHex: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            crypto: crypto
+        )
+        let managed = AntseedLocalModel(
+            server: "Cloak mlx-serve",
+            baseURL: "http://127.0.0.1:8743",
+            model: "qwen3.5-27b",
+            managedByCloak: true
+        )
+        let leasedBytes = Mutex<[UInt64]>([])
+        let highThermal = Mutex(false)
+        var parts = AntseedMode.Parts(
+            find: { .missing },
+            run: { _, _, _ in Antseed.Output(status: 0, stdout: "", stderr: "") },
+            fetchMarket: { () async throws(AntseedFailure) in throw AntseedFailure("unused") },
+            allowsCloud: { true },
+            allowsServing: { true },
+            localModels: { [managed] },
+            acquireWorkLease: { bytes in
+                leasedBytes.withLock { $0.append(bytes) }
+                return .success(101)
+            }
+        )
+        parts.colonyCrypto = crypto
+        parts.colonyTransport = transport
+        parts.colonyKeyLoader = { _ in testKeys }
+        parts.sampleHostConditions = { _ in
+            AntseedHostConditions(
+                onBattery: false, pauseOnBattery: true, lowPowerMode: false,
+                thermalSeriousOrCritical: highThermal.withLock { $0 },
+                pauseOnHighThermal: true, inQuietHours: false, ramHeadroomSufficient: true
+            )
+        }
+        parts.colonyChainFactory = { urls in
+            ColonyChainClient(rpcURLs: urls, timeout: 2, crypto: crypto) { _, body, _ in
+                let req = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                if req["method"] as? String == "eth_chainId" {
+                    return Data(#"{"jsonrpc":"2.0","id":1,"result":"0x2105"}"#.utf8)
+                }
+                return Data(#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.utf8)
+            }
+        }
+
+        let worker = AntseedMode(parts: parts).colony
+        await worker.checkInstallation()
+        worker.plan.pool = "wss://pool.example.org"
+        worker.plan.service = "qwen3.5-27b"
+        worker.plan.modelID = managed.id
+        worker.start(model: managed)
+        for _ in 0..<100 where transport.latestConnection == nil { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(leasedBytes.withLock { $0 } == [ColonyMemorySizing.managedWorkerOverheadBytes])
+        let conn = try #require(transport.latestConnection)
+        conn.pushIncoming(#"{"t":"challenge","version":1,"pool":"p","nonce":"n","seller":"0x1111111111111111111111111111111111111111"}"#)
+        for _ in 0..<100 where !conn.sentFrames.contains(where: { $0["t"] as? String == "hello" }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        conn.pushIncoming(#"{"t":"welcome","workerId":"w","accepted":["qwen3.5-27b"],"rejected":[],"workerShareBps":9000,"prices":{"qwen3.5-27b":{"inputUsdPerMillion":0,"outputUsdPerMillion":0}}}"#)
+        for _ in 0..<100 where worker.phase != .sharing { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(worker.phase == .sharing)
+
+        // Trigger high thermal -> enforceHostSafetyGuard must automatically pause sharing
+        highThermal.withLock { $0 = true }
+        worker.refreshEnvironmentDiagnostics(model: managed)
+        worker.enforceHostSafetyGuard()
+        #expect(worker.phase == .paused)
+        #expect(worker.message?.contains("thermal pressure is high") == true)
+        #expect(await worker.stopAndConfirm(expectedLeaseId: 101))
     }
 }

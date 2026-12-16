@@ -592,12 +592,7 @@ public final class ColonyPaymentLedger {
     }
 
     private func save() {
-        guard let file else { return }
-        guard let data = try? JSONEncoder().encode(Snapshot(channels: accounts, order: order)) else { return }
-        let dir = file.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        try? data.write(to: file, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        guard let file, let data = try? JSONEncoder().encode(Snapshot(channels: accounts, order: order)) else { return }
+        ColonyMemorySizing.writeOwnerOnly(data, to: file)
     }
 }

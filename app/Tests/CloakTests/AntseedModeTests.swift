@@ -378,4 +378,60 @@ struct AntseedModeTests {
         #expect(badMode.market == nil)
         #expect(badMode.marketFailure?.words == "Antscan returned an invalid snapshot time")
     }
+
+    @Test func enforceGenerationBumpRejectsStaleMarketFetchAndReusesDownloadedCloakModel() async throws {
+        let nowMs = Int(Date.now.timeIntervalSince1970 * 1_000)
+        let marketJSON = #"{"status":"live","updatedAt":\#(nowMs),"totals":{"activePeers":1,"activeOfferings":0,"uniqueServices":0,"sellerCount":1},"sellers":[],"offerings":[]}"#
+        let market = try JSONDecoder().decode(AntseedMarket.self, from: Data(marketJSON.utf8))
+
+        let stub = Stub()
+        var parts = stub.parts
+        let startedFetch = Mutex(false)
+        parts.fetchMarket = {
+            startedFetch.withLock { $0 = true }
+            try? await Task.sleep(for: .milliseconds(120))
+            return market
+        }
+        let downloaded = AntseedDownloadedModel(
+            id: "mlx-community/Qwen3.5-9B-4bit",
+            name: "Qwen3.5 9B (MLX)",
+            sizeBytes: 5_000_000_000,
+            memoryBytes: 6_500_000_000
+        )
+        let runningManaged = AntseedLocalModel(
+            server: "Cloak mlx-serve",
+            baseURL: "http://127.0.0.1:8743",
+            model: downloaded.id,
+            managedByCloak: true
+        )
+        let startedOnce = Mutex(false)
+        parts.downloadedModels = { [downloaded] }
+        parts.localModels = { startedOnce.withLock { $0 } ? [runningManaged] : [] }
+        parts.startDownloadedModel = { id in
+            #expect(id == downloaded.id)
+            startedOnce.withLock { $0 = true }
+            return runningManaged
+        }
+
+        let mode = AntseedMode(parts: parts)
+        let fetchTask = Task { await mode.refreshMarket() }
+        await eventually { startedFetch.withLock { $0 } }
+        await mode.enforce(allowsCloud: false, allowsServing: false)
+        await fetchTask.value
+        #expect(mode.market == nil)
+        #expect(!mode.loadingMarket)
+
+        await mode.refreshModels()
+        #expect(mode.downloadedModels == [downloaded])
+        let started = await mode.startDownloadedCloakModel(downloaded.id)
+        #expect(started == runningManaged)
+        #expect(started?.isManagedByCloak == true)
+        #expect(mode.localModels.contains(runningManaged))
+        #expect(mode.downloadedModels.isEmpty)
+        #expect(
+            ColonyMemorySizing.estimatedLeaseBytes(
+                service: "qwen3.5-9b", pin: "", modelName: runningManaged.model, managedByCloak: true
+            ) == ColonyMemorySizing.managedWorkerOverheadBytes
+        )
+    }
 }

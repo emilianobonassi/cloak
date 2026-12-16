@@ -312,6 +312,12 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
         failureReason = "Serving worker is still alive after stop grace; Mac reservation denied."
     }
 
+    private mutating func stopWith(_ next: JobState = .stopped, reason: String) -> JobState {
+        state = next
+        failureReason = reason
+        return next
+    }
+
     @discardableResult
     public mutating func completePreFlight(
         posture: PolicySnapshot,
@@ -321,19 +327,16 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
         hasVerifiedTorWrapper: Bool = false
     ) -> Result<JobState, AntseedPostureBlock> {
         if case .failure(let block) = posture.evaluateAntseedSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
-            state = .stopped
-            failureReason = "Blocked by Cloak posture: \(block.rawValue)"
+            _ = stopWith(reason: "Blocked by Cloak posture: \(block.rawValue)")
             return .failure(block)
         }
         if let lease = yieldLease, lease.state != .yieldedHeld {
-            state = lease.state == .stopUnconfirmed ? .stopUnconfirmed : .stopped
-            failureReason = "Serving yield lease is not confirmed stopped (\(lease.state.rawValue)); cannot proceed."
-            return .success(state)
+            let next: JobState = lease.state == .stopUnconfirmed ? .stopUnconfirmed : .stopped
+            let msg = "Serving yield lease is not confirmed stopped (\(lease.state.rawValue)); cannot proceed."
+            return .success(stopWith(next, reason: msg))
         }
         guard disclosureClean else {
-            state = .stopped
-            failureReason = "Blocked by Privacy Shield disclosure pre-flight."
-            return .success(state)
+            return .success(stopWith(reason: "Blocked by Privacy Shield disclosure pre-flight."))
         }
         self.proposal = proposal
         state = needsHumanApproval ? .awaitingApproval : .running
@@ -466,30 +469,15 @@ public struct AntseedBuildReserveBatchJob: Codable, Equatable, Sendable {
     ) -> JobState {
         guard state == .suspendedOnSleep else { return state }
         state = .reconciling
-        if clockRollbackDetected {
-            state = .stopped
-            failureReason = "SpendLedger clock rollback detected on wake."
-            return state
-        }
-        guard grantStillActive else {
-            state = .stopped
-            failureReason = "Grant expired or revoked during sleep."
-            return state
-        }
+        if clockRollbackDetected { return stopWith(reason: "SpendLedger clock rollback detected on wake.") }
+        guard grantStillActive else { return stopWith(reason: "Grant expired or revoked during sleep.") }
         if case .failure(let block) = posture.evaluateAntseedSubprocessAccess(hasVerifiedTorWrapper: hasVerifiedTorWrapper) {
-            state = .stopped
-            failureReason = "Posture changed during sleep: \(block.rawValue)"
-            return state
+            return stopWith(reason: "Posture changed during sleep: \(block.rawValue)")
         }
-        if remainingItemCount > 0 {
-            state = .running
-        } else if items.contains(where: { $0.status == .ambiguous }) {
-            state = completedItemCount > 0 ? .partialCompleted : .reconciling
-        } else if !items.isEmpty && items.allSatisfy({ $0.status == .completed }) {
-            state = .completed
-        } else {
-            state = completedItemCount > 0 ? .partialCompleted : .failed
-        }
+        if remainingItemCount > 0 { state = .running }
+        else if items.contains(where: { $0.status == .ambiguous }) { state = completedItemCount > 0 ? .partialCompleted : .reconciling }
+        else if !items.isEmpty && items.allSatisfy({ $0.status == .completed }) { state = .completed }
+        else { state = completedItemCount > 0 ? .partialCompleted : .failed }
         return state
     }
 
