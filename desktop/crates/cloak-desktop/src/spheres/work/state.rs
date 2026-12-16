@@ -8,20 +8,20 @@
 use super::schema::{
     ActionBlocker, ActionGraphInput, ArkhaiSubTab, IsolatedTaskmarketDraft, LiveLoadState,
     LivePosture, WorkItemRow, WorkProposalDrawer, WorkTabId, arkhai_stage_label, build_work_rows,
-    check_visa_tempo_collision, evaluate_action_graph,
+    check_visa_tempo_collision, evaluate_action_graph, is_arkhai_deal_in_flight,
 };
 use crate::state::{AppSession, CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agents::{DetectedCodingTool, LocalToolDetector};
 use cloak_core::antseed_mcp::{AntseedOperationalHealthSnapshot, dispatch_antseed_mcp_tool};
 use cloak_core::app_platform::{
-    DomainMcpCallContext, MalibuHostJournal, MalibuHostProposal, dispatch_domain_mcp_tool_sync,
-    read_bounded_json, reject_symlink_path,
+    DomainMcpCallContext, EgressTransport, MalibuHostJournal, MalibuHostProposal,
+    dispatch_domain_mcp_tool_sync, evaluate_egress_policy, read_bounded_json, reject_symlink_path,
 };
-use cloak_core::arkhai::registry::fetch_live_listings;
+use cloak_core::arkhai::registry::{clear_live_orderbook_cache, fetch_live_listings};
 use cloak_core::arkhai::{
-    AgentDealProposal, AlkahestDeal, ArkhaiGpu, ArkhaiJournal, ArkhaiNetwork, ArkhaiSnapshot,
-    ComputeIntentRequest, ComputeRouteRecommendation, CreateDealRequest,
+    AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiGpu, ArkhaiJournal, ArkhaiNetwork,
+    ArkhaiSnapshot, ComputeIntentRequest, ComputeRouteRecommendation, CreateDealRequest,
     DEFAULT_ARKHAI_REGISTRY_URL, HardwareProbeInput, LiveOrderbookSnapshot, QuoteExtractionResult,
     build_ephemeral_node_spec, build_shielded_funding_plan, evaluate_arkhai_network_posture,
     extract_and_scrub_quotes, format_usd_cents, route_compute_intent, verify_arkhai_contract,
@@ -48,8 +48,8 @@ use cloak_core::poidh::{
     poidh_wallet_status, validate_proof_url,
 };
 use cloak_core::science::{
-    ScienceController, ScienceIdentityStatus, ScienceOpJournal, ScienceOperation,
-    ScienceRuntimeConfig,
+    ScienceController, ScienceIdentityStatus, ScienceNetworkGate, ScienceOpJournal,
+    ScienceOperation, SciencePrivacyProfile, ScienceRuntimeConfig,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::taskmarket::{
@@ -60,7 +60,7 @@ use cloak_core::taskmarket::{
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_platform::chrome::CloakDestination;
-use cloak_ui_kit::{BreakUiMode, human_plural};
+use cloak_ui_kit::{BreakUiMode, end_truncate, human_plural};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -251,7 +251,7 @@ pub(crate) struct ImdLocalReadout {
     pub journal: ImdJournalState,
     pub proposals: Vec<ImdRequestProposal>,
     pub wallet_seal_present: bool,
-    pub quarantine_count: usize,
+    pub quarantined_items: Vec<(String, u64)>,
     pub capabilities: ImdCapabilityMatrix,
 }
 
@@ -333,11 +333,11 @@ pub struct WorkWorkbenchView {
     pub(crate) poidh_state: LiveLoadState<PoidhLocalReadout>,
     pub(crate) poidh_feed: LiveLoadState<PoidhFeedResult>,
     pub(crate) poidh_via_tor: bool,
-    pub(crate) poidh_preflight_note: Option<String>,
+    pub(crate) poidh_preflight_note: Option<(bool, String)>,
     pub(crate) imd_state: LiveLoadState<ImdLocalReadout>,
     pub(crate) imd_live_inspect: LiveLoadState<ImdInspectReply>,
     pub(crate) imd_via_tor: bool,
-    pub(crate) imd_draft_note: Option<String>,
+    pub(crate) imd_draft_note: Option<(bool, String)>,
     pub(crate) malibu_state: LiveLoadState<MalibuLocalReadout>,
     pub(crate) taskmarket_via_tor: bool,
     pub(crate) status_notice: Option<String>,
@@ -350,6 +350,7 @@ pub struct WorkWorkbenchView {
     pub(crate) last_profile: SecurityProfile,
     pub(crate) last_offline: bool,
     pub(crate) last_tor_available: bool,
+    pub(crate) last_locked: bool,
     pub(crate) pending_sync_search: Option<String>,
     pub(crate) scroll_handle: VirtualListScrollHandle,
     pub(crate) search_input: Option<Entity<InputState>>,
@@ -761,6 +762,7 @@ impl WorkWorkbenchView {
             last_profile: initial_sess.security_profile,
             last_offline: initial_sess.offline_session_enforced,
             last_tor_available: initial_sess.tor_available,
+            last_locked: initial_sess.locked,
             pending_sync_search: None,
             scroll_handle: VirtualListScrollHandle::new(),
             search_input: None,
@@ -772,6 +774,7 @@ impl WorkWorkbenchView {
     }
 
     fn fail(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = None;
         self.error_notice = Some(msg.into());
         cx.notify();
     }
@@ -1000,11 +1003,13 @@ impl WorkWorkbenchView {
         let downgraded = sess.offline_session_enforced
             || sess.security_profile != SecurityProfile::PrivateCloud
             || sess.locked;
-        let drifted = sess.policy_epoch != self.last_policy_epoch
-            || sess.service_generation != self.last_service_generation
-            || sess.security_profile != self.last_profile
+        let posture_changed = sess.security_profile != self.last_profile
             || sess.offline_session_enforced != self.last_offline
             || sess.tor_available != self.last_tor_available;
+        let drifted = sess.policy_epoch != self.last_policy_epoch
+            || sess.service_generation != self.last_service_generation
+            || posture_changed
+            || sess.locked != self.last_locked;
         if !drifted && !(sess.locked && self.proposal_drawer.is_some()) {
             return false;
         }
@@ -1012,7 +1017,9 @@ impl WorkWorkbenchView {
             self.invalidate_in_flight();
             if downgraded {
                 self.arkhai_orderbook = LiveLoadState::NotLoaded;
+                clear_live_orderbook_cache();
                 self.arkhai_confirming_clear_deals = false;
+                self.arkhai_route = None;
                 self.poidh_feed = LiveLoadState::NotLoaded;
                 self.imd_live_inspect = LiveLoadState::NotLoaded;
                 self.sync_tab_rows(WorkTabId::Poidh);
@@ -1020,13 +1027,38 @@ impl WorkWorkbenchView {
                     self.proposal_drawer = None;
                     self.bio_template_preview = None;
                 }
+            } else if posture_changed {
+                self.arkhai_route = None;
             }
+            let now = chrono::Utc::now();
             if let LiveLoadState::Loaded(snap) = &mut self.arkhai_snapshot {
-                snap.posture = evaluate_arkhai_network_posture(
+                let posture = evaluate_arkhai_network_posture(
                     sess.security_profile,
                     sess.offline_session_enforced,
                     sess.tor_available,
                 );
+                let has_pending_expiry = snap.deals.iter().any(|d| {
+                    let live_ok = !d.live_broadcast
+                        || d.broadcast_status.as_deref() == Some("confirmed")
+                        || d.escrow_uid.is_some();
+                    live_ok
+                        && matches!(
+                            d.stage,
+                            AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck
+                        )
+                        && chrono::DateTime::parse_from_rfc3339(&d.terms.reclaim_deadline_utc)
+                            .ok()
+                            .is_some_and(|dl| now >= dl.with_timezone(&chrono::Utc))
+                });
+                if !has_pending_expiry
+                    && let Some(data_dir) = self.service.db_path().parent()
+                    && let Ok(fresh) =
+                        ArkhaiJournal::open(data_dir).and_then(|j| j.snapshot(posture.clone(), now))
+                {
+                    *snap = fresh;
+                } else {
+                    snap.posture = posture;
+                }
             }
             let imd_tor_proxy = self.live_tor_proxy_uri(sess.tor_available);
             if let LiveLoadState::Loaded(imd) = &mut self.imd_state {
@@ -1037,6 +1069,36 @@ impl WorkWorkbenchView {
                     tor_socks_proxy: imd_tor_proxy,
                 };
                 imd.capabilities = policy.to_network_policy().capabilities(None, &[]);
+            }
+            if let LiveLoadState::Loaded(malibu) = &mut self.malibu_state {
+                let eg = evaluate_egress_policy(
+                    sess.security_profile,
+                    sess.offline_session_enforced,
+                    false,
+                    false,
+                    EgressTransport::DirectPrivateCloudOnly,
+                );
+                malibu.egress_allowed = eg.allowed;
+                malibu.egress_reason = eg.reason;
+            }
+            if let LiveLoadState::Loaded(pearl) = &mut self.pearl_state
+                && let Some(data_dir) = self.service.db_path().parent()
+                && read_bounded_json::<PearlPersistedState>(
+                    &pearl_state_path(data_dir),
+                    4 * 1024 * 1024,
+                )
+                .is_ok()
+            {
+                let ctx = PearlMcpDispatchContext {
+                    data_dir,
+                    security_profile: sess.security_profile,
+                    has_api_key: pearl.has_api_key,
+                    is_remote_lease: false,
+                    offline_session_enforced: sess.offline_session_enforced,
+                    tor_running: sess.tor_available,
+                };
+                let ready = evaluate_pearl_readiness(&ctx, &pearl.persisted, now);
+                apply_pearl_readiness_json(pearl, &ready);
             }
         }
         if let Some(drawer) = self.proposal_drawer.as_mut()
@@ -1056,6 +1118,7 @@ impl WorkWorkbenchView {
         self.last_profile = sess.security_profile;
         self.last_offline = sess.offline_session_enforced;
         self.last_tor_available = sess.tor_available;
+        self.last_locked = sess.locked;
         true
     }
 
@@ -1213,6 +1276,11 @@ impl WorkWorkbenchView {
                         .iter()
                         .map(|(k, v)| WorkItemRow::from_imd_cached(k, v)),
                 );
+                rows.extend(
+                    i.quarantined_items
+                        .iter()
+                        .map(|(name, bytes)| WorkItemRow::from_imd_quarantined(name, *bytes)),
+                );
                 rows
             }),
             WorkTabId::Malibu => self.malibu_state.loaded().map_or_else(Vec::new, |m| {
@@ -1321,7 +1389,7 @@ impl WorkWorkbenchView {
             caps: self.service.platform_capabilities(),
             pending_reconcile_count: self.pending_reconcile_count(self.active_tab),
             has_tempo_collision: !self.visa_active_tempo_tasks.is_empty(),
-            pearl_cap_reached: self.is_pearl_cap_reached(),
+            pearl_cap_reached: self.active_tab == WorkTabId::Pearl && self.is_pearl_cap_reached(),
             has_open_proposal: self.proposal_drawer.is_some(),
         })
     }
@@ -1333,11 +1401,15 @@ impl WorkWorkbenchView {
     /// Strictly side-effect-free Pearl spend summary & cap from `pearl_state.json`
     /// (zero disk writes or quarantine mutations on blank or corrupt profiles).
     pub(crate) fn read_only_pearl_spend(&self) -> Option<(PearlSpendSummary, u64)> {
-        if let Some(ro) = self.pearl_state.loaded() {
-            return Some((
-                ro.spend.clone(),
-                ro.persisted.profile.daily_spend_cap_micro_usd,
-            ));
+        match &self.pearl_state {
+            LiveLoadState::Loaded(ro) => {
+                return Some((
+                    ro.spend.clone(),
+                    ro.persisted.profile.daily_spend_cap_micro_usd,
+                ));
+            }
+            LiveLoadState::Error { .. } => return None,
+            LiveLoadState::NotLoaded => {}
         }
         let data_dir = self.data_dir()?;
         let path = pearl_state_path(&data_dir);
@@ -2073,22 +2145,37 @@ impl WorkWorkbenchView {
             return;
         }
         if self.break_ui_mode == BreakUiMode::Normal {
-            let not_loaded = match self.active_tab {
-                WorkTabId::Bio => matches!(self.bio_state, LiveLoadState::NotLoaded),
-                WorkTabId::Pearl => matches!(self.pearl_state, LiveLoadState::NotLoaded),
-                WorkTabId::Poidh => matches!(self.poidh_state, LiveLoadState::NotLoaded),
-                WorkTabId::Imd => matches!(self.imd_state, LiveLoadState::NotLoaded),
-                WorkTabId::Malibu => matches!(self.malibu_state, LiveLoadState::NotLoaded),
-                _ => false,
+            let tab_state: Option<(bool, Option<&str>)> = match self.active_tab {
+                WorkTabId::Bio => Some((self.bio_state.loaded().is_some(), self.bio_state.error())),
+                WorkTabId::Pearl => Some((
+                    self.pearl_state.loaded().is_some(),
+                    self.pearl_state.error(),
+                )),
+                WorkTabId::Poidh => Some((
+                    self.poidh_state.loaded().is_some(),
+                    self.poidh_state.error(),
+                )),
+                WorkTabId::Imd => Some((self.imd_state.loaded().is_some(), self.imd_state.error())),
+                WorkTabId::Malibu => Some((
+                    self.malibu_state.loaded().is_some(),
+                    self.malibu_state.error(),
+                )),
+                _ => None,
             };
-            if not_loaded {
-                self.status_notice = Some(format!(
-                    "{} local state is not loaded yet — click Load Snapshot first.",
-                    self.active_tab.spec().label
-                ));
-                self.error_notice = None;
-                cx.notify();
-                return;
+            if let Some((loaded, err)) = tab_state {
+                if let Some(reason) = err {
+                    let msg = format!("{} snapshot error: {reason}", self.active_tab.spec().label);
+                    return self.fail(msg, cx);
+                }
+                if !loaded {
+                    self.status_notice = Some(format!(
+                        "{} local state is not loaded yet — click Load Snapshot first.",
+                        self.active_tab.spec().label
+                    ));
+                    self.error_notice = None;
+                    cx.notify();
+                    return;
+                }
             }
         }
         let online = !snap.offline_session_enforced
@@ -2249,6 +2336,7 @@ impl WorkWorkbenchView {
                 self.arkhai_snapshot = LiveLoadState::Error {
                     reason: reason.clone(),
                 };
+                self.status_notice = None;
                 self.error_notice = Some(format!("Arkhai snapshot failed: {reason}"));
             }
         }
@@ -2292,6 +2380,33 @@ impl WorkWorkbenchView {
         Apply: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         Teardown: FnOnce(&mut Self) + 'static,
     {
+        self.spawn_private_cloud_fetch_with_abort(
+            snap,
+            loading_msg,
+            None,
+            work,
+            on_teardown,
+            on_result,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_private_cloud_fetch_with_abort<T, Fut, Apply, Teardown>(
+        &mut self,
+        snap: &ServiceSnapshot,
+        loading_msg: String,
+        extra_abort: Option<Box<dyn FnOnce() + Send>>,
+        work: Fut,
+        on_teardown: Teardown,
+        on_result: Apply,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
+        Apply: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        Teardown: FnOnce(&mut Self) + 'static,
+    {
         let token = self.invalidate_in_flight();
         self.refresh_busy = true;
         self.error_notice = None;
@@ -2301,7 +2416,12 @@ impl WorkWorkbenchView {
         let handle = self.service.runtime_bridge().spawn(async move {
             let _ = tx.send(work.await).await;
         });
-        self.in_flight_abort = Some(Box::new(move || handle.abort()));
+        self.in_flight_abort = Some(Box::new(move || {
+            if let Some(cancel) = extra_abort {
+                cancel();
+            }
+            handle.abort();
+        }));
         cx.spawn(async move |weak, cx| {
             let Ok(out) = rx.recv().await else { return };
             let _ = weak.update(cx, |this, cx| {
@@ -2311,6 +2431,13 @@ impl WorkWorkbenchView {
                 let Ok(live) = this.service.snapshot() else {
                     this.refresh_busy = false;
                     this.in_flight_abort = None;
+                    if this
+                        .status_notice
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("Loading "))
+                    {
+                        this.status_notice = None;
+                    }
                     cx.notify();
                     return;
                 };
@@ -2322,6 +2449,13 @@ impl WorkWorkbenchView {
                 {
                     this.refresh_busy = false;
                     this.in_flight_abort = None;
+                    if this
+                        .status_notice
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("Loading "))
+                    {
+                        this.status_notice = None;
+                    }
                     on_teardown(this);
                     cx.notify();
                     return;
@@ -2403,6 +2537,7 @@ impl WorkWorkbenchView {
                     this.arkhai_orderbook = LiveLoadState::Error {
                         reason: reason.clone(),
                     };
+                    this.status_notice = None;
                     this.error_notice = Some(format!("Arkhai orderbook fetch failed: {reason}"));
                 }
             },
@@ -2523,19 +2658,32 @@ impl WorkWorkbenchView {
             live_broadcast,
             proposal_source: Some("Cloak Desktop Work".into()),
         };
+        let ro_net_downgraded = self
+            .arkhai_snapshot
+            .loaded()
+            .is_some_and(|s| s.config.live_mode && !s.config.network.live_escrow_supported());
         match ArkhaiJournal::open(&data_dir).and_then(|j| j.create_deal(req, chrono::Utc::now())) {
             Ok(deal) => {
                 self.arkhai_sub_tab = ArkhaiSubTab::Deals;
                 self.load_arkhai_snapshot(cx);
-                self.status_notice = Some(format!(
-                    "Staged {} ({}) — open Review & Lock to authorize.",
-                    deal.deal_id,
-                    if deal.live_broadcast {
-                        "Live On-Chain"
-                    } else {
-                        "Local Simulation"
-                    }
-                ));
+                self.status_notice = Some(if deal.live_broadcast {
+                    format!(
+                        "Staged {} (Live On-Chain on {}) — open Review & Lock to verify pins.",
+                        deal.deal_id,
+                        deal.network.label()
+                    )
+                } else if ro_net_downgraded {
+                    format!(
+                        "Staged {} (Local Simulation — {} is read-only for escrow) — open Review & Lock.",
+                        deal.deal_id,
+                        deal.network.label()
+                    )
+                } else {
+                    format!(
+                        "Staged {} (Local Simulation) — open Review & Lock to authorize.",
+                        deal.deal_id
+                    )
+                });
                 cx.notify();
             }
             Err(err) => self.fail(format!("Could not stage Arkhai deal: {err}"), cx),
@@ -2598,6 +2746,24 @@ impl WorkWorkbenchView {
                     return self.fail("Arkhai deal not found in local journal.", cx);
                 };
                 if deal.live_broadcast {
+                    if is_arkhai_deal_in_flight(&deal) {
+                        return self.fail(
+                            "A live approval or escrow transaction is already in flight for this deal.",
+                            cx,
+                        );
+                    }
+                    if deal.stage != AlkahestStage::Demand {
+                        return self.fail("Live escrow lock requires Demand stage.", cx);
+                    }
+                    if deal.approve_tx_hash.is_some()
+                        || deal.escrow_tx_hash.is_some()
+                        || deal.escrow_uid.is_some()
+                    {
+                        return self.fail(
+                            "Live approval or escrow transaction is already recorded for this deal.",
+                            cx,
+                        );
+                    }
                     let cid = deal.network.chain_id();
                     let addr = deal
                         .escrow_contract
@@ -2606,6 +2772,16 @@ impl WorkWorkbenchView {
                         .unwrap_or("");
                     if let Err(err) = verify_arkhai_contract(cid, addr, true) {
                         return self.fail(format!("Live contract pin check refused: {err}"), cx);
+                    }
+                    let deadline_ok =
+                        chrono::DateTime::parse_from_rfc3339(&deal.terms.reclaim_deadline_utc)
+                            .ok()
+                            .is_some_and(|dl| now < dl.with_timezone(&chrono::Utc));
+                    if !deadline_ok {
+                        return self.fail(
+                            "Deal reclaim deadline has already passed; re-stage fresh terms.",
+                            cx,
+                        );
                     }
                     if deal.step_a_approved_at_utc.is_none()
                         && let Err(err) = journal.approve_step_a(
@@ -2666,14 +2842,65 @@ impl WorkWorkbenchView {
                     return self.fail("Arkhai deal not found in local journal.", cx);
                 };
                 if deal.live_broadcast {
+                    if is_arkhai_deal_in_flight(&deal) {
+                        return self.fail(
+                            "A live reclaim transaction is already pending for this deal.",
+                            cx,
+                        );
+                    }
+                    if !matches!(
+                        deal.stage,
+                        AlkahestStage::Reclaimable | AlkahestStage::Disputed
+                    ) {
+                        return self
+                            .fail("Live reclaim requires Reclaimable or Disputed stage.", cx);
+                    }
+                    let cid = deal.network.chain_id();
+                    let addr = deal
+                        .escrow_contract
+                        .as_deref()
+                        .or_else(|| deal.network.escrow_contract())
+                        .unwrap_or("");
+                    if let Err(err) = verify_arkhai_contract(cid, addr, true) {
+                        return self.fail(
+                            format!("Live reclaim contract pin check refused: {err}"),
+                            cx,
+                        );
+                    }
+                    let Ok(dl) =
+                        chrono::DateTime::parse_from_rfc3339(&deal.terms.reclaim_deadline_utc)
+                    else {
+                        return self.fail("Invalid reclaimDeadlineUtc on live deal.", cx);
+                    };
+                    if now < dl.with_timezone(&chrono::Utc) {
+                        return self.fail(
+                            format!(
+                                "On-chain reclaim unlocks after {} UTC (reclaiming early reverts on-chain).",
+                                deal.terms.reclaim_deadline_utc
+                            ),
+                            cx,
+                        );
+                    }
+                    if deal
+                        .escrow_uid
+                        .as_deref()
+                        .is_none_or(|u| u.trim().is_empty())
+                    {
+                        return self.fail(
+                            "Missing on-chain escrowUid. Confirm the escrow receipt first.",
+                            cx,
+                        );
+                    }
                     let msg = format!(
-                        "Live reclaim review verified for {}. Submit on-chain reclaim via dedicated EOA wallet signer.",
-                        deal.deal_id
+                        "Live reclaim preconditions verified for {} on {}. Submit on-chain reclaim via dedicated EOA wallet signer.",
+                        deal.deal_id,
+                        deal.network.label()
                     );
                     if let Some(d) = self.proposal_drawer.as_mut() {
                         d.outcome_status = Some(msg.clone());
                     }
                     self.status_notice = Some(msg);
+                    self.error_notice = None;
                     cx.notify();
                 } else {
                     match journal.settle_or_reclaim(&deal.deal_id, "reclaim", now) {
@@ -2711,19 +2938,32 @@ impl WorkWorkbenchView {
             return self.fail("Deal not found.", cx);
         };
         let raw = self.filter_query.trim();
-        let probe = if !raw.is_empty() {
-            HardwareProbeInput {
-                raw_text: Some(raw.to_owned()),
-                ..HardwareProbeInput::default()
-            }
+        if raw.is_empty() {
+            let hint = if deal.terms.gpu_count > 1 {
+                format!(
+                    "Paste {} nvidia-smi GPU lines separated by ';' \
+                     (e.g. 'NVIDIA {}, {} GiB, ECC Enabled; ...') in the bar above before verifying.",
+                    deal.terms.gpu_count,
+                    deal.terms.gpu.as_str(),
+                    deal.terms.gpu.expected_min_vram_gb()
+                )
+            } else {
+                format!(
+                    "Paste nvidia-smi output (e.g. 'NVIDIA {}, {} GiB, ECC Enabled') in the bar above before verifying hardware.",
+                    deal.terms.gpu.as_str(),
+                    deal.terms.gpu.expected_min_vram_gb()
+                )
+            };
+            return self.fail(hint, cx);
+        }
+        let normalized_raw = if !raw.contains('\n') && raw.contains(';') {
+            raw.replace(';', "\n")
         } else {
-            HardwareProbeInput {
-                gpu_model: Some(format!("NVIDIA {}", deal.terms.gpu.as_str())),
-                gpu_count: Some(deal.terms.gpu_count),
-                vram_gb_per_gpu: Some(deal.terms.gpu.expected_min_vram_gb()),
-                ecc_enabled: Some(true),
-                ..HardwareProbeInput::default()
-            }
+            raw.to_owned()
+        };
+        let probe = HardwareProbeInput {
+            raw_text: Some(normalized_raw),
+            ..HardwareProbeInput::default()
         };
         match journal.record_hardware_probe(deal_id, &probe, chrono::Utc::now()) {
             Ok(updated) => {
@@ -2824,9 +3064,35 @@ impl WorkWorkbenchView {
             self.arkhai_confirming_clear_deals = false;
             return self.fail("Profile data directory is unavailable.", cx);
         };
+        let sess = self.session.read(cx).clone();
+        let posture = evaluate_arkhai_network_posture(
+            sess.security_profile,
+            sess.offline_session_enforced,
+            sess.tor_available,
+        );
+        match ArkhaiJournal::open(&data_dir).and_then(|j| j.snapshot(posture, chrono::Utc::now())) {
+            Ok(live) if live.action_graph.in_flight_tx_count > 0 => {
+                self.arkhai_confirming_clear_deals = false;
+                self.arkhai_snapshot = LiveLoadState::Loaded(live);
+                self.sync_tab_rows(WorkTabId::Arkhai);
+                return self.fail(
+                    "Cannot clear Arkhai journal while on-chain transactions are in flight.",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.arkhai_confirming_clear_deals = false;
+                return self.fail(
+                    format!("Could not verify Arkhai journal before clear: {err}"),
+                    cx,
+                );
+            }
+            Ok(_) => {}
+        }
         self.arkhai_confirming_clear_deals = false;
         match ArkhaiJournal::open(&data_dir).and_then(|j| j.clear_journal()) {
             Ok(()) => {
+                clear_live_orderbook_cache();
                 self.arkhai_orderbook = LiveLoadState::NotLoaded;
                 self.load_arkhai_snapshot(cx);
                 self.status_notice = Some("Cleared local Arkhai deals and proposals.".into());
@@ -2867,13 +3133,17 @@ impl WorkWorkbenchView {
             let nb_svc = NotebookService::open_live(&data_dir).map_err(|e| e.to_string())?;
             let notebooks = nb_svc.list().to_vec();
             let hub_config = load_hub_config(&data_dir);
+            let sci_dir = data_dir.join("science");
+            let runtime_config: ScienceRuntimeConfig =
+                read_bounded_json(&sci_dir.join("config.json"), 1024 * 1024)
+                    .map_err(|e| format!("science/config.json: {e}"))?
+                    .unwrap_or_default();
             let sci_ctrl = ScienceController::open(&data_dir).map_err(|e| e.to_string())?;
             let identities = sci_ctrl.identities();
             let ops = ScienceOpJournal::open_live(&data_dir)
                 .map_err(|e| e.to_string())?
                 .list()
                 .to_vec();
-            let sci_dir = data_dir.join("science");
             let local_labs: Vec<serde_json::Value> =
                 read_bounded_json(&sci_dir.join("local-labs.json"), 2 * 1024 * 1024)
                     .map_err(|e| format!("science/local-labs.json: {e}"))?
@@ -2894,7 +3164,7 @@ impl WorkWorkbenchView {
                 local_labs_count: local_labs.len(),
                 openlabs_drafts_count: drafts.len(),
                 cached_research_count: cached.len(),
-                runtime_config: sci_ctrl.config,
+                runtime_config,
             })
         };
         match load() {
@@ -2913,10 +3183,32 @@ impl WorkWorkbenchView {
                 self.bio_state = LiveLoadState::Error {
                     reason: reason.clone(),
                 };
+                self.status_notice = None;
                 self.error_notice = Some(format!("Bio & Molecule load failed: {reason}"));
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn evaluate_bio_gate(&self, sess: &AppSession) -> ScienceNetworkGate {
+        let (tor_port, tor_unix) = self.live_managed_tor_endpoint();
+        let (privacy_prof, require_tor, allow_anon) = match self.bio_state.loaded() {
+            Some(b) => (
+                b.runtime_config.privacy_profile,
+                b.runtime_config.require_tor,
+                b.runtime_config.allow_anon_public_reads,
+            ),
+            None => (SciencePrivacyProfile::LocalOnly, false, false),
+        };
+        ScienceNetworkGate::evaluate(
+            sess.security_profile,
+            sess.offline_session_enforced,
+            privacy_prof,
+            require_tor,
+            sess.tor_available.then_some(tor_port).flatten(),
+            sess.tor_available.then_some(tor_unix.as_deref()).flatten(),
+            allow_anon,
+        )
     }
 
     /// Pure in-memory template preview — zero disk writes.
@@ -3041,32 +3333,18 @@ impl WorkWorkbenchView {
         let detected_tools =
             LocalToolDetector::detect_installed(&home_dir, &door_base, &openai_base, None, true);
         let receipt_count = persisted.recent_receipts.len();
-        let ro = PearlLocalReadout {
+        let mut ro = PearlLocalReadout {
             persisted,
             spend,
             has_api_key,
-            readiness_state: ready_val
-                .get("state")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned(),
-            readiness_summary: ready_val
-                .get("summary")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("Pearl readiness evaluated.")
-                .to_owned(),
-            readiness_next_step: ready_val
-                .get("nextStep")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            blocker_count: ready_val
-                .get("blockers")
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, Vec::len),
+            readiness_state: String::new(),
+            readiness_summary: String::new(),
+            readiness_next_step: String::new(),
+            blocker_count: 0,
             detected_tools,
             state_file_exists,
         };
+        apply_pearl_readiness_json(&mut ro, &ready_val);
         self.pearl_state = LiveLoadState::Loaded(ro);
         self.sync_tab_rows(WorkTabId::Pearl);
         self.status_notice = Some(format!(
@@ -3222,11 +3500,21 @@ impl WorkWorkbenchView {
         let load = || -> Result<PoidhLocalReadout, String> {
             let poidh_dir = data_dir.join("poidh");
             let pin_path = poidh_dir.join("pinning.seal");
-            let pinning = (reject_symlink_path(&pin_path).is_ok() && pin_path.is_file())
-                .then(|| poidh_pinning_status(&data_dir));
+            let pinning = if std::fs::symlink_metadata(&pin_path).is_ok() {
+                reject_symlink_path(&pin_path).map_err(|e| format!("poidh/pinning.seal: {e}"))?;
+                pin_path.is_file().then(|| poidh_pinning_status(&data_dir))
+            } else {
+                None
+            };
             let wallet_path = poidh_dir.join("wallet.seal");
-            let wallet = (reject_symlink_path(&wallet_path).is_ok() && wallet_path.is_file())
-                .then(|| poidh_wallet_status(&data_dir));
+            let wallet = if std::fs::symlink_metadata(&wallet_path).is_ok() {
+                reject_symlink_path(&wallet_path).map_err(|e| format!("poidh/wallet.seal: {e}"))?;
+                wallet_path
+                    .is_file()
+                    .then(|| poidh_wallet_status(&data_dir))
+            } else {
+                None
+            };
             let ops: Vec<PoidhOpRecord> =
                 read_bounded_json(&poidh_dir.join("ops.json"), 4 * 1024 * 1024)
                     .map_err(|e| format!("poidh/ops.json: {e}"))?
@@ -3259,6 +3547,7 @@ impl WorkWorkbenchView {
                 self.poidh_state = LiveLoadState::Error {
                     reason: reason.clone(),
                 };
+                self.status_notice = None;
                 self.error_notice = Some(format!("POIDH local state error: {reason}"));
             }
         }
@@ -3273,8 +3562,21 @@ impl WorkWorkbenchView {
                 cx,
             );
         }
-        let msg = if raw.starts_with("https://poidh.xyz/") {
-            match PoidhCanonicalId::parse_link(raw) {
+        let lower = raw.to_ascii_lowercase();
+        let is_poidh_link = lower.starts_with("https://poidh.xyz/")
+            || lower.starts_with("http://poidh.xyz/")
+            || lower.starts_with("poidh.xyz/");
+        let msg = if is_poidh_link {
+            let normalized = if let Some(rest) = raw
+                .get(..18)
+                .filter(|p| p.eq_ignore_ascii_case("https://poidh.xyz/"))
+                .and_then(|_| raw.get(18..))
+            {
+                format!("https://poidh.xyz/{rest}")
+            } else {
+                raw.to_owned()
+            };
+            match PoidhCanonicalId::parse_link(&normalized) {
                 Ok(id) => format!(
                     "Verified POIDH v3 link: {} #{} (contract ID {}, {}).",
                     id.network.display_name(),
@@ -3283,7 +3585,7 @@ impl WorkWorkbenchView {
                     id.contract_address
                 ),
                 Err(err) => {
-                    self.poidh_preflight_note = Some(format!("Rejected: {err}"));
+                    self.poidh_preflight_note = Some((false, format!("Rejected: {err}")));
                     return self.fail(err.to_string(), cx);
                 }
             }
@@ -3296,12 +3598,12 @@ impl WorkWorkbenchView {
                     rep.warnings.join(" ")
                 ),
                 Err(err) => {
-                    self.poidh_preflight_note = Some(format!("Rejected: {err}"));
+                    self.poidh_preflight_note = Some((false, format!("Rejected: {err}")));
                     return self.fail(err.to_string(), cx);
                 }
             }
         };
-        self.poidh_preflight_note = Some(msg.clone());
+        self.poidh_preflight_note = Some((true, msg.clone()));
         self.status_notice = Some(msg);
         self.error_notice = None;
         cx.notify();
@@ -3372,6 +3674,7 @@ impl WorkWorkbenchView {
                     this.poidh_feed = LiveLoadState::Error {
                         reason: reason.clone(),
                     };
+                    this.status_notice = None;
                     this.error_notice = Some(format!("POIDH feed failed: {reason}"));
                 }
             },
@@ -3409,20 +3712,31 @@ impl WorkWorkbenchView {
                     .map_err(|e| format!("imd/proposals.json: {e}"))?
                     .unwrap_or_default();
             let wallet_path = imd_dir.join("wallet.seal");
-            let wallet_seal_present = reject_symlink_path(&wallet_path).is_ok()
-                && std::fs::symlink_metadata(&wallet_path).is_ok_and(|m| m.file_type().is_file());
-            let q_dir = imd_dir.join("quarantine");
-            let quarantine_count = if reject_symlink_path(&q_dir).is_ok() && q_dir.is_dir() {
-                std::fs::read_dir(&q_dir)
-                    .map(|rd| {
-                        rd.flatten()
-                            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file() || ft.is_dir()))
-                            .count()
-                    })
-                    .unwrap_or(0)
+            let wallet_seal_present = if std::fs::symlink_metadata(&wallet_path).is_ok() {
+                reject_symlink_path(&wallet_path).map_err(|e| format!("imd/wallet.seal: {e}"))?;
+                std::fs::symlink_metadata(&wallet_path).is_ok_and(|m| m.file_type().is_file())
             } else {
-                0
+                false
             };
+            let q_dir = imd_dir.join("quarantine");
+            let mut quarantined_items: Vec<(String, u64)> = Vec::new();
+            if std::fs::symlink_metadata(&q_dir).is_ok() {
+                reject_symlink_path(&q_dir).map_err(|e| format!("imd/quarantine: {e}"))?;
+                if q_dir.is_dir()
+                    && let Ok(rd) = std::fs::read_dir(&q_dir)
+                {
+                    for entry in rd.flatten() {
+                        if let Ok(meta) = std::fs::symlink_metadata(entry.path())
+                            && (meta.file_type().is_file() || meta.file_type().is_dir())
+                        {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            quarantined_items.push((name, meta.len()));
+                        }
+                    }
+                    quarantined_items.sort_by(|a, b| a.0.cmp(&b.0));
+                    quarantined_items.truncate(64);
+                }
+            }
             let policy = ImdPolicyInput {
                 security_profile: sess.security_profile,
                 offline_session_enforced: sess.offline_session_enforced,
@@ -3436,13 +3750,13 @@ impl WorkWorkbenchView {
                 journal,
                 proposals: prop_file.proposals,
                 wallet_seal_present,
-                quarantine_count,
+                quarantined_items,
                 capabilities,
             })
         };
         match load() {
             Ok(ro) => {
-                let (cached, q_cnt) = (ro.cached_pages.len(), ro.quarantine_count);
+                let (cached, q_cnt) = (ro.cached_pages.len(), ro.quarantined_items.len());
                 self.imd_state = LiveLoadState::Loaded(ro);
                 self.sync_tab_rows(WorkTabId::Imd);
                 self.status_notice = Some(format!(
@@ -3456,6 +3770,7 @@ impl WorkWorkbenchView {
                 self.imd_state = LiveLoadState::Error {
                     reason: reason.clone(),
                 };
+                self.status_notice = None;
                 self.error_notice = Some(format!("IMD local state error: {reason}"));
             }
         }
@@ -3472,21 +3787,24 @@ impl WorkWorkbenchView {
         }
         match ImdController::check_draft_disclosure("report", brief, None, &[], &[]) {
             Ok(rep) => {
-                let verdict = if rep.disclosure_scan.passed {
-                    format!(
-                        "Disclosure check passed (token {}…). {}",
-                        &rep.draft_check_token[..12.min(rep.draft_check_token.len())],
+                if rep.disclosure_scan.passed {
+                    let verdict = format!(
+                        "Disclosure check passed (token {}). {}",
+                        end_truncate(&rep.draft_check_token, 12),
                         rep.boundary_notice
-                    )
+                    );
+                    self.imd_draft_note = Some((true, verdict.clone()));
+                    self.status_notice = Some(verdict);
+                    self.error_notice = None;
                 } else {
-                    format!(
-                        "Disclosure check flagged {} finding(s) — nothing sent.",
+                    let verdict = format!(
+                        "Disclosure check blocked {} finding(s) — nothing sent.",
                         rep.disclosure_scan.findings.len()
-                    )
-                };
-                self.imd_draft_note = Some(verdict.clone());
-                self.status_notice = Some(verdict);
-                self.error_notice = None;
+                    );
+                    self.imd_draft_note = Some((false, verdict.clone()));
+                    self.status_notice = None;
+                    self.error_notice = Some(verdict);
+                }
                 cx.notify();
             }
             Err(err) => self.fail(err, cx),
@@ -3516,12 +3834,19 @@ impl WorkWorkbenchView {
         if let Err(err) = policy.to_network_policy().check_allowed() {
             return self.fail(err.to_string(), cx);
         }
+        let req_id = format!(
+            "gpui-imd-{}-{}",
+            self.fetch_token.generation.saturating_add(1),
+            self.fetch_token.revision.saturating_add(1)
+        );
+        let cancel_id = req_id.clone();
         let msg = format!("Loading live IMD {} snapshot…", route.cache_key());
-        self.spawn_private_cloud_fetch(
+        self.spawn_private_cloud_fetch_with_abort(
             &snap,
             msg,
+            Some(Box::new(move || ImdController::cancel(&cancel_id))),
             async move {
-                ImdController::inspect_or_cached(&data_dir, &route, &policy, None)
+                ImdController::inspect_or_cached(&data_dir, &route, &policy, Some(&req_id))
                     .await
                     .map_err(|e| e.to_string())
             },
@@ -3538,6 +3863,7 @@ impl WorkWorkbenchView {
                     this.imd_live_inspect = LiveLoadState::Error {
                         reason: reason.clone(),
                     };
+                    this.status_notice = None;
                     this.error_notice = Some(format!("IMD live fetch failed: {reason}"));
                 }
             },
@@ -3556,7 +3882,7 @@ impl WorkWorkbenchView {
         };
         let sess = self.session.read(cx).clone();
         let home_dir = self.user_home_dir(&data_dir);
-        let ctx = self.antseed_mcp_ctx(&sess);
+        let ctx = self.domain_mcp_ctx(&sess, "cloak-desktop-work-malibu");
         let load = || -> Result<MalibuLocalReadout, String> {
             let desc = dispatch_domain_mcp_tool_sync(
                 &data_dir,
@@ -3630,6 +3956,7 @@ impl WorkWorkbenchView {
                 self.malibu_state = LiveLoadState::Error {
                     reason: reason.clone(),
                 };
+                self.status_notice = None;
                 self.error_notice = Some(format!("Malibu status error: {reason}"));
             }
         }
@@ -3723,14 +4050,14 @@ impl WorkWorkbenchView {
         }
     }
 
-    fn antseed_mcp_ctx(&self, sess: &AppSession) -> DomainMcpCallContext {
+    fn domain_mcp_ctx(&self, sess: &AppSession, caller_label: &str) -> DomainMcpCallContext {
         let (tor_socks_port, tor_socks_unix_path) = if sess.tor_available {
             self.live_managed_tor_endpoint()
         } else {
             (None, None)
         };
         DomainMcpCallContext {
-            caller_label: Some("cloak-desktop-work-antseed".into()),
+            caller_label: Some(caller_label.into()),
             is_remote: false,
             security_profile: Some(sess.security_profile),
             offline_session_enforced: sess.offline_session_enforced,
@@ -3740,6 +4067,10 @@ impl WorkWorkbenchView {
             private_terms: Vec::new(),
             private_corpus: Vec::new(),
         }
+    }
+
+    fn antseed_mcp_ctx(&self, sess: &AppSession) -> DomainMcpCallContext {
+        self.domain_mcp_ctx(sess, "cloak-desktop-work-antseed")
     }
 
     /// Side-effect-free Plane-A operational health readout via `cloak_core::antseed_mcp`.
@@ -3882,6 +4213,28 @@ impl WorkWorkbenchView {
             });
         }
     }
+}
+
+fn apply_pearl_readiness_json(ro: &mut PearlLocalReadout, ready_val: &serde_json::Value) {
+    ro.readiness_state = ready_val
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    ro.readiness_summary = ready_val
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Pearl readiness evaluated.")
+        .to_owned();
+    ro.readiness_next_step = ready_val
+        .get("nextStep")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    ro.blocker_count = ready_val
+        .get("blockers")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
 }
 
 fn usd_per_million_to_micros(val: &serde_json::Value, key: &str) -> Option<u64> {

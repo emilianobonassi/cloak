@@ -3,7 +3,7 @@
 
 use super::schema::{
     ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS,
-    WorkTabId, arkhai_stage_label,
+    WorkTabId, arkhai_stage_label, is_arkhai_deal_in_flight, parse_canonical_arkhai_quote_line,
 };
 use super::state::{AntseedOfferSort, AntseedSubTab, TaskDetailIntent, WorkWorkbenchView};
 use crate::state::AppSession;
@@ -22,7 +22,6 @@ use cloak_core::pearl::{PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency
 use cloak_core::poidh::evaluate_poidh_egress;
 use cloak_core::science::{
     COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
-    ScienceNetworkGate, SciencePrivacyProfile,
 };
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_ui_kit::{
@@ -990,8 +989,17 @@ impl WorkWorkbenchView {
                                 cx.listener(|this, _, _, cx| this.check_poidh_input(cx)),
                             )),
                     )
-                    .when_some(self.poidh_preflight_note.clone(), |el, note| {
-                        el.child(notice_banner(NoticeTone::InfoBlue, note, None, cx))
+                    .when_some(self.poidh_preflight_note.clone(), |el, (ok, note)| {
+                        el.child(notice_banner(
+                            if ok {
+                                NoticeTone::InfoBlue
+                            } else {
+                                NoticeTone::ErrorRed
+                            },
+                            note,
+                            None,
+                            cx,
+                        ))
                     })
                     .child(grouped_rows(
                         "poidh-group",
@@ -1257,12 +1265,14 @@ impl WorkWorkbenchView {
                             Btn::Ghost,
                             sess.locked,
                             cx.listener(|this, _, _, cx| {
-                                this.update_arkhai_config(
-                                    None,
-                                    None,
-                                    Some(Some(DEFAULT_ARKHAI_REGISTRY_URL.into())),
-                                    cx,
-                                );
+                                let raw = this.filter_query.trim();
+                                let url =
+                                    if raw.starts_with("http://") || raw.starts_with("https://") {
+                                        raw.to_owned()
+                                    } else {
+                                        DEFAULT_ARKHAI_REGISTRY_URL.to_owned()
+                                    };
+                                this.update_arkhai_config(None, None, Some(Some(url)), cx);
                             }),
                         ))
                     })
@@ -1283,7 +1293,7 @@ impl WorkWorkbenchView {
                     item.reference.clone(),
                     item.gpu,
                     item.gpu_count,
-                    item.max_hours.clamp(1, 8),
+                    self.arkhai_router_hours.max(1).min(item.max_hours.max(1)),
                     item.hourly_vm_cents,
                     item.fees_cents,
                 );
@@ -1434,14 +1444,20 @@ impl WorkWorkbenchView {
         }
         if let Some(ex) = &self.arkhai_extraction {
             for (ix, q) in ex.rows.iter().enumerate() {
-                let (rf, gpu, rate) = (
-                    q.reference.clone(),
-                    q.gpu,
-                    (q.total_cents / u64::from(self.arkhai_router_hours.max(1))).max(100),
-                );
-                let hrs = self.arkhai_router_hours.max(1);
+                let rf = q.reference.clone();
+                let gpu = q.gpu;
+                let fallback_hrs = self.arkhai_router_hours.max(1);
+                let (cnt, hrs, rate, fees) = parse_canonical_arkhai_quote_line(&q.canonical_line)
+                    .unwrap_or_else(|| {
+                        (
+                            1,
+                            fallback_hrs,
+                            (q.total_cents / u64::from(fallback_hrs)).max(1),
+                            0,
+                        )
+                    });
                 rows.push(action_row(
-                    format!("{} · {}", q.reference, q.gpu.as_str()),
+                    format!("{} · {} × {}", q.reference, cnt, q.gpu.as_str()),
                     end_truncate(&q.canonical_line, 72),
                     (
                         format!("arkhai-stage-quote-{ix}"),
@@ -1450,7 +1466,7 @@ impl WorkWorkbenchView {
                         sess.locked,
                     ),
                     cx.listener(move |this, _, _, cx| {
-                        this.stage_arkhai_deal(rf.clone(), gpu, 1, hrs, rate, 0, cx);
+                        this.stage_arkhai_deal(rf.clone(), gpu, cnt, hrs, rate, fees, cx);
                     }),
                     cx,
                 ));
@@ -1494,6 +1510,7 @@ impl WorkWorkbenchView {
                 cx,
             ));
         }
+        let now_utc = chrono::Utc::now();
         for (ix, deal) in snap.deals.iter().enumerate() {
             let deal_lock = deal.clone();
             let deal_reclaim = deal.clone();
@@ -1501,6 +1518,24 @@ impl WorkWorkbenchView {
             let id_hw = deal.deal_id.clone();
             let id_settle = deal.deal_id.clone();
             let id_dismiss = deal.deal_id.clone();
+            let in_flight = is_arkhai_deal_in_flight(deal);
+            let live_unconfirmed = deal.live_broadcast
+                && deal.broadcast_status.as_deref() != Some("confirmed")
+                && deal.escrow_uid.is_none();
+            let has_tx_or_uid = deal.approve_tx_hash.is_some()
+                || deal.escrow_tx_hash.is_some()
+                || deal.reclaim_tx_hash.is_some()
+                || deal.escrow_uid.is_some();
+            let deadline_passed =
+                chrono::DateTime::parse_from_rfc3339(&deal.terms.reclaim_deadline_utc)
+                    .ok()
+                    .is_some_and(|dl| now_utc >= dl.with_timezone(&chrono::Utc));
+            let live_reclaim_blocked = deal.live_broadcast
+                && (!deadline_passed
+                    || deal
+                        .escrow_uid
+                        .as_deref()
+                        .is_none_or(|u| u.trim().is_empty()));
             let actions = wrap_bar()
                 .gap_1()
                 .when(deal.stage == AlkahestStage::Demand, |el| {
@@ -1508,7 +1543,7 @@ impl WorkWorkbenchView {
                         format!("arkhai-deal-lock-{ix}"),
                         "Review & Lock",
                         Btn::Primary,
-                        sess.locked,
+                        sess.locked || in_flight,
                         cx.listener(move |this, _, _, cx| {
                             this.open_arkhai_deal_drawer(&deal_lock, "arkhai.erc7730_lock.v3", cx);
                         }),
@@ -1517,7 +1552,7 @@ impl WorkWorkbenchView {
                         format!("arkhai-deal-dismiss-{ix}"),
                         "Dismiss",
                         Btn::Ghost,
-                        sess.locked,
+                        sess.locked || in_flight || has_tx_or_uid,
                         cx.listener(move |this, _, _, cx| {
                             this.dismiss_arkhai_deal(&id_dismiss, cx)
                         }),
@@ -1535,7 +1570,7 @@ impl WorkWorkbenchView {
                             format!("arkhai-deal-hw-{ix}"),
                             "Verify Hardware",
                             Btn::Primary,
-                            sess.locked,
+                            sess.locked || in_flight || live_unconfirmed,
                             cx.listener(move |this, _, _, cx| {
                                 this.verify_arkhai_deal_hardware(&id_hw, cx);
                             }),
@@ -1566,7 +1601,7 @@ impl WorkWorkbenchView {
                             format!("arkhai-deal-reclaim-{ix}"),
                             "Review & Reclaim",
                             Btn::Primary,
-                            sess.locked,
+                            sess.locked || in_flight || live_reclaim_blocked,
                             cx.listener(move |this, _, _, cx| {
                                 this.open_arkhai_deal_drawer(
                                     &deal_reclaim,
@@ -1884,32 +1919,18 @@ impl WorkWorkbenchView {
     }
 
     fn render_bio_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tor_port, tor_unix) = self.live_managed_tor_endpoint();
-        let privacy_prof =
-            self.bio_state
-                .loaded()
-                .map_or(SciencePrivacyProfile::ResearchNetwork, |b| {
-                    if b.runtime_config.privacy_profile == SciencePrivacyProfile::LocalOnly {
-                        SciencePrivacyProfile::ResearchNetwork
-                    } else {
-                        b.runtime_config.privacy_profile
-                    }
-                });
-        let gate = ScienceNetworkGate::evaluate(
-            sess.security_profile,
-            sess.offline_session_enforced,
-            privacy_prof,
-            false,
-            sess.tor_available.then_some(tor_port).flatten(),
-            sess.tor_available.then_some(tor_unix.as_deref()).flatten(),
-            false,
-        );
+        let gate = self.evaluate_bio_gate(sess);
         let sci_sub = gate.reason.unwrap_or_else(|| {
             format!(
                 "{} compiled read-only contracts verified in cloak-core.",
                 COMPILED_SCIENCE_CONTRACTS.len()
             )
         });
+        let gate_badge = if gate.allowed {
+            pick(gate.via_tor, "Allowed (Tor)", "Research Allowed")
+        } else {
+            "Local Only"
+        };
         let mut out = col().child(notice_banner(
             NoticeTone::SecurityOrange,
             RIGHTS_INTERPRETATION_NOT_COMPUTED,
@@ -1923,12 +1944,7 @@ impl WorkWorkbenchView {
             LiveLoadState::NotLoaded => out.child(grouped_rows(
                 "bio-not-loaded",
                 [
-                    kv_sub(
-                        "Science Network Gate",
-                        sci_sub,
-                        pick(gate.allowed, "Research Allowed", "Local Only"),
-                        cx,
-                    ),
+                    kv_sub("Science Network Gate", sci_sub, gate_badge, cx),
                     action_row(
                         "Bio & marimo Local Workspace Not Loaded",
                         format!(
@@ -2274,7 +2290,7 @@ impl WorkWorkbenchView {
                             ),
                             (
                                 "Quarantine",
-                                format!("{}", ro.quarantine_count),
+                                format!("{}", ro.quarantined_items.len()),
                                 "imd/quarantine/".into(),
                             ),
                             (
@@ -2322,8 +2338,17 @@ impl WorkWorkbenchView {
                                 cx.listener(|this, _, _, cx| this.check_imd_draft_disclosure(cx)),
                             )),
                     )
-                    .when_some(self.imd_draft_note.clone(), |el, note| {
-                        el.child(notice_banner(NoticeTone::InfoBlue, note, None, cx))
+                    .when_some(self.imd_draft_note.clone(), |el, (ok, note)| {
+                        el.child(notice_banner(
+                            if ok {
+                                NoticeTone::InfoBlue
+                            } else {
+                                NoticeTone::ErrorRed
+                            },
+                            note,
+                            None,
+                            cx,
+                        ))
                     })
                     .child(grouped_rows(
                         "imd-group",

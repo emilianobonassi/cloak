@@ -13,13 +13,14 @@ use cloak_core::pearl::{PearlResidency, PearlUsageReceipt};
 use cloak_core::poidh::{PoidhFeedItem, PoidhOpRecord, PoidhOpStatus};
 use cloak_core::science::{ScienceOpPhase, ScienceOperation};
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::spend_guard::parse_usd_to_micro;
 use cloak_core::taskmarket::{
     RichTaskDetail, RichTaskSummary, network_spec_for_chain, task_link_target,
 };
 use cloak_platform::PlatformCapabilities;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, WORST_CJK_RTL, WORST_EMAIL, WORST_NAME, format_usd_micros,
-    human_plural, pick,
+    BreakUiMode, NoticeTone, WORST_CJK_RTL, WORST_EMAIL, WORST_NAME, end_truncate, format_bytes,
+    format_usd_micros, human_plural, pick,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -683,12 +684,22 @@ impl WorkItemRow {
         } else {
             "All"
         };
-        let prop_op = match deal.stage {
-            AlkahestStage::Demand => Some("arkhai.erc7730_lock.v3".into()),
-            AlkahestStage::Reclaimable | AlkahestStage::Disputed => {
-                Some("arkhai.erc7730_reclaim.v3".into())
+        let has_live_tx = deal.live_broadcast
+            && (deal.approve_tx_hash.is_some()
+                || deal.escrow_tx_hash.is_some()
+                || deal.escrow_uid.is_some());
+        let prop_op = if in_flight {
+            None
+        } else {
+            match deal.stage {
+                AlkahestStage::Demand if !has_live_tx => Some("arkhai.erc7730_lock.v3".into()),
+                AlkahestStage::Reclaimable | AlkahestStage::Disputed
+                    if !deal.live_broadcast || deal.escrow_uid.is_some() =>
+                {
+                    Some("arkhai.erc7730_reclaim.v3".into())
+                }
+                _ => None,
             }
-            _ => None,
         };
         let mut notes = vec![
             (
@@ -715,8 +726,8 @@ impl WorkItemRow {
                 "Step A / B".into(),
                 format!(
                     "{} / {}",
-                    &deal.terms.approval_digest_a[..18.min(deal.terms.approval_digest_a.len())],
-                    &deal.terms.approval_digest_b[..18.min(deal.terms.approval_digest_b.len())]
+                    end_truncate(&deal.terms.approval_digest_a, 18),
+                    end_truncate(&deal.terms.approval_digest_b, 18)
                 ),
             ),
         ];
@@ -1059,6 +1070,36 @@ impl WorkItemRow {
         }
     }
 
+    pub fn from_imd_quarantined(name: &str, bytes: u64) -> Self {
+        Self {
+            id: format!("imd-quarantine-{name}"),
+            tab: WorkTabId::Imd,
+            title: format!("Quarantined · {name}"),
+            subtitle: format!(
+                "{} · Isolated in imd/quarantine/ (read-only metadata)",
+                format_bytes(bytes)
+            ),
+            identifier: format!("imd/quarantine/{name}"),
+            facet: "Quarantined".into(),
+            status_label: "Quarantined".into(),
+            amount_micro_usd: None,
+            amount_display: None,
+            chain_id: None,
+            needs_reconcile: false,
+            flagged_untrusted: true,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: vec![
+                ("File Size".into(), format_bytes(bytes)),
+                (
+                    "Quarantine Guard".into(),
+                    "Read-only inspection; untrusted payload never auto-executed".into(),
+                ),
+            ],
+            public_brief: None,
+        }
+    }
+
     pub fn from_malibu_proposal(prop: &MalibuHostProposal) -> Self {
         let pending = matches!(prop.status.as_str(), "pending" | "stale");
         Self {
@@ -1092,6 +1133,26 @@ impl WorkItemRow {
             public_brief: None,
         }
     }
+}
+
+pub fn parse_canonical_arkhai_quote_line(line: &str) -> Option<(u32, u32, u64, u64)> {
+    let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+    if parts.len() != 8 || !parts[4].eq_ignore_ascii_case("USD") {
+        return None;
+    }
+    let gpu_count = parts[2]
+        .parse::<u32>()
+        .ok()
+        .filter(|&c| (1..=999).contains(&c))?;
+    let hours = parts[3]
+        .parse::<u32>()
+        .ok()
+        .filter(|&h| (1..=9_999).contains(&h))?;
+    let rate_cents = parse_usd_to_micro(parts[5])
+        .map(|m| m / 10_000)
+        .filter(|&r| r > 0)?;
+    let fees_cents = parse_usd_to_micro(parts[6]).map(|m| m / 10_000)?;
+    Some((gpu_count, hours, rate_cents, fees_cents))
 }
 
 pub fn is_arkhai_deal_in_flight(deal: &AlkahestDeal) -> bool {
