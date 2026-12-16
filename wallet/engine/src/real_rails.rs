@@ -23,13 +23,15 @@ use std::time::Duration;
 use alloy::{
     primitives::{Address, B256, Bytes, U256, address, keccak256},
     rpc::types::TransactionRequest,
-    signers::{SignerSync, local::PrivateKeySigner},
+    signers::local::PrivateKeySigner,
     sol,
     sol_types::{Eip712Domain, SolCall, SolStruct},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{chain::Erc20, chains, http, protocol::Failure};
+use crate::{
+    chain::Erc20, chains, http, privacy_pools_phase2::sign_eip712_65, protocol::Failure,
+};
 
 /// Canonical CoW Protocol GPv2Settlement contract (same address on Ethereum, Arbitrum, Base, Sepolia).
 pub const COW_GP_V2_SETTLEMENT: Address = address!("0x9008D19f58AAbD9eD0D60971565AA8510560ab41");
@@ -204,13 +206,7 @@ pub fn sign_cow_order(
 ) -> Result<SignedCowOrder, Failure> {
     let domain = cow_eip712_domain(chain_id);
     let signing_digest = order.eip712_signing_hash(&domain);
-    let sig = ephemeral_signer
-        .sign_hash_sync(&signing_digest)
-        .map_err(|_| Failure::internal("cow eip712 sign"))?;
-    let mut raw = sig.as_bytes();
-    if raw[64] < 27 {
-        raw[64] = raw[64].saturating_add(27);
-    }
+    let (_, _, _, raw) = sign_eip712_65(ephemeral_signer, signing_digest, "cow eip712 sign")?;
     Ok(SignedCowOrder {
         signing_digest,
         signature_bytes: raw,

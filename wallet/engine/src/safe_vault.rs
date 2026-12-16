@@ -8,12 +8,14 @@ use crate::{
     action::hex_address,
     chain::{self, Erc20, QuorumRpc},
     clear_sign::{
-        ClearSignReviewBinding, DecodedCallIntent, IClearSignAbi, RiskFlag, RiskSeverity,
+        ClearSignReviewBinding, DecodedCallIntent, IClearSignAbi, RiskFlag,
         confirm_dual_receipt_status, decode_calldata, default_true, empty_hex,
-        enforce_broadcast_chain_gate, enforce_rpc_privacy_gate, is_unlimited_approval,
-        parse_hex_bytes, parse_u256_dec, req_addr, validate_secondary_rpc_url, zero_str,
+        enforce_live_broadcast_gates, enforce_rpc_privacy_gate, extract_rpc_revert,
+        is_unlimited_approval, parse_hex_bytes, parse_u256_dec, req_addr, requires_risk_ack,
+        zero_str,
     },
     hardware,
+    privacy_pools_phase2::{eip712_digest, hash_words, sign_eip712_65, word_addr, word_u64},
     protocol::{Code, Failure},
 };
 use alloy::{
@@ -22,7 +24,7 @@ use alloy::{
     primitives::{Address, B256, Bytes, U256, address, b256, keccak256},
     providers::Provider,
     rpc::types::TransactionRequest,
-    signers::{SignerSync, local::PrivateKeySigner},
+    signers::local::PrivateKeySigner,
     sol,
     sol_types::SolCall,
 };
@@ -265,17 +267,12 @@ pub struct SafeTxExecuteResponse {
     pub action_summary: String,
 }
 
-fn word_addr(a: Address) -> [u8; 32] {
-    let mut w = [0u8; 32];
-    w[12..32].copy_from_slice(a.as_slice());
-    w
-}
 pub fn safe_domain_separator(chain_id: u64, safe_address: Address) -> B256 {
-    let mut buf = [0u8; 96];
-    buf[0..32].copy_from_slice(SAFE_DOMAIN_SEPARATOR_TYPEHASH.as_slice());
-    buf[32..64].copy_from_slice(&U256::from(chain_id).to_be_bytes::<32>());
-    buf[64..96].copy_from_slice(&word_addr(safe_address));
-    keccak256(buf)
+    hash_words(&[
+        *SAFE_DOMAIN_SEPARATOR_TYPEHASH,
+        word_u64(chain_id),
+        word_addr(safe_address),
+    ])
 }
 pub fn compute_safe_tx_hashes(tx: &SafeTxInput) -> Result<SafeTxHashes, Failure> {
     let safe_addr = req_addr(
@@ -312,32 +309,23 @@ pub fn compute_safe_tx_hashes(tx: &SafeTxInput) -> Result<SafeTxHashes, Failure>
         parse_u256_dec(&tx.gas_price, "safe gas_price")?,
     );
     let domain = safe_domain_separator(tx.chain_id, safe_addr);
-    let mut enc = Vec::with_capacity(352);
-    for w in [
+    let struct_hash = hash_words(&[
         *SAFE_TX_TYPEHASH,
         word_addr(to),
         value.to_be_bytes::<32>(),
         *keccak256(&data),
-        U256::from(tx.operation).to_be_bytes::<32>(),
+        word_u64(u64::from(tx.operation)),
         stx_gas.to_be_bytes::<32>(),
         base_gas.to_be_bytes::<32>(),
         gas_price.to_be_bytes::<32>(),
         word_addr(gas_token),
         word_addr(refund),
-        U256::from(tx.nonce).to_be_bytes::<32>(),
-    ] {
-        enc.extend_from_slice(&w);
-    }
-    let struct_hash = keccak256(&enc);
-    let mut eip712 = [0u8; 66];
-    eip712[0] = 0x19;
-    eip712[1] = 0x01;
-    eip712[2..34].copy_from_slice(domain.as_slice());
-    eip712[34..66].copy_from_slice(struct_hash.as_slice());
+        word_u64(tx.nonce),
+    ]);
     Ok(SafeTxHashes {
         domain,
         struct_hash,
-        safe_tx_hash: keccak256(eip712),
+        safe_tx_hash: eip712_digest(domain, struct_hash),
         safe_addr,
         to,
         value,
@@ -621,8 +609,7 @@ impl SafePolicyGuard {
         {
             return deny(true, "blocked_admin_or_proxy_call", "Privileged proxy, ownership, or operator-approval calls are blocked from Touch ID daily-cap execution.".into());
         }
-        if decoded.blind_calldata_warning || risks.iter().any(|r| r.severity >= RiskSeverity::High)
-        {
+        if requires_risk_ack(decoded, risks) {
             return quorum(
                 "High-risk or unverified calldata requires full Safe owner quorum.".into(),
             );
@@ -758,8 +745,7 @@ pub fn preview_safe_tx(req: &SafeTxPreviewRequest) -> Result<SafeTxPreviewRespon
         .as_ref()
         .map(|p| SafePolicyGuard::evaluate(&h, req.safe_tx.operation, &decoded, &risks, p))
         .transpose()?;
-    let requires_explicit_risk_ack = decoded.blind_calldata_warning
-        || risks.iter().any(|r| r.severity >= RiskSeverity::High)
+    let requires_explicit_risk_ack = requires_risk_ack(&decoded, &risks)
         || policy_decision
             .as_ref()
             .is_some_and(|d| d.blocked || d.requires_owner_quorum);
@@ -812,13 +798,7 @@ pub fn pack_safe_signatures(
                         "safe readonly",
                     )
                 })?;
-                let sig = signer
-                    .sign_hash_sync(&safe_tx_hash)
-                    .map_err(|_| Failure::internal("safe eoa_sign"))?;
-                let mut raw = sig.as_bytes();
-                if raw[64] < 27 {
-                    raw[64] = raw[64].saturating_add(27);
-                }
+                let raw = sign_eip712_65(signer, safe_tx_hash, "safe eoa_sign")?.3;
                 (signer.address(), PackedEntry::Eoa(raw))
             }
             SafeSignatureInput::Eoa {
@@ -908,16 +888,14 @@ pub async fn fetch_safe_state(
     let owners = rpc
         .read_required(safe_addr, ISafeL2::getOwnersCall {}, at)
         .await?;
-    let nonce: u64 = nonce_u256
-        .try_into()
-        .map_err(|_| Failure::new(Code::Network, "Safe nonce overflowed u64.", "safe nonce"))?;
-    let threshold: u64 = thresh_u256.try_into().map_err(|_| {
-        Failure::new(
-            Code::Network,
-            "Safe threshold overflowed u64.",
-            "safe threshold",
-        )
-    })?;
+    let to_u64 =
+        |v: U256, msg, place| u64::try_from(v).map_err(|_| Failure::new(Code::Network, msg, place));
+    let nonce = to_u64(nonce_u256, "Safe nonce overflowed u64.", "safe nonce")?;
+    let threshold = to_u64(
+        thresh_u256,
+        "Safe threshold overflowed u64.",
+        "safe threshold",
+    )?;
     Ok(SafeStateResponse {
         chain_id,
         safe_address: safe_addr.to_checksum(None),
@@ -961,14 +939,15 @@ pub async fn execute_safe_tx(
     executor_signer: &PrivateKeySigner,
     req: &SafeTxExecuteRequest,
 ) -> Result<SafeTxExecuteResponse, Failure> {
-    Failure::reject_if(
-        req.safe_tx.chain_id != chain_id,
+    let (via_tor, secondary_rpc) = enforce_live_broadcast_gates(
+        req.safe_tx.chain_id,
+        chain_id,
         "Safe transaction chain ID does not match active wallet network.",
         "safe chain_mismatch",
+        req.security_profile.as_deref(),
+        req.allow_mainnet,
+        req.secondary_rpc_url.as_deref(),
     )?;
-    let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
-    enforce_broadcast_chain_gate(chain_id, req.allow_mainnet)?;
-    let secondary_rpc = validate_secondary_rpc_url(chain_id, req.secondary_rpc_url.as_deref())?;
     let (expected, h, effective_risk_ack) = verify_safe_review_binding(
         &req.safe_tx,
         req.policy.as_ref(),
@@ -1055,18 +1034,12 @@ pub async fn execute_safe_tx(
         .call(sim_req.clone())
         .block(BlockId::latest())
         .await
-        .map_err(|e| match e {
-            alloy::transports::RpcError::ErrorResp(resp) => {
-                let reason = resp
-                    .as_revert_data()
-                    .map(|b| crate::clear_sign::decode_revert_reason(&b))
-                    .unwrap_or_else(|| resp.message.to_string());
-                Failure::rejected(
-                    format!("Safe execTransaction simulation reverted: {reason}"),
-                    "safe exec_sim_revert",
-                )
-            }
-            _ => Failure::network("safe exec_sim"),
+        .map_err(|e| match extract_rpc_revert(e) {
+            Some(reason) => Failure::rejected(
+                format!("Safe execTransaction simulation reverted: {reason}"),
+                "safe exec_sim_revert",
+            ),
+            None => Failure::network("safe exec_sim"),
         })?;
     let sim_ok = ISafeL2::execTransactionCall::abi_decode_returns(&sim_out).unwrap_or(false);
     Failure::reject_if(

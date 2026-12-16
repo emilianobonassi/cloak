@@ -1511,7 +1511,21 @@ impl Wallet {
         result: Result<T, Failure>,
         extract: impl FnOnce(&T) -> (String, String, String),
     ) -> Result<T, Failure> {
-        match result {
+        let mut push_act = |tx_hash: String, summary: String, act_status: &str| {
+            self.push_activity_with_status(
+                prefix,
+                kind,
+                binding.human_intent.asset_symbol.clone(),
+                binding.human_intent.amount_decimal.clone(),
+                fee_wei.clone(),
+                unix_now() as i64,
+                tx_hash,
+                summary,
+                BroadcastMode::SelfEoa,
+                act_status,
+            );
+        };
+        let out = match result {
             Ok(resp) => {
                 let (status, tx_hash, summary) = extract(&resp);
                 let act_status = match status.as_str() {
@@ -1519,19 +1533,7 @@ impl Wallet {
                     "reverted" => "failed",
                     _ => "pending",
                 };
-                self.push_activity_with_status(
-                    prefix,
-                    kind,
-                    binding.human_intent.asset_symbol.clone(),
-                    binding.human_intent.amount_decimal.clone(),
-                    fee_wei,
-                    unix_now() as i64,
-                    tx_hash,
-                    summary,
-                    BroadcastMode::SelfEoa,
-                    act_status,
-                );
-                let _ = self.persist_metadata_if_saved();
+                push_act(tx_hash, summary, act_status);
                 Ok(resp)
             }
             Err(err) => {
@@ -1551,31 +1553,21 @@ impl Wallet {
                         .filter(|s| s.len() == 66 && s.starts_with("0x"))
                         .unwrap_or("")
                         .to_owned();
-                    self.push_activity_with_status(
-                        prefix,
-                        kind,
-                        binding.human_intent.asset_symbol.clone(),
-                        binding.human_intent.amount_decimal.clone(),
-                        fee_wei,
-                        unix_now() as i64,
-                        tx_hash,
-                        format!(
-                            "{} (outcome unknown — check on-chain before retrying)",
-                            binding.human_intent.action_summary
-                        ),
-                        BroadcastMode::SelfEoa,
-                        "pending",
+                    let summary = format!(
+                        "{} (outcome unknown — check on-chain before retrying)",
+                        binding.human_intent.action_summary
                     );
-                    let _ = self.persist_metadata_if_saved();
+                    push_act(tx_hash, summary, "pending");
                 } else {
                     self.meta
                         .consumed_quote_hashes
                         .retain(|k| !k.eq_ignore_ascii_case(binding_key));
-                    let _ = self.persist_metadata_if_saved();
                 }
                 Err(err)
             }
-        }
+        };
+        let _ = self.persist_metadata_if_saved();
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3326,24 +3318,20 @@ impl Wallet {
         if let Some((rcpt, sym, amt)) = wd_info
             && let Some(v) = self.meta.ephemeral_vaults.iter_mut().find(|v| v.status == "allocated_unfunded" && v.ephemeral_address.eq_ignore_ascii_case(&rcpt))
         {
-            match reply.status.as_str() {
-                "confirmed_on_chain" => {
-                    v.status = "funded".to_owned();
-                    v.activation_status = Some("funded_ephemeral_only".to_owned());
-                    v.token_symbol = sym;
-                    v.funded_amount_decimal = amt;
-                    v.funding_tx_hash = reply.tx_hash.clone();
-                    let _ = self.persist_metadata_if_saved();
-                }
+            let update = match reply.status.as_str() {
+                "confirmed_on_chain" => Some(("funded", Some("funded_ephemeral_only"))),
                 "in_flight_submitted" | "asp_screening_pending" => {
-                    v.status = "funding_in_flight".to_owned();
-                    v.activation_status = None;
-                    v.token_symbol = sym;
-                    v.funded_amount_decimal = amt;
-                    v.funding_tx_hash = reply.tx_hash.clone();
-                    let _ = self.persist_metadata_if_saved();
+                    Some(("funding_in_flight", None))
                 }
-                _ => {} // Reverted/failed withdrawal must keep ephemeral vault allocated_unfunded.
+                _ => None, // Reverted/failed withdrawal must keep ephemeral vault allocated_unfunded.
+            };
+            if let Some((status, act_status)) = update {
+                v.status = status.to_owned();
+                v.activation_status = act_status.map(str::to_owned);
+                v.token_symbol = sym;
+                v.funded_amount_decimal = amt;
+                v.funding_tx_hash = reply.tx_hash.clone();
+                let _ = self.persist_metadata_if_saved();
             }
         }
         Ok(reply)

@@ -13,7 +13,8 @@ use crate::{
         ENS_REVERSE_REGISTRAR_MAINNET, ENS_REVERSE_REGISTRAR_SEPOLIA, Eip1559BuildOpts,
         IClearSignAbi, LIDO_STETH, LIDO_WSTETH, MORPHO_BLUE, ROCKET_DEPOSIT_POOL, ROCKET_RETH,
         UnsignedEip1559Tx, build_and_preview_eip1559, enforce_rpc_privacy_gate, format_token_units,
-        is_unlimited_approval, parse_u256_dec, req_addr,
+        is_unlimited_approval, non_empty, parse_opt_addr, parse_u256_dec, req_addr, req_opt_addr,
+        resolve_owner_addr,
     },
     protocol::Failure,
     safe_vault::{
@@ -180,24 +181,6 @@ fn field(label: &str, value: impl Into<String>) -> DefiStateField {
     }
 }
 
-fn req_opt_addr(
-    raw: Option<&str>,
-    msg: &'static str,
-    place: &'static str,
-) -> Result<Address, Failure> {
-    req_addr(raw.unwrap_or(""), true, msg, place)
-}
-
-fn parse_opt_addr(
-    raw: Option<&str>,
-    msg: &'static str,
-    place: &'static str,
-) -> Result<Option<Address>, Failure> {
-    raw.filter(|s| !s.trim().is_empty())
-        .map(|s| req_addr(s, true, msg, place))
-        .transpose()
-}
-
 fn parse_b256(raw: &str, place: &'static str) -> Result<B256, Failure> {
     let bytes = crate::clear_sign::parse_hex_bytes(raw)?;
     Failure::reject_if(
@@ -278,18 +261,18 @@ pub async fn read_defi_state(
     req: &DefiReadStateRequest,
 ) -> Result<DefiReadStateResponse, Failure> {
     let via_tor = enforce_rpc_privacy_gate(chain_id, req.security_profile.as_deref())?;
-    let owner = parse_opt_addr(req.owner.as_deref(), "Invalid owner address.", "defi owner")?
-        .or(default_owner)
-        .ok_or_else(|| Failure::invalid_request("Owner address is required.", "defi owner"))?;
+    let owner = resolve_owner_addr(
+        req.owner.as_deref(),
+        default_owner,
+        true,
+        "Invalid owner address.",
+        "defi owner",
+    )?;
     let at = BlockId::latest();
     let mut fields = Vec::new();
     let summary = match req.module.trim().to_ascii_lowercase().as_str() {
         "morpho" => {
-            if let Some(v_raw) = req
-                .vault_address
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
+            if let Some(v_raw) = non_empty(req.vault_address.as_deref()) {
                 let vault = req_addr(
                     v_raw,
                     true,
@@ -309,14 +292,12 @@ pub async fn read_defi_state(
                 {
                     fields.push(field("Vault asset", asset.to_checksum(None)));
                 }
-                fields.push(field("Vault shares", shares.to_string()));
-                fields.push(field("Underlying assets (raw)", assets.to_string()));
+                fields.extend([
+                    field("Vault shares", shares.to_string()),
+                    field("Underlying assets (raw)", assets.to_string()),
+                ]);
                 format!("Morpho vault position loaded ({shares} shares)")
-            } else if let Some(id_hex) = req
-                .morpho_market_id_hex
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
+            } else if let Some(id_hex) = non_empty(req.morpho_market_id_hex.as_deref()) {
                 let id = parse_b256(id_hex, "morpho market_id")?;
                 let pos = rpc
                     .read_required(
@@ -325,9 +306,11 @@ pub async fn read_defi_state(
                         at,
                     )
                     .await?;
-                fields.push(field("Supply shares", pos.supplyShares.to_string()));
-                fields.push(field("Borrow shares", pos.borrowShares.to_string()));
-                fields.push(field("Collateral (raw)", pos.collateral.to_string()));
+                fields.extend([
+                    field("Supply shares", pos.supplyShares.to_string()),
+                    field("Borrow shares", pos.borrowShares.to_string()),
+                    field("Collateral (raw)", pos.collateral.to_string()),
+                ]);
                 "Morpho Blue borrow/collateral position loaded".to_owned()
             } else {
                 return Err(Failure::invalid_request(
@@ -402,17 +385,20 @@ pub async fn read_defi_state(
         "ens" => {
             let reg_override = parse_opt_addr(
                 req.ens_registry_override.as_deref(),
+                true,
                 "Invalid ENS registry override.",
                 "ens registry",
             )?;
-            if let Some(name) = req.ens_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            if let Some(name) = non_empty(req.ens_name.as_deref()) {
                 let rec = resolve_ens_over_tor(rpc, name, reg_override).await?;
-                fields.push(field("ENS name", rec.name.clone()));
-                fields.push(field("Resolver", rec.resolver.clone()));
-                fields.push(field(
-                    "Resolved address",
-                    rec.address.clone().unwrap_or_else(|| "Not set".into()),
-                ));
+                fields.extend([
+                    field("ENS name", rec.name.clone()),
+                    field("Resolver", rec.resolver.clone()),
+                    field(
+                        "Resolved address",
+                        rec.address.clone().unwrap_or_else(|| "Not set".into()),
+                    ),
+                ]);
                 if let Some(st) = rec.stealth_meta_address {
                     fields.push(field("ERC-5564 stealth", st));
                 }
@@ -453,6 +439,7 @@ pub async fn build_defi_plan(
     let action = req.action.trim().to_ascii_lowercase();
     let safe_addr = parse_opt_addr(
         req.safe_address.as_deref(),
+        true,
         "Invalid Safe address.",
         "defi safe_addr",
     )?;
@@ -467,6 +454,7 @@ pub async fn build_defi_plan(
         })?;
     let receiver = parse_opt_addr(
         req.receiver.as_deref(),
+        true,
         "Invalid receiver address.",
         "defi receiver",
     )?
@@ -476,7 +464,7 @@ pub async fn build_defi_plan(
     let mut order_hash_hex = None;
     let mut approve_pair: Option<(Address, Address, U256)> = None;
 
-    let (target, value_wei, calldata) = match (module.as_str(), action.as_str()) {
+    let (target, value_wei, calldata_vec) = match (module.as_str(), action.as_str()) {
         ("morpho", act @ ("earn_deposit" | "earn_withdraw")) => {
             let vault = req_opt_addr(
                 req.vault_address.as_deref(),
@@ -487,6 +475,7 @@ pub async fn build_defi_plan(
             let cd = if act == "earn_deposit" {
                 if let Some(tok) = parse_opt_addr(
                     req.asset_token.as_deref(),
+                    true,
                     "Invalid Morpho asset token.",
                     "morpho asset",
                 )? {
@@ -505,7 +494,7 @@ pub async fn build_defi_plan(
                 }
                 .abi_encode()
             };
-            (vault, U256::ZERO, Bytes::from(cd))
+            (vault, U256::ZERO, cd)
         }
         (
             "morpho",
@@ -554,7 +543,7 @@ pub async fn build_defi_plan(
                 }
                 .abi_encode(),
             };
-            (MORPHO_BLUE, U256::ZERO, Bytes::from(cd))
+            (MORPHO_BLUE, U256::ZERO, cd)
         }
         ("stake_eth", act) => {
             Failure::reject_if(
@@ -567,30 +556,28 @@ pub async fn build_defi_plan(
                 "lido_stake" => (
                     LIDO_STETH,
                     amt,
-                    Bytes::from(
-                        IClearSignAbi::submitCall {
-                            _referral: Address::ZERO,
-                        }
-                        .abi_encode(),
-                    ),
+                    IClearSignAbi::submitCall {
+                        _referral: Address::ZERO,
+                    }
+                    .abi_encode(),
                 ),
                 "lido_wrap" => {
                     approve_pair = Some((LIDO_STETH, LIDO_WSTETH, amt));
                     (
                         LIDO_WSTETH,
                         U256::ZERO,
-                        Bytes::from(IClearSignAbi::wrapCall { _stETHAmount: amt }.abi_encode()),
+                        IClearSignAbi::wrapCall { _stETHAmount: amt }.abi_encode(),
                     )
                 }
                 "lido_unwrap" => (
                     LIDO_WSTETH,
                     U256::ZERO,
-                    Bytes::from(IClearSignAbi::unwrapCall { _wstETHAmount: amt }.abi_encode()),
+                    IClearSignAbi::unwrapCall { _wstETHAmount: amt }.abi_encode(),
                 ),
                 "rocketpool_stake" => (
                     ROCKET_DEPOSIT_POOL,
                     amt,
-                    Bytes::from(IClearSignAbi::deposit_0Call {}.abi_encode()),
+                    IClearSignAbi::deposit_0Call {}.abi_encode(),
                 ),
                 _ => {
                     return Err(Failure::invalid_request(
@@ -673,13 +660,11 @@ pub async fn build_defi_plan(
             order_hash_hex = Some(format!("{hash:#x}"));
             approve_pair = Some((sell, chains::COW_VAULT_RELAYER, total_sell));
             notes.push(format!("Standing order creates {n} part(s) every {freq}s; total exact sell budget = {total_sell} raw units."));
-            let cd = Bytes::from(
-                IClearSignAbi::createCall {
-                    params: order,
-                    dispatch: true,
-                }
-                .abi_encode(),
-            );
+            let cd = IClearSignAbi::createCall {
+                params: order,
+                dispatch: true,
+            }
+            .abi_encode();
             (COMPOSABLE_COW, U256::ZERO, cd)
         }
         ("cow_orders", "cancel_order") => {
@@ -693,13 +678,13 @@ pub async fn build_defi_plan(
                 "cow cancel_hash",
             )?;
             order_hash_hex = Some(format!("{h:#x}"));
-            let cd = Bytes::from(IClearSignAbi::removeCall { singleOrderHash: h }.abi_encode());
+            let cd = IClearSignAbi::removeCall { singleOrderHash: h }.abi_encode();
             (COMPOSABLE_COW, U256::ZERO, cd)
         }
         ("ens", "set_primary_name") => {
             let name = req.ens_name.as_deref().unwrap_or("").trim();
             let _ = validate_resolvable_ens_name(name)?;
-            let registrar = match req.ens_resolver.as_deref().filter(|s| !s.trim().is_empty()) {
+            let registrar = match non_empty(req.ens_resolver.as_deref()) {
                 Some(ov) => req_addr(ov, true, "Invalid ENS reverse registrar.", "ens registrar")?,
                 None if req.chain_id == 1 => ENS_REVERSE_REGISTRAR_MAINNET,
                 None if req.chain_id == 11_155_111 => ENS_REVERSE_REGISTRAR_SEPOLIA,
@@ -710,12 +695,10 @@ pub async fn build_defi_plan(
                     ));
                 }
             };
-            let cd = Bytes::from(
-                IClearSignAbi::setNameCall {
-                    name: name.to_owned(),
-                }
-                .abi_encode(),
-            );
+            let cd = IClearSignAbi::setNameCall {
+                name: name.to_owned(),
+            }
+            .abi_encode();
             (registrar, U256::ZERO, cd)
         }
         ("ens", act @ ("set_addr" | "set_text")) => {
@@ -752,7 +735,7 @@ pub async fn build_defi_plan(
                 }
                 .abi_encode()
             };
-            (resolver, U256::ZERO, Bytes::from(cd))
+            (resolver, U256::ZERO, cd)
         }
         _ => {
             return Err(Failure::invalid_request(
@@ -761,98 +744,101 @@ pub async fn build_defi_plan(
             ));
         }
     };
+    let calldata = Bytes::from(calldata_vec);
 
-    if let Some(safe) = safe_addr {
-        let (safe_to, safe_op, safe_val, safe_data, atomic_batch) = if let Some((
-            tok,
-            spender,
-            exact,
-        )) = approve_pair
-        {
-            let batch = build_exact_approve_and_deposit_batch(
-                tok,
-                spender,
-                exact,
-                target,
-                value_wei,
-                calldata,
-                req.reset_approval_after,
-            )?;
-            notes.push("Atomic Safe MultiSendCallOnly batch: exact-amount approve + action (zero unlimited approvals, zero inner delegatecall).".to_owned());
-            (SAFE_MULTISEND_CALL_ONLY_V141, 1u8, U256::ZERO, batch, true)
+    let (execution_mode, atomic_batch, tx, clear_sign_preview, safe_tx, safe_preview) =
+        if let Some(safe) = safe_addr {
+            let (safe_to, safe_op, safe_val, safe_data, atomic_batch) =
+                if let Some((tok, spender, exact)) = approve_pair {
+                    let batch = build_exact_approve_and_deposit_batch(
+                        tok,
+                        spender,
+                        exact,
+                        target,
+                        value_wei,
+                        calldata,
+                        req.reset_approval_after,
+                    )?;
+                    notes.push(
+                        concat!(
+                            "Atomic Safe MultiSendCallOnly batch: exact-amount approve + action ",
+                            "(zero unlimited approvals, zero inner delegatecall)."
+                        )
+                        .to_owned(),
+                    );
+                    (SAFE_MULTISEND_CALL_ONLY_V141, 1u8, U256::ZERO, batch, true)
+                } else {
+                    (target, 0u8, value_wei, calldata, false)
+                };
+            let safe_tx = SafeTxInput {
+                chain_id: req.chain_id,
+                safe_address: safe.to_checksum(None),
+                to: safe_to.to_checksum(None),
+                value_wei: safe_val.to_string(),
+                data_hex: format!("0x{}", hex::encode(&safe_data)),
+                operation: safe_op,
+                safe_tx_gas: "0".to_owned(),
+                base_gas: "0".to_owned(),
+                gas_price: "0".to_owned(),
+                gas_token: Address::ZERO.to_checksum(None),
+                refund_receiver: Address::ZERO.to_checksum(None),
+                nonce: req.safe_nonce,
+            };
+            let safe_preview = preview_safe_tx(&SafeTxPreviewRequest {
+                safe_tx: safe_tx.clone(),
+                policy: req.safe_policy.clone(),
+                recovery: None,
+            })?;
+            (
+                "safe_vault",
+                atomic_batch,
+                None,
+                None,
+                Some(safe_tx),
+                Some(safe_preview),
+            )
         } else {
-            (target, 0u8, value_wei, calldata, false)
+            if let Some((tok, spender, exact)) = approve_pair {
+                notes.push(format!(
+                    "EOA mode executes this call directly; ensure exact allowance of {exact} \
+                     raw units on {} for {} (or use Safe Vault mode for 1-click atomic \
+                     approve + execute).",
+                    tok.to_checksum(None),
+                    spender.to_checksum(None)
+                ));
+            }
+            let (tx, preview) = build_and_preview_eip1559(
+                Eip1559BuildOpts {
+                    chain_id: req.chain_id,
+                    to: target,
+                    value_wei,
+                    calldata: &calldata,
+                    default_gas_limit: DEFAULT_GAS_LIMIT.max(220_000),
+                    nonce: req.nonce,
+                    gas_limit: req.gas_limit,
+                    max_fee_per_gas_wei: req.max_fee_per_gas_wei.as_deref(),
+                    max_priority_fee_per_gas_wei: req.max_priority_fee_per_gas_wei.as_deref(),
+                    from: req.from.as_deref(),
+                    default_from,
+                    ens_name: req.ens_name.clone(),
+                    simulate: req.simulate,
+                    populate_live_params: req.populate_live_params,
+                    security_profile: req.security_profile.as_deref(),
+                },
+                rpc,
+            )
+            .await?;
+            ("eoa", false, Some(tx), Some(preview), None, None)
         };
-        let safe_tx = SafeTxInput {
-            chain_id: req.chain_id,
-            safe_address: safe.to_checksum(None),
-            to: safe_to.to_checksum(None),
-            value_wei: safe_val.to_string(),
-            data_hex: format!("0x{}", hex::encode(&safe_data)),
-            operation: safe_op,
-            safe_tx_gas: "0".to_owned(),
-            base_gas: "0".to_owned(),
-            gas_price: "0".to_owned(),
-            gas_token: Address::ZERO.to_checksum(None),
-            refund_receiver: Address::ZERO.to_checksum(None),
-            nonce: req.safe_nonce,
-        };
-        let safe_preview = preview_safe_tx(&SafeTxPreviewRequest {
-            safe_tx: safe_tx.clone(),
-            policy: req.safe_policy.clone(),
-            recovery: None,
-        })?;
-        return Ok(DefiBuildPlanResponse {
-            module,
-            action,
-            execution_mode: "safe_vault".to_owned(),
-            atomic_batch,
-            tx: None,
-            clear_sign_preview: None,
-            safe_tx: Some(safe_tx),
-            safe_preview: Some(safe_preview),
-            order_hash_hex,
-            notes,
-        });
-    }
-
-    if let Some((tok, spender, exact)) = approve_pair {
-        notes.push(format!(
-            "EOA mode executes this call directly; ensure exact allowance of {exact} raw units on {} for {} (or use Safe Vault mode for 1-click atomic approve + execute).",
-            tok.to_checksum(None),
-            spender.to_checksum(None)
-        ));
-    }
-    let (tx, preview) = build_and_preview_eip1559(
-        Eip1559BuildOpts {
-            chain_id: req.chain_id,
-            to: target,
-            value_wei,
-            calldata: &calldata,
-            default_gas_limit: DEFAULT_GAS_LIMIT.max(220_000),
-            nonce: req.nonce,
-            gas_limit: req.gas_limit,
-            max_fee_per_gas_wei: req.max_fee_per_gas_wei.as_deref(),
-            max_priority_fee_per_gas_wei: req.max_priority_fee_per_gas_wei.as_deref(),
-            from: req.from.as_deref(),
-            default_from,
-            ens_name: req.ens_name.clone(),
-            simulate: req.simulate,
-            populate_live_params: req.populate_live_params,
-            security_profile: req.security_profile.as_deref(),
-        },
-        rpc,
-    )
-    .await?;
     Ok(DefiBuildPlanResponse {
         module,
         action,
-        execution_mode: "eoa".to_owned(),
-        atomic_batch: false,
-        tx: Some(tx),
-        clear_sign_preview: Some(preview),
-        safe_tx: None,
-        safe_preview: None,
+        execution_mode: execution_mode.to_owned(),
+        atomic_batch,
+        tx,
+        clear_sign_preview,
+        safe_tx,
+        safe_preview,
         order_hash_hex,
         notes,
     })
