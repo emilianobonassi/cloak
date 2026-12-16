@@ -15,10 +15,12 @@ license = "MIT"
 
 [workspace.dependencies]
 anyhow = "1"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 cloak-agent-client = { path = "../core/crates/cloak-agent-client" }
 cloak-core = { path = "../core/crates/cloak-core" }
 cloak-door = { path = "../core/crates/cloak-door" }
+cloak-model-share = { path = "../core/crates/cloak-model-share" }
 cloak-platform = { path = "crates/cloak-platform" }
 cloak-preferences = { path = "../core/crates/cloak-preferences" }
 cloak-ui-kit = { path = "crates/cloak-ui-kit" }

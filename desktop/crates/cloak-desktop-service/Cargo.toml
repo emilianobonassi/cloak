@@ -13,10 +13,12 @@ default = []
 fixture-pilot = []
 
 [dependencies]
+chacha20poly1305.workspace = true
 chrono.workspace = true
 cloak-agent-client.workspace = true
 cloak-core.workspace = true
 cloak-door.workspace = true
+cloak-model-share.workspace = true
 cloak-platform.workspace = true
 cloak-preferences.workspace = true
 hex.workspace = true

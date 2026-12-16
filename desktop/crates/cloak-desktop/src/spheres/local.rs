@@ -5,6 +5,7 @@
 //! generation-token guarded async actions, unconditional policy-downgrade teardown, and dev-only
 //! `/break-ui` stress testing.
 
+mod benchmarks;
 mod break_ui;
 mod catalog;
 mod content_tools;
@@ -13,6 +14,7 @@ mod models_swarm;
 mod profile_security;
 mod registry;
 mod state;
+mod voice;
 
 pub(crate) use break_ui::WORST_LONG_NAME;
 pub(crate) use registry::{adaptive_row, render_virtual_rows};
