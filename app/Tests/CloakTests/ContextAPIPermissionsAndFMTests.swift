@@ -164,7 +164,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_swarm_search", "cloak_swarm_status", "cloak_swarm_inspect_sha256",
             "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache", "cloak_swarm_dedupe_scan",
             "cloak_aztec_status",
-            "cloak_tacit_review", "cloak_tacit_registry", "cloak_starfish_verify_archive",
+            "cloak_tacit_review", "cloak_tacit_registry",
+            "cloak_starfish_verify_archive", "cloak_tacit_journal_status",
             "cloak_zama_status", "cloak_zama_list_activity",
             "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
         ]
@@ -219,6 +220,18 @@ struct ContextAPIPermissionsAndFMTests {
         )
         #expect((tacitRegSC["contracts"] as? [[String: Any]])?.count == 14)
         #expect((tacitRegSC["actionGraph"] as? [[String: Any]])?.count == 5)
+        let tacitJournalBody = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": ["name": "cloak_tacit_journal_status", "arguments": [:]],
+        ])
+        let tacitJournalRes = try await sendHTTP(
+            method: "POST", url: door.contextMCPURL, apiKey: apiKey, body: tacitJournalBody
+        )
+        let tacitJournalSC = try #require(
+            (((try JSONSerialization.jsonObject(with: tacitJournalRes.data) as? [String: Any])?["result"]
+                as? [String: Any])?["structuredContent"] as? [String: Any])
+        )
+        #expect((tacitJournalSC["activeOpCount"] as? Int) == 0)
         // Verify macOS Door exposes read-only Aztec Private & zk.money actionGraph + offline link/quote check under .readProjects.
         let sampleZkReq = try #require(ZkMoneyLinkCodec.encodeV3RequestLink(
             requesterTag: "alice.zk.money",

@@ -13,7 +13,13 @@ import { AnonFundsTermsGateCard, AnonFundsTermsModal } from "../components/Terms
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
 import { cloakIpc } from "../lib/ipc";
 import { moveRovingFocus } from "../lib/navigation";
-import { formatMicroUsd, type AppStateSnapshot, type CloakBaseWalletDto, type SecretBackingDto } from "../types/cloak";
+import {
+  formatMicroUsd,
+  type AppStateSnapshot,
+  type CloakBaseWalletDto,
+  type SecretBackingDto,
+  type SecurityProfile,
+} from "../types/cloak";
 import type {
   ActivityHistoryResponseDto, Bn254AdvisoryDto, NotesAndUtxosResponseDto, PoolStatsResponseDto,
   ShieldedActionKind, ShieldedActivityEntryDto, ShieldedWalletNetwork, ShieldedWalletStatusDto,
@@ -38,6 +44,7 @@ const ShieldedVaultAuditPanel = lazy(() => import("../components/ShieldedVaultAu
 const ShieldedHardwareCustodyCard = lazy(() => import("../components/ShieldedHardwareCustodyCard").then((m) => ({ default: m.ShieldedHardwareCustodyCard })));
 const WalletSignerToolsPanel = lazy(() => import("../components/WalletSignerToolsPanel").then((m) => ({ default: m.WalletSignerToolsPanel })));
 const ZcashWalletView = lazy(() => import("./ZcashWalletView").then((m) => ({ default: m.ZcashWalletView })));
+const TacitView = lazy(() => import("./TacitView").then((m) => ({ default: m.TacitView })));
 
 type SubTab = "overview" | "privacyPools" | "swaps" | "fundAi" | "signerDeFi" | "vaultsAudit" | "pool" | "activity";
 type ActiveModal = null | "import" | "forget" | "export" | "terms";
@@ -50,7 +57,11 @@ const SUB_TABS: Array<{ id: SubTab; label: string; icon: typeof ShieldCheck }> =
 const PPV2_CHAINS = new Set<number>([1, 8453, 11155111]);
 const ACTIVITY_FILTERS = [{ value: "all" as const, label: "All" }, { value: "deposit" as const, label: "Shielded" }, { value: "send" as const, label: "Private sends" }, { value: "withdraw" as const, label: "Unshielded" }];
 const ENTRY_STATUS: Record<string, string> = { poi_standby: "Pending check", confirmed: "Confirmed", pending: "Pending", failed: "Failed" };
-const RAIL_OPTIONS = [{ value: "evm" as const, label: "EVM Shielded" }, { value: "zcash" as const, label: "Zcash (ZEC)" }];
+const RAIL_OPTIONS = [
+  { value: "evm" as const, label: "EVM Shielded" },
+  { value: "zcash" as const, label: "Zcash (ZEC)" },
+  { value: "tacit" as const, label: "Tacit · STARFISH" },
+];
 
 function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onForget, onError, onAnnounce }: {
   modal: "import" | "forget" | "export"; vaultName: string; dev: string; entries: ShieldedActivityEntryDto[];
@@ -93,6 +104,9 @@ function WalletModals({ modal, vaultName, dev, entries, onClose, onImported, onF
 
 type WalletProps = {
   platform: CloakPlatform;
+  securityProfile: SecurityProfile;
+  offlineSessionEnforced: boolean;
+  torRunning: boolean;
   secretBacking?: SecretBackingDto | null;
   termsAcceptedAt: string | null;
   onOpenPrivateCloud: () => void;
@@ -101,7 +115,7 @@ type WalletProps = {
   onAnnounce: (msg: string) => void;
 };
 
-type FundsRail = "evm" | "zcash";
+type FundsRail = "evm" | "zcash" | "tacit";
 
 export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateUpdated, ...wallet }: WalletProps & {
   rail: FundsRail | null;
@@ -129,7 +143,7 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
       {rail === null && (
         <div className="space-y-3">
           <p className="text-sm text-sec"><span dir="auto">Choose a wallet to view its status.</span></p>
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 sm:grid-cols-3">
             <button type="button" onClick={() => onSelectRail("evm")} className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover">
               <div className="flex items-center gap-2"><IntegrationLogo id="railgun" className="h-5 w-5 shrink-0" /><IntegrationLogo id="privacyPools" className="h-5 w-5 shrink-0" /></div>
               <span className="text-[14px] font-semibold">EVM Shielded</span>
@@ -140,6 +154,15 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
               <span className="text-[14px] font-semibold">Zcash (ZEC)</span>
               <span className="text-[12px] text-sec">Shielded ZEC on the Zcash testnet</span>
             </button>
+            <button
+              type="button"
+              onClick={() => onSelectRail("tacit")}
+              className="cloak-card flex flex-col gap-2 p-4 text-start cursor-pointer hover:bg-hover"
+            >
+              <IntegrationLogo id="tacit" className="h-5 w-5 shrink-0" />
+              <span className="text-[14px] font-semibold">Tacit · STARFISH V2</span>
+              <span className="text-[12px] text-sec">Post-quantum privacy pool, offline recovery &amp; prover</span>
+            </button>
           </div>
         </div>
       )}
@@ -147,6 +170,18 @@ export function ShieldedWalletView({ rail, onSelectRail, termsAccepted, onStateU
       {rail === "zcash" && (
         <Suspense fallback={<p role="status">Loading Zcash Private Funds…</p>}>
           <ZcashWalletView onOpenPrivateCloud={onOpenPrivateCloud} onStartTor={onStartTor} onOpenGeneral={onOpenGeneral} onAnnounce={onAnnounce} />
+        </Suspense>
+      )}
+      {rail === "tacit" && (
+        <Suspense fallback={<p role="status">Loading Tacit · STARFISH V2…</p>}>
+          <TacitView
+            securityProfile={wallet.securityProfile}
+            offlineSessionEnforced={wallet.offlineSessionEnforced}
+            torRunning={wallet.torRunning}
+            onStartTor={onStartTor}
+            onOpenGeneral={onOpenGeneral}
+            onAnnounce={onAnnounce}
+          />
         </Suspense>
       )}
     </div>

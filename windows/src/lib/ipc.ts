@@ -236,6 +236,7 @@ export const cloakIpc = {
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),
   pearlAction: actionRpc("pearl_action"),
+  tacitAction: actionRpc("tacit_action"),
   secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),
   paranoidAction: actionRpc<Record<string, unknown>>("paranoid_action"),
   setParanoidMode: (enabled: boolean): Promise<T.AppStateSnapshot> => rpc("set_paranoid_mode", { enabled }),

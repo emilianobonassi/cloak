@@ -553,5 +553,45 @@ struct TacitAndLifecycleTests {
             #expect(!text.contains("fail closed"), "Banned public copy in \(rel)")
             #expect(!text.contains("failing closed"), "Banned public copy in \(rel)")
         }
+
+        // Verify zero pagination footers and explicit isVisible lifecycle on TacitWorkspaceView
+        let viewSrc = try String(
+            contentsOf: appRoot.appendingPathComponent("Sources/RegentsCloak/TacitWorkspaceView.swift"),
+            encoding: .utf8
+        )
+        #expect(!viewSrc.contains("ShieldedShowMoreButton"))
+        #expect(!viewSrc.contains("PagedListFooter"))
+        #expect(viewSrc.contains("var isVisible"))
+        #expect(viewSrc.contains("LazyVStack"))
+    }
+
+    @Test("CloakFFI starfish.journal_snapshot and reconcile round-trip cleanly on isolated temp dir")
+    func ffiStarfishJournalSnapshotAndReconcile() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cloak-tacit-journal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        struct DirReq: Encodable { let dataDir: String }
+        struct JournalRes: Decodable {
+            let needsReconcileCount: Int
+            let activeOpCount: Int
+        }
+        struct ReconcileRes: Decodable {
+            let reconciledCount: Int
+            let view: JournalRes
+        }
+        let snap: JournalRes = try CloakFFI.invoke(
+            "starfish.journal_snapshot",
+            params: DirReq(dataDir: tmpDir.path)
+        )
+        #expect(snap.activeOpCount == 0)
+        #expect(snap.needsReconcileCount == 0)
+        let rec: ReconcileRes = try CloakFFI.invoke(
+            "starfish.journal_reconcile",
+            params: DirReq(dataDir: tmpDir.path)
+        )
+        #expect(rec.reconciledCount == 0)
+        #expect(rec.view.activeOpCount == 0)
     }
 }

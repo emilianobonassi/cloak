@@ -387,3 +387,192 @@ fn vanity_miner_matches_eip1014_vectors_and_rejects_zero_init_hash() {
     );
     assert!(parse_address_strict(&batch.predicted_address, true).is_ok());
 }
+
+#[test]
+fn starfish_journal_enforces_approval_v3_policy_epoch_drift_and_recovery() {
+    use chrono::{Duration, Utc};
+    use cloak_core::agent_home::{PolicyDimensions, PolicyEpochStore};
+    use cloak_core::security_profile::SecurityProfile;
+    use cloak_core::starfish_journal::{
+        StageStarfishOpRequest, StarfishOpKind, StarfishOpPhase, build_journal_view,
+        default_starfish_journal_path, ingest_verified_archive, reconcile_interrupted_operations,
+        record_live_snapshot, resolve_operation, revalidate_operation_for_execution,
+        stage_operation,
+    };
+    use cloak_core::starfish_live::{StarfishLivePool, StarfishLiveSnapshot};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let t0 = Utc::now();
+
+    // 1. Read-only view is strictly side-effect free (never creates journal dir/file).
+    let initial = build_journal_view(dir, t0).unwrap();
+    assert!(!default_starfish_journal_path(dir).exists());
+    assert_eq!(initial.active_op_count, 0);
+    assert_eq!(initial.live_policy_epoch, None);
+
+    // 2. Staging fails without a real persisted PolicyEpochStore snapshot.
+    let req = StageStarfishOpRequest {
+        kind: StarfishOpKind::StarfishExit,
+        asset: "ETH".into(),
+        amount_human: "1.25".into(),
+        destination: "0x0000000000000c9e1d42cbd694a1dd3715e22d83".into(),
+        memo: "exit check".into(),
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        approving_principal_id: None,
+        approving_device_id: Some("test-host".into()),
+    };
+    assert_eq!(
+        stage_operation(dir, &req, t0).unwrap_err().code,
+        "policy_epoch_uninitialized"
+    );
+
+    // 3. Initialize live PolicyEpochStore -> stage -> revalidate succeeds.
+    let mut dims = PolicyDimensions {
+        security_profile: SecurityProfile::AnonCloud,
+        offline_session_enforced: false,
+        ..Default::default()
+    };
+    let snap1 = PolicyEpochStore::open(dir)
+        .observe(dims.clone(), t0)
+        .unwrap();
+    let staged = stage_operation(dir, &req, t0).unwrap();
+    assert_eq!(staged.phase, StarfishOpPhase::Staged);
+    assert_eq!(staged.approval_binding.policy_epoch, snap1.policy_epoch);
+    let armed = revalidate_operation_for_execution(
+        dir,
+        &staged.op_id,
+        SecurityProfile::AnonCloud,
+        false,
+        t0 + Duration::seconds(5),
+    )
+    .unwrap();
+    assert_eq!(armed.phase, StarfishOpPhase::AwaitingExecution);
+
+    // 4. Reconcile on reopen marks interrupted AwaitingExecution op cleanly.
+    let (reconciled_view, touched) =
+        reconcile_interrupted_operations(dir, t0 + Duration::seconds(10)).unwrap();
+    assert_eq!(touched, 1);
+    assert_eq!(reconciled_view.needs_reconcile_count, 1);
+
+    // 5. Security posture drift in PolicyEpochStore blocks execution revalidation.
+    dims.security_profile = SecurityProfile::PrivateCloud;
+    let _snap2 = PolicyEpochStore::open(dir)
+        .observe(dims, t0 + Duration::seconds(15))
+        .unwrap();
+    let drift_err = revalidate_operation_for_execution(
+        dir,
+        &staged.op_id,
+        SecurityProfile::PrivateCloud,
+        false,
+        t0 + Duration::seconds(20),
+    )
+    .unwrap_err();
+    assert_eq!(drift_err.code, "policy_epoch_drift");
+
+    // 6. Marking Confirmed requires a valid 32-byte 0x tx hash.
+    assert_eq!(
+        resolve_operation(
+            dir,
+            &staged.op_id,
+            StarfishOpPhase::Confirmed,
+            None,
+            None,
+            t0
+        )
+        .unwrap_err()
+        .code,
+        "tx_hash_required"
+    );
+    let tx_hash = format!("0x{}", "ab".repeat(32));
+    let done = resolve_operation(
+        dir,
+        &staged.op_id,
+        StarfishOpPhase::Confirmed,
+        Some(&tx_hash),
+        Some("confirmed"),
+        t0,
+    )
+    .unwrap();
+    assert_eq!(done.phase, StarfishOpPhase::Confirmed);
+    assert!(!done.needs_reconcile_on_reopen);
+
+    // 7. Archive ingestion + live snapshot computes exact share valuations and exodus advisory.
+    let genesis = "0x".to_string() + &"11".repeat(32);
+    let state1 = "0x".to_string() + &"22".repeat(32);
+    let rel = "0x".to_string() + &"33".repeat(32);
+    let dest = "aa".repeat(20);
+    let item = "bb".repeat(32);
+    let migrations = format!("0x{dest}{item}");
+    let totals = format!(
+        "0x{}{}{:064x}{:064x}",
+        "0".repeat(24),
+        dest,
+        1u64,
+        100_000_000u128
+    );
+    let mut words = vec!["0".repeat(64); 18];
+    words[0] = "11".repeat(32);
+    words[1] = "22".repeat(32);
+    words[9] = "33".repeat(32);
+    words[15] = digest_v2_list(&migrations, 6, 52);
+    words[16] = digest_v2_list(&totals, 7, 96);
+    let archive_json = serde_json::json!({
+        "chainId": 31337,
+        "lander": STARFISH_EXAMPLE_LANDER,
+        "genesis": genesis,
+        "count": 1,
+        "relation": rel,
+        "blocks": [{
+            "publicValues": format!("0x{}", words.concat()),
+            "state": state1,
+            "migrations": migrations,
+            "migrationTotals": totals
+        }]
+    })
+    .to_string();
+    let (_, added, _) = ingest_verified_archive(dir, &archive_json, t0).unwrap();
+    assert_eq!(added, 1);
+
+    let live_snap = StarfishLiveSnapshot {
+        fetched_at_unix: 1_770_000_100,
+        rpc_host: "ethereum-rpc.publicnode.com".into(),
+        height: 42,
+        last_landed_unix: 1_770_000_000,
+        last_block_time_unix: 1_769_999_900,
+        queued: 10,
+        queue_done: 10,
+        pending_queue: 0,
+        ziren_active: true,
+        sp1_active: true,
+        dropping_verifier: None,
+        drop_at_unix: 0,
+        retired: false,
+        successor: None,
+        frozen: false,
+        stuck: true,
+        backlogged: false,
+        seats_epoch: 1,
+        staked_seats: 5,
+        total_draw_seats: 5,
+        house_retired: false,
+        current_leader: "Open".into(),
+        pools: vec![StarfishLivePool {
+            symbol: "ETH".into(),
+            pool_units: 105_000_000,
+            shares_units: 100_000_000,
+            cap_units: Some(1_000_000_000),
+            pool_formatted: "1.05".into(),
+            cap_formatted: "10".into(),
+            utilization_bps: Some(1050),
+            share_price_e6: 1_050_000,
+            share_price_formatted: "1.050000".into(),
+            yield_formatted: "+5.0000%".into(),
+        }],
+    };
+    let view = record_live_snapshot(dir, live_snap, t0).unwrap();
+    let vals = view.valuations_by_bookmark.values().next().unwrap();
+    assert_eq!(vals[0].estimated_asset_formatted, "1.05 ETH");
+    assert!(view.recovery_advisory.as_ref().unwrap().ready_for_exodus);
+}

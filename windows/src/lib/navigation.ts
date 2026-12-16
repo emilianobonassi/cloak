@@ -156,7 +156,7 @@ const SCREEN_ROUTES = {
   projects: MEMORY_PROJ, memory: MEMORY_PROJ, "secrets-broker": { sphere: "local", localPage: "secretsBroker" }, offline: { sphere: "local", localPage: "datasets" },
   cloud: { sphere: "cloud", cloudTab: "wallets" }, zkapi: { sphere: "cloud", cloudTab: "zkapi" }, malibu: { sphere: "cloud", cloudTab: "malibu" },
   apps: { sphere: "apps", appsTab: "apps" }, "agent-home": { sphere: "apps", appsTab: "agentHome" }, agentHome: { sphere: "apps", appsTab: "agentHome" }, proposals: { sphere: "apps", appsTab: "agentHome" }, activity: { sphere: "apps", appsTab: "activity" }, permissions: { sphere: "apps", appsTab: "permissions" },
-  privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS,
+  privateFunds: PRIVATE_FUNDS, shieldedWallet: PRIVATE_FUNDS, tacit: PRIVATE_FUNDS, starfish: PRIVATE_FUNDS,
   arkhai: { sphere: "localWork", localWorkTab: "arkhai" },
   antseed: { sphere: "localWork", localWorkTab: "antseed" },
   "local-work": { sphere: "localWork" },

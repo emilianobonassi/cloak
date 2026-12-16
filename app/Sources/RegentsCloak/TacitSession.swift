@@ -123,13 +123,139 @@ enum VanitySchemeKind: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var title: String {
         switch self {
-        case .tacitCreate3: "Tacit CreateX CREATE3"
-        case .createxCreate2: "CreateX CREATE2"
-        case .eip1014Create2: "EIP-1014 CREATE2"
+        case .tacitCreate3: "Tacit Standard (Zero-Gas Address)"
+        case .createxCreate2: "CreateX Custom Contract"
+        case .eip1014Create2: "Direct Ethereum Deployer"
+        }
+    }
+
+    var plainSummary: String {
+        switch self {
+        case .tacitCreate3:
+            "Finds a leading-zero Tacit contract address without needing bytecode."
+        case .createxCreate2:
+            "Deterministic cross-chain address using your contract code hash."
+        case .eip1014Create2:
+            "Standard deterministic address tied to your deployer wallet and code hash."
         }
     }
 
     var requiresInitCodeHash: Bool { self != .tacitCreate3 }
+}
+
+enum StarfishOpKindDTO: String, CaseIterable, Identifiable, Codable, Sendable {
+    case starfishDeposit
+    case starfishPrivateSend
+    case starfishExit
+    case starfishSuccessorMigration
+    case erc8810BackupRegister
+    case proverPoolMiningLaunch
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .starfishDeposit: "STARFISH Deposit"
+        case .starfishPrivateSend: "STARFISH Private Send"
+        case .starfishExit: "STARFISH Pool Exit"
+        case .starfishSuccessorMigration: "Successor Pool Migration"
+        case .erc8810BackupRegister: "Post-Quantum Backup Registration"
+        case .proverPoolMiningLaunch: "Remote Proof-Pool Launch"
+        }
+    }
+}
+
+enum StarfishOpPhaseDTO: String, Codable, Equatable, Sendable {
+    case staged
+    case awaitingExecution
+    case submitted
+    case confirmed
+    case cancelled
+    case failed
+    case stalePosture
+}
+
+struct StarfishRecoveredNoteDTO: Decodable, Equatable, Sendable, Identifiable {
+    let bookmark: String
+    let item: String
+    let block: Int
+    let position: Int
+    let destination: String
+    let example: Bool
+    let chainId: UInt64
+    let totals: [String: String]
+    let discoveredAt: String
+
+    var id: String { bookmark }
+}
+
+struct StarfishNoteValuationDTO: Decodable, Equatable, Sendable, Identifiable {
+    let asset: String
+    let sharesUnits: String
+    let liveSharePriceFormatted: String
+    let liveYieldFormatted: String
+    let estimatedAssetFormatted: String
+
+    var id: String { asset }
+}
+
+struct StarfishRecoveryAdvisoryDTO: Decodable, Equatable, Sendable {
+    let severity: String
+    let headline: String
+    let nextStep: String
+    let readyForExodus: Bool
+    let successorMigrationAvailable: Bool
+    let successorAddress: String?
+    let poolFrozen: Bool
+    let droppingVerifier: UInt8?
+}
+
+struct StarfishApprovalBindingDTO: Decodable, Equatable, Sendable {
+    let schemaVersion: UInt32
+    let approvalId: String
+    let operationKind: String
+    let stage: String
+    let destination: String
+    let artifactOrArgsSha256: String
+    let expiresAtRfc3339: String
+    let policyEpoch: UInt64
+    let postureHash: String
+}
+
+struct StarfishOpRecordDTO: Decodable, Equatable, Sendable, Identifiable {
+    let opId: String
+    let kind: StarfishOpKindDTO
+    let phase: StarfishOpPhaseDTO
+    let asset: String
+    let amountHuman: String
+    let destination: String
+    let memo: String
+    let approvalBinding: StarfishApprovalBindingDTO
+    let approvalBindingDigest: String
+    let needsReconcileOnReopen: Bool
+    let txHash: String?
+    let note: String?
+    let errorMessage: String?
+    let createdAt: String
+    let updatedAt: String
+
+    var id: String { opId }
+}
+
+struct StarfishJournalDataDTO: Decodable, Equatable, Sendable {
+    let schemaVersion: UInt32
+    let notes: [StarfishRecoveredNoteDTO]
+    let operations: [StarfishOpRecordDTO]
+    let lastLiveSnapshot: StarfishLiveSnapshotDTO?
+}
+
+struct StarfishJournalViewDTO: Decodable, Equatable, Sendable {
+    let journal: StarfishJournalDataDTO
+    let valuationsByBookmark: [String: [StarfishNoteValuationDTO]]
+    let recoveryAdvisory: StarfishRecoveryAdvisoryDTO?
+    let needsReconcileCount: Int
+    let activeOpCount: Int
+    let livePolicyEpoch: UInt64?
 }
 
 struct VanityBatchResultDTO: Decodable, Equatable, Sendable {
@@ -309,6 +435,19 @@ final class TacitPreviewSession {
     var pqAddressInput = ""
     private(set) var pqCoverageState: PQCoverageState = .idle
 
+    private(set) var journalView: StarfishJournalViewDTO?
+    private(set) var journalBusy = false
+    private(set) var journalError: String?
+    var stageOpKind: StarfishOpKindDTO = .starfishExit
+    var stageOpAsset: TacitAsset = .eth
+    var stageOpAmount = ""
+    var stageOpDestination = ""
+    var stageOpMemo = ""
+    var vaultNoteFilter = ""
+    @ObservationIgnored private var paneVisible = false
+    @ObservationIgnored private var journalRunID: UInt64 = 0
+    @ObservationIgnored private var journalTask: Task<Void, Never>?
+
     @ObservationIgnored private let torLauncher = SingleFlightTorLauncher()
     @ObservationIgnored private var liveTask: Task<Void, Never>?
     @ObservationIgnored private var proverTask: Task<Void, Never>?
@@ -365,6 +504,7 @@ final class TacitPreviewSession {
                     if case .unavailable = self.proverState { self.proverState = .unchecked }
                     if case .failed = self.managedWorkerState { self.managedWorkerState = .stopped }
                     self.refreshPreFlight()
+                    self.loadJournal(reconcile: true)
                 }
             },
             stopForQuit: { [weak self] in
@@ -403,6 +543,21 @@ final class TacitPreviewSession {
             guard let self, !Task.isCancelled else { return }
             self.registryTask = nil
             if let loaded { self.registry = loaded }
+        }
+    }
+
+    func setPaneVisible(_ visible: Bool) {
+        guard paneVisible != visible else { return }
+        paneVisible = visible
+        if visible {
+            ensureRegistryLoaded()
+            refreshPreFlight()
+            loadJournal(reconcile: true)
+        } else {
+            if vanityState.isMining {
+                stopVanityMining(clearResult: false)
+            }
+            cancelProverProbe()
         }
     }
 
@@ -493,6 +648,7 @@ final class TacitPreviewSession {
         let torSocksProxy: String
         let account: String?
         let requestId: String
+        let dataDir: String
     }
 
     private func startTorTrackedOp<R: Decodable & Sendable>(
@@ -534,7 +690,8 @@ final class TacitPreviewSession {
                             offlineSessionEnforced: offline,
                             torSocksProxy: sock,
                             account: account,
-                            requestId: reqID
+                            requestId: reqID,
+                            dataDir: Places.support.path
                         )
                     }
                 )
@@ -586,7 +743,10 @@ final class TacitPreviewSession {
             reqIDKeyPath: \.activeLiveRequestID,
             setBootstrapping: { $0.liveState = .bootstrappingTor },
             setActive: { $0.liveState = .loading },
-            setSuccess: { $0.liveState = .loaded($1) },
+            setSuccess: {
+                $0.liveState = .loaded($1)
+                $0.loadJournal(reconcile: false)
+            },
             setIdle: { $0.liveState = .idle },
             setFailed: { $0.liveState = .failed($1) }
         )
@@ -766,17 +926,30 @@ final class TacitPreviewSession {
         let raw = archiveInput
         lastSubmittedArchiveInput = raw
         archiveState = .verifying
-        struct Req: Encodable, Sendable {
+        struct IngestReq: Encodable, Sendable {
+            let dataDir: String
             let rawJson: String
         }
+        struct IngestRes: Decodable, Sendable {
+            let report: StarfishArchiveReportDTO
+            let newlyAdded: Int
+            let view: StarfishJournalViewDTO
+        }
+        let dir = Places.support.path
         archiveTask = Task { [weak self] in
             do {
-                let report: StarfishArchiveReportDTO = try await CloakFFI.invokeDetached(
-                    "starfish.verify_archive",
-                    params: Req(rawJson: raw)
+                let res: IngestRes = try await CloakFFI.invokeDetached(
+                    "starfish.journal_ingest_archive",
+                    params: IngestReq(dataDir: dir, rawJson: raw)
                 )
                 guard let self, self.archiveRunID == runID, !Task.isCancelled else { return }
-                self.archiveState = .verified(report)
+                self.archiveState = .verified(res.report)
+                self.journalView = res.view
+                if res.newlyAdded > 0 {
+                    let noun = res.newlyAdded == 1 ? "bookmark" : "bookmarks"
+                    self.archiveStatusMessage =
+                        "Verified offline and saved \(res.newlyAdded.formatted()) new \(noun) to recovery vault."
+                }
             } catch {
                 guard let self, self.archiveRunID == runID, !Task.isCancelled else { return }
                 self.archiveState = .failed(error.localizedDescription)
@@ -1399,6 +1572,228 @@ final class TacitPreviewSession {
         proverTask?.cancel()
         proverTask = nil
         if proverState.isProbing { proverState = .unchecked }
+    }
+
+    private func observeLivePolicyEpoch() async {
+        let s = AppSettings.standard
+        let dims = PolicyDimensions(
+            securityProfile: s.effectiveSecurityProfile.rawValue,
+            offlineSessionEnforced: s.offlineSessionEnforced,
+            torRunning: torLauncher.isRunning,
+            appsPaused: s.doorPaused,
+            servingEnabled: s.effectiveSecurityProfile.allowsNetworkServing,
+            requireTorForWork: s.tokenTor
+        )
+        _ = try? await PersonalAgentHomeClient.observePolicy(
+            dataDir: Places.support.path,
+            dimensions: dims
+        )
+    }
+
+    func loadJournal(reconcile: Bool) {
+        journalRunID &+= 1
+        let runID = journalRunID
+        journalTask?.cancel()
+        let dir = Places.support.path
+        struct DirReq: Encodable, Sendable { let dataDir: String }
+        struct ReconcileRes: Decodable, Sendable {
+            let view: StarfishJournalViewDTO
+            let reconciledCount: Int
+        }
+        journalTask = Task { [weak self] in
+            guard let self else { return }
+            if reconcile {
+                await self.observeLivePolicyEpoch()
+                let res: ReconcileRes? = try? await CloakFFI.invokeDetached(
+                    "starfish.journal_reconcile",
+                    params: DirReq(dataDir: dir)
+                )
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                if let res { self.journalView = res.view }
+            } else {
+                let view: StarfishJournalViewDTO? = try? await CloakFFI.invokeDetached(
+                    "starfish.journal_snapshot",
+                    params: DirReq(dataDir: dir)
+                )
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                if let view { self.journalView = view }
+            }
+        }
+    }
+
+    func removeRecoveredNote(_ bookmark: String) {
+        journalRunID &+= 1
+        let runID = journalRunID
+        let dir = Places.support.path
+        struct RemoveReq: Encodable, Sendable {
+            let dataDir: String
+            let bookmark: String
+        }
+        journalTask?.cancel()
+        journalTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let view: StarfishJournalViewDTO = try await CloakFFI.invokeDetached(
+                    "starfish.journal_remove_note",
+                    params: RemoveReq(dataDir: dir, bookmark: bookmark)
+                )
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalView = view
+            } catch {
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalError = error.localizedDescription
+            }
+        }
+    }
+
+    func stageOperation() {
+        journalRunID &+= 1
+        let runID = journalRunID
+        journalBusy = true
+        journalError = nil
+        let dir = Places.support.path
+        let profile = AppSettings.standard.effectiveSecurityProfile
+        let offline = AppSettings.standard.offlineSessionEnforced
+        struct StageReq: Encodable, Sendable {
+            let dataDir: String
+            let kind: StarfishOpKindDTO
+            let asset: String
+            let amountHuman: String
+            let destination: String
+            let memo: String
+            let securityProfile: SecurityProfile
+            let offlineSessionEnforced: Bool
+            let approvingDeviceId: String
+        }
+        struct StageRes: Decodable, Sendable {
+            let view: StarfishJournalViewDTO
+        }
+        let req = StageReq(
+            dataDir: dir,
+            kind: stageOpKind,
+            asset: stageOpAsset.rawValue,
+            amountHuman: stageOpAmount.trimmingCharacters(in: .whitespacesAndNewlines),
+            destination: stageOpDestination.trimmingCharacters(in: .whitespacesAndNewlines),
+            memo: stageOpMemo.trimmingCharacters(in: .whitespacesAndNewlines),
+            securityProfile: profile,
+            offlineSessionEnforced: offline,
+            approvingDeviceId: "cloak-macos"
+        )
+        journalTask?.cancel()
+        journalTask = Task { [weak self] in
+            guard let self else { return }
+            await self.observeLivePolicyEpoch()
+            do {
+                let res: StageRes = try await CloakFFI.invokeDetached(
+                    "starfish.journal_stage_op",
+                    params: req
+                )
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalView = res.view
+                self.stageOpAmount = ""
+                self.stageOpMemo = ""
+                self.journalBusy = false
+            } catch {
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalError = error.localizedDescription
+                self.journalBusy = false
+            }
+        }
+    }
+
+    func revalidateOperation(_ opId: String) {
+        journalRunID &+= 1
+        let runID = journalRunID
+        journalBusy = true
+        journalError = nil
+        let dir = Places.support.path
+        let profile = AppSettings.standard.effectiveSecurityProfile
+        let offline = AppSettings.standard.offlineSessionEnforced
+        struct RevalReq: Encodable, Sendable {
+            let dataDir: String
+            let opId: String
+            let securityProfile: SecurityProfile
+            let offlineSessionEnforced: Bool
+        }
+        struct OpRes: Decodable, Sendable {
+            let view: StarfishJournalViewDTO
+        }
+        journalTask?.cancel()
+        journalTask = Task { [weak self] in
+            guard let self else { return }
+            await self.observeLivePolicyEpoch()
+            do {
+                let res: OpRes = try await CloakFFI.invokeDetached(
+                    "starfish.journal_revalidate_op",
+                    params: RevalReq(
+                        dataDir: dir,
+                        opId: opId,
+                        securityProfile: profile,
+                        offlineSessionEnforced: offline
+                    )
+                )
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalView = res.view
+                self.journalBusy = false
+            } catch {
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalError = error.localizedDescription
+                self.journalBusy = false
+                self.loadJournal(reconcile: false)
+            }
+        }
+    }
+
+    func resolveOperation(_ opId: String, targetPhase: StarfishOpPhaseDTO, txHash: String? = nil) {
+        journalRunID &+= 1
+        let runID = journalRunID
+        journalBusy = true
+        journalError = nil
+        let dir = Places.support.path
+        struct ResolveReq: Encodable, Sendable {
+            let dataDir: String
+            let opId: String
+            let targetPhase: StarfishOpPhaseDTO
+            let txHash: String?
+        }
+        struct OpRes: Decodable, Sendable {
+            let view: StarfishJournalViewDTO
+        }
+        journalTask?.cancel()
+        journalTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let res: OpRes = try await CloakFFI.invokeDetached(
+                    "starfish.journal_resolve_op",
+                    params: ResolveReq(
+                        dataDir: dir,
+                        opId: opId,
+                        targetPhase: targetPhase,
+                        txHash: txHash?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                )
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalView = res.view
+                self.journalBusy = false
+            } catch {
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                self.journalError = error.localizedDescription
+                self.journalBusy = false
+            }
+        }
+    }
+
+    func filteredVaultNotes() -> [StarfishRecoveredNoteDTO] {
+        let notes = journalView?.journal.notes ?? []
+        let query = vaultNoteFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return notes }
+        return notes.filter { note in
+            let assets = note.totals.keys.joined(separator: " ").lowercased()
+            return note.bookmark.lowercased().contains(query)
+                || note.destination.lowercased().contains(query)
+                || note.item.lowercased().contains(query)
+                || assets.contains(query)
+        }
     }
 
     private func cancelArchiveVerification() {

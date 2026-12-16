@@ -2437,8 +2437,11 @@ fn dispatch_agent_home(op: &str, params: Value) -> FfiResult {
 
 #[inline(never)]
 fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
-    use cloak_core::{starfish, starfish_live};
+    use cloak_core::{starfish, starfish_journal, starfish_live};
     let live_err = |e: starfish_live::StarfishLiveError| FfiError::new(e.code, e.message);
+    let j_err = |e: starfish_journal::StarfishJournalError| FfiError::new(e.code, e.message);
+    let jp = JsonParams(&params);
+    let data_dir = || resolve_dir(jp.opt("dataDir").map(PathBuf::from));
     match op {
         "starfish.registry" => val(starfish::registry_snapshot()),
         "starfish.verify_archive" => {
@@ -2457,13 +2460,20 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
                 tor_socks_proxy: Option<String>,
                 request_id: Option<String>,
                 #[serde(default)] account: Option<String>,
+                #[serde(default)] data_dir: Option<PathBuf>,
             );
             let (profile, offline) = effective_science_policy(p.security_profile, p.offline_session_enforced);
             if op == "starfish.live_status" {
+                let dir = resolve_dir(p.data_dir);
                 async_val(
-                    starfish_live::fetch_starfish_live_status(
-                        profile, offline, p.tor_socks_proxy.as_deref(), p.request_id.as_deref(),
-                    ),
+                    async move {
+                        let snap = starfish_live::fetch_starfish_live_status(
+                            profile, offline, p.tor_socks_proxy.as_deref(), p.request_id.as_deref(),
+                        )
+                        .await?;
+                        let _ = starfish_journal::record_live_snapshot(&dir, snap.clone(), Utc::now());
+                        Ok(snap)
+                    },
                     live_err,
                 )
             } else {
@@ -2483,6 +2493,22 @@ fn dispatch_starfish(op: &str, params: Value) -> FfiResult {
         "starfish.cancel" => {
             starfish_live::cancel_live_request(&ffi_params!(params; request_id: String).request_id);
             Ok(json!({ "canceled": true }))
+        }
+        op if op.starts_with("starfish.journal_") => {
+            let prof = params
+                .get("securityProfile")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(SecurityProfile::LocalOnly);
+            let (profile, offline) = effective_science_policy(prof, jp.bool("offlineSessionEnforced", false));
+            starfish_journal::dispatch_journal_action(
+                &data_dir(),
+                op.trim_start_matches("starfish."),
+                &params,
+                profile,
+                offline,
+                Utc::now(),
+            )
+            .map_err(j_err)
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported starfish op: {op}"))),
     }

@@ -105,10 +105,14 @@ function MainShell() {
   const tourOpen = activeOverlay?.kind === "tour", bugReportOpen = activeOverlay?.kind === "bugReport";
   const [trustProofsRequestSeq, setTrustProofsRequestSeq] = useState(0), [phonePairRequestSeq, setPhonePairRequestSeq] = useState(0), [chatRequest, setChatRequest] = useState<ChatOpenRequest | null>(null);
   const [tabReqs, setTabReqs] = useState<TabReqs>({ apps: null, local: null, cloud: null, localWork: null, regents: null, settings: null });
-  const [privateFundsRail, setPrivateFundsRail] = useState<"evm" | "zcash" | null>(() =>
-    import.meta.env.DEV && typeof window !== "undefined" && new URLSearchParams(window.location.search).get("rail") === "zcash" ? "zcash" : null
-  );
-  const selectPrivateFundsRail = (rail?: "evm" | "zcash") => {
+  const [privateFundsRail, setPrivateFundsRail] = useState<"evm" | "zcash" | "tacit" | null>(() => {
+    if (!import.meta.env.DEV || typeof window === "undefined") {
+      return null;
+    }
+    const q = new URLSearchParams(window.location.search).get("rail");
+    return q === "zcash" || q === "tacit" ? q : null;
+  });
+  const selectPrivateFundsRail = (rail?: "evm" | "zcash" | "tacit") => {
     setPrivateFundsRail(document.hidden ? null : rail ?? null);
   };
   useEffect(() => {
@@ -394,7 +398,29 @@ function MainShell() {
             {sphere === "apps" && <AppsFirewallView state={state} tools={tools} apps={apps} activity={activity} grants={grants} requestedTab={tabReqs.apps} onRefreshAll={refreshAll} onGrantsChanged={refreshGrants} onApplyPreset={(preset: FirewallPreset) => runState(() => cloakIpc.applyFirewallPreset(preset), `Cloak Firewall set to ${preset}`)} onUpdateRule={handleUpdateRule} onUpdateSpend={(patch: SpendPolicyPatch) => runState(() => cloakIpc.updateSpendPolicy(patch))} onSetPaused={(doorPaused: boolean) => handleUpdateSettings({ doorPaused }, doorPaused ? "Connected apps paused" : "Connected apps resumed")} onSetDefaultRoute={(route: DoorRoute, smartAutoFailover?: boolean) => runState(() => cloakIpc.setDefaultRoute(route, smartAutoFailover))} onPreviewTripwire={handlePreviewTripwire} onPreviewPermissionHud={handlePreviewPermissionHud} onOpenFunds={() => navigateTo("cloud", { cloudTab: "wallets", returnTo: { sphere: "apps", label: "Connected Apps" } })} onOpenTaskmarket={() => navigateTo("localWork", { localWorkTab: "taskmarket", returnTo: { sphere: "apps", label: "Agent Home" } })} phase3Status={phase3Status} onStartCloak={handleStartCloak} onAnnounce={announce} />}
             {sphere === "local" && <LocalWorkspaceView state={state} localServers={localServers} folders={ragFolders} liveGrantCount={liveGrantCount} refreshServers={refreshLocalServers} refreshFolders={refreshRagFolders} requestedPage={tabReqs.local} onStateUpdated={setState} onUpdateSettings={handleUpdateSettings} onOpenInChat={openCompose} onOpenAppsTab={(tab: AppsViewTab) => navigateTo("apps", { appsTab: tab, returnTo: { sphere: "local", localPage: "overview", label: "Local" } })} onOpenLocalChat={() => openChat("local")} onAnnounce={announce} />}
             {sphere === "chat" && <ChatView history={history} state={state} localServers={localServers} ragFolders={ragFolders} credentialsStatus={credentialsStatus} phase3Status={phase3Status} drawerOpen={chatDrawerOpen} drawerOverlay={isNarrowViewport} onToggleDrawer={toggleChatDrawer} onRefreshState={refreshAll} onStateUpdated={setState} onRefreshLocalServers={refreshLocalServers} onUpdateRule={handleUpdateRule} onUpdateSettings={handleUpdateSettings} onToggleParanoidMode={handleToggleParanoidMode} onOpenGeneral={() => goSettings("chat", "Chat")} onOpenConnectedApps={() => navigateTo("apps", { appsTab: "apps", returnTo: { sphere: "chat", label: "Chat" } })} onOpenLiveTraffic={() => navigateTo("apps", { appsTab: "activity", returnTo: { sphere: "chat", label: "Chat" } })} onOpenLocalModels={() => navigateTo("local", { localPage: "models", returnTo: { sphere: "chat", label: "Chat" } })} onOpenPrivateCloud={(tab?: CloudProviderTab) => navigateTo("cloud", { cloudTab: tab ?? "wallets", returnTo: { sphere: "chat", label: "Chat" } })} onOpenPhonePairing={openPhonePairing} onStartAgain={handleStartAgain} onStartCloak={handleStartCloak} onAnnounce={announce} openRequest={chatRequest} onOpenRequestHandled={() => setChatRequest(null)} />}
-            {sphere === "privateFunds" && <ShieldedWalletView platform={state.platform} secretBacking={state.secretBacking} termsAccepted={Boolean(state.anonFundsTermsAccepted)} termsAcceptedAt={state.anonFundsTermsAcceptedAt ?? null} rail={privateFundsRail} onSelectRail={selectPrivateFundsRail} onStateUpdated={setState} onOpenPrivateCloud={() => navigateTo("cloud", { cloudTab: "zkapi", returnTo: { sphere: "privateFunds", label: "Private Funds" } })} onStartTor={() => void handleStartAgain("tor")} onOpenGeneral={() => goSettings("privateFunds", "Private Funds")} onAnnounce={announce} />}
+            {sphere === "privateFunds" && (
+              <ShieldedWalletView
+                platform={state.platform}
+                securityProfile={state.securityProfile}
+                offlineSessionEnforced={Boolean(state.offlineSessionEnforced)}
+                torRunning={phase3Status?.torState === "running"}
+                secretBacking={state.secretBacking}
+                termsAccepted={Boolean(state.anonFundsTermsAccepted)}
+                termsAcceptedAt={state.anonFundsTermsAcceptedAt ?? null}
+                rail={privateFundsRail}
+                onSelectRail={selectPrivateFundsRail}
+                onStateUpdated={setState}
+                onOpenPrivateCloud={() =>
+                  navigateTo("cloud", {
+                    cloudTab: "zkapi",
+                    returnTo: { sphere: "privateFunds", label: "Private Funds" },
+                  })
+                }
+                onStartTor={() => void handleStartAgain("tor")}
+                onOpenGeneral={() => goSettings("privateFunds", "Private Funds")}
+                onAnnounce={announce}
+              />
+            )}
             {sphere === "localWork" && <LocalWorkView state={state} phase3Status={phase3Status} requestedTab={tabReqs.localWork} chatAvailable={!history.busy} setTab={(localWorkTab: LocalWorkTab) => navigateTo("localWork", { localWorkTab })}
               onOpenGeneral={() => goSettings("localWork", "Local Work")} onOpenFunds={() => navigateTo("privateFunds", { returnTo: { sphere: "localWork", localWorkTab: tabReqs.localWork?.tab, label: "Local Work" } })}
               onOpenApps={() => navigateTo("apps", {
