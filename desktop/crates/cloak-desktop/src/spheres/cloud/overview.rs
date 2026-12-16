@@ -141,18 +141,20 @@ impl WorkspaceWindow {
                     "No live cloud wallet balances synced yet. Connect a self-custodial rail or API key to inspect balances.",
                     "Configure an API key or fund a self-custodial rail below.",
                 ),
-                metrics_rows(
-                    rails.iter().map(|r| {
-                        let scope = pick(r.separate_from_wallet, "Account Credit", "Wallet Rail");
-                        (
-                            format!("{} · {} ({scope})", r.rail_name, r.asset_label),
-                            r.amount_display.clone(),
-                            end_truncate(&r.note, 56),
-                        )
-                    }),
-                    cx,
-                ),
                 cx,
+                |cx| {
+                    metrics_rows(
+                        rails.iter().map(|r| {
+                            let scope = pick(r.separate_from_wallet, "Account Credit", "Wallet Rail");
+                            (
+                                format!("{} · {} ({scope})", r.rail_name, r.asset_label),
+                                r.amount_display.clone(),
+                                end_truncate(&r.note, 56),
+                            )
+                        }),
+                        cx,
+                    )
+                },
             ))
             .child(header_bar(
                 "Spend Analytics",
@@ -597,60 +599,62 @@ impl WorkspaceWindow {
                 count == 0,
                 "No cloud activity recorded",
                 "Live cloud inference turns and settlement receipts appear here automatically.",
-                vlist_flex_frame(
-                    "cloud-activity-virtual-frame",
-                    240.0,
-                    uniform_list(
-                        "cloud-activity-uniform-list",
-                        count,
-                        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|ix| {
-                                    let ev = &evs[ix];
-                                    let cost = ev
-                                        .compute_value_micro_usd
-                                        .map(format_usd_micros)
-                                        .unwrap_or_else(|| "Cost unknown".into());
-                                    let st_lbl = match ev.status {
-                                        CloudUsageStatus::Settled => "Settled",
-                                        CloudUsageStatus::Estimated => "Estimated",
-                                        CloudUsageStatus::Unresolved => "Pending",
-                                        CloudUsageStatus::Released => "Released",
-                                        CloudUsageStatus::Failed => "Stopped",
-                                    };
-                                    vlist_row(
-                                        ("cloud-act-row", ix),
-                                        48.0,
-                                        cx.theme().border,
-                                        format!(
-                                            "{} · {}",
-                                            ev.rail_label,
-                                            middle_truncate(&ev.model, 36)
-                                        ),
-                                        Some(
+                cx,
+                |cx| {
+                    vlist_flex_frame(
+                        "cloud-activity-virtual-frame",
+                        240.0,
+                        uniform_list(
+                            "cloud-activity-uniform-list",
+                            count,
+                            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .map(|ix| {
+                                        let ev = &evs[ix];
+                                        let cost = ev
+                                            .compute_value_micro_usd
+                                            .map(format_usd_micros)
+                                            .unwrap_or_else(|| "Cost unknown".into());
+                                        let st_lbl = match ev.status {
+                                            CloudUsageStatus::Settled => "Settled",
+                                            CloudUsageStatus::Estimated => "Estimated",
+                                            CloudUsageStatus::Unresolved => "Pending",
+                                            CloudUsageStatus::Released => "Released",
+                                            CloudUsageStatus::Failed => "Stopped",
+                                        };
+                                        vlist_row(
+                                            ("cloud-act-row", ix),
+                                            48.0,
+                                            cx.theme().border,
                                             format!(
                                                 "{} · {}",
-                                                end_truncate(&ev.app_name, 34),
-                                                ev.timestamp.format("%b %d · %H:%M UTC")
-                                            )
-                                            .into(),
-                                        ),
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(quiet_value(st_lbl, cx))
-                                            .child(section_heading_xs(cost)),
-                                        cx,
-                                    )
-                                    .into_any_element()
-                                })
-                                .collect()
-                        }),
+                                                ev.rail_label,
+                                                middle_truncate(&ev.model, 36)
+                                            ),
+                                            Some(
+                                                format!(
+                                                    "{} · {}",
+                                                    end_truncate(&ev.app_name, 34),
+                                                    ev.timestamp.format("%b %d · %H:%M UTC")
+                                                )
+                                                .into(),
+                                            ),
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .child(quiet_value(st_lbl, cx))
+                                                .child(section_heading_xs(cost)),
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .size_full(),
+                        cx,
                     )
-                    .size_full(),
-                    cx,
-                ),
-                cx,
+                },
             ))
     }
 }

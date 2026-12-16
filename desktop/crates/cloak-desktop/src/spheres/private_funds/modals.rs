@@ -440,75 +440,81 @@ impl WorkspaceWindow {
             total == 0,
             "No ERC-20 spending approvals loaded",
             "Attach a verified Tor RPC scanner to inspect live token approvals.",
-            virtual_list_frame(
-                "private-modal-allowance-frame",
-                264.0,
-                uniform_list(
-                    "private-modal-allowance-list",
-                    total,
-                    move |range, _, cx| {
-                        range
-                            .map(|idx| {
-                                let item = &rows[idx];
-                                let tone = match item.state {
-                                    AllowanceBadgeState::UnlimitedRisk => NoticeTone::ErrorRed,
-                                    AllowanceBadgeState::BoundedActive => NoticeTone::InfoBlue,
-                                    AllowanceBadgeState::RevokePending => {
-                                        NoticeTone::SecurityOrange
-                                    }
-                                    AllowanceBadgeState::RevokedVerified => NoticeTone::LiveGreen,
-                                };
-                                let can_rev = !offline_or_local
-                                    && !matches!(
-                                        item.state,
-                                        AllowanceBadgeState::RevokedVerified
-                                            | AllowanceBadgeState::RevokePending
-                                    );
-                                let (it, weak) = (item.clone(), weak_self.clone());
-                                let right = h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(
-                                        status_pill(item.state.label(), tone, cx)
-                                            .id(format!("modal-allow-badge-{idx}")),
-                                    )
-                                    .child(btn(
-                                        format!("modal-allow-revoke-{idx}"),
-                                        "Revoke…",
-                                        Btn::Primary,
-                                        !can_rev,
-                                        move |_, window, cx| {
-                                            let item_c = it.clone();
-                                            let _ = weak.update(cx, |this, cx| {
-                                                this.stage_allowance_revoke(&item_c, window, cx);
-                                            });
-                                        },
-                                    ));
-                                vlist_row(
-                                    format!("modal-allow-{idx}"),
-                                    66.0,
-                                    cx.theme().border,
-                                    end_truncate(&item.spender_label, 32),
-                                    Some(
-                                        format!(
-                                            "{} · {}",
-                                            middle_truncate(&item.amount_display, 26),
-                                            middle_truncate(&item.spender_address, 12)
-                                        )
-                                        .into(),
-                                    ),
-                                    right,
-                                    cx,
-                                )
-                            })
-                            .collect()
-                    },
-                )
-                .track_scroll(&st.modal_allowance_scroll)
-                .size_full(),
-                cx,
-            ),
             cx,
+            |cx| {
+                virtual_list_frame(
+                    "private-modal-allowance-frame",
+                    264.0,
+                    uniform_list(
+                        "private-modal-allowance-list",
+                        total,
+                        move |range, _, cx| {
+                            range
+                                .map(|idx| {
+                                    let item = &rows[idx];
+                                    let tone = match item.state {
+                                        AllowanceBadgeState::UnlimitedRisk => NoticeTone::ErrorRed,
+                                        AllowanceBadgeState::BoundedActive => NoticeTone::InfoBlue,
+                                        AllowanceBadgeState::RevokePending => {
+                                            NoticeTone::SecurityOrange
+                                        }
+                                        AllowanceBadgeState::RevokedVerified => {
+                                            NoticeTone::LiveGreen
+                                        }
+                                    };
+                                    let can_rev = !offline_or_local
+                                        && !matches!(
+                                            item.state,
+                                            AllowanceBadgeState::RevokedVerified
+                                                | AllowanceBadgeState::RevokePending
+                                        );
+                                    let (it, weak) = (item.clone(), weak_self.clone());
+                                    let right = h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(
+                                            status_pill(item.state.label(), tone, cx)
+                                                .id(format!("modal-allow-badge-{idx}")),
+                                        )
+                                        .child(btn(
+                                            format!("modal-allow-revoke-{idx}"),
+                                            "Revoke…",
+                                            Btn::Primary,
+                                            !can_rev,
+                                            move |_, window, cx| {
+                                                let item_c = it.clone();
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.stage_allowance_revoke(
+                                                        &item_c, window, cx,
+                                                    );
+                                                });
+                                            },
+                                        ));
+                                    vlist_row(
+                                        format!("modal-allow-{idx}"),
+                                        66.0,
+                                        cx.theme().border,
+                                        end_truncate(&item.spender_label, 32),
+                                        Some(
+                                            format!(
+                                                "{} · {}",
+                                                middle_truncate(&item.amount_display, 26),
+                                                middle_truncate(&item.spender_address, 12)
+                                            )
+                                            .into(),
+                                        ),
+                                        right,
+                                        cx,
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(&st.modal_allowance_scroll)
+                    .size_full(),
+                    cx,
+                )
+            },
         );
 
         let body = col()

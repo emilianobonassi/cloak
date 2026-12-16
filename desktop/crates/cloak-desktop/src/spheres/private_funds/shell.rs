@@ -382,10 +382,7 @@ impl WorkspaceWindow {
         } else {
             format!("No entries match \"{}\".", st.filter_query).into()
         };
-        let list_body = list_or_notice(
-            total == 0,
-            empty_message,
-            empty_sub,
+        let list_body = list_or_notice(total == 0, empty_message, empty_sub, cx, |cx| {
             virtual_list_frame(
                 format!("private-vframe-{}", active_rail.key()),
                 264.0,
@@ -459,9 +456,8 @@ impl WorkspaceWindow {
                 .track_scroll(&st.rail_list_scroll)
                 .size_full(),
                 cx,
-            ),
-            cx,
-        );
+            )
+        });
 
         let filter_ctrl = show_filter.then(|| {
             row_wrap()

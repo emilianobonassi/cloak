@@ -1238,25 +1238,30 @@ impl WorkspaceWindow {
             let Some(status) = status else {
                 return;
             };
-            let _ = weak_ent.update(cx, |s, cx| {
-                if s.model_disk_scan_gen != captured_scan_gen {
-                    return;
-                }
-                if s.active_download
-                    .as_ref()
-                    .is_some_and(|dl| dl.spec.id == status.spec.id)
-                {
-                    return;
-                }
-                if status.installed || status.has_partials || status.installed_bytes > 0 {
-                    s.observed_model_statuses
-                        .insert(status.spec.id.clone(), status);
-                } else {
-                    s.observed_model_statuses.remove(&status.spec.id);
-                }
-                cx.notify();
-            });
-            let _ = weak_self.update(cx, |_, cx| cx.notify());
+            let matched = weak_ent
+                .update(cx, |s, cx| {
+                    if s.model_disk_scan_gen != captured_scan_gen {
+                        return false;
+                    }
+                    if s.active_download
+                        .as_ref()
+                        .is_some_and(|dl| dl.spec.id == status.spec.id)
+                    {
+                        return false;
+                    }
+                    if status.installed || status.has_partials || status.installed_bytes > 0 {
+                        s.observed_model_statuses
+                            .insert(status.spec.id.clone(), status);
+                    } else {
+                        s.observed_model_statuses.remove(&status.spec.id);
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if matched {
+                let _ = weak_self.update(cx, |_, cx| cx.notify());
+            }
         })
         .detach();
     }
@@ -2923,21 +2928,26 @@ async fn finish_aborted_download_inspect(
         .await;
     let was_installed = status.installed;
     let notice = format_notice(&status);
-    let _ = weak_ent.update(cx, |s, cx| {
-        if s.download_gen != expected_gen {
-            return;
-        }
-        s.observed_model_statuses
-            .insert(status.spec.id.clone(), status);
-        s.status_notice = Some(notice);
-        cx.notify();
-    });
-    let _ = weak_self.update(cx, |this, cx| {
-        if refresh_if_installed && was_installed {
-            this.refresh_local_models_cache_async(cx);
-        }
-        cx.notify();
-    });
+    let matched = weak_ent
+        .update(cx, |s, cx| {
+            if s.download_gen != expected_gen {
+                return false;
+            }
+            s.observed_model_statuses
+                .insert(status.spec.id.clone(), status);
+            s.status_notice = Some(notice);
+            cx.notify();
+            true
+        })
+        .unwrap_or(false);
+    if matched {
+        let _ = weak_self.update(cx, |this, cx| {
+            if refresh_if_installed && was_installed {
+                this.refresh_local_models_cache_async(cx);
+            }
+            cx.notify();
+        });
+    }
 }
 
 fn bridge_tokio_oneshot<T, F>(

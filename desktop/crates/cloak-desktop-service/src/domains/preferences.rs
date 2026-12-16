@@ -346,26 +346,21 @@ impl DesktopService {
         id: Uuid,
         edited_text: &str,
     ) -> Result<LosslessSaveOutcome, ServiceError> {
+        let scrubbed = scrub_and_validate_text(edited_text, "preference")?;
         self.commit_preferences(|proposed| {
-            let outcome = if edited_text.trim().chars().count() > MAX_SHORT_PREFERENCE_CHARS {
-                let scrubbed = scrub_and_validate_text(edited_text, "preference")?;
-                if scrubbed.chars().count() <= MAX_SHORT_PREFERENCE_CHARS {
-                    let item = proposed.approve_item_with_text(id, Some(&scrubbed))?;
-                    LosslessSaveOutcome::ShortItem(item)
-                } else {
-                    let guide = build_lossless_guide(
-                        &scrubbed,
-                        AiProfileCategory::HowIWork,
-                        PreferenceScope::OnThisDeviceCloakAgent,
-                        PreferenceStatus::Approved,
-                    );
-                    proposed.dismiss_item(id)?;
-                    proposed.upsert_guide(guide.clone());
-                    LosslessSaveOutcome::LongGuide(guide)
-                }
-            } else {
-                let item = proposed.approve_item_with_text(id, Some(edited_text))?;
+            let outcome = if scrubbed.chars().count() <= MAX_SHORT_PREFERENCE_CHARS {
+                let item = proposed.approve_item_with_text(id, Some(&scrubbed))?;
                 LosslessSaveOutcome::ShortItem(item)
+            } else {
+                let guide = build_lossless_guide(
+                    &scrubbed,
+                    AiProfileCategory::HowIWork,
+                    PreferenceScope::OnThisDeviceCloakAgent,
+                    PreferenceStatus::Approved,
+                );
+                proposed.dismiss_item(id)?;
+                proposed.upsert_guide(guide.clone());
+                LosslessSaveOutcome::LongGuide(guide)
             };
             proposed.agent_personalization_enabled = true;
             Ok(outcome)
