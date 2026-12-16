@@ -1743,7 +1743,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     };
     let is_streaming_compat = streaming
         && matches!(wire, WireFormat::ChatCompletions)
-        && (matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Surplus)
+        && (matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Venice | DoorRoute::Surplus)
             || crate::cloud::CompositeUpstreamAdapter::is_compat_route(route));
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
@@ -1768,7 +1768,10 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             while let Some(ev) = {
                 tokio::select! {
                     biased;
-                    _ = tx.closed(), if matches!(route, DoorRoute::Local | DoorRoute::Near) => { client_disconnected = true; None }
+                    _ = tx.closed(), if matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Venice) => {
+                        client_disconnected = true;
+                        None
+                    }
                     event = rx.recv() => event,
                 }
             } {

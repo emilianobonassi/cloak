@@ -58,13 +58,22 @@ struct PrivateCloudPane: View {
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         case .boundless: tokenRail(.boundless, ready: tokenReady) { WalletSections(wallet: BreakUIStore.shared.cloudBoundlessWallet(supervisor: supervisor, settings: settings) ?? wallet, running: tokenReady) }
                         case .surplus: tokenRail(.surplus, ready: tokenReady, requiresWalletTerms: false) { SurplusFundsSections(surplus: BreakUIStore.shared.cloudSurplusMode(supervisor: supervisor, settings: settings) ?? surplusMode, settings: settings, running: tokenReady) }
-                        case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: BreakUIStore.shared.cloudVeniceMode(supervisor: supervisor, settings: settings) ?? veniceMode, settings: settings, running: tokenReady) }
+                        case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) {
+                            VeniceFundsSections(
+                                venice: BreakUIStore.shared.cloudVeniceMode(supervisor: supervisor, settings: settings) ?? veniceMode,
+                                settings: settings, running: tokenReady, isVisible: activeProvider == .venice
+                            )
+                        }
                         case .near: nearSections(BreakUIStore.shared.cloudNearMode(near: nearMode.near, supervisor: supervisor, settings: settings) ?? nearMode)
                         case .phala: if let phala = BreakUIStore.shared.cloudPhalaMode(near: nearMode.near, supervisor: supervisor, settings: settings) ?? AppDelegate.current?.phalaMode { phalaSections(phala) }
                         #else
                         case .boundless: tokenRail(.boundless, ready: tokenReady) { WalletSections(wallet: wallet, running: tokenReady) }
                         case .surplus: tokenRail(.surplus, ready: tokenReady, requiresWalletTerms: false) { SurplusFundsSections(surplus: surplusMode, settings: settings, running: tokenReady) }
-                        case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) { VeniceFundsSections(venice: veniceMode, settings: settings, running: tokenReady) }
+                        case .venice: tokenRail(.venice, ready: tokenReady, requiresWalletTerms: false) {
+                            VeniceFundsSections(
+                                venice: veniceMode, settings: settings, running: tokenReady, isVisible: activeProvider == .venice
+                            )
+                        }
                         case .near: nearSections(nearMode)
                         case .phala: if let phala = AppDelegate.current?.phalaMode { phalaSections(phala) }
                         #endif

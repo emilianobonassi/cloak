@@ -354,7 +354,14 @@ export function PrivateCloudView({
                     {(balError || someBalUnavailable) && <p role="alert" className="text-[12px] text-warn">{balError ? `Couldn't read wallet balances (${balError}).` : "One or more chain balances couldn't be read — totals may be incomplete."}</p>}
                     <p className="flex min-h-[18px] items-center gap-1.5 text-[12px] text-warn">{balances?.isLowBalance ? <><AlertCircle aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Running low. Add $5 to $20 to the wallet your chats use.</span></> : balances?.exceedsBetaGuidance ? <><ShieldCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /><span>Beta: keep wallet balances small ($5 to $20) and keep an encrypted wallet backup.</span></> : null}</p>
                   </section>
-                  {profile === "privateCloud" && state.venicePays === "key" && creds?.hasVeniceKey && <section className="cloak-card p-4"><VeniceAccountCreditSection hasVeniceKey canReachCloud credit={veniceCredit} refreshing={refreshBalAct.busy} onRefresh={() => void refreshBalances()} /></section>}
+                  {profile === "privateCloud" && state.venicePays === "key" && creds?.hasVeniceKey && (
+                    <section className="cloak-card p-4">
+                      <VeniceAccountCreditSection
+                        hasVeniceKey canReachCloud isVisible={activeTab === "wallets"}
+                        credit={veniceCredit} refreshing={refreshBalAct.busy} onRefresh={() => void refreshBalances()}
+                      />
+                    </section>
+                  )}
                   <SectionCard headingId="providers-gallery-heading" title={`Cloud Providers (${selectedTags.length ? `${filteredGalleryProviders.length} of ${galleryProviders.length}` : galleryProviders.length})`} className="p-5 space-y-3" actions={selectedTags.length > 0 ? <button type="button" onClick={() => setSelectedTags([])} className="cloak-btn-secondary text-[11.5px]">Clear filters</button> : undefined}>
                     <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter by privacy property">
                       <span className="text-[11.5px] font-medium text-muted mr-1">Filter by type</span>
@@ -489,7 +496,11 @@ export function PrivateCloudView({
               <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-[12.5px] font-medium">Pay with</p><div className="w-[320px] max-w-full"><SegmentedControl<VenicePays> ariaLabel="Pay with" value={state.venicePays} onChange={(pays) => patchSettings({ venicePays: pays }, pays === "wallet" ? "New Venice chats pay from the wallet" : "New Venice chats use your key")} options={[{ value: "wallet", label: "Base USDC (x402)" }, { value: "key", label: "Venice Account (DIEM)" }]} /></div></div>
               {torGate(profile === "privateCloud" && fw.tokenTor, "Tor routing is enabled for Venice, but Tor is currently stopped.")}
               <ProviderApiKeyForm id="venice-api-key-input" label="Venice API key" hasKey={Boolean(creds?.hasVeniceKey)} onSave={(k) => saveProviderKey("venice", k)} onClear={() => saveProviderKey("venice", null)} extra={<RefreshButton busy={veniceTestAct.busy} disabled={profile !== "privateCloud"} label="Test Key" busyLabel="Testing…" onClick={() => void veniceTestAct.run()} />} />
-              <VeniceAccountCreditSection hasVeniceKey={Boolean(creds?.hasVeniceKey)} canReachCloud={profile === "privateCloud"} credit={veniceCredit} refreshing={refreshBalAct.busy} veniceWalletAddress={wallets.find((w) => w.kind === "venice")?.address ?? null} onRefresh={() => void refreshBalances()} />
+              <VeniceAccountCreditSection
+                hasVeniceKey={Boolean(creds?.hasVeniceKey)} canReachCloud={profile === "privateCloud"} isVisible={activeTab === "venice"}
+                credit={veniceCredit} refreshing={refreshBalAct.busy}
+                veniceWalletAddress={wallets.find((w) => w.kind === "venice")?.address ?? null} onRefresh={() => void refreshBalances()}
+              />
               {termsAccepted ? <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2 text-[12px]"><div className="flex flex-wrap items-center gap-2 tabular-nums"><span className="text-sec">Venice wallet credit (Base USDC):</span><span className="font-semibold">{veniceCredit?.walletCreditUsd != null ? dollarsToCents(veniceCredit.walletCreditUsd) : (veniceCredit?.walletCreditStop ?? "Not read")}</span>{veniceCredit?.walletBaseUsdcMicro != null && <span className="text-muted">· Base USDC: {formatMicroUsd(veniceCredit.walletBaseUsdcMicro)}</span>}</div><button type="button" onClick={() => { setVeniceTopUpSeen(true); setModal("veniceTopUp"); }} className="cloak-btn-secondary">Top Up…</button></div> : termsPrompt}
               <StatusNote error={veniceTestAct.error} />
               {veniceCheck && <div className={`rounded-[8px] p-3 space-y-2 text-[12px] ${veniceCheck.ok ? "cloak-tone-ok" : "cloak-tone-warn"}`}><div className="flex flex-wrap items-center justify-between gap-2"><span className="font-semibold">{veniceCheck.summary}</span><div className="flex items-center gap-2 tabular-nums text-[11.5px] text-sec"><span>{veniceCheck.viaTor ? "via Tor" : "Direct"}</span>{veniceCheck.ok && <span>· {plural(veniceCheck.modelCount, "model", "models")} · {formatInt(veniceCheck.latencyMs)}ms</span>}</div></div>{veniceCheck.sampleModels.length > 0 && <div className="flex flex-wrap gap-1.5">{veniceCheck.sampleModels.map((m) => <code key={m} className="font-mono-cloak rounded border border-hairline bg-card px-2 py-0.5 text-[11px]">{m}</code>)}</div>}</div>}

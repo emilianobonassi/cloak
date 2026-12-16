@@ -193,7 +193,9 @@ struct WalletView: View {
                 primaryActionTitle: settings.effectiveSecurityProfile == .privateCloud ? "Bridge Funds…" : nil,
                 primaryAction: settings.effectiveSecurityProfile == .privateCloud ? { activeSheet = .crossRailBridge } : nil)
             if settings.effectiveSecurityProfile.allowsTokenInference && settings.venicePays == .key && effVenice.hasKey == true {
-                VeniceAccountCreditSection(venice: effVenice, running: tokenReady, compact: true) { tab = .venice }
+                VeniceAccountCreditSection(
+                    venice: effVenice, running: tokenReady, compact: true, isVisible: tab == .overview
+                ) { tab = .venice }
             }
             let activity30d = CloudSpendAnalytics.summarize(conversations: conversations, spendReceipts: effReceipts, timeframe: .thirtyDays)
             if activity30d.totalRequests > 0 {
@@ -235,7 +237,8 @@ struct WalletView: View {
         case .surplus:
             Section { TokenTorToggleRow(settings: settings) }; SurplusFundsSections(surplus: effSurplus, settings: settings, running: tokenReady)
         case .venice:
-            Section { TokenTorToggleRow(settings: settings) }; VeniceFundsSections(venice: effVenice, settings: settings, running: tokenReady)
+            Section { TokenTorToggleRow(settings: settings) }
+            VeniceFundsSections(venice: effVenice, settings: settings, running: tokenReady, isVisible: tab == .venice)
         case .zkapi:
             VWallet(payer: effPayer, settings: settings, running: effRunning)
         case .arcBridge:
@@ -692,10 +695,20 @@ struct StartRow: View {
 }
 
 struct VeniceFundsSections: View {
-    let venice: VeniceMode; @Bindable var settings: AppSettings; let running: Bool
-    @State private var onRampTarget: CardOnRamp.Target?; @State private var topUpText = "5"; @State private var topUpError: String?
-    @State private var pendingTopUp: Amount?; @State private var apiKeyInput = ""; @State private var keyBusy = false; @State private var keyError: String?
-    @State private var confirmingRemoveKey = false; @State private var showExistingWallet = false
+    let venice: VeniceMode
+    @Bindable var settings: AppSettings
+    let running: Bool
+    var isVisible = true
+    @State private var onRampTarget: CardOnRamp.Target?
+    @State private var topUpText = "5"
+    @State private var topUpError: String?
+    @State private var pendingTopUp: Amount?
+    @State private var apiKeyInput = ""
+    @State private var keyBusy = false
+    @State private var keyError: String?
+    @State private var confirmingRemoveKey = false
+    @State private var showExistingWallet = false
+    @State private var confirmExternalURL: URL?
     private static let onlyBaseUSDC = "Send USDC on Base only — other assets can't be recovered."
 
     var body: some View {
@@ -720,6 +733,7 @@ struct VeniceFundsSections: View {
             .sheet(isPresented: $showExistingWallet) {
                 ExistingWalletSheet(targetName: "Venice", excludeSlot: "Venice", onImportHex: { try await venice.importWallet(privateKeyHex: $0) }, onImportData: { try await venice.importWallet(keyData: $0) })
             }
+            .cloakExternalBrowserSheet($confirmExternalURL)
     }
 
     @ViewBuilder private var walletSections: some View {
@@ -820,7 +834,11 @@ struct VeniceFundsSections: View {
     }
 
     @ViewBuilder private var keySection: some View {
-        if venice.hasKey == true { VeniceAccountCreditSection(venice: venice, running: running, activeModelID: venice.effectiveChoice?.id) }
+        if venice.hasKey == true {
+            VeniceAccountCreditSection(
+                venice: venice, running: running, activeModelID: venice.effectiveChoice?.id, isVisible: isVisible
+            )
+        }
         Section {
             if venice.hasKey == true {
                 LabeledContent("Inference API Key") {
@@ -852,11 +870,7 @@ struct VeniceFundsSections: View {
                         Text("2. Create an Inference API key (not an Admin key) on venice.ai/settings/api.")
                         Text("3. Optional: set a $0 USD spending limit on that key to keep spending on DIEM credits only.")
                     }.font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    TMFlowLayout(spacing: 12) {
-                        Link("Manage staking", destination: VeniceAccountLinks.staking)
-                        Link("Create Inference key", destination: VeniceAccountLinks.apiKeys)
-                        Link("DIEM calculator", destination: VeniceAccountLinks.diemCalculator)
-                    }.font(.caption)
+                    VeniceExternalLinksBar(confirmURL: $confirmExternalURL, keyActionTitle: "Create Inference key")
                 }.padding(.vertical, 2)
                 HStack(spacing: 8) {
                     SecureField("Venice Inference API key", text: $apiKeyInput, prompt: Text("Paste Venice Inference key")).labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.leading).accessibilityLabel("Venice Inference API key")
@@ -907,11 +921,24 @@ struct VeniceFundsSections: View {
                         torEnabled: settings.tokenTor,
                         privateMatches: matches
                     ))
-                    if freshness != nil || privacy != nil {
-                        HStack(spacing: 6) {
+                    let capTags = [
+                        active.capabilities.reasoning ? "Reasoning" : nil,
+                        active.capabilities.functionCalling ? "Tools" : nil,
+                        active.capabilities.code ? "Code" : nil,
+                        active.capabilities.vision ? "Vision" : nil,
+                    ].compactMap { $0 }
+                    if freshness != nil || privacy != nil || !capTags.isEmpty {
+                        TMFlowLayout(spacing: 6) {
                             if let freshness { CloudModelNewBadge(badge: freshness) }
                             if let privacy { CloudModelPrivacyPill(badge: privacy) }
-                            Spacer(minLength: 0)
+                            ForEach(capTags, id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.primary.opacity(0.06), in: Capsule())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }

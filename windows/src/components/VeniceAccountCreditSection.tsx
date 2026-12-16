@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Clock, Coins } from "lucide-react";
 import { dollarsToCents, type VeniceCreditBalanceDto, type VeniceOnChainHoldingsDto } from "../types/cloak";
 import { formatInt } from "../lib/format";
@@ -8,7 +8,7 @@ import { isValidEvmAddress } from "../lib/shieldedWallet";
 import { fmtDiem } from "../lib/uiHelpers";
 import { Disclosure, StatusPill } from "./Controls";
 import { OutsideLink } from "./Feedback";
-import { MetricStrip, RefreshButton, ShowMoreFooter, StatusNote, SubtlePanel } from "./primitives";
+import { MetricStrip, RefreshButton, StatusNote, SubtlePanel } from "./primitives";
 
 const WATCH_KEY = "cloak.veniceStakingWatchAddress";
 const LINKS = [["https://venice.ai/token", "Stake VVV & DIEM"], ["https://venice.ai/settings/api", "Create API Key"], ["https://diem-calculator.venice.ai", "DIEM Calculator"]] as const;
@@ -24,20 +24,53 @@ const fmtExpiry = (iso: string | null | undefined, now: number): { label: string
   return days <= 0 ? { label: `Key expired ${d}`, tone: "red" } : days <= 1 ? { label: `Key expires within 24h (${d})`, tone: "red" } : days <= 7 ? { label: `Key expires in ${Math.ceil(days)}d (${d})`, tone: "amber" } : { label: `Key expires ${d}`, tone: "neutral" };
 };
 
-export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit, refreshing, veniceWalletAddress = null, onRefresh }: {
-  hasVeniceKey: boolean; canReachCloud: boolean; credit: VeniceCreditBalanceDto | null; refreshing: boolean; veniceWalletAddress?: string | null; onRefresh: () => void;
+export function VeniceAccountCreditSection({
+  hasVeniceKey,
+  canReachCloud,
+  credit,
+  refreshing,
+  veniceWalletAddress = null,
+  isVisible = true,
+  onRefresh,
+}: {
+  hasVeniceKey: boolean;
+  canReachCloud: boolean;
+  credit: VeniceCreditBalanceDto | null;
+  refreshing: boolean;
+  veniceWalletAddress?: string | null;
+  isVisible?: boolean;
+  onRefresh: () => void;
 }) {
-  const [nowMs, setNowMs] = useState(() => Date.now()), [openDisc, setOpenDisc] = useState<Record<string, boolean>>({}), [limitCount, setLimitCount] = useState(50);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [openDisc, setOpenDisc] = useState<Record<string, boolean>>({});
+  const [rateLimitsFilter, setRateLimitsFilter] = useState("");
   const [watchAddr, setWatchAddr] = useLocalStorageState(WATCH_KEY, "");
   const [holdings, setHoldings] = useState<VeniceOnChainHoldingsDto | null>(null);
+  const holdingsGenRef = useRef(0);
+  useEffect(() => {
+    if (!canReachCloud) {
+      holdingsGenRef.current += 1;
+      setHoldings(null);
+    }
+  }, [canReachCloud]);
   const checkHoldings = useAsyncAction(async () => {
     const c = watchAddr.trim();
     if (!isValidEvmAddress(c)) throw new Error("Paste a valid 42-character Base 0x address to check read-only VVV / sVVV / DIEM balances.");
-    setHoldings(await cloakIpc.getVeniceOnchainHoldings(c));
+    const gen = ++holdingsGenRef.current;
+    const next = await cloakIpc.getVeniceOnchainHoldings(c);
+    if (holdingsGenRef.current === gen) setHoldings(next);
   });
-  usePolling(true, 60_000, () => setNowMs(Date.now()));
+  usePolling(isVisible && hasVeniceKey, 60_000, () => setNowMs(Date.now()));
   const toggle = (k: string) => setOpenDisc((p) => ({ ...p, [k]: !p[k] }));
-  const countdown = fmtEpoch(credit?.apiKeyNextEpochBegins, nowMs), expiry = fmtExpiry(credit?.apiKeyExpiration, nowMs), rateLimits = credit?.apiKeyRateLimits ?? [];
+  const countdown = fmtEpoch(credit?.apiKeyNextEpochBegins, nowMs);
+  const expiry = fmtExpiry(credit?.apiKeyExpiration, nowMs);
+  const rateLimits = credit?.apiKeyRateLimits ?? [];
+  const filteredLimits = useMemo(() => {
+    const q = rateLimitsFilter.trim().toLowerCase();
+    return [...rateLimits]
+      .filter((rl) => !q || rl.model.toLowerCase().includes(q))
+      .sort((a, b) => a.model.localeCompare(b.model));
+  }, [rateLimits, rateLimitsFilter]);
 
   return (
     <SubtlePanel className="rounded-[9px] p-3.5 space-y-3">
@@ -63,8 +96,41 @@ export function VeniceAccountCreditSection({ hasVeniceKey, canReachCloud, credit
         )}
       {rateLimits.length > 0 && (
         <Disclosure title={`Model rate limits (${formatInt(rateLimits.length)})`} open={Boolean(openDisc.limits)} onToggle={() => toggle("limits")}>
-          <div className="max-h-44 overflow-auto"><table className="w-full text-left text-[11.5px] tabular-nums"><thead><tr className="text-muted"><th className="py-1 pr-2 font-medium">Model</th><th className="py-1 px-2 font-medium">RPM</th><th className="py-1 px-2 font-medium">RPD</th><th className="py-1 pl-2 font-medium">TPM</th></tr></thead><tbody>{rateLimits.slice(0, limitCount).map((rl) => <tr key={rl.model} className="border-t border-hairline"><td className="py-1 pr-2 font-mono-cloak max-w-[260px] truncate" title={rl.model}>{rl.model}</td><td className="py-1 px-2">{rl.requestsPerMinute?.toLocaleString() ?? "—"}</td><td className="py-1 px-2">{rl.requestsPerDay?.toLocaleString() ?? "—"}</td><td className="py-1 pl-2">{rl.tokensPerMinute?.toLocaleString() ?? "—"}</td></tr>)}</tbody></table></div>
-          <ShowMoreFooter shown={Math.min(limitCount, rateLimits.length)} total={rateLimits.length} onMore={() => setLimitCount((n) => n + 50)} />
+          <div className="space-y-2">
+            {rateLimits.length > 6 && (
+              <input
+                type="search"
+                value={rateLimitsFilter}
+                placeholder="Filter models…"
+                aria-label="Filter Venice model rate limits"
+                className="cloak-input w-full text-[11.5px]"
+                onChange={(e) => setRateLimitsFilter(e.target.value)}
+              />
+            )}
+            <div className="max-h-56 overflow-auto">
+              <table className="w-full text-left text-[11.5px] tabular-nums">
+                <thead className="sticky top-0 bg-card">
+                  <tr className="text-muted">
+                    <th className="py-1 pr-2 font-medium">Model</th>
+                    <th className="py-1 px-2 font-medium">RPM</th>
+                    <th className="py-1 px-2 font-medium">RPD</th>
+                    <th className="py-1 pl-2 font-medium">TPM</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredLimits.map((rl) => (
+                    <tr key={rl.model} className="border-t border-hairline">
+                      <td className="py-1 pr-2 font-mono-cloak max-w-[260px] truncate" title={rl.model}>{rl.model}</td>
+                      <td className="py-1 px-2">{rl.requestsPerMinute?.toLocaleString() ?? "—"}</td>
+                      <td className="py-1 px-2">{rl.requestsPerDay?.toLocaleString() ?? "—"}</td>
+                      <td className="py-1 pl-2">{rl.tokensPerMinute?.toLocaleString() ?? "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {filteredLimits.length === 0 && <p className="py-2 text-[11.5px] text-muted">No matching models.</p>}
+            </div>
+          </div>
         </Disclosure>
       )}
       <Disclosure title="How VVV, sVVV & DIEM credits work" open={Boolean(openDisc.info)} onToggle={() => toggle("info")}>

@@ -148,7 +148,9 @@ extension Venice {
             }),
             let entry = try? JSONDecoder().decode(Entry.self, from: JSONSerialization.data(withJSONObject: base)),
             entry.extra.name == VeniceWallet.usdcName, entry.extra.version == VeniceWallet.usdcVersion,
-            ArcClient.isValidEVMAddress(entry.payTo), (30...86_400).contains(entry.maxTimeoutSeconds)
+            ArcClient.isValidEVMAddress(entry.payTo),
+            entry.payTo.lowercased() != "0x0000000000000000000000000000000000000000",
+            (30...86_400).contains(entry.maxTimeoutSeconds)
         else { throw VeniceStop(.notUSDC, sent: true, "Venice's terms name no valid Base USDC top-up") }
         return VeniceTopUpTerms(payTo: entry.payTo, least: entry.amount, timeout: entry.maxTimeoutSeconds, name: entry.extra.name, version: entry.extra.version)
     }

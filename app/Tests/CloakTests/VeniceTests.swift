@@ -61,7 +61,7 @@ struct VeniceTests {
         let chat = try #require(standIn.sent.last)
         #expect(chat.method == "POST"); #expect(chat.url.absoluteString == "https://api.venice.ai/api/v1/chat/completions")
         #expect(chat.headers == ["authorization": "Bearer sk-test", "content-type": "application/json"])
-        #expect(String(decoding: try #require(chat.body), as: UTF8.self) == #"{"messages":[{"content":"first, reworded","role":"user"},{"content":"first answer","role":"assistant"},{"content":"now, reworded","role":"user"}],"model":"llama-3.3-70b","stream":true,"venice_parameters":{"enable_web_search":"off","include_venice_system_prompt":false,"strip_thinking_response":true}}"#)
+        #expect(String(decoding: try #require(chat.body), as: UTF8.self) == #"{"messages":[{"content":"first, reworded","role":"user"},{"content":"first answer","role":"assistant"},{"content":"now, reworded","role":"user"}],"model":"llama-3.3-70b","stream":true,"stream_options":{"include_usage":true},"venice_parameters":{"enable_web_search":"off","include_venice_system_prompt":false,"strip_thinking_response":true}}"#)
     }
     @Test(arguments: [400, 401, 402, 403, 404, 413, 429, 500, 503])
     func keyNeverInAStop(status: Int) async throws {
@@ -117,6 +117,7 @@ struct VeniceTests {
         #"{"scheme":"exact","network":"eip155:1","amount":"5000000","asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","payTo":"0x2670B922ef37C7Df47158725C0CC407b5382293F","maxTimeoutSeconds":300,"extra":{"name":"USD Coin","version":"2"}}"#,
         #"{"scheme":"exact","network":"eip155:8453","amount":"5000000","asset":"0x0000000000000000000000000000000000000001","payTo":"0x2670B922ef37C7Df47158725C0CC407b5382293F","maxTimeoutSeconds":300,"extra":{"name":"USD Coin","version":"2"}}"#,
         #"{"scheme":"upto","network":"eip155:8453","amount":"5000000","asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","payTo":"0x2670B922ef37C7Df47158725C0CC407b5382293F","maxTimeoutSeconds":300,"extra":{"name":"USD Coin","version":"2"}}"#,
+        #"{"scheme":"exact","network":"eip155:8453","amount":"5000000","asset":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","payTo":"0x0000000000000000000000000000000000000000","maxTimeoutSeconds":300,"extra":{"name":"USD Coin","version":"2"}}"#,
     ])
     func topUpTakesOnlyBaseUSDC(entry: String) async throws {
         let standIn = StandIn { _ in (402, [:], Self.terms(base: entry)) }
@@ -188,5 +189,57 @@ struct VeniceTests {
         #expect(UnifiedBalanceSummary.microUSD(fromDecimal: Decimal(string: "10000000000000")!) == 10_000_000_000_000_000_000)
         #expect(UnifiedBalanceSummary.microUSD(fromDecimal: Decimal.greatestFiniteMagnitude) == UInt64.max)
         #expect(UnifiedBalanceSummary.microUSD(fromDollars: 1e30) == UInt64.max)
+    }
+
+    @Test func modelsDecodeRichCapabilitiesAndDefaultCleanly() async throws {
+        let rich = #"""
+            {"data":[
+            {"id":"qwen-coder-tee","type":"text","model_spec":{"name":"Qwen Coder TEE","privacy":"private","offline":false,"availableContextTokens":131072,"capabilities":{"supportsTeeAttestation":true,"supportsFunctionCalling":true,"supportsReasoning":true,"supportsVision":false,"optimizedForCode":true},"pricing":{"input":{"usd":0.2},"output":{"usd":0.8}}}},
+            {"id":"minimal-priv","type":"text","model_spec":{"name":"Minimal Private","privacy":"private","offline":false,"availableContextTokens":32768,"capabilities":{"supportsTeeAttestation":false},"pricing":{"input":{"usd":0.1},"output":{"usd":0.4}}}}
+            ]}
+            """#
+        let standIn = StandIn { _ in (200, [:], rich) }
+        let models = try await Venice.models(transport: standIn.transport)
+        #expect(models.count == 2)
+        let coder = try #require(models.first { $0.id == "qwen-coder-tee" })
+        #expect(coder.tier == .tee && coder.capabilities == VeniceModel.Capabilities(functionCalling: true, reasoning: true, vision: false, code: true))
+        let minimal = try #require(models.first { $0.id == "minimal-priv" })
+        #expect(minimal.tier == .private && minimal.capabilities == VeniceModel.Capabilities())
+    }
+
+    @Test func prepareDoorBodyPreservesToolsAndReasoningAndForcesWebSearchOff() throws {
+        let raw = Data(#"{"model":"qwen-coder-tee","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"read_file"}}],"tool_choice":"auto","reasoning_effort":"high","venice_parameters":{"enable_web_search":"on","custom_flag":true}}"#.utf8)
+        let streamed = try Venice.prepareDoorBody(raw, stream: true)
+        let obj = try #require(try JSONSerialization.jsonObject(with: streamed) as? [String: Any])
+        #expect(obj["stream"] as? Bool == true)
+        #expect((obj["stream_options"] as? [String: Any])?["include_usage"] as? Bool == true)
+        #expect(obj["reasoning_effort"] as? String == "high")
+        #expect(obj["tool_choice"] as? String == "auto")
+        #expect((obj["tools"] as? [[String: Any]])?.count == 1)
+        let vp = try #require(obj["venice_parameters"] as? [String: Any])
+        #expect(vp["enable_web_search"] as? String == "off")
+        #expect(vp["include_venice_system_prompt"] as? Bool == false)
+        #expect(vp["custom_flag"] as? Bool == true)
+        let nonStream = try Venice.prepareDoorBody(raw, stream: false)
+        let nsObj = try #require(try JSONSerialization.jsonObject(with: nonStream) as? [String: Any])
+        #expect(nsObj["stream"] as? Bool == false && nsObj["stream_options"] == nil)
+    }
+
+    @Test func veniceStreamStreamsChunksAndCapturesBalanceHeader() async throws {
+        let sse = Self.stream(model: "llama-3.3-70b")
+        let standIn = StandIn { _ in (200, ["content-type": "text/event-stream", "x-balance-remaining": "4.25"], sse) }
+        let seenHeaders = Mutex<([String: String], Bool)?>(nil)
+        let seenBytes = Mutex(Data())
+        let hdrs = try await Venice(auth: .key("sk-test"), transport: standIn.transport).stream(
+            body: Data(#"{"model":"llama-3.3-70b","messages":[{"role":"user","content":"hi"}]}"#.utf8),
+            onHeaders: { h, isJSON in seenHeaders.withLock { $0 = (h, isJSON) } },
+            onChunk: { chunk in seenBytes.withLock { $0.append(chunk) } }
+        )
+        #expect(hdrs["x-balance-remaining"] == "4.25")
+        let captured = try #require(seenHeaders.withLock { $0 })
+        #expect(captured.1 == false && captured.0["x-balance-remaining"] == "4.25")
+        #expect(String(decoding: seenBytes.withLock { $0 }, as: UTF8.self).contains("[DONE]"))
+        let sentReq = try #require(standIn.sent.first)
+        #expect(sentReq.headers["accept"] == "text/event-stream, application/json")
     }
 }

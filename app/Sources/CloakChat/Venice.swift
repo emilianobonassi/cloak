@@ -54,15 +54,39 @@ public enum VeniceTier: String, Codable, Sendable, CaseIterable {
 }
 
 public struct VeniceModel: Sendable, Equatable, Identifiable {
-    public let id: String, name: String, tier: VeniceTier, offline: Bool, remapped: Bool, context: Int, input: Decimal, output: Decimal
+    public struct Capabilities: Sendable, Equatable {
+        public let functionCalling, reasoning, vision, code: Bool
+
+        public init(functionCalling: Bool = false, reasoning: Bool = false, vision: Bool = false, code: Bool = false) {
+            self.functionCalling = functionCalling
+            self.reasoning = reasoning
+            self.vision = vision
+            self.code = code
+        }
+    }
+
+    public let id, name: String
+    public let tier: VeniceTier
+    public let offline, remapped: Bool
+    public let context: Int
+    public let input, output: Decimal
     public let createdAt: Date?
+    public let capabilities: Capabilities
 
     public init(
         id: String, name: String, tier: VeniceTier, offline: Bool, remapped: Bool,
-        context: Int, input: Decimal, output: Decimal, createdAt: Date? = nil
+        context: Int, input: Decimal, output: Decimal, createdAt: Date? = nil, capabilities: Capabilities = Capabilities()
     ) {
-        self.id = id; self.name = name; self.tier = tier; self.offline = offline; self.remapped = remapped
-        self.context = context; self.input = input; self.output = output; self.createdAt = createdAt
+        self.id = id
+        self.name = name
+        self.tier = tier
+        self.offline = offline
+        self.remapped = remapped
+        self.context = context
+        self.input = input
+        self.output = output
+        self.createdAt = createdAt
+        self.capabilities = capabilities
     }
 }
 
@@ -311,33 +335,88 @@ public struct Venice: Sendable {
         return try await Self.read(res, model: chat.model, partial: partial)
     }
 
-    public func complete(body: Data) async throws(VeniceStop) -> Data {
-        guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw VeniceStop(.failed, sent: false, "request body did not read as JSON") }
-        root["stream"] = false
+    public static func prepareDoorBody(_ body: Data, stream: Bool) throws(VeniceStop) -> Data {
+        guard var root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            throw VeniceStop(.failed, sent: false, "request body did not read as JSON")
+        }
+        root["stream"] = stream
+        if stream, root["stream_options"] == nil { root["stream_options"] = ["include_usage": true] }
         var vp = (root["venice_parameters"] as? [String: Any]) ?? [:]
         if vp["include_venice_system_prompt"] == nil { vp["include_venice_system_prompt"] = false }
         vp["enable_web_search"] = "off"
         root["venice_parameters"] = vp
-        guard let outbound = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]) else { throw VeniceStop(.failed, sent: false, "request body could not be encoded") }
-        let res = try await Self.carry(try await request("POST", "chat/completions", body: outbound), transport), resBody = try await Self.whole(res)
+        guard let outbound = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes]) else {
+            throw VeniceStop(.failed, sent: false, "request body could not be encoded")
+        }
+        return outbound
+    }
+
+    public func complete(body: Data) async throws(VeniceStop) -> Data {
+        let req = try await request("POST", "chat/completions", body: try Self.prepareDoorBody(body, stream: false))
+        let res = try await Self.carry(req, transport)
+        let resBody = try await Self.whole(res)
         guard res.status == 200 else { throw VeniceStop.answered(res.status, resBody, auth: auth) }
         return resBody
     }
 
+    public func stream(
+        body: Data,
+        onHeaders: @Sendable ([String: String], Bool) async -> Void,
+        onChunk: @Sendable (Data) async throws -> Void
+    ) async throws -> [String: String] {
+        let req = try await request(
+            "POST", "chat/completions",
+            body: try Self.prepareDoorBody(body, stream: true),
+            extraHeaders: ["accept": "text/event-stream, application/json"]
+        )
+        let res = try await Self.carry(req, transport)
+        guard res.status == 200 else { throw VeniceStop.answered(res.status, try await Self.whole(res), auth: auth) }
+        let ct = res.headers.first { $0.key.lowercased() == "content-type" }?.value.lowercased() ?? ""
+        await onHeaders(res.headers, ct.hasPrefix("application/json"))
+        do {
+            for try await piece in res.body {
+                guard !Task.isCancelled else { throw VeniceStop(.cancelled, sent: true, "cancelled while reading") }
+                try await onChunk(piece)
+            }
+        } catch let stop as VeniceStop { throw stop }
+        catch {
+            if Task.isCancelled { throw VeniceStop(.cancelled, sent: true, "cancelled while reading") }
+            throw error
+        }
+        return res.headers
+    }
+
     static func body(model: String, messages: [[String: String]]) -> Data {
         struct Body: Encodable {
-            struct Params: Encodable { let include_venice_system_prompt = false, strip_thinking_response = true, enable_web_search = "off" }
-            let model: String, messages: [[String: String]], stream = true, venice_parameters = Params()
+            struct Params: Encodable {
+                let include_venice_system_prompt = false
+                let strip_thinking_response = true
+                let enable_web_search = "off"
+            }
+            struct StreamOptions: Encodable { let include_usage = true }
+            let model: String
+            let messages: [[String: String]]
+            let stream = true
+            let stream_options = StreamOptions()
+            let venice_parameters = Params()
         }
-        let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return try! enc.encode(Body(model: model, messages: messages))
     }
 
-    func request(_ method: String, _ path: String, body: Data? = nil) async throws(VeniceStop) -> VeniceRequest {
-        let url = URL(string: Self.base + path)!; var headers = body == nil ? [:] : ["content-type": "application/json"]
+    func request(
+        _ method: String, _ path: String, body: Data? = nil, extraHeaders: [String: String] = [:]
+    ) async throws(VeniceStop) -> VeniceRequest {
+        let url = URL(string: Self.base + path)!
+        var headers = extraHeaders
+        if body != nil { headers["content-type"] = "application/json" }
         switch auth {
         case .key(let key): headers["authorization"] = "Bearer \(key)"
-        case .wallet(let signer): headers["sign-in-with-x"] = try await VeniceWallet.signIn(for: url, signer: signer, now: now(), nonce: VeniceWallet.hex(random(16)))
+        case .wallet(let signer):
+            headers["sign-in-with-x"] = try await VeniceWallet.signIn(
+                for: url, signer: signer, now: now(), nonce: VeniceWallet.hex(random(16))
+            )
         }
         return VeniceRequest(method: method, url: url, headers: headers, body: body)
     }
@@ -451,7 +530,13 @@ private struct Listed: Decodable {
     struct Entry: Decodable { let id: String, type: String, created: Double?, model_spec: Spec }
     struct Spec: Decodable {
         enum Privacy: String, Decodable { case `private`, anonymized }
-        struct Capabilities: Decodable { let supportsTeeAttestation: Bool }
+        struct Capabilities: Decodable {
+            let supportsTeeAttestation: Bool
+            let supportsFunctionCalling: Bool?
+            let supportsReasoning: Bool?
+            let supportsVision: Bool?
+            let optimizedForCode: Bool?
+        }
         struct Pricing: Decodable { struct Price: Decodable { let usd: Decimal }; let input: Price, output: Price }
         struct Deprecation: Decodable { let autoRemap: Bool }
         let name: String, privacy: Privacy, offline: Bool, availableContextTokens: Int, capabilities: Capabilities, pricing: Pricing, deprecation: Deprecation?
@@ -460,9 +545,21 @@ private struct Listed: Decodable {
     var models: [VeniceModel] {
         data.compactMap(\.entry).filter { $0.type == "text" }.map { e in
             let s = e.model_spec
-            return VeniceModel(id: e.id, name: s.name, tier: s.capabilities.supportsTeeAttestation ? .tee : s.privacy == .private ? .private : .anonymous,
-                               offline: s.offline, remapped: s.deprecation?.autoRemap ?? false, context: s.availableContextTokens, input: s.pricing.input.usd, output: s.pricing.output.usd,
-                               createdAt: e.created.flatMap(CloudModelFreshness.dateFromUnix))
+            let c = s.capabilities
+            let tier: VeniceTier = c.supportsTeeAttestation ? .tee : s.privacy == .private ? .private : .anonymous
+            let caps = VeniceModel.Capabilities(
+                functionCalling: c.supportsFunctionCalling ?? false,
+                reasoning: c.supportsReasoning ?? false,
+                vision: c.supportsVision ?? false,
+                code: c.optimizedForCode ?? false
+            )
+            return VeniceModel(
+                id: e.id, name: s.name, tier: tier, offline: s.offline,
+                remapped: s.deprecation?.autoRemap ?? false, context: s.availableContextTokens,
+                input: s.pricing.input.usd, output: s.pricing.output.usd,
+                createdAt: e.created.flatMap(CloudModelFreshness.dateFromUnix),
+                capabilities: caps
+            )
         }
     }
 }

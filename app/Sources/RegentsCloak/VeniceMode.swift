@@ -42,10 +42,12 @@ final class VeniceMode: EVMWalletMode {
     private(set) var added: VeniceTopUp?
     private(set) var walletStop: RemoteStop?
     private(set) var reading = 0
+    private(set) var stateRevision: UInt64 = 0
     @ObservationIgnored private var modelsGeneration: UInt64 = 0
     @ObservationIgnored private var balancesGeneration: UInt64 = 0
     @ObservationIgnored private var keyAccountGeneration: UInt64 = 0
     @ObservationIgnored private var keyGeneration: UInt64 = 0
+    @ObservationIgnored private var topUpGeneration: UInt64 = 0
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var breakUIFrozen = false
     #endif
@@ -98,13 +100,33 @@ final class VeniceMode: EVMWalletMode {
     }
 
     func clearSensitiveState() {
-        modelsGeneration &+= 1; balancesGeneration &+= 1; keyAccountGeneration &+= 1; holdingsGeneration &+= 1
+        modelsGeneration &+= 1
+        balancesGeneration &+= 1
+        keyAccountGeneration &+= 1
+        holdingsGeneration &+= 1
+        topUpGeneration &+= 1
+        stateRevision &+= 1
         for byPress in tasks.values { for t in byPress.values { t.cancel() } }
-        tasks.removeAll(); partial.removeAll(); stops.removeAll()
-        models = nil; modelsFetchedAt = nil; keyAccount = nil; keyAccountStop = nil; checkingKeyAccount = false
-        onChainHoldings = nil; checkingHoldings = false; holdingsError = nil
+        tasks.removeAll()
+        partial.removeAll()
+        stops.removeAll()
+        models = nil
+        modelsFetchedAt = nil
+        keyAccount = nil
+        keyAccountStop = nil
+        checkingKeyAccount = false
+        onChainHoldings = nil
+        checkingHoldings = false
+        holdingsError = nil
         VeniceKeyExpiryReminders.sync(expiration: nil)
-        credit = nil; funds = nil; terms = nil; listStop = nil; accountStop = nil; topUpStop = nil
+        credit = nil
+        funds = nil
+        terms = nil
+        added = nil
+        topUpSettledNotice = nil
+        listStop = nil
+        accountStop = nil
+        topUpStop = nil
     }
 
     private var exchange: Exchange { supervisor.tokenExchange(useTor: settings.tokenTor) }
@@ -238,11 +260,23 @@ final class VeniceMode: EVMWalletMode {
         holdingsGeneration &+= 1; let gen = holdingsGeneration; checkingHoldings = true; holdingsError = nil
         defer { if holdingsGeneration == gen { checkingHoldings = false } }
         let reqTor = settings.tokenTor
+        if reqTor && (supervisor.phase != .running || supervisor.torSocket == nil) {
+            holdingsError = VeniceTokenHoldingsError.torUnavailable.localizedDescription
+            return
+        }
         do throws(VeniceTokenHoldingsError) {
-            let result = try await VeniceTokenHoldingsClient.fetch(address: trimmed, torSocket: reqTor ? supervisor.torSocket : nil, requireTor: reqTor)
+            let result = try await VeniceTokenHoldingsClient.fetch(
+                address: trimmed,
+                torSocket: reqTor ? supervisor.torSocket : nil,
+                requireTor: reqTor
+            )
             guard holdingsGeneration == gen, !Task.isCancelled else { return }
-            onChainHoldings = result; holdingsError = nil
-        } catch { if holdingsGeneration == gen, !Task.isCancelled { holdingsError = error.localizedDescription } }
+            onChainHoldings = result
+            holdingsError = nil
+            stateRevision &+= 1
+        } catch {
+            if holdingsGeneration == gen, !Task.isCancelled { holdingsError = error.localizedDescription }
+        }
     }
 
     func refreshBalances() async {
@@ -289,59 +323,116 @@ final class VeniceMode: EVMWalletMode {
         }
     }
 
+    private func checkTopUpPolicy(_ policy: SpendPolicy, payTo: String? = nil) -> VeniceStop? {
+        guard policy.enabled else { return nil }
+        if !policy.allowedNetworks.contains(.base) {
+            return VeniceStop(
+                .paymentRefused, sent: false,
+                "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."
+            )
+        }
+        if let payTo, !policy.allowedRecipients.isEmpty,
+           !policy.allowedRecipients.contains(where: { $0.caseInsensitiveCompare(payTo) == .orderedSame }) {
+            return VeniceStop(
+                .paymentRefused, sent: false,
+                "Blocked by Spend Guardrails: Venice recipient \(payTo) is not in Allowed recipients."
+            )
+        }
+        return nil
+    }
+
     func topUp(_ amount: Amount) async {
-        guard running, !adding, !topUpUncertain, let address = presence.address else { return }
-        let policy = AppSettings.spendPolicy(in: .standard)
-        if policy.enabled && !policy.allowedNetworks.contains(.base) {
-            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."); return
+        guard running, settings.walletTermsAccepted, !adding, !topUpUncertain, let address = presence.address else { return }
+        if let blocked = checkTopUpPolicy(AppSettings.spendPolicy(in: .standard)) {
+            topUpStop = blocked
+            return
         }
         if let liveFunds = funds, amount > liveFunds {
-            topUpStop = VeniceStop(.paymentRefused, sent: false, "Not enough Base USDC in your Venice wallet (\(liveFunds.usdcText) available for \(amount.usdcText) top-up)."); return
+            topUpStop = VeniceStop(
+                .paymentRefused, sent: false,
+                "Not enough Base USDC in your Venice wallet (\(liveFunds.usdcText) available for \(amount.usdcText) top-up)."
+            )
+            return
         }
-        adding = true; topUpStop = nil; topUpSettledNotice = nil; added = nil; defer { adding = false }
-        let beforeUsdc = funds, beforeCredit = credit?.usd, walletSigner = signer(address)
+        topUpGeneration &+= 1
+        let gen = topUpGeneration
+        adding = true
+        topUpStop = nil
+        topUpSettledNotice = nil
+        added = nil
+        defer { if topUpGeneration == gen { adding = false } }
+        let beforeUsdc = funds
+        let beforeCredit = credit?.usd
+        let walletSigner = signer(address)
         let venice = Venice(auth: .wallet(walletSigner), transport: transport(walletIdentity))
         let liveTerms: VeniceTopUpTerms
-        do throws(VeniceStop) { liveTerms = try await venice.topUpTerms(); terms = liveTerms }
-        catch {
+        do throws(VeniceStop) {
+            liveTerms = try await venice.topUpTerms()
+            guard topUpGeneration == gen, !Task.isCancelled else { return }
+            terms = liveTerms
+        } catch {
+            guard topUpGeneration == gen, !Task.isCancelled else { return }
             if Self.shouldRotateCircuit(for: error.kind) { walletIdentity = Chat.newIdentity() }
             topUpStop = VeniceStop(error.kind, sent: false, "the terms stopped: \(error.text)")
-            logger.error("Venice top-up terms stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .public)"); return
+            logger.error("Venice top-up terms stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .public)")
+            return
         }
-        if amount < liveTerms.least { topUpStop = VeniceStop(.belowLeast, sent: false, "below Venice's minimum top-up (\(liveTerms.least.usdcText))"); return }
-        if policy.enabled && !policy.allowedRecipients.isEmpty
-            && !policy.allowedRecipients.contains(where: { $0.caseInsensitiveCompare(liveTerms.payTo) == .orderedSame })
-        {
-            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Venice recipient \(liveTerms.payTo) is not in Allowed recipients."); return
+        if amount < liveTerms.least {
+            topUpStop = VeniceStop(.belowLeast, sent: false, "below Venice's minimum top-up (\(liveTerms.least.usdcText))")
+            return
         }
-        do { try await OwnerAuth.authenticateForSigning(reason: "Authenticate to top up \(amount.dollars.formatted(.currency(code: "USD"))) Base USDC to Venice (\(liveTerms.payTo.prefix(10))…).", bypassGrace: true) }
-        catch { if error != .cancelled { topUpStop = VeniceStop(.signing, sent: false, error.localizedDescription) }; return }
-        guard running, !topUpUncertain, settings.walletTermsAccepted, presence.address == address else { return }
+        if let blocked = checkTopUpPolicy(AppSettings.spendPolicy(in: .standard), payTo: liveTerms.payTo) {
+            topUpStop = blocked
+            return
+        }
+        do {
+            let usdText = amount.dollars.formatted(.currency(code: "USD"))
+            let reason = "Authenticate to top up \(usdText) Base USDC to Venice (\(liveTerms.payTo.prefix(10))…)."
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+        } catch {
+            if topUpGeneration == gen, error != .cancelled { topUpStop = VeniceStop(.signing, sent: false, error.localizedDescription) }
+            return
+        }
+        guard topUpGeneration == gen, !Task.isCancelled, running, !topUpUncertain,
+              settings.walletTermsAccepted, presence.address == address else { return }
         let postPolicy = AppSettings.spendPolicy(in: .standard)
-        if postPolicy.enabled && !postPolicy.allowedNetworks.contains(.base) {
-            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Base is disabled under Settings → Connected Apps → Allowed networks."); return
-        }
-        if postPolicy.enabled && !postPolicy.allowedRecipients.isEmpty
-            && !postPolicy.allowedRecipients.contains(where: { $0.caseInsensitiveCompare(liveTerms.payTo) == .orderedSame })
-        {
-            topUpStop = VeniceStop(.paymentRefused, sent: false, "Blocked by Spend Guardrails: Venice recipient \(liveTerms.payTo) is not in Allowed recipients."); return
+        if let blocked = checkTopUpPolicy(postPolicy, payTo: liveTerms.payTo) {
+            topUpStop = blocked
+            return
         }
         let liveWalletSigner = signer(address)
         let liveVenice = Venice(auth: .wallet(liveWalletSigner), transport: transport(walletIdentity))
-        let submittedAt = Date.now; var signed = false
-        let topUpGuard = VeniceTopUpGuard(address: address, amount: amount, beforeUsdc: beforeUsdc, beforeCredit: beforeCredit, submittedAt: submittedAt, timeoutSeconds: liveTerms.timeout)
+        var signed = false
+        let topUpGuard = VeniceTopUpGuard(
+            address: address, amount: amount, beforeUsdc: beforeUsdc, beforeCredit: beforeCredit,
+            submittedAt: .now, timeoutSeconds: liveTerms.timeout
+        )
         do throws(VeniceStop) {
             let result = try await liveVenice.topUp(amount, on: liveTerms, by: liveWalletSigner) { [weak self] in
-                await MainActor.run { signed = true; self?.setUncertainTopUp(topUpGuard) }
+                await MainActor.run {
+                    signed = true
+                    self?.setUncertainTopUp(topUpGuard)
+                }
             }
-            added = result; setUncertainTopUp(nil)
-            credit = VeniceAccount(usd: result.balance, diem: credit?.diem, canSpend: true); accountStop = nil
+            guard topUpGeneration == gen, !Task.isCancelled else {
+                setUncertainTopUp(nil)
+                return
+            }
+            added = result
+            setUncertainTopUp(nil)
+            credit = VeniceAccount(usd: result.balance, diem: credit?.diem, canSpend: true, checkedAt: .now)
+            accountStop = nil
+            stateRevision &+= 1
             await refreshBalances()
         } catch {
+            if !error.sent || error.kind == .paymentRefused {
+                if signed { setUncertainTopUp(nil) }
+            } else if !signed {
+                setUncertainTopUp(topUpGuard)
+            }
+            guard topUpGeneration == gen, !Task.isCancelled else { return }
             if Self.shouldRotateCircuit(for: error.kind) { walletIdentity = Chat.newIdentity() }
             topUpStop = error
-            if !error.sent || error.kind == .paymentRefused { if signed { setUncertainTopUp(nil) } }
-            else if !signed { setUncertainTopUp(topUpGuard) }
             logger.error("Venice top-up stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .public)")
             if error.sent { await refreshBalances() }
         }
@@ -394,8 +485,15 @@ final class VeniceMode: EVMWalletMode {
                 }) { feed.yield(finalText) }
                 result = .success(answer)
             } catch { result = .failure(error) }
-            feed.finish(); await shown.value; finish(turn, press: press, in: conversation.id, result); answered(result)
-            if case .success = result { Task { await refreshBalances() } }
+            feed.finish()
+            await shown.value
+            finish(turn, press: press, in: conversation.id, result)
+            answered(result)
+            let reconcile: Bool = switch result {
+            case .success: true
+            case .failure(let stop): stop.sent
+            }
+            if reconcile { Task { await refreshBalances() } }
         }
     }
 

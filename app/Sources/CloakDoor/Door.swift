@@ -203,6 +203,12 @@ public final class Door {
             _ body: Data,
             _ onChunk: @escaping @Sendable (Data) async throws -> Void
         ) async throws -> (proof: NearProof, signature: NearResponseSignature?)
+        public typealias VeniceStreamHandler = @Sendable (
+            _ body: Data,
+            _ identity: String,
+            _ onHeaders: @escaping @Sendable ([String: String], Bool) async -> Void,
+            _ onChunk: @escaping @Sendable (Data) async throws -> Void
+        ) async throws -> [String: String]
         public typealias SurplusStreamHandler = @Sendable (
             _ body: Data,
             _ identity: String,
@@ -218,6 +224,7 @@ public final class Door {
         let nearStream: NearStreamHandler?
         let phalaComplete: @Sendable (Data) async throws -> (reply: Data, evidence: PhalaEvidence?)
         let veniceComplete, surplusComplete: @Sendable (Data, String) async throws -> Data
+        let veniceStream: VeniceStreamHandler?
         let surplusStream: SurplusStreamHandler?
         let compatModels: @Sendable (MacRoute) async throws -> Data
         let compatComplete: @Sendable (MacRoute, Data, String) async throws -> Data
@@ -242,7 +249,8 @@ public final class Door {
             decisionServerURL: @escaping @Sendable () -> String? = { nil },
             nearModels: @escaping @Sendable () async throws -> Data = { Data(#"{"object":"list","data":[{"id":"Qwen/Qwen3.8-27B","object":"model","owned_by":"near-ai"}]}"#.utf8) },
             nearComplete: (@Sendable (Data) async throws -> Data)? = nil, nearStream: NearStreamHandler? = nil, veniceModels: (@Sendable () async throws -> Data)? = nil,
-            veniceComplete: (@Sendable (Data, String) async throws -> Data)? = nil, venicePays: @escaping @Sendable () -> VeniceChat.Pays = { .wallet },
+            veniceComplete: (@Sendable (Data, String) async throws -> Data)? = nil, veniceStream: VeniceStreamHandler? = nil,
+            venicePays: @escaping @Sendable () -> VeniceChat.Pays = { .wallet },
             preferredVeniceModel: @escaping @Sendable () -> String? = { nil }, surplusModels: (@Sendable () async throws -> Data)? = nil,
             surplusComplete: (@Sendable (Data, String) async throws -> Data)? = nil, surplusStream: SurplusStreamHandler? = nil, preferredSurplusModel: @escaping @Sendable () -> String? = { nil },
             compatModels: (@Sendable (MacRoute) async throws -> Data)? = nil,
@@ -270,6 +278,7 @@ public final class Door {
             self.nearStream = nearStream
             self.veniceModels = veniceModels ?? { throw Failure(503, "venice_unavailable", "Venice AI is not configured for Connected Apps.") }
             self.veniceComplete = veniceComplete ?? { _, _ in throw Failure(503, "venice_unavailable", "Venice AI is not configured for Connected Apps.") }
+            self.veniceStream = veniceStream
             self.venicePays = venicePays; self.preferredVeniceModel = preferredVeniceModel
             self.surplusModels = surplusModels ?? { throw Failure(503, "surplus_unavailable", "Surplus Intelligence is not configured for Connected Apps.") }
             self.surplusComplete = surplusComplete ?? { _, _ in throw Failure(503, "surplus_unavailable", "Surplus Intelligence is not configured for Connected Apps.") }
@@ -691,6 +700,9 @@ public final class Door {
                     let sendTask: Task<Routed, Never>
                     if case .surplus = ready.way, ready.streaming, case .chatCompletions = ready.wire, let streamFn = parts.surplusStream {
                         sendTask = Task { await self.sendSurplusStream(ready, via: streamFn, on: connection, since: started) }
+                    } else if case .venice = ready.way, ready.streaming, case .chatCompletions = ready.wire,
+                              let veniceStreamFn = parts.veniceStream {
+                        sendTask = Task { await self.sendVeniceStream(ready, via: veniceStreamFn, on: connection, since: started) }
                     } else if case .near = ready.way, ready.streaming, case .chatCompletions = ready.wire, let nearStreamFn = parts.nearStream {
                         sendTask = Task { await self.sendNearStream(ready, via: nearStreamFn, on: connection, since: started) }
                     } else {
@@ -1423,15 +1435,87 @@ public final class Door {
         }
     }
 
+    private func streamExtraHeaders(_ ready: Ready) -> [(String, String)] {
+        var extra: [(String, String)] = []
+        if let ed = ready.economyDecision { extra.append(("X-Cloak-Economy-Decision", ed)) }
+        if let er = ready.economyReason { extra.append(("X-Cloak-Economy-Reason", er)) }
+        if ready.degradedPrivacyReason != nil { extra.append(("X-Cloak-Privacy-Mode", "degraded-regex-only")) }
+        return extra
+    }
+
+    private func streamTargetModel(_ ready: Ready) -> String? {
+        (try? JSONSerialization.jsonObject(with: ready.body) as? [String: Any])?["model"] as? String
+    }
+
+    private func completeStreamSuccess(
+        ready: Ready,
+        route: MacRoute,
+        targetModel: String?,
+        usageData: Data,
+        restoredCount: Int,
+        surplusBuyerCostMicro: UInt64? = nil
+    ) async {
+        applyStreamedCompletionAccounting(ready: ready, usageData: usageData, restoredCount: restoredCount)
+        if let resID = ready.reservationID {
+            await settleReservation(
+                ready: ready,
+                reservationID: resID,
+                completion: usageData,
+                tempoVoucherDeltaMicroUSD: nil,
+                surplusBuyerCostMicro: surplusBuyerCostMicro
+            )
+        }
+        parts.onRailOutcome(route, targetModel, true, nil, false)
+    }
+
+    private func completeStreamFailure(
+        ready: Ready,
+        route: MacRoute,
+        targetModel: String?,
+        headersSent: Bool,
+        providerResponded: Bool,
+        definitePreCharge: Bool,
+        error: Failure
+    ) async -> Routed {
+        let responded = providerResponded || headersSent
+        let acceptedUncertain = !definitePreCharge && !Self.isDefinitePreChargeFailure(error)
+        parts.onRailOutcome(route, targetModel, false, error.code, acceptedUncertain)
+        if let resID = ready.reservationID {
+            await settleFailedReservation(
+                ready: ready,
+                reservationID: resID,
+                providerResponded: responded,
+                dispatchedPaidRequest: true,
+                definitePreChargeStop: definitePreCharge,
+                error: error
+            )
+        }
+        return headersSent ? .streamed(ready.listed, error) : .sent(ready.listed, .failure(error))
+    }
+
+    private func finishCancelledStream(ready: Ready, sentAny: Bool, connection: any Link, definitePreCharge: Bool) async {
+        connection.cancel()
+        if let resID = ready.reservationID {
+            await settleFailedReservation(
+                ready: ready,
+                reservationID: resID,
+                providerResponded: sentAny,
+                dispatchedPaidRequest: !definitePreCharge,
+                definitePreChargeStop: !sentAny && definitePreCharge,
+                error: Failure(499, "client_cancelled", "Request cancelled by client.")
+            )
+        }
+    }
+
     private func sendSurplusStream(_ ready: Ready, via streamFn: Parts.SurplusStreamHandler, on connection: some Link, since started: ContinuousClock.Instant) async -> Routed {
-        var extraHeaders: [(String, String)] = []
-        if let ed = ready.economyDecision { extraHeaders.append(("X-Cloak-Economy-Decision", ed)) }
-        if let er = ready.economyReason { extraHeaders.append(("X-Cloak-Economy-Reason", er)) }
-        if ready.degradedPrivacyReason != nil { extraHeaders.append(("X-Cloak-Privacy-Mode", "degraded-regex-only")) }
-        let restoreMap = ready.restoreMap ?? redactionMaps[ready.sessionKey]
-        let sink = SurplusStreamSink(redactionMap: restoreMap, extraHeaders: extraHeaders, connection: connection)
-        let targetModel = (try? JSONSerialization.jsonObject(with: ready.body) as? [String: Any])?["model"] as? String
-        var providerResponded = false, definitePreCharge = false
+        let sink = SurplusStreamSink(
+            redactionMap: ready.restoreMap ?? redactionMaps[ready.sessionKey],
+            extraHeaders: streamExtraHeaders(ready),
+            connection: connection
+        )
+        let targetModel = streamTargetModel(ready)
+        var providerResponded = false
+        var definitePreCharge = false
         do throws(Failure) {
             guard !Task.isCancelled else { throw .stopped }
             let finalReceipt: SurplusTurnReceipt
@@ -1447,7 +1531,9 @@ public final class Door {
                 if !s.sent { definitePreCharge = true }
                 logger.error("door Surplus stream stopped: \(s.kind.rawValue, privacy: .public) \(s.text, privacy: .private)")
                 if s.kind == .badKey { throw Failure(401, "surplus_auth_failed", s.text) }
-                if [.noFunds, .exceedsTurnSpendCap, .networkNotAllowed, .permit2AllowanceRequired].contains(s.kind) { throw Failure(402, "surplus_\(s.kind.rawValue)", s.text) }
+                if [.noFunds, .exceedsTurnSpendCap, .networkNotAllowed, .permit2AllowanceRequired].contains(s.kind) {
+                    throw Failure(402, "surplus_\(s.kind.rawValue)", s.text)
+                }
                 throw Failure(s.sent ? 502 : 503, "surplus_\(s.kind.rawValue)", s.text)
             } catch let f as Failure {
                 if f.code == "surplus_unavailable" { definitePreCharge = true }
@@ -1462,24 +1548,90 @@ public final class Door {
             catch let f as Failure { throw f }
             catch { throw Failure(502, "surplus_stream_failed", error.localizedDescription) }
             if let r = summary.receipt { note(ready.listed) { $0.sentReceipt?.surplusReceipt = r } }
-            let usageData = summary.usageJSON ?? Data()
-            applyStreamedCompletionAccounting(ready: ready, usageData: usageData, restoredCount: summary.restoredCount)
-            if let resID = ready.reservationID {
-                await settleReservation(ready: ready, reservationID: resID, completion: usageData, tempoVoucherDeltaMicroUSD: nil, surplusBuyerCostMicro: summary.inlineBuyerCostMicro)
-            }
-            parts.onRailOutcome(.surplus, targetModel, true, nil, false)
+            await completeStreamSuccess(
+                ready: ready, route: .surplus, targetModel: targetModel,
+                usageData: summary.usageJSON ?? Data(), restoredCount: summary.restoredCount,
+                surplusBuyerCostMicro: summary.inlineBuyerCostMicro
+            )
             if let fallback = summary.fallbackResponse { return .sent(ready.listed, .success(fallback)) }
             logger.info("door streamed Surplus 200 after \(started.duration(to: .now), privacy: .public)")
             return .streamed(ready.listed, nil)
         } catch {
             let headersSent = await sink.finishFailure(error)
-            if headersSent { providerResponded = true }
-            let acceptedUncertain = !definitePreCharge && !Self.isDefinitePreChargeFailure(error)
-            parts.onRailOutcome(.surplus, targetModel, false, error.code, acceptedUncertain)
-            if let resID = ready.reservationID {
-                await settleFailedReservation(ready: ready, reservationID: resID, providerResponded: providerResponded, dispatchedPaidRequest: true, definitePreChargeStop: definitePreCharge, error: error)
+            return await completeStreamFailure(
+                ready: ready, route: .surplus, targetModel: targetModel,
+                headersSent: headersSent, providerResponded: providerResponded,
+                definitePreCharge: definitePreCharge, error: error
+            )
+        }
+    }
+
+    private func sendVeniceStream(
+        _ ready: Ready,
+        via streamFn: Parts.VeniceStreamHandler,
+        on connection: some Link,
+        since started: ContinuousClock.Instant
+    ) async -> Routed {
+        let sink = VeniceStreamSink(
+            redactionMap: ready.restoreMap ?? redactionMaps[ready.sessionKey],
+            extraHeaders: streamExtraHeaders(ready),
+            connection: connection
+        )
+        let targetModel = streamTargetModel(ready)
+        var providerResponded = false
+        var definitePreCharge = false
+        do throws(Failure) {
+            guard !Task.isCancelled else { throw .stopped }
+            do {
+                _ = try await streamFn(
+                    ready.body,
+                    ready.identity,
+                    { headers, isJSON in await sink.acceptHeaders(headers, isJSON: isJSON) },
+                    { chunk in try await sink.acceptChunk(chunk) }
+                )
+            } catch is CancellationError {
+                await finishCancelledStream(
+                    ready: ready, sentAny: await sink.didSendHeaders, connection: connection, definitePreCharge: definitePreCharge
+                )
+                return .streamed(ready.listed, nil)
+            } catch let s as VeniceStop where Task.isCancelled || s.kind == .cancelled {
+                await finishCancelledStream(
+                    ready: ready, sentAny: await sink.didSendHeaders,
+                    connection: connection, definitePreCharge: definitePreCharge || !s.sent
+                )
+                return .streamed(ready.listed, nil)
+            } catch let s as VeniceStop {
+                if !s.sent { definitePreCharge = true }
+                logger.error("door Venice stream stopped: \(s.kind.rawValue, privacy: .public) \(s.text, privacy: .private)")
+                if s.kind == .key || s.kind == .signIn { throw Failure(401, "venice_auth_failed", s.kind.words) }
+                if s.kind == .noBalance { throw Failure(402, "no_balance", s.kind.words) }
+                throw Failure(s.sent ? 502 : 503, "venice_\(s.kind.rawValue)", s.kind.words)
+            } catch let f as Failure {
+                if f.code == "venice_unavailable" { definitePreCharge = true }
+                throw f
+            } catch {
+                logger.error("door Venice stream failed: \(String(describing: error), privacy: .private)")
+                throw Failure(502, "venice_failed", error.localizedDescription)
             }
-            return headersSent ? .streamed(ready.listed, error) : .sent(ready.listed, .failure(error))
+            providerResponded = true
+            let summary: VeniceStreamSink.Summary
+            do { summary = try await sink.finishSuccess() }
+            catch let f as Failure { throw f }
+            catch { throw Failure(502, "venice_stream_failed", error.localizedDescription) }
+            await completeStreamSuccess(
+                ready: ready, route: .venice, targetModel: targetModel,
+                usageData: summary.usageJSON ?? Data(), restoredCount: summary.restoredCount
+            )
+            if let fallback = summary.fallbackResponse { return .sent(ready.listed, .success(fallback)) }
+            logger.info("door streamed Venice 200 after \(started.duration(to: .now), privacy: .public)")
+            return .streamed(ready.listed, nil)
+        } catch {
+            let headersSent = await sink.finishFailure(error)
+            return await completeStreamFailure(
+                ready: ready, route: .venice, targetModel: targetModel,
+                headersSent: headersSent, providerResponded: providerResponded,
+                definitePreCharge: definitePreCharge, error: error
+            )
         }
     }
 
@@ -1499,12 +1651,12 @@ public final class Door {
     }
 
     private func sendNearStream(_ ready: Ready, via streamFn: @escaping Parts.NearStreamHandler, on connection: any Link, since started: ContinuousClock.Instant) async -> Routed {
-        let targetModel = (try? JSONSerialization.jsonObject(with: ready.body) as? [String: Any])?["model"] as? String
-        var extraHeaders: [(String, String)] = []
-        if let ed = ready.economyDecision { extraHeaders.append(("X-Cloak-Economy-Decision", ed)) }
-        if let er = ready.economyReason { extraHeaders.append(("X-Cloak-Economy-Reason", er)) }
-        if ready.degradedPrivacyReason != nil { extraHeaders.append(("X-Cloak-Privacy-Mode", "degraded-regex-only")) }
-        let sink = NearStreamSink(redactionMap: ready.restoreMap ?? redactionMaps[ready.sessionKey], extraHeaders: extraHeaders, connection: connection)
+        let targetModel = streamTargetModel(ready)
+        let sink = NearStreamSink(
+            redactionMap: ready.restoreMap ?? redactionMaps[ready.sessionKey],
+            extraHeaders: streamExtraHeaders(ready),
+            connection: connection
+        )
         var definitePreCharge = false
         var providerResponded = false
         do throws(Failure) {
@@ -1512,15 +1664,22 @@ public final class Door {
             do {
                 result = try await streamFn(ready.body) { chunkJSON in try await sink.acceptChunkJSON(chunkJSON) }
             } catch is CancellationError {
-                await finishCancelledNearStream(ready: ready, sink: sink, connection: connection, definitePreCharge: definitePreCharge)
+                await finishCancelledStream(
+                    ready: ready, sentAny: await sink.didSendHeaders, connection: connection, definitePreCharge: definitePreCharge
+                )
                 return .streamed(ready.listed, nil)
             } catch let s as NearStop where Task.isCancelled {
-                await finishCancelledNearStream(ready: ready, sink: sink, connection: connection, definitePreCharge: definitePreCharge || !s.sent)
+                await finishCancelledStream(
+                    ready: ready, sentAny: await sink.didSendHeaders,
+                    connection: connection, definitePreCharge: definitePreCharge || !s.sent
+                )
                 return .streamed(ready.listed, nil)
             } catch let s as NearStop {
                 if !s.sent { definitePreCharge = true }
                 logger.error("door NEAR stream stopped: \(s.kind.rawValue, privacy: .public) \(s.text, privacy: .private)")
-                throw s.kind == .key ? Failure(401, "near_auth_failed", "NEAR AI rejected the configured API key.") : Failure(s.sent ? 502 : 503, "near_\(s.kind.rawValue)", s.text)
+                throw s.kind == .key
+                    ? Failure(401, "near_auth_failed", "NEAR AI rejected the configured API key.")
+                    : Failure(s.sent ? 502 : 503, "near_\(s.kind.rawValue)", s.text)
             } catch let f as Failure {
                 if f.code == "near_unavailable" { definitePreCharge = true }
                 throw f
@@ -1534,35 +1693,18 @@ public final class Door {
             catch let f as Failure { throw f }
             catch { throw Failure(502, "near_stream_failed", error.localizedDescription) }
             if let sig = result.signature { note(ready.listed) { $0.sentReceipt?.nearSignature = sig } }
-            let usageData = summary.usageJSON ?? Data()
-            applyStreamedCompletionAccounting(ready: ready, usageData: usageData, restoredCount: summary.restoredCount)
-            if let resID = ready.reservationID {
-                await settleReservation(ready: ready, reservationID: resID, completion: usageData, tempoVoucherDeltaMicroUSD: nil)
-            }
-            parts.onRailOutcome(.near, targetModel, true, nil, false)
+            await completeStreamSuccess(
+                ready: ready, route: .near, targetModel: targetModel,
+                usageData: summary.usageJSON ?? Data(), restoredCount: summary.restoredCount
+            )
             logger.info("door streamed NEAR 200 after \(started.duration(to: .now), privacy: .public)")
             return .streamed(ready.listed, nil)
         } catch {
             let headersSent = await sink.finishFailure(error)
-            if headersSent { providerResponded = true }
-            let acceptedUncertain = !definitePreCharge && !Self.isDefinitePreChargeFailure(error)
-            parts.onRailOutcome(.near, targetModel, false, error.code, acceptedUncertain)
-            if let resID = ready.reservationID {
-                await settleFailedReservation(ready: ready, reservationID: resID, providerResponded: providerResponded, dispatchedPaidRequest: true, definitePreChargeStop: definitePreCharge, error: error)
-            }
-            return headersSent ? .streamed(ready.listed, error) : .sent(ready.listed, .failure(error))
-        }
-    }
-
-    private func finishCancelledNearStream(ready: Ready, sink: NearStreamSink, connection: any Link, definitePreCharge: Bool) async {
-        let sentAny = await sink.didSendHeaders
-        connection.cancel()
-        if let resID = ready.reservationID {
-            await settleFailedReservation(
-                ready: ready, reservationID: resID, providerResponded: sentAny,
-                dispatchedPaidRequest: !definitePreCharge,
-                definitePreChargeStop: !sentAny && definitePreCharge,
-                error: Failure(499, "client_cancelled", "Request cancelled by client.")
+            return await completeStreamFailure(
+                ready: ready, route: .near, targetModel: targetModel,
+                headersSent: headersSent, providerResponded: providerResponded,
+                definitePreCharge: definitePreCharge, error: error
             )
         }
     }

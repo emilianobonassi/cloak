@@ -189,4 +189,124 @@ struct VeniceDiemAccountingTests {
         let failedRow = UnifiedBalanceSummary(inputs: .init(profile: .privateCloud, veniceKeySaved: true, veniceUsesKey: true, veniceAccountCheckFailed: true)).providers.first { $0.id == .venice }
         #expect(failedRow?.statusText == "Check failed" && failedRow?.isReady == false)
     }
+
+    @Test("Connected Apps Venice live SSE streaming restores split PII, preserves tool_calls, and settles DIEM + USD cost")
+    @MainActor
+    func connectedAppsVeniceLiveStreamSettlesDiemAndUsdCostAndPreservesToolCalls() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "cloak-venice-stream-door-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SymmetricKey(size: .bits256)
+        let ledger = SpendLedger(file: folder.appending(path: "spend-receipts.json"))
+        let capturedWire = Mutex<String>("")
+        let door = Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue { _, _ in throw POSIXError(.EIO) },
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { key },
+            macRoute: { .venice },
+            veniceModels: { Data(Self.modelList.utf8) },
+            veniceComplete: { _, _ in Issue.record("streaming request must use veniceStream, not veniceComplete"); return Data() },
+            veniceStream: { body, _, onHeaders, onChunk in
+                capturedWire.withLock { $0 = String(decoding: body, as: UTF8.self) }
+                let hdrs = ["content-type": "text/event-stream", "x-balance-remaining": "9.75"]
+                await onHeaders(hdrs, false)
+                let c1 = #"data: {"id":"vs-1","model":"llama-3.3-70b","choices":[{"index":0,"delta":{"content":"Hi [EM","reasoning_content":"Check [EM"}}]}"# + "\n\n"
+                let c2 = #"data: {"id":"vs-1","model":"llama-3.3-70b","choices":[{"index":0,"delta":{"content":"AIL_1]!","reasoning_content":"AIL_1]","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"email\":\"[EMAIL_1]\"}"}}]},"finish_reason":"tool_calls"}]}"# + "\n\n"
+                let c3 = #"data: {"id":"vs-1","model":"llama-3.3-70b","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":40},"cost":{"usd":0.05,"diem":0.20}}"# + "\n\ndata: [DONE]\n\n"
+                try await onChunk(Data(c1.utf8))
+                try await onChunk(Data(c2.utf8))
+                try await onChunk(Data(c3.utf8))
+                return hdrs
+            },
+            venicePays: { .key },
+            spendLedger: ledger,
+            spendPolicy: { SpendPolicy(enabled: true, dailyLimitMicroUSD: 1_000_000, monthlyLimitMicroUSD: 5_000_000, perCallLimitMicroUSD: 1_000_000, allowedNetworks: [.tempo], allowedProviders: ["venice"]) },
+            privacyPolicy: { PrivacyShieldPolicy(blockSecrets: true, maskEntities: true) }
+        ), port: { 0 })
+        await door.open()
+        try #require(door.state == .open)
+        defer { Task { await door.close() } }
+        let pass = try #require(await door.add("Stream Coder"))
+        let reqBody = #"{"model":"llama-3.3-70b","stream":true,"reasoning_effort":"medium","tools":[{"type":"function","function":{"name":"lookup"}}],"messages":[{"role":"user","content":"Contact alice@example.com"}]}"#
+        let resp = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", auth: "Bearer \(pass)", body: reqBody)
+        #expect(resp.status == 200)
+        #expect(!capturedWire.withLock { $0 }.contains("alice@example.com"))
+        #expect(capturedWire.withLock { $0 }.contains("[EMAIL_1]"))
+        #expect(resp.body.contains("alice@example.com"))
+        #expect(resp.body.contains(#"\"email\":\"[EMAIL_1]\""#))
+        #expect(resp.body.contains("data: [DONE]"))
+        let receipt = try #require(await ledger.snapshot().recentReceipts.first)
+        #expect(receipt.status == .settled && receipt.costSource == .reported)
+        #expect(receipt.diemCreditsMicroUSD == 200_000 && receipt.usdCreditsMicroUSD == 50_000 && receipt.actualChargeMicroUSD == 250_000)
+        #expect(door.requests.first?.restoredPlaceholderCount == 2)
+    }
+
+    @Test("Connected Apps Venice stream reconciles pre-charge vs mid-stream failure honestly in SpendLedger")
+    @MainActor
+    func connectedAppsVeniceStreamFailureReconciliation() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "cloak-venice-stream-fail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SymmetricKey(size: .bits256)
+        let ledger = SpendLedger(file: folder.appending(path: "spend-receipts.json"))
+        let modeBox = Mutex(0)
+        let door = Door(file: folder.appending(path: "apps"), wallet: folder.appending(path: "wallet"), parts: Door.Parts(
+            reword: { texts throws(RewriteStop) in texts },
+            queue: PayQueue { _, _ in throw POSIXError(.EIO) },
+            exchange: { _, _ in throw POSIXError(.EIO) },
+            wallet: { nil },
+            key: { Data() },
+            sealing: { key },
+            macRoute: { .venice },
+            veniceModels: { Data(Self.modelList.utf8) },
+            veniceStream: { _, _, onHeaders, onChunk in
+                let mode = modeBox.withLock { $0 }
+                if mode == 0 { throw VeniceStop(.unreachable, sent: false, "pre-charge connect failed") }
+                await onHeaders(["content-type": "text/event-stream"], false)
+                try await onChunk(Data("data: {\"id\":\"vs-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n".utf8))
+                throw VeniceStop(.unreachable, sent: true, "mid-stream drop")
+            },
+            venicePays: { .key },
+            spendLedger: ledger,
+            spendPolicy: { SpendPolicy(enabled: true, dailyLimitMicroUSD: 1_000_000, monthlyLimitMicroUSD: 5_000_000, perCallLimitMicroUSD: 1_000_000, allowedNetworks: [.tempo], allowedProviders: ["venice"]) },
+            privacyPolicy: { PrivacyShieldPolicy(blockSecrets: true, maskEntities: false) }
+        ), port: { 0 })
+        await door.open()
+        try #require(door.state == .open)
+        defer { Task { await door.close() } }
+        let pass = try #require(await door.add("Fail Coder"))
+        let reqBody = #"{"model":"llama-3.3-70b","stream":true,"messages":[{"role":"user","content":"hi"}]}"#
+        let pre = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", auth: "Bearer \(pass)", body: reqBody)
+        #expect(pre.status == 503)
+        let preReceipt = try #require(await ledger.snapshot().recentReceipts.first)
+        #expect(preReceipt.status == .failed && (await ledger.snapshot().spentTodayMicroUSD) == 0)
+
+        modeBox.withLock { $0 = 1 }
+        let mid = try await Self.httpPost(port: door.port, path: "/v1/chat/completions", auth: "Bearer \(pass)", body: reqBody)
+        #expect(mid.status == 200 && mid.body.contains("partial") && mid.body.contains("venice_unreachable"))
+        let midReceipt = try #require(await ledger.snapshot().recentReceipts.first)
+        #expect(midReceipt.status == .ambiguous && (await ledger.snapshot().spentTodayMicroUSD) > 0)
+    }
+
+    @Test("Venice 10x UI & Chat source contracts: zero PagedListFooter, external-browser confirmation, isVisible, SpendLedger")
+    func venice10xUIAndChatSourceContracts() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let creditCard = try String(contentsOf: root.appending(path: "Sources/RegentsCloak/VeniceAccountCreditCard.swift"), encoding: .utf8)
+        let walletView = try String(contentsOf: root.appending(path: "Sources/RegentsCloak/WalletView.swift"), encoding: .utf8)
+        let chatSending = try String(contentsOf: root.appending(path: "Sources/RegentsCloak/Chat/Model/Chat+Sending.swift"), encoding: .utf8)
+        let veniceMode = try String(contentsOf: root.appending(path: "Sources/RegentsCloak/VeniceMode.swift"), encoding: .utf8)
+
+        #expect(!creditCard.contains("PagedListFooter"))
+        #expect(creditCard.contains("LazyVStack") && creditCard.contains("rateLimitsFilter"))
+        #expect(!creditCard.contains("Link(\""))
+        #expect(creditCard.contains(".cloakExternalBrowserSheet") && creditCard.contains("var isVisible"))
+        #expect(!walletView.contains("Link(\"Manage staking\"") && walletView.contains("VeniceExternalLinksBar"))
+        #expect(chatSending.contains("spendLedger.authorize(quote, policy: spendPolicy)"))
+        #expect(chatSending.contains("diemCreditsMicroUSD: usage.diemCreditsMicroUSD"))
+        #expect(veniceMode.contains("topUpGeneration") && veniceMode.contains("stateRevision"))
+        #expect(!creditCard.localizedCaseInsensitiveContains("fail-closed") && !creditCard.localizedCaseInsensitiveContains("fail closed"))
+    }
 }
