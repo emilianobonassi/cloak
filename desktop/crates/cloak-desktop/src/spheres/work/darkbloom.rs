@@ -151,9 +151,22 @@ impl DbBool {
             Self::QuietHours => &mut s.quiet_hours_enabled,
         }
     }
+    fn get(self, s: &DarkbloomUiSettings) -> bool {
+        match self {
+            Self::Handoff => s.darkbloom_local_handoff,
+            Self::Schedule => s.schedule_enabled,
+            Self::IdleUnload => s.idle_unload_enabled,
+            Self::AutoUpdate => s.auto_update,
+            Self::Preload => s.startup_preload,
+            Self::InUse => s.in_use_serve,
+            Self::PauseBattery => s.pause_on_battery,
+            Self::PauseThermal => s.pause_on_high_thermal,
+            Self::QuietHours => s.quiet_hours_enabled,
+        }
+    }
     fn meta(self, s: &DarkbloomUiSettings) -> (&'static str, &'static str, String, bool) {
         let (id, t, raw) = split3(BOOLS[self as usize]);
-        let on = *self.slot(&mut s.clone());
+        let on = self.get(s);
         let d = match self {
             Self::IdleUnload => format!("Auto-unload idle models ({}).", s.unload_label()),
             Self::InUse => {
@@ -209,12 +222,25 @@ impl C {
             }
             Self::Refresh(1, _) => ("setup-check-again".into(), "Check Again".into()),
             Self::Refresh(2, _) => ("activity-refresh".into(), "Check Again".into()),
+            Self::Refresh(4, b) => (
+                "action-guide-cta".into(),
+                pick(*b, "Refresh Local Service", "Check Again").into(),
+            ),
             Self::Refresh(_, _) => ("hw-refresh".into(), "Refresh Local Service".into()),
             Self::Tab(0, t) => (
                 format!("jump-tab-{t}"),
                 pick(*t == 1, "Models", "Hardware").into(),
             ),
             Self::Tab(1, _) => ("serve-edit-hw".into(), "Edit in Hardware".into()),
+            Self::Tab(4, t) => (
+                "action-guide-cta".into(),
+                match *t {
+                    1 => "Open Models",
+                    2 => "Open Activity",
+                    _ => "Open Hardware",
+                }
+                .into(),
+            ),
             Self::Tab(n, _) => (format!("open-hw-{n}"), "Open Hardware".into()),
             Self::Settings(n) => (format!("open-settings-{n}"), "Open Settings".into()),
             Self::LocalModels(n) => (format!("open-local-{n}"), "Open Local → Models".into()),
@@ -392,23 +418,26 @@ impl DarkbloomUiSettings {
         *s = (*s + d) % 24;
     }
     fn step_ram(&mut self, iu: bool, delta: Option<i16>, cap: u16) -> String {
+        let cap = cap.clamp(4, 512);
+        let d = i32::from(delta.unwrap_or(0));
         if iu {
             let lim = pick(
                 self.idle_max_ram_gb == 0,
                 cap,
                 self.idle_max_ram_gb.min(cap),
             );
-            let n = (self.in_use_max_ram_gb as i16 + delta.unwrap_or(0)).clamp(4, lim as i16);
-            self.in_use_max_ram_gb = n as u16;
+            let cur = self.in_use_max_ram_gb.min(lim);
+            let n = (i32::from(cur) + d).clamp(4, i32::from(lim)) as u16;
+            self.in_use_max_ram_gb = n;
             return format!("In-Use Max RAM cap set to {n} GB.");
         }
-        self.idle_max_ram_gb = delta.map_or(0, |d| {
+        self.idle_max_ram_gb = delta.map_or(0, |_| {
             let cur = match self.idle_max_ram_gb {
                 0 if d > 0 => cap.saturating_sub(4).max(4),
                 0 => cap,
-                v => v,
+                v => v.min(cap),
             };
-            (cur as i16 + d).clamp(4, cap as i16) as u16
+            (i32::from(cur) + d).clamp(4, i32::from(cap)) as u16
         });
         let g = self.idle_max_ram_gb;
         pick(
@@ -423,7 +452,7 @@ impl DarkbloomUiSettings {
             .ok()
             .flatten()
             .unwrap_or_default()
-            .sanitized(256)
+            .sanitized(512)
     }
     pub fn save_atomic(&self, dir: &Path) -> Result<(), String> {
         let p = dir.join(SETTINGS_FILE);
@@ -438,7 +467,8 @@ pub(crate) enum LeaseKind {
     Running(bool),
     Paused,
     Idle,
-    Unavailable(bool),
+    /// `0` = not checked, `1` = connection file rejected, `2` = installed/stopped, `3` = not installed.
+    Unavailable(u8),
     Stale,
 }
 
@@ -574,7 +604,8 @@ pub(crate) struct DarkbloomState {
     pub telemetry: DarkbloomTelemetry,
     pub connection_error: Option<(u16, String, String)>,
     pub stale_reason: Option<String>,
-    pub last_control_note: Option<(String, String)>,
+    pub last_control_note: Option<(bool, String, String)>,
+    pub active_validate_id: Option<String>,
     pub active_local_benchmark: Option<String>,
     pub last_updated_label: Option<String>,
 }
@@ -587,6 +618,7 @@ impl DarkbloomState {
         }
     }
     pub fn cancel_in_flight(&mut self) -> u64 {
+        self.active_validate_id = None;
         self.control.cancel();
         self.probe.cancel()
     }
@@ -600,9 +632,9 @@ impl DarkbloomState {
         let ok = self.stale_reason.is_none() && self.connection_error.is_none();
         ok && self.telemetry.status.as_ref().is_some_and(st_run)
     }
-    pub fn max_ram_cap_gb(&self) -> u16 {
+    pub fn detected_ram_cap_gb(&self) -> Option<u16> {
         let st = self.telemetry.status.as_ref();
-        let even = |v: f64| (v.floor().min(512.0) as u16) / 2 * 2;
+        let even = |v: f64| ((v.floor().min(512.0) as u16) / 2 * 2).max(4);
         let pin = self.telemetry.pin_budget_gb.or_else(|| st.and_then(st_pin));
         let pin = pin.filter(|v| v.is_finite() && *v >= 4.0).map(even);
         let sr = st.and_then(|s| {
@@ -618,7 +650,11 @@ impl DarkbloomState {
             .or(hr)
             .filter(|v| v.is_finite() && *v >= 8.0)
             .map(|v| even(v * 0.75));
-        pin.or(tot).unwrap_or(64).clamp(4, 512)
+        pin.or(tot).map(|v| v.clamp(4, 512))
+    }
+    pub fn max_ram_cap_gb(&self) -> u16 {
+        self.detected_ram_cap_gb()
+            .unwrap_or_else(|| 64u16.max(self.settings.idle_max_ram_gb).min(512))
     }
     fn effective_mode(&self, ok: bool, lk: bool) -> DarkbloomServingMode {
         let blk = lk || (self.settings.serving_mode == DarkbloomServingMode::Earn && !ok);
@@ -784,8 +820,11 @@ fn is_dev_channel(fixture: bool) -> bool {
             return false;
         }
     }
+    if fixture || cfg!(debug_assertions) {
+        return true;
+    }
     static EXE_DEV: OnceLock<bool> = OnceLock::new();
-    let exe = *EXE_DEV.get_or_init(|| {
+    *EXE_DEV.get_or_init(|| {
         let exe = std::env::current_exe().ok();
         let Some(dir) = exe.as_deref().and_then(Path::parent) else {
             return false;
@@ -815,8 +854,7 @@ fn is_dev_channel(fixture: bool) -> bool {
             }
         }
         false
-    });
-    fixture || cfg!(debug_assertions) || exe
+    })
 }
 fn is_unavail(c: &str) -> bool {
     matches!(
@@ -941,30 +979,38 @@ pub(crate) fn evaluate_darkbloom_lease(
     }
     if let Some((_, code, det)) = conn_err {
         if is_unavail(code) {
-            let h = pick(
-                code == "darkbloom_not_running",
-                "Darkbloom not running",
-                "Connection rejected",
-            );
+            let not_run = code == "darkbloom_not_running";
+            let h = pick(not_run, "Darkbloom not running", "Connection rejected");
             let d = format!("{h} · {det}");
-            return mk(LeaseKind::Unavailable(false), ub, T::Neutral, d);
+            return mk(
+                LeaseKind::Unavailable(pick(not_run, 2, 1)),
+                ub,
+                T::Neutral,
+                d,
+            );
         }
         let d = format!("{sp}: {code}: {det}");
         return mk(LeaseKind::Stale, sb, T::ErrorRed, d);
     }
     let Some(st) = status else {
         let d = "Local Darkbloom not checked yet · Click Refresh Local Service.".into();
-        return mk(LeaseKind::Unavailable(true), ub, T::Neutral, d);
+        return mk(LeaseKind::Unavailable(0), ub, T::Neutral, d);
     };
     let (ag, d) = (obj(st, "actionGraph"), obj(st, "daemon"));
     if !st_run(st) {
+        let inst = jb(st, "installed");
         let a = "Installed, control service stopped.";
-        let fb = pick(jb(st, "installed"), a, "Install Apple-signed Darkbloom.");
+        let fb = pick(inst, a, "Install Apple-signed Darkbloom.");
         let det = arr(ag, "blockers")
             .first()
             .and_then(|b| js(b, "detail"))
             .unwrap_or_else(|| fb.into());
-        return mk(LeaseKind::Unavailable(false), ub, T::Neutral, det);
+        return mk(
+            LeaseKind::Unavailable(pick(inst, 2, 3)),
+            ub,
+            T::Neutral,
+            det,
+        );
     }
     if let Some((src, fg)) = preemption {
         let msg = format!("Yielded by MemoryGovernor for {src} ({fg}).");
@@ -1417,8 +1463,7 @@ impl WorkWorkbenchView {
             }
             C::Ram(iu, d) => {
                 let cap = self.darkbloom.max_ram_cap_gb();
-                let msg = self.darkbloom.settings.clone().step_ram(iu, d, cap);
-                self.mutate_db(msg, move |s| _ = s.step_ram(iu, d, cap), cx);
+                self.mutate_db_fn(move |s| s.step_ram(iu, d, cap), cx);
             }
             C::Reset => {
                 self.darkbloom.pending_confirm = None;
@@ -1495,6 +1540,20 @@ impl WorkWorkbenchView {
             .iter()
             .any(|m| m.id == id && m.downloaded)
     }
+    fn can_switch(&self, id: &str) -> Result<(), String> {
+        let Some(m) = self.darkbloom.telemetry.models.iter().find(|m| m.id == id) else {
+            return Err(format!("Model '{id}' is not downloaded on this Mac."));
+        };
+        if !m.downloaded {
+            Err(format!("Model '{id}' is not downloaded on this Mac."))
+        } else if m.serving {
+            Err(format!("Model '{id}' is already serving."))
+        } else if !m.eligible {
+            Err(format!("Model '{id}' exceeds the current RAM limit."))
+        } else {
+            Ok(())
+        }
+    }
     fn snap_unlocked(&mut self, msg: &str, cx: &mut Cx) -> Option<ServiceSnapshot> {
         let s = self.snapshot_or_fail(cx)?;
         if s.locked {
@@ -1537,6 +1596,7 @@ impl WorkWorkbenchView {
         cx: &mut Cx,
     ) {
         let g = if ctrl {
+            self.darkbloom.active_validate_id = None;
             self.darkbloom.control.cancel()
         } else {
             self.darkbloom.cancel_in_flight()
@@ -1570,6 +1630,9 @@ impl WorkWorkbenchView {
                     return;
                 }
                 slot.finish();
+                if ctrl {
+                    this.darkbloom.active_validate_id = None;
+                }
                 let live = this
                     .service
                     .snapshot()
@@ -1594,20 +1657,31 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn refresh_darkbloom_state(&mut self, cx: &mut Cx) {
-        if self.break_ui_mode != BreakUiMode::Normal {
+        let host = is_apple_silicon_host(self.service.platform_capabilities());
+        if !self.is_visible
+            || self.active_tab != WorkTabId::Darkbloom
+            || self.break_ui_mode != BreakUiMode::Normal
+            || !host
+        {
             return;
         }
+        self.darkbloom.pending_confirm = None;
         let msg = "Unlock Cloak before inspecting local Darkbloom service.";
-        if let Some(s) = self.snapshot_or_fail(cx)
-            && s.locked
-        {
-            self.darkbloom.cancel_in_flight();
-            self.darkbloom.stale_reason = Some("Session locked — unlock Cloak first.".into());
-            return self.fail(msg, cx);
-        }
-        let Some((snap, data, home, ctx)) = self.db_ready(msg, cx) else {
+        let Some(snap) = self.snapshot_or_fail(cx) else {
             return;
         };
+        if snap.locked {
+            self.darkbloom.cancel_in_flight();
+            self.darkbloom.clear_cached_telemetry();
+            self.darkbloom.stale_reason = Some("Session locked — unlock Cloak first.".into());
+            self.sync_tab_rows(WorkTabId::Darkbloom);
+            return self.fail(msg, cx);
+        }
+        let Some(data) = self.data_dir() else {
+            return self.fail("Profile data directory is unavailable.", cx);
+        };
+        let home = self.user_home_dir(&data);
+        let ctx = self.darkbloom_mcp_ctx(&AppSession::from_snapshot(&snap));
         self.darkbloom.auto_refresh_done = true;
         let cancel = Arc::new(AtomicBool::new(false));
         let (cw, win) = (Arc::clone(&cancel), self.darkbloom.insights_30d);
@@ -1642,18 +1716,20 @@ impl WorkWorkbenchView {
         let done =
             move |this: &mut Self, res: Option<Result<String, String>>, cx: &mut Cx| match res {
                 Some(Ok(m)) => {
-                    this.darkbloom.last_control_note = Some((head.into(), m.clone()));
+                    this.darkbloom.last_control_note = Some((true, head.into(), m.clone()));
                     this.succeed(m, cx);
                     if refresh {
                         this.refresh_darkbloom_state(cx);
                     }
                 }
                 Some(Err(e)) => {
-                    this.darkbloom.last_control_note = Some((format!("{head} Failed"), e.clone()));
+                    this.darkbloom.last_control_note =
+                        Some((false, format!("{head} Failed"), e.clone()));
                     this.fail(e, cx);
                 }
                 None => {
-                    this.darkbloom.last_control_note = Some((head.into(), "Stopped.".into()));
+                    this.darkbloom.last_control_note =
+                        Some((false, head.into(), "Stopped.".into()));
                     cx.notify();
                 }
             };
@@ -1666,20 +1742,44 @@ impl WorkWorkbenchView {
         f: impl FnOnce(&mut DarkbloomUiSettings),
         cx: &mut Cx,
     ) {
+        let m = msg.into();
+        self.mutate_db_fn(
+            move |s| {
+                f(s);
+                m
+            },
+            cx,
+        );
+    }
+
+    fn mutate_db_fn(&mut self, f: impl FnOnce(&mut DarkbloomUiSettings) -> String, cx: &mut Cx) {
         let lk = "Unlock Cloak before changing Darkbloom controls.";
         if self.snap_unlocked(lk, cx).is_none() {
             return;
         }
-        let mut next = self.darkbloom.settings.clone();
-        f(&mut next);
-        let next = next.sanitized(self.darkbloom.max_ram_cap_gb());
-        if self.break_ui_mode == BreakUiMode::Normal {
-            let Some(dir) = self.data_dir() else {
+        let dir = if self.break_ui_mode == BreakUiMode::Normal {
+            let Some(d) = self.data_dir() else {
                 return self.fail("Profile data directory is unavailable.", cx);
             };
-            if let Err(e) = next.save_atomic(&dir) {
-                return self.fail(e, cx);
-            }
+            Some(d)
+        } else {
+            None
+        };
+        let mut next = dir
+            .as_deref()
+            .and_then(|d| {
+                read_bounded_json::<DarkbloomUiSettings>(&d.join(SETTINGS_FILE), 64 * 1024)
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| self.darkbloom.settings.clone());
+        let msg = f(&mut next);
+        let cap = self.darkbloom.detected_ram_cap_gb().unwrap_or(512);
+        let next = next.sanitized(cap);
+        if let Some(d) = dir
+            && let Err(e) = next.save_atomic(&d)
+        {
+            return self.fail(e, cx);
         }
         self.darkbloom.settings = next;
         self.succeed(msg, cx);
@@ -1691,11 +1791,14 @@ impl WorkWorkbenchView {
         let Some(snap) = self.snap_unlocked(lk, cx) else {
             return;
         };
+        if target == DarkbloomServingMode::Earn && !cloud_on(&snap) {
+            let e = "Earn mode requires Cloud allowed with Offline Session off.";
+            return self.fail(e, cx);
+        }
+        if self.darkbloom.settings.serving_mode == target {
+            return cx.notify();
+        }
         if target == DarkbloomServingMode::Earn {
-            if !cloud_on(&snap) {
-                let e = "Earn mode requires Cloud allowed with Offline Session off.";
-                return self.fail(e, cx);
-            }
             return self.arm_confirm(DarkbloomConfirm::EarnMode, cx);
         }
         let l = target.label();
@@ -1711,8 +1814,10 @@ impl WorkWorkbenchView {
         {
             return;
         }
-        if self.break_ui_mode == BreakUiMode::Normal && !self.has_dl(&id) {
-            return self.fail(format!("Model '{id}' is not downloaded on this Mac."), cx);
+        if self.break_ui_mode == BreakUiMode::Normal
+            && let Err(e) = self.can_switch(&id)
+        {
+            return self.fail(e, cx);
         }
         self.arm_confirm(DarkbloomConfirm::SwitchModel { id, name }, cx);
     }
@@ -1774,19 +1879,22 @@ impl WorkWorkbenchView {
     }
 
     fn run_darkbloom_switch_model(&mut self, id: String, dry: bool, cx: &mut Cx) {
-        if self.break_ui_mode != BreakUiMode::Normal {
-            return self.succeed(format!("BreakUI preview: dry-run simulated for {id}."), cx);
-        }
+        self.darkbloom.pending_confirm = None;
         let lk = "Unlock Cloak before switching or validating models.";
         let Some((snap, data, home, ctx)) = self.db_ready(lk, cx) else {
             return;
         };
-        if !dry && !self.has_dl(&id) {
-            return self.fail(format!("Model '{id}' is not downloaded on this Mac."), cx);
+        if self.break_ui_mode != BreakUiMode::Normal {
+            let kind = pick(dry, "dry-run", "live switch");
+            return self.succeed(format!("BreakUI preview: {kind} simulated for {id}."), cx);
+        }
+        if !dry && let Err(e) = self.can_switch(&id) {
+            return self.fail(e, cx);
         }
         let h = pick(dry, "Validate (Dry-Run)", "Live Model Switch");
         let meta = (h, "cloak_darkbloom_switch_model", !dry);
         let args = json!({ "model": id, "dryRun": dry });
+        let val_id = dry.then(|| id.clone());
         let fmt = move |v: Value| {
             if dry {
                 let s = pick(jb(&v, "downloaded"), "downloaded & ready", "not downloaded");
@@ -1797,16 +1905,31 @@ impl WorkWorkbenchView {
             }
         };
         self.dispatch_db_mcp(&snap, meta, (data, home, ctx, args), fmt, cx);
+        self.darkbloom.active_validate_id = val_id;
     }
 
     fn run_darkbloom_autopilot(&mut self, op: ApOp, cx: &mut Cx) {
+        self.darkbloom.pending_confirm = None;
         let lk = "Unlock Cloak before controlling Model Autopilot.";
         let Some((snap, data, home, ctx)) = self.db_ready(lk, cx) else {
             return;
         };
         let (wire, lbl, _) = op.wire();
         let dl = match &op {
-            ApOp::Pin(id) | ApOp::Unpin(id) => self.has_dl(id),
+            ApOp::Pin(id) | ApOp::Unpin(id) => {
+                if self.break_ui_mode == BreakUiMode::Normal {
+                    self.has_dl(id)
+                } else {
+                    build_break_ui_preview(
+                        self.break_ui_mode,
+                        cloud_on(&snap),
+                        self.darkbloom.insights_30d,
+                    )
+                    .models
+                    .iter()
+                    .any(|m| m.id == *id && m.downloaded)
+                }
+            }
             _ => true,
         };
         if op.needs_net(dl) && !cloud_on(&snap) {
@@ -1816,20 +1939,30 @@ impl WorkWorkbenchView {
         if self.break_ui_mode != BreakUiMode::Normal {
             return self.succeed(format!("BreakUI preview: Autopilot '{lbl}' gated."), cx);
         }
+        let st = self.darkbloom.telemetry.status.as_ref();
+        if st.is_some_and(|s| st_pair(s).is_some()) {
+            return self.fail("Autopilot paused while two-Mac cluster mode is active.", cx);
+        }
         if matches!(op, ApOp::Enable) {
-            let st = self.darkbloom.telemetry.status.as_ref();
             let elig = st
                 .and_then(|s| ju(obj(s, "actionGraph"), "eligibleModelCount"))
                 .unwrap_or(0);
+            let any_fit = elig > 0
+                || self
+                    .darkbloom
+                    .telemetry
+                    .models
+                    .iter()
+                    .any(|m| m.eligible && m.network);
             let err = match st {
                 None => Some("Connect to local Darkbloom before enabling Autopilot."),
-                Some(s) if st_pair(s).is_some() => {
-                    Some("Autopilot paused while cluster mode active.")
+                Some(s) if !st_run(s) => {
+                    Some("Connect to local Darkbloom before enabling Autopilot.")
                 }
                 Some(s) if !jb(obj(s, "daemon"), "linked") => {
                     Some("Link a Darkbloom account before enabling Autopilot.")
                 }
-                Some(_) if elig == 0 => Some("No models fit the current Idle RAM cap."),
+                Some(_) if !any_fit => Some("No models fit the current Idle RAM cap."),
                 _ => None,
             };
             if let Some(e) = err {
@@ -2059,7 +2192,7 @@ impl WorkWorkbenchView {
             self.live_darkbloom_lease_state()
         };
         let busy = self.darkbloom.probe.busy;
-        let chk = norm && busy && lease.kind == LeaseKind::Unavailable(true);
+        let chk = norm && busy && lease.kind == LeaseKind::Unavailable(0);
         let (lbl, tone) = pick(
             chk,
             ("Checking local service…", T::InfoBlue),
@@ -2076,7 +2209,7 @@ impl WorkWorkbenchView {
             3 => self.render_hardware_tab(s, tel, &lease, cx),
             _ => self.render_serve_tab(s, tel, &lease, net_ok, cx),
         };
-        let rb = db_b(C::Refresh(0, busy), s.locked || busy, cx);
+        let rb = db_b(C::Refresh(0, busy), s.locked || busy || !norm, cx);
         let hdr_r = row_wrap()
             .child(status_pill(lbl, tone, cx))
             .child(rb)
@@ -2137,8 +2270,15 @@ impl WorkWorkbenchView {
             row_sub("Serving Mode", m_sub, m_btns, cx),
             self.db_bool(DbBool::Handoff, s.locked, cx),
         ];
-        if let Some((h, d)) = &self.darkbloom.last_control_note {
-            ctrl.push(kv_sub(h.clone(), d.clone(), "Last action", cx));
+        if self.break_ui_mode == BreakUiMode::Normal
+            && let Some((ok, h, d)) = &self.darkbloom.last_control_note
+        {
+            ctrl.push(kv_sub(
+                h.clone(),
+                d.clone(),
+                pick(*ok, "Last action", "Error"),
+                cx,
+            ));
         }
         let d_sum = match st {
             Some(v) if st_run(v) => {
@@ -2166,10 +2306,40 @@ impl WorkWorkbenchView {
             LeaseKind::Unavailable(_) => "Offline",
             LeaseKind::Stale => "Stale",
         };
+        let (ap_sub, ap_val) = match st.filter(|v| st_run(v)) {
+            Some(v) => {
+                let d = obj(v, "daemon");
+                let am: Vec<String> = arr(d, "activeModels")
+                    .iter()
+                    .filter_map(|m| vs(m, &["displayName", "id"]))
+                    .collect();
+                let ms = pick(am.is_empty(), "No active model".into(), am.join(", "));
+                let (asub, aval) = if let Some(pair) = st_pair(v) {
+                    (format!("Cluster ({pair})"), "Cluster")
+                } else {
+                    let ap = obj(d, "autopilot");
+                    if jb(ap, "enabled") {
+                        let p = jb(ap, "paused");
+                        let n = st_strs(ap, "selected").len();
+                        let pn = st_strs(ap, "pinned").len();
+                        (
+                            format!("{n} in pool · {pn} pinned"),
+                            pick(p, "Paused", "Autopilot"),
+                        )
+                    } else {
+                        ("Manual selection".into(), "Off")
+                    }
+                };
+                (format!("{} · {asub}", end_truncate(&ms, 44)), aval)
+            }
+            None => ("Unavailable while daemon is offline.".into(), "Offline"),
+        };
+        let cap_gb = self.darkbloom.max_ram_cap_gb();
+        let shown_i = cfg.idle_max_ram_gb.min(cap_gb);
         let cap = pick(
             cfg.idle_max_ram_gb == 0,
-            format!("Auto ({} GB max)", self.darkbloom.max_ram_cap_gb()),
-            format!("{} GB idle cap", cfg.idle_max_ram_gb),
+            format!("Auto ({cap_gb} GB max)"),
+            format!("{shown_i} GB idle cap"),
         );
         let sc = pick(cfg.schedule_enabled, "On", "Off");
         let hw_s = format!("{cap} · Unload: {} · Schedule: {sc}", cfg.unload_label());
@@ -2189,6 +2359,7 @@ impl WorkWorkbenchView {
                 cx,
             ),
             kv_sub("Darkbloom Service", d_sum, mv, cx),
+            kv_sub("Active Model & Autopilot", ap_sub, ap_val, cx),
             row_sub(
                 "Hardware Limits & Schedule",
                 hw_s,
@@ -2197,28 +2368,111 @@ impl WorkWorkbenchView {
             ),
             row_sub("Quick Navigation", nav_d, nav, cx),
         ];
-        let (gt, gd) = if s.locked {
+        let busy_r =
+            s.locked || self.darkbloom.probe.busy || self.break_ui_mode != BreakUiMode::Normal;
+        let (gt_tone, gt, gd, cta): (T, String, String, Option<AnyElement>) = if s.locked {
             (
-                "Unlock Cloak to inspect Darkbloom",
+                T::SecurityOrange,
+                "Unlock Cloak to inspect Darkbloom".into(),
                 "Telemetry cleared while locked.".into(),
+                None,
             )
-        } else if let LeaseKind::Running(e) = lease.kind {
-            let fb =
-                "No deposit required. Payout balance grows automatically as verified jobs settle.";
-            let n = st
-                .and_then(|v| js(obj(v, "actionGraph"), "fundingNote"))
-                .unwrap_or_else(|| fb.into());
-            let t = pick(
-                e,
-                "Darkbloom is earning on this Mac",
-                "Darkbloom is serving locally",
-            );
-            (t, n)
         } else {
-            (lease.badge, lease.detail.clone())
+            match lease.kind {
+                LeaseKind::Stale => (
+                    T::ErrorRed,
+                    "Action guide · Re-check local Darkbloom service".into(),
+                    lease.detail.clone(),
+                    Some(db_p(C::Refresh(4, true), busy_r, cx)),
+                ),
+                LeaseKind::Paused => (
+                    T::SecurityOrange,
+                    "Paused for foreground Chat / Local AI".into(),
+                    lease.detail.clone(),
+                    Some(db_p(C::LocalModels(2), false, cx)),
+                ),
+                LeaseKind::Running(e) => {
+                    let fb = "No deposit required. Payout balance grows automatically as verified jobs settle.";
+                    let n = st
+                        .and_then(|v| js(obj(v, "actionGraph"), "fundingNote"))
+                        .unwrap_or_else(|| fb.into());
+                    let t = pick(
+                        e,
+                        "Darkbloom is earning on this Mac",
+                        "Darkbloom is serving locally",
+                    );
+                    (
+                        T::LiveGreen,
+                        t.into(),
+                        n,
+                        Some(db_p(C::Tab(4, 2), false, cx)),
+                    )
+                }
+                LeaseKind::Idle => {
+                    let ag = st.map(|v| obj(v, "actionGraph"));
+                    if let Some(b) = ag.and_then(|a| arr(a, "blockers").first()) {
+                        let code = js(b, "code").unwrap_or_default();
+                        let bt = js(b, "title").unwrap_or_else(|| "Next step".into());
+                        let bd = js(b, "detail").unwrap_or_else(|| lease.detail.clone());
+                        let act = match code.as_str() {
+                            "policy_blocked" => db_p(C::Settings(4), false, cx),
+                            "no_fitting_model" => db_p(C::Tab(4, 3), false, cx),
+                            _ => db_p(C::Tab(4, 1), false, cx),
+                        };
+                        (
+                            T::InfoBlue,
+                            format!("Next step · {}", end_truncate(&bt, 48)),
+                            bd,
+                            Some(act),
+                        )
+                    } else {
+                        (
+                            T::InfoBlue,
+                            "Darkbloom connected and ready".into(),
+                            lease.detail.clone(),
+                            Some(db_p(C::Tab(4, 1), false, cx)),
+                        )
+                    }
+                }
+                LeaseKind::Unavailable(0) => (
+                    T::InfoBlue,
+                    pick(
+                        self.darkbloom.probe.busy,
+                        "Checking local Darkbloom control service…",
+                        "Next step · Check local Darkbloom service",
+                    )
+                    .into(),
+                    lease.detail.clone(),
+                    Some(db_p(C::Refresh(4, true), busy_r, cx)),
+                ),
+                LeaseKind::Unavailable(1) => (
+                    T::SecurityOrange,
+                    "Next step · Repair ~/.darkbloom/desktop/connection.json".into(),
+                    lease.detail.clone(),
+                    Some(db_p(C::Refresh(4, false), busy_r, cx)),
+                ),
+                LeaseKind::Unavailable(k) => {
+                    let inst = k == 2;
+                    let t = pick(
+                        inst,
+                        "Next step · Start local Darkbloom control service",
+                        "Next step · Install verified Darkbloom runtime",
+                    );
+                    let d = if !net_ok && !inst {
+                        "Install Apple-signed Darkbloom (SLDQ2GJ6TL) or enable Cloud allowed in Settings.".into()
+                    } else {
+                        lease.detail.clone()
+                    };
+                    (
+                        T::Neutral,
+                        t.into(),
+                        d,
+                        Some(db_p(C::Refresh(4, false), busy_r, cx)),
+                    )
+                }
+            }
         };
-        let gt_tone = pick(s.locked, T::SecurityOrange, lease.tone);
-        let guide = act_banner("darkbloom-action-guide", gt_tone, gt, gd, None, cx);
+        let guide = act_banner("darkbloom-action-guide", gt_tone, gt, gd, cta, cx);
         let run = st.is_some_and(st_run);
         col()
             .child(guide)
@@ -2282,7 +2536,25 @@ impl WorkWorkbenchView {
             ("DRAM Bandwidth", bv, ms),
             ("CPU & ANE", cv, format!("{} cores · {ane}", loads.len())),
         ];
-        let sub = format!("Thermal: {th} · RAM: {pr} · Read-only Apple Silicon counters");
+        let mut sp = Vec::new();
+        if let Some(md) = js(topo, "model") {
+            sp.push(end_truncate(&md, 24));
+        }
+        if let Some(c) = ju(obj(topo, "gpu"), "cores").filter(|c| *c > 0) {
+            sp.push(format!("{c}-core GPU"));
+        }
+        if let Some(g) = jf(obj(topo, "memory"), "totalGb").filter(|g| *g > 0.0) {
+            sp.push(format!("{g:.0} GB unified"));
+        }
+        if let Some(b) = jf(obj(topo, "memory"), "peakBandwidthGbps").filter(|b| *b > 0.0) {
+            sp.push(format!("{b:.0} GB/s peak"));
+        }
+        let pfx = pick(
+            sp.is_empty(),
+            String::new(),
+            format!("{} · ", sp.join(" · ")),
+        );
+        let sub = format!("{pfx}Thermal: {th} · RAM: {pr} · Read-only Apple Silicon counters");
         col()
             .id("darkbloom-hw-strip")
             .child(section_sub(chip, sub, cx))
@@ -2290,19 +2562,23 @@ impl WorkWorkbenchView {
     }
 
     fn render_setup(&self, s: &AppSession, lease: &DarkbloomLease, cx: &mut Cx) -> Div {
+        let norm = self.break_ui_mode == BreakUiMode::Normal;
         let chk = db_p(
             C::Refresh(1, false),
-            s.locked || self.darkbloom.probe.busy,
+            s.locked || self.darkbloom.probe.busy || !norm,
             cx,
         );
         let docs = db_b(C::Docs(false), !links_ok(s), cx);
         let cli = "Launch Darkbloom.app or run `darkbloom desktop ensure` (Team SLDQ2GJ6TL).";
-        let r0 = kv_sub(
-            "Local Runtime Status",
-            lease.detail.clone(),
-            lease.badge,
-            cx,
-        );
+        let sb = match lease.kind {
+            LeaseKind::Stale => "Stale / Disconnected",
+            LeaseKind::Unavailable(0) if self.darkbloom.probe.busy => "Checking…",
+            LeaseKind::Unavailable(0) => "Not checked yet",
+            LeaseKind::Unavailable(1) => "Connection rejected",
+            LeaseKind::Unavailable(2) => "Not connected",
+            _ => "Not installed",
+        };
+        let r0 = kv_sub("Local Runtime Status", lease.detail.clone(), sb, cx);
         let r1 = row_sub(
             "Signed Runtime & Check",
             cli,
@@ -2378,11 +2654,12 @@ impl WorkWorkbenchView {
             return row_sub(t, sub, row_wrap().child(b0).child(b1).child(b2), cx);
         }
         let elig = ju(obj(st, "actionGraph"), "eligibleModelCount").unwrap_or(0);
-        let (sub, b) = if !net_ok {
-            (
-                "Requires Cloud allowed with Offline Session off.",
-                db_g(C::Settings(2), cx),
-            )
+        let (sub, b): (&str, AnyElement) = if !net_ok {
+            let acts = row_wrap()
+                .child(db_p(C::Ap(ApOp::Enable), true, cx))
+                .child(db_b(C::Settings(2), s.locked, cx))
+                .into_any_element();
+            ("Requires Cloud allowed with Offline Session off.", acts)
         } else if !jb(d, "linked") {
             (
                 "Link a free Darkbloom account first.",
@@ -2431,10 +2708,20 @@ impl WorkWorkbenchView {
             .child(strip)
             .child(quiet_value(note, cx));
         let ap_r = self.render_autopilot_row(s, st, net_ok, cx);
+        let note_el = self
+            .darkbloom
+            .last_control_note
+            .as_ref()
+            .filter(|_| self.break_ui_mode == BreakUiMode::Normal);
         let out = col()
             .child(sec(4, [ap_r], cx))
-            .when_some(self.darkbloom.last_control_note.as_ref(), |c, (h, d)| {
-                c.child(banner(T::InfoBlue, h.clone(), d.clone(), cx))
+            .when_some(note_el, |c, (ok, h, d)| {
+                c.child(banner(
+                    pick(*ok, T::InfoBlue, T::ErrorRed),
+                    h.clone(),
+                    d.clone(),
+                    cx,
+                ))
             })
             .child(bar);
         if !st.is_some_and(st_run) {
@@ -2487,11 +2774,21 @@ impl WorkWorkbenchView {
                 })
         });
         if flt.is_empty() {
-            let msg = match self.darkbloom.model_filter {
-                2 => "No Darkbloom models downloaded yet.",
-                1 => "No network models reported by daemon.",
-                _ => "No model fits current Idle RAM cap.",
-            };
+            let cat_err = st.and_then(|v| {
+                arr(obj(v, "actionGraph"), "blockers")
+                    .iter()
+                    .find(|b| js(b, "code").as_deref() == Some("catalog_unavailable"))
+                    .and_then(|b| js(b, "detail"))
+                    .map(|d| format!("Model catalog unavailable: {}", redact_diagnostic_text(&d)))
+            });
+            let msg = cat_err.unwrap_or_else(|| {
+                match self.darkbloom.model_filter {
+                    2 => "No Darkbloom models downloaded yet.",
+                    1 => "No network models reported by daemon.",
+                    _ => "No model fits current Idle RAM cap.",
+                }
+                .into()
+            });
             let b = db_g(C::Tab(3, 3), cx);
             return out
                 .child(card1(
@@ -2506,10 +2803,8 @@ impl WorkWorkbenchView {
         let ap_on = st.is_some_and(|v| {
             jb(obj(obj(v, "daemon"), "autopilot"), "enabled") && st_pair(v).is_none()
         });
-        let (busy, dis) = (
-            self.darkbloom.control.busy,
-            s.locked || self.darkbloom.control.busy,
-        );
+        let dis = s.locked || self.darkbloom.control.busy;
+        let val_id = self.darkbloom.active_validate_id.as_deref();
         let mut rows: Vec<AnyElement> = flt
             .iter()
             .take(24)
@@ -2524,7 +2819,8 @@ impl WorkWorkbenchView {
                     acts = acts.child(status_pill("Serving", T::LiveGreen, cx));
                 } else {
                     if m.downloaded {
-                        acts = acts.child(db_b(C::Validate(ix, m.id.clone(), busy), dis, cx));
+                        let v_busy = self.darkbloom.control.busy && val_id == Some(m.id.as_str());
+                        acts = acts.child(db_b(C::Validate(ix, m.id.clone(), v_busy), dis, cx));
                     } else {
                         let txt = if !m.eligible {
                             "Too large"
@@ -2579,7 +2875,11 @@ impl WorkWorkbenchView {
                 "Activity Unavailable (Offline)",
                 "Connect local Darkbloom to inspect earnings.",
             );
-            let b = db_b(C::Refresh(2, false), self.darkbloom.probe.busy, cx);
+            let b = db_b(
+                C::Refresh(2, false),
+                self.darkbloom.probe.busy || self.break_ui_mode != BreakUiMode::Normal,
+                cx,
+            );
             return col()
                 .child(card1("darkbloom-activity-offline", t, d, b, cx))
                 .into_any_element();
@@ -2734,7 +3034,7 @@ impl WorkWorkbenchView {
                 let nm = end_truncate(&js(m, "name").unwrap_or_else(|| "Unnamed Mac".into()), 40);
                 (nm, format!("{chip} · {mn} · {st}"), val)
             });
-            let ft = format!("My Darkbloom Fleet ({})", mach.len().min(24));
+            let ft = format!("My Darkbloom Fleet ({})", mach.len());
             out = out.child(section_kv("darkbloom-fleet-rows", ft, None, fleet, cx));
         }
         if let Some(hist) = earn.get("requestHistory").filter(|h| h.is_object()) {
@@ -2784,6 +3084,13 @@ impl WorkWorkbenchView {
                 ));
             }
             out = out.child(grouped_rows("darkbloom-req-history", rows, cx));
+        } else {
+            let r = [(
+                "Recent Local Requests",
+                "Local request history was not returned by Darkbloom.",
+                "Unavailable",
+            )];
+            out = out.child(kv_group("darkbloom-req-unavailable", r, cx));
         }
         out
     }
@@ -2875,7 +3182,7 @@ impl WorkWorkbenchView {
             };
             let b = db_b(
                 C::Refresh(3, false),
-                s.locked || self.darkbloom.probe.busy,
+                s.locked || self.darkbloom.probe.busy || self.break_ui_mode != BreakUiMode::Normal,
                 cx,
             );
             let t = "Apple Silicon Telemetry Unavailable";
@@ -2993,11 +3300,12 @@ impl WorkWorkbenchView {
             s.locked,
             self.darkbloom.max_ram_cap_gb(),
         );
-        let eff_i = pick(cfg.idle_max_ram_gb == 0, cap, cfg.idle_max_ram_gb.min(cap));
+        let shown_i = cfg.idle_max_ram_gb.min(cap);
+        let eff_i = pick(cfg.idle_max_ram_gb == 0, cap, shown_i);
         let i_lbl = pick(
             cfg.idle_max_ram_gb == 0,
             format!("Auto ({cap} GB)"),
-            format!("{} / {cap} GB", cfg.idle_max_ram_gb),
+            format!("{shown_i} / {cap} GB"),
         );
         let act = st.and_then(|v| jf(obj(obj(v, "daemon"), "memory"), "activeGb"));
         let act_r = act.map_or("0.0 GB".into(), |a| format!("{a:.1} GB"));
@@ -3005,7 +3313,8 @@ impl WorkWorkbenchView {
         if cfg.schedule_enabled {
             let days = row_wrap().children(DAYS.iter().map(|&id| {
                 let on = cfg.schedule_days.iter().any(|d| d == id);
-                db_s(C::Day(id), on, lk, cx)
+                let last = on && cfg.schedule_days.len() <= 1;
+                db_s(C::Day(id), on, lk || last, cx)
             }));
             let (sh, eh) = (cfg.schedule_start_hour, cfg.schedule_end_hour);
             let ws = format!(
@@ -3043,7 +3352,7 @@ impl WorkWorkbenchView {
         }
         sr.push(self.db_bool(DbBool::AutoUpdate, lk, cx));
         sr.push(self.db_bool(DbBool::Preload, lk, cx));
-        let ic = self.db_ram(false, 4, (cfg.idle_max_ram_gb, cap, lk), i_lbl, cx);
+        let ic = self.db_ram(false, 4, (shown_i, cap, lk), i_lbl, cx);
         let co = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
         let io = &[(2, "2m"), (5, "5m"), (10, "10m"), (15, "15m"), (30, "30m")];
         let id_sub = format!("Active: {act_r} · {} · Local Chat wins.", lease.badge);
@@ -3076,8 +3385,9 @@ impl WorkWorkbenchView {
             self.db_bool(DbBool::InUse, lk, cx),
         ];
         if cfg.in_use_serve {
-            let ul = format!("{} / {eff_i} GB", cfg.in_use_max_ram_gb);
-            let uc = self.db_ram(true, 2, (cfg.in_use_max_ram_gb, eff_i, lk), ul, cx);
+            let shown_u = cfg.in_use_max_ram_gb.min(eff_i);
+            let ul = format!("{shown_u} / {eff_i} GB");
+            let uc = self.db_ram(true, 2, (shown_u, eff_i, lk), ul, cx);
             let d = format!("Clamped to {eff_i} GB idle cap.");
             qr.push(row_sub("In-Use Max RAM Cap", d, uc, cx));
         }

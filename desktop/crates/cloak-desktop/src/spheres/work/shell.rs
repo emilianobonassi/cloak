@@ -3,6 +3,7 @@
 //! stays above the fold, Action-Graph readiness strip, inline live search/filter, native
 //! `v_virtual_list` (ZERO pagination footers), and `ApprovalBindingV3` proposal drawer.
 
+use super::darkbloom::is_apple_silicon_host;
 use super::pick;
 use super::schema::{
     ActionBlocker, BlockerSeverity, ReadinessActionKind, WORK_TAB_SPECS, WorkCategory, WorkItemRow,
@@ -33,9 +34,10 @@ impl Render for WorkWorkbenchView {
         let spec = self.active_tab.spec();
         let blockers = self.active_blockers(&sess);
         let filtered = self.filtered_rows();
+        let shown = filtered.len();
         let total = self.total_tab_row_count();
-        let honesty =
-            platform_honesty_notice(self.active_tab, self.service.platform_capabilities());
+        let caps = self.service.platform_capabilities();
+        let honesty = platform_honesty_notice(self.active_tab, caps);
         let show_bui = cfg!(any(debug_assertions, feature = "fixture-pilot"));
         let vp = window.viewport_size();
         let (compact, short) = (vp.width < px(960.), vp.height < px(700.));
@@ -50,10 +52,14 @@ impl Render for WorkWorkbenchView {
                 | WorkTabId::Imd
                 | WorkTabId::Malibu
         );
-        let busy = self.refresh_busy
-            || (self.active_tab == WorkTabId::Darkbloom && self.darkbloom.probe.busy);
+        let is_db = self.active_tab == WorkTabId::Darkbloom;
+        let busy = self.refresh_busy || (is_db && self.darkbloom.probe.busy);
+        let db_dis = is_db
+            && (sess.locked
+                || !is_apple_silicon_host(caps)
+                || self.break_ui_mode != BreakUiMode::Normal);
         let dis = busy
-            || (self.active_tab == WorkTabId::Darkbloom && sess.locked)
+            || db_dis
             || (spec.requires_private_cloud_online
                 && !is_local_refresh
                 && !self.is_network_allowed(&sess));
@@ -123,7 +129,7 @@ impl Render for WorkWorkbenchView {
             .when_some(self.status_notice.clone(), |el, m| {
                 el.child(notice_banner(NoticeTone::InfoBlue, m, None, cx))
             })
-            .child(self.render_filter_bar(self.filtered_rows().len(), total, compact, &sess, cx))
+            .child(self.render_filter_bar(shown, total, compact, &sess, cx))
             .child(body)
             .child(quiet_value(foot, cx));
 

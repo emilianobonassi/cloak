@@ -1311,8 +1311,9 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn on_session_changed(&mut self, s: &AppSession, cx: &mut Cx) {
-        if self.sync_session_posture(s) {
-            self.maybe_auto_refresh_darkbloom(s, cx);
+        let changed = self.sync_session_posture(s);
+        self.maybe_auto_refresh_darkbloom(s, cx);
+        if changed {
             cx.notify();
         }
     }
@@ -1336,7 +1337,13 @@ impl WorkWorkbenchView {
             return;
         }
         self.invalidate_in_flight();
+        self.darkbloom.clear_pending_confirmations();
         self.break_ui_mode = mode;
+        if mode == BreakUiMode::Normal
+            && let Some(dir) = self.data_dir()
+        {
+            self.darkbloom.settings = DarkbloomUiSettings::load_readonly(&dir);
+        }
         for &tab in WorkTabId::ALL {
             let rows = if mode == BreakUiMode::Normal {
                 self.live_rows_for_tab(tab)
