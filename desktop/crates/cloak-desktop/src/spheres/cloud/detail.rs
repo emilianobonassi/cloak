@@ -11,14 +11,25 @@ use super::schema::{
     plaintext_access_label, tor_support_label, verification_status_label,
 };
 use super::state::{
-    CloudPostureStamp, CloudSphereGlobal, CloudUiState, OpenGradientTab, OrbioModeTab, StampedNote,
+    CloudPostureStamp, CloudSphereGlobal, CloudUiState, OpenGradientTab, OrbioModeTab,
+    ProviderHealthReport, ProviderVaultSnapshot, StampedNote, VeniceLiveRateRow,
+    VeniceLiveSnapshot, discover_live_tor_proxy_in, mask_secret_hint,
 };
 use crate::workspace::WorkspaceWindow;
+use cloak_core::credentials::EncryptedCredentialStore;
+use cloak_core::diagnostics::redact_diagnostic_text;
+use cloak_core::orbio::service::OrbioService;
+use cloak_core::orbio::{
+    ORBIO_API_V1_BASE, ORBIO_ISSUER, ORBIO_MAC_REDIRECT_URI, OrbioConnectionState,
+};
 use cloak_core::pearl::{PearlResidency, StorePromptsPosture, validate_custom_base_url};
 use cloak_core::provider_registry::{
     EvaluatedPrivacyTaxonomy, PaymentVisibility, ProviderAuthType, ProviderDefinition,
 };
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::storage::{SecretStore, reject_symlink_path};
+use cloak_core::vault::WalletKind;
+use cloak_core::{TorSocksResolver, build_strict_loopback_client};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_group, action_row, banner, btn, btn_pair,
     check_row, choice_btn, choice_strip, col, empty_group, end_truncate, format_thousands,
@@ -34,6 +45,822 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MAX_CLOUD_HTTP_BYTES: usize = 2 * 1024 * 1024;
+const OPENROUTER_CALLBACK_URL: &str = "cloak://oauth/openrouter/callback";
+
+macro_rules! read_http_body_bounded {
+    ($resp:expr, $limit:expr) => {{
+        let mut _buf = Vec::new();
+        let mut _err: Option<String> = None;
+        if $resp.content_length().is_some_and(|n| n > ($limit as u64)) {
+            _err = Some("Upstream response exceeded 2 MiB safety limit.".to_owned());
+        } else {
+            loop {
+                match $resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if _buf.len().saturating_add(chunk.len()) > $limit {
+                            _err =
+                                Some("Upstream response exceeded 2 MiB safety limit.".to_owned());
+                            break;
+                        }
+                        _buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        _err = Some(redact_diagnostic_text(&e.to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+        match _err {
+            Some(msg) => Err(msg),
+            None => Ok(_buf),
+        }
+    }};
+}
+
+fn provider_vault_route_id(key: CloudProviderKey, ui: &CloudUiState) -> &'static str {
+    match key {
+        CloudProviderKey::Orbio => "orbio_gateway",
+        CloudProviderKey::OpenGradient => key.active_route_id(ui.orbio_mode, ui.og_mode),
+        _ => key.id(),
+    }
+}
+
+fn provider_wallet_kind(key: CloudProviderKey) -> Option<WalletKind> {
+    match key {
+        CloudProviderKey::Venice => Some(WalletKind::Venice),
+        CloudProviderKey::Surplus => Some(WalletKind::Surplus),
+        CloudProviderKey::Boundless => Some(WalletKind::Tempo),
+        CloudProviderKey::OpenGradient => Some(WalletKind::OpenGradient),
+        _ => None,
+    }
+}
+
+fn provider_accepts_api_key(key: CloudProviderKey, def_opt: Option<&ProviderDefinition>) -> bool {
+    if key == CloudProviderKey::Orbio {
+        return true;
+    }
+    def_opt.is_some_and(|d| {
+        matches!(
+            d.auth_type,
+            ProviderAuthType::BearerApiKey | ProviderAuthType::KeyOrWallet
+        )
+    })
+}
+
+/// Strictly side-effect-free inspection of `<data_dir>/credentials.enc` and Orbio OAuth status.
+/// Never creates files, mutates records, or exposes raw API keys or private keys.
+pub(super) fn inspect_credentials_vault_readonly(
+    data_dir: &Path,
+    profile: SecurityProfile,
+) -> ProviderVaultSnapshot {
+    let mut snap = ProviderVaultSnapshot {
+        loaded: true,
+        configured_keys: BTreeMap::new(),
+        wallet_addresses: BTreeMap::new(),
+        backing_label: SecretStore::new(data_dir).backing().label().to_owned(),
+        orbio_oauth_state: None,
+        orbio_balance_label: None,
+        vault_error: None,
+    };
+
+    let cred_path = data_dir.join("credentials.enc");
+    match std::fs::symlink_metadata(&cred_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            snap.vault_error = Some(
+                "credentials.enc is a symlink or non-regular file; vault read refused.".into(),
+            );
+        }
+        Ok(_) => match EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir)) {
+            Ok(store) => {
+                snap.backing_label = store.secret_backing_status().label;
+                for pid in store.configured_provider_ids() {
+                    if let Some(raw) = store.provider_api_key(&pid) {
+                        snap.configured_keys.insert(pid, mask_secret_hint(raw));
+                    }
+                }
+                for wallet in store.list_wallets() {
+                    snap.wallet_addresses
+                        .entry(wallet.kind.title().to_owned())
+                        .or_insert(wallet.address);
+                }
+            }
+            Err(err) => {
+                snap.vault_error = Some(redact_diagnostic_text(&err.to_string()));
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            snap.vault_error = Some(redact_diagnostic_text(&e.to_string()));
+        }
+    }
+
+    let orbio_path = data_dir.join("orbio-oauth.sealed");
+    if let Ok(meta) = std::fs::symlink_metadata(&orbio_path)
+        && meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+    {
+        let status = OrbioService::shared(data_dir.to_path_buf())
+            .oauth()
+            .status(profile);
+        snap.orbio_oauth_state = Some(
+            match status.state {
+                OrbioConnectionState::Disconnected => "Disconnected",
+                OrbioConnectionState::Connected => "Connected (rotating OAuth PKCE)",
+                OrbioConnectionState::SuspendedByProfile => "Suspended by Security Profile",
+                OrbioConnectionState::RefreshUncertain => "Refresh uncertain — reconnect",
+                OrbioConnectionState::Revoked => "Revoked — reconnect",
+            }
+            .to_owned(),
+        );
+        if let Some(info) = status.key_info
+            && let Some(bal) = info.balance_usd.filter(|b| b.is_finite() && *b >= 0.0)
+        {
+            snap.orbio_balance_label = Some(format!("${bal:.2} Orbio credit"));
+        }
+    }
+    snap
+}
+
+fn save_provider_api_key_in(
+    data_dir: &Path,
+    route_id: &str,
+    raw_key: String,
+) -> Result<String, String> {
+    let trimmed = raw_key.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a non-empty API key before saving.".into());
+    }
+    let cred_path = data_dir.join("credentials.enc");
+    reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    store
+        .set_provider_api_key(route_id, Some(trimmed.to_owned()))
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    Ok(mask_secret_hint(trimmed))
+}
+
+fn clear_provider_api_key_in(data_dir: &Path, route_id: &str) -> Result<(), String> {
+    let cred_path = data_dir.join("credentials.enc");
+    match std::fs::symlink_metadata(&cred_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(redact_diagnostic_text(&e.to_string())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err("Refusing to mutate non-regular credentials.enc path.".into());
+        }
+        Ok(_) => {}
+    }
+    let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    store
+        .set_provider_api_key(route_id, None)
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))
+}
+
+fn load_provider_key_readonly(data_dir: &Path, route_id: &str) -> Result<Option<String>, String> {
+    let cred_path = data_dir.join("credentials.enc");
+    match std::fs::symlink_metadata(&cred_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(redact_diagnostic_text(&e.to_string())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err("credentials.enc is a symlink or non-regular file.".into());
+        }
+        Ok(_) => {}
+    }
+    let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+    Ok(store.provider_api_key(route_id).map(str::to_owned))
+}
+
+fn extract_http_error_summary(status: u16, body: &[u8]) -> String {
+    let parsed_msg = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+        v.pointer("/error/message")
+            .or_else(|| v.get("message"))
+            .or_else(|| v.get("detail"))
+            .or_else(|| v.get("error"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    });
+    let detail = parsed_msg
+        .map(|m| redact_diagnostic_text(&m))
+        .unwrap_or_else(|| match status {
+            401 => "Unauthorized — API key or OAuth session was rejected.".into(),
+            402 => "Insufficient account credits (HTTP 402).".into(),
+            403 => "Forbidden by provider policy or key scope.".into(),
+            404 => "Health/balance endpoint returned HTTP 404.".into(),
+            429 => "Rate limited by upstream provider.".into(),
+            _ => format!("Upstream returned HTTP {status}."),
+        });
+    format!("HTTP {status}: {}", end_truncate(&detail, 140))
+}
+
+fn parse_venice_rate_limits(json: &Value, stamp: CloudPostureStamp) -> VeniceLiveSnapshot {
+    let fmt_bal = |v: Option<&Value>, suffix: &str| -> Option<String> {
+        let f = v
+            .and_then(|x| {
+                x.as_f64()
+                    .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+            })
+            .filter(|n| n.is_finite() && *n >= 0.0)?;
+        if suffix == "$" {
+            Some(format!("${f:.2}"))
+        } else {
+            Some(format!("{f:.2} {suffix}"))
+        }
+    };
+    let diem = fmt_bal(json.pointer("/data/balances/DIEM"), "DIEM")
+        .or_else(|| fmt_bal(json.pointer("/balances/DIEM"), "DIEM"));
+    let usd = fmt_bal(json.pointer("/data/balances/USD"), "$")
+        .or_else(|| fmt_bal(json.pointer("/balances/USD"), "$"));
+    let mut rates = Vec::new();
+    let list = json
+        .pointer("/data/rateLimits")
+        .or_else(|| json.get("rateLimits"))
+        .and_then(Value::as_array);
+    if let Some(arr) = list {
+        for entry in arr.iter().take(32) {
+            let Some(model_id) = entry
+                .get("apiModelId")
+                .or_else(|| entry.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let tier = entry
+                .get("tier")
+                .and_then(Value::as_str)
+                .unwrap_or("Private ZDR")
+                .to_owned();
+            let mut rpm = None;
+            let mut tpm = None;
+            if let Some(limits) = entry.get("rateLimits").and_then(Value::as_array) {
+                for lim in limits {
+                    let kind = lim.get("type").and_then(Value::as_str).unwrap_or("");
+                    let amount = lim.get("amount").and_then(Value::as_u64);
+                    if kind.eq_ignore_ascii_case("RPM") {
+                        rpm = amount;
+                    } else if kind.eq_ignore_ascii_case("TPM") {
+                        tpm = amount;
+                    }
+                }
+            }
+            rates.push(VeniceLiveRateRow {
+                model_id: model_id.to_owned(),
+                tier,
+                rpm,
+                tpm,
+            });
+        }
+    }
+    VeniceLiveSnapshot {
+        diem_balance: diem,
+        usd_balance: usd,
+        rates,
+        stamp,
+    }
+}
+
+fn parse_openrouter_key_summary(json: &Value) -> (String, Option<String>) {
+    let data = json.get("data").unwrap_or(json);
+    let label = data
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_diagnostic_text);
+    let num = |k: &str| {
+        data.get(k)
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+            })
+            .filter(|f| f.is_finite() && *f >= 0.0)
+    };
+    let mut parts = Vec::new();
+    if let Some(rem) = num("limit_remaining") {
+        parts.push(format!("Remaining ${rem:.2}"));
+    }
+    if let Some(usage) = num("usage") {
+        parts.push(format!("Used ${usage:.2}"));
+    }
+    if let Some(limit) = num("limit") {
+        parts.push(format!("Limit ${limit:.2}"));
+    }
+    if data.get("is_free_tier").and_then(Value::as_bool) == Some(true) {
+        parts.push("Free tier".into());
+    }
+    let summary = match label {
+        Some(lbl) => format!("OpenRouter key '{lbl}' verified"),
+        None => "OpenRouter API key verified".into(),
+    };
+    let detail = (!parts.is_empty()).then(|| parts.join(" · "));
+    (summary, detail)
+}
+
+fn extract_https_host(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.split(':').next()?.trim();
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+fn count_models_in_json(body: &[u8]) -> Option<usize> {
+    let val: Value = serde_json::from_slice(body).ok()?;
+    val.get("data")
+        .and_then(Value::as_array)
+        .or_else(|| val.get("models").and_then(Value::as_array))
+        .or_else(|| val.as_array())
+        .map(Vec::len)
+}
+
+struct ProviderProbeContext {
+    key: CloudProviderKey,
+    route_id: &'static str,
+    base_url: String,
+    data_dir: PathBuf,
+    stamp: CloudPostureStamp,
+    via_tor: bool,
+    tor_proxy: Option<String>,
+    chutes_e2ee_enabled: bool,
+    blackthorn_port: u16,
+}
+
+struct ProviderProbeOutcome {
+    report: ProviderHealthReport,
+    venice_live: Option<VeniceLiveSnapshot>,
+    near_verified: bool,
+    pearl_verified_host: Option<String>,
+    blackthorn_verified: bool,
+    refresh_vault: bool,
+}
+
+async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeOutcome {
+    let fail = |summary: String, detail: Option<String>| ProviderProbeOutcome {
+        report: ProviderHealthReport {
+            ok: false,
+            summary,
+            detail,
+            stamp: ctx.stamp,
+        },
+        venice_live: None,
+        near_verified: false,
+        pearl_verified_host: None,
+        blackthorn_verified: false,
+        refresh_vault: false,
+    };
+
+    if ctx.stamp.offline || ctx.stamp.effective_profile == SecurityProfile::LocalOnly {
+        return fail(
+            "Blocked by Local only / Offline Session".into(),
+            Some("Zero network requests were sent.".into()),
+        );
+    }
+    if ctx.stamp.effective_profile == SecurityProfile::AnonCloud
+        && ctx.key != CloudProviderKey::Zkapi
+    {
+        return fail(
+            "Blocked under Anonymous cloud".into(),
+            Some("Only Anon Inference (zkAPI over Tor) is allowed in Anonymous cloud.".into()),
+        );
+    }
+    if ctx.key == CloudProviderKey::Chutes && ctx.chutes_e2ee_enabled {
+        return fail(
+            "Chutes ML-KEM-768 E2EE is not active yet".into(),
+            Some("Stopped cleanly instead of downgrading to standard HTTPS.".into()),
+        );
+    }
+
+    if ctx.key == CloudProviderKey::Antseed {
+        let client = match build_strict_loopback_client(
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(6),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                return fail(
+                    "Loopback client unavailable".into(),
+                    Some(redact_diagnostic_text(&e.to_string())),
+                );
+            }
+        };
+        let url = format!("{}/models", ctx.base_url.trim_end_matches('/'));
+        return match client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(mut resp) => {
+                let code = resp.status().as_u16();
+                match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
+                    Ok(bytes) if (200..300).contains(&code) => {
+                        let count = count_models_in_json(&bytes);
+                        let summary = match count {
+                            Some(n) => format!("Antseed loopback proxy reachable ({n} models)"),
+                            None => "Antseed loopback proxy reachable (HTTP 200)".into(),
+                        };
+                        ProviderProbeOutcome {
+                            report: ProviderHealthReport {
+                                ok: true,
+                                summary,
+                                detail: Some(url),
+                                stamp: ctx.stamp,
+                            },
+                            venice_live: None,
+                            near_verified: false,
+                            pearl_verified_host: None,
+                            blackthorn_verified: false,
+                            refresh_vault: false,
+                        }
+                    }
+                    Ok(bytes) => fail(extract_http_error_summary(code, &bytes), Some(url)),
+                    Err(e) => fail(format!("Antseed read error: {e}"), Some(url)),
+                }
+            }
+            Err(e) => fail(
+                "Antseed loopback proxy unreachable".into(),
+                Some(redact_diagnostic_text(&e.to_string())),
+            ),
+        };
+    }
+
+    if ctx.key == CloudProviderKey::Blackthorn {
+        let digest = compute_blackthorn_policy_sha256(BLACKTHORN_LIVE_POLICY.as_bytes());
+        if digest != BLACKTHORN_EXPECTED_POLICY_SHA256 {
+            return fail(
+                "Blackthorn policy SHA-256 mismatch".into(),
+                Some(format!("Computed {digest} != pinned expected digest.")),
+            );
+        }
+        if ctx.via_tor && ctx.tor_proxy.is_none() {
+            return fail(
+                "Tor required for Blackthorn control plane, but Tor is stopped".into(),
+                Some("Clearnet fallback blocked.".into()),
+            );
+        }
+        let client = match build_strict_loopback_client(
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(6),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                return fail(
+                    "Loopback client unavailable".into(),
+                    Some(redact_diagnostic_text(&e.to_string())),
+                );
+            }
+        };
+        let url = format!("http://127.0.0.1:{}/v1/models", ctx.blackthorn_port);
+        return match client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(mut resp) => {
+                let code = resp.status().as_u16();
+                match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
+                    Ok(bytes) if (200..300).contains(&code) => {
+                        let count = count_models_in_json(&bytes).unwrap_or(0);
+                        ProviderProbeOutcome {
+                            report: ProviderHealthReport {
+                                ok: true,
+                                summary: format!(
+                                    "Blackthorn policy SHA-256 matched & bridge live ({count} models)"
+                                ),
+                                detail: Some(format!(
+                                    "Loopback 127.0.0.1:{} · Rekor #4,123,639,605",
+                                    ctx.blackthorn_port
+                                )),
+                                stamp: ctx.stamp,
+                            },
+                            venice_live: None,
+                            near_verified: false,
+                            pearl_verified_host: None,
+                            blackthorn_verified: true,
+                            refresh_vault: false,
+                        }
+                    }
+                    Ok(bytes) => fail(
+                        format!(
+                            "Policy SHA-256 matched, but loopback bridge returned {}",
+                            extract_http_error_summary(code, &bytes)
+                        ),
+                        Some(url),
+                    ),
+                    Err(e) => fail(format!("Blackthorn bridge read error: {e}"), Some(url)),
+                }
+            }
+            Err(e) => fail(
+                "Policy SHA-256 matched, but Blackthorn loopback bridge is not running".into(),
+                Some(format!("{url}: {}", redact_diagnostic_text(&e.to_string()))),
+            ),
+        };
+    }
+
+    if ctx.via_tor && ctx.tor_proxy.is_none() {
+        return fail(
+            "Tor routing is required, but no live managed Tor proxy is available".into(),
+            Some("Requests stopped cleanly instead of falling back to direct HTTPS.".into()),
+        );
+    }
+
+    if ctx.key == CloudProviderKey::Orbio {
+        let svc = OrbioService::shared(ctx.data_dir.clone());
+        svc.set_tor_socks_proxy(ctx.tor_proxy.clone());
+        let st = svc.oauth().status(ctx.stamp.effective_profile);
+        if st.state == OrbioConnectionState::Connected {
+            return match svc
+                .refresh_key_info(ctx.stamp.effective_profile, ctx.via_tor)
+                .await
+            {
+                Ok(info) => {
+                    let mut parts = Vec::new();
+                    if let Some(bal) = info.balance_usd.filter(|b| b.is_finite() && *b >= 0.0) {
+                        parts.push(format!("Balance ${bal:.2}"));
+                    }
+                    if let Some(used) = info.usage_usd.filter(|u| u.is_finite() && *u >= 0.0) {
+                        parts.push(format!("Used ${used:.2}"));
+                    }
+                    if !info.scopes.is_empty() {
+                        parts.push(format!("Scopes: {}", info.scopes.join(", ")));
+                    }
+                    ProviderProbeOutcome {
+                        report: ProviderHealthReport {
+                            ok: true,
+                            summary: "Orbio OAuth session & balance verified".into(),
+                            detail: (!parts.is_empty()).then(|| parts.join(" · ")),
+                            stamp: ctx.stamp,
+                        },
+                        venice_live: None,
+                        near_verified: false,
+                        pearl_verified_host: None,
+                        blackthorn_verified: false,
+                        refresh_vault: true,
+                    }
+                }
+                Err(e) => fail(
+                    "Orbio live balance check failed".into(),
+                    Some(redact_diagnostic_text(&e.to_string())),
+                ),
+            };
+        }
+    }
+
+    let api_key = match load_provider_key_readonly(&ctx.data_dir, ctx.route_id) {
+        Ok(k) => k,
+        Err(e) => return fail("Vault read failed".into(), Some(e)),
+    };
+
+    let tor = TorSocksResolver::new(ctx.tor_proxy.clone());
+    let client = match tor.build_http_client(
+        ctx.via_tor,
+        Duration::from_secs(12),
+        Some("Regents-Cloak-Desktop/1.0"),
+        "Start Tor before probing this provider over Tor.",
+        |e| e,
+        |e| redact_diagnostic_text(&e),
+    ) {
+        Ok(c) => c,
+        Err(e) => return fail("Transport setup blocked".into(), Some(e)),
+    };
+
+    let route_via = pick(ctx.via_tor, "via Tor", "direct HTTPS");
+    match ctx.key {
+        CloudProviderKey::OpenRouter => {
+            if let Some(key) = api_key {
+                let url = "https://openrouter.ai/api/v1/key";
+                return match client
+                    .get(url)
+                    .bearer_auth(&key)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                {
+                    Ok(mut resp) => {
+                        let code = resp.status().as_u16();
+                        match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
+                            Ok(bytes) if (200..300).contains(&code) => {
+                                let (summary, detail) = serde_json::from_slice::<Value>(&bytes)
+                                    .map(|v| parse_openrouter_key_summary(&v))
+                                    .unwrap_or_else(|_| {
+                                        ("OpenRouter key verified (HTTP 200)".into(), None)
+                                    });
+                                ProviderProbeOutcome {
+                                    report: ProviderHealthReport {
+                                        ok: true,
+                                        summary: format!("{summary} ({route_via})"),
+                                        detail,
+                                        stamp: ctx.stamp,
+                                    },
+                                    venice_live: None,
+                                    near_verified: false,
+                                    pearl_verified_host: None,
+                                    blackthorn_verified: false,
+                                    refresh_vault: false,
+                                }
+                            }
+                            Ok(bytes) => {
+                                fail(extract_http_error_summary(code, &bytes), Some(url.into()))
+                            }
+                            Err(e) => fail(format!("OpenRouter read error: {e}"), None),
+                        }
+                    }
+                    Err(e) => fail(
+                        "OpenRouter health check failed".into(),
+                        Some(redact_diagnostic_text(&e.to_string())),
+                    ),
+                };
+            }
+        }
+        CloudProviderKey::Venice => {
+            if let Some(key) = api_key {
+                let url = "https://api.venice.ai/api/v1/api_keys/rate_limits";
+                return match client
+                    .get(url)
+                    .bearer_auth(&key)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                {
+                    Ok(mut resp) => {
+                        let code = resp.status().as_u16();
+                        match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
+                            Ok(bytes) if (200..300).contains(&code) => {
+                                let live = serde_json::from_slice::<Value>(&bytes)
+                                    .ok()
+                                    .map(|v| parse_venice_rate_limits(&v, ctx.stamp));
+                                let detail = live.as_ref().map(|l| {
+                                    format!(
+                                        "DIEM: {} · USD: {} · {} rate limit(s)",
+                                        l.diem_balance.as_deref().unwrap_or("—"),
+                                        l.usd_balance.as_deref().unwrap_or("—"),
+                                        l.rates.len()
+                                    )
+                                });
+                                ProviderProbeOutcome {
+                                    report: ProviderHealthReport {
+                                        ok: true,
+                                        summary: format!(
+                                            "Venice API key & rate limits synced ({route_via})"
+                                        ),
+                                        detail,
+                                        stamp: ctx.stamp,
+                                    },
+                                    venice_live: live,
+                                    near_verified: false,
+                                    pearl_verified_host: None,
+                                    blackthorn_verified: false,
+                                    refresh_vault: false,
+                                }
+                            }
+                            Ok(bytes) => {
+                                fail(extract_http_error_summary(code, &bytes), Some(url.into()))
+                            }
+                            Err(e) => fail(format!("Venice read error: {e}"), None),
+                        }
+                    }
+                    Err(e) => fail(
+                        "Venice balance check failed".into(),
+                        Some(redact_diagnostic_text(&e.to_string())),
+                    ),
+                };
+            }
+        }
+        CloudProviderKey::Near => {
+            let base = ctx.base_url.trim_end_matches('/');
+            let att_url = format!("{base}/attestation/report");
+            let mut req = client.get(&att_url).header("Accept", "application/json");
+            if let Some(ref key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            return match req.send().await {
+                Ok(mut resp) => {
+                    let code = resp.status().as_u16();
+                    match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
+                        Ok(bytes) if (200..300).contains(&code) => {
+                            let valid =
+                                serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+                                    let has_quote = v
+                                        .get("intel_quote")
+                                        .or_else(|| v.get("nvidia_payload"))
+                                        .or_else(|| v.get("signing_address"))
+                                        .or_else(|| v.pointer("/model_attestations/0"))
+                                        .is_some();
+                                    let signer = v
+                                        .get("signing_address")
+                                        .and_then(Value::as_str)
+                                        .map(|s| middle_truncate(s, 20));
+                                    has_quote.then_some(signer)
+                                });
+                            if let Some(signer) = valid {
+                                ProviderProbeOutcome {
+                                    report: ProviderHealthReport {
+                                        ok: true,
+                                        summary: format!(
+                                            "NEAR enclave attestation report received ({route_via})"
+                                        ),
+                                        detail: Some(match signer {
+                                            Some(s) => format!("Enclave signer {s} · {att_url}"),
+                                            None => att_url,
+                                        }),
+                                        stamp: ctx.stamp,
+                                    },
+                                    venice_live: None,
+                                    near_verified: true,
+                                    pearl_verified_host: None,
+                                    blackthorn_verified: false,
+                                    refresh_vault: false,
+                                }
+                            } else {
+                                fail(
+                                    "NEAR attestation response missing enclave quote fields".into(),
+                                    Some(att_url),
+                                )
+                            }
+                        }
+                        Ok(bytes) => fail(extract_http_error_summary(code, &bytes), Some(att_url)),
+                        Err(e) => fail(format!("NEAR attestation read error: {e}"), Some(att_url)),
+                    }
+                }
+                Err(e) => fail(
+                    "NEAR attestation endpoint unreachable".into(),
+                    Some(redact_diagnostic_text(&e.to_string())),
+                ),
+            };
+        }
+        _ => {}
+    }
+
+    let base = if ctx.key == CloudProviderKey::Orbio {
+        ORBIO_API_V1_BASE.to_owned()
+    } else {
+        ctx.base_url.trim_end_matches('/').to_owned()
+    };
+    if base.is_empty() {
+        return fail("No endpoint URL configured for this provider".into(), None);
+    }
+    let models_url = format!("{base}/models");
+    let mut req = client.get(&models_url).header("Accept", "application/json");
+    let had_key = api_key.is_some();
+    if let Some(ref key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    match req.send().await {
+        Ok(mut resp) => {
+            let code = resp.status().as_u16();
+            match read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES) {
+                Ok(bytes) if (200..300).contains(&code) => {
+                    let count = count_models_in_json(&bytes);
+                    let pearl_host = (ctx.key == CloudProviderKey::Pearl)
+                        .then(|| extract_https_host(&base))
+                        .flatten();
+                    let auth_note = pick(had_key, "authenticated", "unauthenticated probe");
+                    let summary = match count {
+                        Some(n) => format!(
+                            "{} reachable · {n} live models ({auth_note}, {route_via})",
+                            ctx.key.short_label()
+                        ),
+                        None => format!(
+                            "{} reachable · HTTP {code} ({auth_note}, {route_via})",
+                            ctx.key.short_label()
+                        ),
+                    };
+                    ProviderProbeOutcome {
+                        report: ProviderHealthReport {
+                            ok: true,
+                            summary,
+                            detail: Some(models_url),
+                            stamp: ctx.stamp,
+                        },
+                        venice_live: None,
+                        near_verified: false,
+                        pearl_verified_host: pearl_host,
+                        blackthorn_verified: false,
+                        refresh_vault: false,
+                    }
+                }
+                Ok(bytes) => fail(extract_http_error_summary(code, &bytes), Some(models_url)),
+                Err(e) => fail(format!("Provider read error: {e}"), Some(models_url)),
+            }
+        }
+        Err(e) => fail(
+            format!("{} endpoint unreachable", ctx.key.short_label()),
+            Some(redact_diagnostic_text(&e.to_string())),
+        ),
+    }
+}
 
 fn attested_shell(
     provider: &str,
@@ -222,45 +1049,1053 @@ impl WorkspaceWindow {
         )
     }
 
-    fn pkce_row(
-        &self,
-        meta: (&'static str, &'static str, &'static str, &'static str),
-        status: Option<&StampedNote>,
-        stamp: CloudPostureStamp,
-        set_status: fn(&mut CloudUiState, StampedNote),
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (prov, btn_id, title, def_sub) = meta;
-        let sub = status
-            .and_then(|n| n.current(stamp))
-            .unwrap_or(def_sub)
-            .to_owned();
-        action_row(
-            title,
-            sub,
-            (btn_id, "Check PKCE Callback", Btn::Ghost, false),
-            cx.listener(move |this, _, _, cx| {
-                let (_, live) = this.live_cloud_ctx(cx);
-                if live.offline || live.effective_profile != SecurityProfile::PrivateCloud {
+    pub(super) fn trigger_cloud_vault_scan(&self, cx: &mut Context<Self>) {
+        let profile = self.session.read(cx).security_profile;
+        let data_dir = self.service.data_dir();
+        let scan_gen = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.vault_scan_gen = st.vault_scan_gen.saturating_add(1);
+            st.vault_scan_gen
+        };
+        cx.spawn(async move |weak, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { inspect_credentials_vault_readonly(&data_dir, profile) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.vault_scan_gen != scan_gen {
                     return;
                 }
-                let msg = if this.service.take_pending_oauth_callback(prov).is_some() {
-                    format!("Consumed in-memory {prov} PKCE callback (secrets redacted).")
-                } else {
-                    format!("No pending cloak://oauth/{prov}/callback handoff in memory.")
+                st.vault_snapshot = snap;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_provider_key_action(
+        &self,
+        route_id: &'static str,
+        raw_key: String,
+        stamp: CloudPostureStamp,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked {
+            return self.update_cloud_ui(cx, |st| {
+                st.set_notice("Unlock Cloak before saving provider API keys.", stamp);
+            });
+        }
+        let data_dir = self.service.data_dir();
+        let profile = self.session.read(cx).security_profile;
+        let op_gen = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.provider_key_gen = st.provider_key_gen.saturating_add(1);
+            st.provider_key_busy = true;
+            st.provider_key_gen
+        };
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let masked = save_provider_api_key_in(&data_dir, route_id, raw_key)?;
+                    let snap = inspect_credentials_vault_readonly(&data_dir, profile);
+                    Ok::<(String, ProviderVaultSnapshot), String>((masked, snap))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let live = {
+                    let st = cx
+                        .default_global::<CloudSphereGlobal>()
+                        .read_for(&this.window_id);
+                    this.live_cloud_stamp(&st, cx)
                 };
-                this.update_cloud_ui(cx, |st| {
-                    set_status(
-                        st,
-                        StampedNote {
-                            text: msg,
-                            stamp: live,
-                        },
-                    )
+                let locked = this.session.read(cx).locked;
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.provider_key_gen != op_gen {
+                    return;
+                }
+                st.provider_key_busy = false;
+                if locked {
+                    return cx.notify();
+                }
+                match res {
+                    Ok((masked, snap)) => {
+                        st.vault_snapshot = snap;
+                        st.set_notice(
+                            format!(
+                                "Saved {route_id} API key ({masked}) to encrypted SecretStore."
+                            ),
+                            live,
+                        );
+                    }
+                    Err(err) => {
+                        st.set_notice(format!("Could not save {route_id} API key: {err}"), live);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_provider_key_action(
+        &self,
+        route_id: &'static str,
+        stamp: CloudPostureStamp,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked {
+            return self.update_cloud_ui(cx, |st| {
+                st.set_notice("Unlock Cloak before clearing provider API keys.", stamp);
+            });
+        }
+        let data_dir = self.service.data_dir();
+        let profile = self.session.read(cx).security_profile;
+        let op_gen = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.provider_key_gen = st.provider_key_gen.saturating_add(1);
+            st.provider_key_busy = true;
+            st.provider_key_gen
+        };
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    clear_provider_api_key_in(&data_dir, route_id)?;
+                    Ok::<ProviderVaultSnapshot, String>(inspect_credentials_vault_readonly(
+                        &data_dir, profile,
+                    ))
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let live = {
+                    let st = cx
+                        .default_global::<CloudSphereGlobal>()
+                        .read_for(&this.window_id);
+                    this.live_cloud_stamp(&st, cx)
+                };
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.provider_key_gen != op_gen {
+                    return;
+                }
+                st.provider_key_busy = false;
+                match res {
+                    Ok(snap) => {
+                        st.vault_snapshot = snap;
+                        st.venice_live = if route_id == "venice" {
+                            None
+                        } else {
+                            st.venice_live.clone()
+                        };
+                        st.set_notice(
+                            format!("Removed {route_id} API key from encrypted SecretStore."),
+                            live,
+                        );
+                    }
+                    Err(err) => {
+                        st.set_notice(format!("Could not remove {route_id} API key: {err}"), live);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_provider_health_probe(
+        &self,
+        key: CloudProviderKey,
+        base_url: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (snap_ui, live) = self.live_cloud_ctx(cx);
+        if live.offline || live.effective_profile == SecurityProfile::LocalOnly {
+            return self.update_cloud_ui(cx, |st| {
+                st.set_notice(
+                    "Blocked by Local only or Offline Session (0 bytes sent).",
+                    live,
+                );
+            });
+        }
+        if !is_cloud_tab_allowed(
+            CloudTab::Provider(key),
+            live.effective_profile,
+            live.offline,
+        ) {
+            return self.update_cloud_ui(cx, |st| {
+                st.set_notice(
+                    "This provider is not allowed under the active Security Profile.",
+                    live,
+                );
+            });
+        }
+        let route_id = provider_vault_route_id(key, &snap_ui);
+        let data_dir = self.service.data_dir();
+        let via_tor = snap_ui.provider_uses_tor(key, live.effective_profile);
+        let tor_proxy = discover_live_tor_proxy_in(&data_dir, live.tor_available);
+        let chutes_e2ee = snap_ui.chutes_e2ee_enabled;
+        let blackthorn_port = snap_ui.blackthorn_loopback_port;
+
+        let (op_gen, abort_slot) = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.provider_health_abort.abort_now();
+            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
+            st.provider_health_busy = Some(key);
+            (st.provider_health_gen, st.provider_health_abort.clone())
+        };
+        cx.notify();
+
+        let (tx, rx) = smol::channel::bounded(1);
+        let probe_ctx = ProviderProbeContext {
+            key,
+            route_id,
+            base_url,
+            data_dir,
+            stamp: live,
+            via_tor,
+            tor_proxy,
+            chutes_e2ee_enabled: chutes_e2ee,
+            blackthorn_port,
+        };
+        let join = self.service.runtime_bridge().spawn(async move {
+            let out = probe_provider_health_live(probe_ctx).await;
+            let _ = tx.send(out).await;
+        });
+        let ah = join.abort_handle();
+        abort_slot.arm(move || ah.abort());
+
+        cx.spawn(async move |weak, cx| {
+            let Ok(out) = rx.recv().await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                let (cur_ui, now_live) = this.live_cloud_ctx(cx);
+                let _ = cur_ui;
+                let refresh_vault = out.refresh_vault;
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.provider_health_gen != op_gen {
+                    return;
+                }
+                st.provider_health_abort.disarm();
+                st.provider_health_busy = None;
+                if now_live != live
+                    || now_live.offline
+                    || now_live.effective_profile == SecurityProfile::LocalOnly
+                {
+                    return cx.notify();
+                }
+                if let Some(venice) = out.venice_live {
+                    st.venice_live = Some(venice);
+                }
+                if key == CloudProviderKey::Near {
+                    st.near_proof_verified_stamp = out.near_verified.then_some(now_live);
+                    if out.near_verified {
+                        st.near_proof_inspector_open = true;
+                    }
+                }
+                if key == CloudProviderKey::Pearl {
+                    if let Some(host) = out.pearl_verified_host {
+                        st.pearl_residency_verified_host = Some(host);
+                        st.pearl_residency_verified_stamp = Some(now_live);
+                    } else {
+                        st.pearl_residency_verified_host = None;
+                        st.pearl_residency_verified_stamp = None;
+                    }
+                }
+                if key == CloudProviderKey::Blackthorn {
+                    st.blackthorn_policy_verified_stamp =
+                        out.blackthorn_verified.then_some(now_live);
+                    if out.blackthorn_verified {
+                        st.blackthorn_verify_details_open = true;
+                    }
+                }
+                st.set_notice(out.report.summary.clone(), now_live);
+                st.provider_health.insert(key, out.report);
+                cx.notify();
+                if refresh_vault {
+                    this.trigger_cloud_vault_scan(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_orbio_oauth_action(&self, cx: &mut Context<Self>) {
+        let (_, live) = self.live_cloud_ctx(cx);
+        if self.session.read(cx).locked {
+            return self.update_cloud_ui(cx, |st| {
+                st.set_notice("Unlock Cloak before connecting Orbio OAuth.", live);
+            });
+        }
+        if live.offline || live.effective_profile != SecurityProfile::PrivateCloud {
+            return self.update_cloud_ui(cx, |st| {
+                st.set_notice(
+                    "Orbio OAuth requires Private cloud with Offline Session off.",
+                    live,
+                );
+            });
+        }
+        let data_dir = self.service.data_dir();
+        let (op_gen, abort_slot) = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.provider_health_abort.abort_now();
+            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
+            st.provider_health_busy = Some(CloudProviderKey::Orbio);
+            (st.provider_health_gen, st.provider_health_abort.clone())
+        };
+        cx.notify();
+
+        let (tx, rx) = smol::channel::bounded(1);
+        let join = self.service.runtime_bridge().spawn(async move {
+            let svc = OrbioService::shared(data_dir);
+            let res = svc
+                .start_oauth(SecurityProfile::PrivateCloud, ORBIO_MAC_REDIRECT_URI, &[])
+                .await
+                .map(|p| p.auth_url)
+                .map_err(|e| redact_diagnostic_text(&e.to_string()));
+            let _ = tx.send(res).await;
+        });
+        let ah = join.abort_handle();
+        abort_slot.arm(move || ah.abort());
+
+        cx.spawn(async move |weak, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                let (_, now_live) = this.live_cloud_ctx(cx);
+                let locked = this.session.read(cx).locked;
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.provider_health_gen != op_gen {
+                    return;
+                }
+                st.provider_health_abort.disarm();
+                st.provider_health_busy = None;
+                if now_live != live || locked {
+                    return cx.notify();
+                }
+                match res {
+                    Ok(auth_url) => {
+                        st.orbio_auth_url = Some(StampedNote {
+                            text: auth_url,
+                            stamp: now_live,
+                        });
+                        st.orbio_pkce_status = Some(StampedNote {
+                            text: concat!(
+                                "Orbio PKCE S256 session started; open the auth link in your ",
+                                "browser, then click Complete Callback."
+                            )
+                            .into(),
+                            stamp: now_live,
+                        });
+                    }
+                    Err(err) => {
+                        st.orbio_pkce_status = Some(StampedNote {
+                            text: format!("Could not start Orbio OAuth: {err}"),
+                            stamp: now_live,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn complete_orbio_oauth_action(&self, cx: &mut Context<Self>) {
+        let (snap_ui, live) = self.live_cloud_ctx(cx);
+        if self.session.read(cx).locked
+            || live.offline
+            || live.effective_profile != SecurityProfile::PrivateCloud
+        {
+            return;
+        }
+        let Some(cb) = self.service.take_pending_oauth_callback("orbio") else {
+            return self.update_cloud_ui(cx, |st| {
+                st.orbio_pkce_status = Some(StampedNote {
+                    text: "No pending cloak://oauth/orbio/callback handoff in memory.".into(),
+                    stamp: live,
                 });
-            }),
+            });
+        };
+        if let Some(err) = cb.error() {
+            let desc = cb
+                .error_description()
+                .map(|d| format!(": {}", redact_diagnostic_text(d)))
+                .unwrap_or_default();
+            return self.update_cloud_ui(cx, |st| {
+                st.orbio_pkce_status = Some(StampedNote {
+                    text: format!(
+                        "Orbio OAuth returned error '{}'{}",
+                        redact_diagnostic_text(err),
+                        desc
+                    ),
+                    stamp: live,
+                });
+            });
+        }
+        let (Some(code), Some(state)) =
+            (cb.code().map(str::to_owned), cb.state().map(str::to_owned))
+        else {
+            return self.update_cloud_ui(cx, |st| {
+                st.orbio_pkce_status = Some(StampedNote {
+                    text: "Orbio OAuth callback was missing required code or state.".into(),
+                    stamp: live,
+                });
+            });
+        };
+        let via_tor = snap_ui.orbio_tor;
+        let data_dir = self.service.data_dir();
+        let tor_proxy = discover_live_tor_proxy_in(&data_dir, live.tor_available);
+        if via_tor && tor_proxy.is_none() {
+            return self.update_cloud_ui(cx, |st| {
+                st.orbio_pkce_status = Some(StampedNote {
+                    text: "Orbio Tor routing is enabled, but Tor is stopped; callback exchange blocked.".into(),
+                    stamp: live,
+                });
+            });
+        }
+        let (op_gen, abort_slot) = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.provider_health_abort.abort_now();
+            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
+            st.provider_health_busy = Some(CloudProviderKey::Orbio);
+            (st.provider_health_gen, st.provider_health_abort.clone())
+        };
+        cx.notify();
+
+        let (tx, rx) = smol::channel::bounded(1);
+        let join = self.service.runtime_bridge().spawn(async move {
+            let svc = OrbioService::shared(data_dir);
+            svc.set_tor_socks_proxy(tor_proxy);
+            let res = svc
+                .complete_oauth(
+                    SecurityProfile::PrivateCloud,
+                    &state,
+                    &code,
+                    Some(ORBIO_ISSUER),
+                    via_tor,
+                )
+                .await
+                .map(|status| {
+                    format!(
+                        "Orbio connected ({} scopes granted).",
+                        status.granted_scopes.len()
+                    )
+                })
+                .map_err(|e| redact_diagnostic_text(&e.to_string()));
+            let _ = tx.send(res).await;
+        });
+        let ah = join.abort_handle();
+        abort_slot.arm(move || ah.abort());
+
+        cx.spawn(async move |weak, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                let (_, now_live) = this.live_cloud_ctx(cx);
+                let locked = this.session.read(cx).locked;
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.provider_health_gen != op_gen {
+                    return;
+                }
+                st.provider_health_abort.disarm();
+                st.provider_health_busy = None;
+                if now_live != live || locked {
+                    return cx.notify();
+                }
+                match res {
+                    Ok(msg) => {
+                        st.orbio_auth_url = None;
+                        st.orbio_pkce_status = Some(StampedNote {
+                            text: msg.clone(),
+                            stamp: now_live,
+                        });
+                        st.set_notice(msg, now_live);
+                        cx.notify();
+                        this.trigger_cloud_vault_scan(cx);
+                    }
+                    Err(err) => {
+                        st.orbio_pkce_status = Some(StampedNote {
+                            text: format!("Orbio token exchange failed: {err}"),
+                            stamp: now_live,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn disconnect_orbio_oauth_action(&self, cx: &mut Context<Self>) {
+        let (_, live) = self.live_cloud_ctx(cx);
+        if self.session.read(cx).locked {
+            return;
+        }
+        let data_dir = self.service.data_dir();
+        let (tx, rx) = smol::channel::bounded(1);
+        drop(self.service.runtime_bridge().spawn(async move {
+            let svc = OrbioService::shared(data_dir);
+            let res = svc
+                .disconnect_local()
+                .await
+                .map_err(|e| redact_diagnostic_text(&e.to_string()));
+            let _ = tx.send(res).await;
+        }));
+        cx.spawn(async move |weak, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                let (_, now_live) = this.live_cloud_ctx(cx);
+                this.update_cloud_ui(cx, |st| {
+                    st.orbio_auth_url = None;
+                    st.orbio_pkce_status = Some(StampedNote {
+                        text: match res {
+                            Ok(()) => "Cleared local Orbio rotating OAuth session.".into(),
+                            Err(e) => format!("Could not disconnect Orbio locally: {e}"),
+                        },
+                        stamp: now_live,
+                    });
+                });
+                this.trigger_cloud_vault_scan(cx);
+                let _ = live;
+            });
+        })
+        .detach();
+    }
+
+    fn start_openrouter_pkce_action(&self, cx: &mut Context<Self>) {
+        let (_, live) = self.live_cloud_ctx(cx);
+        if self.session.read(cx).locked
+            || live.offline
+            || live.effective_profile != SecurityProfile::PrivateCloud
+        {
+            return;
+        }
+        let (verifier, challenge) = match cloak_core::regents_account::generate_pkce_pair() {
+            Ok(pair) => pair,
+            Err(err) => {
+                return self.update_cloud_ui(cx, |st| {
+                    st.openrouter_pkce_status = Some(StampedNote {
+                        text: format!("PKCE generation failed: {err}"),
+                        stamp: live,
+                    });
+                });
+            }
+        };
+        let state = uuid::Uuid::new_v4().to_string();
+        let auth_url = format!(
+            "https://openrouter.ai/auth?callback_url=cloak%3A%2F%2Foauth%2Fopenrouter%2Fcallback\
+             &code_challenge={challenge}&code_challenge_method=S256&state={state}"
+        );
+        let expires = chrono::Utc::now().timestamp() + 300;
+        let pending = super::state::OpenRouterPendingPkce::new(
+            auth_url,
+            state,
+            expires,
+            verifier.as_str().to_owned(),
+        );
+        self.update_cloud_ui(cx, |st| {
+            if let Some(old) = st.openrouter_pending_pkce.take() {
+                old.clear();
+            }
+            st.openrouter_pending_pkce = Some(pending);
+            st.openrouter_pkce_status = Some(StampedNote {
+                text: "OpenRouter PKCE S256 ready (5m TTL); copy the auth link, finish in browser, then click Exchange Callback.".into(),
+                stamp: live,
+            });
+        });
+    }
+
+    fn complete_openrouter_pkce_action(&self, cx: &mut Context<Self>) {
+        let (snap_ui, live) = self.live_cloud_ctx(cx);
+        if self.session.read(cx).locked
+            || live.offline
+            || live.effective_profile != SecurityProfile::PrivateCloud
+        {
+            return;
+        }
+        let Some(cb) = self.service.take_pending_oauth_callback("openrouter") else {
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: "No pending cloak://oauth/openrouter/callback handoff in memory.".into(),
+                    stamp: live,
+                });
+            });
+        };
+        if let Some(err) = cb.error() {
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: format!("OpenRouter OAuth error: {}", redact_diagnostic_text(err)),
+                    stamp: live,
+                });
+            });
+        }
+        let Some(code) = cb.code().map(str::to_owned) else {
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: "OpenRouter callback missing authorization code.".into(),
+                    stamp: live,
+                });
+            });
+        };
+        let Some(pending) = snap_ui.openrouter_pending_pkce.clone() else {
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: "Start OpenRouter PKCE first so a matching verifier is active.".into(),
+                    stamp: live,
+                });
+            });
+        };
+        if chrono::Utc::now().timestamp() >= pending.expires_at_unix {
+            pending.clear();
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pending_pkce = None;
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: "OpenRouter PKCE session expired; start a new link.".into(),
+                    stamp: live,
+                });
+            });
+        }
+        if let Some(cb_state) = cb.state()
+            && cb_state != pending.state
+        {
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: "OpenRouter PKCE state mismatch — callback rejected.".into(),
+                    stamp: live,
+                });
+            });
+        }
+        let Some(verifier) = pending.take_verifier() else {
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pending_pkce = None;
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: "OpenRouter PKCE verifier already consumed; start a fresh link.".into(),
+                    stamp: live,
+                });
+            });
+        };
+
+        let data_dir = self.service.data_dir();
+        let (op_gen, abort_slot) = {
+            let st = cx
+                .default_global::<CloudSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.openrouter_pending_pkce = None;
+            st.provider_health_abort.abort_now();
+            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
+            st.provider_health_busy = Some(CloudProviderKey::OpenRouter);
+            (st.provider_health_gen, st.provider_health_abort.clone())
+        };
+        cx.notify();
+
+        let (tx, rx) = smol::channel::bounded(1);
+        let join = self.service.runtime_bridge().spawn(async move {
+            let tor = TorSocksResolver::new(None);
+            let res: Result<String, String> = async {
+                let client = tor.build_http_client(
+                    false,
+                    Duration::from_secs(12),
+                    Some("Regents-Cloak-Desktop/1.0"),
+                    "Tor unavailable",
+                    |e| e,
+                    |e| redact_diagnostic_text(&e),
+                )?;
+                let mut resp = client
+                    .post("https://openrouter.ai/api/v1/auth/keys")
+                    .header("Accept", "application/json")
+                    .json(&json!({
+                        "code": code,
+                        "code_verifier": verifier,
+                        "code_challenge_method": "S256",
+                        "callback_url": OPENROUTER_CALLBACK_URL,
+                    }))
+                    .send()
+                    .await
+                    .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+                let status = resp.status().as_u16();
+                let bytes = read_http_body_bounded!(resp, MAX_CLOUD_HTTP_BYTES)?;
+                if !(200..300).contains(&status) {
+                    return Err(extract_http_error_summary(status, &bytes));
+                }
+                let parsed: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "OpenRouter key exchange returned unreadable JSON.".to_owned())?;
+                let api_key = parsed
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "OpenRouter response missing key field.".to_owned())?
+                    .to_owned();
+                save_provider_api_key_in(&data_dir, "openrouter", api_key)
+            }
+            .await;
+            let _ = tx.send(res).await;
+        });
+        let ah = join.abort_handle();
+        abort_slot.arm(move || ah.abort());
+
+        cx.spawn(async move |weak, cx| {
+            let Ok(res) = rx.recv().await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                let (_, now_live) = this.live_cloud_ctx(cx);
+                let locked = this.session.read(cx).locked;
+                let st = cx
+                    .default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id);
+                if st.provider_health_gen != op_gen {
+                    return;
+                }
+                st.provider_health_abort.disarm();
+                st.provider_health_busy = None;
+                if now_live != live || locked {
+                    return cx.notify();
+                }
+                match res {
+                    Ok(masked) => {
+                        let msg = format!(
+                            "OpenRouter PKCE complete: saved key ({masked}) to encrypted SecretStore."
+                        );
+                        st.openrouter_pkce_status = Some(StampedNote {
+                            text: msg.clone(),
+                            stamp: now_live,
+                        });
+                        st.set_notice(msg, now_live);
+                        cx.notify();
+                        this.trigger_cloud_vault_scan(cx);
+                    }
+                    Err(err) => {
+                        st.openrouter_pkce_status = Some(StampedNote {
+                            text: format!("OpenRouter PKCE exchange failed: {err}"),
+                            stamp: now_live,
+                        });
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_provider_vault_and_health_group(
+        &self,
+        schema: &CloudProviderSchema,
+        def_opt: Option<&ProviderDefinition>,
+        ui: &CloudUiState,
+        stamp: CloudPostureStamp,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sess_locked = self.session.read(cx).locked;
+        let key = schema.key;
+        let route_id = provider_vault_route_id(key, ui);
+        let accepts_key = provider_accepts_api_key(key, def_opt);
+        let saved_mask = ui.vault_snapshot.configured_keys.get(route_id).cloned();
+        let wallet_addr = provider_wallet_kind(key)
+            .and_then(|wk| ui.vault_snapshot.wallet_addresses.get(wk.title()).cloned());
+        let health = ui
+            .provider_health
+            .get(&key)
+            .filter(|r| r.stamp == stamp)
+            .cloned();
+        let probe_busy = ui.provider_health_busy == Some(key);
+        let any_probe_busy = ui.provider_health_busy.is_some();
+        let base_url = if key == CloudProviderKey::Pearl {
+            ui.pearl_active_endpoint()
+                .unwrap_or_else(|_| def_opt.map(|d| d.base_url.clone()).unwrap_or_default())
+        } else {
+            def_opt.map(|d| d.base_url.clone()).unwrap_or_default()
+        };
+        let can_probe = !stamp.offline
+            && stamp.effective_profile != SecurityProfile::LocalOnly
+            && is_cloud_tab_allowed(
+                CloudTab::Provider(key),
+                stamp.effective_profile,
+                stamp.offline,
+            )
+            && !(ui.provider_uses_tor(key, stamp.effective_profile) && !stamp.tor_available);
+
+        let vault_sub = if let Some(ref err) = ui.vault_snapshot.vault_error {
+            format!("Vault read error: {err}")
+        } else if key == CloudProviderKey::Orbio {
+            let oauth_lbl = ui
+                .vault_snapshot
+                .orbio_oauth_state
+                .as_deref()
+                .unwrap_or("Disconnected");
+            let bal = ui
+                .vault_snapshot
+                .orbio_balance_label
+                .as_deref()
+                .map(|b| format!(" · {b}"))
+                .unwrap_or_default();
+            let gw = saved_mask
+                .as_deref()
+                .map(|m| format!(" · Gateway key {m}"))
+                .unwrap_or_default();
+            format!(
+                "OAuth: {oauth_lbl}{bal}{gw} · Backing: {}",
+                ui.vault_snapshot.backing_label
+            )
+        } else {
+            let mut parts = Vec::new();
+            if accepts_key {
+                parts.push(match saved_mask.as_deref() {
+                    Some(m) => format!("API key {m} (shared with Chat & Agent runtime)"),
+                    None => "No API key saved in encrypted SecretStore".into(),
+                });
+            }
+            if let Some(ref addr) = wallet_addr {
+                parts.push(format!("Wallet {}", middle_truncate(addr, 18)));
+            }
+            if parts.is_empty() {
+                parts.push(match def_opt.map(|d| d.auth_type) {
+                    Some(ProviderAuthType::None) => "No API key required (loopback proxy)".into(),
+                    Some(ProviderAuthType::ZkTicket) => {
+                        "One-time unlinkable ETH ticket pool".into()
+                    }
+                    Some(ProviderAuthType::Wallet) => {
+                        "Self-custodial wallet (none created yet)".into()
+                    }
+                    _ => "Managed via local encrypted SecretStore".into(),
+                });
+            }
+            parts.push(format!("Backing: {}", ui.vault_snapshot.backing_label));
+            parts.join(" · ")
+        };
+
+        let mut rows: Vec<AnyElement> = vec![action_row(
+            format!("Encrypted SecretStore · route '{route_id}'"),
+            vault_sub,
+            (
+                format!("cloud-vault-refresh-{}", key.id()),
+                "Refresh Vault",
+                Btn::Ghost,
+                ui.provider_key_busy,
+            ),
+            cx.listener(|this, _, _, cx| this.trigger_cloud_vault_scan(cx)),
             cx,
-        )
+        )];
+
+        if accepts_key {
+            let existing_inp = ui.provider_key_inputs.get(route_id).cloned();
+            let key_controls = row_wrap()
+                .gap_1()
+                .child(btn(
+                    format!("cloud-key-edit-{}", key.id()),
+                    pick(
+                        existing_inp.is_some(),
+                        "Focus Key Field",
+                        pick(saved_mask.is_some(), "Rotate API Key…", "Add API Key…"),
+                    ),
+                    Btn::Ghost,
+                    sess_locked || ui.provider_key_busy,
+                    cx.listener(move |this, _, window, cx| {
+                        if this.session.read(cx).locked {
+                            return;
+                        }
+                        let existing = cx
+                            .default_global::<CloudSphereGlobal>()
+                            .entry_mut(&this.window_id)
+                            .provider_key_inputs
+                            .get(route_id)
+                            .cloned();
+                        let inp = existing.unwrap_or_else(|| {
+                            let created = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .masked(true)
+                                    .placeholder(format!("Paste {route_id} API key…"))
+                            });
+                            cx.default_global::<CloudSphereGlobal>()
+                                .entry_mut(&this.window_id)
+                                .provider_key_inputs
+                                .insert(route_id.to_owned(), created.clone());
+                            created
+                        });
+                        let fh = inp.focus_handle(cx);
+                        window.focus(&fh, cx);
+                        cx.notify();
+                    }),
+                ))
+                .when(saved_mask.is_some(), |row| {
+                    row.child(btn(
+                        format!("cloud-key-clear-{}", key.id()),
+                        "Clear Key",
+                        Btn::Danger,
+                        sess_locked || ui.provider_key_busy,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(inp) = cx
+                                .default_global::<CloudSphereGlobal>()
+                                .entry_mut(&this.window_id)
+                                .provider_key_inputs
+                                .get(route_id)
+                                .cloned()
+                            {
+                                inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                            }
+                            let (_, live) = this.live_cloud_ctx(cx);
+                            this.clear_provider_key_action(route_id, live, cx);
+                        }),
+                    ))
+                });
+            rows.push(row_sub(
+                "Provider API Key (Masked)",
+                pick(
+                    sess_locked,
+                    "Unlock Cloak to save or remove provider API keys.",
+                    "Stored encrypted in credentials.enc (exact store read by live inference). Raw keys are never logged or displayed.",
+                ),
+                key_controls,
+                cx,
+            ));
+            if let Some(inp) = existing_inp.filter(|_| !sess_locked) {
+                let inp_for_save = inp.clone();
+                let inp_for_cancel = inp.clone();
+                rows.push(
+                    v_flex()
+                        .id(format!("cloud-key-editor-{}", key.id()))
+                        .px_3()
+                        .py_2()
+                        .gap_1p5()
+                        .child(
+                            Input::new(&inp)
+                                .id(format!("cloud-key-input-{}", key.id()))
+                                .mask_toggle()
+                                .w_full(),
+                        )
+                        .child(btn_pair(
+                            btn(
+                                format!("cloud-key-save-{}", key.id()),
+                                pick(ui.provider_key_busy, "Saving…", "Save to SecretStore"),
+                                Btn::Primary,
+                                sess_locked || ui.provider_key_busy,
+                                cx.listener(move |this, _, window, cx| {
+                                    let raw = inp_for_save.read(cx).value().to_string();
+                                    inp_for_save.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    let (_, live) = this.live_cloud_ctx(cx);
+                                    this.save_provider_key_action(route_id, raw, live, cx);
+                                }),
+                            ),
+                            act_btn(
+                                format!("cloud-key-close-{}", key.id()),
+                                "Close",
+                                Btn::Ghost,
+                                cx.listener(move |this, _, window, cx| {
+                                    inp_for_cancel.update(cx, |s, cx| {
+                                        s.set_value(String::new(), window, cx);
+                                    });
+                                    cx.default_global::<CloudSphereGlobal>()
+                                        .entry_mut(&this.window_id)
+                                        .provider_key_inputs
+                                        .remove(route_id);
+                                    cx.notify();
+                                }),
+                            ),
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let probe_sub = match &health {
+            Some(r) => match &r.detail {
+                Some(d) => format!("{} · {}", r.summary, end_truncate(d, 92)),
+                None => r.summary.clone(),
+            },
+            None => {
+                let via = pick(
+                    ui.provider_uses_tor(key, stamp.effective_profile),
+                    "Tor circuit",
+                    "direct HTTPS",
+                );
+                format!(
+                    "Run a live off-UI-thread balance & endpoint check ({via}; blocked in Local only / Offline)."
+                )
+            }
+        };
+        let base_for_probe = base_url.clone();
+        let probe_btns = h_flex()
+            .gap_1()
+            .child(btn(
+                format!("cloud-health-probe-{}", key.id()),
+                pick(probe_busy, "Checking…", "Check Health & Balance"),
+                Btn::Primary,
+                !can_probe || any_probe_busy,
+                cx.listener(move |this, _, _, cx| {
+                    this.trigger_provider_health_probe(key, base_for_probe.clone(), cx);
+                }),
+            ))
+            .when(probe_busy, |row| {
+                row.child(act_btn(
+                    format!("cloud-health-cancel-{}", key.id()),
+                    "Cancel",
+                    Btn::Ghost,
+                    cx.listener(|this, _, _, cx| {
+                        let (_, live) = this.live_cloud_ctx(cx);
+                        this.update_cloud_ui(cx, |st| {
+                            st.abort_in_flight_network_ops();
+                            st.set_notice("Cancelled live provider health check.", live);
+                        });
+                    }),
+                ))
+            });
+        rows.push(row_sub(
+            "Live Endpoint Health & Balance",
+            probe_sub,
+            probe_btns,
+            cx,
+        ));
+
+        col()
+            .when_some(health, |el, r| {
+                let tone = if r.ok {
+                    NoticeTone::LiveGreen
+                } else {
+                    NoticeTone::ErrorRed
+                };
+                el.child(banner(
+                    tone,
+                    r.summary,
+                    r.detail
+                        .unwrap_or_else(|| "Verified live against endpoint.".into()),
+                    cx,
+                ))
+            })
+            .child(grouped_rows(format!("vault-health-{}", key.id()), rows, cx))
     }
 
     pub(super) fn render_provider_detail(
@@ -271,6 +2106,9 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if !ui.vault_snapshot.loaded {
+            self.trigger_cloud_vault_scan(cx);
+        }
         let dark = cx.theme().is_dark();
         let active_id = schema.key.active_route_id(ui.orbio_mode, ui.og_mode);
         let def_opt = schema.route_def_by_id(active_id);
@@ -327,6 +2165,7 @@ impl WorkspaceWindow {
                 ))
             })
             .child(self.render_provider_modes_group(schema, taxonomy, dark, cx))
+            .child(self.render_provider_vault_and_health_group(schema, def_opt, ui, stamp, cx))
             .child(self.render_provider_specific_panel(schema, def_opt, ui, stamp, cx))
             .when_some(def_opt, |el, def| {
                 let (pm, cap) = (&def.privacy_matrix, &def.capabilities);
@@ -516,8 +2355,12 @@ impl WorkspaceWindow {
                 )
                 .into_any_element();
             }
-            K::Near => return self.render_near_panel(ui, stamp, cx).into_any_element(),
-            K::Venice => return self.render_venice_panel(ui, cx).into_any_element(),
+            K::Near => {
+                return self
+                    .render_near_panel(def_opt, ui, stamp, cx)
+                    .into_any_element();
+            }
+            K::Venice => return self.render_venice_panel(ui, stamp, cx).into_any_element(),
             K::Pearl => return self.render_pearl_panel(ui, stamp, cx).into_any_element(),
             K::Malibu => {
                 return self
@@ -561,9 +2404,28 @@ impl WorkspaceWindow {
                 .into_any_element();
         }
         let (group_id, rows): (&'static str, Vec<AnyElement>) = match schema.key {
-            K::Orbio => (
-                "orbio-panel",
-                vec![
+            K::Orbio => {
+                let sess_locked = self.session.read(cx).locked;
+                let orbio_can = !sess_locked
+                    && !stamp.offline
+                    && stamp.effective_profile == SecurityProfile::PrivateCloud;
+                let orbio_sub = ui
+                    .orbio_pkce_status
+                    .as_ref()
+                    .and_then(|n| n.current(stamp))
+                    .unwrap_or("OAuth 2.1 PKCE rotating session sealed in orbio-oauth.sealed.")
+                    .to_owned();
+                let auth_url = ui
+                    .orbio_auth_url
+                    .as_ref()
+                    .and_then(|n| n.current(stamp))
+                    .map(str::to_owned);
+                let orbio_connected = ui
+                    .vault_snapshot
+                    .orbio_oauth_state
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("Connected"));
+                let mut orbio_rows = vec![
                     self.cloud_ch(
                         "Active Orbio route",
                         "Switch between Attested Incognito TEE (keyCustodyAppraised=false) and 737-Model Gateway.",
@@ -583,20 +2445,63 @@ impl WorkspaceWindow {
                         |st, v| st.orbio_tor = v,
                         cx,
                     ),
-                    self.pkce_row(
-                        (
-                            "orbio",
-                            "orbio-consume-pkce-btn",
-                            "OAuth PKCE rotating session",
-                            "Callback params stay strictly in memory (never written to logs or SQLite).",
-                        ),
-                        ui.orbio_pkce_status.as_ref(),
-                        stamp,
-                        |st, m| st.orbio_pkce_status = Some(m),
+                    row_sub(
+                        "OAuth PKCE rotating session",
+                        orbio_sub,
+                        row_wrap()
+                            .gap_1()
+                            .child(btn(
+                                "orbio-start-pkce-btn",
+                                "Start OAuth…",
+                                Btn::Primary,
+                                !orbio_can || ui.provider_health_busy.is_some(),
+                                cx.listener(|this, _, _, cx| this.start_orbio_oauth_action(cx)),
+                            ))
+                            .child(btn(
+                                "orbio-consume-pkce-btn",
+                                "Complete Callback",
+                                Btn::Ghost,
+                                !orbio_can || ui.provider_health_busy.is_some(),
+                                cx.listener(|this, _, _, cx| this.complete_orbio_oauth_action(cx)),
+                            ))
+                            .when(orbio_connected, |r| {
+                                r.child(btn(
+                                    "orbio-disconnect-btn",
+                                    "Disconnect",
+                                    Btn::Danger,
+                                    sess_locked,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.disconnect_orbio_oauth_action(cx);
+                                    }),
+                                ))
+                            }),
                         cx,
                     ),
-                ],
-            ),
+                ];
+                if let Some(url) = auth_url {
+                    let url_copy = url.clone();
+                    orbio_rows.push(selectable_row(
+                        "orbio-auth-url-row",
+                        "Orbio Authorization URL (copy & open in browser)",
+                        middle_truncate(&url, 84),
+                        true,
+                        act_btn(
+                            "orbio-copy-auth-url",
+                            "Copy Link",
+                            Btn::Ghost,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                                let (_, live) = this.live_cloud_ctx(cx);
+                                this.update_cloud_ui(cx, |st| {
+                                    st.set_notice("Copied Orbio OAuth link to clipboard.", live);
+                                });
+                            }),
+                        ),
+                        cx,
+                    ));
+                }
+                ("orbio-panel", orbio_rows)
+            }
             K::OpenGradient => (
                 "og-panel",
                 vec![
@@ -667,9 +2572,18 @@ impl WorkspaceWindow {
                     ),
                 ],
             ),
-            K::OpenRouter => (
-                "openrouter-panel",
-                vec![
+            K::OpenRouter => {
+                let sess_locked = self.session.read(cx).locked;
+                let or_can = !sess_locked
+                    && !stamp.offline
+                    && stamp.effective_profile == SecurityProfile::PrivateCloud;
+                let or_sub = ui
+                    .openrouter_pkce_status
+                    .as_ref()
+                    .and_then(|n| n.current(stamp))
+                    .unwrap_or("Exchanges single-use PKCE S256 callback directly into encrypted SecretStore.")
+                    .to_owned();
+                let mut or_rows = vec![
                     self.cloud_sw(
                         "openrouter-zdr-switch",
                         "Require ZDR endpoints (allow_fallbacks: false)",
@@ -678,20 +2592,54 @@ impl WorkspaceWindow {
                         |st, v| st.openrouter_require_zdr = v,
                         cx,
                     ),
-                    self.pkce_row(
-                        (
-                            "openrouter",
-                            "openrouter-check-pkce-btn",
-                            "OAuth PKCE key handoff",
-                            "In-memory cloak://oauth/openrouter/callback handoff.",
+                    row_sub(
+                        "OAuth PKCE key handoff",
+                        or_sub,
+                        btn_pair(
+                            btn(
+                                "openrouter-start-pkce-btn",
+                                "Start PKCE…",
+                                Btn::Primary,
+                                !or_can || ui.provider_health_busy.is_some(),
+                                cx.listener(|this, _, _, cx| this.start_openrouter_pkce_action(cx)),
+                            ),
+                            btn(
+                                "openrouter-check-pkce-btn",
+                                "Exchange Callback",
+                                Btn::Ghost,
+                                !or_can || ui.provider_health_busy.is_some(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.complete_openrouter_pkce_action(cx);
+                                }),
+                            ),
                         ),
-                        ui.openrouter_pkce_status.as_ref(),
-                        stamp,
-                        |st, m| st.openrouter_pkce_status = Some(m),
                         cx,
                     ),
-                ],
-            ),
+                ];
+                if let Some(ref pkce) = ui.openrouter_pending_pkce {
+                    let url_copy = pkce.auth_url.clone();
+                    or_rows.push(selectable_row(
+                        "openrouter-auth-url-row",
+                        "OpenRouter PKCE URL (copy & open in browser)",
+                        middle_truncate(&pkce.auth_url, 84),
+                        true,
+                        act_btn(
+                            "openrouter-copy-auth-url",
+                            "Copy Link",
+                            Btn::Ghost,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                                let (_, live) = this.live_cloud_ctx(cx);
+                                this.update_cloud_ui(cx, |st| {
+                                    st.set_notice("Copied OpenRouter PKCE URL to clipboard.", live);
+                                });
+                            }),
+                        ),
+                        cx,
+                    ));
+                }
+                ("openrouter-panel", or_rows)
+            }
             K::Engy => (
                 "engy-panel",
                 vec![
@@ -717,97 +2665,59 @@ impl WorkspaceWindow {
         grouped_rows(group_id, rows, cx).into_any_element()
     }
 
-    fn attested_head(
-        &self,
-        key: CloudProviderKey,
-        stamp: CloudPostureStamp,
-        head: (SharedString, &'static str),
-        v_btn: (
-            &'static str,
-            &'static str,
-            bool,
-            fn(&mut CloudUiState, CloudPostureStamp),
-        ),
-        t_btn: (&'static str, &'static str, fn(&mut CloudUiState)),
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (on_verify, on_toggle) = (v_btn.3, t_btn.2);
-        row_sub(
-            head.0,
-            head.1,
-            btn_pair(
-                btn(
-                    v_btn.0,
-                    v_btn.1,
-                    Btn::Primary,
-                    v_btn.2,
-                    cx.listener(move |this, _, _, cx| {
-                        let (_, live) = this.live_cloud_ctx(cx);
-                        if live == stamp
-                            && is_cloud_tab_allowed(
-                                CloudTab::Provider(key),
-                                live.effective_profile,
-                                live.offline,
-                            )
-                        {
-                            this.update_cloud_ui(cx, |st| on_verify(st, live));
-                        }
-                    }),
-                ),
-                act_btn(
-                    t_btn.0,
-                    t_btn.1,
-                    Btn::Ghost,
-                    cx.listener(move |this, _, _, cx| this.update_cloud_ui(cx, on_toggle)),
-                ),
-            ),
-            cx,
-        )
-    }
-
     fn render_near_panel(
         &self,
+        def_opt: Option<&ProviderDefinition>,
         ui: &CloudUiState,
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tor_blocked = ui.near_via_tor && !stamp.tor_available;
         let verified = !tor_blocked && ui.near_proof_verified_stamp == Some(stamp);
+        let busy = ui.provider_health_busy == Some(CloudProviderKey::Near);
+        let base_url = def_opt
+            .map(|d| d.base_url.clone())
+            .unwrap_or_else(|| "https://cloud-api.near.ai/v1".into());
         let traces = preview_near_traces(ui.break_ui_mode);
         let trace = traces
             .get(ui.near_selected_trace_idx)
             .or_else(|| traces.first());
         let mut rows = vec![
-            self.attested_head(
-                CloudProviderKey::Near,
-                stamp,
-                (
-                    "Hardware + Ed25519 Proof Inspector".into(),
-                    "Inspect Intel TDX / GPU quotes, gatewayTlsSha256, and wire-byte receipts.",
-                ),
-                (
-                    "near-verify-proof-btn",
-                    pick(verified, "Re-verify Proof", "Verify Enclave Proof"),
-                    tor_blocked,
-                    |st, live| {
-                        if !st.near_via_tor || live.tor_available {
-                            st.near_proof_verified_stamp = Some(live);
-                            st.near_proof_inspector_open = true;
-                            st.set_notice(
-                                "NEAR TDX + Ed25519 proof verified for live policy epoch.",
-                                live,
+            row_sub(
+                "Hardware + Ed25519 Proof Inspector",
+                "Fetches live Intel TDX / GPU attestation report from NEAR AI before showing Verified.",
+                btn_pair(
+                    btn(
+                        "near-verify-proof-btn",
+                        pick(
+                            busy,
+                            "Verifying…",
+                            pick(verified, "Re-verify Proof", "Verify Enclave Proof"),
+                        ),
+                        Btn::Primary,
+                        tor_blocked || ui.provider_health_busy.is_some(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.trigger_provider_health_probe(
+                                CloudProviderKey::Near,
+                                base_url.clone(),
+                                cx,
                             );
-                        }
-                    },
-                ),
-                (
-                    "near-toggle-inspector-btn",
-                    pick(
-                        ui.near_proof_inspector_open,
-                        "Hide Inspector",
-                        "Inspect Proof…",
+                        }),
                     ),
-                    |st| st.near_proof_inspector_open = !st.near_proof_inspector_open,
+                    act_btn(
+                        "near-toggle-inspector-btn",
+                        pick(
+                            ui.near_proof_inspector_open,
+                            "Hide Inspector",
+                            "Inspect Proof…",
+                        ),
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            this.update_cloud_ui(cx, |st| {
+                                st.near_proof_inspector_open = !st.near_proof_inspector_open;
+                            });
+                        }),
+                    ),
                 ),
                 cx,
             ),
@@ -895,22 +2805,59 @@ impl WorkspaceWindow {
         )
     }
 
-    fn render_venice_panel(&self, ui: &CloudUiState, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_venice_panel(
+        &self,
+        ui: &CloudUiState,
+        stamp: CloudPostureStamp,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let preview = !matches!(ui.break_ui_mode, BreakUiMode::Normal | BreakUiMode::Empty);
-        let rates: &[(&str, u64, u64, &str)] = if preview {
-            &[
-                ("venice-uncensored", 60, 250_000, "Private ZDR"),
-                ("qwen3-235b", 40, 200_000, "Private ZDR"),
-                ("llama-3.3-70b", 60, 300_000, "TEE Declared"),
-                ("deepseek-r1-671b", 25, 120_000, "TEE Declared"),
+        let live_venice = ui.venice_live.as_ref().filter(|v| v.stamp == stamp);
+        let live_rows: Vec<(String, String, String)> = if preview {
+            vec![
+                (
+                    "venice-uncensored".into(),
+                    "Private ZDR".into(),
+                    "60 RPM · 250,000 TPM".into(),
+                ),
+                (
+                    "qwen3-235b".into(),
+                    "Private ZDR".into(),
+                    "40 RPM · 200,000 TPM".into(),
+                ),
+                (
+                    "llama-3.3-70b".into(),
+                    "TEE Declared".into(),
+                    "60 RPM · 300,000 TPM".into(),
+                ),
+                (
+                    "deepseek-r1-671b".into(),
+                    "TEE Declared".into(),
+                    "25 RPM · 120,000 TPM".into(),
+                ),
             ]
+        } else if let Some(live) = live_venice {
+            live.rates
+                .iter()
+                .map(|r| {
+                    let rate_txt = match (r.rpm, r.tpm) {
+                        (Some(rpm), Some(tpm)) => {
+                            format!("{rpm} RPM · {} TPM", format_thousands(tpm))
+                        }
+                        (Some(rpm), None) => format!("{rpm} RPM"),
+                        (None, Some(tpm)) => format!("{} TPM", format_thousands(tpm)),
+                        (None, None) => "Active".into(),
+                    };
+                    (r.model_id.clone(), r.tier.clone(), rate_txt)
+                })
+                .collect()
         } else {
-            &[]
+            Vec::new()
         };
-        let filtered: Vec<_> = rates
+        let filtered: Vec<_> = live_rows
             .iter()
-            .filter(|(_, _, _, t)| {
-                ui.venice_rate_tier_filter == "All" || *t == ui.venice_rate_tier_filter
+            .filter(|(_, tier, _)| {
+                ui.venice_rate_tier_filter == "All" || tier == ui.venice_rate_tier_filter
             })
             .collect();
         let (wid_t, weak_t) = (self.window_id.clone(), cx.weak_entity());
@@ -941,7 +2888,7 @@ impl WorkspaceWindow {
             row_sub(
                 "Model Rate Limits & Top-Up",
                 if filtered.is_empty() && !preview {
-                    "Connect a Venice API key to load live per-model RPM/TPM rate limits.".into()
+                    "Save a Venice API key and run Check Health & Balance to load live RPM/TPM limits.".into()
                 } else {
                     format!(
                         "{} shown · filter by tier",
@@ -971,36 +2918,56 @@ impl WorkspaceWindow {
                 cx,
             ),
         ];
-        rows.extend(filtered.into_iter().map(|(m, rpm, tpm, tier)| {
-            kv_sub(
-                *m,
-                *tier,
-                format!("{rpm} RPM · {} TPM", format_thousands(*tpm)),
-                cx,
-            )
-        }));
+        rows.extend(
+            filtered
+                .into_iter()
+                .map(|(m, tier, rate)| kv_sub(m.clone(), tier.clone(), rate.clone(), cx)),
+        );
         if ui.venice_topup_open {
             rows.push(padded_quiet(
                 "Top up Base USDC on-chain for x402 or stake VVV -> DIEM at venice.ai/token (requires Terms Gate).",
                 cx,
             ));
         }
+        let diem_val = if preview {
+            "4.75 DIEM".into()
+        } else {
+            live_venice
+                .and_then(|l| l.diem_balance.clone())
+                .unwrap_or_else(|| "Not synced".into())
+        };
+        let usd_val = if preview {
+            "$12.50".into()
+        } else {
+            live_venice
+                .and_then(|l| l.usd_balance.clone())
+                .unwrap_or_else(|| "Not synced".into())
+        };
+        let base_wallet_val = if preview {
+            "$42.50".into()
+        } else {
+            ui.vault_snapshot
+                .wallet_addresses
+                .get(WalletKind::Venice.title())
+                .map(|a| middle_truncate(a, 14))
+                .unwrap_or_else(|| "No Base wallet".into())
+        };
         col()
             .child(metrics_rows(
                 [
                     (
                         "Venice DIEM Credits",
-                        pick(preview, "4.75 DIEM", "Not synced"),
+                        diem_val,
                         "Daily allowance · separate from wallet",
                     ),
                     (
                         "Venice USD Credits",
-                        pick(preview, "$12.50", "Not synced"),
+                        usd_val,
                         "Account credit bucket · connect API key",
                     ),
                     (
                         "Base USDC Wallet (x402)",
-                        pick(preview, "$42.50", "Not synced"),
+                        base_wallet_val,
                         "Self-custodial on-chain rail",
                     ),
                 ],
@@ -1080,19 +3047,44 @@ impl WorkspaceWindow {
             ),
             row_sub(
                 "Residency check & $0 local egress preview",
-                "Verify active host pin or preview Privacy Shield masking with 0 bytes sent.",
+                "Live HTTPS /models check against the pinned host, or preview Privacy Shield with 0 bytes sent.",
                 btn_pair(
                     btn(
                         "pearl-verify-residency-btn",
-                        "Verify Residency",
+                        pick(
+                            ui.provider_health_busy == Some(CloudProviderKey::Pearl),
+                            "Checking…",
+                            "Verify Residency",
+                        ),
                         Btn::Primary,
-                        tor_blocked,
+                        tor_blocked || ui.provider_health_busy.is_some(),
                         cx.listener(move |this, _, _, cx| {
                             let (snap, live) = this.live_cloud_ctx(cx);
                             let d = pearl_draft_text(&snap, cx);
-                            this.update_cloud_ui(cx, |st| {
-                                st.verify_pearl_residency(stamp, live, &d)
-                            });
+                            if snap.pearl_residency == PearlResidency::EnterpriseCustom
+                                && d.trim() != snap.pearl_saved_custom_url.as_deref().unwrap_or("")
+                            {
+                                return this.update_cloud_ui(cx, |st| {
+                                    st.pearl_url_error = Some(
+                                        "Save or discard your custom HTTPS URL draft before verifying."
+                                            .into(),
+                                    );
+                                });
+                            }
+                            let endpoint = match snap.pearl_active_endpoint() {
+                                Ok(u) => u,
+                                Err(msg) => {
+                                    return this.update_cloud_ui(cx, |st| {
+                                        st.pearl_url_error = Some(msg);
+                                    });
+                                }
+                            };
+                            let _ = (stamp, live);
+                            this.trigger_provider_health_probe(
+                                CloudProviderKey::Pearl,
+                                endpoint,
+                                cx,
+                            );
                         }),
                     ),
                     act_btn(
@@ -1494,35 +3486,45 @@ impl WorkspaceWindow {
         let verified =
             !tor_blocked && sha_matches && ui.blackthorn_policy_verified_stamp == Some(stamp);
         let mut rows = vec![
-            self.attested_head(
-                CloudProviderKey::Blackthorn,
-                stamp,
-                (
-                    format!("Loopback bridge (127.0.0.1:{})", ui.blackthorn_loopback_port).into(),
-                    "Strict loopback-only HTTP bridge; never binds 0.0.0.0.",
+            row_sub(
+                format!(
+                    "Loopback bridge (127.0.0.1:{})",
+                    ui.blackthorn_loopback_port
                 ),
-                (
-                    "blackthorn-verify-btn",
-                    pick(verified, "Re-verify Policy", "Verify Policy & Rekor"),
-                    tor_blocked || !sha_matches,
-                    |st, live| {
-                        let digest = compute_blackthorn_policy_sha256(BLACKTHORN_LIVE_POLICY.as_bytes());
-                        if digest == BLACKTHORN_EXPECTED_POLICY_SHA256
-                            && (!st.blackthorn_via_tor || live.tor_available)
-                        {
-                            st.blackthorn_policy_verified_stamp = Some(live);
-                            st.blackthorn_verify_details_open = true;
-                            st.set_notice(
-                                "Blackthorn 3-party Ed25519 MPC policy SHA-256 & Sigstore Rekor entry verified.",
-                                live,
+                "Checks pinned policy SHA-256 and probes the local loopback bridge (never binds 0.0.0.0).",
+                btn_pair(
+                    btn(
+                        "blackthorn-verify-btn",
+                        pick(
+                            ui.provider_health_busy == Some(CloudProviderKey::Blackthorn),
+                            "Checking…",
+                            pick(verified, "Re-verify Policy", "Verify Policy & Bridge"),
+                        ),
+                        Btn::Primary,
+                        tor_blocked || !sha_matches || ui.provider_health_busy.is_some(),
+                        cx.listener(|this, _, _, cx| {
+                            this.trigger_provider_health_probe(
+                                CloudProviderKey::Blackthorn,
+                                String::new(),
+                                cx,
                             );
-                        }
-                    },
-                ),
-                (
-                    "blackthorn-toggle-details-btn",
-                    pick(ui.blackthorn_verify_details_open, "Hide Proof", "Proof Details…"),
-                    |st| st.blackthorn_verify_details_open = !st.blackthorn_verify_details_open,
+                        }),
+                    ),
+                    act_btn(
+                        "blackthorn-toggle-details-btn",
+                        pick(
+                            ui.blackthorn_verify_details_open,
+                            "Hide Proof",
+                            "Proof Details…",
+                        ),
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            this.update_cloud_ui(cx, |st| {
+                                st.blackthorn_verify_details_open =
+                                    !st.blackthorn_verify_details_open;
+                            });
+                        }),
+                    ),
                 ),
                 cx,
             ),

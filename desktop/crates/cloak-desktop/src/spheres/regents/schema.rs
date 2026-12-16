@@ -248,6 +248,7 @@ pub struct RegentsResultItem {
     pub detail: String,
     pub url: String,
     pub drill_op: Option<String>,
+    pub drill_input: Option<String>,
     pub updated_label: String,
 }
 
@@ -262,9 +263,18 @@ pub struct RegentsLocalDraft {
 pub enum PkceDeviceLinkState {
     Disconnected,
     Pending {
-        code_challenge_s256: String,
+        link_id: String,
+        short_code: String,
+        qr_url: String,
         expires_at_unix: i64,
         poll_interval_secs: u64,
+    },
+    Connected {
+        device_id: String,
+        account_label: String,
+        linked_wallet_count: usize,
+        linked_device_count: usize,
+        session_expires_at_unix: i64,
     },
 }
 
@@ -644,6 +654,7 @@ fn preview_one_result(slug: RegentsSlug) -> RegentsResultItem {
         detail: sp.detail.into(),
         url: sp.web_url.into(),
         drill_op: drill,
+        drill_input: None,
         updated_label: "Preview".into(),
     }
 }
@@ -663,6 +674,7 @@ pub fn build_regents_results(slug: RegentsSlug, mode: BreakUiMode) -> Vec<Regent
                     detail: format!("{WORST_EMAIL} · <b>literal-html</b>"),
                     url: "https://regents.sh/techtree/results/sha256:9f2a4c1d8801e5a3".into(),
                     drill_op: Some("publication".into()),
+                    drill_input: None,
                     updated_label: "2026-12-16".into(),
                 },
                 RegentsResultItem {
@@ -673,6 +685,7 @@ pub fn build_regents_results(slug: RegentsSlug, mode: BreakUiMode) -> Vec<Regent
                     detail: String::new(),
                     url: String::new(),
                     drill_op: None,
+                    drill_input: None,
                     updated_label: "Now".into(),
                 },
                 RegentsResultItem {
@@ -683,6 +696,7 @@ pub fn build_regents_results(slug: RegentsSlug, mode: BreakUiMode) -> Vec<Regent
                     detail: "Non-Latin diacritics & RTL alignment.".into(),
                     url: "https://regents.sh/cloak".into(),
                     drill_op: None,
+                    drill_input: None,
                     updated_label: "Local".into(),
                 },
             ]
@@ -703,6 +717,7 @@ pub fn build_regents_results(slug: RegentsSlug, mode: BreakUiMode) -> Vec<Regent
                     ),
                     url: slug.spec().web_url.into(),
                     drill_op: None,
+                    drill_input: None,
                     updated_label: format!("{}m ago", (idx % 59) + 1),
                 })
                 .collect()

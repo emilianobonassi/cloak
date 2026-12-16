@@ -4,7 +4,7 @@
 
 use super::schema::{CloudProviderKey, CloudTab, is_cloud_tab_allowed};
 use chrono::Utc;
-use cloak_core::bridge::BridgeAsset;
+use cloak_core::bridge::{BridgeAsset, RelayBridgeQuote};
 use cloak_core::cloud_usage::ActivityRangeFilter;
 use cloak_core::pearl::{
     PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency, StorePromptsPosture,
@@ -18,7 +18,10 @@ use cloak_ui_kit::{
 };
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Entity, Global, Subscription, Window};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrbioModeTab {
@@ -78,6 +81,209 @@ impl StampedNote {
     }
 }
 
+type CloudAbortFn = Box<dyn FnOnce() + Send>;
+
+/// Cloneable RAII-style abort slot for cancelling in-flight background Tokio HTTP tasks
+/// immediately on privacy downgrade, lock, Tor drop, or route change.
+#[derive(Clone, Default)]
+pub struct CloudAbortSlot(Arc<Mutex<Option<CloudAbortFn>>>);
+
+impl fmt::Debug for CloudAbortSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let active = self.0.lock().map(|g| g.is_some()).unwrap_or(false);
+        f.debug_struct("CloudAbortSlot")
+            .field("active", &active)
+            .finish()
+    }
+}
+
+impl CloudAbortSlot {
+    pub fn arm(&self, cancel: impl FnOnce() + Send + 'static) {
+        let prev = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Box::new(cancel));
+        if let Some(old) = prev {
+            old();
+        }
+    }
+
+    pub fn abort_now(&self) {
+        let prev = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(old) = prev {
+            old();
+        }
+    }
+
+    pub fn disarm(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+/// In-memory single-use OpenRouter PKCE session with redacted Debug and explicit clear.
+#[derive(Clone)]
+pub struct OpenRouterPendingPkce {
+    pub auth_url: String,
+    pub state: String,
+    pub expires_at_unix: i64,
+    verifier: Arc<Mutex<Option<String>>>,
+}
+
+impl fmt::Debug for OpenRouterPendingPkce {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenRouterPendingPkce")
+            .field("auth_url", &self.auth_url)
+            .field("state", &"<redacted>")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .field("verifier", &"<redacted>")
+            .finish()
+    }
+}
+
+impl OpenRouterPendingPkce {
+    pub fn new(auth_url: String, state: String, expires_at_unix: i64, verifier: String) -> Self {
+        Self {
+            auth_url,
+            state,
+            expires_at_unix,
+            verifier: Arc::new(Mutex::new(Some(verifier))),
+        }
+    }
+
+    pub fn take_verifier(&self) -> Option<String> {
+        self.verifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn clear(&self) {
+        if let Some(mut v) = self
+            .verifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            v.clear();
+        }
+    }
+}
+
+/// Safe secret-free snapshot of `EncryptedCredentialStore` and Orbio OAuth state on disk.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderVaultSnapshot {
+    pub loaded: bool,
+    pub configured_keys: BTreeMap<String, String>,
+    pub wallet_addresses: BTreeMap<String, String>,
+    pub backing_label: String,
+    pub orbio_oauth_state: Option<String>,
+    pub orbio_balance_label: Option<String>,
+    pub vault_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProviderHealthReport {
+    pub ok: bool,
+    pub summary: String,
+    pub detail: Option<String>,
+    pub stamp: CloudPostureStamp,
+}
+
+#[derive(Debug, Clone)]
+pub struct VeniceLiveRateRow {
+    pub model_id: String,
+    pub tier: String,
+    pub rpm: Option<u64>,
+    pub tpm: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VeniceLiveSnapshot {
+    pub diem_balance: Option<String>,
+    pub usd_balance: Option<String>,
+    pub rates: Vec<VeniceLiveRateRow>,
+    pub stamp: CloudPostureStamp,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveBridgeQuoteView {
+    pub quote: RelayBridgeQuote,
+    pub circle_cctp_fee_bps: Option<u64>,
+    pub policy_violation: Option<String>,
+    pub wallet_ready: bool,
+    pub via_tor: bool,
+    pub stamp: CloudPostureStamp,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultDiskReport {
+    pub scanned_dir: String,
+    pub valid_envelopes: usize,
+    pub corrupt_envelopes: usize,
+    pub symlink_refused: usize,
+    pub keystore_status: String,
+    pub local_wallet_count: usize,
+    pub configured_key_count: usize,
+    pub corrupt_details: Vec<String>,
+}
+
+/// Discovers a live managed Tor SOCKS5 proxy without ever hardcoding port 9050.
+pub(super) fn discover_live_tor_proxy_in(data_dir: &Path, tor_available: bool) -> Option<String> {
+    if !tor_available {
+        return None;
+    }
+    if let Some(port) = std::env::var("CLOAK_TOR_SOCKS_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        return Some(format!("socks5h://127.0.0.1:{port}"));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| {
+                let p = Path::new(s);
+                !s.is_empty() && p.exists() && cloak_core::storage::reject_symlink_path(p).is_ok()
+            })
+        {
+            return Some(unix);
+        }
+        let sock = cloak_core::tor::default_tor_unix_socket_path(data_dir);
+        if sock.exists()
+            && cloak_core::storage::reject_symlink_path(&sock).is_ok()
+            && let Some(s) = sock.to_str()
+        {
+            return Some(s.to_owned());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
+    None
+}
+
+/// Masks a stored secret so raw API key characters never appear in UI, logs, or notices.
+pub(super) fn mask_secret_hint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count < 12 {
+        return "•••••• (saved)".into();
+    }
+    let prefix: String = trimmed.chars().take(3).collect();
+    let suffix: String = trimmed
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{prefix}••••{suffix}")
+}
+
 #[derive(Debug, Clone)]
 pub struct CloudUiState {
     pub active_tab: CloudTab,
@@ -87,13 +293,38 @@ pub struct CloudUiState {
     pub break_ui_mode: BreakUiMode,
     pub refresh_generation: u64,
     pub last_observed_tor: Option<bool>,
+    pub last_observed_posture: Option<(u64, u64, SecurityProfile, bool, bool)>,
     pub terms_accepted: bool,
     pub vault_panel_open: bool,
     pub vault_status_note: Option<String>,
+    pub vault_snapshot: ProviderVaultSnapshot,
+    pub vault_scan_gen: u64,
+    pub vault_op_gen: u64,
+    pub vault_busy: bool,
+    pub vault_disk_report: Option<VaultDiskReport>,
+    pub vault_passphrase_input: Option<Entity<InputState>>,
+    pub vault_confirm_input: Option<Entity<InputState>>,
+    pub provider_key_inputs: BTreeMap<String, Entity<InputState>>,
+    pub provider_key_busy: bool,
+    pub provider_key_gen: u64,
+    pub provider_health_gen: u64,
+    pub provider_health_busy: Option<CloudProviderKey>,
+    pub provider_health: HashMap<CloudProviderKey, ProviderHealthReport>,
+    pub provider_health_abort: CloudAbortSlot,
+    pub venice_live: Option<VeniceLiveSnapshot>,
+    pub orbio_auth_url: Option<StampedNote>,
+    pub openrouter_pending_pkce: Option<OpenRouterPendingPkce>,
     pub bridge_origin: BridgeAsset,
     pub bridge_dest: BridgeAsset,
     pub bridge_amount_preset: &'static str,
     pub bridge_status_note: Option<StampedNote>,
+    pub bridge_quote_gen: u64,
+    pub bridge_quote_busy: bool,
+    pub bridge_live_quote: Option<LiveBridgeQuoteView>,
+    pub bridge_quote_abort: CloudAbortSlot,
+    pub bridge_journal_loaded: bool,
+    pub bridge_pending_burns_count: usize,
+    pub bridge_journal_note: Option<String>,
     pub csv_export_preview_open: bool,
     pub token_tor: bool,
     pub orbio_tor: bool,
@@ -157,13 +388,38 @@ impl Default for CloudUiState {
             break_ui_mode: BreakUiMode::Normal,
             refresh_generation: 1,
             last_observed_tor: None,
+            last_observed_posture: None,
             terms_accepted: false,
             vault_panel_open: false,
             vault_status_note: None,
+            vault_snapshot: ProviderVaultSnapshot::default(),
+            vault_scan_gen: 1,
+            vault_op_gen: 1,
+            vault_busy: false,
+            vault_disk_report: None,
+            vault_passphrase_input: None,
+            vault_confirm_input: None,
+            provider_key_inputs: BTreeMap::new(),
+            provider_key_busy: false,
+            provider_key_gen: 1,
+            provider_health_gen: 1,
+            provider_health_busy: None,
+            provider_health: HashMap::new(),
+            provider_health_abort: CloudAbortSlot::default(),
+            venice_live: None,
+            orbio_auth_url: None,
+            openrouter_pending_pkce: None,
             bridge_origin: BridgeAsset::BaseUsdc,
             bridge_dest: BridgeAsset::ArcUsdc,
             bridge_amount_preset: BridgeAsset::BaseUsdc.presets()[2],
             bridge_status_note: None,
+            bridge_quote_gen: 1,
+            bridge_quote_busy: false,
+            bridge_live_quote: None,
+            bridge_quote_abort: CloudAbortSlot::default(),
+            bridge_journal_loaded: false,
+            bridge_pending_burns_count: 0,
+            bridge_journal_note: None,
             csv_export_preview_open: false,
             token_tor: false,
             orbio_tor: false,
@@ -310,9 +566,37 @@ impl CloudUiState {
         });
     }
 
-    fn note_slots(&self) -> [&Option<StampedNote>; 5] {
+    pub fn provider_uses_tor(&self, key: CloudProviderKey, profile: SecurityProfile) -> bool {
+        if profile == SecurityProfile::AnonCloud || key == CloudProviderKey::Zkapi {
+            return true;
+        }
+        match key {
+            CloudProviderKey::Near => self.near_via_tor,
+            CloudProviderKey::Venice | CloudProviderKey::Surplus | CloudProviderKey::Boundless => {
+                self.token_tor
+            }
+            CloudProviderKey::Orbio => self.orbio_tor,
+            CloudProviderKey::PrimeInference => self.prime_tor,
+            CloudProviderKey::Pearl => self.pearl_via_tor,
+            CloudProviderKey::Blackthorn => self.blackthorn_via_tor,
+            CloudProviderKey::Antseed => false,
+            _ => false,
+        }
+    }
+
+    pub fn abort_in_flight_network_ops(&mut self) {
+        self.provider_health_abort.abort_now();
+        self.bridge_quote_abort.abort_now();
+        self.provider_health_gen = self.provider_health_gen.saturating_add(1);
+        self.bridge_quote_gen = self.bridge_quote_gen.saturating_add(1);
+        self.provider_health_busy = None;
+        self.bridge_quote_busy = false;
+    }
+
+    fn note_slots(&self) -> [&Option<StampedNote>; 6] {
         [
             &self.orbio_pkce_status,
+            &self.orbio_auth_url,
             &self.openrouter_pkce_status,
             &self.bridge_status_note,
             &self.malibu_agent_route_note,
@@ -328,7 +612,9 @@ impl CloudUiState {
         offline: bool,
         tor: bool,
     ) -> bool {
-        if self.last_observed_tor != Some(tor) {
+        if self.last_observed_tor != Some(tor)
+            || self.last_observed_posture != Some((epoch, gen_id, profile, offline, tor))
+        {
             return true;
         }
         let stamp = self.live_stamp(epoch, gen_id, profile, offline, tor);
@@ -341,7 +627,24 @@ impl CloudUiState {
         {
             return true;
         }
-        stale(self.near_proof_verified_stamp, self.near_via_tor)
+        let has_stale_health = self
+            .provider_health
+            .values()
+            .any(|r| clear || r.stamp != stamp);
+        let has_stale_bridge = self
+            .bridge_live_quote
+            .as_ref()
+            .is_some_and(|q| clear || q.stamp != stamp);
+        let has_stale_venice = self
+            .venice_live
+            .as_ref()
+            .is_some_and(|v| clear || v.stamp != stamp);
+        has_stale_health
+            || has_stale_bridge
+            || has_stale_venice
+            || (clear && (self.provider_health_busy.is_some() || self.bridge_quote_busy))
+            || (clear && self.openrouter_pending_pkce.is_some())
+            || stale(self.near_proof_verified_stamp, self.near_via_tor)
             || stale(self.pearl_residency_verified_stamp, self.pearl_via_tor)
             || (self.pearl_residency_verified_host.is_some()
                 && (clear
@@ -365,16 +668,44 @@ impl CloudUiState {
         offline: bool,
         tor: bool,
     ) -> CloudPostureStamp {
+        let posture_tuple = (epoch, gen_id, profile, offline, tor);
+        let posture_changed = self
+            .last_observed_posture
+            .is_some_and(|prev| prev != posture_tuple);
         if self.last_observed_tor.is_some_and(|prev| prev != tor) {
             self.refresh_generation = self.refresh_generation.saturating_add(1);
         }
         self.last_observed_tor = Some(tor);
+        self.last_observed_posture = Some(posture_tuple);
         let stamp = self.live_stamp(epoch, gen_id, profile, offline, tor);
         let clear = offline || profile == SecurityProfile::LocalOnly;
+        if clear || posture_changed {
+            self.abort_in_flight_network_ops();
+        }
         if clear || !is_cloud_tab_allowed(self.active_tab, profile, offline) {
             self.active_tab = CloudTab::Overview;
             self.providers_menu_open = false;
             self.selected_item_id = None;
+        }
+        if clear {
+            self.provider_health.clear();
+            self.venice_live = None;
+            self.bridge_live_quote = None;
+            if let Some(pkce) = self.openrouter_pending_pkce.take() {
+                pkce.clear();
+            }
+        } else {
+            self.provider_health.retain(|_, r| r.stamp == stamp);
+            if self.venice_live.as_ref().is_some_and(|v| v.stamp != stamp) {
+                self.venice_live = None;
+            }
+            if self
+                .bridge_live_quote
+                .as_ref()
+                .is_some_and(|q| q.stamp != stamp)
+            {
+                self.bridge_live_quote = None;
+            }
         }
         if clear || self.near_proof_verified_stamp != Some(stamp) || (self.near_via_tor && !tor) {
             self.near_proof_verified_stamp = None;
@@ -394,6 +725,7 @@ impl CloudUiState {
         }
         for slot in [
             &mut self.orbio_pkce_status,
+            &mut self.orbio_auth_url,
             &mut self.openrouter_pkce_status,
             &mut self.bridge_status_note,
             &mut self.malibu_agent_route_note,
@@ -453,57 +785,6 @@ impl CloudUiState {
                 .pearl_saved_custom_url
                 .clone()
                 .ok_or_else(|| "Save a validated Enterprise Custom HTTPS URL first.".into()),
-        }
-    }
-
-    pub fn verify_pearl_residency(
-        &mut self,
-        expected: CloudPostureStamp,
-        live: CloudPostureStamp,
-        live_draft: &str,
-    ) {
-        if expected != live
-            || !is_cloud_tab_allowed(
-                CloudTab::Provider(CloudProviderKey::Pearl),
-                live.effective_profile,
-                live.offline,
-            )
-        {
-            return;
-        }
-        if self.pearl_via_tor && !live.tor_available {
-            self.pearl_residency_verified_host = None;
-            self.pearl_residency_verified_stamp = None;
-            return self.set_notice(
-                "Pearl Tor routing is enabled, but Tor is stopped — stopped instead of falling back to direct HTTPS.",
-                live,
-            );
-        }
-        if self.pearl_residency == PearlResidency::EnterpriseCustom
-            && live_draft.trim() != self.pearl_saved_custom_url.as_deref().unwrap_or("")
-        {
-            self.pearl_url_error = Some(
-                "Save or discard your Custom HTTPS URL draft before verifying residency.".into(),
-            );
-            return;
-        }
-        match self.pearl_active_endpoint() {
-            Ok(url) => {
-                let host = url
-                    .trim_start_matches("https://")
-                    .split('/')
-                    .next()
-                    .unwrap_or("unknown")
-                    .to_owned();
-                self.pearl_residency_verified_host = Some(host.clone());
-                self.pearl_residency_verified_stamp = Some(live);
-                self.pearl_url_error = None;
-                self.set_notice(
-                    format!("Residency verified: requests pin strictly to {host} (no fallback)."),
-                    live,
-                );
-            }
-            Err(msg) => self.pearl_url_error = Some(msg),
         }
     }
 
