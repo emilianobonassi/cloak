@@ -1,0 +1,117 @@
+; NSIS per-user installer template for the Regents Cloak GPUI desktop shell.
+; Parameterized by CLOAK_CHANNEL ("dev" default, or "prod" for production cutover)
+; so dev installations stay strictly isolated from production install paths,
+; Start Menu shortcuts, registry keys, URL schemes, and data directories.
+; Preserves all financial vaults, ledgers, and journals on uninstall (WIN-3 / UPD06).
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+
+!ifndef CLOAK_CHANNEL
+  !define CLOAK_CHANNEL "dev"
+!endif
+!ifndef CLOAK_VERSION
+  !define CLOAK_VERSION "1.0.0-gpui-dev"
+!endif
+!ifndef CLOAK_STAGE_DIR
+  !define CLOAK_STAGE_DIR "staging\windows-x64"
+!endif
+
+!if "${CLOAK_CHANNEL}" == "prod"
+  !define CLOAK_DISPLAY_NAME "Regents Cloak"
+  !define CLOAK_APP_ID "sh.regents.cloak"
+  !define CLOAK_INSTALL_DIR "$LOCALAPPDATA\Programs\Regents Cloak"
+  !define CLOAK_START_MENU_DIR "$SMPROGRAMS\Regents Cloak"
+  !define CLOAK_SHORTCUT_NAME "Regents Cloak.lnk"
+  !define CLOAK_URL_SCHEME "cloak"
+  !define CLOAK_REG_KEY "Software\Regents\CloakGPUI"
+  !define CLOAK_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RegentsCloakGPUI"
+  !define CLOAK_DATA_DIR "$LOCALAPPDATA\Regents\Cloak"
+  !define CLOAK_OUT_PREFIX "RegentsCloak-GPUI"
+!else if "${CLOAK_CHANNEL}" == "dev"
+  !define CLOAK_DISPLAY_NAME "Regents Cloak Dev"
+  !define CLOAK_APP_ID "sh.regents.cloak.dev"
+  !define CLOAK_INSTALL_DIR "$LOCALAPPDATA\Programs\Regents Cloak Dev"
+  !define CLOAK_START_MENU_DIR "$SMPROGRAMS\Regents Cloak Dev"
+  !define CLOAK_SHORTCUT_NAME "Regents Cloak Dev.lnk"
+  !define CLOAK_URL_SCHEME "cloak-dev"
+  !define CLOAK_REG_KEY "Software\Regents\CloakGPUIDev"
+  !define CLOAK_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\RegentsCloakGPUIDev"
+  !define CLOAK_DATA_DIR "$LOCALAPPDATA\Regents\CloakDev"
+  !define CLOAK_OUT_PREFIX "RegentsCloak-GPUI-Dev"
+!else
+  !error "CLOAK_CHANNEL must be 'dev' or 'prod' (got '${CLOAK_CHANNEL}')"
+!endif
+
+Name "${CLOAK_DISPLAY_NAME} ${CLOAK_VERSION}"
+OutFile "${CLOAK_OUT_PREFIX}-${CLOAK_VERSION}-x64-setup.exe"
+InstallDir "${CLOAK_INSTALL_DIR}"
+InstallDirRegKey HKCU "${CLOAK_REG_KEY}" "InstallDir"
+RequestExecutionLevel user
+Unicode true
+SetCompressor /SOLID lzma
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+
+Section "${CLOAK_DISPLAY_NAME}" SecMain
+  SetOutPath "$INSTDIR"
+  File "${CLOAK_STAGE_DIR}\cloak-desktop.exe"
+  File "${CLOAK_STAGE_DIR}\manifest.json"
+  File "${CLOAK_STAGE_DIR}\icon.ico"
+
+  SetOutPath "$INSTDIR\binaries"
+  File "${CLOAK_STAGE_DIR}\binaries\cloak-agent.exe"
+  File "${CLOAK_STAGE_DIR}\binaries\cloak-share-worker.exe"
+
+  ; Register channel-scoped per-user protocol handler (cloak-dev:// for dev, cloak:// for prod).
+  WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}" "" "URL:${CLOAK_DISPLAY_NAME} Protocol"
+  WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}\DefaultIcon" "" "$INSTDIR\icon.ico,0"
+  WriteRegStr HKCU "Software\Classes\${CLOAK_URL_SCHEME}\shell\open\command" "" '"$INSTDIR\cloak-desktop.exe" "%1"'
+
+  ; Start Menu shortcut & channel-scoped uninstall metadata
+  CreateDirectory "${CLOAK_START_MENU_DIR}"
+  CreateShortcut "${CLOAK_START_MENU_DIR}\${CLOAK_SHORTCUT_NAME}" "$INSTDIR\cloak-desktop.exe" "" "$INSTDIR\icon.ico" 0
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  WriteRegStr HKCU "${CLOAK_REG_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${CLOAK_REG_KEY}" "AppUserModelId" "${CLOAK_APP_ID}"
+  WriteRegStr HKCU "${CLOAK_REG_KEY}" "DefaultDataDir" "${CLOAK_DATA_DIR}"
+  WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "DisplayName" "${CLOAK_DISPLAY_NAME}"
+  WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "DisplayVersion" "${CLOAK_VERSION}"
+  WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "Publisher" "Regents Labs"
+  WriteRegStr HKCU "${CLOAK_UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+SectionEnd
+
+Section "Uninstall"
+  ; Remove program files and Start Menu entry.
+  ; Financial state under ${CLOAK_DATA_DIR} (wallets, ledgers, journals)
+  ; is strictly preserved across uninstall and upgrades.
+  Delete "${CLOAK_START_MENU_DIR}\${CLOAK_SHORTCUT_NAME}"
+  RMDir "${CLOAK_START_MENU_DIR}"
+
+  Delete "$INSTDIR\binaries\cloak-agent.exe"
+  Delete "$INSTDIR\binaries\cloak-share-worker.exe"
+  RMDir "$INSTDIR\binaries"
+  Delete "$INSTDIR\cloak-desktop.exe"
+  Delete "$INSTDIR\manifest.json"
+  Delete "$INSTDIR\icon.ico"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+
+  ; Delete the protocol handler ONLY if this installation still owns it.
+  ClearErrors
+  ReadRegStr $0 HKCU "Software\Classes\${CLOAK_URL_SCHEME}\shell\open\command" ""
+  ${IfNot} ${Errors}
+  ${AndIf} $0 == '"$INSTDIR\cloak-desktop.exe" "%1"'
+    DeleteRegKey HKCU "Software\Classes\${CLOAK_URL_SCHEME}"
+  ${EndIf}
+
+  DeleteRegKey HKCU "${CLOAK_REG_KEY}"
+  DeleteRegKey HKCU "${CLOAK_UNINSTALL_KEY}"
+SectionEnd

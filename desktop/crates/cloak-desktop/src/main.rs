@@ -9,6 +9,9 @@
 
 extern crate gpui_kit as gpui;
 
+use cloak_core::sidecar_integrity::{
+    locate_bundled_manifest, resolve_sidecar_path, verify_sidecar_before_spawn,
+};
 use cloak_core::storage::default_data_dir;
 use cloak_desktop::{CloakSphere, WorkspaceWindow};
 use cloak_desktop_service::{
@@ -19,7 +22,7 @@ use gpui_kit::assets::Assets;
 use gpui_kit::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,6 +88,279 @@ struct SecondLaunchActivationReport {
     clean_close: bool,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BundledHelperStatus {
+    name: &'static str,
+    discoverable: bool,
+    path: Option<String>,
+    manifest_verified: bool,
+    verify_error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleProbeReport {
+    platform: &'static str,
+    arch: &'static str,
+    release_build: bool,
+    executable: Option<String>,
+    bundle_id: Option<String>,
+    display_name: Option<String>,
+    default_data_dir: String,
+    app_icon_exists: bool,
+    app_icon_path: Option<String>,
+    manifest_path: Option<String>,
+    helpers: Vec<BundledHelperStatus>,
+}
+
+struct BundleContext {
+    bundle_id: Option<String>,
+    display_name: Option<String>,
+    bundle_dir_name: Option<String>,
+    exe_dir_is_dev: bool,
+    helpers_dir: Option<PathBuf>,
+    app_icon_path: Option<PathBuf>,
+}
+
+fn plist_string_value(xml: &str, key: &str) -> Option<String> {
+    let tag = format!("<key>{key}</key>");
+    let after_key = xml.split_once(&tag)?.1;
+    let trimmed = after_key.trim_start();
+    let rest = trimmed.strip_prefix("<string>")?;
+    let val = rest.split_once("</string>")?.0.trim();
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
+fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
+    let empty = BundleContext {
+        bundle_id: None,
+        display_name: None,
+        bundle_dir_name: None,
+        exe_dir_is_dev: false,
+        helpers_dir: None,
+        app_icon_path: None,
+    };
+    let Some(exe_dir) = exe.and_then(Path::parent) else {
+        return empty;
+    };
+    let exe_dir_is_dev = exe_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("cloak dev"));
+    if cfg!(target_os = "macos")
+        && exe_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+        && let Some(contents) = exe_dir.parent()
+    {
+        let bundle_dir_name = contents
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned);
+        let plist_path = contents.join("Info.plist");
+        if plist_path.is_file() {
+            let xml = std::fs::read_to_string(&plist_path).unwrap_or_default();
+            let bundle_id = plist_string_value(&xml, "CFBundleIdentifier");
+            let display_name = plist_string_value(&xml, "CFBundleDisplayName")
+                .or_else(|| plist_string_value(&xml, "CFBundleName"));
+            let helpers = contents.join("Helpers");
+            let icon = contents.join("Resources").join("AppIcon.icns");
+            return BundleContext {
+                bundle_id,
+                display_name,
+                bundle_dir_name,
+                exe_dir_is_dev,
+                helpers_dir: helpers.is_dir().then_some(helpers),
+                app_icon_path: icon.is_file().then_some(icon),
+            };
+        }
+        return BundleContext {
+            bundle_dir_name,
+            exe_dir_is_dev,
+            ..empty
+        };
+    }
+    let helpers_dir = ["binaries", "helpers", "../lib/regents-cloak"]
+        .into_iter()
+        .map(|rel| exe_dir.join(rel))
+        .find(|dir| dir.is_dir());
+    BundleContext {
+        exe_dir_is_dev,
+        helpers_dir,
+        ..empty
+    }
+}
+
+impl BundleContext {
+    fn bundled_helper(&self, unix_name: &str) -> Option<PathBuf> {
+        let dir = self.helpers_dir.as_ref()?;
+        let bin_name = if cfg!(windows) {
+            format!("{unix_name}.exe")
+        } else {
+            unix_name.to_owned()
+        };
+        let path = dir.join(bin_name);
+        path.is_file().then_some(path)
+    }
+
+    fn dev_letter_from_bundle_name(&self) -> Option<char> {
+        let raw = self.bundle_dir_name.as_deref()?;
+        let stripped = raw.strip_suffix(".app").unwrap_or(raw);
+        let rest = stripped.strip_prefix("Cloak Dev ")?.trim();
+        let bytes = rest.as_bytes();
+        (bytes.len() == 1 && bytes[0].is_ascii_alphabetic())
+            .then(|| (bytes[0] as char).to_ascii_uppercase())
+    }
+
+    fn is_dev_channel(&self) -> bool {
+        if let Some(id) = self.bundle_id.as_deref()
+            && (id == "sh.regents.cloak.dev" || id.starts_with("sh.regents.cloak.dev."))
+        {
+            return true;
+        }
+        if self
+            .bundle_dir_name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Cloak Dev"))
+        {
+            return true;
+        }
+        if self.exe_dir_is_dev {
+            return true;
+        }
+        std::env::var("CLOAK_CHANNEL")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("dev"))
+    }
+
+    fn default_data_dir_for_bundle(&self) -> PathBuf {
+        let prod = default_data_dir();
+        if !self.is_dev_channel() {
+            return prod;
+        }
+        let dev_folder = if cfg!(target_os = "macos") {
+            let letter = self
+                .bundle_id
+                .as_deref()
+                .and_then(|id| id.strip_prefix("sh.regents.cloak.dev."))
+                .map(str::trim)
+                .filter(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic())
+                .map(|t| t.as_bytes()[0].to_ascii_uppercase() as char)
+                .or_else(|| self.dev_letter_from_bundle_name());
+            match letter {
+                Some(ch) => format!("Regents Cloak GPUI Dev {ch}"),
+                None => "Regents Cloak GPUI Dev".to_owned(),
+            }
+        } else if cfg!(windows) {
+            "CloakDev".to_owned()
+        } else {
+            "regents-cloak-dev".to_owned()
+        };
+        prod.parent()
+            .map(|parent| parent.join(dev_folder))
+            .unwrap_or(prod)
+    }
+
+    fn window_title(&self, fixture_pilot: bool) -> String {
+        if fixture_pilot {
+            "Cloak GPUI Desktop (Offline Fixture)".to_owned()
+        } else {
+            self.display_name
+                .clone()
+                .unwrap_or_else(|| "Regents Cloak".to_owned())
+        }
+    }
+
+    fn propagate_bundled_helper_env(&self) {
+        let set_if_unset = |var: &str, path: &Path| {
+            if std::env::var_os(var).is_none() {
+                // SAFETY: called once at process startup before spawning any threads or runtimes.
+                unsafe { std::env::set_var(var, path) };
+            }
+        };
+        if let Some(dictate) = self.bundled_helper("cloak-dictate") {
+            set_if_unset("CLOAK_DICTATION_BIN", &dictate);
+        }
+        if cfg!(debug_assertions) {
+            if let Some(agent) = self.bundled_helper("cloak-agent") {
+                set_if_unset("CLOAK_AGENT_WORKER_BIN", &agent);
+            }
+            if let Some(share) = self.bundled_helper("cloak-share-worker") {
+                set_if_unset("CLOAK_SHARE_WORKER_BIN", &share);
+            }
+        }
+    }
+
+    fn build_probe_report(&self, exe: Option<&Path>) -> BundleProbeReport {
+        let install_dirs: &[&str] = if cfg!(target_os = "macos") {
+            &["../Helpers", "."]
+        } else if cfg!(windows) {
+            &["binaries", "helpers", "."]
+        } else {
+            &["../lib/regents-cloak", "helpers", "."]
+        };
+        let probe_one = |name: &'static str| -> BundledHelperStatus {
+            let win_name = format!("{name}.exe");
+            let names: [&str; 1] = [if cfg!(windows) { &win_name } else { name }];
+            let resolved = resolve_sidecar_path(
+                exe,
+                None,
+                None,
+                None,
+                &names,
+                install_dirs,
+                &[],
+                false,
+                !cfg!(debug_assertions),
+            )
+            .or_else(|| self.bundled_helper(name));
+            match resolved {
+                Some(path) => match verify_sidecar_before_spawn(&path) {
+                    Ok(()) => BundledHelperStatus {
+                        name,
+                        discoverable: true,
+                        path: Some(path.display().to_string()),
+                        manifest_verified: true,
+                        verify_error: None,
+                    },
+                    Err(err) => BundledHelperStatus {
+                        name,
+                        discoverable: true,
+                        path: Some(path.display().to_string()),
+                        manifest_verified: false,
+                        verify_error: Some(err.to_string()),
+                    },
+                },
+                None => BundledHelperStatus {
+                    name,
+                    discoverable: false,
+                    path: None,
+                    manifest_verified: false,
+                    verify_error: None,
+                },
+            }
+        };
+        let manifest_path = locate_bundled_manifest(exe).map(|p| p.display().to_string());
+        BundleProbeReport {
+            platform: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            release_build: !cfg!(debug_assertions),
+            executable: exe.map(|p| p.display().to_string()),
+            bundle_id: self.bundle_id.clone(),
+            display_name: self.display_name.clone(),
+            default_data_dir: self.default_data_dir_for_bundle().display().to_string(),
+            app_icon_exists: self.app_icon_path.is_some(),
+            app_icon_path: self.app_icon_path.as_ref().map(|p| p.display().to_string()),
+            manifest_path,
+            helpers: vec![
+                probe_one("cloak-agent"),
+                probe_one("cloak-share-worker"),
+                probe_one("cloak-dictate"),
+            ],
+        }
+    }
+}
+
 fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
 }
@@ -147,9 +423,34 @@ async fn measure_input_and_post_draw(
 
 fn main() {
     let process_start = Instant::now();
+    let current_exe = std::env::current_exe().ok();
+    let bundle = detect_bundle_context(current_exe.as_deref());
+    bundle.propagate_bundled_helper_env();
+
     let args: Vec<String> = std::env::args().collect();
+    if let Some(probe_target) = flag_value(&args, "--bundle-probe-json") {
+        let report = bundle.build_probe_report(current_exe.as_deref());
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => {
+                if probe_target == "-" {
+                    println!("{json}");
+                } else if let Err(err) = std::fs::write(&probe_target, json) {
+                    eprintln!("cloak-desktop: failed writing bundle probe JSON: {err}");
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("cloak-desktop: failed serializing bundle probe JSON: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let fixture_pilot = args.iter().any(|a| a == "--fixture-pilot");
-    let explicit_db_dir = flag_value(&args, "--db-dir").map(PathBuf::from);
+    let explicit_db_dir = flag_value(&args, "--db-dir")
+        .or_else(|| flag_value(&args, "--data-dir"))
+        .map(PathBuf::from);
     let readonly_host_dir = flag_value(&args, "--readonly-host-dir").map(PathBuf::from);
     let open_url = flag_value(&args, "--open-url").or_else(|| {
         args.iter()
@@ -166,7 +467,7 @@ fn main() {
         if fixture_pilot {
             std::env::temp_dir().join(format!("cloak-gpui-pilot-{}", std::process::id()))
         } else {
-            default_data_dir()
+            bundle.default_data_dir_for_bundle()
         }
     });
 
@@ -237,11 +538,7 @@ fn main() {
 
     let first_frame_ms = Arc::new(Mutex::new(None::<f64>));
     let first_frame_slot = Arc::clone(&first_frame_ms);
-    let window_title = if fixture_pilot {
-        "Cloak GPUI Desktop (Offline Fixture)"
-    } else {
-        "Regents Cloak"
-    };
+    let window_title = bundle.window_title(fixture_pilot);
 
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         cx.set_global(HeldInstanceLock(Arc::clone(&instance_lock)));
