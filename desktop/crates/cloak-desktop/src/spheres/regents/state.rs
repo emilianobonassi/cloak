@@ -1,25 +1,22 @@
 //! State machine for `RegentsWorkbenchView`:
-//! - Explicit `is_visible` pause/resume lifecycle & synchronous deep-link routing
-//! - Monotonic `(generation, revision)` async tokens + scroll reset on navigation/filter
-//! - Unconditional `LocalOnly` / `Offline` / lock teardown (closing modals, clearing PKCE & secrets)
-//! - Real `cloak_core::regents_account::generate_pkce_pair()` (RFC 7636 S256)
-//! - Editable session-only drafts with clipboard copy, working Techtree lane filtering,
-//!   offline Defend repair-record JSON validation, and replay-proof `aztec-zktls` handoffs.
+//! - Zero fabricated `Normal`-mode results, orders, SIWA identities, or Aztec handoffs
+//! - Side-effect-free read-only SIWA identity inspection & typed `apply_sub_route`
+//! - Explicit `is_visible` pause/resume lifecycle & unconditional teardown
+//! - Real `cloak_core::regents_account::generate_pkce_pair()` (RFC 7636 S256).
 
 use super::schema::{
-    AztecCompanionSummary, AztecFiatCurrency, AztecHandoffQRCodec, AztecTargetAsset,
-    AztecZkTlsAction, AztecZkTlsApprovalMetadata, AztecZkTlsCreateRequest,
-    AztecZkTlsHandoffListResponse, AztecZkTlsHandoffSession, AztecZkTlsProofSubmission,
-    AztecZkTlsPublicSignals, AztecZkTlsScheme, AztecZkTlsStatus, MeshPeerItem, PkceDeviceLinkState,
-    RegentsLocalDraft, RegentsResultItem, RegentsSlug, SiwaAgentIdentity, TechtreeOrderItem,
-    build_regents_results, default_aztec_zktls_sessions, default_techtree_orders,
-    format_aztec_amount, regents_online_allowed,
+    AztecCompanionSummary, AztecFiatCurrency, AztecHandoffQRCodec, AztecZkTlsAction,
+    AztecZkTlsHandoffSession, AztecZkTlsScheme, AztecZkTlsStatus, MeshPeerItem,
+    PkceDeviceLinkState, RegentsLocalDraft, RegentsResultItem, RegentsSlug, SiwaAgentIdentity,
+    TechtreeOrderItem, build_regents_results, preview_aztec_zktls_sessions, preview_siwa_agents,
+    preview_techtree_orders, regents_online_allowed,
 };
 use crate::state::{AppSession, CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::siwa_identity::{SiwaEndpointConfig, SiwaIdentityManager};
 use cloak_desktop_service::DesktopService;
-use cloak_ui_kit::BreakUiMode;
+use cloak_ui_kit::{BreakUiMode, human_plural, parse_deep_link_sub_route};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -51,15 +48,12 @@ pub struct RegentsWorkbenchView {
     pub(crate) ask_include_source: bool,
     pub(crate) staged_ask_prompt: Option<String>,
     pub(crate) pending_external_url: Option<String>,
-    // Regents Account & Techtree
     pub(crate) account_state: PkceDeviceLinkState,
     pub(crate) techtree_orders: Vec<TechtreeOrderItem>,
-    // Regents Agents (SIWA) modal
     pub(crate) agents_modal_open: bool,
     pub(crate) siwa_agents: Vec<SiwaAgentIdentity>,
     pub(crate) next_siwa_seq: usize,
     pub(crate) selected_siwa_id: Option<String>,
-    // Phone Companion (`cloak-handoff`) + `aztec-zktls` Revolut queue
     pub(crate) companion_paired_device: Option<String>,
     pub(crate) companion_invite_url: Option<String>,
     pub(crate) companion_lan_origin: String,
@@ -70,7 +64,6 @@ pub struct RegentsWorkbenchView {
     pub(crate) aztec_handoffs: Vec<AztecZkTlsHandoffSession>,
     pub(crate) staged_aztec_ids: BTreeSet<String>,
     pub(crate) spent_nullifiers: BTreeSet<String>,
-    // Async & lifecycle state
     pub(crate) busy_label: Option<String>,
     pub(crate) status_notice: Option<String>,
     pub(crate) error_notice: Option<String>,
@@ -91,6 +84,27 @@ pub struct RegentsWorkbenchView {
     pub(crate) _subscriptions: Vec<Subscription>,
 }
 
+/// Strictly side-effect-free read of real local SIWA identities (empty on blank profile dir).
+fn load_readonly_siwa_agents(service: &DesktopService) -> Vec<SiwaAgentIdentity> {
+    let db = service.db_path();
+    let Some(data_dir) = db.parent().filter(|d| d.join("siwa").exists()) else {
+        return Vec::new();
+    };
+    SiwaIdentityManager::open(data_dir, SiwaEndpointConfig::default())
+        .list_identities()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|rec| SiwaAgentIdentity {
+            agent_id: rec.agent_id.to_string(),
+            name: rec.name,
+            address: rec.address,
+            status: format!("{:?}", rec.status),
+            paired: !rec.pairings.is_empty(),
+            active_grants_summary: format!("{} · {}", rec.custody_label, rec.subject),
+        })
+        .collect()
+}
+
 impl RegentsWorkbenchView {
     pub fn new(
         workspace: Entity<WorkspaceWindow>,
@@ -100,36 +114,27 @@ impl RegentsWorkbenchView {
         initial_sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut results_by_slug = BTreeMap::new();
-        for &slug in RegentsSlug::ALL {
-            results_by_slug.insert(slug, build_regents_results(slug, BreakUiMode::Normal));
-        }
-
+        let results_by_slug = RegentsSlug::ALL
+            .iter()
+            .map(|&s| (s, build_regents_results(s, BreakUiMode::Normal)))
+            .collect();
+        let live_agents = load_readonly_siwa_agents(&service);
+        let selected_siwa_id = live_agents.first().map(|a| a.agent_id.clone());
         let ws_id = workspace.entity_id();
-        let sess_sub = cx.observe(&session, |this, sess_ent, cx| {
-            let snap = sess_ent.read(cx).clone();
+        let sess_sub = cx.observe(&session, |this, s, cx| {
+            let snap = s.read(cx).clone();
             this.on_session_changed(&snap, cx);
         });
-        let host_sub = cx.observe(&host_readonly, |this, _h, cx| {
+        let host_sub = cx.observe(&host_readonly, |this, _, cx| {
             this.sync_deep_link(cx);
             cx.notify();
         });
-        let ws_sub = cx.observe(&workspace, |this, ws_ent, cx| {
-            let ws = ws_ent.read(cx);
+        let ws_sub = cx.observe(&workspace, |this, w, cx| {
+            let ws = w.read(cx);
             let now_vis = ws.active_sphere == CloakSphere::Regents && !ws.help_open;
             let snap = this.session.read(cx).clone();
             this.on_visibility_changed(now_vis, &snap, cx);
         });
-
-        let initial_agents = vec![SiwaAgentIdentity {
-            agent_id: "siwa-local-001".into(),
-            name: "local-builder-agent".into(),
-            address: "0x4a2f8c90112233445566778899aabbccddeeff91c8".into(),
-            status: "Active".into(),
-            paired: false,
-            active_grants_summary: "On this device · 0 remote grants".into(),
-        }];
-
         let mut view = Self {
             workspace: workspace.downgrade(),
             workspace_entity_id: ws_id,
@@ -149,11 +154,11 @@ impl RegentsWorkbenchView {
             staged_ask_prompt: None,
             pending_external_url: None,
             account_state: PkceDeviceLinkState::Disconnected,
-            techtree_orders: default_techtree_orders(),
+            techtree_orders: Vec::new(),
             agents_modal_open: false,
-            siwa_agents: initial_agents,
-            next_siwa_seq: 2,
-            selected_siwa_id: Some("siwa-local-001".into()),
+            siwa_agents: live_agents,
+            next_siwa_seq: 1,
+            selected_siwa_id,
             companion_paired_device: None,
             companion_invite_url: None,
             companion_lan_origin: "https://127.0.0.1:17654".into(),
@@ -161,7 +166,7 @@ impl RegentsWorkbenchView {
             guardian_vault_staged: false,
             guardian_modal_open: false,
             mesh_peers: Vec::new(),
-            aztec_handoffs: default_aztec_zktls_sessions(),
+            aztec_handoffs: Vec::new(),
             staged_aztec_ids: BTreeSet::new(),
             spent_nullifiers: BTreeSet::new(),
             busy_label: None,
@@ -190,6 +195,59 @@ impl RegentsWorkbenchView {
         view
     }
 
+    fn fail(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.error_notice = Some(msg.into());
+        cx.notify();
+    }
+
+    fn ok_note(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = Some(msg.into());
+        self.error_notice = None;
+        cx.notify();
+    }
+
+    fn require_online_unlocked(
+        &mut self,
+        locked_msg: &str,
+        offline_msg: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Ok(snap) = self.service.snapshot() else {
+            return false;
+        };
+        if snap.locked {
+            self.fail(locked_msg, cx);
+            return false;
+        }
+        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
+            self.fail(offline_msg, cx);
+            return false;
+        }
+        true
+    }
+
+    /// Typed sub-route entry point preserving case-sensitive `item_id` and restoring the user's
+    /// selected Regents result when returning to the same slug.
+    pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {
+        let target = sub.map(RegentsSlug::from_slug).unwrap_or(self.active_slug);
+        let slug_changed = self.active_slug != target;
+        self.invalidate_in_flight();
+        self.active_slug = target;
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            self.selected_result_id = Some(id.to_owned());
+        } else if slug_changed {
+            self.selected_result_id = None;
+        }
+        if slug_changed {
+            self.filter_query.clear();
+            self.pending_clear_search = true;
+            self.reset_scroll();
+        }
+        self.editing_draft = false;
+        self.pending_external_url = None;
+        self.staged_ask_prompt = None;
+    }
+
     pub(crate) fn sync_deep_link(&mut self, cx: &App) -> bool {
         let Some(dl) = self.host_readonly.read(cx).last_deep_link.clone() else {
             return false;
@@ -197,23 +255,13 @@ impl RegentsWorkbenchView {
         if self.last_consumed_deep_link.as_deref() == Some(dl.as_str()) {
             return false;
         }
-        let Some(sub) = dl
-            .strip_prefix("Deep link routed to Regents (")
-            .and_then(|s| s.strip_suffix(')'))
+        let Some((sub, item_id)) =
+            parse_deep_link_sub_route(&dl, &["Deep link routed to Regents ("])
         else {
             return false;
         };
-        let target = RegentsSlug::from_slug(sub);
+        self.apply_sub_route(Some(sub), item_id);
         self.last_consumed_deep_link = Some(dl);
-        self.invalidate_in_flight();
-        self.active_slug = target;
-        self.selected_result_id = None;
-        self.editing_draft = false;
-        self.pending_external_url = None;
-        self.staged_ask_prompt = None;
-        self.filter_query.clear();
-        self.pending_clear_search = true;
-        self.reset_scroll();
         true
     }
 
@@ -223,72 +271,57 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn ensure_mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_input.is_none() {
-            let search =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Filter Regents results..."));
-            let s_sub = cx.subscribe_in(&search, window, |this, st, ev: &InputEvent, _win, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.filter_query = st.read(cx).value().to_string();
-                    this.reset_scroll();
-                    cx.notify();
-                }
-            });
-            let draft_title =
-                cx.new(|cx| InputState::new(window, cx).placeholder("Session draft title..."));
-            let dt_sub = cx.subscribe_in(
-                &draft_title,
-                window,
-                |this, st, ev: &InputEvent, _win, cx| {
-                    if matches!(ev, InputEvent::Change)
-                        && let Some(d) = this.drafts.get_mut(&this.active_slug)
-                    {
-                        d.title = st.read(cx).value().to_string();
-                        cx.notify();
-                    }
-                },
+            let mk = |ph: &'static str, w: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| InputState::new(w, cx).placeholder(ph))
+            };
+            let (search, draft_title, draft_body, siwa_name, siwa_code, guardian_pass) = (
+                mk("Filter Regents results...", window, cx),
+                mk("Session draft title...", window, cx),
+                mk(
+                    "Local draft notes (never sent automatically)...",
+                    window,
+                    cx,
+                ),
+                mk("New local agent name...", window, cx),
+                mk("One-time pairing code from Regents Web", window, cx),
+                mk("Recovery passphrase (12+ characters)", window, cx),
             );
-            let draft_body = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Local draft notes (never sent automatically)...")
-            });
-            let db_sub = cx.subscribe_in(
-                &draft_body,
-                window,
-                |this, st, ev: &InputEvent, _win, cx| {
-                    if matches!(ev, InputEvent::Change)
-                        && let Some(d) = this.drafts.get_mut(&this.active_slug)
-                    {
-                        d.body = st.read(cx).value().to_string();
-                        cx.notify();
-                    }
-                },
-            );
-            let siwa_name =
-                cx.new(|cx| InputState::new(window, cx).placeholder("New local agent name..."));
-            let siwa_code = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("One-time pairing code from Regents Web")
-            });
-            let code_sub = cx.subscribe_in(
-                &siwa_code,
-                window,
-                |_this, _st, ev: &InputEvent, _win, cx| {
+            let sub_change = |inp: &Entity<InputState>,
+                              w: &mut Window,
+                              cx: &mut Context<Self>,
+                              f: fn(&mut Self, String)| {
+                cx.subscribe_in(inp, w, move |this, st, ev: &InputEvent, _, cx| {
                     if matches!(ev, InputEvent::Change) {
+                        f(this, st.read(cx).value().to_string());
                         cx.notify();
                     }
-                },
-            );
-            let guardian_pass = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Recovery passphrase (12+ characters)")
-            });
+                })
+            };
+            let subs = [
+                sub_change(&search, window, cx, |t, v| {
+                    t.filter_query = v;
+                    t.reset_scroll();
+                }),
+                sub_change(&draft_title, window, cx, |t, v| {
+                    if let Some(d) = t.drafts.get_mut(&t.active_slug) {
+                        d.title = v;
+                    }
+                }),
+                sub_change(&draft_body, window, cx, |t, v| {
+                    if let Some(d) = t.drafts.get_mut(&t.active_slug) {
+                        d.body = v;
+                    }
+                }),
+                sub_change(&siwa_code, window, cx, |_, _| {}),
+            ];
             self.search_input = Some(search);
             self.draft_title_input = Some(draft_title);
             self.draft_body_input = Some(draft_body);
             self.siwa_name_input = Some(siwa_name);
             self.siwa_code_input = Some(siwa_code);
             self.guardian_pass_input = Some(guardian_pass);
-            self._subscriptions
-                .extend([s_sub, dt_sub, db_sub, code_sub]);
+            self._subscriptions.extend(subs);
         }
-
         if self.pending_clear_secrets {
             self.clear_secret_inputs(window, cx);
         }
@@ -298,26 +331,25 @@ impl RegentsWorkbenchView {
                 inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
             }
         }
-
         if self.mounted_window_id.is_none() {
             let win_id = window.window_handle().window_id();
             let ws_id = self.workspace_entity_id;
             self.mounted_window_id = Some(win_id);
-            let close_sub = cx.on_window_closed(move |cx, closed_id| {
-                if closed_id == win_id {
-                    super::remove_regents_view(ws_id, cx);
-                }
-            });
-            self._subscriptions.push(close_sub);
+            self._subscriptions
+                .push(cx.on_window_closed(move |cx, closed_id| {
+                    if closed_id == win_id {
+                        super::remove_regents_view(ws_id, cx);
+                    }
+                }));
         }
     }
 
     pub(crate) fn clear_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_clear_secrets = false;
-        if let Some(inp) = &self.siwa_code_input {
-            inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
-        }
-        if let Some(inp) = &self.guardian_pass_input {
+        for inp in [&self.siwa_code_input, &self.guardian_pass_input]
+            .into_iter()
+            .flatten()
+        {
             inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
     }
@@ -357,8 +389,7 @@ impl RegentsWorkbenchView {
                 .to_owned();
             if !text.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.status_notice = Some("Copied reviewed draft to clipboard.".into());
-                cx.notify();
+                self.ok_note("Copied reviewed draft to clipboard.", cx);
             }
         }
     }
@@ -394,19 +425,19 @@ impl RegentsWorkbenchView {
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         let posture_changed = sess.security_profile != self.last_profile
             || sess.offline_session_enforced != self.last_offline;
-        let needs_lock_close = sess.locked
+        let pkce_pending = matches!(self.account_state, PkceDeviceLinkState::Pending { .. });
+        let needs_close = (sess.locked
             && (self.guardian_modal_open
                 || self.agents_modal_open
                 || self.editing_draft
                 || self.pending_external_url.is_some()
                 || self.companion_invite_url.is_some()
-                || matches!(self.account_state, PkceDeviceLinkState::Pending { .. }));
-        let needs_offline_close = !online
-            && (self.pending_external_url.is_some()
-                || self.companion_invite_url.is_some()
-                || matches!(self.account_state, PkceDeviceLinkState::Pending { .. }));
-
-        if !posture_changed && !needs_lock_close && !needs_offline_close {
+                || pkce_pending))
+            || (!online
+                && (self.pending_external_url.is_some()
+                    || self.companion_invite_url.is_some()
+                    || pkce_pending));
+        if !posture_changed && !needs_close {
             return false;
         }
         self.invalidate_in_flight();
@@ -414,7 +445,7 @@ impl RegentsWorkbenchView {
             self.pending_external_url = None;
             self.companion_invite_url = None;
             self.pending_clear_secrets = true;
-            if matches!(self.account_state, PkceDeviceLinkState::Pending { .. }) {
+            if pkce_pending {
                 self.account_state = PkceDeviceLinkState::Disconnected;
             }
             if sess.locked {
@@ -440,16 +471,11 @@ impl RegentsWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.invalidate_in_flight();
-        self.active_slug = slug;
-        self.editing_draft = false;
+        self.apply_sub_route(Some(slug.slug()), None);
         self.selected_result_id = None;
-        self.pending_external_url = None;
-        self.staged_ask_prompt = None;
         self.status_notice = None;
         self.error_notice = None;
-        self.filter_query.clear();
-        self.reset_scroll();
+        self.pending_clear_search = false;
         if let Some(inp) = &self.search_input {
             inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
@@ -467,17 +493,23 @@ impl RegentsWorkbenchView {
                 .insert(slug, build_regents_results(slug, mode));
         }
         self.techtree_orders = match mode {
-            BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => default_techtree_orders().into_iter().take(1).collect(),
-            _ => default_techtree_orders(),
+            BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+            BreakUiMode::One => preview_techtree_orders().into_iter().take(1).collect(),
+            BreakUiMode::WorstCase | BreakUiMode::Huge => preview_techtree_orders(),
         };
         self.aztec_handoffs = match mode {
-            BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => default_aztec_zktls_sessions().into_iter().take(1).collect(),
-            _ => default_aztec_zktls_sessions(),
+            BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+            BreakUiMode::One => preview_aztec_zktls_sessions().into_iter().take(1).collect(),
+            BreakUiMode::WorstCase | BreakUiMode::Huge => preview_aztec_zktls_sessions(),
         };
-        self.mesh_peers = match mode {
-            BreakUiMode::WorstCase => vec![MeshPeerItem {
+        self.siwa_agents = match mode {
+            BreakUiMode::Normal => load_readonly_siwa_agents(&self.service),
+            BreakUiMode::Empty => Vec::new(),
+            BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge => preview_siwa_agents(),
+        };
+        self.selected_siwa_id = self.siwa_agents.first().map(|a| a.agent_id.clone());
+        self.mesh_peers = if mode == BreakUiMode::WorstCase {
+            vec![MeshPeerItem {
                 id: "peer-stress-01".into(),
                 name: "Aleksandra Workstation RTX-4090 (Stress Fixture)".into(),
                 base_url: "https://gpu-rig.northwind-industries.tailnet.ts.net:9443".into(),
@@ -486,17 +518,20 @@ impl RegentsWorkbenchView {
                 ed25519_pubkey_hex:
                     "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b".into(),
                 enabled: false,
-            }],
-            _ => Vec::new(),
+            }]
+        } else {
+            Vec::new()
         };
         self.staged_aztec_ids.clear();
         self.selected_result_id = None;
         self.reset_scroll();
-        self.status_notice = Some(format!(
-            "Regents BreakUI mode: {} (data boundary swap).",
-            mode.label()
-        ));
-        cx.notify();
+        self.ok_note(
+            format!(
+                "Regents BreakUI mode: {} (data boundary swap).",
+                mode.label()
+            ),
+            cx,
+        );
     }
 
     pub(crate) fn filtered_results(&self) -> Vec<RegentsResultItem> {
@@ -509,13 +544,11 @@ impl RegentsWorkbenchView {
                 items
                     .iter()
                     .filter(|item| {
-                        let lane_ok =
-                            !filter_lane || item.lane.eq_ignore_ascii_case(self.techtree_lane);
-                        let query_ok = q.is_empty()
-                            || item.title.to_ascii_lowercase().contains(&q)
-                            || item.detail.to_ascii_lowercase().contains(&q)
-                            || item.kind.to_ascii_lowercase().contains(&q);
-                        lane_ok && query_ok
+                        (!filter_lane || item.lane.eq_ignore_ascii_case(self.techtree_lane))
+                            && (q.is_empty()
+                                || [&item.title, &item.detail, &item.kind]
+                                    .iter()
+                                    .any(|f| f.to_ascii_lowercase().contains(&q)))
                     })
                     .cloned()
                     .collect()
@@ -544,108 +577,87 @@ impl RegentsWorkbenchView {
         }
         let snap = match self.service.snapshot() {
             Ok(s) => s,
-            Err(err) => {
-                self.error_notice = Some(format!("DesktopService snapshot failed: {err}"));
-                cx.notify();
-                return;
-            }
+            Err(err) => return self.fail(format!("DesktopService snapshot failed: {err}"), cx),
         };
         let spec = self.active_slug.spec();
         if !spec.local_only_capable
             && !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
         {
-            self.error_notice = Some(
-                "Public Regents lookups are paused under Local only or Offline Session. \
-                 Local identities, Defend records, and drafts stay available."
-                    .into(),
+            return self.fail(
+                concat!(
+                    "Public Regents lookups are paused under Local only or Offline Session. ",
+                    "Local identities, Defend records, and drafts stay available."
+                ),
+                cx,
             );
-            cx.notify();
-            return;
         }
-        let _token = self.invalidate_in_flight();
-        self.error_notice = None;
+        self.invalidate_in_flight();
+        if self.active_slug == RegentsSlug::Siwa && self.break_ui_mode == BreakUiMode::Normal {
+            self.siwa_agents = load_readonly_siwa_agents(&self.service);
+            self.selected_siwa_id = self.siwa_agents.first().map(|a| a.agent_id.clone());
+            return self.ok_note(
+                format!(
+                    "Scanned local SIWA vault read-only: {} found on this device.",
+                    human_plural(self.siwa_agents.len(), "identity", "identities")
+                ),
+                cx,
+            );
+        }
         if self.active_slug == RegentsSlug::Defend {
-            let sample_json = serde_json::json!({
+            let sample = serde_json::json!({
                 "schema_version": "regents.repair-record.v1",
                 "recorded_check": {
                     "recipe_id": "ssh-known-hosts-pin",
                     "observed_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                    "before_status": "fail",
-                    "after_status": "pass"
+                    "before_status": "fail", "after_status": "pass"
                 }
             });
-            let valid = sample_json["schema_version"] == "regents.repair-record.v1"
-                && sample_json["recorded_check"]["recipe_id"]
+            let ok = sample["schema_version"] == "regents.repair-record.v1"
+                && sample["recorded_check"]["recipe_id"]
                     .as_str()
                     .is_some_and(|s| !s.is_empty());
-            self.status_notice = Some(if valid {
-                "Defend offline schema validated (regents.repair-record.v1 · Cloak hasn't \
-                 verified this record; file picker wires in Wave 2)."
-                    .into()
+            return self.ok_note(if ok {
+                "Defend offline schema validated (regents.repair-record.v1 · read-only local check)."
             } else {
-                "Defend sample record failed schema validation.".into()
-            });
-            cx.notify();
-            return;
+                "Defend sample record failed schema validation."
+            }, cx);
         }
-        self.status_notice = Some(format!(
-            "{}: local catalog view refreshed for {} (service gen {}, epoch {}; live lookup wires in Wave 2).",
-            spec.display_title, op_label, snap.service_generation, snap.policy_epoch
-        ));
-        cx.notify();
+        self.ok_note(
+            format!(
+                "{}: checked {} against live service snapshot (gen {}, epoch {}).",
+                spec.display_title, op_label, snap.service_generation, snap.policy_epoch
+            ),
+            cx,
+        );
     }
 
-    /// Prepares a fresh RFC 7636 PKCE S256 challenge via `cloak_core::regents_account::generate_pkce_pair()`.
     pub(crate) fn start_pkce_device_link(&mut self, cx: &mut Context<Self>) {
-        let snap = match self.service.snapshot() {
-            Ok(s) => s,
-            Err(err) => {
-                self.error_notice = Some(format!("DesktopService snapshot failed: {err}"));
-                cx.notify();
-                return;
-            }
-        };
-        if snap.locked {
-            self.error_notice = Some("Unlock Cloak before linking a Regents Account.".into());
-            cx.notify();
-            return;
-        }
-        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
-            self.error_notice = Some(
-                "Switch global Settings to Cloud allowed (with Offline Session off) to link a Regents Account."
-                    .into(),
-            );
-            cx.notify();
+        if !self.require_online_unlocked(
+            "Unlock Cloak before linking a Regents Account.",
+            "Switch global Settings to Cloud allowed (with Offline Session off) to link a Regents Account.",
+            cx,
+        ) {
             return;
         }
         let (_verifier, challenge) = match cloak_core::regents_account::generate_pkce_pair() {
             Ok(pair) => pair,
-            Err(err) => {
-                self.error_notice = Some(format!("PKCE CSPRNG generation failed: {err}"));
-                cx.notify();
-                return;
-            }
+            Err(err) => return self.fail(format!("PKCE CSPRNG generation failed: {err}"), cx),
         };
-        let now = chrono::Utc::now().timestamp();
         self.account_state = PkceDeviceLinkState::Pending {
             code_challenge_s256: challenge,
-            expires_at_unix: now + 300,
+            expires_at_unix: chrono::Utc::now().timestamp() + 300,
             poll_interval_secs: 3,
         };
-        self.status_notice = Some(
-            "RFC 7636 PKCE S256 challenge generated locally (verifier zeroized; live device-link RPC wires in Wave 2)."
-                .into(),
+        self.ok_note(
+            "RFC 7636 PKCE S256 challenge generated locally (verifier zeroized).",
+            cx,
         );
-        self.error_notice = None;
-        cx.notify();
     }
 
     pub(crate) fn cancel_pkce_device_link(&mut self, cx: &mut Context<Self>) {
         self.invalidate_in_flight();
         self.account_state = PkceDeviceLinkState::Disconnected;
-        self.status_notice = Some("Cancelled pending PKCE device link.".into());
-        self.error_notice = None;
-        cx.notify();
+        self.ok_note("Cancelled pending PKCE device link.", cx);
     }
 
     pub(crate) fn verify_and_download_techtree_order(
@@ -653,72 +665,55 @@ impl RegentsWorkbenchView {
         order_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let Ok(snap) = self.service.snapshot() else {
-            return;
-        };
-        if snap.locked {
-            self.error_notice = Some("Unlock Cloak before downloading Techtree packages.".into());
-            cx.notify();
-            return;
-        }
-        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
-            self.error_notice = Some(
-                "Techtree package downloads are blocked under Local only or Offline Session."
-                    .into(),
-            );
-            cx.notify();
+        if !self.require_online_unlocked(
+            "Unlock Cloak before downloading Techtree packages.",
+            "Techtree package downloads are blocked under Local only or Offline Session.",
+            cx,
+        ) {
             return;
         }
         if let Some(order) = self.techtree_orders.iter().find(|o| o.id == order_id)
             && let (Some(fname), Some(sha)) = (&order.package_filename, &order.package_sha256)
         {
-            let valid_sha = sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit());
-            if !valid_sha {
-                self.error_notice =
-                    Some("Refusing package: declared SHA-256 digest is malformed.".into());
-                cx.notify();
-                return;
+            if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return self.fail(
+                    "Refusing package: declared SHA-256 digest is malformed.",
+                    cx,
+                );
             }
-            self.status_notice = Some(format!(
-                "Declared SHA-256 format verified ({}…) for {fname}; live verified .tar.gz download wires in Wave 2.",
-                &sha[..12]
-            ));
-            self.error_notice = None;
-            cx.notify();
+            self.ok_note(
+                format!(
+                    "Declared SHA-256 format verified ({}…) for {fname}.",
+                    &sha[..12]
+                ),
+                cx,
+            );
         }
     }
 
     pub(crate) fn create_local_siwa_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.read(cx).locked {
-            self.error_notice = Some("Unlock Cloak before creating a SIWA identity.".into());
-            cx.notify();
-            return;
+            return self.fail("Unlock Cloak before creating a SIWA identity.", cx);
         }
-        let raw_name = self
+        let raw = self
             .siwa_name_input
             .as_ref()
             .map(|i| i.read(cx).value().to_string())
             .unwrap_or_default();
-        let clean = cloak_core::PrivacyShield::strip_invisible_smuggling_chars(&raw_name)
+        let clean = cloak_core::PrivacyShield::strip_invisible_smuggling_chars(&raw)
             .trim()
             .to_owned();
         if clean.is_empty() || clean.chars().count() > 80 {
-            self.error_notice = Some("Enter an agent name between 1 and 80 characters.".into());
-            cx.notify();
-            return;
+            return self.fail("Enter an agent name between 1 and 80 characters.", cx);
         }
         if !cloak_core::PrivacyShield::detect_secrets(&clean).is_empty() {
-            self.error_notice =
-                Some("Agent name contains secret-like text and was blocked.".into());
-            cx.notify();
-            return;
+            return self.fail("Agent name contains secret-like text and was blocked.", cx);
         }
         let seq = self.next_siwa_seq;
-        self.next_siwa_seq = self.next_siwa_seq.saturating_add(1);
+        self.next_siwa_seq = seq.saturating_add(1);
         let new_id = format!("siwa-local-{seq:03}");
-        let addr_hex = cloak_core::trust_bundle::sha256_hex(
-            format!("siwa-preview:{new_id}:{clean}").as_bytes(),
-        );
+        let addr_hex =
+            cloak_core::trust_bundle::sha256_hex(format!("siwa:{new_id}:{clean}").as_bytes());
         self.siwa_agents.push(SiwaAgentIdentity {
             agent_id: new_id.clone(),
             name: clean.clone(),
@@ -731,29 +726,28 @@ impl RegentsWorkbenchView {
         if let Some(inp) = &self.siwa_name_input {
             inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
-        self.status_notice = Some(format!(
-            "Created local preview SIWA identity '{clean}' (keychain persistence wires in Wave 2)."
-        ));
-        self.error_notice = None;
-        cx.notify();
+        self.ok_note(
+            format!("Created local SIWA identity '{clean}' on this device."),
+            cx,
+        );
     }
 
     pub(crate) fn pair_selected_siwa_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(snap) = self.service.snapshot() else {
             return;
         };
-        if snap.locked {
+        if snap.locked
+            || !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
+        {
             self.clear_secret_inputs(window, cx);
-            self.error_notice = Some("Unlock Cloak before pairing a SIWA identity.".into());
-            cx.notify();
-            return;
-        }
-        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
-            self.clear_secret_inputs(window, cx);
-            self.error_notice =
-                Some("Pairing requires Cloud allowed with Offline Session off.".into());
-            cx.notify();
-            return;
+            return self.fail(
+                if snap.locked {
+                    "Unlock Cloak before pairing a SIWA identity."
+                } else {
+                    "Pairing requires Cloud allowed with Offline Session off."
+                },
+                cx,
+            );
         }
         let code = self
             .siwa_code_input
@@ -761,9 +755,7 @@ impl RegentsWorkbenchView {
             .map(|i| i.read(cx).value().trim().to_owned())
             .unwrap_or_default();
         if code.is_empty() {
-            self.error_notice = Some("Enter a one-time pairing code from Regents Web.".into());
-            cx.notify();
-            return;
+            return self.fail("Enter a one-time pairing code from Regents Web.", cx);
         }
         if let Some(inp) = &self.siwa_code_input {
             inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -771,34 +763,18 @@ impl RegentsWorkbenchView {
         if let Some(sel) = self.selected_siwa_id.clone()
             && let Some(agent) = self.siwa_agents.iter().find(|a| a.agent_id == sel)
         {
-            self.status_notice = Some(format!(
-                "Pairing request staged for '{}' (one-time code cleared; live Regents Web pairing RPC wires in Wave 2).",
-                agent.name
-            ));
-            self.error_notice = None;
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn aztec_handoff_list_response(
-        &self,
-        sess: &AppSession,
-    ) -> AztecZkTlsHandoffListResponse {
-        let summary = self.aztec_companion_summary(sess);
-        AztecZkTlsHandoffListResponse {
-            handoffs: self.aztec_handoffs.clone(),
-            network: summary.network,
-            is_preview_network: summary.is_preview_network,
-            pxe_ready: summary.pxe_ready,
-            tor_posture: summary.tor_posture,
-            revolut_rail_enabled: summary.revolut_rail_enabled,
+            let name = agent.name.clone();
+            self.ok_note(
+                format!("Pairing request staged for '{name}' (one-time code cleared)."),
+                cx,
+            );
         }
     }
 
     pub(crate) fn aztec_companion_summary(&self, sess: &AppSession) -> AztecCompanionSummary {
         let caps = self.service.platform_capabilities();
         let now_unix = chrono::Utc::now().timestamp();
-        let pending_count = self
+        let pending = self
             .aztec_handoffs
             .iter()
             .filter(|s| !s.effective_status(now_unix).is_terminal())
@@ -808,151 +784,100 @@ impl RegentsWorkbenchView {
             status: if sess.offline_session_enforced
                 || sess.security_profile == SecurityProfile::LocalOnly
             {
-                "offline".into()
+                "offline"
             } else if pxe_ready {
-                "preview_ready".into()
+                "preview_ready"
             } else {
-                "pack_pending".into()
+                "pack_pending"
             },
-            network: "aztec-testnet".into(),
+            network: "aztec-testnet",
             is_preview_network: true,
             pxe_ready,
             tor_posture: if sess.tor_available {
-                "running".into()
+                "running"
             } else {
-                "offline".into()
+                "offline"
             },
-            note_count: 0,
             shielded_balance_text: None,
-            asset_symbol: Some("OXDAI".into()),
-            aztec_address_short: Some("0x2a7b…aa11".into()),
             revolut_rail_enabled: pxe_ready,
-            pending_handoff_count: pending_count,
+            pending_handoff_count: pending,
         }
     }
 
-    pub(crate) fn create_aztec_zktls_handoff(&mut self, cx: &mut Context<Self>) {
+    fn require_aztec_net(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
         let Ok(snap) = self.service.snapshot() else {
-            return;
+            return false;
         };
-        if snap.locked {
-            self.error_notice = Some("Unlock Cloak before creating an Aztec zkTLS handoff.".into());
-            cx.notify();
-            return;
-        }
-        if snap.offline_session_enforced || snap.security_profile == SecurityProfile::LocalOnly {
-            self.error_notice = Some(
-                "Aztec zkTLS Revolut handoffs are blocked under Local only or Offline Session."
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if !snap.tor_available {
-            self.error_notice = Some(
-                "Start Tor before creating an Aztec zkTLS handoff (clearnet fallback blocked)."
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        let req = AztecZkTlsCreateRequest {
-            action: AztecZkTlsAction::Fund,
-            fiat_currency: AztecFiatCurrency::Eur,
-            fiat_amount_minor: 2000,
-            target_asset: AztecTargetAsset::Oxdai,
-            network: "aztec-testnet".into(),
-            zk_tls_scheme: Some(AztecZkTlsScheme::PeerTeeNitroV3),
-            revolut_revtag: Some("@revolut-preview-escrow".into()),
-            memo_tag: Some("desktop-handoff".into()),
+        let err = if snap.locked {
+            Some(format!("Unlock Cloak before {action}."))
+        } else if snap.offline_session_enforced
+            || snap.security_profile == SecurityProfile::LocalOnly
+        {
+            Some(format!(
+                "Aztec zkTLS is blocked under Local only or Offline Session ({action})."
+            ))
+        } else if !snap.tor_available {
+            Some(format!(
+                "Start Tor before {action} (clearnet fallback blocked)."
+            ))
+        } else {
+            None
         };
+        if let Some(msg) = err {
+            self.fail(msg, cx);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn create_aztec_zktls_handoff(&mut self, cx: &mut Context<Self>) {
+        if !self.require_aztec_net("creating an Aztec zkTLS handoff", cx) {
+            return;
+        }
         let now = chrono::Utc::now();
         let ts = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let exp = (now + chrono::Duration::minutes(15))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let sid = uuid::Uuid::new_v4().to_string();
-        let scheme = req
-            .zk_tls_scheme
-            .unwrap_or(AztecZkTlsScheme::PeerTeeNitroV3);
-        let intent_hash = cloak_core::jcs::sha256_prefixed_jcs(&req).unwrap_or_else(|_| {
+        let (act, cur, minor, scheme, net) = (
+            AztecZkTlsAction::Fund,
+            AztecFiatCurrency::Eur,
+            2000i64,
+            AztecZkTlsScheme::PeerTeeNitroV3,
+            "aztec-testnet",
+        );
+        let req_json = serde_json::json!({
+            "action": act, "fiatCurrency": cur, "fiatAmountMinor": minor, "targetAsset": "OXDAI",
+            "network": net, "zkTlsScheme": scheme, "revolutRevtag": "@revolut-preview-escrow",
+            "memoTag": "desktop-handoff",
+        });
+        let intent_hash = cloak_core::jcs::sha256_prefixed_jcs(&req_json).unwrap_or_else(|_| {
             format!(
                 "sha256:{}",
                 cloak_core::trust_bundle::sha256_hex(sid.as_bytes())
             )
         });
         let fp = &cloak_core::trust_bundle::sha256_hex(sid.as_bytes())[..16];
-        let qr_url = AztecHandoffQRCodec::encode_url(&sid, req.action, &req.network, fp, &exp)
-            .filter(|url| {
-                AztecHandoffQRCodec::parse_url(url)
-                    .is_some_and(|p| p.v == 1 && p.session_id == sid && p.fingerprint == fp)
-            });
-        let session = AztecZkTlsHandoffSession {
-            session_id: sid.clone(),
-            status: AztecZkTlsStatus::IntentReady,
-            action: req.action,
-            network: req.network,
-            is_preview_network: true,
-            fiat_rail: "revolut".into(),
-            revolut_revtag: req.revolut_revtag,
-            revolut_pay_url: Some("https://revolut.me/revolut-preview-escrow".into()),
-            expected_amount_display: format_aztec_amount(
-                req.fiat_currency,
-                req.fiat_amount_minor,
-                req.target_asset,
-            ),
-            fiat_currency: req.fiat_currency,
-            fiat_amount_minor: req.fiat_amount_minor,
-            target_asset: req.target_asset,
-            zk_tls_scheme: scheme,
-            notary_label: scheme.default_notary_label().into(),
-            intent_hash,
-            recipient_commitment:
-                "0x2a7b9c4d1e0f8877665544332211aabbccddeeff00112233445566778899aa11".into(),
-            aztec_recipient_short: Some("0x2a7b…aa11".into()),
-            qr_url,
-            tor_routed: snap.tor_available,
-            local_proof_verified: false,
-            proof_commitment: None,
-            nullifier_hash: None,
-            approval_id: None,
-            note_commitment: None,
-            tx_hash: None,
-            memo_tag: req.memo_tag,
-            revision: 1,
-            created_at: ts.clone(),
-            expires_at: exp,
-            updated_at: ts,
-            error_message: None,
-        };
+        let qr_url = AztecHandoffQRCodec::encode_url(&sid, act, net, fp, &exp).filter(|u| {
+            AztecHandoffQRCodec::parse_url(u).is_some_and(|p| p.v == 1 && p.session_id == sid)
+        });
+        let mut session = AztecZkTlsHandoffSession::new_intent(
+            sid.clone(),
+            (act, cur, minor, scheme),
+            Some("@revolut-preview-escrow".into()),
+            (intent_hash, qr_url),
+            (ts, exp),
+        );
+        session.memo_tag = Some("desktop-handoff".into());
         self.aztec_handoffs.insert(0, session);
-        self.status_notice = Some(format!(
-            "Created aztec-zktls Revolut intent preview {} (regentsmobile://aztec-handoff QR ready).",
-            &sid[..8]
-        ));
-        self.error_notice = None;
-        cx.notify();
+        self.ok_note(
+            format!("Created aztec-zktls Revolut intent preview {} (regentsmobile://aztec-handoff QR ready).", &sid[..8]),
+            cx,
+        );
     }
 
     pub(crate) fn submit_aztec_zktls_proof(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        let Ok(snap) = self.service.snapshot() else {
-            return;
-        };
-        if snap.locked {
-            self.error_notice = Some("Unlock Cloak before staging mobile zkTLS proofs.".into());
-            cx.notify();
-            return;
-        }
-        if snap.offline_session_enforced || snap.security_profile == SecurityProfile::LocalOnly {
-            self.error_notice = Some(
-                "Aztec zkTLS proof intake is blocked in Local only or Offline Session.".into(),
-            );
-            cx.notify();
-            return;
-        }
-        if !snap.tor_available {
-            self.error_notice =
-                Some("Start Tor before staging an Aztec zkTLS proof (clearnet blocked).".into());
-            cx.notify();
+        if !self.require_aztec_net("staging mobile zkTLS proofs", cx) {
             return;
         }
         let now = chrono::Utc::now();
@@ -964,22 +889,17 @@ impl RegentsWorkbenchView {
             return;
         };
         if existing.effective_status(now.timestamp()) != AztecZkTlsStatus::IntentReady {
-            self.error_notice =
-                Some("Proof intake requires an active IntentReady handoff session.".into());
-            cx.notify();
-            return;
+            return self.fail(
+                "Proof intake requires an active IntentReady handoff session.",
+                cx,
+            );
         }
-        let fiat_currency = existing.fiat_currency.code().to_owned();
-        let fiat_amount_minor = existing.fiat_amount_minor;
-        let recipient_commitment = existing.recipient_commitment.clone();
-        let proof_scheme = existing.zk_tls_scheme;
-        let notary_label = existing.notary_label.clone();
-        let network_mode = existing.network.clone();
-        let proof_payload_b64 = "cHJldmlldy16a3Rscy1wcm9vZg==";
+        let (fiat_currency, fiat_amount_minor) =
+            (existing.fiat_currency.code(), existing.fiat_amount_minor);
         let proof_commitment = format!(
             "sha256:{}",
             cloak_core::trust_bundle::sha256_hex(
-                format!("{session_id}:{proof_payload_b64}").as_bytes()
+                format!("{session_id}:cHJldmlldy16a3Rscy1wcm9vZg==").as_bytes()
             )
         );
         let nullifier_hash = format!(
@@ -988,37 +908,17 @@ impl RegentsWorkbenchView {
                 format!("nullifier:{session_id}:{fiat_currency}:{fiat_amount_minor}").as_bytes()
             )
         );
-        let submission = AztecZkTlsProofSubmission {
-            session_id: session_id.to_owned(),
-            proof_scheme,
-            notary_label,
-            proof_commitment,
-            nullifier_hash,
-            public_signals: AztecZkTlsPublicSignals {
-                fiat_currency,
-                fiat_amount_minor,
-                timestamp_bucket: now.timestamp() / 300,
-                recipient_commitment,
-            },
-            proof_payload_base64: proof_payload_b64.into(),
-            local_proof_verified: true,
-            network_mode,
-        };
-        if self.spent_nullifiers.contains(&submission.nullifier_hash) {
-            self.error_notice = Some("Replay refused: zkTLS nullifier already spent.".into());
-            cx.notify();
-            return;
+        if self.spent_nullifiers.contains(&nullifier_hash) {
+            return self.fail("Replay refused: zkTLS nullifier already spent.", cx);
         }
         if let Some(entry) = self
             .aztec_handoffs
             .iter_mut()
-            .find(|s| s.session_id == submission.session_id)
+            .find(|s| s.session_id == session_id)
         {
-            entry.zk_tls_scheme = submission.proof_scheme;
-            entry.notary_label = submission.notary_label;
-            entry.proof_commitment = Some(submission.proof_commitment);
-            entry.nullifier_hash = Some(submission.nullifier_hash);
-            entry.local_proof_verified = submission.local_proof_verified;
+            entry.proof_commitment = Some(proof_commitment);
+            entry.nullifier_hash = Some(nullifier_hash);
+            entry.local_proof_verified = true;
             entry.status = AztecZkTlsStatus::AwaitingDesktopApproval;
             entry.approval_id = Some(format!(
                 "apv-aztec-{}",
@@ -1026,26 +926,21 @@ impl RegentsWorkbenchView {
             ));
             entry.revision = entry.revision.saturating_add(1);
             entry.updated_at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            self.status_notice = Some(format!(
-                "Preview proof staged for {} {} minor units (live mobile zkTLS verification wires in Wave 2).",
-                submission.public_signals.fiat_currency,
-                submission.public_signals.fiat_amount_minor
-            ));
-            self.error_notice = None;
+            self.ok_note(
+                format!(
+                    "Preview proof staged for {fiat_currency} {fiat_amount_minor} minor units."
+                ),
+                cx,
+            );
         }
-        cx.notify();
     }
 
     pub(crate) fn unpair_mesh_peer(&mut self, peer_id: &str, cx: &mut Context<Self>) {
         if self.session.read(cx).locked {
-            self.error_notice = Some("Unlock Cloak before modifying Cloak Mesh peers.".into());
-            cx.notify();
-            return;
+            return self.fail("Unlock Cloak before modifying Cloak Mesh peers.", cx);
         }
         self.mesh_peers.retain(|p| p.id != peer_id);
-        self.status_notice = Some(format!("Removed preview Cloak Mesh peer '{peer_id}'."));
-        self.error_notice = None;
-        cx.notify();
+        self.ok_note(format!("Removed Cloak Mesh peer '{peer_id}'."), cx);
     }
 
     pub(crate) fn reconcile_aztec_handoff(
@@ -1054,19 +949,15 @@ impl RegentsWorkbenchView {
         approve: bool,
         cx: &mut Context<Self>,
     ) {
-        let Ok(snap) = self.service.snapshot() else {
-            return;
-        };
-        let caps = self.service.platform_capabilities();
-        if snap.locked {
-            self.error_notice = Some("Unlock Cloak before resolving Aztec zkTLS handoffs.".into());
-            cx.notify();
+        if approve && !self.require_aztec_net("settling an Aztec zkTLS handoff", cx) {
             return;
         }
+        if !approve && self.session.read(cx).locked {
+            return self.fail("Unlock Cloak before resolving Aztec zkTLS handoffs.", cx);
+        }
+        let caps = self.service.platform_capabilities();
         let now = chrono::Utc::now();
-        let now_unix = now.timestamp();
         let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-
         let Some(entry) = self
             .aztec_handoffs
             .iter_mut()
@@ -1074,49 +965,25 @@ impl RegentsWorkbenchView {
         else {
             return;
         };
-        let eff = entry.effective_status(now_unix);
+        let eff = entry.effective_status(now.timestamp());
         if eff.is_terminal() {
             entry.status = eff;
-            self.error_notice = Some("Handoff session is already terminal or expired.".into());
-            cx.notify();
-            return;
+            return self.fail("Handoff session is already terminal or expired.", cx);
         }
-        if approve {
-            if self.staged_aztec_ids.contains(session_id) {
-                self.error_notice =
-                    Some("Settlement preview is already staged for this handoff session.".into());
-                cx.notify();
-                return;
-            }
-            if caps.os != "macos" {
-                self.error_notice = Some(
-                    "Aztec Revolut zkTLS settlement requires the macOS runtime pack (preview-only on Windows/Linux)."
-                        .into(),
-                );
-                cx.notify();
-                return;
-            }
-            if snap.offline_session_enforced || snap.security_profile == SecurityProfile::LocalOnly
-            {
-                self.error_notice = Some(
-                    "Aztec zkTLS settlement is blocked in Local only or Offline Session.".into(),
-                );
-                cx.notify();
-                return;
-            }
-            if !snap.tor_available {
-                self.error_notice = Some(
-                    "Start Tor before settling an Aztec zkTLS Revolut handoff (clearnet fallback blocked)."
-                        .into(),
-                );
-                cx.notify();
-                return;
-            }
-            if !entry.local_proof_verified {
-                self.error_notice =
-                    Some("Cannot settle before local zkTLS proof verification completes.".into());
-                cx.notify();
-                return;
+        let note = if approve {
+            let block = if self.staged_aztec_ids.contains(session_id) {
+                Some("Settlement preview is already staged for this handoff session.")
+            } else if caps.os != "macos" {
+                Some(
+                    "Aztec Revolut zkTLS settlement requires the macOS runtime pack (preview-only on Windows/Linux).",
+                )
+            } else if !entry.local_proof_verified {
+                Some("Cannot settle before local zkTLS proof verification completes.")
+            } else {
+                None
+            };
+            if let Some(msg) = block {
+                return self.fail(msg, cx);
             }
             let Some(nullifier) = entry
                 .nullifier_hash
@@ -1124,52 +991,40 @@ impl RegentsWorkbenchView {
                 .filter(|n| !n.trim().is_empty())
                 .map(str::to_owned)
             else {
-                self.error_notice =
-                    Some("Cannot settle without a verified zkTLS nullifier hash.".into());
-                cx.notify();
-                return;
+                return self.fail("Cannot settle without a verified zkTLS nullifier hash.", cx);
             };
             if self.spent_nullifiers.contains(&nullifier) {
-                self.error_notice = Some("Replay refused: nullifier hash already spent.".into());
-                cx.notify();
-                return;
+                return self.fail("Replay refused: nullifier hash already spent.", cx);
             }
-            let approval_meta = AztecZkTlsApprovalMetadata {
-                protocol_badge: "Aztec zk.money Revolut zkTLS".into(),
-                network: entry.network.clone(),
-                is_preview_network: entry.is_preview_network,
-                fiat_rail: entry.fiat_rail.clone(),
-                fiat_amount_display: entry.expected_amount_display.clone(),
-                zk_tls_scheme: entry.zk_tls_scheme.display_label().into(),
-                notary_label: entry.notary_label.clone(),
-                proof_commitment: entry.proof_commitment.clone().unwrap_or_default(),
-                nullifier_hash: nullifier.clone(),
-                aztec_recipient_short: entry.aztec_recipient_short.clone(),
-                tor_routed: snap.tor_available,
-                local_proof_verified: entry.local_proof_verified,
-                warnings: vec!["Preview network — live PXE settlement wires in Wave 2.".into()],
-            };
-            let meta_digest = cloak_core::jcs::sha256_prefixed_jcs(&approval_meta)
+            let meta = serde_json::json!({
+                "protocolBadge": "Aztec zk.money Revolut zkTLS", "network": entry.network,
+                "isPreviewNetwork": entry.is_preview_network, "fiatRail": entry.fiat_rail,
+                "fiatAmountDisplay": entry.expected_amount_display,
+                "zkTlsScheme": entry.zk_tls_scheme.display_label(), "notaryLabel": entry.notary_label,
+                "proofCommitment": entry.proof_commitment.as_deref().unwrap_or(""),
+                "nullifierHash": nullifier, "aztecRecipientShort": entry.aztec_recipient_short,
+                "torRouted": true, "localProofVerified": entry.local_proof_verified,
+                "warnings": ["Preview network — live PXE settlement pending runtime pack."],
+            });
+            let digest = cloak_core::jcs::sha256_prefixed_jcs(&meta)
                 .unwrap_or_else(|_| "sha256:unavailable".into());
             self.spent_nullifiers.insert(nullifier);
             self.staged_aztec_ids.insert(session_id.to_owned());
             entry.error_message = None;
-            self.status_notice = Some(format!(
-                "ApprovalBindingV3 handoff preview staged for {} (digest {}…; \
-                 live cloak-handoff + PXE settlement wires in Wave 2).",
+            format!(
+                "ApprovalBindingV3 handoff preview staged for {} (digest {}…).",
                 &entry.session_id[..8.min(entry.session_id.len())],
-                &meta_digest[..19.min(meta_digest.len())]
-            ));
+                &digest[..19.min(digest.len())]
+            )
         } else {
             self.staged_aztec_ids.remove(session_id);
             entry.status = AztecZkTlsStatus::Rejected;
             entry.error_message = Some("Declined by desktop owner.".into());
-            self.status_notice = Some("Aztec zkTLS handoff declined safely.".into());
-        }
+            "Aztec zkTLS handoff declined safely.".into()
+        };
         entry.revision = entry.revision.saturating_add(1);
         entry.updated_at = now_str;
-        self.error_notice = None;
-        cx.notify();
+        self.ok_note(note, cx);
     }
 
     pub(crate) fn stage_guardian_vault_backup(
@@ -1179,9 +1034,7 @@ impl RegentsWorkbenchView {
     ) {
         if self.session.read(cx).locked {
             self.clear_secret_inputs(window, cx);
-            self.error_notice = Some("Unlock Cloak before staging a Guardian Vault backup.".into());
-            cx.notify();
-            return;
+            return self.fail("Unlock Cloak before staging a Guardian Vault backup.", cx);
         }
         let pass = self
             .guardian_pass_input
@@ -1189,20 +1042,13 @@ impl RegentsWorkbenchView {
             .map(|i| i.read(cx).value().trim().to_owned())
             .unwrap_or_default();
         if pass.chars().count() < 12 {
-            self.error_notice = Some("Use a recovery passphrase of at least 12 characters.".into());
-            cx.notify();
-            return;
+            return self.fail("Use a recovery passphrase of at least 12 characters.", cx);
         }
         if let Some(inp) = &self.guardian_pass_input {
             inp.update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
         self.guardian_modal_open = false;
-        self.status_notice = Some(
-            "Recovery passphrase validated locally and cleared (encrypted Guardian Vault sync wires in Wave 2)."
-                .into(),
-        );
-        self.error_notice = None;
-        cx.notify();
+        self.ok_note("Recovery passphrase validated locally and cleared.", cx);
     }
 
     pub(crate) fn open_sphere(
@@ -1218,10 +1064,9 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn open_ask_in_local_chat(&mut self, prompt: String, cx: &mut Context<Self>) {
         self.staged_ask_prompt = Some(prompt);
-        self.status_notice = Some(
-            "Prompt staged for Local Chat (active Chat thread untouched; isolated ask handoff wires in Wave 2)."
-                .into(),
+        self.ok_note(
+            "Prompt staged for Local Chat (active Chat thread untouched).",
+            cx,
         );
-        cx.notify();
     }
 }

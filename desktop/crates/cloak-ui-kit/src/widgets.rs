@@ -1,0 +1,647 @@
+//! Composable responsive UI primitives, shared `/break-ui` fixtures, and per-window lifecycle helpers.
+
+use crate::{
+    BreakUiMode, NoticeTone, labeled_stack, metric_tile, notice_banner, quiet_value,
+    rounded_surface, row_divider, section_header, settings_group,
+};
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+/// Shared `/break-ui` worst-case stress strings reused across spheres.
+pub const WORST_NAME: &str = "Aleksandra Wiśniewska-Kowalczyk · 日本語ドキュメント · Tiếng Việt";
+pub const WORST_EMAIL: &str = "bartholomew.fitzgerald@northwind-industries-holdings.example.com";
+pub const WORST_URL: &str =
+    "https://huggingface.co/northwind-holdings/DeepSeek-V4.1-GGUF/resolve/9f8e7d6c/model-01.gguf";
+pub const WORST_HASH: &str =
+    "sha256:9f4e2a8c7d10b4c6f891a2e554d0c7e138b6a192e5f0d8a3c4b712e904a6c11f";
+pub const WORST_CJK_RTL: &str = "日本語・한국어・Tiếng Việt Kiểm Tra · مرحبا بالعالم";
+
+/// Parses pipe-delimited fixture rows with at least `min_cols` fields.
+pub fn pipe_parse<T>(rows: &[&str], min_cols: usize, f: impl Fn(&[&str]) -> T) -> Vec<T> {
+    rows.iter()
+        .filter_map(|raw| {
+            let p: Vec<&str> = raw.split('|').collect();
+            (p.len() >= min_cols).then(|| f(&p))
+        })
+        .collect()
+}
+
+pub const fn pick<'a>(cond: bool, t: &'a str, f: &'a str) -> &'a str {
+    if cond { t } else { f }
+}
+
+pub fn scroll_pane(id: impl Into<ElementId>) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .size_full()
+        .min_w_0()
+        .p_4()
+        .gap_3()
+        .overflow_y_scroll()
+}
+
+pub fn empty_group(
+    id: impl Into<ElementId>,
+    msg: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    settings_group(id, cx).p_3().child(quiet_value(msg, cx))
+}
+
+pub fn check_row(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    spec: (impl Into<ElementId>, impl Into<SharedString>, bool, bool),
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let label: SharedString = spec.1.into();
+    let cb = Checkbox::new(spec.0)
+        .label(label)
+        .checked(spec.2)
+        .disabled(spec.3)
+        .on_change(on_change);
+    adaptive_row(title, Some(subtitle.into()), cb, cx).into_any_element()
+}
+
+pub fn switch_row(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    spec: (impl Into<ElementId>, bool, bool),
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let sw = Switch::new(spec.0)
+        .checked(spec.1)
+        .disabled(spec.2)
+        .on_click(on_click);
+    adaptive_row(title, Some(subtitle.into()), sw, cx).into_any_element()
+}
+
+pub fn metrics_rows<L, V, S>(rows: impl IntoIterator<Item = (L, V, S)>, cx: &App) -> Div
+where
+    L: Into<SharedString>,
+    V: Into<SharedString>,
+    S: Into<SharedString>,
+{
+    h_flex().w_full().min_w_0().gap_2().flex_wrap().children(
+        rows.into_iter()
+            .map(|(l, v, s)| metric_tile(l.into(), v.into(), Some(s.into()), cx)),
+    )
+}
+
+pub fn selectable_vlist_row(
+    id: impl Into<ElementId>,
+    height_px: f32,
+    selected: bool,
+    text: (SharedString, Option<SharedString>, Option<SharedString>),
+    right: impl IntoElement,
+    on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let border: Hsla = if selected {
+        rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())).into()
+    } else {
+        cx.theme().border
+    };
+    let (title, sub, meta) = text;
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(height_px))
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_start()
+        .justify_between()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(border)
+        .cursor_pointer()
+        .on_click(on_select)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .gap_0p5()
+                .child(div().text_sm().font_medium().child(title))
+                .when_some(sub, |c, s| c.child(quiet_value(s, cx)))
+                .when_some(meta, |c, m| c.child(quiet_value(m, cx))),
+        )
+        .child(v_flex().flex_shrink_0().items_end().gap_1().child(right))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Btn {
+    Primary,
+    Ghost,
+    Danger,
+}
+
+pub fn btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: Btn,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let b = Button::new(id)
+        .xsmall()
+        .label(label)
+        .disabled(disabled)
+        .on_click(on_click);
+    match kind {
+        Btn::Primary => b.primary(),
+        Btn::Ghost => b.ghost(),
+        Btn::Danger => b.danger(),
+    }
+}
+
+pub fn act_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: Btn,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    btn(id, label, kind, false, on_click)
+}
+
+pub fn choice_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    act_btn(
+        id,
+        label,
+        if active { Btn::Primary } else { Btn::Ghost },
+        on_click,
+    )
+}
+
+pub fn choice_strip<T: Copy + PartialEq + 'static>(
+    prefix: &'static str,
+    items: &[(T, &'static str)],
+    active: T,
+    on_select: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> Div {
+    let cb = Rc::new(on_select);
+    h_flex()
+        .gap_1()
+        .flex_wrap()
+        .children(items.iter().enumerate().map(move |(ix, &(val, label))| {
+            let cb_c = cb.clone();
+            choice_btn(
+                format!("{prefix}-{ix}"),
+                label,
+                active == val,
+                move |_, w, cx| cb_c(val, w, cx),
+            )
+        }))
+}
+
+pub fn compact_scroll_tabs<T: Copy + PartialEq + 'static>(
+    id: &'static str,
+    prefix: &'static str,
+    items: &[(T, &'static str)],
+    active: T,
+    on_select: impl Fn(T, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let cb = Rc::new(on_select);
+    h_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .h(px(34.))
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .overflow_x_scroll()
+        .children(items.iter().enumerate().map(move |(ix, &(val, label))| {
+            let cb_c = cb.clone();
+            div().flex_shrink_0().child(choice_btn(
+                format!("{prefix}-{ix}"),
+                label,
+                active == val,
+                move |_, w, cx| cb_c(val, w, cx),
+            ))
+        }))
+}
+
+pub fn col() -> Div {
+    v_flex().w_full().min_w_0().gap_2()
+}
+
+pub fn row_wrap() -> Div {
+    h_flex().gap_1p5().items_center().flex_wrap()
+}
+
+pub fn wrap_bar() -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .items_center()
+        .flex_wrap()
+}
+
+pub fn adaptive_row(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    right: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let left = labeled_stack(
+        div().text_sm().font_medium().child(title.into()),
+        subtitle,
+        cx,
+    )
+    .flex_1()
+    .min_w(px(140.));
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2p5()
+        .gap_2()
+        .items_start()
+        .justify_between()
+        .flex_wrap()
+        .child(left)
+        .child(row_wrap().flex_shrink_0().max_w_full().child(right))
+}
+
+pub fn grouped_rows(
+    id: impl Into<ElementId>,
+    rows: impl IntoIterator<Item = AnyElement>,
+    cx: &App,
+) -> Stateful<Div> {
+    let mut grp = settings_group(id, cx);
+    for (idx, row) in rows.into_iter().enumerate() {
+        if idx > 0 {
+            grp = grp.child(row_divider(cx));
+        }
+        grp = grp.child(row);
+    }
+    grp
+}
+
+pub fn kv_row(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    value: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    adaptive_row(title, subtitle, quiet_value(value, cx), cx).into_any_element()
+}
+
+pub fn kv_sub(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    kv_row(title, Some(subtitle.into()), value, cx)
+}
+
+pub fn kv_group<K, S, V>(
+    id: impl Into<ElementId>,
+    rows: impl IntoIterator<Item = (K, S, V)>,
+    cx: &App,
+) -> Stateful<Div>
+where
+    K: Into<SharedString>,
+    S: Into<SharedString>,
+    V: Into<SharedString>,
+{
+    grouped_rows(
+        id,
+        rows.into_iter().map(|(k, s, v)| kv_sub(k, s, v, cx)),
+        cx,
+    )
+}
+
+pub fn action_row(
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+    action: (impl Into<ElementId>, impl Into<SharedString>, Btn, bool),
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    adaptive_row(
+        title,
+        Some(subtitle.into()),
+        btn(action.0, action.1, action.2, action.3, on_click),
+        cx,
+    )
+    .into_any_element()
+}
+
+pub fn header_bar(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    right: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    wrap_bar()
+        .justify_between()
+        .child(section_header(title, subtitle, cx))
+        .when_some(right, |el, r| el.child(r))
+}
+
+pub fn card_box(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    rounded_surface(id, cx).p_3().gap_2()
+}
+
+pub fn break_ui_toolbar(
+    id_prefix: &'static str,
+    current: BreakUiMode,
+    on_select: impl Fn(&BreakUiMode, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let cb = Rc::new(on_select);
+    h_flex()
+        .id(format!("{id_prefix}-break-ui-bar"))
+        .max_w_full()
+        .flex_wrap()
+        .gap_0p5()
+        .p_0p5()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .children(BreakUiMode::ALL.iter().copied().map(move |mode| {
+            let cb_click = cb.clone();
+            choice_btn(
+                format!("{id_prefix}-{}", mode.id()),
+                mode.label(),
+                current == mode,
+                move |_, w, cx| cb_click(&mode, w, cx),
+            )
+        }))
+}
+
+pub fn dev_preview_banner(mode: BreakUiMode, detail: impl Into<SharedString>, cx: &App) -> Div {
+    notice_banner(
+        NoticeTone::InfoBlue,
+        format!("BreakUI Preview ({})", mode.label()),
+        Some(detail.into()),
+        cx,
+    )
+}
+
+pub fn empty_state_card(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    body: impl Into<SharedString>,
+    action: Option<AnyElement>,
+    cx: &App,
+) -> Stateful<Div> {
+    card_box(id, cx)
+        .p_4()
+        .child(div().text_sm().font_semibold().child(title.into()))
+        .child(quiet_value(body, cx))
+        .when_some(action, |el, act| el.child(act))
+}
+
+pub fn virtual_list_frame(
+    id: impl Into<ElementId>,
+    height_px: f32,
+    list: impl IntoElement,
+    cx: &App,
+) -> Stateful<Div> {
+    settings_group(id, cx).h(px(height_px)).child(list)
+}
+
+pub fn vlist_flex_frame(
+    id: impl Into<ElementId>,
+    min_h_px: f32,
+    list: impl IntoElement,
+    cx: &App,
+) -> Stateful<Div> {
+    settings_group(id, cx)
+        .flex_1()
+        .min_h(px(min_h_px))
+        .child(list)
+}
+
+pub fn vlist_row(
+    id: impl Into<ElementId>,
+    height_px: f32,
+    border_col: Hsla,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    right: impl IntoElement,
+    cx: &App,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .h(px(height_px))
+        .px_3()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .overflow_hidden()
+        .border_b_1()
+        .border_color(border_col)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(title.into()),
+                )
+                .when_some(subtitle, |c, s| {
+                    c.child(quiet_value(s, cx).whitespace_nowrap().overflow_hidden())
+                }),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .gap_1p5()
+                .items_center()
+                .child(right),
+        )
+}
+
+pub fn status_pill(label: impl Into<SharedString>, tone: NoticeTone, cx: &App) -> Div {
+    div()
+        .flex_shrink_0()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(tone.border_hex(cx.theme().is_dark())))
+        .bg(cx.theme().secondary)
+        .text_xs()
+        .font_medium()
+        .text_color(cx.theme().foreground)
+        .child(label.into())
+}
+
+pub fn modal_frame(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    close_id: impl Into<ElementId>,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let head = labeled_stack(
+        div().text_sm().font_semibold().child(title.into()),
+        subtitle,
+        cx,
+    )
+    .flex_1()
+    .min_w_0();
+    card_box(id, cx).bg(cx.theme().background).child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(head)
+            .child(act_btn(close_id, "Close", Btn::Ghost, on_close)),
+    )
+}
+
+#[derive(IntoElement)]
+struct WindowMountHook<F: FnOnce(&mut Window, &mut App) + 'static> {
+    cb: F,
+}
+
+impl<F: FnOnce(&mut Window, &mut App) + 'static> RenderOnce for WindowMountHook<F> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        (self.cb)(window, cx);
+        div()
+    }
+}
+
+pub fn window_mount_hook(on_mount: impl FnOnce(&mut Window, &mut App) + 'static) -> AnyElement {
+    WindowMountHook { cb: on_mount }.into_any_element()
+}
+
+pub fn parse_deep_link_sub_route<'a>(
+    dl: &'a str,
+    prefixes: &[&str],
+) -> Option<(&'a str, Option<&'a str>)> {
+    let inner = prefixes
+        .iter()
+        .find_map(|p| dl.strip_prefix(p))
+        .and_then(|s| s.strip_suffix(')'))?;
+    let mut parts = inner.splitn(2, '/');
+    Some((parts.next()?, parts.next().filter(|s| !s.is_empty())))
+}
+
+pub struct WindowStateStore<T> {
+    pub windows: BTreeMap<String, T>,
+    pub bound_windows: BTreeMap<String, WindowId>,
+    pub window_subs: BTreeMap<String, Vec<Subscription>>,
+}
+
+impl<T> Default for WindowStateStore<T> {
+    fn default() -> Self {
+        Self {
+            windows: BTreeMap::new(),
+            bound_windows: BTreeMap::new(),
+            window_subs: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Default + Clone> WindowStateStore<T> {
+    pub fn read_for(&self, window_id: &str) -> T {
+        self.windows.get(window_id).cloned().unwrap_or_default()
+    }
+    pub fn entry_mut(&mut self, window_id: &str) -> &mut T {
+        self.windows.entry(window_id.to_owned()).or_default()
+    }
+    pub fn add_subscription(&mut self, window_id: &str, sub: Subscription) {
+        self.window_subs
+            .entry(window_id.to_owned())
+            .or_default()
+            .push(sub);
+    }
+    pub fn extend_subscriptions(
+        &mut self,
+        window_id: &str,
+        subs: impl IntoIterator<Item = Subscription>,
+    ) {
+        self.window_subs
+            .entry(window_id.to_owned())
+            .or_default()
+            .extend(subs);
+    }
+}
+
+pub trait WindowStoreGlobal<T: Default + Clone + 'static>: Global + Default + 'static {
+    fn store(&self) -> &WindowStateStore<T>;
+    fn store_mut(&mut self) -> &mut WindowStateStore<T>;
+}
+
+pub fn ensure_global_window_eviction<T, G>(window_id: &str, window: &mut Window, cx: &mut App)
+where
+    T: Default + Clone + 'static,
+    G: WindowStoreGlobal<T>,
+{
+    let live_id = window.window_handle().window_id();
+    if cx
+        .try_global::<G>()
+        .and_then(|g| g.store().bound_windows.get(window_id))
+        == Some(&live_id)
+    {
+        return;
+    }
+    let (win_key, close_key) = (window_id.to_owned(), window_id.to_owned());
+    let close_sub = cx.on_window_closed(move |cx, closed_id| {
+        if closed_id == live_id {
+            let key = close_key.clone();
+            cx.defer(move |cx| {
+                if cx.has_global::<G>() {
+                    cx.update_global::<G, ()>(|g, _| {
+                        let s = g.store_mut();
+                        if s.bound_windows.get(&key) == Some(&closed_id) {
+                            s.windows.remove(&key);
+                            s.bound_windows.remove(&key);
+                            s.window_subs.remove(&key);
+                        }
+                    });
+                }
+            });
+        }
+    });
+    let s = cx.default_global::<G>().store_mut();
+    if s.bound_windows
+        .get(&win_key)
+        .is_some_and(|&prev| prev != live_id)
+    {
+        s.windows.remove(&win_key);
+        s.window_subs.remove(&win_key);
+    }
+    s.bound_windows.insert(win_key.clone(), live_id);
+    s.window_subs.entry(win_key).or_default().push(close_sub);
+}

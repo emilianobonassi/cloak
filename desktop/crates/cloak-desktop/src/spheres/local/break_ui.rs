@@ -1,23 +1,15 @@
-//! Dev-only `/break-ui` realistic worst-case, empty, single-item, and 1,284-row datasets
-//! across all 7 Local pillars (data-boundary injection only; zero markup hacks).
+//! Dev-only `/break-ui` stress datasets across all 7 Local pillars (data-boundary injection only).
 
 use crate::spheres::local::catalog::{
     CategorizedOfflinePack, LocalModelEntry, LocalPqcAuditReport, LocalPqcFinding,
     ModelCategoryTab, OfflinePackGroup,
 };
-use cloak_ui_kit::BreakUiMode;
+pub(crate) use cloak_ui_kit::WORST_NAME as WORST_LONG_NAME;
+use cloak_ui_kit::{BreakUiMode, WORST_EMAIL, WORST_URL, pick, pipe_parse};
 
-pub(crate) const WORST_REPO_ID: &str = "northwind-industries-holdings-research/\
-DeepSeek-V4.1-Flash-1214-Distilled-Super-Extended-GGUF-Q4_K_XL-v2.0.3-rev9f8e7d6c";
-pub(crate) const WORST_LONG_NAME: &str =
-    "Aleksandra Wiśniewska-Kowalczyk · 日本語ドキュメント · Tiếng Việt";
-pub(crate) const WORST_EMAIL: &str =
-    "bartholomew.fitzgerald@northwind-industries-holdings.example.com";
-pub(crate) const WORST_URL: &str = "https://huggingface.co/\
-northwind-industries-holdings-research/DeepSeek-V4.1-Flash-1214-Distilled-GGUF/\
-resolve/9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f9f8e7d6c/model-00001-of-00005.gguf";
+pub(crate) const WORST_REPO_ID: &str =
+    "northwind-holdings-research/DeepSeek-V4.1-Flash-1214-Distilled-GGUF-Q4_K_XL-v2.0.3-rev9f8e";
 
-/// Swarm / OpenFace witnessed catalog row.
 #[derive(Debug, Clone)]
 pub(crate) struct SwarmCatalogRow {
     pub id: String,
@@ -30,7 +22,6 @@ pub(crate) struct SwarmCatalogRow {
     pub source_url: String,
 }
 
-/// Files RAG search hit row.
 #[derive(Debug, Clone)]
 pub(crate) struct RagHitRow {
     pub id: String,
@@ -40,7 +31,6 @@ pub(crate) struct RagHitRow {
     pub tags: String,
 }
 
-/// Local Benchmark signed receipt row.
 #[derive(Debug, Clone)]
 pub(crate) struct BenchmarkReceiptRow {
     pub id: String,
@@ -51,7 +41,6 @@ pub(crate) struct BenchmarkReceiptRow {
     pub submitted: bool,
 }
 
-/// Private Inbox item row.
 #[derive(Debug, Clone)]
 pub(crate) struct LocalInboxEntry {
     pub id: String,
@@ -62,7 +51,6 @@ pub(crate) struct LocalInboxEntry {
     pub promoted: bool,
 }
 
-/// Knowledge Snapshot version row.
 #[derive(Debug, Clone)]
 pub(crate) struct SnapshotRow {
     pub id: String,
@@ -73,7 +61,6 @@ pub(crate) struct SnapshotRow {
     pub bytes: u64,
 }
 
-/// Local Media search hit row.
 #[derive(Debug, Clone)]
 pub(crate) struct MediaItemRow {
     pub id: String,
@@ -83,216 +70,176 @@ pub(crate) struct MediaItemRow {
     pub size_bytes: u64,
 }
 
+fn mk_model(
+    id: String,
+    display_name: String,
+    category: ModelCategoryTab,
+    meta: (&str, &str, &str, &str, &str, String),
+    specs: (f64, f64, u32, u32),
+    flags: (bool, bool, u64, bool, bool, bool, bool),
+    highlight_tag: Option<&str>,
+) -> LocalModelEntry {
+    LocalModelEntry {
+        id,
+        display_name,
+        category,
+        engine: meta.0.into(),
+        repo: meta.1.into(),
+        revision: meta.2.into(),
+        download_url: meta.3.into(),
+        license: meta.4.into(),
+        summary: meta.5,
+        download_gb: specs.0,
+        working_memory_gb: specs.1,
+        min_ram_gib: specs.2,
+        context_tokens: specs.3,
+        installed: flags.0,
+        has_partials: flags.1,
+        partial_bytes: flags.2,
+        pinned_catalog_id: None,
+        opt_in_large: flags.3,
+        supports_vision: flags.4,
+        supports_tools: flags.5,
+        recommended_for_host: flags.6,
+        highlight_tag: highlight_tag.map(str::to_owned),
+    }
+}
+
 pub(crate) fn apply_models_break_ui(
     live: Vec<LocalModelEntry>,
     mode: BreakUiMode,
 ) -> Vec<LocalModelEntry> {
+    use ModelCategoryTab as C;
     match mode {
         BreakUiMode::Normal => live,
         BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One => live.into_iter().take(1).collect(),
-        BreakUiMode::WorstCase => vec![
-            LocalModelEntry {
-                id: "worst-nemotron-long".into(),
-                display_name: format!("NVIDIA Nemotron-3.5-Decision-8B-NVFP4 ({WORST_LONG_NAME})"),
-                category: ModelCategoryTab::FastDecisions,
-                engine: "llama.cpp (b12858 · NVFP4 + Metal + CUDA + Vulkan)".into(),
-                repo: WORST_REPO_ID.into(),
-                revision: "9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f9f8e7d6c".into(),
-                download_url: WORST_URL.into(),
-                license: "NVIDIA Open Model License Agreement v1.2".into(),
-                summary: format!(
-                    "Worst-case stress row for owner {WORST_EMAIL}: verifies wrapping, \
-                     non-Latin diacritics, unbreakable repo paths, and narrow 320px cards."
+        BreakUiMode::WorstCase => [
+            (
+                "worst-nemotron-long",
+                format!("NVIDIA Nemotron-3.5-Decision-8B ({WORST_LONG_NAME})"),
+                C::FastDecisions,
+                (
+                    "llama.cpp (NVFP4)",
+                    WORST_REPO_ID,
+                    "9f8e7d6c5b4a",
+                    WORST_URL,
+                    "NVIDIA Open",
+                    format!("Stress row for {WORST_EMAIL}."),
                 ),
-                download_gb: 250.4,
-                working_memory_gb: 64.0,
-                min_ram_gib: 64,
-                context_tokens: 131_072,
-                installed: false,
-                has_partials: true,
-                partial_bytes: 42_000_000,
-                pinned_catalog_id: None,
-                opt_in_large: true,
-                supports_vision: true,
-                supports_tools: true,
-                recommended_for_host: true,
-                highlight_tag: Some("64 GB+ · Stress Test".into()),
-            },
-            LocalModelEntry {
-                id: "worst-short-name".into(),
-                display_name: "Jo".into(),
-                category: ModelCategoryTab::EverydayAgentic,
-                engine: "MLX".into(),
-                repo: "a/b".into(),
-                revision: "main".into(),
-                download_url: "https://huggingface.co/a/b/tree/main".into(),
-                license: "MIT".into(),
-                summary: "Minimal 2-character name testing orphaned dashes and pluralization."
-                    .into(),
-                download_gb: 0.4,
-                working_memory_gb: 1.0,
-                min_ram_gib: 8,
-                context_tokens: 4_096,
-                installed: true,
-                has_partials: false,
-                partial_bytes: 0,
-                pinned_catalog_id: None,
-                opt_in_large: false,
-                supports_vision: false,
-                supports_tools: false,
-                recommended_for_host: false,
-                highlight_tag: None,
-            },
-            LocalModelEntry {
-                id: "worst-smarter-deepseek".into(),
-                display_name: format!("DeepSeek-V4.1-Flash-1214 ({WORST_LONG_NAME})"),
-                category: ModelCategoryTab::SmarterSlower,
-                engine: "llama.cpp (b12858 · Engram mmap 5-shard)".into(),
-                repo: WORST_REPO_ID.into(),
-                revision: "d84dcdef7b153330554f89c54070152486b12b8f".into(),
-                download_url: WORST_URL.into(),
-                license: "MIT".into(),
-                summary: format!(
-                    "64 GB+ opt-in 1-bit frontier MoE stress row for {WORST_EMAIL} with 5-shard Engram streaming."
+                (250.4, 64.0, 64, 131_072),
+                (false, true, 42_000_000, true, true, true, true),
+                Some("64 GB+ · Stress Test"),
+            ),
+            (
+                "worst-short-name",
+                "Jo".into(),
+                C::EverydayAgentic,
+                (
+                    "MLX",
+                    "a/b",
+                    "main",
+                    "https://huggingface.co/a/b/tree/main",
+                    "MIT",
+                    "Minimal 2-char name check.".into(),
                 ),
-                download_gb: 250.4,
-                working_memory_gb: 48.0,
-                min_ram_gib: 64,
-                context_tokens: 32_768,
-                installed: false,
-                has_partials: true,
-                partial_bytes: 42_000_000,
-                pinned_catalog_id: None,
-                opt_in_large: true,
-                supports_vision: false,
-                supports_tools: true,
-                recommended_for_host: false,
-                highlight_tag: Some("64 GB+ · 1-bit MoE".into()),
-            },
-            LocalModelEntry {
-                id: "worst-scientific-bioemu".into(),
-                display_name: format!("BioEmu2-MLX Conformational Ensemble ({WORST_LONG_NAME})"),
-                category: ModelCategoryTab::Scientific,
-                engine: "MLX + Metal (Python 3.12 / marimo 0.26.1)".into(),
-                repo: "bios-labs/BioEmu2-MLX-Conformational-Sampling-Ensemble".into(),
-                revision: "pending-pin-mlx".into(),
-                download_url: WORST_URL.into(),
-                license: "MIT".into(),
-                summary: "Offline protein conformational sampling stress row verifying narrow 320px scientific cards."
-                    .into(),
-                download_gb: 2.0,
-                working_memory_gb: 10.7,
-                min_ram_gib: 16,
-                context_tokens: 0,
-                installed: false,
-                has_partials: false,
-                partial_bytes: 0,
-                pinned_catalog_id: None,
-                opt_in_large: false,
-                supports_vision: false,
-                supports_tools: false,
-                recommended_for_host: false,
-                highlight_tag: Some("Recommended for Science".into()),
-            },
-        ],
+                (0.4, 1.0, 8, 4_096),
+                (true, false, 0, false, false, false, false),
+                None,
+            ),
+            (
+                "worst-smarter-deepseek",
+                format!("DeepSeek-V4.1-Flash-1214 ({WORST_LONG_NAME})"),
+                C::SmarterSlower,
+                (
+                    "llama.cpp (Engram 5-shard)",
+                    WORST_REPO_ID,
+                    "d84dcdef7b15",
+                    WORST_URL,
+                    "MIT",
+                    format!("64 GB+ 1-bit MoE for {WORST_EMAIL}."),
+                ),
+                (250.4, 48.0, 64, 32_768),
+                (false, true, 42_000_000, true, false, true, false),
+                Some("64 GB+ · 1-bit MoE"),
+            ),
+            (
+                "worst-scientific-bioemu",
+                format!("BioEmu2-MLX Ensemble ({WORST_LONG_NAME})"),
+                C::Scientific,
+                (
+                    "MLX + Metal",
+                    "bios-labs/BioEmu2-MLX",
+                    "pending-pin-mlx",
+                    WORST_URL,
+                    "MIT",
+                    "Offline protein sampling 320px card check.".into(),
+                ),
+                (2.0, 10.7, 16, 0),
+                (false, false, 0, false, false, false, false),
+                Some("Recommended for Science"),
+            ),
+        ]
+        .into_iter()
+        .map(|(id, name, cat, meta, sp, fl, tag)| mk_model(id.into(), name, cat, meta, sp, fl, tag))
+        .collect(),
         BreakUiMode::Huge => {
             let mut out = live;
-            for i in 0..1_024usize {
-                let cat = ModelCategoryTab::ALL[i % 4];
-                out.push(LocalModelEntry {
-                    id: format!("huge-model-{i:04}"),
-                    display_name: format!("Catalog Stress Model #{:04} ({})", i + 1, cat.label()),
-                    category: cat,
-                    engine: "llama.cpp".into(),
-                    repo: format!("org-{i:04}/model-checkpoint-gguf-q4-k-m"),
-                    revision: format!("{i:040x}"),
-                    download_url: format!(
-                        "https://huggingface.co/org-{i:04}/model-checkpoint/resolve/main/weights.gguf"
+            out.extend((0..1_024usize).map(|i| {
+                let cat = C::ALL[i % 4];
+                let repo = format!("org-{i:04}/model-checkpoint-gguf-q4");
+                let rev = format!("{i:040x}");
+                let url = format!("https://huggingface.co/{repo}/resolve/main/weights.gguf");
+                mk_model(
+                    format!("huge-model-{i:04}"),
+                    format!("Catalog Stress Model #{:04} ({})", i + 1, cat.label()),
+                    cat,
+                    (
+                        "llama.cpp",
+                        &repo,
+                        &rev,
+                        &url,
+                        "Apache-2.0",
+                        "Virtualized catalog stress row.".into(),
                     ),
-                    license: "Apache-2.0".into(),
-                    summary: "Virtualized catalog stress entry verifying smooth 1,000+ row scroll."
-                        .into(),
-                    download_gb: 8.5,
-                    working_memory_gb: 10.2,
-                    min_ram_gib: 16,
-                    context_tokens: 32_768,
-                    installed: i % 11 == 0,
-                    has_partials: false,
-                    partial_bytes: 0,
-                    pinned_catalog_id: None,
-                    opt_in_large: false,
-                    supports_vision: i % 3 == 0,
-                    supports_tools: true,
-                    recommended_for_host: false,
-                    highlight_tag: None,
-                });
-            }
+                    (8.5, 10.2, 16, 32_768),
+                    (i % 11 == 0, false, 0, false, i % 3 == 0, true, false),
+                    None,
+                )
+            }));
             out
         }
     }
 }
 
 pub(crate) fn swarm_rows_for_mode(mode: BreakUiMode) -> Vec<SwarmCatalogRow> {
+    const NORMAL: &[&str] = &[
+        "of-nemotron|nvidia/Nemotron-3.5-Decision-8B-NVFP4|9f8e7d6c5b4a|5.1 GB|42|1|Available",
+        "of-qwen4|Qwen/Qwen4-35B-A3B|c93e56b88723|31.8 GB|128|1|Available",
+        "of-deepseek|unsloth/DeepSeek-V4.1-Flash-1214-GGUF|d84dcdef7b15|250.4 GB|19|1|Limited peers",
+        "of-inkling|oracomputing/Inkling-2-Mini-Ora-GGUF|bb3f8842fbaa|9.1 GB|64|1|Available",
+    ];
+    let parse = |rows: &[&str]| {
+        pipe_parse(rows, 7, |p| SwarmCatalogRow {
+            id: p[0].into(),
+            repo_id: p[1].into(),
+            revision: p[2].into(),
+            size_label: p[3].into(),
+            seeders: p[4].parse().unwrap_or(0),
+            witness_verified: p[5] == "1",
+            health_label: p[6].into(),
+            source_url: format!("https://huggingface.co/{}", p[1]),
+        })
+    };
     match mode {
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![SwarmCatalogRow {
-            id: "of-1".into(),
-            repo_id: "nvidia/Nemotron-3.5-Decision-8B-NVFP4".into(),
-            revision: "9f8e7d6c5b4a".into(),
-            size_label: "5.1 GB".into(),
-            seeders: 1,
-            witness_verified: true,
-            health_label: "1 peer".into(),
-            source_url: "https://huggingface.co/nvidia/Nemotron-3.5-Decision-8B-NVFP4".into(),
-        }],
-        BreakUiMode::Normal => vec![
-            SwarmCatalogRow {
-                id: "of-nemotron".into(),
-                repo_id: "nvidia/Nemotron-3.5-Decision-8B-NVFP4".into(),
-                revision: "9f8e7d6c5b4a".into(),
-                size_label: "5.1 GB".into(),
-                seeders: 42,
-                witness_verified: true,
-                health_label: "Available".into(),
-                source_url: "https://huggingface.co/nvidia/Nemotron-3.5-Decision-8B-NVFP4".into(),
-            },
-            SwarmCatalogRow {
-                id: "of-qwen4".into(),
-                repo_id: "Qwen/Qwen4-35B-A3B".into(),
-                revision: "c93e56b88723".into(),
-                size_label: "31.8 GB".into(),
-                seeders: 128,
-                witness_verified: true,
-                health_label: "Available".into(),
-                source_url: "https://huggingface.co/Qwen/Qwen4-35B-A3B".into(),
-            },
-            SwarmCatalogRow {
-                id: "of-deepseek".into(),
-                repo_id: "unsloth/DeepSeek-V4.1-Flash-1214-GGUF".into(),
-                revision: "d84dcdef7b15".into(),
-                size_label: "250.4 GB".into(),
-                seeders: 19,
-                witness_verified: true,
-                health_label: "Limited peers".into(),
-                source_url: "https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF".into(),
-            },
-            SwarmCatalogRow {
-                id: "of-inkling".into(),
-                repo_id: "oracomputing/Inkling-2-Mini-Ora-GGUF".into(),
-                revision: "bb3f8842fbaa".into(),
-                size_label: "9.1 GB".into(),
-                seeders: 64,
-                witness_verified: true,
-                health_label: "Available".into(),
-                source_url: "https://huggingface.co/oracomputing/Inkling-2-Mini-Ora-GGUF".into(),
-            },
-        ],
+        BreakUiMode::One => parse(&[NORMAL[0]]),
+        BreakUiMode::Normal => parse(NORMAL),
         BreakUiMode::WorstCase => vec![
             SwarmCatalogRow {
                 id: "of-worst-1".into(),
                 repo_id: WORST_REPO_ID.into(),
-                revision: "9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f9f8e7d6c".into(),
+                revision: "9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f".into(),
                 size_label: "250.4 GB".into(),
                 seeders: 999_999,
                 witness_verified: true,
@@ -307,8 +254,7 @@ pub(crate) fn swarm_rows_for_mode(mode: BreakUiMode) -> Vec<SwarmCatalogRow> {
                 seeders: 0,
                 witness_verified: false,
                 health_label: "0 P2P peers · HTTPS WebSeed only".into(),
-                source_url: "https://mirror.northwind-industries-holdings.example.test/archive"
-                    .into(),
+                source_url: "https://mirror.northwind-holdings.example.test/archive".into(),
             },
         ],
         BreakUiMode::Huge => (0..1_284usize)
@@ -319,62 +265,39 @@ pub(crate) fn swarm_rows_for_mode(mode: BreakUiMode) -> Vec<SwarmCatalogRow> {
                 size_label: format!("{:.1} GB", 2.4 + (i % 40) as f64 * 0.7),
                 seeders: ((i * 17) % 500) as u32 + 1,
                 witness_verified: i % 19 != 0,
-                health_label: if i % 7 == 0 {
-                    "Limited peers".into()
-                } else {
-                    "Available".into()
-                },
-                source_url: format!(
-                    "https://huggingface.co/openface-community/verified-model-pack-{i:04}-gguf"
-                ),
+                health_label: pick(i % 7 == 0, "Limited peers", "Available").into(),
+                source_url: format!("https://huggingface.co/openface-community/pack-{i:04}"),
             })
             .collect(),
     }
 }
 
 pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
+    const NORMAL: &[&str] = &[
+        "rag-n1|juniper-pottery/workshop.md|workshop.md:L1-L12|Updated workshop time: Saturday at 2 pm.|#events #schedule",
+        "rag-n2|docs/offline-architecture.md|offline-architecture.md:L42-L68|Owner-only SQLite FTS5 with zero cloud sync.|#privacy",
+        "rag-n3|notes/quarterly-checklist.md|quarterly-checklist.md:L14-L29|Export encrypted .cloaklibrary v2 before OS upgrades.|#backup",
+    ];
+    let parse = |rows: &[&str]| {
+        pipe_parse(rows, 5, |p| RagHitRow {
+            id: p[0].into(),
+            rel_path: p[1].into(),
+            citation: p[2].into(),
+            snippet: p[3].into(),
+            tags: p[4].into(),
+        })
+    };
     match mode {
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![RagHitRow {
-            id: "rag-1".into(),
-            rel_path: "workshop.md".into(),
-            citation: "workshop.md:L1-L8".into(),
-            snippet: "Saturday wheel-throwing workshop starts at 2 pm.".into(),
-            tags: "#juniper".into(),
-        }],
-        BreakUiMode::Normal => vec![
-            RagHitRow {
-                id: "rag-n1".into(),
-                rel_path: "juniper-pottery/workshop.md".into(),
-                citation: "workshop.md:L1-L12".into(),
-                snippet: "Updated workshop time: Saturday at 2 pm. Keep kiln room clear.".into(),
-                tags: "#events #schedule".into(),
-            },
-            RagHitRow {
-                id: "rag-n2".into(),
-                rel_path: "docs/offline-architecture.md".into(),
-                citation: "offline-architecture.md:L42-L68".into(),
-                snippet: "All local indexes use owner-only SQLite FTS5 with zero cloud sync."
-                    .into(),
-                tags: "#architecture #privacy".into(),
-            },
-            RagHitRow {
-                id: "rag-n3".into(),
-                rel_path: "notes/quarterly-checklist.md".into(),
-                citation: "quarterly-checklist.md:L14-L29".into(),
-                snippet: "Export encrypted .cloaklibrary v2 archive before OS upgrades.".into(),
-                tags: "#backup".into(),
-            },
-        ],
+        BreakUiMode::One => parse(&[NORMAL[0]]),
+        BreakUiMode::Normal => parse(NORMAL),
         BreakUiMode::WorstCase => vec![
             RagHitRow {
                 id: "rag-w1".into(),
-                rel_path: format!("archive/2026/{WORST_LONG_NAME}/Q3-final-report-v12-signed.md"),
-                citation: "Q3-final-report-v12-signed.md:L1024-L1089".into(),
-                snippet: format!(
-                    "Contact {WORST_EMAIL} for unbreakable reference URL {WORST_URL}."
-                ),
-                tags: "#long-tag-without-spaces-for-overflow-verification #diacritics".into(),
+                rel_path: format!("archive/2026/{WORST_LONG_NAME}/Q3-final-report.md"),
+                citation: "Q3-final-report.md:L1024-L1089".into(),
+                snippet: format!("Contact {WORST_EMAIL} for {WORST_URL}."),
+                tags: "#long-tag-without-spaces-for-overflow-verification".into(),
             },
             RagHitRow {
                 id: "rag-w2".into(),
@@ -390,7 +313,7 @@ pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
                 rel_path: format!("knowledge/batch-{:02}/document-{i:04}.md", i % 24),
                 citation: format!("document-{i:04}.md:L{}-L{}", (i % 90) + 1, (i % 90) + 18),
                 snippet: format!(
-                    "Indexed local excerpt #{}: cited directly from approved folder with zero cloud egress.",
+                    "Indexed local excerpt #{}: cited from approved folder.",
                     i + 1
                 ),
                 tags: format!("#batch-{} #local", i % 24),
@@ -400,38 +323,28 @@ pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
 }
 
 pub(crate) fn benchmark_receipts_for_mode(mode: BreakUiMode) -> Vec<BenchmarkReceiptRow> {
+    const NORMAL: &[&str] = &[
+        "rcpt-nemotron|NVIDIA Nemotron-3.5-Decision-8B|tool-call-v1 (12/12)|148.2 tok/s · TTFT 118 ms · 6.2 GB|sha256:8a4f2c91e0b3|0",
+        "rcpt-qwen4|Qwen4 35B-A3B (Vision · MoE)|speed-mem-v1|94.6 tok/s · TTFT 210 ms · 21.4 GB|sha256:c93e56b88723|0",
+    ];
+    let parse = |rows: &[&str]| {
+        pipe_parse(rows, 6, |p| BenchmarkReceiptRow {
+            id: p[0].into(),
+            model_name: p[1].into(),
+            suite: p[2].into(),
+            headline: p[3].into(),
+            sha256_short: p[4].into(),
+            submitted: p[5] == "1",
+        })
+    };
     match mode {
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![BenchmarkReceiptRow {
-            id: "rcpt-1".into(),
-            model_name: "NVIDIA Nemotron-3.5-Decision-8B-NVFP4".into(),
-            suite: "speed-mem-v1".into(),
-            headline: "148.2 tok/s · TTFT 118 ms · 6.2 GB peak".into(),
-            sha256_short: "sha256:8a4f2c91e0b3".into(),
-            submitted: false,
-        }],
-        BreakUiMode::Normal => vec![
-            BenchmarkReceiptRow {
-                id: "rcpt-nemotron".into(),
-                model_name: "NVIDIA Nemotron-3.5-Decision-8B-NVFP4".into(),
-                suite: "tool-call-v1 (12/12 pass)".into(),
-                headline: "148.2 tok/s · TTFT 118 ms · 6.2 GB peak".into(),
-                sha256_short: "sha256:8a4f2c91e0b3".into(),
-                submitted: false,
-            },
-            BenchmarkReceiptRow {
-                id: "rcpt-qwen4".into(),
-                model_name: "Qwen4 35B-A3B (Vision · MoE)".into(),
-                suite: "speed-mem-v1".into(),
-                headline: "94.6 tok/s · TTFT 210 ms · 21.4 GB peak".into(),
-                sha256_short: "sha256:c93e56b88723".into(),
-                submitted: false,
-            },
-        ],
+        BreakUiMode::One => parse(&[NORMAL[0]]),
+        BreakUiMode::Normal => parse(NORMAL),
         BreakUiMode::WorstCase => vec![BenchmarkReceiptRow {
             id: "rcpt-worst".into(),
             model_name: WORST_REPO_ID.into(),
-            suite: "tool-call-v1 · 12/12 strict JSON schema".into(),
+            suite: "tool-call-v1 · 12/12 strict JSON".into(),
             headline: "1,284.5 tok/s · TTFT 9,999 ms · 128.4 GB peak".into(),
             sha256_short: "sha256:9f8e7d6c5b4a4c3d8e2f1a0b9c8d7e6f".into(),
             submitted: true,
@@ -440,11 +353,7 @@ pub(crate) fn benchmark_receipts_for_mode(mode: BreakUiMode) -> Vec<BenchmarkRec
             .map(|i| BenchmarkReceiptRow {
                 id: format!("rcpt-huge-{i:04}"),
                 model_name: format!("Local Benchmark Model #{:04}", i + 1),
-                suite: if i % 2 == 0 {
-                    "speed-mem-v1".into()
-                } else {
-                    "tool-call-v1".into()
-                },
+                suite: pick(i % 2 == 0, "speed-mem-v1", "tool-call-v1").into(),
                 headline: format!(
                     "{:.1} tok/s · TTFT {} ms",
                     42.0 + (i % 120) as f64,
@@ -487,14 +396,9 @@ pub(crate) fn inbox_items_for_mode(
             .map(|i| LocalInboxEntry {
                 id: format!("inb-huge-{i:04}"),
                 title: format!("Captured Local Note #{:04}", i + 1),
-                preview: "Triage locally or promote into an approved Library folder as Markdown."
-                    .into(),
-                source_label: if i % 3 == 0 {
-                    "voice_transcript".into()
-                } else {
-                    "note".into()
-                },
-                status: if i % 4 == 0 { "Triaged" } else { "Inbox" },
+                preview: "Triage locally or promote into an approved Library folder.".into(),
+                source_label: pick(i % 3 == 0, "voice_transcript", "note").into(),
+                status: pick(i % 4 == 0, "Triaged", "Inbox"),
                 promoted: i % 4 == 0,
             })
             .collect(),
@@ -517,7 +421,7 @@ pub(crate) fn snapshots_for_mode(live: &[SnapshotRow], mode: BreakUiMode) -> Vec
         BreakUiMode::Huge => (0..1_024usize)
             .map(|i| SnapshotRow {
                 id: format!("snap-huge-{i:04}"),
-                kind: if i % 2 == 0 { "Profile" } else { "Combined" },
+                kind: pick(i % 2 == 0, "Profile", "Combined"),
                 label: format!("Versioned Knowledge Snapshot #{:04}", i + 1),
                 sha256_short: format!("{i:016x}"),
                 created_at: "2026-12-16 UTC".into(),
@@ -528,53 +432,54 @@ pub(crate) fn snapshots_for_mode(live: &[SnapshotRow], mode: BreakUiMode) -> Vec
 }
 
 pub(crate) fn media_items_for_mode(mode: BreakUiMode) -> Vec<MediaItemRow> {
+    let mk = |id: &str, filename: String, kind: &'static str, summary: String, size_bytes: u64| {
+        MediaItemRow {
+            id: id.into(),
+            filename,
+            kind,
+            summary,
+            size_bytes,
+        }
+    };
+    let n1 = mk(
+        "med-n1",
+        "workshop-flyer.png".into(),
+        "Image · OCR",
+        "Detected: Saturday Workshop 2 pm".into(),
+        1_840_000,
+    );
     match mode {
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![MediaItemRow {
-            id: "med-1".into(),
-            filename: "workshop-flyer.png".into(),
-            kind: "Image · OCR",
-            summary: "Detected text: Saturday Wheel-Throwing Workshop 2 pm".into(),
-            size_bytes: 1_840_000,
-        }],
+        BreakUiMode::One => vec![n1],
         BreakUiMode::Normal => vec![
-            MediaItemRow {
-                id: "med-n1".into(),
-                filename: "workshop-flyer.png".into(),
-                kind: "Image · OCR",
-                summary: "Detected text: Saturday Wheel-Throwing Workshop 2 pm".into(),
-                size_bytes: 1_840_000,
-            },
-            MediaItemRow {
-                id: "med-n2".into(),
-                filename: "studio-voice-memo-12-16.m4a".into(),
-                kind: "Audio · Transcript",
-                summary: "Local transcript: Update homepage schedule before Friday afternoon."
-                    .into(),
-                size_bytes: 4_120_000,
-            },
+            n1,
+            mk(
+                "med-n2",
+                "studio-voice-memo.m4a".into(),
+                "Audio · Transcript",
+                "Update homepage before Friday.".into(),
+                4_120_000,
+            ),
         ],
-        BreakUiMode::WorstCase => vec![MediaItemRow {
-            id: "med-w1".into(),
-            filename: format!("IMG_20261216_{WORST_LONG_NAME}_final_export_v12.heic"),
-            kind: "Image · Vision",
-            summary: format!("Local vision caption referencing {WORST_EMAIL} and {WORST_URL}."),
-            size_bytes: 1_450_220_000,
-        }],
+        BreakUiMode::WorstCase => vec![mk(
+            "med-w1",
+            format!("IMG_20261216_{WORST_LONG_NAME}_v12.heic"),
+            "Image · Vision",
+            format!("Local caption referencing {WORST_EMAIL} and {WORST_URL}."),
+            1_450_220_000,
+        )],
         BreakUiMode::Huge => (0..1_284usize)
-            .map(|i| MediaItemRow {
-                id: format!("med-huge-{i:04}"),
-                filename: format!("local-capture-{i:04}.png"),
-                kind: if i % 2 == 0 {
-                    "Image · OCR"
-                } else {
-                    "Audio · Transcript"
-                },
-                summary: format!(
-                    "On-device indexed media entry #{} (zero cloud uploads).",
-                    i + 1
-                ),
-                size_bytes: 512_000 + (i as u64 * 4_096),
+            .map(|i| {
+                mk(
+                    &format!("med-huge-{i:04}"),
+                    format!("local-capture-{i:04}.png"),
+                    pick(i % 2 == 0, "Image · OCR", "Audio · Transcript"),
+                    format!(
+                        "On-device indexed media entry #{} (zero cloud uploads).",
+                        i + 1
+                    ),
+                    512_000 + (i as u64 * 4_096),
+                )
             })
             .collect(),
     }
@@ -584,6 +489,14 @@ pub(crate) fn pqc_report_for_mode(
     live: Option<LocalPqcAuditReport>,
     mode: BreakUiMode,
 ) -> Option<LocalPqcAuditReport> {
+    let wrap = |ssh_dir_scanned: String, findings| {
+        Some(LocalPqcAuditReport {
+            audited_at: "09:59:59 UTC".into(),
+            ssh_dir_scanned,
+            zero_egress_verified: true,
+            findings,
+        })
+    };
     match mode {
         BreakUiMode::Normal => live,
         BreakUiMode::Empty => None,
@@ -591,35 +504,29 @@ pub(crate) fn pqc_report_for_mode(
             r.findings.truncate(1);
             r
         }),
-        BreakUiMode::WorstCase => Some(LocalPqcAuditReport {
-            audited_at: "09:59:59 UTC".into(),
-            ssh_dir_scanned: format!("/Users/{WORST_LONG_NAME}/.ssh"),
-            zero_egress_verified: true,
-            findings: vec![LocalPqcFinding {
+        BreakUiMode::WorstCase => wrap(
+            format!("/Users/{WORST_LONG_NAME}/.ssh"),
+            vec![LocalPqcFinding {
                 id: "pqc-worst".into(),
                 area: "SSH Public Keys · Legacy RSA-2048".into(),
                 status: "Review",
-                summary: format!(
-                    "Legacy key id_rsa_northwind_holdings_production.pub for {WORST_EMAIL} uses classical RSA."
-                ),
+                summary: format!("Legacy id_rsa.pub for {WORST_EMAIL} uses classical RSA."),
                 remediation: "Generate Ed25519 + enable mlkem768x25519-sha256 in ~/.ssh/config."
                     .into(),
             }],
-        }),
-        BreakUiMode::Huge => Some(LocalPqcAuditReport {
-            audited_at: "09:59:59 UTC".into(),
-            ssh_dir_scanned: "~/.ssh".into(),
-            zero_egress_verified: true,
-            findings: (0..1_024usize)
+        ),
+        BreakUiMode::Huge => wrap(
+            "~/.ssh".into(),
+            (0..1_024usize)
                 .map(|i| LocalPqcFinding {
                     id: format!("pqc-huge-{i:04}"),
                     area: format!("Host Key #{:04}", i + 1),
-                    status: if i % 5 == 0 { "Review" } else { "Ready" },
+                    status: pick(i % 5 == 0, "Review", "Ready"),
                     summary: format!("Offline known_hosts entry #{:04} verified locally.", i + 1),
                     remediation: "Prefer ssh-ed25519 and hybrid ML-KEM-768 KEX.".into(),
                 })
                 .collect(),
-        }),
+        ),
     }
 }
 
@@ -635,20 +542,20 @@ pub(crate) fn websites_for_mode(
             (
                 WORST_URL.into(),
                 format!("Offline Capture · {WORST_LONG_NAME}"),
-                "Saved offline · 1,284 pages · searchable in Local RAG".into(),
+                "Saved offline · 1,284 pages".into(),
             ),
             (
                 "https://a.example/".into(),
                 "A".into(),
-                "Saved offline · 1 page · searchable".into(),
+                "Saved offline · 1 page".into(),
             ),
         ],
         BreakUiMode::Huge => (0..1_024usize)
             .map(|i| {
                 (
-                    format!("https://docs.example.org/guide-{i:04}/index.html"),
-                    format!("Offline Docs Snapshot #{:04}", i + 1),
-                    format!("Saved offline · {} pages · searchable", (i % 60) + 1),
+                    format!("https://docs.example.org/guide-{i:04}/"),
+                    format!("Offline Docs #{:04}", i + 1),
+                    format!("Saved · {} pages", (i % 60) + 1),
                 )
             })
             .collect(),
@@ -659,59 +566,69 @@ pub(crate) fn apply_packs_break_ui(
     live: Vec<CategorizedOfflinePack>,
     mode: BreakUiMode,
 ) -> Vec<CategorizedOfflinePack> {
+    let mk = |id: &str,
+              group,
+              name: String,
+              summary: String,
+              url: &str,
+              c: (usize, usize),
+              sz: &str,
+              f: (bool, bool)| {
+        CategorizedOfflinePack {
+            id: id.into(),
+            group,
+            name,
+            summary,
+            source_url: url.into(),
+            installed_files: c.0,
+            total_files: c.1,
+            size_label: sz.into(),
+            requires_tor: f.0,
+            searchable: f.1,
+        }
+    };
     match mode {
         BreakUiMode::Normal => live,
         BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One => live.into_iter().take(1).collect(),
         BreakUiMode::WorstCase => vec![
-            CategorizedOfflinePack {
-                id: "worst-pack-local".into(),
-                group: OfflinePackGroup::LocalAi,
-                name: format!("Offline Reference Pack · {WORST_LONG_NAME}"),
-                summary: format!(
-                    "Worst-case stress pack for {WORST_EMAIL}: checks wrapped URLs, tier pills, and 320px cards."
-                ),
-                source_url: WORST_URL.into(),
-                installed_files: 1,
-                total_files: 12,
-                size_label: "48.6 GB".into(),
-                requires_tor: false,
-                searchable: true,
-            },
-            CategorizedOfflinePack {
-                id: "worst-pack-tor".into(),
-                group: OfflinePackGroup::PrivateMoneyTor,
-                name: "Private Money Prover Pack (Opt-in · Strict Tor)".into(),
-                summary:
-                    "Strict Tor-only proving bundle verifying clear separation from Local AI packs."
-                        .into(),
-                source_url: WORST_URL.into(),
-                installed_files: 0,
-                total_files: 3,
-                size_label: "244 MB".into(),
-                requires_tor: true,
-                searchable: false,
-            },
+            mk(
+                "worst-pack-local",
+                OfflinePackGroup::LocalAi,
+                format!("Offline Pack · {WORST_LONG_NAME}"),
+                format!("Stress pack for {WORST_EMAIL}."),
+                WORST_URL,
+                (1, 12),
+                "48.6 GB",
+                (false, true),
+            ),
+            mk(
+                "worst-pack-tor",
+                OfflinePackGroup::PrivateMoneyTor,
+                "Private Money Prover Pack (Strict Tor)".into(),
+                "Tor-only proving bundle separate from Local AI.".into(),
+                WORST_URL,
+                (0, 3),
+                "244 MB",
+                (true, false),
+            ),
         ],
-        BreakUiMode::Huge => (0..1_024usize)
+        BreakUiMode::Huge => (0..1_284usize)
             .map(|i| {
-                let group = OfflinePackGroup::ALL[i % 3];
-                CategorizedOfflinePack {
-                    id: format!("huge-pack-{i:04}"),
-                    group,
-                    name: format!("Offline Pack #{:04} ({})", i + 1, group.title()),
-                    summary:
-                        "Virtualized offline pack stress row verifying smooth 1,000+ row scroll."
-                            .into(),
-                    source_url: format!(
-                        "https://github.com/regents-ai/cloak/releases/tag/pack-{i:04}"
+                let g = OfflinePackGroup::ALL[i % 3];
+                mk(
+                    &format!("huge-pack-{i:04}"),
+                    g,
+                    format!("Offline Pack #{:04} ({})", i + 1, g.title()),
+                    "Virtualized offline pack stress row.".into(),
+                    &format!("https://github.com/regents-ai/cloak/releases/tag/pack-{i:04}"),
+                    (usize::from(i % 7 == 0), 3),
+                    &format!("{} MB", 24 + (i % 400)),
+                    (
+                        g == OfflinePackGroup::PrivateMoneyTor,
+                        g == OfflinePackGroup::LocalAi,
                     ),
-                    installed_files: usize::from(i % 7 == 0),
-                    total_files: 3,
-                    size_label: format!("{} MB", 24 + (i % 400)),
-                    requires_tor: group == OfflinePackGroup::PrivateMoneyTor,
-                    searchable: group == OfflinePackGroup::LocalAi,
-                }
+                )
             })
             .collect(),
     }

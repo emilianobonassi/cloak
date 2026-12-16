@@ -99,8 +99,9 @@ pub(crate) struct LocalUiState {
     pub benchmark_gen: u64,
     pub pqc_audit_gen: u64,
 
-    // Transient notices
+    // Transient notices & cross-sphere return link
     pub status_notice: Option<String>,
+    pub return_deep_link: Option<(&'static str, &'static str)>,
 
     // Models & Benchmarks
     pub model_category: ModelCategoryTab,
@@ -209,6 +210,7 @@ impl Default for LocalUiState {
             benchmark_gen: 1,
             pqc_audit_gen: 1,
             status_notice: None,
+            return_deep_link: None,
             model_category: ModelCategoryTab::EverydayAgentic,
             studio_tab: StudioToolTab::StudioInspector,
             selected_model_id: None,
@@ -326,10 +328,15 @@ impl Default for LocalUiState {
 }
 
 impl LocalUiState {
-    /// Unconditional teardown whenever policy downgrades to `Local only` or `Offline Session`
-    /// (State-Machine Invariant #5). Cancels active online downloads, remote lookups, and P2P seeding.
-    /// Returns `(spec, models_dir)` of any aborted model download so the caller can refresh real
-    /// partial-download disk state asynchronously without mutating files.
+    fn cancel_online_jobs(&mut self) {
+        if let Some(mut dl) = self.active_download.take() {
+            dl.cancel_and_abort();
+        }
+        self.download_gen = self.download_gen.saturating_add(1);
+        self.swarm_seeding_enabled = false;
+        self.swarm_pending_p2p_repo = None;
+    }
+
     pub fn enforce_policy_teardown(
         &mut self,
         policy_epoch: u64,
@@ -337,43 +344,40 @@ impl LocalUiState {
         offline_enforced: bool,
     ) -> Option<(CatalogModelSpec, PathBuf)> {
         let online_allowed = direct_downloads_allowed(profile, offline_enforced);
-        let has_online_activity = self.active_download.is_some()
+        let has_online = self.active_download.is_some()
             || self.swarm_seeding_enabled
             || self.swarm_pending_p2p_repo.is_some();
         let downgraded = (self.last_online_allowed && !online_allowed)
             || (self.last_policy_epoch != policy_epoch && !online_allowed)
-            || (!online_allowed && has_online_activity);
+            || (!online_allowed && has_online);
         if online_allowed {
             self.blocked_download_label = None;
         }
         let mut aborted_model = None;
         if downgraded {
-            let mut active_dl = self.active_download.take();
-            let had_active_download = active_dl.is_some();
-            if let Some(dl) = active_dl.as_mut() {
-                // Immediately cancel & abort in-flight Tokio HTTP tasks (Invariant #5).
+            let had_dl = self.active_download.is_some();
+            let had_swarm = self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
+            if let Some(mut dl) = self.active_download.take() {
                 dl.cancel_and_abort();
                 aborted_model = Some((dl.spec.clone(), dl.models_dir.clone()));
             }
-            let had_swarm_activity =
-                self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
             self.download_gen = self.download_gen.saturating_add(1);
             self.swarm_seeding_enabled = false;
             self.swarm_pending_p2p_repo = None;
-            if had_active_download && had_swarm_activity {
-                self.status_notice = Some(
-                    "Privacy mode tightened: cancelled active model download and stopped P2P seeding."
+            self.status_notice = match (had_dl, had_swarm) {
+                (true, true) => Some(
+                    "Privacy mode tightened: cancelled model download and stopped P2P seeding."
                         .into(),
-                );
-            } else if had_active_download {
-                self.status_notice =
-                    Some("Privacy mode tightened: cancelled active model download.".into());
-            } else if had_swarm_activity {
-                self.status_notice = Some(
+                ),
+                (true, false) => {
+                    Some("Privacy mode tightened: cancelled active model download.".into())
+                }
+                (false, true) => Some(
                     "Privacy mode tightened: stopped P2P seeding and cleared pending P2P request."
                         .into(),
-                );
-            }
+                ),
+                (false, false) => self.status_notice.take(),
+            };
         }
         self.last_policy_epoch = policy_epoch;
         self.last_online_allowed = online_allowed;
@@ -381,20 +385,15 @@ impl LocalUiState {
     }
 
     pub fn ensure_notebook_diff(&mut self, cx: &mut App) -> Entity<DiffState> {
-        if let Some(existing) = &self.notebook_diff_state {
-            return existing.clone();
+        if self.notebook_diff_state.is_none() {
+            self.rebuild_notebook_diff(cx);
         }
-        let patch = sample_marimo_patch(&self.notebook_selected_id);
-        let files = DiffFile::parse(&patch).unwrap_or_default();
-        let mode = self.notebook_diff_mode;
-        let state = cx.new(|cx| DiffState::new(files, cx).with_mode(mode));
-        self.notebook_diff_state = Some(state.clone());
-        state
+        self.notebook_diff_state.clone().expect("diff initialized")
     }
 
     pub fn rebuild_notebook_diff(&mut self, cx: &mut App) {
-        let patch = sample_marimo_patch(&self.notebook_selected_id);
-        let files = DiffFile::parse(&patch).unwrap_or_default();
+        let files =
+            DiffFile::parse(&sample_marimo_patch(&self.notebook_selected_id)).unwrap_or_default();
         let mode = self.notebook_diff_mode;
         self.notebook_diff_state = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(mode)));
     }
@@ -447,83 +446,67 @@ pub(crate) fn local_ui_entity(window_id: &str, cx: &mut App) -> Entity<LocalUiSt
     created
 }
 
-/// Lazily initializes GPUI `InputState` entities for Local Workspace once a `Window` is available,
-/// replaces stale state if a window ID was reused across recreate, and prunes state on window close.
 pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut App) {
     let live_win_id = window.window_handle().window_id();
     let mut entity = local_ui_entity(window_id, cx);
-    let (needs_rebind, needs_init) = {
+    let (rebound, uninit) = {
         let st = entity.read(cx);
-        let rebound = st.bound_window_id.is_some_and(|prev| prev != live_win_id);
-        let uninit = st.capture_input.is_none();
-        (rebound, uninit)
+        (
+            st.bound_window_id.is_some_and(|prev| prev != live_win_id),
+            st.capture_input.is_none(),
+        )
     };
-    if needs_rebind {
-        entity.update(cx, |st, _| {
-            if let Some(mut dl) = st.active_download.take() {
-                dl.cancel_and_abort();
-            }
-            st.download_gen = st.download_gen.saturating_add(1);
-            st.swarm_seeding_enabled = false;
-            st.swarm_pending_p2p_repo = None;
-        });
-        let fresh = cx.new(|_| LocalUiState::default());
+    if rebound {
+        entity.update(cx, |st, _| st.cancel_online_jobs());
+        entity = cx.new(|_| LocalUiState::default());
         cx.global_mut::<LocalWorkspaceGlobal>()
             .windows
-            .insert(window_id.to_owned(), fresh.clone());
-        entity = fresh;
-    } else if !needs_init {
+            .insert(window_id.to_owned(), entity.clone());
+    } else if !uninit {
         return;
     }
 
-    let capture_input = cx.new(|cx| {
-        InputState::new(window, cx).placeholder("Remember that I want the change first...")
-    });
-    let pending_guide_edit_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("Review or edit full-length proposal before saving...")
-    });
-    let onefold_path_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("Explicit Onefold folder path (read-only, e.g. /path/to/onefold)")
-    });
-    let swarm_filter_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("Search OpenFace offline witness catalog (Nemotron, Qwen, DeepSeek)...")
-    });
-    let rag_filter_input = cx.new(|cx| {
-        InputState::new(window, cx).placeholder("Search approved local folders & citations...")
-    });
-    let website_url_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("https://docs.example.org/guide (saves offline Markdown snapshot)")
-    });
+    let mk = |ph: &'static str, w: &mut Window, cx: &mut App| {
+        cx.new(|cx| InputState::new(w, cx).placeholder(ph))
+    };
+    let capture_input = mk("Remember that I want the change first...", window, cx);
+    let pending_guide_edit_input = mk(
+        "Review or edit full-length proposal before saving...",
+        window,
+        cx,
+    );
+    let onefold_path_input = mk(
+        "Explicit Onefold folder path (read-only, e.g. /path/to/onefold)",
+        window,
+        cx,
+    );
+    let swarm_filter_input = mk(
+        "Search OpenFace offline witness catalog (Nemotron, Qwen, DeepSeek)...",
+        window,
+        cx,
+    );
+    let rag_filter_input = mk("Search approved local folders & citations...", window, cx);
+    let website_url_input = mk(
+        "https://docs.example.org/guide (saves offline Markdown snapshot)",
+        window,
+        cx,
+    );
 
     let win_key = window_id.to_owned();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
-        if closed_id == live_win_id && cx.has_global::<LocalWorkspaceGlobal>() {
-            let should_remove = cx
+        if closed_id == live_win_id
+            && cx.has_global::<LocalWorkspaceGlobal>()
+            && cx
                 .global::<LocalWorkspaceGlobal>()
                 .windows
                 .get(&win_key)
-                .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id));
-            if should_remove
-                && let Some(ent) = cx
-                    .global_mut::<LocalWorkspaceGlobal>()
-                    .windows
-                    .remove(&win_key)
-            {
-                // Synchronously cancel & abort any in-flight model download without waiting for
-                // deferred GPUI entity drop scheduling.
-                ent.update(cx, |st, _| {
-                    if let Some(mut dl) = st.active_download.take() {
-                        dl.cancel_and_abort();
-                    }
-                    st.download_gen = st.download_gen.saturating_add(1);
-                    st.swarm_seeding_enabled = false;
-                    st.swarm_pending_p2p_repo = None;
-                });
-            }
+                .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id))
+            && let Some(ent) = cx
+                .global_mut::<LocalWorkspaceGlobal>()
+                .windows
+                .remove(&win_key)
+        {
+            ent.update(cx, |st, _| st.cancel_online_jobs());
         }
     });
 

@@ -1,6 +1,6 @@
-//! Per-window Cloud & Credits UI state stored in a GPUI `Global` keyed by `window_id`,
-//! enforcing persistent generation-guarded downgrade teardown, Tor-drop invalidation,
-//! Pearl Custom URL draft-before-save, and durable UTC daily spend separate from receipts.
+//! Per-window Cloud & Credits UI state backed by `cloak_ui_kit::WindowStateStore`,
+//! with automatic `on_window_closed` eviction, posture-stamped notices, Pearl draft-before-save
+//! URL validation, and durable UTC daily spend.
 
 use super::schema::{CloudProviderKey, CloudTab, is_cloud_tab_allowed};
 use chrono::Utc;
@@ -13,19 +13,23 @@ use cloak_core::pearl::{
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy, RedactionMap};
 use cloak_core::provider_registry::{CloudPrivacyTag, RuntimePrivacyContext};
 use cloak_core::security_profile::SecurityProfile;
-use cloak_ui_kit::BreakUiMode;
+use cloak_ui_kit::{
+    BreakUiMode, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
+};
 use gpui_kit::component::input::InputState;
-use gpui_kit::{Entity, Global};
-use std::collections::{BTreeMap, BTreeSet};
+use gpui_kit::{App, Entity, Global, Subscription, Window};
+use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrbioModeTab {
+    #[default]
     Incognito,
     Gateway,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OpenGradientTab {
+    #[default]
     PrivateOhttp,
     VerifiedX402,
 }
@@ -52,9 +56,6 @@ pub struct NearTraceRow {
     pub latency_ms: u32,
 }
 
-/// Authoritative posture + generation stamp binding every cloud verification & transient status
-/// to live `DesktopService` epochs so `LocalOnly`/`Offline` or Tor loss unconditionally
-/// invalidates cached proofs & status notes and prevents resurrection on return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloudPostureStamp {
     pub policy_epoch: u64,
@@ -65,7 +66,6 @@ pub struct CloudPostureStamp {
     pub tor_available: bool,
 }
 
-/// Transient cloud-derived status value bound to the exact posture stamp that produced it.
 #[derive(Debug, Clone)]
 pub struct StampedNote {
     pub text: String,
@@ -84,7 +84,6 @@ pub struct CloudUiState {
     pub selected_tags: BTreeSet<CloudPrivacyTag>,
     pub analytics_range: ActivityRangeFilter,
     pub break_ui_mode: BreakUiMode,
-    /// Monotonic local generation bumped on provider config mutations and Tor-drop teardowns.
     pub refresh_generation: u64,
     pub last_observed_tor: Option<bool>,
     pub terms_accepted: bool,
@@ -95,32 +94,22 @@ pub struct CloudUiState {
     pub bridge_amount_preset: &'static str,
     pub bridge_status_note: Option<StampedNote>,
     pub csv_export_preview_open: bool,
-
-    // Explicit opt-in Tor toggles (never assumed true merely because Tor daemon is running)
     pub token_tor: bool,
     pub orbio_tor: bool,
     pub prime_tor: bool,
-
-    // NEAR AI 10x
     pub near_via_tor: bool,
     pub near_require_signature: bool,
     pub near_proof_inspector_open: bool,
     pub near_proof_verified_stamp: Option<CloudPostureStamp>,
     pub near_selected_trace_idx: usize,
-
-    // Venice 10x
     pub venice_pays_with_key: bool,
     pub venice_all_tiers: bool,
     pub venice_topup_open: bool,
     pub venice_rate_tier_filter: &'static str,
-
-    // Orbio & OpenGradient
     pub orbio_mode: OrbioModeTab,
     pub orbio_pkce_status: Option<StampedNote>,
     pub og_mode: OpenGradientTab,
     pub og_settlement_private: bool,
-
-    // Surplus, OpenRouter, Engy, Prime, Chutes, Malibu
     pub surplus_require_zdr: bool,
     pub surplus_permit2_cap_micro_usd: u64,
     pub openrouter_require_zdr: bool,
@@ -132,8 +121,6 @@ pub struct CloudUiState {
     pub malibu_selected_model: String,
     pub malibu_attribution: bool,
     pub malibu_agent_route_note: Option<StampedNote>,
-
-    // Pearl 10x: draft-before-save URL + durable UTC daily spend separate from clearable receipts!
     pub pearl_residency: PearlResidency,
     pub pearl_saved_custom_url: Option<String>,
     pub pearl_custom_url_draft: String,
@@ -150,15 +137,13 @@ pub struct CloudUiState {
     pub pearl_residency_verified_host: Option<String>,
     pub pearl_residency_verified_stamp: Option<CloudPostureStamp>,
     pub pearl_local_egress_preview: Option<String>,
-
-    // Arcium Blackthorn GPU-only CC + 3-party Ed25519 MPC
     pub blackthorn_loopback_port: u16,
     pub blackthorn_via_tor: bool,
     pub blackthorn_policy_verified_stamp: Option<CloudPostureStamp>,
     pub blackthorn_verify_details_open: bool,
     pub blackthorn_rekor_index: i64,
-
-    // Global transient status banner (also posture-stamped so downgrades clear it cleanly)
+    pub selected_item_id: Option<String>,
+    pub last_consumed_deep_link: Option<String>,
     pub status_notice: Option<StampedNote>,
 }
 
@@ -179,27 +164,22 @@ impl Default for CloudUiState {
             bridge_amount_preset: BridgeAsset::BaseUsdc.presets()[2],
             bridge_status_note: None,
             csv_export_preview_open: false,
-
             token_tor: false,
             orbio_tor: false,
             prime_tor: false,
-
             near_via_tor: false,
             near_require_signature: true,
             near_proof_inspector_open: false,
             near_proof_verified_stamp: None,
             near_selected_trace_idx: 0,
-
             venice_pays_with_key: true,
             venice_all_tiers: false,
             venice_topup_open: false,
             venice_rate_tier_filter: "All",
-
             orbio_mode: OrbioModeTab::Incognito,
             orbio_pkce_status: None,
             og_mode: OpenGradientTab::PrivateOhttp,
             og_settlement_private: true,
-
             surplus_require_zdr: true,
             surplus_permit2_cap_micro_usd: 25_000_000,
             openrouter_require_zdr: true,
@@ -211,8 +191,6 @@ impl Default for CloudUiState {
             malibu_selected_model: "glm-5.3-flash-uncensored".into(),
             malibu_attribution: false,
             malibu_agent_route_note: None,
-
-            // Honest $0 initial spend and empty receipt list (zero fabricated balances/spend!).
             pearl_residency: PearlResidency::EnterpriseEu,
             pearl_saved_custom_url: None,
             pearl_custom_url_draft: String::new(),
@@ -229,19 +207,67 @@ impl Default for CloudUiState {
             pearl_residency_verified_host: None,
             pearl_residency_verified_stamp: None,
             pearl_local_egress_preview: None,
-
             blackthorn_loopback_port: 8000,
             blackthorn_via_tor: false,
             blackthorn_policy_verified_stamp: None,
             blackthorn_verify_details_open: false,
             blackthorn_rekor_index: 4_123_639_605,
-
+            selected_item_id: None,
+            last_consumed_deep_link: None,
             status_notice: None,
         }
     }
 }
 
 impl CloudUiState {
+    /// Typed sub-route entry selecting the exact Cloud tab/provider & sub-mode while preserving
+    /// case-sensitive `item_id`.
+    pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {
+        use CloudProviderKey as P;
+        let norm = sub.map(|s| s.trim().to_ascii_lowercase());
+        match norm.as_deref() {
+            Some("orbio_incognito") => self.orbio_mode = OrbioModeTab::Incognito,
+            Some("orbio_gateway") => self.orbio_mode = OrbioModeTab::Gateway,
+            Some("opengradient_private") => self.og_mode = OpenGradientTab::PrivateOhttp,
+            Some("opengradient_verified") => self.og_mode = OpenGradientTab::VerifiedX402,
+            _ => {}
+        }
+        let target = match norm.as_deref() {
+            Some("overview" | "wallets" | "") => CloudTab::Overview,
+            Some("activity" | "usage" | "ledger") => CloudTab::Activity,
+            Some("zkapi") => CloudTab::Provider(P::Zkapi),
+            Some("near" | "near-ai") => CloudTab::Provider(P::Near),
+            Some("phala") => CloudTab::Provider(P::Phala),
+            Some("orbio" | "orbio_incognito" | "orbio_gateway") => CloudTab::Provider(P::Orbio),
+            Some("opengradient" | "opengradient_private" | "opengradient_verified" | "og") => {
+                CloudTab::Provider(P::OpenGradient)
+            }
+            Some("venice") => CloudTab::Provider(P::Venice),
+            Some("surplus") => CloudTab::Provider(P::Surplus),
+            Some("pearl" | "pearl-enterprise") => CloudTab::Provider(P::Pearl),
+            Some("boundless" | "tempo") => CloudTab::Provider(P::Boundless),
+            Some("prime" | "prime_inference" | "prime-inference") => {
+                CloudTab::Provider(P::PrimeInference)
+            }
+            Some("openrouter") => CloudTab::Provider(P::OpenRouter),
+            Some("engy" | "sn53") => CloudTab::Provider(P::Engy),
+            Some("deepinfra") => CloudTab::Provider(P::DeepInfra),
+            Some("akash" | "akashml" | "akash_ml") => CloudTab::Provider(P::AkashMl),
+            Some("malibu") => CloudTab::Provider(P::Malibu),
+            Some("antseed" | "antseed_buyer") => CloudTab::Provider(P::Antseed),
+            Some("chutes") => CloudTab::Provider(P::Chutes),
+            Some("blackthorn" | "arcium") => CloudTab::Provider(P::Blackthorn),
+            _ => self.active_tab,
+        };
+        let tab_changed = self.active_tab != target;
+        self.active_tab = target;
+        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+            self.selected_item_id = Some(id.to_owned());
+        } else if tab_changed {
+            self.selected_item_id = None;
+        }
+    }
+
     pub fn privacy_context(&self, tor_running: bool) -> RuntimePrivacyContext {
         RuntimePrivacyContext {
             tor_running,
@@ -283,169 +309,100 @@ impl CloudUiState {
         });
     }
 
-    /// Side-effect-free predicate indicating whether `reconcile_posture_persistent` would mutate state.
-    /// Allows `render_cloud_sphere` to read via `cx.try_global` with zero GPUI global-observer effects on steady frames.
-    pub fn needs_reconcile(
-        &self,
-        policy_epoch: u64,
-        service_generation: u64,
-        effective_profile: SecurityProfile,
-        offline: bool,
-        tor_available: bool,
-    ) -> bool {
-        if self.last_observed_tor != Some(tor_available) {
-            return true;
-        }
-        let stamp = self.live_stamp(
-            policy_epoch,
-            service_generation,
-            effective_profile,
-            offline,
-            tor_available,
-        );
-        if offline || effective_profile == SecurityProfile::LocalOnly {
-            return self.near_proof_verified_stamp.is_some()
-                || self.pearl_residency_verified_host.is_some()
-                || self.pearl_residency_verified_stamp.is_some()
-                || self.blackthorn_policy_verified_stamp.is_some()
-                || self.orbio_pkce_status.is_some()
-                || self.openrouter_pkce_status.is_some()
-                || self.bridge_status_note.is_some()
-                || self.malibu_agent_route_note.is_some()
-                || self.status_notice.is_some()
-                || self.active_tab != CloudTab::Overview;
-        }
-        !is_cloud_tab_allowed(self.active_tab, effective_profile, offline)
-            || (self.near_proof_verified_stamp.is_some()
-                && (self.near_proof_verified_stamp != Some(stamp)
-                    || (self.near_via_tor && !tor_available)))
-            || ((self.pearl_residency_verified_host.is_some()
-                || self.pearl_residency_verified_stamp.is_some())
-                && (self.pearl_residency_verified_stamp != Some(stamp)
-                    || (self.pearl_via_tor && !tor_available)))
-            || (self.blackthorn_policy_verified_stamp.is_some()
-                && (self.blackthorn_policy_verified_stamp != Some(stamp)
-                    || (self.blackthorn_via_tor && !tor_available)))
-            || self
-                .orbio_pkce_status
-                .as_ref()
-                .is_some_and(|n| n.stamp != stamp)
-            || self
-                .openrouter_pkce_status
-                .as_ref()
-                .is_some_and(|n| n.stamp != stamp)
-            || self
-                .bridge_status_note
-                .as_ref()
-                .is_some_and(|n| n.stamp != stamp)
-            || self
-                .malibu_agent_route_note
-                .as_ref()
-                .is_some_and(|n| n.stamp != stamp)
-            || self
-                .status_notice
-                .as_ref()
-                .is_some_and(|n| n.stamp != stamp)
+    fn note_slots(&self) -> [&Option<StampedNote>; 5] {
+        [
+            &self.orbio_pkce_status,
+            &self.openrouter_pkce_status,
+            &self.bridge_status_note,
+            &self.malibu_agent_route_note,
+            &self.status_notice,
+        ]
     }
 
-    /// Persistently enforces downgrade & Tor-drop teardown directly on `CloudSphereGlobal`
-    /// so returning from `LocalOnly`/`OfflineSession` or reconnecting Tor NEVER resurrects
-    /// stale proofs, PKCE handoffs, quotes, or disallowed tabs.
+    pub fn needs_reconcile(
+        &self,
+        epoch: u64,
+        gen_id: u64,
+        profile: SecurityProfile,
+        offline: bool,
+        tor: bool,
+    ) -> bool {
+        if self.last_observed_tor != Some(tor) {
+            return true;
+        }
+        let stamp = self.live_stamp(epoch, gen_id, profile, offline, tor);
+        let clear = offline || profile == SecurityProfile::LocalOnly;
+        let stale = |s: Option<CloudPostureStamp>, via_tor: bool| {
+            s.is_some() && (clear || s != Some(stamp) || (via_tor && !tor))
+        };
+        if (clear && self.active_tab != CloudTab::Overview)
+            || (!clear && !is_cloud_tab_allowed(self.active_tab, profile, offline))
+        {
+            return true;
+        }
+        stale(self.near_proof_verified_stamp, self.near_via_tor)
+            || stale(self.pearl_residency_verified_stamp, self.pearl_via_tor)
+            || (self.pearl_residency_verified_host.is_some()
+                && (clear
+                    || self.pearl_residency_verified_stamp != Some(stamp)
+                    || (self.pearl_via_tor && !tor)))
+            || stale(
+                self.blackthorn_policy_verified_stamp,
+                self.blackthorn_via_tor,
+            )
+            || self
+                .note_slots()
+                .iter()
+                .any(|n| n.as_ref().is_some_and(|s| clear || s.stamp != stamp))
+    }
+
     pub fn reconcile_posture_persistent(
         &mut self,
-        policy_epoch: u64,
-        service_generation: u64,
-        effective_profile: SecurityProfile,
+        epoch: u64,
+        gen_id: u64,
+        profile: SecurityProfile,
         offline: bool,
-        tor_available: bool,
+        tor: bool,
     ) -> CloudPostureStamp {
-        // Any Tor availability transition (especially Tor drop) bumps local_gen so a subsequent
-        // Tor reconnect cannot match an old pre-drop CloudPostureStamp!
-        if self
-            .last_observed_tor
-            .is_some_and(|prev| prev != tor_available)
-        {
+        if self.last_observed_tor.is_some_and(|prev| prev != tor) {
             self.refresh_generation = self.refresh_generation.saturating_add(1);
         }
-        self.last_observed_tor = Some(tor_available);
-        let stamp = self.live_stamp(
-            policy_epoch,
-            service_generation,
-            effective_profile,
-            offline,
-            tor_available,
-        );
-
-        if offline || effective_profile == SecurityProfile::LocalOnly {
-            self.near_proof_verified_stamp = None;
-            self.pearl_residency_verified_host = None;
-            self.pearl_residency_verified_stamp = None;
-            self.blackthorn_policy_verified_stamp = None;
-            self.orbio_pkce_status = None;
-            self.openrouter_pkce_status = None;
-            self.bridge_status_note = None;
-            self.malibu_agent_route_note = None;
-            self.status_notice = None;
-            self.active_tab = CloudTab::Overview;
-            return stamp;
-        }
-        if !is_cloud_tab_allowed(self.active_tab, effective_profile, offline) {
+        self.last_observed_tor = Some(tor);
+        let stamp = self.live_stamp(epoch, gen_id, profile, offline, tor);
+        let clear = offline || profile == SecurityProfile::LocalOnly;
+        if clear || !is_cloud_tab_allowed(self.active_tab, profile, offline) {
             self.active_tab = CloudTab::Overview;
         }
-        if self.near_proof_verified_stamp != Some(stamp) || (self.near_via_tor && !tor_available) {
+        if clear || self.near_proof_verified_stamp != Some(stamp) || (self.near_via_tor && !tor) {
             self.near_proof_verified_stamp = None;
         }
-        if self.pearl_residency_verified_stamp != Some(stamp)
-            || (self.pearl_via_tor && !tor_available)
+        if clear
+            || self.pearl_residency_verified_stamp != Some(stamp)
+            || (self.pearl_via_tor && !tor)
         {
             self.pearl_residency_verified_host = None;
             self.pearl_residency_verified_stamp = None;
         }
-        if self.blackthorn_policy_verified_stamp != Some(stamp)
-            || (self.blackthorn_via_tor && !tor_available)
+        if clear
+            || self.blackthorn_policy_verified_stamp != Some(stamp)
+            || (self.blackthorn_via_tor && !tor)
         {
             self.blackthorn_policy_verified_stamp = None;
         }
-        if self
-            .orbio_pkce_status
-            .as_ref()
-            .is_some_and(|n| n.stamp != stamp)
-        {
-            self.orbio_pkce_status = None;
-        }
-        if self
-            .openrouter_pkce_status
-            .as_ref()
-            .is_some_and(|n| n.stamp != stamp)
-        {
-            self.openrouter_pkce_status = None;
-        }
-        if self
-            .bridge_status_note
-            .as_ref()
-            .is_some_and(|n| n.stamp != stamp)
-        {
-            self.bridge_status_note = None;
-        }
-        if self
-            .malibu_agent_route_note
-            .as_ref()
-            .is_some_and(|n| n.stamp != stamp)
-        {
-            self.malibu_agent_route_note = None;
-        }
-        if self
-            .status_notice
-            .as_ref()
-            .is_some_and(|n| n.stamp != stamp)
-        {
-            self.status_notice = None;
+        for slot in [
+            &mut self.orbio_pkce_status,
+            &mut self.openrouter_pkce_status,
+            &mut self.bridge_status_note,
+            &mut self.malibu_agent_route_note,
+            &mut self.status_notice,
+        ] {
+            if clear || slot.as_ref().is_some_and(|n| n.stamp != stamp) {
+                *slot = None;
+            }
         }
         stamp
     }
 
-    /// Saves Pearl Custom URL ONLY after strict `validate_custom_base_url` passes.
-    /// Returns the normalized URL on success so the caller can keep `InputState` in exact sync.
     pub fn save_pearl_custom_url(
         &mut self,
         raw_draft: &str,
@@ -453,23 +410,23 @@ impl CloudUiState {
     ) -> Option<String> {
         self.pearl_custom_url_draft = raw_draft.to_owned();
         match validate_custom_base_url(raw_draft) {
-            Ok(normalized) => {
-                self.pearl_saved_custom_url = Some(normalized.clone());
-                self.pearl_custom_url_draft = normalized.clone();
+            Ok(norm) => {
+                self.pearl_saved_custom_url = Some(norm.clone());
+                self.pearl_custom_url_draft = norm.clone();
                 self.pearl_residency = PearlResidency::EnterpriseCustom;
                 self.pearl_url_error = None;
                 self.pearl_residency_verified_host = None;
                 self.pearl_residency_verified_stamp = None;
                 self.refresh_generation = self.refresh_generation.saturating_add(1);
-                let next_stamp = CloudPostureStamp {
+                let next = CloudPostureStamp {
                     local_gen: self.refresh_generation,
                     ..live_stamp
                 };
                 self.set_notice(
-                    format!("Saved validated Enterprise Custom HTTPS endpoint: {normalized}"),
-                    next_stamp,
+                    format!("Saved validated Enterprise Custom HTTPS endpoint: {norm}"),
+                    next,
                 );
-                Some(normalized)
+                Some(norm)
             }
             Err(err) => {
                 self.pearl_url_error = Some(err.to_string());
@@ -478,7 +435,6 @@ impl CloudUiState {
         }
     }
 
-    /// Discards unsaved Pearl Custom URL edits back to the last persisted endpoint.
     pub fn discard_pearl_custom_url(&mut self) -> String {
         let saved = self.pearl_saved_custom_url.clone().unwrap_or_default();
         self.pearl_custom_url_draft = saved.clone();
@@ -486,7 +442,6 @@ impl CloudUiState {
         saved
     }
 
-    /// Active saved Pearl endpoint URL (never reads unsaved draft text!).
     pub fn pearl_active_endpoint(&self) -> Result<String, String> {
         match self.pearl_residency {
             PearlResidency::Global => Ok(PEARL_GLOBAL_BASE_URL.into()),
@@ -498,30 +453,28 @@ impl CloudUiState {
         }
     }
 
-    /// Verifies Pearl residency strictly under live posture & refuses unsaved Custom URL drafts.
     pub fn verify_pearl_residency(
         &mut self,
-        expected_stamp: CloudPostureStamp,
-        live_stamp: CloudPostureStamp,
+        expected: CloudPostureStamp,
+        live: CloudPostureStamp,
         live_draft: &str,
     ) {
-        if expected_stamp != live_stamp
+        if expected != live
             || !is_cloud_tab_allowed(
                 CloudTab::Provider(CloudProviderKey::Pearl),
-                live_stamp.effective_profile,
-                live_stamp.offline,
+                live.effective_profile,
+                live.offline,
             )
         {
             return;
         }
-        if self.pearl_via_tor && !live_stamp.tor_available {
+        if self.pearl_via_tor && !live.tor_available {
             self.pearl_residency_verified_host = None;
             self.pearl_residency_verified_stamp = None;
-            self.set_notice(
+            return self.set_notice(
                 "Pearl Tor routing is enabled, but Tor is stopped — stopped instead of falling back to direct HTTPS.",
-                live_stamp,
+                live,
             );
-            return;
         }
         if self.pearl_residency == PearlResidency::EnterpriseCustom
             && live_draft.trim() != self.pearl_saved_custom_url.as_deref().unwrap_or("")
@@ -540,20 +493,17 @@ impl CloudUiState {
                     .unwrap_or("unknown")
                     .to_owned();
                 self.pearl_residency_verified_host = Some(host.clone());
-                self.pearl_residency_verified_stamp = Some(live_stamp);
+                self.pearl_residency_verified_stamp = Some(live);
                 self.pearl_url_error = None;
                 self.set_notice(
                     format!("Residency verified: requests pin strictly to {host} (no fallback)."),
-                    live_stamp,
+                    live,
                 );
             }
-            Err(msg) => {
-                self.pearl_url_error = Some(msg);
-            }
+            Err(msg) => self.pearl_url_error = Some(msg),
         }
     }
 
-    /// Runs a $0 local egress preview through `PrivacyShield` in memory (zero network traffic).
     pub fn run_pearl_local_egress_preview(&mut self) {
         let sample = concat!(
             "{\"model\":\"pearl-llama-70b\",\"messages\":[{\"role\":\"user\",",
@@ -569,46 +519,42 @@ impl CloudUiState {
         let mut map = RedactionMap::default();
         self.pearl_local_egress_preview = Some(
             match PrivacyShield::protect_request_json(sample.as_bytes(), &mut map, &policy) {
-                Ok(protected) => format!(
+                Ok(p) => format!(
                     "$0 Local Preview (0 bytes sent) · {} item(s) masked before leaving device: {}",
-                    protected.masked_count,
-                    String::from_utf8_lossy(&protected.data)
+                    p.masked_count,
+                    String::from_utf8_lossy(&p.data)
                 ),
-                Err(err) => format!("$0 Local Preview blocked payload before send: {err}"),
+                Err(e) => format!("$0 Local Preview blocked payload before send: {e}"),
             },
         );
     }
 
-    /// Clears presentation receipts WITHOUT touching durable UTC daily spend or session spend.
-    pub fn clear_pearl_receipts_preserving_durable_spend(&mut self, live_stamp: CloudPostureStamp) {
+    pub fn clear_pearl_receipts_preserving_durable_spend(&mut self, live: CloudPostureStamp) {
         self.pearl_receipts.clear();
         self.set_notice(
             "Cleared presentation receipt history. Durable UTC daily spend and session caps remain enforced.",
-            live_stamp,
+            live,
         );
     }
 
-    /// Records a local test turn while rolling UTC day cleanly and enforcing posture, Tor,
-    /// endpoint validity, durable UTC daily cap, and session spend cap.
     pub fn record_pearl_test_turn(
         &mut self,
         cost_micro_usd: u64,
         model_id: &str,
-        live_stamp: CloudPostureStamp,
+        live: CloudPostureStamp,
     ) {
         if !is_cloud_tab_allowed(
             CloudTab::Provider(CloudProviderKey::Pearl),
-            live_stamp.effective_profile,
-            live_stamp.offline,
+            live.effective_profile,
+            live.offline,
         ) {
             return;
         }
-        if self.pearl_via_tor && !live_stamp.tor_available {
-            self.set_notice(
+        if self.pearl_via_tor && !live.tor_available {
+            return self.set_notice(
                 "Blocked: Pearl Tor routing is enabled while Tor is stopped.",
-                live_stamp,
+                live,
             );
-            return;
         }
         if let Err(msg) = self.pearl_active_endpoint() {
             self.pearl_url_error = Some(msg);
@@ -623,24 +569,22 @@ impl CloudUiState {
             .pearl_durable_daily_spend_micro_usd
             .saturating_add(cost_micro_usd);
         if next_daily > self.pearl_daily_cap_micro_usd {
-            self.set_notice(
+            return self.set_notice(
                 "Blocked by Pearl Durable Daily Spend Cap (UTC). Clearing receipts never resets this cap.",
-                live_stamp,
+                live,
             );
-            return;
         }
-        let next_session = self
+        let next_sess = self
             .pearl_session_spend_micro_usd
             .saturating_add(cost_micro_usd);
-        if next_session > self.pearl_session_cap_micro_usd {
-            self.set_notice(
+        if next_sess > self.pearl_session_cap_micro_usd {
+            return self.set_notice(
                 "Blocked by Pearl Session Spend Cap. Increase cap or start a new session to continue.",
-                live_stamp,
+                live,
             );
-            return;
         }
         self.pearl_durable_daily_spend_micro_usd = next_daily;
-        self.pearl_session_spend_micro_usd = next_session;
+        self.pearl_session_spend_micro_usd = next_sess;
         self.pearl_receipts.insert(
             0,
             PearlReceiptRow {
@@ -655,20 +599,32 @@ impl CloudUiState {
     }
 }
 
-/// GPUI global map holding per-window `CloudUiState` without adding fields to `WorkspaceWindow`.
+/// GPUI global map holding per-window `CloudUiState` + eviction subscriptions.
 #[derive(Default)]
-pub struct CloudSphereGlobal {
-    pub windows: BTreeMap<String, CloudUiState>,
-}
+pub struct CloudSphereGlobal(pub WindowStateStore<CloudUiState>);
 
 impl Global for CloudSphereGlobal {}
 
+impl WindowStoreGlobal<CloudUiState> for CloudSphereGlobal {
+    fn store(&self) -> &WindowStateStore<CloudUiState> {
+        &self.0
+    }
+    fn store_mut(&mut self) -> &mut WindowStateStore<CloudUiState> {
+        &mut self.0
+    }
+}
+
 impl CloudSphereGlobal {
     pub fn read_for(&self, window_id: &str) -> CloudUiState {
-        self.windows.get(window_id).cloned().unwrap_or_default()
+        self.0.read_for(window_id)
     }
-
     pub fn entry_mut(&mut self, window_id: &str) -> &mut CloudUiState {
-        self.windows.entry(window_id.to_owned()).or_default()
+        self.0.entry_mut(window_id)
+    }
+    pub fn add_subscription(&mut self, window_id: &str, sub: Subscription) {
+        self.0.add_subscription(window_id, sub);
+    }
+    pub fn ensure_window_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
+        ensure_global_window_eviction::<CloudUiState, Self>(window_id, window, cx);
     }
 }
