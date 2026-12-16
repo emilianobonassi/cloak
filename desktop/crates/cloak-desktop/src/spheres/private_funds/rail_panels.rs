@@ -15,15 +15,13 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     parse_eur_cents, parse_fiat_minor_units, validate_aztec_revolut_handoff, validate_iban_mod97,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, btn, end_truncate, format_usd_micros, grouped_rows,
-    header_bar, human_plural, kv_sub, metrics_rows, middle_truncate, notice_banner, pick,
-    quiet_value, row_wrap, section_header,
+    BreakUiMode, Btn, NoticeTone, act_btn, action_group, banner, btn, btn_pair, col, end_truncate,
+    format_usd_micros, grouped_rows, header_bar, human_plural, kv_sub, metrics_rows,
+    middle_truncate, pick, quiet_value, row_wrap, wrap_bar,
 };
 use gpui_kit::component::{
     button::Button,
-    h_flex,
     input::{Input, InputState},
-    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -40,7 +38,8 @@ use super::models::{allowances_for_mode, mask_if_shielded};
 use super::shell::{choice_bar, input_strip, pf_row};
 use super::state::{
     ActivePrivateModal, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab, PqaiDevnetChoice,
-    PrivateFundsUiState, StagedConfirmEffect, ensure_window_inputs, with_window_state,
+    PrivateFundsUiState, SharedInputs, StagedConfirmEffect, ensure_window_inputs,
+    with_window_state,
 };
 
 pub(super) fn ppv2_chain_meta(chain: &str) -> (u64, bool) {
@@ -49,10 +48,6 @@ pub(super) fn ppv2_chain_meta(chain: &str) -> (u64, bool) {
         "Sepolia" => (11_155_111, false),
         _ => (8453, true),
     }
-}
-
-fn pair(a: impl IntoElement, b: impl IntoElement) -> Div {
-    row_wrap().child(a).child(b)
 }
 
 fn inp_flex(id: &'static str, min_w_px: f32, state: &Entity<InputState>) -> Div {
@@ -69,9 +64,9 @@ fn rail_stack(
     rows: Vec<AnyElement>,
     cx: &App,
 ) -> Div {
-    let mut c = v_flex().w_full().min_w_0().gap_3();
+    let mut c = col().gap_3();
     if let Some((tone, title, body)) = notice {
-        c = c.child(notice_banner(tone, title, Some(body.into()), cx));
+        c = c.child(banner(tone, title, body, cx));
     }
     if !metrics.is_empty() {
         c = c.child(metrics_rows(metrics, cx));
@@ -159,23 +154,28 @@ impl WorkspaceWindow {
         )
     }
 
-    fn edit_inputs_btn(
+    fn inputs_or_edit(
         &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
+        st: &PrivateFundsUiState,
+        edit_id: &'static str,
+        edit_label: impl Into<SharedString>,
+        render: impl FnOnce(&SharedInputs) -> AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        act_btn(
-            id,
-            label,
-            Btn::Ghost,
-            cx.listener(|this, _, w, cx| {
-                let wid = this.window_id.clone();
-                ensure_window_inputs(w, cx, &wid);
-                cx.notify();
-            }),
-        )
-        .into_any_element()
+        match st.inputs.as_ref() {
+            Some(inp) => render(inp),
+            None => act_btn(
+                edit_id,
+                edit_label,
+                Btn::Ghost,
+                cx.listener(|this, _, w, cx| {
+                    let wid = this.window_id.clone();
+                    ensure_window_inputs(w, cx, &wid);
+                    cx.notify();
+                }),
+            )
+            .into_any_element(),
+        }
     }
 
     fn panel_overview(
@@ -263,7 +263,12 @@ impl WorkspaceWindow {
                     Btn::Ghost,
                     cx.listener(move |this, _, w, cx| this.switch_private_rail(rail, w, cx)),
                 );
-                pf_row(sp.title, sp.summary, pair(quiet_value(tag, cx), open), cx)
+                pf_row(
+                    sp.title,
+                    sp.summary,
+                    btn_pair(quiet_value(tag, cx), open),
+                    cx,
+                )
             })
             .collect();
         let bkp = match &st.seal_backup_gate {
@@ -382,7 +387,7 @@ impl WorkspaceWindow {
             pf_row(
                 format!("Shield / Relayed Withdraw ({chain} · Chain {cid})"),
                 "Exact U256 clear-sign over per-tx isolated Tor.",
-                pair(
+                btn_pair(
                     self.cs_btn(
                         "ppv2-stage-shield",
                         "Review Shield",
@@ -403,9 +408,7 @@ impl WorkspaceWindow {
                 cx,
             ),
         ];
-        v_flex()
-            .w_full()
-            .min_w_0()
+        col()
             .gap_3()
             .child(choice_bar(
                 "ppv2-chain",
@@ -625,11 +628,9 @@ impl WorkspaceWindow {
             Btn::Ghost,
             cx.listener(|this, _, w, cx| this.switch_private_rail(PrivateFundsRailId::Seal, w, cx)),
         );
-        v_flex()
-            .w_full()
-            .min_w_0()
+        col()
             .gap_3()
-            .child(pair(
+            .child(btn_pair(
                 choice_bar(
                     "pqai-devnet",
                     st.pqai_devnet,
@@ -724,7 +725,7 @@ impl WorkspaceWindow {
                 pf_row(
                     "Confined tacit-prover Supervisor",
                     "SHA-256 pinned binary; remote pool mining needs Cloud allowed.",
-                    pair(
+                    btn_pair(
                         self.sbtn(
                             "tacit-pool-optin",
                             pick(st.tacit_pool_mining_opt_in, "Pool Opt-In: ON", "Local Only"),
@@ -782,13 +783,18 @@ impl WorkspaceWindow {
                 format!("Archive {backup_sha256_prefix} verified by {binary_sha256_prefix}."),
             ),
         };
-        let amt_el: AnyElement = match st.inputs.as_ref() {
-            Some(inp) => div()
-                .w(px(160.))
-                .child(Input::new(&inp.amount).id("seal-amount-input"))
-                .into_any_element(),
-            None => self.edit_inputs_btn("seal-edit-amt", "Edit Sepolia Amount…", cx),
-        };
+        let amt_el = self.inputs_or_edit(
+            st,
+            "seal-edit-amt",
+            "Edit Sepolia Amount…",
+            |inp| {
+                div()
+                    .w(px(160.))
+                    .child(Input::new(&inp.amount).id("seal-amount-input"))
+                    .into_any_element()
+            },
+            cx,
+        );
         let amt_ok = parse_fiat_minor_units(&st.amount_draft, "USD").is_ok();
         let seal_spec = RailClearSignSpec::simple(
             PrivateFundsRailId::Seal,
@@ -836,7 +842,7 @@ impl WorkspaceWindow {
                         "Preview Quote computes minShares; any amount edit invalidates the quote."
                             .into()
                     }),
-                    pair(
+                    btn_pair(
                         self.sbtn(
                             "seal-plan-quote",
                             "Preview Quote",
@@ -880,18 +886,20 @@ impl WorkspaceWindow {
             &st.aztec_revtag,
             &st.memo_draft,
         );
-        let inp_el: AnyElement = match st.inputs.as_ref() {
-            Some(inp) => h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_2()
-                .flex_wrap()
-                .child(inp_flex("aztec-amount-input", 110., &inp.amount))
-                .child(inp_flex("aztec-revtag-input", 120., &inp.recipient))
-                .child(inp_flex("aztec-memo-input", 130., &inp.memo))
-                .into_any_element(),
-            None => self.edit_inputs_btn("aztec-edit-handoff", "Edit Amount, Revtag & Memo…", cx),
-        };
+        let inp_el = self.inputs_or_edit(
+            st,
+            "aztec-edit-handoff",
+            "Edit Amount, Revtag & Memo…",
+            |inp| {
+                wrap_bar()
+                    .flex_1()
+                    .child(inp_flex("aztec-amount-input", 110., &inp.amount))
+                    .child(inp_flex("aztec-revtag-input", 120., &inp.recipient))
+                    .child(inp_flex("aztec-memo-input", 130., &inp.memo))
+                    .into_any_element()
+            },
+            cx,
+        );
         let pii_sub = match &val {
             Ok((m, r)) => format!(
                 "Valid {} (revtag {}) · {}",
@@ -925,7 +933,7 @@ impl WorkspaceWindow {
                 pf_row(
                     "Preview Network & Prover Pack (anon_funds_aztec)",
                     format!("Active: {} · BN254 CRS", st.aztec_network.label()),
-                    pair(
+                    btn_pair(
                         self.sbtn(
                             "aztec-toggle-net",
                             st.aztec_network.label(),
@@ -974,13 +982,10 @@ impl WorkspaceWindow {
             ],
             cx,
         )
-        .child(section_header(
+        .child(action_group(
+            "aztec-revolut-stepper",
             "4-Step Revolut → zkTLS → Aztec Handoff (Wire v1)",
             Some("Aligned with iOS 29229ad8 & Android 75f398ec.".into()),
-            cx,
-        ))
-        .child(grouped_rows(
-            "aztec-revolut-stepper",
             [
                 pf_row(
                     format!(
@@ -1088,7 +1093,7 @@ impl WorkspaceWindow {
                 pf_row(
                     "Onchain Wrapper Registry (isValid)",
                     "Revoked wrappers are hard-blocked even if non-zero.",
-                    pair(
+                    btn_pair(
                         quiet_value(w_tag, cx),
                         self.sbtn(
                             "zama-toggle-revoked",
@@ -1214,21 +1219,23 @@ impl WorkspaceWindow {
                 }
             }),
         );
-        let inp_el: AnyElement = match st.inputs.as_ref() {
-            Some(inp) => h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_2()
-                .flex_wrap()
-                .child(inp_flex("monerium-iban-input", 150., &inp.recipient))
-                .child(
-                    div()
-                        .w(px(116.))
-                        .child(Input::new(&inp.amount).id("monerium-eur-input")),
-                )
-                .into_any_element(),
-            None => self.edit_inputs_btn("monerium-edit-inputs", "Edit IBAN / EUR…", cx),
-        };
+        let inp_el = self.inputs_or_edit(
+            st,
+            "monerium-edit-inputs",
+            "Edit IBAN / EUR…",
+            |inp| {
+                wrap_bar()
+                    .flex_1()
+                    .child(inp_flex("monerium-iban-input", 150., &inp.recipient))
+                    .child(
+                        div()
+                            .w(px(116.))
+                            .child(Input::new(&inp.amount).id("monerium-eur-input")),
+                    )
+                    .into_any_element()
+            },
+            cx,
+        );
         let env_right = row_wrap()
             .child(self.sbtn(
                 "monerium-toggle-env",
@@ -1393,11 +1400,7 @@ impl WorkspaceWindow {
                 kv_sub(
                     "Cloak Tor vs Gnosis VPN (HOPR Mixnet)",
                     "Tor isolates Private Funds RPCs; HOPR tunnels OS traffic (requires All modes).",
-                    pick(
-                        sess.tor_available,
-                        "Tor ON · HOPR separate",
-                        "Tor OFF · HOPR separate",
-                    ),
+                    pick(sess.tor_available, "Tor ON · HOPR separate", "Tor OFF · HOPR separate"),
                     cx,
                 ),
                 self.srow(
@@ -1405,22 +1408,15 @@ impl WorkspaceWindow {
                     "Requires verified SHA-256 binary pins before live connect.",
                     (
                         "gnosis-verify-bins",
-                        pick(
-                            st.gnosis_binaries_verified,
-                            "Dry-Run Pin Check OK",
-                            "Check SHA-256 Pins",
-                        ),
+                        pick(st.gnosis_binaries_verified, "Dry-Run Pin Check OK", "Check SHA-256 Pins"),
                         false,
                         false,
                     ),
                     |s| {
                         s.gnosis_binaries_verified = true;
                         s.status_banner = Some(
-                            concat!(
-                                "Dry-run pin check armed (attach installed ",
-                                "gnosis_vpn-{ctl,root,worker} for live tunnel)."
-                            )
-                            .into(),
+                            "Dry-run pin check armed (attach installed gnosis_vpn-{ctl,root,worker} for live tunnel)."
+                                .into(),
                         );
                     },
                     cx,
@@ -1459,6 +1455,115 @@ impl WorkspaceWindow {
         )
     }
 
+    fn render_safe_zodiac_group(
+        &self,
+        st: &PrivateFundsUiState,
+        p: &PrivateFundsPostureDecision,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let pol = evaluate_safe_zodiac_policy(
+            SAFE_MULTISEND_CALL_ONLY_V141_HEX,
+            1,
+            120_000_000,
+            st.safe_zodiac_cap_micro_usd,
+        );
+        let ok_addr = parse_eip55_or_hex_address(&st.safe_address_draft).is_ok();
+        let (safe_draft, use_safe) = (st.safe_address_draft.clone(), st.safe_use_mode);
+        let inp_el = self.inputs_or_edit(
+            st,
+            "signer-edit-safe-addr",
+            format!(
+                "Safe: {} · Edit…",
+                middle_truncate(&st.safe_address_draft, 16)
+            ),
+            |inp| inp_flex("signer-safe-addr-input", 160., &inp.safe_addr).into_any_element(),
+            cx,
+        );
+        let zero = "0x0000000000000000000000000000000000000000";
+        let mut safe_spec = RailClearSignSpec::simple(
+            PrivateFundsRailId::NativeSignerDefi,
+            pick(use_safe, "safe.v141.execTransaction", "evm.eoa.call"),
+            pick(
+                use_safe,
+                "Gnosis Safe v1.4.1 MultiSendCallOnly Batch",
+                "Direct EOA Clear-Sign Preview",
+            ),
+            (1, true),
+            SAFE_MULTISEND_CALL_ONLY_V141_HEX,
+            pick(
+                use_safe,
+                "120.00 USDC (Zodiac Dry-Run)",
+                "0.00 ETH (EOA Dry-Run)",
+            ),
+            "Pinned MultiSendCallOnly verified against Zodiac cap.",
+        );
+        safe_spec.production_opted_in = true;
+        safe_spec.token = Some(("USDC".into(), 6));
+        safe_spec.requested_micro_usd = Some(120_000_000);
+        safe_spec.safe_tx = use_safe.then(|| SafeTxInputCore {
+            chain_id: 1,
+            safe_address: safe_draft,
+            to: SAFE_MULTISEND_CALL_ONLY_V141_HEX.into(),
+            value_wei: "0".into(),
+            data_hex: "0x".into(),
+            operation: 1,
+            safe_tx_gas: "0".into(),
+            base_gas: "0".into(),
+            gas_price: "0".into(),
+            gas_token: zero.into(),
+            refund_receiver: zero.into(),
+            nonce: 14,
+        });
+        grouped_rows(
+            "signer-safe-v141-group",
+            [
+                kv_sub(
+                    "Gnosis Safe v1.4.1 MultiSendCallOnly",
+                    format!(
+                        "Pinned {} · inner DELEGATECALL blocked.",
+                        middle_truncate(SAFE_MULTISEND_CALL_ONLY_V141_HEX, 18)
+                    ),
+                    pick(pol.allowed_within_policy, "Policy OK", "Escalation"),
+                    cx,
+                ),
+                input_strip(btn_pair(
+                    inp_el,
+                    quiet_value(pick(ok_addr, "Valid EIP-55", "Invalid 0x"), cx),
+                )),
+                kv_sub(
+                    "Zodiac Roles Daily Spend Cap",
+                    pol.reason,
+                    format_usd_micros(st.safe_zodiac_cap_micro_usd),
+                    cx,
+                ),
+                pf_row(
+                    "Safe execTransaction Clear-Sign",
+                    "Local EIP-712 domainSeparator, structHash, safeTxHash.",
+                    btn_pair(
+                        self.sbtn(
+                            "signer-toggle-safe-mode",
+                            pick(st.safe_use_mode, "Safe Mode: ON", "EOA Mode"),
+                            false,
+                            false,
+                            |s| s.safe_use_mode = !s.safe_use_mode,
+                            cx,
+                        ),
+                        self.cs_btn(
+                            "signer-preview-safe-exec",
+                            pick(use_safe, "Review Safe Batch…", "Review EOA Call…"),
+                            (true, !p.network_allowed || (use_safe && !ok_addr)),
+                            safe_spec,
+                            None,
+                            cx,
+                        ),
+                    ),
+                    cx,
+                ),
+            ],
+            cx,
+        )
+    }
+
     fn panel_native_signer(
         &self,
         st: &PrivateFundsUiState,
@@ -1490,111 +1595,7 @@ impl WorkspaceWindow {
                 .into_any_element()
             }
             NativeSignerSubTab::SafeZodiac => {
-                let pol = evaluate_safe_zodiac_policy(
-                    SAFE_MULTISEND_CALL_ONLY_V141_HEX,
-                    1,
-                    120_000_000,
-                    st.safe_zodiac_cap_micro_usd,
-                );
-                let ok_addr = parse_eip55_or_hex_address(&st.safe_address_draft).is_ok();
-                let (safe_draft, use_safe) = (st.safe_address_draft.clone(), st.safe_use_mode);
-                let inp_el: AnyElement = match st.inputs.as_ref() {
-                    Some(inp) => {
-                        inp_flex("signer-safe-addr-input", 160., &inp.safe_addr).into_any_element()
-                    }
-                    None => self.edit_inputs_btn(
-                        "signer-edit-safe-addr",
-                        format!(
-                            "Safe: {} · Edit…",
-                            middle_truncate(&st.safe_address_draft, 16)
-                        ),
-                        cx,
-                    ),
-                };
-                let zero = "0x0000000000000000000000000000000000000000";
-                let mut safe_spec = RailClearSignSpec::simple(
-                    PrivateFundsRailId::NativeSignerDefi,
-                    pick(use_safe, "safe.v141.execTransaction", "evm.eoa.call"),
-                    pick(
-                        use_safe,
-                        "Gnosis Safe v1.4.1 MultiSendCallOnly Batch",
-                        "Direct EOA Clear-Sign Preview",
-                    ),
-                    (1, true),
-                    SAFE_MULTISEND_CALL_ONLY_V141_HEX,
-                    pick(
-                        use_safe,
-                        "120.00 USDC (Zodiac Dry-Run)",
-                        "0.00 ETH (EOA Dry-Run)",
-                    ),
-                    "Pinned MultiSendCallOnly verified against Zodiac cap.",
-                );
-                safe_spec.production_opted_in = true;
-                safe_spec.token = Some(("USDC".into(), 6));
-                safe_spec.requested_micro_usd = Some(120_000_000);
-                safe_spec.safe_tx = use_safe.then(|| SafeTxInputCore {
-                    chain_id: 1,
-                    safe_address: safe_draft,
-                    to: SAFE_MULTISEND_CALL_ONLY_V141_HEX.into(),
-                    value_wei: "0".into(),
-                    data_hex: "0x".into(),
-                    operation: 1,
-                    safe_tx_gas: "0".into(),
-                    base_gas: "0".into(),
-                    gas_price: "0".into(),
-                    gas_token: zero.into(),
-                    refund_receiver: zero.into(),
-                    nonce: 14,
-                });
-                grouped_rows(
-                    "signer-safe-v141-group",
-                    [
-                        kv_sub(
-                            "Gnosis Safe v1.4.1 MultiSendCallOnly",
-                            format!(
-                                "Pinned {} · inner DELEGATECALL blocked.",
-                                middle_truncate(SAFE_MULTISEND_CALL_ONLY_V141_HEX, 18)
-                            ),
-                            pick(pol.allowed_within_policy, "Policy OK", "Escalation"),
-                            cx,
-                        ),
-                        input_strip(pair(
-                            inp_el,
-                            quiet_value(pick(ok_addr, "Valid EIP-55", "Invalid 0x"), cx),
-                        )),
-                        kv_sub(
-                            "Zodiac Roles Daily Spend Cap",
-                            pol.reason,
-                            format_usd_micros(st.safe_zodiac_cap_micro_usd),
-                            cx,
-                        ),
-                        pf_row(
-                            "Safe execTransaction Clear-Sign",
-                            "Local EIP-712 domainSeparator, structHash, safeTxHash.",
-                            pair(
-                                self.sbtn(
-                                    "signer-toggle-safe-mode",
-                                    pick(st.safe_use_mode, "Safe Mode: ON", "EOA Mode"),
-                                    false,
-                                    false,
-                                    |s| s.safe_use_mode = !s.safe_use_mode,
-                                    cx,
-                                ),
-                                self.cs_btn(
-                                    "signer-preview-safe-exec",
-                                    pick(use_safe, "Review Safe Batch…", "Review EOA Call…"),
-                                    (true, !p.network_allowed || (use_safe && !ok_addr)),
-                                    safe_spec,
-                                    None,
-                                    cx,
-                                ),
-                            ),
-                            cx,
-                        ),
-                    ],
-                    cx,
-                )
-                .into_any_element()
+                self.render_safe_zodiac_group(st, p, cx).into_any_element()
             }
             NativeSignerSubTab::LocalDeFi => {
                 let lbl = st.defi_module.label();
@@ -1608,24 +1609,18 @@ impl WorkspaceWindow {
                     "Zero webview; decoded locally with ERC-7730.",
                 );
                 defi_spec.production_opted_in = true;
-                v_flex()
-                    .w_full()
-                    .gap_2()
+                let opts = [
+                    LocalDefiModule::LadderCowTwap,
+                    LocalDefiModule::AllowanceTools,
+                    LocalDefiModule::Morpho,
+                    LocalDefiModule::Ens,
+                ]
+                .map(|m| (m, m.label()));
+                col()
                     .child(choice_bar(
                         "defi-mod",
                         st.defi_module,
-                        &[
-                            (
-                                LocalDefiModule::LadderCowTwap,
-                                LocalDefiModule::LadderCowTwap.label(),
-                            ),
-                            (
-                                LocalDefiModule::AllowanceTools,
-                                LocalDefiModule::AllowanceTools.label(),
-                            ),
-                            (LocalDefiModule::Morpho, LocalDefiModule::Morpho.label()),
-                            (LocalDefiModule::Ens, LocalDefiModule::Ens.label()),
-                        ],
+                        &opts,
                         &self.window_id,
                         |s, m| s.defi_module = m,
                         cx,
@@ -1671,9 +1666,7 @@ impl WorkspaceWindow {
             )
             .into_any_element(),
         };
-        v_flex()
-            .w_full()
-            .min_w_0()
+        col()
             .gap_3()
             .child(choice_bar(
                 "signer-tab",

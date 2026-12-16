@@ -1,11 +1,12 @@
 //! System Settings tabs (7–10): Status & Proofs, Advanced, Developer, Feedback.
 
 use super::schema::{
-    ExternalConfirmOrigin, RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal,
-    SettingsInputField, effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
+    RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal, SettingsInputField,
+    effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
 };
+use super::tabs_primary::settings_section;
 use super::{
-    BtnStyle, InputSubmitSpec, enum_seg_btns, group_rows, md_preview_row, row, seg_btns,
+    BoolPrefRow, BtnStyle, InputSubmitSpec, enum_seg_btns, md_preview_row, row, seg_btns,
     settings_pane, text_note_row, virtual_two_line_row, wide_row,
 };
 use crate::router::from_core_profile;
@@ -26,10 +27,10 @@ use cloak_platform::migration::LegacySourcePlatform;
 use cloak_platform::windows::WindowsConfinementAdapter;
 use cloak_platform::{ConfinementAdapter, PlatformCapabilities};
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, format_bytes, format_usd_micros, human_plural, metric_tile,
-    middle_truncate, notice_banner, quiet_value, section_header, settings_group,
+    BreakUiMode, NoticeTone, banner, btn_pair, col, format_bytes, format_usd_micros, human_plural,
+    metrics_rows, middle_truncate, pick, quiet_value, row_wrap, section_heading_xs, section_sub,
+    settings_group, wrap_bar,
 };
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -57,6 +58,25 @@ const WORST_CASE_FEEDBACK: &str = concat!(
     "with sk-ant-api03-secret1234567890abcdef1234567890abcdef"
 );
 
+const ADV_PRIVACY_TOGGLES: &[BoolPrefRow] = &[
+    BoolPrefRow {
+        id: "settings-show-agent-tooltips",
+        title: "Show Agent Tooltips",
+        subtitle: "Reveals copyable Element IDs, safety boundaries, and MCP tools for coding agents (off by default).",
+        a11y: "Show Agent Tooltips",
+        get: |p| p.show_agent_tooltips,
+        set: |p, v| p.show_agent_tooltips = v,
+    },
+    BoolPrefRow {
+        id: "settings-persist-kv",
+        title: "Persist Encrypted KV Cache",
+        subtitle: "Off by default; ephemeral prefix key is shredded on quit and lock.",
+        a11y: "Persist encrypted KV cache",
+        get: |p| p.persist_kv_cache,
+        set: |p, v| p.persist_kv_cache = v,
+    },
+];
+
 impl WorkspaceWindow {
     pub(super) fn render_tab_status_proofs(
         &self,
@@ -66,9 +86,11 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let break_mode = st.break_ui_mode;
-        let port = prefs.door_port;
-        let bundle = st.d.verified_bundle.clone();
+        let (break_mode, port, bundle) = (
+            st.break_ui_mode,
+            prefs.door_port,
+            st.d.verified_bundle.clone(),
+        );
         let caps = PlatformCapabilities::current();
         let catalog = formal_verification_catalog();
         let (formal_headline, spec_rows) = effective_formal_spec_rows(break_mode);
@@ -81,16 +103,13 @@ impl WorkspaceWindow {
         };
 
         let specs_body = if spec_count == 0 {
-            v_flex().p_4().items_center().child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No formal verification entries in this dataset."),
-            )
+            v_flex().p_4().items_center().child(quiet_value(
+                "No formal verification entries in this dataset.",
+                cx,
+            ))
         } else {
             let list_data = Rc::clone(&spec_rc);
-            let title_cap = if narrow { 24 } else { 54 };
-            let sum_cap = if narrow { 30 } else { 78 };
+            let (title_cap, sum_cap) = if narrow { (24, 30) } else { (54, 78) };
             v_flex().w_full().child(
                 uniform_list(
                     "settings-formal-specs-list",
@@ -133,14 +152,13 @@ impl WorkspaceWindow {
             cx,
         )];
         if let Some(b) = bundle {
-            let verdict = if b.check.is_intact() {
-                "Integrity digest matches (unkeyed SHA-256)"
-            } else {
-                "Verification flagged mismatch"
-            };
             bundle_rows.push(row(
                 narrow,
-                verdict,
+                pick(
+                    b.check.is_intact(),
+                    "Integrity digest matches (unkeyed SHA-256)",
+                    "Verification flagged mismatch",
+                ),
                 &format!(
                     "{} · SHA-256 {} · {}",
                     human_plural(b.entry_count, "entry", "entries"),
@@ -157,35 +175,28 @@ impl WorkspaceWindow {
         }
 
         settings_pane("settings-pane-status-proofs")
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(metric_tile(
+            .child(metrics_rows(
+                [
+                    (
                         "CloakDoor Loopback",
                         format!("localhost:{port}"),
-                        Some(if sess.apps_paused { "Paused" } else { "Active" }.into()),
-                        cx,
-                    ))
-                    .child(metric_tile(
+                        pick(sess.apps_paused, "Paused", "Active").to_owned(),
+                    ),
+                    (
                         "Policy Epoch / Gen",
                         format!("{} / {}", sess.policy_epoch, sess.service_generation),
-                        Some(format!("OS: {} ({})", caps.os, caps.arch).into()),
-                        cx,
-                    ))
-                    .child(metric_tile(
+                        format!("OS: {} ({})", caps.os, caps.arch),
+                    ),
+                    (
                         "Confinement",
-                        if confinement.available {
-                            "Ready"
-                        } else {
-                            "Degraded"
-                        },
-                        Some(confinement.vm_hypervisor_label.into()),
-                        cx,
-                    )),
-            )
-            .child(section_header(
+                        pick(confinement.available, "Ready", "Degraded").to_owned(),
+                        confinement.vm_hypervisor_label.to_owned(),
+                    ),
+                ],
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-trust-bundle",
                 "Trust & Proofs Bundle",
                 Some(
                     format!(
@@ -194,18 +205,18 @@ impl WorkspaceWindow {
                     )
                     .into(),
                 ),
+                bundle_rows,
                 cx,
             ))
-            .child(group_rows("settings-group-trust-bundle", bundle_rows, cx))
-            .child(section_header(
+            .child(section_sub(
                 "Formal Verification Catalog (Dynamic from cloak-core)",
-                Some(formal_headline.into()),
+                formal_headline,
                 cx,
             ))
-            .child(notice_banner(
+            .child(banner(
                 NoticeTone::Neutral,
                 "Scope Boundary (Design-Time Verification)",
-                Some(catalog.scope_disclaimer.into()),
+                catalog.scope_disclaimer,
                 cx,
             ))
             .child(
@@ -213,6 +224,87 @@ impl WorkspaceWindow {
                     .flex_shrink_0()
                     .child(specs_body),
             )
+    }
+
+    fn render_runtime_packs_col(
+        &self,
+        narrow: bool,
+        break_mode: BreakUiMode,
+        offline: bool,
+        downloads_allowed: bool,
+        tor_available: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut packs_col = col().gap_3();
+        if break_mode == BreakUiMode::Empty {
+            return packs_col.child(banner(
+                NoticeTone::Neutral,
+                "No Optional Runtime Packs",
+                "BreakUI Empty dataset active.",
+                cx,
+            ));
+        }
+        let max_packs = if break_mode == BreakUiMode::One {
+            1
+        } else {
+            usize::MAX
+        };
+        let mut emitted = 0usize;
+        for group in RuntimePackGroup::ALL {
+            if emitted >= max_packs {
+                break;
+            }
+            let (title, subtitle) = group.meta();
+            let rows: Vec<AnyElement> = RUNTIME_PACK_CATALOG
+                .iter()
+                .filter(|p| p.group == group)
+                .take(max_packs - emitted)
+                .map(|pack| {
+                    emitted += 1;
+                    let pack_title = pack.title;
+                    let can_install = downloads_allowed && (!pack.requires_tor || tor_available);
+                    let lbl = if offline {
+                        "Paused (Offline)"
+                    } else if !downloads_allowed {
+                        "Local only"
+                    } else if pack.requires_tor && !tor_available {
+                        "Requires Tor"
+                    } else {
+                        "Verify / Install"
+                    };
+                    row(
+                        narrow,
+                        pack.title,
+                        &format!("{} · {}", format_bytes(pack.size_bytes), pack.note),
+                        self.action_btn(
+                            format!("pack-btn-{}", pack.id),
+                            lbl,
+                            BtnStyle::Ghost,
+                            !can_install,
+                            move |this, _, cx| {
+                                this.update_settings_ui(cx, |s| {
+                                    s.d.pack_notice = Some(format!(
+                                        "Pack '{pack_title}' verified against signed manifest (no live fetch in fixture pilot)."
+                                    ));
+                                });
+                            },
+                            cx,
+                        ),
+                        cx,
+                    )
+                })
+                .collect();
+            if !rows.is_empty() {
+                packs_col = packs_col.child(settings_section(
+                    format!("pack-group-{title}"),
+                    title,
+                    Some(subtitle.into()),
+                    rows,
+                    cx,
+                ));
+            }
+        }
+        packs_col
     }
 
     pub(super) fn render_tab_advanced(
@@ -224,14 +316,14 @@ impl WorkspaceWindow {
         let store = self.host_readonly.read(cx).clone();
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let prefs = prefs.clone();
-        let inputs = st.inputs.clone();
-        let port_err = st.d.door_port_error.clone();
-        let spend_err = st.d.spend_error.clone();
-        let restore_open = st.d.restore_confirm_open;
-        let diag_snap = st.d.diagnostics_snapshot.clone();
-        let pack_notice = st.d.pack_notice.clone();
-        let break_mode = st.break_ui_mode;
+        let (prefs, inputs, break_mode) = (prefs.clone(), st.inputs.clone(), st.break_ui_mode);
+        let (port_err, spend_err, restore_open, diag_snap, pack_notice) = (
+            st.d.door_port_error.clone(),
+            st.d.spend_error.clone(),
+            st.d.restore_confirm_open,
+            st.d.diagnostics_snapshot.clone(),
+            st.d.pack_notice.clone(),
+        );
         let offline = sess.offline_session_enforced;
         let downloads_allowed = !offline && sess.security_profile != SecurityProfile::LocalOnly;
         let eff_daily = match break_mode {
@@ -240,74 +332,6 @@ impl WorkspaceWindow {
             BreakUiMode::One => 1_000_000,
             _ => prefs.daily_cap_micro_usd,
         };
-
-        let mut packs_col = v_flex().w_full().min_w_0().gap_3();
-        if break_mode != BreakUiMode::Empty {
-            let max_packs = if break_mode == BreakUiMode::One {
-                1
-            } else {
-                usize::MAX
-            };
-            let mut emitted_packs = 0usize;
-            for group in RuntimePackGroup::ALL {
-                if emitted_packs >= max_packs {
-                    break;
-                }
-                let (title, subtitle) = group.meta();
-                let rows: Vec<AnyElement> = RUNTIME_PACK_CATALOG
-                    .iter()
-                    .filter(|p| p.group == group)
-                    .take(max_packs - emitted_packs)
-                    .map(|pack| {
-                        emitted_packs += 1;
-                        let pack_title = pack.title;
-                        let can_install =
-                            downloads_allowed && (!pack.requires_tor || sess.tor_available);
-                        let lbl = if offline {
-                            "Paused (Offline)"
-                        } else if !downloads_allowed {
-                            "Local only"
-                        } else if pack.requires_tor && !sess.tor_available {
-                            "Requires Tor"
-                        } else {
-                            "Verify / Install"
-                        };
-                        row(
-                            narrow,
-                            pack.title,
-                            &format!("{} · {}", format_bytes(pack.size_bytes), pack.note),
-                            self.action_btn(
-                                format!("pack-btn-{}", pack.id),
-                                lbl,
-                                BtnStyle::Ghost,
-                                !can_install,
-                                move |this, _, cx| {
-                                    this.update_settings_ui(cx, |s| {
-                                        s.d.pack_notice = Some(format!(
-                                            "Pack '{pack_title}' verified against signed manifest (no live fetch in fixture pilot)."
-                                        ));
-                                    });
-                                },
-                                cx,
-                            ),
-                            cx,
-                        )
-                    })
-                    .collect();
-                if !rows.is_empty() {
-                    packs_col = packs_col
-                        .child(section_header(title, Some(subtitle.into()), cx))
-                        .child(group_rows(format!("pack-group-{title}"), rows, cx));
-                }
-            }
-        } else {
-            packs_col = packs_col.child(notice_banner(
-                NoticeTone::Neutral,
-                "No Optional Runtime Packs",
-                Some("BreakUI Empty dataset active.".into()),
-                cx,
-            ));
-        }
 
         let mut diag_rows = vec![row(
             narrow,
@@ -345,117 +369,85 @@ impl WorkspaceWindow {
         if let Some(txt) = diag_snap {
             diag_rows.push(md_preview_row("adv-diag-view", format!("```\n{txt}\n```")));
         }
+        let restore_ctrl = if restore_open {
+            btn_pair(
+                self.action_btn(
+                    "settings-restore-confirm",
+                    "Confirm Reset",
+                    BtnStyle::Danger,
+                    false,
+                    |this, window, cx| {
+                        let (_, saved) = this
+                            .update_settings_both_checked(cx, |ui, p| ((), ui.restore_defaults(p)));
+                        if saved {
+                            Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);
+                        }
+                    },
+                    cx,
+                ),
+                self.action_btn(
+                    "settings-restore-cancel",
+                    "Cancel",
+                    BtnStyle::Ghost,
+                    false,
+                    |this, _, cx| this.update_settings_ui(cx, |s| s.d.restore_confirm_open = false),
+                    cx,
+                ),
+            )
+            .gap_1()
+        } else {
+            h_flex().child(self.action_btn(
+                "settings-restore-trigger",
+                "Restore Defaults…",
+                BtnStyle::Ghost,
+                false,
+                |this, _, cx| this.update_settings_ui(cx, |s| s.d.restore_confirm_open = true),
+                cx,
+            ))
+        };
         diag_rows.push(row(
             narrow,
             "Restore Settings Defaults",
             "Keeps wallets, provider keys, chats, and local models intact.",
-            if restore_open {
-                h_flex()
-                    .gap_1()
-                    .child(self.action_btn(
-                        "settings-restore-confirm",
-                        "Confirm Reset",
-                        BtnStyle::Danger,
-                        false,
-                        |this, window, cx| {
-                            let (_, saved) = this.update_settings_both_checked(cx, |ui, p| {
-                                ((), ui.restore_defaults(p))
-                            });
-                            if saved {
-                                Theme::change(
-                                    ThemeMode::from(window.appearance()),
-                                    Some(window),
-                                    cx,
-                                );
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(self.action_btn(
-                        "settings-restore-cancel",
-                        "Cancel",
-                        BtnStyle::Ghost,
-                        false,
-                        |this, _, cx| {
-                            this.update_settings_ui(cx, |s| s.d.restore_confirm_open = false);
-                        },
-                        cx,
-                    ))
-            } else {
-                h_flex().child(self.action_btn(
-                    "settings-restore-trigger",
-                    "Restore Defaults…",
-                    BtnStyle::Ghost,
-                    false,
-                    |this, _, cx| {
-                        this.update_settings_ui(cx, |s| s.d.restore_confirm_open = true);
-                    },
-                    cx,
-                ))
-            },
+            restore_ctrl,
             cx,
         ));
 
-        let privacy_rows = vec![
-            row(
-                narrow,
-                "Show Agent Tooltips",
-                "Reveals copyable Element IDs, safety boundaries, and MCP tools for coding agents (off by default).",
-                self.pref_switch(
-                    "settings-show-agent-tooltips",
-                    prefs.show_agent_tooltips,
-                    false,
-                    "Show Agent Tooltips",
-                    |p, v| p.show_agent_tooltips = v,
-                    cx,
-                ),
+        let mut privacy_rows =
+            self.toggle_rows(&ADV_PRIVACY_TOGGLES[..1], &prefs, narrow, false, cx);
+        let cover_sub = if offline {
+            "Off while Offline Session is active."
+        } else if sess.security_profile == SecurityProfile::LocalOnly {
+            "Off while Local only is active."
+        } else if sess.security_profile == SecurityProfile::AnonCloud {
+            "Locked on under Anonymous cloud."
+        } else {
+            "Periodically fetches public pages over isolated Tor circuits."
+        };
+        privacy_rows.push(row(
+            narrow,
+            "Tor Cover Traffic",
+            cover_sub,
+            self.pref_switch(
+                "settings-cover-traffic",
+                !offline
+                    && (sess.security_profile == SecurityProfile::AnonCloud
+                        || (prefs.cover_traffic
+                            && sess.security_profile == SecurityProfile::PrivateCloud)),
+                sess.security_profile != SecurityProfile::PrivateCloud || offline,
+                "Tor cover traffic",
+                |p, v| p.cover_traffic = v,
                 cx,
             ),
-            row(
-                narrow,
-                "Tor Cover Traffic",
-                if offline {
-                    "Off while Offline Session is active."
-                } else if sess.security_profile == SecurityProfile::LocalOnly {
-                    "Off while Local only is active."
-                } else if sess.security_profile == SecurityProfile::AnonCloud {
-                    "Locked on under Anonymous cloud."
-                } else {
-                    "Periodically fetches public pages over isolated Tor circuits."
-                },
-                self.pref_switch(
-                    "settings-cover-traffic",
-                    !offline
-                        && (sess.security_profile == SecurityProfile::AnonCloud
-                            || (prefs.cover_traffic
-                                && sess.security_profile == SecurityProfile::PrivateCloud)),
-                    sess.security_profile != SecurityProfile::PrivateCloud || offline,
-                    "Tor cover traffic",
-                    |p, v| p.cover_traffic = v,
-                    cx,
-                ),
-                cx,
-            ),
-            row(
-                narrow,
-                "Persist Encrypted KV Cache",
-                "Off by default; ephemeral prefix key is shredded on quit and lock.",
-                self.pref_switch(
-                    "settings-persist-kv",
-                    prefs.persist_kv_cache,
-                    false,
-                    "Persist encrypted KV cache",
-                    |p, v| p.persist_kv_cache = v,
-                    cx,
-                ),
-                cx,
-            ),
-        ];
+            cx,
+        ));
+        privacy_rows.extend(self.toggle_rows(&ADV_PRIVACY_TOGGLES[1..], &prefs, narrow, false, cx));
 
         settings_pane("settings-pane-advanced")
-            .child(section_header("CloakDoor Port & Spend Guard", None, cx))
-            .child(group_rows(
+            .child(settings_section(
                 "settings-group-door-spend",
+                "CloakDoor Port & Spend Guard",
+                None,
                 [
                     self.input_submit_row(
                         InputSubmitSpec {
@@ -518,108 +510,42 @@ impl WorkspaceWindow {
                 ],
                 cx,
             ))
-            .child(section_header(
+            .child(settings_section(
+                "settings-group-agent-tooltips",
                 "Agent Inspection & Privacy Controls",
                 None,
-                cx,
-            ))
-            .child(group_rows(
-                "settings-group-agent-tooltips",
                 privacy_rows,
                 cx,
             ))
             .when_some(pack_notice, |el, msg| {
-                el.child(notice_banner(
-                    NoticeTone::InfoBlue,
-                    "Runtime Pack Check",
-                    Some(msg.into()),
-                    cx,
-                ))
+                el.child(banner(NoticeTone::InfoBlue, "Runtime Pack Check", msg, cx))
             })
-            .child(packs_col)
-            .child(section_header("Diagnostics & Reset", None, cx))
-            .child(group_rows("settings-group-diagnostics", diag_rows, cx))
+            .child(self.render_runtime_packs_col(
+                narrow,
+                break_mode,
+                offline,
+                downloads_allowed,
+                sess.tor_available,
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-diagnostics",
+                "Diagnostics & Reset",
+                None,
+                diag_rows,
+                cx,
+            ))
     }
 
-    pub(super) fn render_tab_developer(
+    fn render_developer_migration_rows(
         &self,
         narrow: bool,
+        mig_platform: LegacySourcePlatform,
+        flags: (bool, bool, bool),
+        mig_report: Option<cloak_platform::migration::MigrationRunReport>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let sess = self.session.read(cx).clone();
-        let db_path = self.service.db_path();
-        let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let break_mode = st.break_ui_mode;
-        let narrow_preview = st.d.narrow_preview_320;
-        let mig_platform = st.migration_platform;
-        let mig_dev_ns = st.migration_dev_namespace;
-        let mig_locked = st.d.migration_sim_locked;
-        let mig_simulated = st.d.migration_report_is_simulated;
-        let mig_report = st.d.migration_report.clone();
-        let door_port = prefs.door_port;
-        let hidden_spheres = prefs.hidden_spheres.clone();
-        let chrome_slots = st.d.chrome_manager.all_slots();
-        let tripwire_active = (!sess.locked)
-            .then(|| st.d.tripwire_hud.active().cloned())
-            .flatten();
-        let tripwire_gen = st.d.tripwire_hud.generation();
-        let chrome_notice = st.d.chrome_preview_notice.clone();
-
-        let pending_proposals = self.inbox.read(cx).pending_count();
-        let tray_preview = TrayPanelModel::build(TrayPanelInput {
-            door_paused: sess.apps_paused,
-            door_status: DoorStatusKind::Open,
-            port: door_port,
-            tor_running: sess.tor_available,
-            tor_starting: false,
-            needs_attention: sess.locked,
-            live_grant_count: usize::from(break_mode == BreakUiMode::One),
-            offline_session_enforced: sess.offline_session_enforced,
-            pending_proposals,
-            local_model: LocalModelTraySlot::Loaded {
-                name: if break_mode == BreakUiMode::WorstCase {
-                    "DeepSeek-V4.1-Flash-1214-UD-IQ1_M (64GB+ Workstation Quant)".into()
-                } else {
-                    "Qwen3-8B-Q4".into()
-                },
-                detail: "~5.4 GB in memory".into(),
-            },
-        });
-        let wheel_platform = WheelPlatform::current();
-        let pinned_sphere_apps = self.command_wheel_state(cx).pinned_sphere_apps;
-        let local_ready = !self.service.workspace_agent_snapshot().missing_local_model;
-        let wheel_ctx = CommandWheelContext {
-            profile: from_core_profile(sess.security_profile),
-            offline_session_enforced: sess.offline_session_enforced,
-            local_ready,
-            connected_apps_count: if break_mode == BreakUiMode::One { 1 } else { 3 },
-            apps_paused: sess.apps_paused,
-            pending_proposals_count: pending_proposals,
-            platform: wheel_platform,
-            pinned_sphere_apps,
-            darkbloom_available: wheel_platform == WheelPlatform::MacOs,
-            ..CommandWheelContext::default()
-        }
-        .with_hidden_spheres(&hidden_spheres);
-        let wheel_snapshot = RadialCommandWheelSnapshot::build(&wheel_ctx);
-        let ksni_tray = LinuxKsniTrayModel::build(
-            &wheel_snapshot.hub_title,
-            sess.apps_paused,
-            door_port,
-            sess.locked,
-            !sess.offline_session_enforced
-                && sess.security_profile == SecurityProfile::PrivateCloud,
-        );
-
-        let break_btns = seg_btns(
-            BreakUiMode::ALL
-                .iter()
-                .copied()
-                .map(|m| (m, m.id().to_owned(), m.label())),
-            break_mode,
-            cx,
-            |this, mode, _, cx| this.update_settings_ui(cx, |s| s.set_break_ui_mode(mode)),
-        );
+    ) -> Vec<AnyElement> {
+        let (mig_dev_ns, mig_locked, mig_simulated) = flags;
         let mig_plat_btns = enum_seg_btns(
             &[
                 LegacySourcePlatform::MacOs,
@@ -632,7 +558,6 @@ impl WorkspaceWindow {
             cx,
             |this, plat, _, cx| this.update_settings_ui(cx, |s| s.migration_platform = plat),
         );
-
         let mut mig_rows = vec![
             row(narrow, "Legacy Source Platform", "", mig_plat_btns, cx),
             row(
@@ -653,13 +578,9 @@ impl WorkspaceWindow {
                 "Migration Dry-Run & Preview",
                 &format!(
                     "Namespace: {} · Simulated preview uses a synthetic vault; Live OS check probes real OS secrets read-only.",
-                    if mig_dev_ns {
-                        "dev-isolated"
-                    } else {
-                        "standard"
-                    }
+                    pick(mig_dev_ns, "dev-isolated", "standard")
                 ),
-                h_flex().gap_1().flex_wrap().children(
+                row_wrap().gap_1().children(
                     [
                         (
                             "mig-run-dry-run",
@@ -703,11 +624,11 @@ impl WorkspaceWindow {
             ),
         ];
         if let Some(rep) = mig_report {
-            let mode_badge = if mig_simulated {
-                "Simulated migration preview (synthetic vault — no host files touched)"
-            } else {
-                "Read-only host vault dry-run (live OS store — zero bytes written)"
-            };
+            let mode_badge = pick(
+                mig_simulated,
+                "Simulated migration preview (synthetic vault — no host files touched)",
+                "Read-only host vault dry-run (live OS store — zero bytes written)",
+            );
             mig_rows.push(row(
                 narrow,
                 format!(
@@ -724,22 +645,30 @@ impl WorkspaceWindow {
                     rep.source_preserved_untouched
                 ),
                 quiet_value(
-                    if rep.inventory.safe_to_proceed {
-                        "Safe"
-                    } else {
-                        "Halted safely"
-                    },
+                    pick(rep.inventory.safe_to_proceed, "Safe", "Halted safely"),
                     cx,
                 ),
                 cx,
             ));
         }
+        mig_rows
+    }
 
+    fn render_developer_chrome_rows(
+        &self,
+        flags: (bool, bool),
+        tray_preview: &TrayPanelModel,
+        wheel_snapshot: &RadialCommandWheelSnapshot,
+        tripwire: (Option<TripwirePrompt>, u64),
+        chrome_slots: &[cloak_platform::chrome::CachedWindowSlot],
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ((narrow, locked), (tripwire_active, tripwire_gen)) = (flags, tripwire);
         let mut chrome_rows = vec![wide_row(
             narrow,
             format!(
                 "Tray Hero: Cloak Incognito {} ({})",
-                if tray_preview.hero.is_on { "On" } else { "Off" },
+                pick(tray_preview.hero.is_on, "On", "Off"),
                 tray_preview.hero.status_label
             ),
             &format!(
@@ -751,10 +680,8 @@ impl WorkspaceWindow {
                     .map(|(l, _)| l.as_str())
                     .unwrap_or("none (zero duplicate Paused pill)")
             ),
-            h_flex()
-                .gap_1()
-                .flex_wrap()
-                .child(self.action_btn(
+            btn_pair(
+                self.action_btn(
                     "chrome-cycle-10x",
                     "Run 10× Handle Reuse Cycle",
                     BtnStyle::Default,
@@ -783,16 +710,12 @@ impl WorkspaceWindow {
                         });
                     },
                     cx,
-                ))
-                .child(self.action_btn(
+                ),
+                self.action_btn(
                     "chrome-preview-tripwire",
-                    if sess.locked {
-                        "Tripwire HUD (Locked)"
-                    } else {
-                        "Preview Tripwire HUD"
-                    },
+                    pick(locked, "Tripwire HUD (Locked)", "Preview Tripwire HUD"),
                     BtnStyle::Ghost,
-                    sess.locked,
+                    locked,
                     |this, _, cx| {
                         if this.session.read(cx).locked {
                             return;
@@ -803,10 +726,7 @@ impl WorkspaceWindow {
                                     id: "preview-tripwire-1".into(),
                                     app_name: "Claude Code".into(),
                                     destination: "Venice".into(),
-                                    secret_kinds: vec![
-                                        "OpenAI API Key".into(),
-                                        "Env Secret".into(),
-                                    ],
+                                    secret_kinds: vec!["OpenAI API Key".into(), "Env Secret".into()],
                                     can_reroute_local: true,
                                     remaining_ms: 8000,
                                     total_ms: 8000,
@@ -817,7 +737,9 @@ impl WorkspaceWindow {
                         });
                     },
                     cx,
-                )),
+                ),
+            )
+            .gap_1(),
             cx,
         )];
         if let Some(tp) = tripwire_active {
@@ -870,47 +792,44 @@ impl WorkspaceWindow {
                 .p_3()
                 .gap_2()
                 .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
+                    wrap_bar()
                         .justify_between()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(div().text_xs().font_semibold().child(format!(
+                        .child(section_heading_xs(format!(
                             "6-Sector Apps Radial Command Wheel · Hub: {} ({})",
                             wheel_snapshot.hub_title, wheel_snapshot.hub_subtitle
                         )))
                         .child(
-                            h_flex()
-                                .gap_1()
-                                .child(self.action_btn(
+                            btn_pair(
+                                self.action_btn(
                                     "dev-toggle-command-wheel",
                                     "Command Wheel",
                                     BtnStyle::Default,
                                     false,
-                                    |this, window, cx| {
+                                    |this, w, cx| {
                                         let _ = this.dispatch_shell_command(
                                             ShellCommand::ToggleCommandWheel,
-                                            window,
+                                            w,
                                             cx,
                                         );
                                     },
                                     cx,
-                                ))
-                                .child(self.action_btn(
+                                ),
+                                self.action_btn(
                                     "dev-toggle-quick-bar",
                                     "Quick Bar",
                                     BtnStyle::Ghost,
                                     false,
-                                    |this, window, cx| {
+                                    |this, w, cx| {
                                         let _ = this.dispatch_shell_command(
                                             ShellCommand::ToggleQuickBar,
-                                            window,
+                                            w,
                                             cx,
                                         );
                                     },
                                     cx,
-                                )),
+                                ),
+                            )
+                            .gap_1(),
                         ),
                 )
                 .child(h_flex().w_full().gap_2().flex_wrap().children(
@@ -930,7 +849,7 @@ impl WorkspaceWindow {
                             .bg(cx.theme().background)
                             .border_1()
                             .border_color(cx.theme().border)
-                            .child(div().text_xs().font_semibold().child(format!(
+                            .child(section_heading_xs(format!(
                                 "{} ({}/{})",
                                 sector.title(),
                                 enabled_cnt,
@@ -947,9 +866,8 @@ impl WorkspaceWindow {
                                     },
                                     BtnStyle::Ghost,
                                     !it.enabled,
-                                    move |this, window, cx| {
-                                        let _ =
-                                            this.dispatch_shell_command(cmd.clone(), window, cx);
+                                    move |this, w, cx| {
+                                        let _ = this.dispatch_shell_command(cmd.clone(), w, cx);
                                     },
                                     cx,
                                 )
@@ -978,18 +896,115 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
+        chrome_rows
+    }
+
+    pub(super) fn render_tab_developer(
+        &self,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let sess = self.session.read(cx).clone();
+        let db_path = self.service.db_path();
+        let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let (break_mode, narrow_preview, mig_platform, mig_dev_ns) = (
+            st.break_ui_mode,
+            st.d.narrow_preview_320,
+            st.migration_platform,
+            st.migration_dev_namespace,
+        );
+        let (mig_locked, mig_simulated, mig_report, chrome_slots, chrome_notice) = (
+            st.d.migration_sim_locked,
+            st.d.migration_report_is_simulated,
+            st.d.migration_report.clone(),
+            st.d.chrome_manager.all_slots(),
+            st.d.chrome_preview_notice.clone(),
+        );
+        let tripwire_active = (!sess.locked)
+            .then(|| st.d.tripwire_hud.active().cloned())
+            .flatten();
+        let tripwire_gen = st.d.tripwire_hud.generation();
+        let (door_port, hidden_spheres) = (prefs.door_port, prefs.hidden_spheres.clone());
+
+        let pending_proposals = self.inbox.read(cx).pending_count();
+        let tray_preview = TrayPanelModel::build(TrayPanelInput {
+            door_paused: sess.apps_paused,
+            door_status: DoorStatusKind::Open,
+            port: door_port,
+            tor_running: sess.tor_available,
+            tor_starting: false,
+            needs_attention: sess.locked,
+            live_grant_count: usize::from(break_mode == BreakUiMode::One),
+            offline_session_enforced: sess.offline_session_enforced,
+            pending_proposals,
+            local_model: LocalModelTraySlot::Loaded {
+                name: pick(
+                    break_mode == BreakUiMode::WorstCase,
+                    "DeepSeek-V4.1-Flash-1214-UD-IQ1_M (64GB+ Workstation Quant)",
+                    "Qwen3-8B-Q4",
+                )
+                .into(),
+                detail: "~5.4 GB in memory".into(),
+            },
+        });
+        let wheel_platform = WheelPlatform::current();
+        let pinned_sphere_apps = self.command_wheel_state(cx).pinned_sphere_apps;
+        let local_ready = !self.service.workspace_agent_snapshot().missing_local_model;
+        let wheel_ctx = CommandWheelContext {
+            profile: from_core_profile(sess.security_profile),
+            offline_session_enforced: sess.offline_session_enforced,
+            local_ready,
+            connected_apps_count: if break_mode == BreakUiMode::One { 1 } else { 3 },
+            apps_paused: sess.apps_paused,
+            pending_proposals_count: pending_proposals,
+            platform: wheel_platform,
+            pinned_sphere_apps,
+            darkbloom_available: wheel_platform == WheelPlatform::MacOs,
+            ..CommandWheelContext::default()
+        }
+        .with_hidden_spheres(&hidden_spheres);
+        let wheel_snapshot = RadialCommandWheelSnapshot::build(&wheel_ctx);
+        let ksni_tray = LinuxKsniTrayModel::build(
+            &wheel_snapshot.hub_title,
+            sess.apps_paused,
+            door_port,
+            sess.locked,
+            !sess.offline_session_enforced
+                && sess.security_profile == SecurityProfile::PrivateCloud,
+        );
+        let break_btns = seg_btns(
+            BreakUiMode::ALL
+                .iter()
+                .copied()
+                .map(|m| (m, m.id().to_owned(), m.label())),
+            break_mode,
+            cx,
+            |this, mode, _, cx| this.update_settings_ui(cx, |s| s.set_break_ui_mode(mode)),
+        );
+        let mig_rows = self.render_developer_migration_rows(
+            narrow,
+            mig_platform,
+            (mig_dev_ns, mig_locked, mig_simulated),
+            mig_report,
+            cx,
+        );
+        let chrome_rows = self.render_developer_chrome_rows(
+            (narrow, sess.locked),
+            &tray_preview,
+            &wheel_snapshot,
+            (tripwire_active, tripwire_gen),
+            &chrome_slots,
+            cx,
+        );
 
         settings_pane("settings-pane-developer")
-            .child(section_header(
+            .child(settings_section(
+                "settings-group-break-ui",
                 "BreakUI Worst-Case Stress Mode (Dev-Only)",
                 Some(
                     "Swaps realistic worst-case, empty, singular, and 1,050-row virtualized datasets at the data boundary."
                         .into(),
                 ),
-                cx,
-            ))
-            .child(group_rows(
-                "settings-group-break-ui",
                 [
                     wide_row(
                         narrow,
@@ -1014,40 +1029,31 @@ impl WorkspaceWindow {
                 ],
                 cx,
             ))
-            .child(section_header(
+            .child(settings_section(
+                "settings-group-migration",
                 "Lossless Legacy Migration Dry-Run Inspector",
                 Some(
-                    concat!(
-                        "Read-only scan across macOS (.conversation + 14 Keychain services + vaults) ",
-                        "and Windows/Linux (chat-history.sqlite3)."
-                    )
-                    .into(),
+                    "Read-only scan across macOS (.conversation + 14 Keychain services + vaults) \
+                     and Windows/Linux (chat-history.sqlite3)."
+                        .into(),
                 ),
+                mig_rows,
                 cx,
             ))
-            .child(group_rows("settings-group-migration", mig_rows, cx))
-            .child(section_header(
+            .child(section_sub(
                 "Shell Chrome, 6-Sector Command Wheel & Cached Transient Handles",
-                Some(
-                    format!(
-                        "macOS bridges: {} App Intents + {} AppleScript verbs · Linux ksni zero-GTK3={}",
-                        MACOS_APP_INTENTS.len(),
-                        MACOS_APPLESCRIPT_COMMANDS.len(),
-                        ksni_tray.requires_zero_gtk3
-                    )
-                    .into(),
+                format!(
+                    "macOS bridges: {} App Intents + {} AppleScript verbs · Linux ksni zero-GTK3={}",
+                    MACOS_APP_INTENTS.len(),
+                    MACOS_APPLESCRIPT_COMMANDS.len(),
+                    ksni_tray.requires_zero_gtk3
                 ),
                 cx,
             ))
             .when_some(chrome_notice, |el, msg| {
-                el.child(notice_banner(
-                    NoticeTone::InfoBlue,
-                    "Chrome Lifecycle",
-                    Some(msg.into()),
-                    cx,
-                ))
+                el.child(banner(NoticeTone::InfoBlue, "Chrome Lifecycle", msg, cx))
             })
-            .child(group_rows("settings-group-chrome-preview", chrome_rows, cx))
+            .child(super::group_rows("settings-group-chrome-preview", chrome_rows, cx))
     }
 
     pub(super) fn render_tab_feedback(
@@ -1057,8 +1063,11 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let db_path = self.service.db_path();
         let (st, _) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let break_mode = st.break_ui_mode;
-        let inputs = st.inputs.clone();
+        let (break_mode, inputs, scrubbed) = (
+            st.break_ui_mode,
+            st.inputs.clone(),
+            st.d.feedback_scrubbed.clone(),
+        );
         let fixture_draft: Option<&'static str> = match break_mode {
             BreakUiMode::WorstCase => Some(WORST_CASE_FEEDBACK),
             BreakUiMode::Empty => Some(""),
@@ -1068,7 +1077,6 @@ impl WorkspaceWindow {
         let draft = fixture_draft
             .map(str::to_owned)
             .unwrap_or_else(|| st.draft(SettingsInputField::FeedbackBody).to_owned());
-        let scrubbed = st.d.feedback_scrubbed.clone();
 
         let input_el: AnyElement = if break_mode == BreakUiMode::Normal {
             self.native_input(SettingsInputField::FeedbackBody, inputs.as_ref(), true, cx)
@@ -1088,29 +1096,18 @@ impl WorkspaceWindow {
             narrow,
             "Report Draft",
             "Type or paste your report; click Scrub Preview to strip secrets locally.",
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(input_el)
-                .child(self.action_btn(
-                    "settings-feedback-scrub",
-                    "Scrub Preview",
-                    BtnStyle::Primary,
-                    false,
-                    move |this, _, cx| {
-                        let db = this.service.db_path();
-                        SettingsGlobal::scrub_live_feedback(
-                            &this.window_id,
-                            &db,
-                            fixture_draft,
-                            cx,
-                        );
-                        cx.notify();
-                    },
-                    cx,
-                )),
+            wrap_bar().child(input_el).child(self.action_btn(
+                "settings-feedback-scrub",
+                "Scrub Preview",
+                BtnStyle::Primary,
+                false,
+                move |this, _, cx| {
+                    let db = this.service.db_path();
+                    SettingsGlobal::scrub_live_feedback(&this.window_id, &db, fixture_draft, cx);
+                    cx.notify();
+                },
+                cx,
+            )),
             cx,
         )];
         if let Some((clean, hit_count)) = scrubbed {
@@ -1126,11 +1123,9 @@ impl WorkspaceWindow {
                     )
                 },
                 "Safe preview (never sent automatically; copy and review first).",
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(quiet_value("Local Privacy Shield", cx))
-                    .child(self.action_btn(
+                btn_pair(
+                    quiet_value("Local Privacy Shield", cx),
+                    self.action_btn(
                         "settings-feedback-copy-scrubbed",
                         "Copy Scrubbed",
                         BtnStyle::Default,
@@ -1143,7 +1138,9 @@ impl WorkspaceWindow {
                             });
                         },
                         cx,
-                    )),
+                    ),
+                )
+                .gap_2(),
                 cx,
             ));
             form_rows.push(md_preview_row("feedback-scrubbed-preview", clean));
@@ -1151,53 +1148,33 @@ impl WorkspaceWindow {
 
         let link_rows: Vec<AnyElement> = SUPPORT_LINKS
             .iter()
-            .map(|(id, title, sub, btn_label, url)| {
-                let target_url = *url;
-                row(
-                    narrow,
-                    *title,
-                    sub,
-                    self.action_btn(
-                        *id,
-                        *btn_label,
-                        BtnStyle::Ghost,
-                        false,
-                        move |this, window, cx| {
-                            let off = this.session.read(cx).offline_session_enforced;
-                            let _ = this.open_shared_external_browser_confirm(
-                                ExternalConfirmOrigin::Settings,
-                                target_url,
-                                off,
-                                window,
-                                cx,
-                            );
-                        },
-                        cx,
-                    ),
-                    cx,
-                )
+            .map(|&(id, title, sub, btn_label, url)| {
+                self.ext_link_row(narrow, (id, title, sub, btn_label, url), cx)
             })
             .collect();
 
         settings_pane("settings-pane-feedback")
-            .child(section_header(
+            .child(settings_section(
+                "settings-group-feedback-form",
                 "Secret-Scrubbed Feedback & Bug Report",
                 Some(
                     "Cloak scrubs API keys, private keys, and paths locally before you copy or post."
                         .into(),
                 ),
+                form_rows,
                 cx,
             ))
-            .child(group_rows("settings-group-feedback-form", form_rows, cx))
-            .child(section_header("Public Support Channels", None, cx))
-            .child(group_rows("settings-group-feedback-links", link_rows, cx))
-            .child(notice_banner(
+            .child(settings_section(
+                "settings-group-feedback-links",
+                "Public Support Channels",
+                None,
+                link_rows,
+                cx,
+            ))
+            .child(banner(
                 NoticeTone::Neutral,
                 "Public Channels Notice",
-                Some(
-                    "Patchbay and GitHub are public. Leave out recovery phrases, keys, wallet addresses, and chat transcripts."
-                        .into(),
-                ),
+                "Patchbay and GitHub are public. Leave out recovery phrases, keys, wallet addresses, and chat transcripts.",
                 cx,
             ))
     }

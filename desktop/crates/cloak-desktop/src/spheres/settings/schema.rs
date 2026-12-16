@@ -839,16 +839,24 @@ pub struct SettingsUiState {
     pub d: SettingsTransient,
 }
 
+fn synced_pref_fields(prefs: &PersistedSettings) -> [(SettingsInputField, String); 3] {
+    [
+        (SettingsInputField::DeviceLabel, prefs.device_label.clone()),
+        (SettingsInputField::DoorPort, prefs.door_port.to_string()),
+        (
+            SettingsInputField::DailySpendUsd,
+            format_micros_input(prefs.daily_cap_micro_usd),
+        ),
+    ]
+}
+
 impl SettingsUiState {
     fn sync_drafts_from_prefs(&mut self, prefs: &PersistedSettings, mark_sync: bool) {
-        self.d.drafts[SettingsInputField::DeviceLabel.idx()] = prefs.device_label.clone();
-        self.d.drafts[SettingsInputField::DoorPort.idx()] = prefs.door_port.to_string();
-        self.d.drafts[SettingsInputField::DailySpendUsd.idx()] =
-            format_micros_input(prefs.daily_cap_micro_usd);
-        if mark_sync {
-            self.d.sync_inputs_mask |= SettingsInputField::DeviceLabel.bit()
-                | SettingsInputField::DoorPort.bit()
-                | SettingsInputField::DailySpendUsd.bit();
+        for (field, val) in synced_pref_fields(prefs) {
+            self.d.drafts[field.idx()] = val;
+            if mark_sync {
+                self.d.sync_inputs_mask |= field.bit();
+            }
         }
     }
 
@@ -1495,27 +1503,24 @@ impl SettingsGlobal {
                         }
                     }
                     InputEvent::PressEnter { .. } => {
-                        let committed = matches!(
-                            field,
-                            SettingsInputField::DeviceLabel
-                                | SettingsInputField::DoorPort
-                                | SettingsInputField::DailySpendUsd
-                                | SettingsInputField::RemoteHostAddr
-                        );
-                        if committed {
+                        let save_fn: Option<
+                            fn(&mut SettingsUiState, &mut PersistedSettings) -> bool,
+                        > = match field {
+                            SettingsInputField::DeviceLabel => {
+                                Some(SettingsUiState::save_device_label)
+                            }
+                            SettingsInputField::DoorPort => Some(SettingsUiState::save_door_port),
+                            SettingsInputField::DailySpendUsd => {
+                                Some(SettingsUiState::save_daily_spend_cap)
+                            }
+                            SettingsInputField::RemoteHostAddr => {
+                                Some(SettingsUiState::submit_remote_host)
+                            }
+                            _ => None,
+                        };
+                        if let Some(save) = save_fn {
                             let _ = Self::mutate_both_checked(&wid, &db, cx, |ui, prefs| {
-                                let dirty = match field {
-                                    SettingsInputField::DeviceLabel => ui.save_device_label(prefs),
-                                    SettingsInputField::DoorPort => ui.save_door_port(prefs),
-                                    SettingsInputField::DailySpendUsd => {
-                                        ui.save_daily_spend_cap(prefs)
-                                    }
-                                    SettingsInputField::RemoteHostAddr => {
-                                        ui.submit_remote_host(prefs)
-                                    }
-                                    _ => false,
-                                };
-                                ((), dirty)
+                                ((), save(ui, prefs))
                             });
                             let _ = weak.update(cx, |_, cx| cx.notify());
                         }
@@ -1667,11 +1672,8 @@ impl SettingsGlobal {
                 }
                 match save_persisted_settings(&pkey, &candidate) {
                     Ok(()) => {
-                        let old_port = prev_prefs.door_port.to_string();
-                        let new_port = candidate.door_port.to_string();
-                        let old_cap = format_micros_input(prev_prefs.daily_cap_micro_usd);
-                        let new_cap = format_micros_input(candidate.daily_cap_micro_usd);
-                        let new_label = candidate.device_label.clone();
+                        let old_fields = synced_pref_fields(&prev_prefs);
+                        let new_fields = synced_pref_fields(&candidate);
                         g.prefs_by_path.insert(pkey.clone(), candidate);
                         g.load_error_by_path.remove(&pkey);
                         let mut peer_parents = Vec::new();
@@ -1684,26 +1686,11 @@ impl SettingsGlobal {
                                 continue;
                             }
                             // Sync clean peer-window drafts without clobbering unsaved local edits.
-                            let pairs = [
-                                (
-                                    SettingsInputField::DeviceLabel,
-                                    prev_prefs.device_label.as_str(),
-                                    new_label.as_str(),
-                                ),
-                                (
-                                    SettingsInputField::DoorPort,
-                                    old_port.as_str(),
-                                    new_port.as_str(),
-                                ),
-                                (
-                                    SettingsInputField::DailySpendUsd,
-                                    old_cap.as_str(),
-                                    new_cap.as_str(),
-                                ),
-                            ];
-                            for (field, old_v, new_v) in pairs {
-                                if old_v != new_v && w.d.drafts[field.idx()] == old_v {
-                                    w.d.drafts[field.idx()] = new_v.to_owned();
+                            for ((field, old_v), (_, new_v)) in
+                                old_fields.iter().zip(new_fields.iter())
+                            {
+                                if old_v != new_v && w.d.drafts[field.idx()] == *old_v {
+                                    w.d.drafts[field.idx()] = new_v.clone();
                                     w.d.sync_inputs_mask |= field.bit();
                                 }
                             }

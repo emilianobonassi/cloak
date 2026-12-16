@@ -17,10 +17,11 @@ use cloak_core::provider_registry::{
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::state::CURRENT_WALLET_TERMS_VERSION;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, btn, check_row, choice_btn, choice_strip,
-    empty_group, end_truncate, format_usd_micros, grouped_rows, header_bar, human_plural,
-    metrics_rows, middle_truncate, notice_banner, pick, quiet_value, row_wrap, scroll_pane,
-    section_header, settings_group, vlist_flex_frame, vlist_row,
+    BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, btn_pair, check_row, choice_btn,
+    choice_strip, empty_group, end_truncate, format_usd_micros, grouped_rows, header_bar,
+    human_plural, list_or_notice, metrics_rows, middle_truncate, padded_notice, pick, quiet_value,
+    row_sub, row_wrap, scroll_pane, section_heading_xs, section_sub, settings_group,
+    vlist_flex_frame, vlist_row,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, chart::BarChart, h_flex, v_flex};
@@ -70,10 +71,8 @@ impl WorkspaceWindow {
             .filter(|s| allowed(s) && provider_matches_tags(&s.modes, &selected_vec))
             .collect();
         let (wid_range, weak_range) = (self.window_id.clone(), cx.weak_entity());
-        let range_controls = h_flex()
-            .gap_1()
-            .flex_wrap()
-            .child(choice_strip(
+        let range_controls = btn_pair(
+            choice_strip(
                 "range",
                 &[
                     (ActivityRangeFilter::Today, "Today"),
@@ -88,8 +87,8 @@ impl WorkspaceWindow {
                         .analytics_range = rng;
                     let _ = weak_range.update(cx, |_, cx| cx.notify());
                 },
-            ))
-            .child(act_btn(
+            ),
+            act_btn(
                 "cloud-export-csv-preview",
                 "Export CSV",
                 Btn::Ghost,
@@ -98,8 +97,10 @@ impl WorkspaceWindow {
                         st.csv_export_preview_open = !st.csv_export_preview_open;
                     });
                 }),
-            ))
-            .into_any_element();
+            ),
+        )
+        .gap_1()
+        .into_any_element();
 
         let clear_tags = (!ui.selected_tags.is_empty()).then(|| {
             act_btn(
@@ -107,12 +108,11 @@ impl WorkspaceWindow {
                 "Clear filters",
                 Btn::Ghost,
                 cx.listener(|this, _, _, cx| {
-                    this.update_cloud_ui(cx, |st| st.selected_tags.clear());
+                    this.update_cloud_ui(cx, |st| st.selected_tags.clear())
                 }),
             )
             .into_any_element()
         });
-
         let prov_title = format!(
             "Cloud Providers ({})",
             if ui.selected_tags.is_empty() {
@@ -124,24 +124,24 @@ impl WorkspaceWindow {
 
         scroll_pane("cloud-overview-scroll")
             .gap_4()
-            .child(section_header(
+            .child(section_sub(
                 "Unified Balance Summary",
-                Some("Self-custodial wallet rails stay strictly separate from provider account credits.".into()),
+                "Self-custodial wallet rails stay strictly separate from provider account credits.",
                 cx,
             ))
-            .when(rails.is_empty(), |el| {
-                let (title, body) = if ui.break_ui_mode == BreakUiMode::Normal {
-                    (
-                        "Pending live wallet & credit sync",
-                        "No live cloud wallet balances synced yet. Connect a self-custodial rail or API key to inspect balances.",
-                    )
-                } else {
-                    ("No funded cloud rails", "Configure an API key or fund a self-custodial rail below.")
-                };
-                el.child(notice_banner(NoticeTone::Neutral, title, Some(body.into()), cx))
-            })
-            .when(!rails.is_empty(), |el| {
-                el.child(metrics_rows(
+            .child(list_or_notice(
+                rails.is_empty(),
+                pick(
+                    ui.break_ui_mode == BreakUiMode::Normal,
+                    "Pending live wallet & credit sync",
+                    "No funded cloud rails",
+                ),
+                pick(
+                    ui.break_ui_mode == BreakUiMode::Normal,
+                    "No live cloud wallet balances synced yet. Connect a self-custodial rail or API key to inspect balances.",
+                    "Configure an API key or fund a self-custodial rail below.",
+                ),
+                metrics_rows(
                     rails.iter().map(|r| {
                         let scope = pick(r.separate_from_wallet, "Account Credit", "Wallet Rail");
                         (
@@ -151,8 +151,9 @@ impl WorkspaceWindow {
                         )
                     }),
                     cx,
-                ))
-            })
+                ),
+                cx,
+            ))
             .child(header_bar(
                 "Spend Analytics",
                 Some(
@@ -173,13 +174,13 @@ impl WorkspaceWindow {
                     .p_3()
                     .gap_2()
                     .when(analytics.unresolved_turns > 0, |el| {
-                        el.child(notice_banner(
+                        el.child(banner(
                             NoticeTone::SecurityOrange,
                             format!(
                                 "{} with unresolved cost",
                                 human_plural(analytics.unresolved_turns, "turn", "turns")
                             ),
-                            Some("Interrupted or unpriced turns stay unresolved and never fake $0.".into()),
+                            "Interrupted or unpriced turns stay unresolved and never fake $0.",
                             cx,
                         ))
                     })
@@ -266,15 +267,15 @@ impl WorkspaceWindow {
                     })),
             )
             .child(self.render_provider_gallery(&filtered, taxonomy, dark, cx))
-            .child(section_header(
+            .child(section_sub(
                 "Cross-Rail Bridge · Arc / Circle Gateway / CCTP",
-                Some("Move funds between Base USDC, Arc USDC, Tempo USDC.e, and Ethereum ETH.".into()),
+                "Move funds between Base USDC, Arc USDC, Tempo USDC.e, and Ethereum ETH.",
                 cx,
             ))
             .child(self.render_cross_rail_bridge_card(ui, stamp, cx))
-            .child(section_header(
+            .child(section_sub(
                 "Terms Gate & .cloakvault Recovery",
-                Some("Portable PBKDF2-HMAC-SHA512 (600k) + ChaCha20-Poly1305 encrypted wallet backup.".into()),
+                "Portable PBKDF2-HMAC-SHA512 (600k) + ChaCha20-Poly1305 encrypted wallet backup.",
                 cx,
             ))
             .child(self.render_terms_and_vault_card(ui, cx))
@@ -288,7 +289,7 @@ impl WorkspaceWindow {
         apply: fn(&mut CloudUiState, BridgeAsset),
         cx: &mut Context<Self>,
     ) -> Div {
-        h_flex().gap_1().flex_wrap().children(assets.map(|asset| {
+        row_wrap().gap_1().children(assets.map(|asset| {
             choice_btn(
                 format!("{prefix}-{}", asset.id()),
                 asset.short_label(),
@@ -317,26 +318,20 @@ impl WorkspaceWindow {
             .map(str::to_owned);
         let mut rows: Vec<AnyElement> = Vec::new();
         if stamp.effective_profile == SecurityProfile::AnonCloud {
-            rows.push(
-                div()
-                    .px_3()
-                    .py_2()
-                    .child(notice_banner(
-                        NoticeTone::SecurityOrange,
-                        "Cross-rail bridging paused under Anonymous cloud",
-                        Some(
-                            "Switch to Private cloud in Settings to preview Relay.link / Circle Gateway bridges."
-                                .into(),
-                        ),
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
+            rows.push(padded_notice(
+                NoticeTone::SecurityOrange,
+                "Cross-rail bridging paused under Anonymous cloud",
+                Some(
+                    "Switch to Private cloud in Settings to preview Relay.link / Circle Gateway bridges."
+                        .into(),
+                ),
+                cx,
+            ));
         }
         rows.extend([
-            adaptive_row(
+            row_sub(
                 "Origin rail",
-                Some(ui.bridge_origin.gas_summary().into()),
+                ui.bridge_origin.gas_summary(),
                 self.bridge_asset_bar(
                     "bridge-orig",
                     BridgeAsset::ALL.into_iter(),
@@ -355,17 +350,10 @@ impl WorkspaceWindow {
                     cx,
                 ),
                 cx,
-            )
-            .into_any_element(),
-            adaptive_row(
+            ),
+            row_sub(
                 "Destination rail",
-                Some(
-                    circle
-                        .unwrap_or_else(|| {
-                            "Self-custodial Relay.link quote with hard $25 fee cap.".into()
-                        })
-                        .into(),
-                ),
+                circle.unwrap_or_else(|| "Self-custodial Relay.link quote with hard $25 fee cap.".into()),
                 self.bridge_asset_bar(
                     "bridge-dest",
                     BridgeAsset::ALL.into_iter().filter(|a| *a != ui.bridge_origin),
@@ -377,11 +365,10 @@ impl WorkspaceWindow {
                     cx,
                 ),
                 cx,
-            )
-            .into_any_element(),
-            adaptive_row(
+            ),
+            row_sub(
                 "Amount preset & CCTP / Circle Gateway lifecycle",
-                Some("Pending CCTP burns: 0 · Circle Gateway mints: ready · Max fee cap $25".into()),
+                "Pending CCTP burns: 0 · Circle Gateway mints: ready · Max fee cap $25",
                 row_wrap()
                     .children(ui.bridge_origin.presets().iter().copied().map(|amt| {
                         choice_btn(
@@ -432,8 +419,7 @@ impl WorkspaceWindow {
                         }),
                     )),
                 cx,
-            )
-            .into_any_element(),
+            ),
             v_flex()
                 .px_3()
                 .py_2()
@@ -471,12 +457,9 @@ impl WorkspaceWindow {
                 }),
                 cx,
             ),
-            adaptive_row(
+            row_sub(
                 ".cloakvault Encrypted Backup & Recovery",
-                Some(
-                    "Export or inspect versioned .cloakvault archives with owner-only 0600 permissions."
-                        .into(),
-                ),
+                "Export or inspect versioned .cloakvault archives with owner-only 0600 permissions.",
                 act_btn(
                     "cloud-vault-toggle",
                     pick(ui.vault_panel_open, "Hide Recovery", "Manage .cloakvault…"),
@@ -486,8 +469,7 @@ impl WorkspaceWindow {
                     }),
                 ),
                 cx,
-            )
-            .into_any_element(),
+            ),
         ];
         if ui.vault_panel_open {
             rows.push(
@@ -499,38 +481,37 @@ impl WorkspaceWindow {
                         "Format: PBKDF2-HMAC-SHA512 (600,000 iters) + ChaCha20-Poly1305 + versioned AAD.",
                         cx,
                     ))
-                    .child(
-                        row_wrap()
-                            .child(act_btn(
-                                "cloud-vault-inspect-btn",
-                                "Inspect Backup Summary",
-                                Btn::Ghost,
-                                cx.listener(|this, _, _, cx| {
-                                    this.update_cloud_ui(cx, |st| {
+                    .child(btn_pair(
+                        act_btn(
+                            "cloud-vault-inspect-btn",
+                            "Inspect Backup Summary",
+                            Btn::Ghost,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_cloud_ui(cx, |st| {
+                                    st.vault_status_note = Some(
+                                        "Verified local keystore readiness: 0 corrupt envelopes; export writes 0600 atomically."
+                                            .into(),
+                                    );
+                                });
+                            }),
+                        ),
+                        btn(
+                            "cloud-vault-export-btn",
+                            "Prepare Export…",
+                            Btn::Ghost,
+                            !ui.terms_accepted,
+                            cx.listener(|this, _, _, cx| {
+                                this.update_cloud_ui(cx, |st| {
+                                    if st.terms_accepted {
                                         st.vault_status_note = Some(
-                                            "Verified local keystore readiness: 0 corrupt envelopes; export writes 0600 atomically."
+                                            "Encrypted .cloakvault export requires passphrase confirmation in native sheet."
                                                 .into(),
                                         );
-                                    });
-                                }),
-                            ))
-                            .child(btn(
-                                "cloud-vault-export-btn",
-                                "Prepare Export…",
-                                Btn::Ghost,
-                                !ui.terms_accepted,
-                                cx.listener(|this, _, _, cx| {
-                                    this.update_cloud_ui(cx, |st| {
-                                        if st.terms_accepted {
-                                            st.vault_status_note = Some(
-                                                "Encrypted .cloakvault export requires passphrase confirmation in native sheet."
-                                                    .into(),
-                                            );
-                                        }
-                                    });
-                                }),
-                            )),
-                    )
+                                    }
+                                });
+                            }),
+                        ),
+                    ))
                     .when_some(ui.vault_status_note.clone(), |el, note| {
                         el.child(div().text_xs().child(note))
                     })
@@ -570,9 +551,9 @@ impl WorkspaceWindow {
                         .map(|meta| render_privacy_tag_chip(meta, dark))
                 })
             });
-            adaptive_row(
+            row_sub(
                 schema.display_name.clone(),
-                Some(end_truncate(schema.subtitle, 108).into()),
+                end_truncate(schema.subtitle, 108),
                 row_wrap().children(chips).child(act_btn(
                     format!("open-provider-{}", key.id()),
                     "Configure ›",
@@ -583,7 +564,6 @@ impl WorkspaceWindow {
                 )),
                 cx,
             )
-            .into_any_element()
         });
         grouped_rows("cloud-provider-gallery", rows, cx)
     }
@@ -606,20 +586,18 @@ impl WorkspaceWindow {
                     "Cloud Activity Ledger ({})",
                     human_plural(count, "event", "events")
                 ),
-                Some("Virtualized metadata-only ledger (zero prompt text or API keys stored).".into()),
+                Some(
+                    "Virtualized metadata-only ledger (zero prompt text or API keys stored)."
+                        .into(),
+                ),
                 Some(quiet_value("Virtualized · 0 pagination footers", cx).into_any_element()),
                 cx,
             ))
-            .when(count == 0, |el| {
-                el.child(notice_banner(
-                    NoticeTone::Neutral,
-                    "No cloud activity recorded",
-                    Some("Live cloud inference turns and settlement receipts appear here automatically.".into()),
-                    cx,
-                ))
-            })
-            .when(count > 0, |el| {
-                el.child(vlist_flex_frame(
+            .child(list_or_notice(
+                count == 0,
+                "No cloud activity recorded",
+                "Live cloud inference turns and settlement receipts appear here automatically.",
+                vlist_flex_frame(
                     "cloud-activity-virtual-frame",
                     240.0,
                     uniform_list(
@@ -644,7 +622,11 @@ impl WorkspaceWindow {
                                         ("cloud-act-row", ix),
                                         48.0,
                                         cx.theme().border,
-                                        format!("{} · {}", ev.rail_label, middle_truncate(&ev.model, 36)),
+                                        format!(
+                                            "{} · {}",
+                                            ev.rail_label,
+                                            middle_truncate(&ev.model, 36)
+                                        ),
                                         Some(
                                             format!(
                                                 "{} · {}",
@@ -657,7 +639,7 @@ impl WorkspaceWindow {
                                             .gap_2()
                                             .items_center()
                                             .child(quiet_value(st_lbl, cx))
-                                            .child(div().text_xs().font_semibold().child(cost)),
+                                            .child(section_heading_xs(cost)),
                                         cx,
                                     )
                                     .into_any_element()
@@ -667,7 +649,8 @@ impl WorkspaceWindow {
                     )
                     .size_full(),
                     cx,
-                ))
-            })
+                ),
+                cx,
+            ))
     }
 }

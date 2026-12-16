@@ -8,18 +8,13 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateFundsPostureDecision, PrivateFundsRailId, PrivateTransportPolicy,
 };
 use cloak_ui_kit::{
-    Btn, NoticeTone, PrivacyBadgeTone, act_btn, adaptive_row, choice_btn, choice_strip, col,
-    end_truncate, header_bar, human_plural, kv_group, notice_banner, pick, privacy_pill,
-    quiet_value, row_wrap, scroll_pane, sidebar_rail, virtual_list_frame, vlist_row, wrap_bar,
+    Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, choice_btn, choice_strip, col,
+    end_truncate, header_bar, human_plural, kv_group, list_or_notice, pick, privacy_pill,
+    quiet_value, row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs,
+    sidebar_rail, virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    input::Input,
-    v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -38,7 +33,7 @@ pub(super) fn pf_row(
     right: impl IntoElement,
     cx: &App,
 ) -> AnyElement {
-    adaptive_row(title, Some(sub.into()), right, cx).into_any_element()
+    row_sub(title, sub, right, cx)
 }
 
 pub(super) fn choice_bar<T: Copy + PartialEq + 'static>(
@@ -72,16 +67,11 @@ impl WorkspaceWindow {
                         .font_semibold()
                         .child("Cloak Private Funds — Self-Custody & Privacy Boundary"),
                 )
-                .child(notice_banner(
+                .child(banner(
                     NoticeTone::SecurityOrange,
                     "Independent Private Funds Tor Policy & Hard Teardown",
-                    Some(
-                        concat!(
-                            "Private Funds enforces its own Tor policy separate from Cloud AI ",
-                            "tokens, locks on leave or rail switch, and clears clipboard secrets."
-                        )
-                        .into(),
-                    ),
+                    "Private Funds enforces its own Tor policy separate from Cloud AI \
+                     tokens, locks on leave or rail switch, and clears clipboard secrets.",
                     cx,
                 ))
                 .child(kv_group(
@@ -89,10 +79,8 @@ impl WorkspaceWindow {
                     [
                         (
                             "11 Unified Rails Across macOS, Windows & Linux",
-                            concat!(
-                                "Privacy Pools v2, RAILGUN, Zcash, PQAI, Tacit, SEAL, Aztec/zkTLS, ",
-                                "Zama, Monerium, Gnosis VPN, Signer & DeFi."
-                            ),
+                            "Privacy Pools v2, RAILGUN, Zcash, PQAI, Tacit, SEAL, Aztec/zkTLS, \
+                             Zama, Monerium, Gnosis VPN, Signer & DeFi.",
                             "Self-custodial",
                         ),
                         (
@@ -109,17 +97,19 @@ impl WorkspaceWindow {
                     cx,
                 ))
                 .child(
-                    Button::new("private-terms-accept")
-                        .small()
-                        .primary()
-                        .label("Accept & Open Private Funds")
-                        .on_click(cx.listener(|this, _, window, cx| {
+                    act_btn(
+                        "private-terms-accept",
+                        "Accept & Open Private Funds",
+                        Btn::Primary,
+                        cx.listener(|this, _, window, cx| {
                             let wid = this.window_id.clone();
                             update_window_state(cx, &wid, |s| s.terms_accepted = true);
                             ensure_window_inputs(window, cx, &wid);
                             this.refresh_all_stores(cx);
                             cx.notify();
-                        })),
+                        }),
+                    )
+                    .small(),
                 ),
         )
     }
@@ -143,14 +133,11 @@ impl WorkspaceWindow {
         sidebar_rail("private-rail-sidebar", 164.0, cx).children(GROUPS.iter().flat_map(
             |(grp, rails)| {
                 let mut els: Vec<AnyElement> = vec![
-                    div()
+                    section_heading_xs(*grp)
                         .px_2()
                         .pt_2()
                         .pb_0p5()
-                        .text_xs()
-                        .font_semibold()
                         .text_color(cx.theme().muted_foreground)
-                        .child(*grp)
                         .into_any_element(),
                 ];
                 for &rail in *rails {
@@ -251,11 +238,9 @@ impl WorkspaceWindow {
                 wrap_bar()
                     .justify_between()
                     .child(
-                        h_flex()
+                        row_wrap()
                             .min_w_0()
                             .gap_2()
-                            .items_center()
-                            .flex_wrap()
                             .child(act_btn(
                                 "private-toggle-sidebar",
                                 pick(st.rail_sidebar_open, "Hide Rails", "Rails (11)"),
@@ -269,12 +254,7 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 }),
                             ))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child(st.active_rail.spec().title),
-                            )
+                            .child(section_heading_sm(st.active_rail.spec().title))
                             .child(privacy_pill(pill_text, pill_tone, cx)),
                     )
                     .child(
@@ -331,14 +311,12 @@ impl WorkspaceWindow {
         } else {
             NoticeTone::InfoBlue
         };
-        v_flex()
-            .w_full()
-            .min_w_0()
+        col()
             .gap_1p5()
-            .child(notice_banner(
+            .child(banner(
                 tone,
                 posture.headline.clone(),
-                Some(posture.detail.clone().into()),
+                posture.detail.clone(),
                 cx,
             ))
             .when(sess.locked, |el| {
@@ -398,15 +376,16 @@ impl WorkspaceWindow {
         let weak_self = cx.weak_entity();
         let active_rail = st.active_rail;
 
-        let list_body: AnyElement = if total == 0 {
-            let sub: SharedString = if st.filter_query.is_empty() {
-                "Attach verified custody sidecar or switch Dev /break-ui mode to inspect stress rows."
-                    .into()
-            } else {
-                format!("No entries match \"{}\".", st.filter_query).into()
-            };
-            notice_banner(NoticeTone::Neutral, empty_message, Some(sub), cx).into_any_element()
+        let empty_sub: SharedString = if st.filter_query.is_empty() {
+            "Attach verified custody sidecar or switch Dev /break-ui mode to inspect stress rows."
+                .into()
         } else {
+            format!("No entries match \"{}\".", st.filter_query).into()
+        };
+        let list_body = list_or_notice(
+            total == 0,
+            empty_message,
+            empty_sub,
             virtual_list_frame(
                 format!("private-vframe-{}", active_rail.key()),
                 264.0,
@@ -428,11 +407,11 @@ impl WorkspaceWindow {
                                             .items_end()
                                             .gap_0p5()
                                             .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .whitespace_nowrap()
-                                                    .child(end_truncate(&row.trailing_value, 20)),
+                                                section_heading_xs(end_truncate(
+                                                    &row.trailing_value,
+                                                    20,
+                                                ))
+                                                .whitespace_nowrap(),
                                             )
                                             .child(
                                                 div()
@@ -480,9 +459,9 @@ impl WorkspaceWindow {
                 .track_scroll(&st.rail_list_scroll)
                 .size_full(),
                 cx,
-            )
-            .into_any_element()
-        };
+            ),
+            cx,
+        );
 
         let filter_ctrl = show_filter.then(|| {
             row_wrap()

@@ -10,10 +10,11 @@ use super::schema::{
 use super::state::RegentsWorkbenchView;
 use crate::state::AppSession;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, break_ui_toolbar, btn, card_box, choice_btn,
-    choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate,
-    human_plural, middle_truncate, notice_banner, pick, quiet_value, row_wrap, section_header,
-    selectable_vlist_row, sidebar_rail, virtual_list_frame, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, act_btn, banner, break_ui_toolbar, btn, btn_pair, card_box,
+    choice_btn, choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_state_card,
+    end_truncate, human_plural, middle_truncate, notice_banner, pick, quiet_value, row_wrap,
+    section_heading_sm, section_heading_xs, section_sub, selectable_vlist_row, sidebar_rail,
+    virtual_list_frame, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -32,7 +33,6 @@ impl Render for RegentsWorkbenchView {
         let sess = self.session.read(cx).clone();
         self.sync_session_posture(&sess);
         self.ensure_mounted(window, cx);
-        self.sync_deep_link(cx);
         let spec = self.active_slug.spec();
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         let results = self.filtered_results();
@@ -65,13 +65,10 @@ impl Render for RegentsWorkbenchView {
                         ))
                     })
                     .when(!online, |el| {
-                        el.child(notice_banner(
+                        el.child(banner(
                             NoticeTone::SecurityOrange,
                             "Offline or Local only active — public Regents lookups and web links are paused",
-                            Some(
-                                "Local SIWA identities, Defend repair records, session drafts, and offline Phone Companion stay available."
-                                    .into(),
-                            ),
+                            "Local SIWA identities, Defend repair records, session drafts, and offline Phone Companion stay available.",
                             cx,
                         ))
                     })
@@ -82,10 +79,10 @@ impl Render for RegentsWorkbenchView {
                         el.child(notice_banner(NoticeTone::InfoBlue, note, None, cx))
                     })
                     .when_some(self.staged_ask_prompt.clone(), |el, prompt| {
-                        el.child(notice_banner(
+                        el.child(banner(
                             NoticeTone::Neutral,
                             "Staged Local Chat prompt (data-only quote; active Chat draft untouched)",
-                            Some(end_truncate(&prompt, 120).into()),
+                            end_truncate(&prompt, 120),
                             cx,
                         ))
                     })
@@ -297,61 +294,55 @@ impl RegentsWorkbenchView {
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child("Confirm External Browser Link"),
-                    )
+                    .child(section_heading_xs("Confirm External Browser Link"))
                     .child(quiet_value(middle_truncate(url, 64), cx)),
             )
-            .child(
-                row_wrap()
-                    .child(act_btn(
-                        "regents-ext-cancel",
-                        "Cancel",
-                        Btn::Ghost,
-                        cx.listener(|this, _, _, cx| {
-                            this.pending_external_url = None;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(btn(
-                        "regents-ext-confirm",
-                        "Validate Link",
-                        Btn::Primary,
-                        !online || sess.locked,
-                        cx.listener(move |this, _, _, cx| {
-                            this.pending_external_url = None;
-                            let Ok(snap) = this.service.snapshot() else {
-                                return;
-                            };
-                            let live_ok = !snap.locked
-                                && regents_online_allowed(
-                                    snap.security_profile,
-                                    snap.offline_session_enforced,
-                                );
-                            if !live_ok {
-                                this.error_notice = Some(
-                                    "External links are blocked while locked, offline, or in Local only mode."
-                                        .into(),
-                                );
-                            } else if cloak_core::regents_work::valid_url(&url_owned) {
-                                this.status_notice = Some(format!(
-                                    "Validated official Regents URL ({}).",
-                                    middle_truncate(&url_owned, 48)
-                                ));
-                                this.error_notice = None;
-                            } else {
-                                this.error_notice = Some(format!(
-                                    "Blocked unapproved external destination: {}",
-                                    middle_truncate(&url_owned, 52)
-                                ));
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            )
+            .child(btn_pair(
+                act_btn(
+                    "regents-ext-cancel",
+                    "Cancel",
+                    Btn::Ghost,
+                    cx.listener(|this, _, _, cx| {
+                        this.pending_external_url = None;
+                        cx.notify();
+                    }),
+                ),
+                btn(
+                    "regents-ext-confirm",
+                    "Validate Link",
+                    Btn::Primary,
+                    !online || sess.locked,
+                    cx.listener(move |this, _, _, cx| {
+                        this.pending_external_url = None;
+                        let Ok(snap) = this.service.snapshot() else {
+                            return;
+                        };
+                        let live_ok = !snap.locked
+                            && regents_online_allowed(
+                                snap.security_profile,
+                                snap.offline_session_enforced,
+                            );
+                        if !live_ok {
+                            this.error_notice = Some(
+                                "External links are blocked while locked, offline, or in Local only mode."
+                                    .into(),
+                            );
+                        } else if cloak_core::regents_work::valid_url(&url_owned) {
+                            this.status_notice = Some(format!(
+                                "Validated official Regents URL ({}).",
+                                middle_truncate(&url_owned, 48)
+                            ));
+                            this.error_notice = None;
+                        } else {
+                            this.error_notice = Some(format!(
+                                "Blocked unapproved external destination: {}",
+                                middle_truncate(&url_owned, 52)
+                            ));
+                        }
+                        cx.notify();
+                    }),
+                ),
+            ))
     }
 
     fn render_all_apps_gallery(
@@ -365,9 +356,9 @@ impl RegentsWorkbenchView {
             .min_w_0()
             .gap_4()
             .when(!self.drafts.is_empty(), |c| {
-                c.child(section_header(
+                c.child(section_sub(
                     "Drafts · This session only",
-                    Some("Saved only in memory until copied or opened in Local Chat.".into()),
+                    "Saved only in memory until copied or opened in Local Chat.",
                     cx,
                 ))
                 .child(
@@ -523,12 +514,7 @@ impl RegentsWorkbenchView {
     fn render_local_draft_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let slug = self.active_slug;
         card_box("regents-local-draft-card", cx)
-            .child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .child("Local Draft · This session only"),
-            )
+            .child(section_heading_xs("Local Draft · This session only"))
             .child(quiet_value(
                 "Nothing has been sent. Opening a website leaves your draft safely on this device.",
                 cx,
@@ -595,7 +581,7 @@ impl RegentsWorkbenchView {
                 el.child(
                     card_box("regents-selected-result-card", cx)
                         .gap_1p5()
-                        .child(div().text_sm().font_semibold().child(sel.title))
+                        .child(section_heading_sm(sel.title))
                         .when(!sel.detail.is_empty(), |card| {
                             card.child(quiet_value(sel.detail, cx))
                         })
@@ -751,29 +737,28 @@ impl RegentsWorkbenchView {
                 "Ask Local Chat about this screen (quotes stay data-only).",
                 cx,
             ))
-            .child(
-                row_wrap()
-                    .child(choice_btn(
-                        "regents-ask-quote-toggle",
-                        pick(
-                            self.ask_include_source,
-                            "Include selected quote",
-                            "Prompt only",
-                        ),
+            .child(btn_pair(
+                choice_btn(
+                    "regents-ask-quote-toggle",
+                    pick(
                         self.ask_include_source,
-                        cx.listener(|this, _, _, cx| {
-                            this.ask_include_source = !this.ask_include_source;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(act_btn(
-                        "regents-ask-agent-btn",
-                        "Ask Agent in Local Chat",
-                        Btn::Primary,
-                        cx.listener(move |this, _, _, cx| {
-                            this.open_ask_in_local_chat(prompt.clone(), cx)
-                        }),
-                    )),
-            )
+                        "Include selected quote",
+                        "Prompt only",
+                    ),
+                    self.ask_include_source,
+                    cx.listener(|this, _, _, cx| {
+                        this.ask_include_source = !this.ask_include_source;
+                        cx.notify();
+                    }),
+                ),
+                act_btn(
+                    "regents-ask-agent-btn",
+                    "Ask Agent in Local Chat",
+                    Btn::Primary,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_ask_in_local_chat(prompt.clone(), cx)
+                    }),
+                ),
+            ))
     }
 }

@@ -13,9 +13,9 @@ use cloak_core::notebooks::{
     notebook_template_catalog,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_row, btn, choice_btn,
-    end_truncate, format_bytes, grouped_rows, header_bar, human_plural, kv_sub, metrics_rows,
-    middle_truncate, notice_banner, page_header, quiet_value, section_header,
+    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_row, banner, btn, btn_pair,
+    choice_btn, end_truncate, format_bytes, grouped_rows, header_bar, human_plural, input_bar,
+    kv_sub, metrics_rows, middle_truncate, page_header, pick, quiet_value, section_sub, wrap_bar,
 };
 use gpui_kit::component::{
     ActiveTheme as _,
@@ -31,8 +31,9 @@ impl WorkspaceWindow {
     pub(crate) fn render_local_library_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
-        let (break_mode, narrow_320) = (ui.break_ui_mode, ui.narrow_320_preview);
-        let (rag_scroll, renewal_notice, filter_input) = (
+        let (break_mode, narrow_320, rag_scroll, renewal_notice, filter_input) = (
+            ui.break_ui_mode,
+            ui.narrow_320_preview,
             ui.rag_scroll.clone(),
             ui.rag_renewal_notice.clone(),
             ui.rag_filter_input.clone(),
@@ -57,10 +58,8 @@ impl WorkspaceWindow {
                     || h.tags.to_ascii_lowercase().contains(&query)
             })
             .collect();
-
-        let actions = h_flex()
-            .gap_1p5()
-            .child(act_btn(
+        let actions = btn_pair(
+            act_btn(
                 "library-renewal-report-btn",
                 "Renewal Report",
                 Btn::Ghost,
@@ -71,24 +70,23 @@ impl WorkspaceWindow {
                         );
                     });
                 }),
-            ))
-            .child(act_btn(
+            ),
+            act_btn(
                 "library-open-archive-btn",
                 "Export .cloaklibrary",
                 Btn::Primary,
                 cx.listener(|this, _, _, cx| this.navigate_local_page(LocalPage::Archive, cx)),
-            ))
-            .into_any_element();
+            ),
+        )
+        .into_any_element();
 
         local_page_shell("local-library-page")
             .child(page_header(
                 "Files & Search",
                 Some(
-                    concat!(
-                        "Local SQLite FTS5 RAG across approved folders with exact line citations, ",
-                        "automatic secret-file exclusion, and encrypted .cloaklibrary export."
-                    )
-                    .into(),
+                    "Local SQLite FTS5 RAG across approved folders with exact line citations, \
+                     automatic secret-file exclusion, and encrypted .cloaklibrary export."
+                        .into(),
                 ),
                 Some(actions),
                 cx,
@@ -110,10 +108,10 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(renewal_notice, |el, msg| {
-                el.child(notice_banner(
+                el.child(banner(
                     NoticeTone::LiveGreen,
                     "Library Renewal Report",
-                    Some(msg.into()),
+                    msg,
                     cx,
                 ))
             })
@@ -124,11 +122,11 @@ impl WorkspaceWindow {
                 hits,
                 (
                     "library-rag-empty",
-                    if query.is_empty() {
-                        "No indexed local citations yet"
-                    } else {
-                        "No matching citations in approved local folders"
-                    },
+                    pick(
+                        query.is_empty(),
+                        "No indexed local citations yet",
+                        "No matching citations in approved local folders",
+                    ),
                     "Grant a project folder in Memory & Projects or clear your search filter.",
                     Some(
                         act_btn(
@@ -183,26 +181,27 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
-        let (break_mode, narrow_320) = (ui.break_ui_mode, ui.narrow_320_preview);
-        let (websites_scroll, url_input) =
-            (ui.websites_scroll.clone(), ui.website_url_input.clone());
+        let (break_mode, narrow_320, websites_scroll, url_input) = (
+            ui.break_ui_mode,
+            ui.narrow_320_preview,
+            ui.websites_scroll.clone(),
+            ui.website_url_input.clone(),
+        );
         let saved_sites = websites_for_mode(&ui.saved_websites, break_mode);
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
-
+        let url_for_click = url_input.clone();
         local_page_shell("local-websites-page")
             .child(page_header(
                 "Websites · Offline Importer",
                 Some(
-                    concat!(
-                        "Capture clean readable Markdown copies of documentation pages ",
-                        "into your approved Library for offline citation."
-                    )
-                    .into(),
+                    "Capture clean readable Markdown copies of documentation pages \
+                     into your approved Library for offline citation."
+                        .into(),
                 ),
                 Some(
                     local_boundary_pill(
-                        if online_ok { "Import ready" } else { "Offline read-only" },
+                        pick(online_ok, "Import ready", "Offline read-only"),
                         if online_ok { PrivacyBadgeTone::PrivateCloud } else { PrivacyBadgeTone::LocalOnly },
                         cx,
                     )
@@ -219,42 +218,39 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .when_some(url_input.clone(), |el, inp| {
-                        el.child(div().flex_1().min_w_0().child(Input::new(&inp).id("website-capture-url-input").w_full()))
-                    })
-                    .child(btn(
-                        "website-capture-btn",
-                        "Save Offline Snapshot",
-                        Btn::Primary,
-                        !online_ok,
-                        cx.listener(move |this, _, _, cx| {
-                            if !this.require_local_downloads_allowed(cx) {
-                                return;
-                            }
-                            let raw = url_input.as_ref().map(|i| i.read(cx).value().trim().to_owned()).unwrap_or_default();
-                            if let Err(msg) = validate_https_website_url(&raw) {
-                                return this.set_local_status_notice(msg.into(), cx);
-                            }
-                            this.update_local_ui(cx, |s| {
-                                let title = format!("Saved snapshot · {}", middle_truncate(&raw, 40));
-                                s.saved_websites.insert(
-                                    0,
-                                    (raw.clone(), title, "Captured offline · searchable".into()),
-                                );
-                                s.status_notice = Some(format!("Saved offline Markdown snapshot for {raw}."));
-                            });
-                        }),
-                    )),
-            )
-            .child(section_header(
+            .child(input_bar(
+                "website-capture-url-input",
+                url_input.as_ref(),
+                btn(
+                    "website-capture-btn",
+                    "Save Offline Snapshot",
+                    Btn::Primary,
+                    !online_ok,
+                    cx.listener(move |this, _, _, cx| {
+                        if !this.require_local_downloads_allowed(cx) {
+                            return;
+                        }
+                        let raw = url_for_click
+                            .as_ref()
+                            .map(|i| i.read(cx).value().trim().to_owned())
+                            .unwrap_or_default();
+                        if let Err(msg) = validate_https_website_url(&raw) {
+                            return this.set_local_status_notice(msg.into(), cx);
+                        }
+                        this.update_local_ui(cx, |s| {
+                            let title = format!("Saved snapshot · {}", middle_truncate(&raw, 40));
+                            s.saved_websites.insert(
+                                0,
+                                (raw.clone(), title, "Captured offline · searchable".into()),
+                            );
+                            s.status_notice = Some(format!("Saved offline Markdown snapshot for {raw}."));
+                        });
+                    }),
+                ),
+            ))
+            .child(section_sub(
                 format!("Saved Offline Websites ({})", human_plural(saved_sites.len(), "site", "sites")),
-                Some("Already-captured snapshots stay readable and searchable even in Strict Offline.".into()),
+                "Already-captured snapshots stay readable and searchable even in Strict Offline.",
                 cx,
             ))
             .child(if saved_sites.is_empty() {
@@ -307,7 +303,6 @@ impl WorkspaceWindow {
                 ds,
             )
         });
-        let templates = notebook_template_catalog();
         let diff_toggle = h_flex()
             .flex_shrink_0()
             .gap_1()
@@ -339,11 +334,9 @@ impl WorkspaceWindow {
             .child(page_header(
                 format!("Notebooks · marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION})"),
                 Some(
-                    concat!(
-                        "Inspect reactive Python cell diffs inline via GPUI Diff; live marimo ",
-                        "notebooks always launch in an external browser/window (never an inline webview)."
-                    )
-                    .into(),
+                    "Inspect reactive Python cell diffs inline via GPUI Diff; live marimo \
+                     notebooks always launch in an external browser/window (never an inline webview)."
+                        .into(),
                 ),
                 Some(
                     act_btn(
@@ -364,17 +357,17 @@ impl WorkspaceWindow {
                 ),
                 cx,
             ))
-            .child(notice_banner(
+            .child(banner(
                 NoticeTone::Neutral,
                 "External Browser Execution Boundary",
-                Some(MARIMO_SANDBOX_HONESTY_NOTICE.into()),
+                MARIMO_SANDBOX_HONESTY_NOTICE,
                 cx,
             ))
             .when_some(launch_notice, |el, msg| {
-                el.child(notice_banner(NoticeTone::InfoBlue, "External marimo Window", Some(msg.into()), cx))
+                el.child(banner(NoticeTone::InfoBlue, "External marimo Window", msg, cx))
             })
-            .child(h_flex().w_full().min_w_0().gap_1p5().flex_wrap().children(
-                templates.into_iter().map(|tpl| {
+            .child(wrap_bar().gap_1p5().children(
+                notebook_template_catalog().into_iter().map(|tpl| {
                     let slug = tpl.id.to_ascii_lowercase();
                     let active = selected_id == slug;
                     let slug_click = slug.clone();
@@ -426,11 +419,9 @@ impl WorkspaceWindow {
             .child(page_header(
                 "Local Recipes & Data Builders",
                 Some(
-                    concat!(
-                        "Build Privacy-Shield-scrubbed ChatML, ShareGPT, DPO, and GRPO training ",
-                        "JSONL or run cited local folder comparisons."
-                    )
-                    .into(),
+                    "Build Privacy-Shield-scrubbed ChatML, ShareGPT, DPO, and GRPO training \
+                     JSONL or run cited local folder comparisons."
+                        .into(),
                 ),
                 Some(local_boundary_pill("Automatic secret & PII scrub", PrivacyBadgeTone::LocalOnly, cx).into_any_element()),
                 cx,
@@ -492,7 +483,6 @@ impl WorkspaceWindow {
                 "Linux: Local folder OCR + llama.cpp libmtmd vision projector (Apple Photos unavailable on Linux)."
             }
         };
-
         let count_pill = local_boundary_pill(
             human_plural(items.len(), "item", "items").as_str(),
             PrivacyBadgeTone::LocalOnly,

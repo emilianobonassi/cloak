@@ -25,7 +25,7 @@ use crate::preferences::{
     JUNIPER_REVOKED_NOTICE, JuniperAgentRun, JuniperProjectFixture, apply_juniper_run_patch,
     execute_juniper_pottery_check,
 };
-use crate::service::DesktopService;
+use crate::service::{DesktopService, broadcast_workspace_update};
 
 /// Maximum characters preserved in Rust `AiProfileStore` records without truncation.
 pub const MAX_RUST_PROFILE_ENTRY_CHARS: usize = 1_200;
@@ -303,6 +303,31 @@ impl DesktopService {
             .clone()
     }
 
+    fn commit_preferences<T>(
+        &self,
+        mutate: impl FnOnce(&mut PreferencesDocument) -> Result<T, ServiceError>,
+    ) -> Result<T, ServiceError> {
+        let mut g = self.inner.lock().expect("service lock");
+        let mut proposed = g.preferences.clone();
+        let out = mutate(&mut proposed)?;
+        g.ledger.save_preferences(&proposed)?;
+        g.preferences = proposed;
+        g.pending_share_plan = None;
+        broadcast_workspace_update(&mut g, None);
+        Ok(out)
+    }
+
+    fn commit_rev(
+        &self,
+        mutate: impl FnOnce(&mut PreferencesDocument) -> Result<(), ServiceError>,
+    ) -> Result<(), ServiceError> {
+        self.commit_preferences(|p| {
+            mutate(p)?;
+            p.revision_counter = p.revision_counter.saturating_add(1);
+            Ok(())
+        })
+    }
+
     /// Approves a pending candidate preference with optional user-edited text.
     /// Saving a Cloak preference NEVER touches any external coding-app files!
     pub fn save_candidate_preference(
@@ -310,19 +335,45 @@ impl DesktopService {
         id: Uuid,
         edited_text: Option<&str>,
     ) -> Result<PreferenceItem, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let item = g.preferences.approve_item_with_text(id, edited_text)?;
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(item)
+        self.commit_preferences(|p| Ok(p.approve_item_with_text(id, edited_text)?))
+    }
+
+    /// Atomically saves a pending candidate preference for Local Cloak Agent (preserving >500-char
+    /// edits losslessly as a full-length guide while dismissing the short candidate) and enables
+    /// agent personalization in a single persisted write.
+    pub fn save_pending_candidate_for_agent(
+        &self,
+        id: Uuid,
+        edited_text: &str,
+    ) -> Result<LosslessSaveOutcome, ServiceError> {
+        self.commit_preferences(|proposed| {
+            let outcome = if edited_text.trim().chars().count() > MAX_SHORT_PREFERENCE_CHARS {
+                let scrubbed = scrub_and_validate_text(edited_text, "preference")?;
+                if scrubbed.chars().count() <= MAX_SHORT_PREFERENCE_CHARS {
+                    let item = proposed.approve_item_with_text(id, Some(&scrubbed))?;
+                    LosslessSaveOutcome::ShortItem(item)
+                } else {
+                    let guide = build_lossless_guide(
+                        &scrubbed,
+                        AiProfileCategory::HowIWork,
+                        PreferenceScope::OnThisDeviceCloakAgent,
+                        PreferenceStatus::Approved,
+                    );
+                    proposed.dismiss_item(id)?;
+                    proposed.upsert_guide(guide.clone());
+                    LosslessSaveOutcome::LongGuide(guide)
+                }
+            } else {
+                let item = proposed.approve_item_with_text(id, Some(edited_text))?;
+                LosslessSaveOutcome::ShortItem(item)
+            };
+            proposed.agent_personalization_enabled = true;
+            Ok(outcome)
+        })
     }
 
     pub fn dismiss_candidate_preference(&self, id: Uuid) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        g.preferences.dismiss_item(id)?;
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_preferences(|p| Ok(p.dismiss_item(id)?))
     }
 
     /// Deliberate capture: turns an explicit utterance ("Remember that I want the change first")
@@ -335,72 +386,56 @@ impl DesktopService {
         conversation_label: &str,
     ) -> Result<DeliberateCaptureProposal, ServiceError> {
         let cleaned = strip_capture_prefix(utterance);
-        let scrubbed = PrivacyShield::scrub_secrets(&cleaned)
-            .0
-            .replace("\r\n", "\n")
-            .trim()
-            .to_owned();
-        if scrubbed.is_empty() {
-            return Err(PreferencesError::EmptyText.into());
-        }
-        if scrubbed.len() > MAX_GUIDE_BODY_BYTES {
-            return Err(PreferencesError::InvalidGuide(format!(
-                "preference exceeds maximum size of {MAX_GUIDE_BODY_BYTES} bytes"
-            ))
-            .into());
-        }
+        let scrubbed = scrub_and_validate_text(&cleaned, "preference")?;
         let char_count = scrubbed.chars().count();
         let project_fact_warning = detect_project_or_oneoff_fact(&scrubbed);
         let looks_like_project_fact = project_fact_warning.is_some();
 
-        let mut g = self.inner.lock().expect("service lock");
-        if char_count <= MAX_SHORT_PREFERENCE_CHARS {
-            let candidate = PreferenceItem::new_candidate(
-                AiProfileCategory::HowIWork,
-                &scrubbed,
-                PreferenceScope::OnThisDeviceCloakAgent,
-                PreferenceSource::SuggestedFromChat {
-                    conversation_label: conversation_label.to_owned(),
-                },
-            )?;
-            g.preferences.add_or_update_item(candidate.clone());
-            g.pending_share_plan = None;
-            g.ledger.save_preferences(&g.preferences)?;
-            Ok(DeliberateCaptureProposal {
-                candidate: Some(candidate),
-                long_guide: None,
-                proposed_text: scrubbed,
-                char_count,
-                storage_tier: "Short preference (<= 500 chars · Swift & Rust compatible)",
-                looks_like_project_fact,
-                project_fact_warning,
-            })
-        } else {
-            // Preserve 501..=1,200-char Rust profile records (and longer guides) losslessly!
-            let guide = build_lossless_guide(
-                &scrubbed,
-                AiProfileCategory::HowIWork,
-                PreferenceScope::OnThisDeviceCloakAgent,
-                PreferenceStatus::Pending,
-            );
-            g.preferences.upsert_guide(guide.clone());
-            g.pending_share_plan = None;
-            g.ledger.save_preferences(&g.preferences)?;
-            let storage_tier = if char_count <= MAX_RUST_PROFILE_ENTRY_CHARS {
-                "Long AI Profile record (501–1,200 chars · kept whole without truncation)"
+        self.commit_preferences(|proposed| {
+            if char_count <= MAX_SHORT_PREFERENCE_CHARS {
+                let candidate = PreferenceItem::new_candidate(
+                    AiProfileCategory::HowIWork,
+                    &scrubbed,
+                    PreferenceScope::OnThisDeviceCloakAgent,
+                    PreferenceSource::SuggestedFromChat {
+                        conversation_label: conversation_label.to_owned(),
+                    },
+                )?;
+                proposed.add_or_update_item(candidate.clone());
+                Ok(DeliberateCaptureProposal {
+                    candidate: Some(candidate),
+                    long_guide: None,
+                    proposed_text: scrubbed,
+                    char_count,
+                    storage_tier: "Short preference (<= 500 chars · Swift & Rust compatible)",
+                    looks_like_project_fact,
+                    project_fact_warning,
+                })
             } else {
-                "Optional Guide (> 1,200 chars · kept whole in separate protected storage)"
-            };
-            Ok(DeliberateCaptureProposal {
-                candidate: None,
-                long_guide: Some(guide),
-                proposed_text: scrubbed,
-                char_count,
-                storage_tier,
-                looks_like_project_fact,
-                project_fact_warning,
-            })
-        }
+                // Preserve 501..=1,200-char Rust profile records (and longer guides) losslessly!
+                let guide = build_lossless_guide(
+                    &scrubbed,
+                    AiProfileCategory::HowIWork,
+                    PreferenceScope::OnThisDeviceCloakAgent,
+                    PreferenceStatus::Pending,
+                );
+                proposed.upsert_guide(guide.clone());
+                let storage_tier = if char_count <= MAX_RUST_PROFILE_ENTRY_CHARS {
+                    "Long AI Profile record (501–1,200 chars · kept whole without truncation)"
+                } else {
+                    "Optional Guide (> 1,200 chars · kept whole in separate protected storage)"
+                };
+                Ok(DeliberateCaptureProposal {
+                    candidate: None,
+                    long_guide: Some(guide),
+                    proposed_text: scrubbed,
+                    char_count,
+                    storage_tier,
+                    looks_like_project_fact,
+                    project_fact_warning,
+                })
+            }
+        })
     }
 
     /// Saves an approved entry losslessly across Swift 500-char and Rust 1,200-char boundaries.
@@ -410,35 +445,24 @@ impl DesktopService {
         text: &str,
         scope: PreferenceScope,
     ) -> Result<LosslessSaveOutcome, ServiceError> {
-        let scrubbed = PrivacyShield::scrub_secrets(text)
-            .0
-            .replace("\r\n", "\n")
-            .trim()
-            .to_owned();
-        if scrubbed.is_empty() {
-            return Err(PreferencesError::EmptyText.into());
-        }
-        if scrubbed.len() > MAX_GUIDE_BODY_BYTES {
-            return Err(PreferencesError::InvalidGuide(format!(
-                "preference exceeds maximum size of {MAX_GUIDE_BODY_BYTES} bytes"
-            ))
-            .into());
-        }
-        let mut g = self.inner.lock().expect("service lock");
-        let outcome = if scrubbed.chars().count() <= MAX_SHORT_PREFERENCE_CHARS {
-            let item =
-                PreferenceItem::new_approved(category, &scrubbed, scope, PreferenceSource::Manual)?;
-            g.preferences.add_or_update_item(item.clone());
-            LosslessSaveOutcome::ShortItem(item)
-        } else {
-            let guide =
-                build_lossless_guide(&scrubbed, category, scope, PreferenceStatus::Approved);
-            g.preferences.upsert_guide(guide.clone());
-            LosslessSaveOutcome::LongGuide(guide)
-        };
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(outcome)
+        let scrubbed = scrub_and_validate_text(text, "preference")?;
+        self.commit_preferences(|proposed| {
+            if scrubbed.chars().count() <= MAX_SHORT_PREFERENCE_CHARS {
+                let item = PreferenceItem::new_approved(
+                    category,
+                    &scrubbed,
+                    scope,
+                    PreferenceSource::Manual,
+                )?;
+                proposed.add_or_update_item(item.clone());
+                Ok(LosslessSaveOutcome::ShortItem(item))
+            } else {
+                let guide =
+                    build_lossless_guide(&scrubbed, category, scope, PreferenceStatus::Approved);
+                proposed.upsert_guide(guide.clone());
+                Ok(LosslessSaveOutcome::LongGuide(guide))
+            }
+        })
     }
 
     /// Saves a session-only preference ("Just this chat") in memory ONLY — never persisted on disk.
@@ -447,26 +471,18 @@ impl DesktopService {
         text: &str,
         dismiss_candidate_id: Option<Uuid>,
     ) -> Result<EphemeralChatPreference, ServiceError> {
-        let scrubbed = PrivacyShield::scrub_secrets(text)
-            .0
-            .replace("\r\n", "\n")
-            .trim()
-            .to_owned();
-        if scrubbed.is_empty() {
-            return Err(PreferencesError::EmptyText.into());
-        }
-        if scrubbed.len() > MAX_GUIDE_BODY_BYTES {
-            return Err(PreferencesError::InvalidGuide(format!(
-                "session note exceeds maximum size of {MAX_GUIDE_BODY_BYTES} bytes"
-            ))
-            .into());
-        }
+        let scrubbed = scrub_and_validate_text(text, "session note")?;
         let db_path = {
             let mut g = self.inner.lock().expect("service lock");
             if let Some(cand_id) = dismiss_candidate_id {
-                let _ = g.preferences.dismiss_item(cand_id);
-                g.pending_share_plan = None;
-                let _ = g.ledger.save_preferences(&g.preferences);
+                let mut proposed = g.preferences.clone();
+                if proposed.dismiss_item(cand_id).is_ok()
+                    && g.ledger.save_preferences(&proposed).is_ok()
+                {
+                    g.preferences = proposed;
+                    g.pending_share_plan = None;
+                    broadcast_workspace_update(&mut g, None);
+                }
             }
             g.db_path.clone()
         };
@@ -512,12 +528,12 @@ impl DesktopService {
         text: &str,
         scope: PreferenceScope,
     ) -> Result<PreferenceItem, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let item = PreferenceItem::new_approved(category, text, scope, PreferenceSource::Manual)?;
-        g.preferences.add_or_update_item(item.clone());
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(item)
+        self.commit_preferences(|p| {
+            let item =
+                PreferenceItem::new_approved(category, text, scope, PreferenceSource::Manual)?;
+            p.add_or_update_item(item.clone());
+            Ok(item)
+        })
     }
 
     pub fn add_candidate_preference(
@@ -527,47 +543,38 @@ impl DesktopService {
         scope: PreferenceScope,
         conversation_label: &str,
     ) -> Result<PreferenceItem, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let item = PreferenceItem::new_candidate(
-            category,
-            text,
-            scope,
-            PreferenceSource::SuggestedFromChat {
-                conversation_label: conversation_label.to_owned(),
-            },
-        )?;
-        g.preferences.add_or_update_item(item.clone());
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(item)
+        self.commit_preferences(|p| {
+            let item = PreferenceItem::new_candidate(
+                category,
+                text,
+                scope,
+                PreferenceSource::SuggestedFromChat {
+                    conversation_label: conversation_label.to_owned(),
+                },
+            )?;
+            p.add_or_update_item(item.clone());
+            Ok(item)
+        })
     }
 
     pub fn set_preference_enabled(&self, id: Uuid, enabled: bool) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        g.preferences.set_item_enabled(id, enabled)?;
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_preferences(|p| Ok(p.set_item_enabled(id, enabled)?))
     }
 
     /// Field-scoped mutation for Chat personalization toggle (avoids stale read-modify-write).
     pub fn set_chat_personalization_enabled(&self, enabled: bool) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        g.preferences.chat_personalization_enabled = enabled;
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_rev(|p| {
+            p.chat_personalization_enabled = enabled;
+            Ok(())
+        })
     }
 
     /// Field-scoped mutation for Local Agent personalization toggle (avoids stale read-modify-write).
     pub fn set_agent_personalization_enabled(&self, enabled: bool) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        g.preferences.agent_personalization_enabled = enabled;
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_rev(|p| {
+            p.agent_personalization_enabled = enabled;
+            Ok(())
+        })
     }
 
     /// Field-scoped mutation for an AI Profile category toggle.
@@ -576,16 +583,14 @@ impl DesktopService {
         category: AiProfileCategory,
         enabled: bool,
     ) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        if enabled {
-            g.preferences.enabled_categories.insert(category);
-        } else {
-            g.preferences.enabled_categories.remove(&category);
-        }
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_rev(|p| {
+            if enabled {
+                p.enabled_categories.insert(category);
+            } else {
+                p.enabled_categories.remove(&category);
+            }
+            Ok(())
+        })
     }
 
     /// Field-scoped scope toggle for a saved preference item.
@@ -595,60 +600,52 @@ impl DesktopService {
         scope: PreferenceScope,
         allowed: bool,
     ) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let item = g
-            .preferences
-            .items
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or_else(|| PreferencesError::NotFound(id.to_string()))?;
-        if allowed {
-            item.scopes.insert(scope);
-        } else {
-            item.scopes.remove(&scope);
-            if scope == PreferenceScope::ShareableExternal {
-                item.approved_share_targets.clear();
+        self.commit_rev(|p| {
+            let item = p
+                .items
+                .iter_mut()
+                .find(|i| i.id == id)
+                .ok_or_else(|| PreferencesError::NotFound(id.to_string()))?;
+            if allowed {
+                item.scopes.insert(scope);
+            } else {
+                item.scopes.remove(&scope);
+                if scope == PreferenceScope::ShareableExternal {
+                    item.approved_share_targets.clear();
+                }
             }
-        }
-        item.updated_at = Utc::now();
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+            item.updated_at = Utc::now();
+            Ok(())
+        })
     }
 
     /// Deletes a saved preference item and invalidates any stale share plans.
     pub fn delete_preference_item(&self, id: Uuid) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let before = g.preferences.items.len();
-        g.preferences.items.retain(|i| i.id != id);
-        if g.preferences.items.len() == before {
-            return Err(PreferencesError::NotFound(id.to_string()).into());
-        }
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_rev(|p| {
+            let before = p.items.len();
+            p.items.retain(|i| i.id != id);
+            if p.items.len() == before {
+                return Err(PreferencesError::NotFound(id.to_string()).into());
+            }
+            Ok(())
+        })
     }
 
     /// Field-scoped enable/disable toggle for an optional guide.
     pub fn set_guide_enabled(&self, id: &str, enabled: bool) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let guide = g
-            .preferences
-            .guides
-            .iter_mut()
-            .find(|g| g.id == id)
-            .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))?;
-        guide.enabled = enabled;
-        guide.updated_at = Utc::now();
-        if !enabled && g.preferences.active_agent_guide_id.as_deref() == Some(id) {
-            g.preferences.active_agent_guide_id = None;
-        }
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_rev(|p| {
+            let guide = p
+                .guides
+                .iter_mut()
+                .find(|g| g.id == id)
+                .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))?;
+            guide.enabled = enabled;
+            guide.updated_at = Utc::now();
+            if !enabled && p.active_agent_guide_id.as_deref() == Some(id) {
+                p.active_agent_guide_id = None;
+            }
+            Ok(())
+        })
     }
 
     pub fn set_personalization_toggles(
@@ -656,38 +653,30 @@ impl DesktopService {
         chat_enabled: bool,
         agent_enabled: bool,
     ) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        g.preferences.chat_personalization_enabled = chat_enabled;
-        g.preferences.agent_personalization_enabled = agent_enabled;
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_rev(|p| {
+            p.chat_personalization_enabled = chat_enabled;
+            p.agent_personalization_enabled = agent_enabled;
+            Ok(())
+        })
     }
 
     pub fn set_active_agent_guide(&self, guide_id: Option<String>) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        if let Some(ref gid) = guide_id {
-            let valid = g.preferences.guides.iter().any(|guide| {
-                guide.id == *gid && guide.status == PreferenceStatus::Approved && guide.enabled
-            });
-            if !valid {
-                return Err(PreferencesError::NotFound(gid.clone()).into());
+        self.commit_rev(|p| {
+            if let Some(ref gid) = guide_id {
+                let valid = p.guides.iter().any(|guide| {
+                    guide.id == *gid && guide.status == PreferenceStatus::Approved && guide.enabled
+                });
+                if !valid {
+                    return Err(PreferencesError::NotFound(gid.clone()).into());
+                }
             }
-        }
-        g.preferences.active_agent_guide_id = guide_id;
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+            p.active_agent_guide_id = guide_id;
+            Ok(())
+        })
     }
 
     pub fn approve_guide(&self, id: &str) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        g.preferences.approve_guide(id)?;
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_preferences(|p| Ok(p.approve_guide(id)?))
     }
 
     /// Approves a pending guide with optional edited body text (lossless up to `MAX_GUIDE_BODY_BYTES`).
@@ -696,73 +685,41 @@ impl DesktopService {
         id: &str,
         edited_body: Option<&str>,
     ) -> Result<PreferenceGuide, ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let guide = g
-            .preferences
-            .guides
-            .iter_mut()
-            .find(|guide| guide.id == id)
-            .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))?;
-        if let Some(raw) = edited_body {
-            let scrubbed = PrivacyShield::scrub_secrets(raw)
-                .0
-                .replace("\r\n", "\n")
-                .trim()
-                .to_owned();
-            if scrubbed.is_empty() {
-                return Err(PreferencesError::EmptyText.into());
-            }
-            if scrubbed.len() > MAX_GUIDE_BODY_BYTES {
-                return Err(PreferencesError::InvalidGuide(format!(
-                    "guide exceeds maximum size of {MAX_GUIDE_BODY_BYTES} bytes"
-                ))
-                .into());
-            }
-            guide.body_sha256 = format!(
-                "sha256:{}",
-                hex::encode(Sha256::digest(scrubbed.as_bytes()))
-            );
-            if guide.id.starts_with("profile-long-") {
-                guide.when = format!(
-                    "Saved How I Work entry ({} chars, preserved losslessly without truncation)",
-                    scrubbed.chars().count()
-                );
-            }
-            guide.body = scrubbed;
-        }
-        guide.status = PreferenceStatus::Approved;
-        guide.enabled = true;
-        guide.updated_at = Utc::now();
-        let out = guide.clone();
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(out)
+        self.commit_preferences(|p| approve_guide_body_in_doc(p, id, edited_body))
+    }
+
+    /// Atomically approves a pending guide (with optional edited body), enables Local Cloak Agent
+    /// personalization, and selects it as the active agent guide in a single persisted write.
+    pub fn approve_pending_guide_for_agent(
+        &self,
+        id: &str,
+        edited_body: Option<&str>,
+    ) -> Result<PreferenceGuide, ServiceError> {
+        self.commit_preferences(|proposed| {
+            let saved = approve_guide_body_in_doc(proposed, id, edited_body)?;
+            proposed.agent_personalization_enabled = true;
+            proposed.active_agent_guide_id = Some(saved.id.clone());
+            Ok(saved)
+        })
     }
 
     /// Deletes a local manual guide and clears active selection if needed.
     pub fn delete_guide(&self, id: &str) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let before = g.preferences.guides.len();
-        g.preferences.guides.retain(|guide| guide.id != id);
-        if g.preferences.guides.len() == before {
-            return Err(PreferencesError::NotFound(id.to_owned()).into());
-        }
-        if g.preferences.active_agent_guide_id.as_deref() == Some(id) {
-            g.preferences.active_agent_guide_id = None;
-        }
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_rev(|p| {
+            let before = p.guides.len();
+            p.guides.retain(|guide| guide.id != id);
+            if p.guides.len() == before {
+                return Err(PreferencesError::NotFound(id.to_owned()).into());
+            }
+            if p.active_agent_guide_id.as_deref() == Some(id) {
+                p.active_agent_guide_id = None;
+            }
+            Ok(())
+        })
     }
 
     pub fn dismiss_guide(&self, id: &str) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        g.preferences.dismiss_guide(id)?;
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+        self.commit_preferences(|p| Ok(p.dismiss_guide(id)?))
     }
 
     pub fn set_preference_share_target(
@@ -771,27 +728,24 @@ impl DesktopService {
         app: ShareTargetApp,
         allowed: bool,
     ) -> Result<(), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        let item = g
-            .preferences
-            .items
-            .iter_mut()
-            .find(|i| i.id == id)
-            .ok_or_else(|| PreferencesError::NotFound(id.to_string()))?;
-        if allowed {
-            item.scopes.insert(PreferenceScope::ShareableExternal);
-            item.approved_share_targets.insert(app);
-        } else {
-            item.approved_share_targets.remove(&app);
-            if item.approved_share_targets.is_empty() {
-                item.scopes.remove(&PreferenceScope::ShareableExternal);
+        self.commit_rev(|p| {
+            let item = p
+                .items
+                .iter_mut()
+                .find(|i| i.id == id)
+                .ok_or_else(|| PreferencesError::NotFound(id.to_string()))?;
+            if allowed {
+                item.scopes.insert(PreferenceScope::ShareableExternal);
+                item.approved_share_targets.insert(app);
+            } else {
+                item.approved_share_targets.remove(&app);
+                if item.approved_share_targets.is_empty() {
+                    item.scopes.remove(&PreferenceScope::ShareableExternal);
+                }
             }
-        }
-        item.updated_at = Utc::now();
-        g.preferences.revision_counter = g.preferences.revision_counter.saturating_add(1);
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok(())
+            item.updated_at = Utc::now();
+            Ok(())
+        })
     }
 
     pub fn preview_preferences_for(
@@ -974,17 +928,20 @@ impl DesktopService {
         if run.run_id != run_id {
             return Err(ServiceError::NotFound(run_id.to_owned()));
         }
-        g.preferences.revoke_revision(run.pinned_revision.clone());
-        g.preferences.agent_personalization_enabled = false;
+        let mut proposed = g.preferences.clone();
+        proposed.revoke_revision(run.pinned_revision.clone());
+        proposed.agent_personalization_enabled = false;
+        let new_rev = proposed.revision_counter;
+        g.ledger.save_preferences(&proposed)?;
+        g.preferences = proposed;
         g.pending_share_plan = None;
-        let new_rev = g.preferences.revision_counter;
         g.workspace_agent.enforce_preference_revocation(new_rev);
-        g.ledger.save_preferences(&g.preferences)?;
         let db_path = g.db_path.clone();
         run.patch_invalidated = true;
         run.revoked = true;
         run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
         g.last_juniper_run = Some(run.clone());
+        broadcast_workspace_update(&mut g, None);
         drop(g);
         let mut map = ephemeral_store().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&db_path);
@@ -1007,24 +964,30 @@ impl DesktopService {
                 revs_to_revoke.insert(res.revision);
             }
         }
+        let mut proposed = g.preferences.clone();
         let mut invalidated_juniper_run = false;
-        if let Some(mut run) = g.last_juniper_run.clone() {
+        let updated_run = g.last_juniper_run.clone().map(|mut run| {
             revs_to_revoke.insert(run.pinned_revision.clone());
             run.patch_invalidated = true;
             run.revoked = true;
             run.notice = Some(JUNIPER_REVOKED_NOTICE.to_owned());
-            g.last_juniper_run = Some(run);
             invalidated_juniper_run = true;
-        }
+            run
+        });
         let revoked_count = revs_to_revoke.len();
         for rev in revs_to_revoke {
-            g.preferences.revoke_revision(rev);
+            proposed.revoke_revision(rev);
         }
-        g.preferences.agent_personalization_enabled = false;
+        proposed.agent_personalization_enabled = false;
+        let new_rev = proposed.revision_counter;
+        g.ledger.save_preferences(&proposed)?;
+        g.preferences = proposed;
+        if let Some(run) = updated_run {
+            g.last_juniper_run = Some(run);
+        }
         let invalidated_share_plan = g.pending_share_plan.take().is_some();
-        let new_rev = g.preferences.revision_counter;
         g.workspace_agent.enforce_preference_revocation(new_rev);
-        g.ledger.save_preferences(&g.preferences)?;
+        broadcast_workspace_update(&mut g, None);
         let db_path = g.db_path.clone();
         drop(g);
 
@@ -1212,77 +1175,75 @@ impl DesktopService {
         selected_guide_ids: &BTreeSet<String>,
         auto_approve: bool,
     ) -> Result<(usize, usize), ServiceError> {
-        let mut g = self.inner.lock().expect("service lock");
-        // Separate >500-char core lines so they are preserved losslessly as full-length guides
-        // instead of being truncated at 500 chars by `PreferenceItem::new_candidate`.
-        let mut short_preview = preview.clone();
-        let mut extra_long_guides = 0usize;
-        for frag in &mut short_preview.core_fragments {
-            if !selected_core_indices.contains(&frag.index) {
-                continue;
-            }
-            let mut kept_short_lines = Vec::new();
-            for raw_line in frag.text.lines() {
-                let clean = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
-                if clean.is_empty() || clean.starts_with('#') {
+        self.commit_preferences(|proposed| {
+            // Separate >500-char core lines so they are preserved losslessly as full-length guides
+            // instead of being truncated at 500 chars by `PreferenceItem::new_candidate`.
+            let mut short_preview = preview.clone();
+            let mut extra_long_guides = 0usize;
+            for frag in &mut short_preview.core_fragments {
+                if !selected_core_indices.contains(&frag.index) {
                     continue;
                 }
-                if clean.chars().count() > MAX_SHORT_PREFERENCE_CHARS {
-                    let body_sha =
-                        format!("sha256:{}", hex::encode(Sha256::digest(clean.as_bytes())));
-                    let already =
-                        g.preferences
-                            .guides
-                            .iter()
-                            .any(|existing| match &existing.source {
-                                GuideSource::OnefoldLocalCopy {
-                                    original_path,
-                                    original_sha256,
-                                    ..
-                                } => {
-                                    original_path == &frag.source_path
-                                        && original_sha256 == &body_sha
-                                }
-                                _ => false,
-                            });
-                    if !already && clean.len() <= MAX_GUIDE_BODY_BYTES {
-                        let status = if auto_approve {
-                            PreferenceStatus::Approved
-                        } else {
-                            PreferenceStatus::Pending
-                        };
-                        let mut guide = build_lossless_guide(
-                            clean,
-                            AiProfileCategory::HowIWork,
-                            PreferenceScope::OnThisDeviceCloakAgent,
-                            status,
-                        );
-                        guide.source = GuideSource::OnefoldLocalCopy {
-                            original_path: frag.source_path.clone(),
-                            layer_label: frag.layer_label.clone(),
-                            original_sha256: body_sha,
-                            repurposed_from_runtimes: Vec::new(),
-                        };
-                        g.preferences.upsert_guide(guide);
-                        extra_long_guides += 1;
+                let mut kept_short_lines = Vec::new();
+                for raw_line in frag.text.lines() {
+                    let clean = raw_line.trim().trim_start_matches(['-', '*', '•']).trim();
+                    if clean.is_empty() || clean.starts_with('#') {
+                        continue;
                     }
-                } else {
-                    kept_short_lines.push(raw_line);
+                    if clean.chars().count() > MAX_SHORT_PREFERENCE_CHARS {
+                        let body_sha = sha256_prefixed(clean);
+                        let already =
+                            proposed
+                                .guides
+                                .iter()
+                                .any(|existing| match &existing.source {
+                                    GuideSource::OnefoldLocalCopy {
+                                        original_path,
+                                        original_sha256,
+                                        ..
+                                    } => {
+                                        original_path == &frag.source_path
+                                            && original_sha256 == &body_sha
+                                    }
+                                    _ => false,
+                                });
+                        if !already && clean.len() <= MAX_GUIDE_BODY_BYTES {
+                            let status = if auto_approve {
+                                PreferenceStatus::Approved
+                            } else {
+                                PreferenceStatus::Pending
+                            };
+                            let mut guide = build_lossless_guide(
+                                clean,
+                                AiProfileCategory::HowIWork,
+                                PreferenceScope::OnThisDeviceCloakAgent,
+                                status,
+                            );
+                            guide.source = GuideSource::OnefoldLocalCopy {
+                                original_path: frag.source_path.clone(),
+                                layer_label: frag.layer_label.clone(),
+                                original_sha256: body_sha,
+                                repurposed_from_runtimes: Vec::new(),
+                            };
+                            proposed.upsert_guide(guide);
+                            extra_long_guides += 1;
+                        }
+                    } else {
+                        kept_short_lines.push(raw_line);
+                    }
                 }
+                frag.text = kept_short_lines.join("\n");
             }
-            frag.text = kept_short_lines.join("\n");
-        }
 
-        let (items_added, guides_added) = accept_onefold_import(
-            &mut g.preferences,
-            &short_preview,
-            selected_core_indices,
-            selected_guide_ids,
-            auto_approve,
-        )?;
-        g.pending_share_plan = None;
-        g.ledger.save_preferences(&g.preferences)?;
-        Ok((items_added, guides_added + extra_long_guides))
+            let (items_added, guides_added) = accept_onefold_import(
+                proposed,
+                &short_preview,
+                selected_core_indices,
+                selected_guide_ids,
+                auto_approve,
+            )?;
+            Ok((items_added, guides_added + extra_long_guides))
+        })
     }
 
     /// Host-only preview for sharing approved preferences to external apps in the isolated home.
@@ -1351,13 +1312,64 @@ impl DesktopService {
     }
 }
 
+fn sha256_prefixed(text: &str) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())))
+}
+
+fn scrub_and_validate_text(raw: &str, kind_label: &str) -> Result<String, ServiceError> {
+    let scrubbed = PrivacyShield::scrub_secrets(raw)
+        .0
+        .replace("\r\n", "\n")
+        .trim()
+        .to_owned();
+    if scrubbed.is_empty() {
+        return Err(PreferencesError::EmptyText.into());
+    }
+    if scrubbed.len() > MAX_GUIDE_BODY_BYTES {
+        return Err(PreferencesError::InvalidGuide(format!(
+            "{kind_label} exceeds maximum size of {MAX_GUIDE_BODY_BYTES} bytes"
+        ))
+        .into());
+    }
+    Ok(scrubbed)
+}
+
+fn approve_guide_body_in_doc(
+    doc: &mut PreferencesDocument,
+    id: &str,
+    edited_body: Option<&str>,
+) -> Result<PreferenceGuide, ServiceError> {
+    let guide = doc
+        .guides
+        .iter_mut()
+        .find(|guide| guide.id == id)
+        .ok_or_else(|| PreferencesError::NotFound(id.to_owned()))?;
+    if let Some(raw) = edited_body {
+        let scrubbed = scrub_and_validate_text(raw, "guide")?;
+        guide.body_sha256 = sha256_prefixed(&scrubbed);
+        if guide.id.starts_with("profile-long-") {
+            guide.when = format!(
+                "Saved How I Work entry ({} chars, preserved losslessly without truncation)",
+                scrubbed.chars().count()
+            );
+        }
+        guide.body = scrubbed;
+    }
+    guide.status = PreferenceStatus::Approved;
+    guide.enabled = true;
+    guide.updated_at = Utc::now();
+    let out = guide.clone();
+    doc.revision_counter = doc.revision_counter.saturating_add(1);
+    Ok(out)
+}
+
 fn build_lossless_guide(
     body: &str,
     category: AiProfileCategory,
     scope: PreferenceScope,
     status: PreferenceStatus,
 ) -> PreferenceGuide {
-    let body_sha256 = format!("sha256:{}", hex::encode(Sha256::digest(body.as_bytes())));
+    let body_sha256 = sha256_prefixed(body);
     let short_id: String = body_sha256
         .strip_prefix("sha256:")
         .unwrap_or(&body_sha256)
