@@ -18,7 +18,7 @@ use cloak_preferences::{
     preview_preferences, resolve_preferences,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -40,8 +40,9 @@ use crate::fake_worker::{
     FakeCustodyWorker, WorkerDispatchBehavior, WorkerError, WorkerPrepBehavior,
 };
 use crate::host_readonly::{
-    DeepLinkAction, HostReadOnlyError, ReadOnlyHostSnapshot, TrayMenuAction, TrayStatusProjection,
-    evaluate_update_channel, inspect_readonly_host_dir, parse_deep_link_url,
+    DeepLinkAction, HostReadOnlyError, OAuthCallbackParams, ReadOnlyHostSnapshot, TrayMenuAction,
+    TrayStatusProjection, evaluate_update_channel, inspect_readonly_host_dir,
+    parse_deep_link_with_oauth_params,
 };
 use crate::ledger::{
     AttemptRecord, AuthorizeAttemptCommit, HostLedger, IdempotencyLookup, LedgerError,
@@ -374,6 +375,7 @@ struct ServiceInner {
     cloak_onefold_data_dir: PathBuf,
     readonly_host_dir: Option<PathBuf>,
     readonly_host_snapshot: ReadOnlyHostSnapshot,
+    pending_oauth_callbacks: BTreeMap<String, OAuthCallbackParams>,
 }
 
 /// Shared UI-agnostic desktop application service.
@@ -470,6 +472,7 @@ impl DesktopService {
             cloak_onefold_data_dir,
             readonly_host_dir: None,
             readonly_host_snapshot,
+            pending_oauth_callbacks: BTreeMap::new(),
         };
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -1769,6 +1772,7 @@ impl DesktopService {
             | LifecycleEvent::OfflineEnforced(true)
             | LifecycleEvent::SecurityProfileChanged(_) => {
                 hard_locked = true;
+                g.pending_oauth_callbacks.clear();
                 if g.meta.owned_clipboard_token.take().is_some() {
                     clipboard_cleared = true;
                 }
@@ -2306,8 +2310,12 @@ impl DesktopService {
     }
 
     pub fn handle_deep_link(&self, raw_url: &str) -> Result<DeepLinkAction, ServiceError> {
-        let action = parse_deep_link_url(raw_url)?;
+        let (action, oauth_params) = parse_deep_link_with_oauth_params(raw_url)?;
         let mut g = self.inner.lock().expect("service lock");
+        if let Some(params) = oauth_params {
+            g.pending_oauth_callbacks
+                .insert(params.provider().to_owned(), params);
+        }
         let summary = match &action {
             DeepLinkAction::OpenSphere { sphere, sub_route } => format!(
                 "Deep link navigated to sphere '{sphere}' (sub={}).",
@@ -2321,6 +2329,16 @@ impl DesktopService {
             .ledger
             .record_audit("system", 0, "deep_link_dispatched", &summary);
         Ok(action)
+    }
+
+    /// One-shot in-memory consumption of PKCE OAuth callback parameters for `provider`
+    /// (`orbio`, `monerium`, `openrouter`). Never persisted, never logged, cleared on lock/offline.
+    pub fn take_pending_oauth_callback(&self, provider: &str) -> Option<OAuthCallbackParams> {
+        self.inner
+            .lock()
+            .expect("service lock")
+            .pending_oauth_callbacks
+            .remove(&provider.to_ascii_lowercase())
     }
 
     pub fn tray_status_projection(&self) -> Result<TrayStatusProjection, ServiceError> {

@@ -1069,7 +1069,7 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
     use cloak_core::state::CloakConfig;
     use cloak_desktop_service::{
         DeepLinkAction, HostReadOnlyError, SingleInstanceLock, build_redacted_notification,
-        parse_deep_link_url,
+        current_process_rss_mib, parse_deep_link_url, sample_process_memory_mib,
     };
 
     // 1. Single-instance lock prevents competing host processes and hands off activation signals.
@@ -1120,8 +1120,9 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
     assert!(ro.read_only_enforced);
     assert_eq!(ro.security_profile, SecurityProfile::AnonCloud);
     assert!(ro.door_paused);
-    assert!(ro.update_channel.check_allowed);
-    assert!(ro.update_channel.requires_tor);
+    // 0.11.4 require_clearnet_session parity: updates are paused under BOTH LocalOnly & AnonCloud!
+    assert!(!ro.update_channel.check_allowed);
+    assert!(!ro.update_channel.requires_tor);
     assert!(ro.provider_count >= 10);
     assert!(!ro.local_models.is_empty());
     let devdocs = ro
@@ -1138,6 +1139,7 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
     assert_eq!(snap.security_profile, SecurityProfile::AnonCloud);
     let tray = svc.tray_status_projection().unwrap();
     assert!(tray.apps_paused);
+    assert!(!tray.update_check_allowed);
     assert_eq!(tray.profile_label, "Anonymous cloud");
     assert_eq!(tray.installed_pack_count, 1);
 
@@ -1148,7 +1150,18 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
         "read-only host inspection MUST NOT write, create, or modify any file in host_dir"
     );
 
-    // Offline session blocks updates cleanly!
+    // PrivateCloud (with Offline disabled) allows direct clearnet signed updates!
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(
+            SecurityProfile::PrivateCloud,
+        ))
+        .unwrap();
+    let ro_cloud = svc.readonly_host_snapshot();
+    assert!(ro_cloud.update_channel.check_allowed);
+    assert!(!ro_cloud.update_channel.requires_tor);
+    assert!(svc.tray_status_projection().unwrap().update_check_allowed);
+
+    // Offline session blocks updates cleanly even under PrivateCloud!
     let _ = svc
         .handle_lifecycle_event(LifecycleEvent::OfflineEnforced(true))
         .unwrap();
@@ -1156,7 +1169,8 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
     assert!(!ro_offline.update_channel.check_allowed);
     assert_eq!(ro_offline.effective_profile, SecurityProfile::LocalOnly);
 
-    // 3. Deep-link parsing: accepts cloak:// & cloak-dev://, redacts OAuth tokens, rejects unsafe schemes.
+    // 3. Deep-link parsing: accepts cloak:// & cloak-dev://, redacts audit/Debug logs,
+    //    passes live PKCE code/state in-memory only for Orbio/Monerium/OpenRouter, rejects unsafe schemes.
     assert_eq!(
         parse_deep_link_url("cloak://local-models").unwrap(),
         DeepLinkAction::OpenSphere {
@@ -1166,25 +1180,66 @@ fn change_d_readonly_host_zero_writes_single_instance_deeplinks_and_redacted_not
     );
     assert_eq!(
         svc.handle_deep_link(
-            "cloak-dev://oauth/orbio/callback?code=SECRET_OAUTH_CODE_999&state=xyz"
+            "cloak-dev://oauth/orbio/callback?code=SECRET_OAUTH_CODE_999&state=STATE_TOKEN_XYZ"
         )
         .unwrap(),
         DeepLinkAction::OAuthCallbackRedacted {
             provider: "orbio".into(),
         }
     );
-    // Verify OAuth secret NEVER landed in audit events!
-    assert!(
-        svc.snapshot()
-            .unwrap()
-            .recent_audit
-            .iter()
-            .all(|ev| !ev.opaque_message.contains("SECRET_OAUTH_CODE_999"))
+    // In-memory PKCE handoff delivers code & state once while Debug stays strictly redacted!
+    let pkce = svc
+        .take_pending_oauth_callback("orbio")
+        .expect("in-memory PKCE callback");
+    assert_eq!(pkce.provider(), "orbio");
+    assert_eq!(pkce.code(), Some("SECRET_OAUTH_CODE_999"));
+    assert_eq!(pkce.state(), Some("STATE_TOKEN_XYZ"));
+    let debug_str = format!("{pkce:?}");
+    assert!(!debug_str.contains("SECRET_OAUTH_CODE_999"));
+    assert!(!debug_str.contains("STATE_TOKEN_XYZ"));
+    assert!(svc.take_pending_oauth_callback("orbio").is_none());
+
+    // Monerium & OpenRouter callbacks also work in memory and are wiped unconditionally on hard lock!
+    assert_eq!(
+        svc.handle_deep_link(
+            "cloak://oauth/monerium/callback?code=MONERIUM_CODE_1&state=MON_STATE_1"
+        )
+        .unwrap(),
+        DeepLinkAction::OAuthCallbackRedacted {
+            provider: "monerium".into(),
+        }
     );
+    assert_eq!(
+        svc.handle_deep_link(
+            "cloak://oauth/openrouter/callback?code=OPENROUTER_CODE_2&state=OR_STATE_2"
+        )
+        .unwrap(),
+        DeepLinkAction::OAuthCallbackRedacted {
+            provider: "openrouter".into(),
+        }
+    );
+    let _ = svc
+        .handle_lifecycle_event(LifecycleEvent::SystemSleep)
+        .unwrap();
+    assert!(svc.take_pending_oauth_callback("monerium").is_none());
+    assert!(svc.take_pending_oauth_callback("openrouter").is_none());
+
+    // Verify OAuth secrets NEVER landed in audit events!
+    assert!(svc.snapshot().unwrap().recent_audit.iter().all(|ev| {
+        !ev.opaque_message.contains("SECRET_OAUTH_CODE_999")
+            && !ev.opaque_message.contains("STATE_TOKEN_XYZ")
+            && !ev.opaque_message.contains("MONERIUM_CODE_1")
+            && !ev.opaque_message.contains("OPENROUTER_CODE_2")
+    }));
     assert!(parse_deep_link_url("https://evil.example/cloak").is_err());
     assert!(parse_deep_link_url("cloak://../etc/passwd").is_err());
 
-    // 4. Redacted notifications scrub secrets, emails, and user home paths!
+    // 4. Native OS memory probe returns positive RSS without spawning external commands.
+    let mem = sample_process_memory_mib();
+    assert!(mem.rss_mib.is_some_and(|v| v > 0.0));
+    assert!(current_process_rss_mib().is_some_and(|v| v > 0.0));
+
+    // 5. Redacted notifications scrub secrets, emails, and user home paths!
     let note = build_redacted_notification(
         "notif-1",
         "status",

@@ -18,10 +18,11 @@ pub mod service;
 pub use fake_worker::{FakeCustodyWorker, WorkerDispatchBehavior, WorkerPrepBehavior};
 pub use host_readonly::{
     ActivationSignal, DeepLinkAction, HostReadOnlyError, ModelInventoryEntry, NotificationIntent,
-    OfflinePackStatus, ProviderSummary, ReadOnlyHostSnapshot, SingleInstanceLock, TrayMenuAction,
-    TrayStatusProjection, UpdateChannelProjection, build_redacted_notification,
-    current_process_rss_mib, evaluate_update_channel, inspect_readonly_host_dir,
-    parse_deep_link_url,
+    OAuthCallbackParams, OfflinePackStatus, ProcessMemorySample, ProviderSummary,
+    ReadOnlyHostSnapshot, SingleInstanceLock, TrayMenuAction, TrayStatusProjection,
+    UpdateChannelProjection, build_redacted_notification, current_process_rss_mib,
+    evaluate_update_channel, inspect_readonly_host_dir, parse_deep_link_url,
+    parse_deep_link_with_oauth_params, sample_process_memory_mib,
 };
 pub use ledger::{AttemptRecord, HostLedger, LedgerError, ProposalRecord, ServiceMeta};
 pub use preferences::{

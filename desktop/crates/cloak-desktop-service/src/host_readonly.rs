@@ -12,6 +12,7 @@ use cloak_core::security_profile::SecurityProfile;
 use cloak_core::state::CloakConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -149,6 +150,64 @@ pub enum DeepLinkAction {
     },
 }
 
+/// In-memory-only OAuth PKCE callback parameters extracted from a validated callback URL.
+///
+/// Intentionally does NOT implement `Serialize` or `Deserialize`, and redacts all query
+/// values in `fmt::Debug` so OAuth codes and state tokens can never leak into logs,
+/// snapshots, diagnostics, or SQLite persistence.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthCallbackParams {
+    provider: String,
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+impl OAuthCallbackParams {
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    pub fn state(&self) -> Option<&str> {
+        self.state.as_deref()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn error_description(&self) -> Option<&str> {
+        self.error_description.as_deref()
+    }
+}
+
+impl fmt::Debug for OAuthCallbackParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthCallbackParams")
+            .field("provider", &self.provider)
+            .field("code", &self.code.as_ref().map(|_| "[REDACTED]"))
+            .field("state", &self.state.as_ref().map(|_| "[REDACTED]"))
+            .field("error", &self.error.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "error_description",
+                &self.error_description.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessMemorySample {
+    pub phys_footprint_mib: Option<f64>,
+    pub rss_mib: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivationSignal {
@@ -234,7 +293,20 @@ impl Drop for SingleInstanceLock {
 }
 
 /// Strictly validates and parses `cloak://` and `cloak-dev://` deep links without echoing secrets.
+///
+/// Any OAuth PKCE query parameters are dropped before returning `DeepLinkAction`.
+/// Call [`parse_deep_link_with_oauth_params`] when the caller needs the in-memory-only
+/// [`OAuthCallbackParams`] for live PKCE exchange (Orbio, Monerium, OpenRouter).
 pub fn parse_deep_link_url(raw: &str) -> Result<DeepLinkAction, HostReadOnlyError> {
+    parse_deep_link_with_oauth_params(raw).map(|(action, _)| action)
+}
+
+/// Validates and parses a `cloak://` or `cloak-dev://` deep link, returning both the
+/// strictly redacted [`DeepLinkAction`] (safe for UI/audit logs) and optional in-memory-only
+/// [`OAuthCallbackParams`] for PKCE callbacks.
+pub fn parse_deep_link_with_oauth_params(
+    raw: &str,
+) -> Result<(DeepLinkAction, Option<OAuthCallbackParams>), HostReadOnlyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_DEEP_LINK_BYTES {
         return Err(HostReadOnlyError::InvalidDeepLink(
@@ -254,8 +326,11 @@ pub fn parse_deep_link_url(raw: &str) -> Result<DeepLinkAction, HostReadOnlyErro
                 "only cloak:// and cloak-dev:// schemes are accepted".into(),
             )
         })?;
-    // Strip query & fragment immediately so OAuth tokens or secrets never enter route payloads!
-    let route_only = rest.split(['?', '#']).next().unwrap_or("");
+    let without_fragment = rest.split('#').next().unwrap_or("");
+    let (route_only, query_opt) = match without_fragment.split_once('?') {
+        Some((route, q)) => (route, Some(q)),
+        None => (without_fragment, None),
+    };
     let cleaned = route_only.trim_matches('/');
     let mut parts = cleaned.split('/');
     let host = parts.next().unwrap_or("").to_ascii_lowercase();
@@ -265,20 +340,26 @@ pub fn parse_deep_link_url(raw: &str) -> Result<DeepLinkAction, HostReadOnlyErro
         .collect();
 
     match host.as_str() {
-        "" | "chat" => Ok(DeepLinkAction::OpenSphere {
-            sphere: "chat".into(),
-            sub_route: None,
-        }),
+        "" | "chat" => Ok((
+            DeepLinkAction::OpenSphere {
+                sphere: "chat".into(),
+                sub_route: None,
+            },
+            None,
+        )),
         "local" | "local-models" | "library" | "profile" | "offline" => {
             let sub = if host == "local" {
                 tail.first().cloned()
             } else {
                 Some(host)
             };
-            Ok(DeepLinkAction::OpenSphere {
-                sphere: "local".into(),
-                sub_route: sub,
-            })
+            Ok((
+                DeepLinkAction::OpenSphere {
+                    sphere: "local".into(),
+                    sub_route: sub,
+                },
+                None,
+            ))
         }
         "cloud" | "credits" | "zkapi" | "malibu" => {
             let sub = if host == "cloud" {
@@ -286,10 +367,13 @@ pub fn parse_deep_link_url(raw: &str) -> Result<DeepLinkAction, HostReadOnlyErro
             } else {
                 Some(host)
             };
-            Ok(DeepLinkAction::OpenSphere {
-                sphere: "cloud".into(),
-                sub_route: sub,
-            })
+            Ok((
+                DeepLinkAction::OpenSphere {
+                    sphere: "cloud".into(),
+                    sub_route: sub,
+                },
+                None,
+            ))
         }
         "apps" | "agent-home" | "proposals" | "activity" | "permissions" => {
             let sub = if host == "apps" {
@@ -297,17 +381,21 @@ pub fn parse_deep_link_url(raw: &str) -> Result<DeepLinkAction, HostReadOnlyErro
             } else {
                 Some(host)
             };
-            Ok(DeepLinkAction::OpenSphere {
-                sphere: "apps".into(),
-                sub_route: sub,
-            })
+            Ok((
+                DeepLinkAction::OpenSphere {
+                    sphere: "apps".into(),
+                    sub_route: sub,
+                },
+                None,
+            ))
         }
-        "private-funds" | "privatefunds" | "shieldedwallet" | "private" => {
-            Ok(DeepLinkAction::OpenSphere {
+        "private-funds" | "privatefunds" | "shieldedwallet" | "private" => Ok((
+            DeepLinkAction::OpenSphere {
                 sphere: "privateFunds".into(),
                 sub_route: tail.first().cloned(),
-            })
-        }
+            },
+            None,
+        )),
         "work" | "local-work" | "taskmarket" | "arkhai" | "antseed" | "darkbloom" | "yukon"
         | "pearl" | "poidh" | "imd" => {
             let sub = if host == "work" || host == "local-work" {
@@ -315,30 +403,46 @@ pub fn parse_deep_link_url(raw: &str) -> Result<DeepLinkAction, HostReadOnlyErro
             } else {
                 Some(host)
             };
-            Ok(DeepLinkAction::OpenSphere {
-                sphere: "work".into(),
-                sub_route: sub,
-            })
+            Ok((
+                DeepLinkAction::OpenSphere {
+                    sphere: "work".into(),
+                    sub_route: sub,
+                },
+                None,
+            ))
         }
-        "regents" => Ok(DeepLinkAction::OpenSphere {
-            sphere: "regents".into(),
-            sub_route: tail.first().cloned(),
-        }),
+        "regents" => Ok((
+            DeepLinkAction::OpenSphere {
+                sphere: "regents".into(),
+                sub_route: tail.first().cloned(),
+            },
+            None,
+        )),
         "settings" | "updates" | "status" => {
             let sub = if host == "settings" {
                 tail.first().cloned()
             } else {
                 Some(host)
             };
-            Ok(DeepLinkAction::OpenSphere {
-                sphere: "settings".into(),
-                sub_route: sub,
-            })
+            Ok((
+                DeepLinkAction::OpenSphere {
+                    sphere: "settings".into(),
+                    sub_route: sub,
+                },
+                None,
+            ))
         }
-        "oauth" if tail.len() >= 2 && tail[0] == "orbio" && tail[1] == "callback" => {
-            Ok(DeepLinkAction::OAuthCallbackRedacted {
-                provider: "orbio".into(),
-            })
+        "oauth"
+            if tail.len() >= 2
+                && matches!(tail[0].as_str(), "orbio" | "monerium" | "openrouter")
+                && tail[1] == "callback" =>
+        {
+            let provider = tail[0].clone();
+            let params = parse_oauth_query_params(&provider, query_opt.unwrap_or(""));
+            Ok((
+                DeepLinkAction::OAuthCallbackRedacted { provider },
+                Some(params),
+            ))
         }
         other => Err(HostReadOnlyError::InvalidDeepLink(format!(
             "unsupported route '{other}'"
@@ -346,27 +450,107 @@ pub fn parse_deep_link_url(raw: &str) -> Result<DeepLinkAction, HostReadOnlyErro
     }
 }
 
+fn parse_oauth_query_params(provider: &str, query: &str) -> OAuthCallbackParams {
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    let mut error_description = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (raw_k, raw_v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = percent_decode_query(raw_k).to_ascii_lowercase();
+        let val = percent_decode_query(raw_v);
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "code" if code.is_none() => code = Some(val),
+            "state" if state.is_none() => state = Some(val),
+            "error" if error.is_none() => error = Some(val),
+            "error_description" if error_description.is_none() => error_description = Some(val),
+            _ => {}
+        }
+    }
+    OAuthCallbackParams {
+        provider: provider.to_owned(),
+        code,
+        state,
+        error,
+        error_description,
+    }
+}
+
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Evaluates update policy strictly according to `SecurityProfile` and `offline_session_enforced`.
+///
+/// Matches `0.11.4` `require_clearnet_session` 1:1: signed update checks use direct clearnet
+/// connections and are paused under Offline Session, `LocalOnly`, AND `AnonCloud`.
 pub fn evaluate_update_channel(
     profile: SecurityProfile,
     offline_session_enforced: bool,
     auto_check_enabled: bool,
 ) -> UpdateChannelProjection {
-    if offline_session_enforced || profile == SecurityProfile::LocalOnly {
+    if offline_session_enforced {
         return UpdateChannelProjection {
             auto_check_enabled,
             check_allowed: false,
             requires_tor: false,
-            status_summary: "Updates paused in Local only / Offline session.".into(),
+            status_summary: "Signed update checks are paused while Offline Session is enabled."
+                .into(),
         };
     }
     match profile {
-        SecurityProfile::LocalOnly => unreachable!(),
+        SecurityProfile::LocalOnly => UpdateChannelProjection {
+            auto_check_enabled,
+            check_allowed: false,
+            requires_tor: false,
+            status_summary: "Signed update checks are paused under Local only.".into(),
+        },
         SecurityProfile::AnonCloud => UpdateChannelProjection {
             auto_check_enabled,
-            check_allowed: true,
-            requires_tor: true,
-            status_summary: "Signed update checks route over Tor only (Anonymous cloud).".into(),
+            check_allowed: false,
+            requires_tor: false,
+            status_summary:
+                "Signed update checks use direct clearnet connections and are paused under Anonymous cloud."
+                    .into(),
         },
         SecurityProfile::PrivateCloud => UpdateChannelProjection {
             auto_check_enabled,
@@ -526,28 +710,170 @@ pub fn build_redacted_notification(
     }
 }
 
-/// Returns current process resident memory (RSS) in MiB using safe OS process inspection.
+/// Samples current process memory footprint and resident set size (MiB) natively on
+/// macOS (`task_vm_info`), Linux (`/proc/self/status`), and Windows (`K32GetProcessMemoryInfo`)
+/// without spawning any external subprocess.
+pub fn sample_process_memory_mib() -> ProcessMemorySample {
+    let (phys_footprint_mib, rss_mib) = read_native_process_memory_mib();
+    ProcessMemorySample {
+        phys_footprint_mib: phys_footprint_mib.map(round_mib_2),
+        rss_mib: rss_mib.map(round_mib_2),
+    }
+}
+
+/// Returns current process resident memory (RSS) in MiB using native OS inspection
+/// (zero subprocess spawns across macOS, Linux, and Windows).
 pub fn current_process_rss_mib() -> Option<f64> {
-    #[cfg(unix)]
-    {
-        let pid = std::process::id().to_string();
-        let output = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &pid])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+    let sample = sample_process_memory_mib();
+    sample.rss_mib.or(sample.phys_footprint_mib)
+}
+
+fn round_mib_2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_process_memory_mib() -> (Option<f64>, Option<f64>) {
+    #[repr(C)]
+    struct TaskVmInfoData {
+        virtual_size: u64,
+        region_count: i32,
+        page_size: i32,
+        resident_size: u64,
+        resident_size_peak: u64,
+        device: u64,
+        device_peak: u64,
+        internal: u64,
+        internal_peak: u64,
+        external: u64,
+        external_peak: u64,
+        reusable: u64,
+        reusable_peak: u64,
+        purgeable_volatile_pmap: u64,
+        purgeable_volatile_resident: u64,
+        purgeable_volatile_virtual: u64,
+        compressed: u64,
+        compressed_peak: u64,
+        compressed_lifetime: u64,
+        phys_footprint: u64,
+        min_address: u64,
+        max_address: u64,
+        ledger_phys_footprint_peak: i64,
+        ledger_purgeable_nonvolatile: i64,
+        ledger_purgeable_nonvolatile_compressed: i64,
+        ledger_purgeable_volatile: i64,
+        ledger_purgeable_volatile_compressed: i64,
+        ledger_tag_network_nonvolatile: i64,
+        ledger_tag_network_nonvolatile_compressed: i64,
+        ledger_tag_network_volatile: i64,
+        ledger_tag_network_volatile_compressed: i64,
+        ledger_tag_media_footprint: i64,
+        ledger_tag_media_footprint_compressed: i64,
+        ledger_tag_media_nofootprint: i64,
+        ledger_tag_media_nofootprint_compressed: i64,
+        ledger_tag_graphics_footprint: i64,
+        ledger_tag_graphics_footprint_compressed: i64,
+        ledger_tag_graphics_nofootprint: i64,
+        ledger_tag_graphics_nofootprint_compressed: i64,
+        ledger_tag_neural_footprint: i64,
+        ledger_tag_neural_footprint_compressed: i64,
+        ledger_tag_neural_nofootprint: i64,
+        ledger_tag_neural_nofootprint_compressed: i64,
+        limit_bytes_remaining: u64,
+        decompressions: i32,
+        ledger_swapins: i64,
+        ledger_tag_neural_footprint_total: i64,
+        ledger_tag_neural_footprint_total_peak: i64,
+    }
+    const TASK_VM_INFO: u32 = 22;
+    unsafe extern "C" {
+        fn mach_task_self() -> u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut std::ffi::c_void,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let mut info: TaskVmInfoData = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<TaskVmInfoData>() / std::mem::size_of::<u32>()) as u32;
+    let kr = unsafe {
+        task_info(
+            mach_task_self(),
+            TASK_VM_INFO,
+            (&mut info as *mut TaskVmInfoData).cast(),
+            &mut count,
+        )
+    };
+    if kr == 0 {
+        let mib = 1024.0 * 1024.0;
+        (
+            Some(info.phys_footprint as f64 / mib),
+            Some(info.resident_size as f64 / mib),
+        )
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_native_process_memory_mib() -> (Option<f64>, Option<f64>) {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return (None, None);
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(kib_str) = rest.split_whitespace().next()
+            && let Ok(kib) = kib_str.parse::<f64>()
+        {
+            return (None, Some(kib / 1024.0));
         }
-        let kib = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<f64>()
-            .ok()?;
-        Some((kib / 1024.0 * 100.0).round() / 100.0)
     }
-    #[cfg(not(unix))]
-    {
-        None
+    (None, None)
+}
+
+#[cfg(target_os = "windows")]
+fn read_native_process_memory_mib() -> (Option<f64>, Option<f64>) {
+    #[repr(C)]
+    struct ProcessMemoryCountersEx {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCountersEx,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters: ProcessMemoryCountersEx = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<ProcessMemoryCountersEx>() as u32;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok != 0 {
+        let mib = 1024.0 * 1024.0;
+        (
+            Some(counters.private_usage as f64 / mib),
+            Some(counters.working_set_size as f64 / mib),
+        )
+    } else {
+        (None, None)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn read_native_process_memory_mib() -> (Option<f64>, Option<f64>) {
+    (None, None)
 }
 
 #[derive(Debug, Deserialize)]
