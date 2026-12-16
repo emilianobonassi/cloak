@@ -1,13 +1,25 @@
-//! Connected Apps sphere: Agent Home inbox + dedicated `WalletReviewView` (`WP-2E` seam).
+//! Connected Apps sphere: Apps & Rules, Agent Home (19 MCP domains), Live Activity,
+//! Permissions, and dedicated `WalletReviewView` (`WP-2E` ownership seam).
 //!
 //! Boundary rules:
 //! - Never uses `Dialog` Enter-to-confirm.
 //! - Never uses `NumberInput` f64 for financial quantities.
 //! - Safe initial focus lands on the heading container, never on Confirm.
 
+mod activity;
+mod agent_home;
+mod break_ui;
+mod rules;
+mod state;
+
+use self::state::{AppsPostureStamp, AppsSphereGlobal, AppsSubTab};
 use crate::state::{CloakSphere, ReviewSession};
 use crate::workspace::WorkspaceWindow;
+use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{DispatchFaultInjector, LifecycleEvent, PresenceEvidence};
+use cloak_ui_kit::{
+    BreakUiMode, NoticeTone, end_truncate, middle_truncate, notice_banner, quiet_value,
+};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -165,7 +177,10 @@ impl WorkspaceWindow {
                 r.replace_on_update(
                     proj,
                     live_gen,
-                    Some("Amount changed to 25.000001 Demo USD (+1 atomic unit). Revision 7 is invalid.".into()),
+                    Some(
+                        "Amount changed to 25.000001 Demo USD (+1 atomic unit). Revision 7 is invalid."
+                            .into(),
+                    ),
                 );
             }
             self.refresh_all_stores(cx);
@@ -245,168 +260,343 @@ impl WorkspaceWindow {
 
     pub(crate) fn render_apps_and_review(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
+        let host = self.host_readonly.read(cx).host.clone();
         let items = self.inbox.read(cx).items.clone();
-        h_flex()
+        let offline = sess.offline_session_enforced;
+        let effective_profile = if offline {
+            SecurityProfile::LocalOnly
+        } else {
+            sess.security_profile
+        };
+        let stamp = AppsPostureStamp {
+            policy_epoch: sess.policy_epoch,
+            service_generation: sess.service_generation,
+            effective_profile,
+            offline,
+        };
+
+        // Read via side-effect-free `try_global` on steady frames; only mutate `default_global`
+        // when a downgrade transition actually needs persistent teardown.
+        let needs_write = cx
+            .try_global::<AppsSphereGlobal>()
+            .and_then(|g| g.windows.get(&self.window_id))
+            .is_some_and(|st| st.needs_reconcile(stamp));
+        let ui = if needs_write {
+            let st = cx
+                .default_global::<AppsSphereGlobal>()
+                .entry_mut(&self.window_id);
+            st.reconcile_posture_persistent(stamp);
+            st.clone()
+        } else {
+            cx.try_global::<AppsSphereGlobal>()
+                .and_then(|g| g.windows.get(&self.window_id))
+                .cloned()
+                .unwrap_or_default()
+        };
+
+        v_flex()
             .id("apps-agent-home-surface")
             .size_full()
-            .p_3()
-            .gap_3()
+            .min_w_0()
+            .child(self.render_apps_subtab_bar(&ui, items.len(), host.door_port, cx))
+            .when(ui.break_ui_mode != BreakUiMode::Normal, |el| {
+                el.child(div().px_3().pt_2().child(notice_banner(
+                    NoticeTone::InfoBlue,
+                    format!("Dev Preview Mode: {}", ui.break_ui_mode.label()),
+                    Some("Synthetic preview fixture data is displayed (not live leases, grants, or activity).".into()),
+                    cx,
+                )))
+            })
+            .when_some(ui.status_notice.clone(), |el, msg| {
+                el.child(div().px_3().pt_2().child(notice_banner(
+                    NoticeTone::InfoBlue,
+                    msg,
+                    None,
+                    cx,
+                )))
+            })
+            // Responsive split workspace: side-by-side on desktop (`>= 560px`), wraps cleanly
+            // to full-width stacked panes on narrow (`320px`) panes with zero horizontal clipping!
             .child(
-                v_flex()
-                    .id("agent-home-inbox-column")
-                    .w(px(270.))
-                    .h_full()
-                    .gap_2()
+                h_flex()
+                    .id("apps-split-container")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .gap_3()
+                    .items_start()
+                    .flex_wrap()
                     .overflow_y_scroll()
-                    .when_some(sess.last_notice.clone(), |el, notice| {
-                        el.child(
-                            div()
-                                .id("pilot-notice-banner")
-                                .p_2()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().secondary)
-                                .text_xs()
-                                .child(notice),
-                        )
-                    })
-                    .when(sess.locked, |el| {
-                        el.child(
-                            v_flex()
-                                .id("wallet-locked-card")
-                                .p_3()
-                                .gap_2()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .child(div().text_sm().font_semibold().child("Wallet review locked"))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(
-                                            sess.lock_reason.clone().unwrap_or_else(|| {
-                                                "Locked. Re-authenticate to inspect details.".into()
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("wallet-unlock-btn")
-                                        .small()
-                                        .primary()
-                                        .label("Re-authenticate (Fresh Snapshot)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let _ = this.service.handle_lifecycle_event(
-                                                LifecycleEvent::UnlockWithFreshPresence,
-                                            );
-                                            this.refresh_all_stores(cx);
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
+                    .when(!ui.inbox_rail_collapsed, |el| {
+                        el.child(self.render_apps_inbox_rail(&sess, items, cx))
                     })
                     .child(
-                        v_flex()
-                            .id("agent-home-inbox-card")
-                            .p_3()
-                            .gap_2()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .child("Agent Home Inbox"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Redacted references only; detail loads on open."),
-                            )
-                            .children(items.into_iter().map(|item| {
-                                let pid = item.proposal_id.clone();
-                                let pid_btn = format!("inbox-row-{}", item.proposal_id);
-                                v_flex()
-                                    .id(format!("inbox-item-{}", item.proposal_id))
-                                    .p_2()
-                                    .gap_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .child(format!(
-                                                "{} · {}",
-                                                item.proposal_id, item.summary_label
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(format!(
-                                                "rev {} · {} · {}",
-                                                item.revision, item.state, item.environment_badge
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new(pid_btn)
-                                            .xsmall()
-                                            .label("Open review")
-                                            .disabled(sess.locked)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_proposal_review(&pid, window, cx);
-                                            })),
-                                    )
+                        div()
+                            .flex_1()
+                            .min_w(px(280.))
+                            .max_w_full()
+                            .h_full()
+                            .map(|el| match self.active_review.clone() {
+                                Some(review) => el.child(self.render_wallet_review(
+                                    &review,
+                                    sess.display_locale,
+                                    sess.os_auth_in_progress,
+                                    cx,
+                                )),
+                                None => match ui.active_tab {
+                                    AppsSubTab::AppsAndRules => el.child(self.render_apps_rules_tab(
+                                        &ui,
+                                        stamp,
+                                        sess.apps_paused,
+                                        host.door_port,
+                                        cx,
+                                    )),
+                                    AppsSubTab::AgentHome => {
+                                        el.child(self.render_agent_home_tab(&ui, stamp, cx))
+                                    }
+                                    AppsSubTab::LiveActivity => {
+                                        el.child(self.render_live_activity_tab(&ui, cx))
+                                    }
+                                    AppsSubTab::Permissions => {
+                                        el.child(self.render_permissions_tab(&ui, cx))
+                                    }
+                                },
+                            }),
+                    ),
+            )
+    }
+
+    fn render_apps_subtab_bar(
+        &self,
+        ui: &state::AppsUiState,
+        inbox_count: usize,
+        door_port: u16,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .id("apps-subtab-bar")
+            .w_full()
+            .min_w_0()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(
+                        [
+                            (AppsSubTab::AppsAndRules, "apps-tab-rules", "Apps & Rules"),
+                            (AppsSubTab::AgentHome, "apps-tab-agent-home", "Agent Home"),
+                            (
+                                AppsSubTab::LiveActivity,
+                                "apps-tab-activity",
+                                "Live Activity",
+                            ),
+                            (
+                                AppsSubTab::Permissions,
+                                "apps-tab-permissions",
+                                "Permissions",
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(tab, id, label)| {
+                            let active = ui.active_tab == tab && self.active_review.is_none();
+                            let b = Button::new(id).xsmall().label(label).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    if this.active_review.is_some() {
+                                        this.close_review(window, cx);
+                                    }
+                                    let st = cx
+                                        .default_global::<AppsSphereGlobal>()
+                                        .entry_mut(&this.window_id);
+                                    st.active_tab = tab;
+                                    st.status_notice = None;
+                                    cx.notify();
+                                },
+                            ));
+                            if active { b.primary() } else { b.ghost() }
+                        }),
+                    )
+                    .child(
+                        Button::new("apps-toggle-inbox-rail")
+                            .xsmall()
+                            .ghost()
+                            .label(if ui.inbox_rail_collapsed {
+                                format!("Show Inbox ({inbox_count})")
+                            } else {
+                                "Hide Inbox".to_owned()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let st = cx
+                                    .default_global::<AppsSphereGlobal>()
+                                    .entry_mut(&this.window_id);
+                                st.inbox_rail_collapsed = !st.inbox_rail_collapsed;
+                                cx.notify();
                             })),
                     ),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .map(|el| match self.active_review.clone() {
-                        Some(review) => el.child(self.render_wallet_review(
-                            &review,
-                            sess.display_locale,
-                            sess.os_auth_in_progress,
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(quiet_value(format!("127.0.0.1:{door_port}"), cx))
+                    .child(self.render_apps_break_ui_toggle(ui.break_ui_mode, cx)),
+            )
+    }
+
+    #[cfg(any(debug_assertions, test, feature = "fixture-pilot"))]
+    fn render_apps_break_ui_toggle(
+        &self,
+        current: BreakUiMode,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        h_flex()
+            .id("apps-break-ui-bar")
+            .gap_1()
+            .flex_wrap()
+            .items_center()
+            .child(quiet_value("Data:", cx))
+            .children(BreakUiMode::ALL.iter().copied().map(|mode| {
+                let active = current == mode;
+                let b = Button::new(format!("apps-{}", mode.id()))
+                    .xsmall()
+                    .label(mode.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.default_global::<AppsSphereGlobal>()
+                            .entry_mut(&this.window_id)
+                            .break_ui_mode = mode;
+                        cx.notify();
+                    }));
+                if active { b.primary() } else { b.ghost() }
+            }))
+    }
+
+    #[cfg(not(any(debug_assertions, test, feature = "fixture-pilot")))]
+    fn render_apps_break_ui_toggle(
+        &self,
+        _current: BreakUiMode,
+        _cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+    }
+
+    fn render_apps_inbox_rail(
+        &self,
+        sess: &crate::state::AppSession,
+        items: Vec<wallet_clear_sign_core::InboxProposalRef>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        v_flex()
+            .id("agent-home-inbox-column")
+            .w(px(210.))
+            .max_w_full()
+            .flex_shrink_0()
+            .gap_2()
+            .when_some(sess.last_notice.clone(), |el, notice| {
+                el.child(
+                    div()
+                        .id("pilot-notice-banner")
+                        .p_2()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .text_xs()
+                        .child(notice),
+                )
+            })
+            .when(sess.locked, |el| {
+                el.child(
+                    v_flex()
+                        .id("wallet-locked-card")
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .child("Wallet review locked"),
+                        )
+                        .child(quiet_value(
+                            sess.lock_reason.clone().unwrap_or_else(|| {
+                                "Locked. Re-authenticate to inspect details.".into()
+                            }),
                             cx,
-                        )),
-                        None => el.child(
-                            v_flex()
-                                .id("apps-idle-right-pane")
-                                .size_full()
-                                .gap_3()
-                                .overflow_y_scroll()
-                                .child(
-                                    v_flex()
-                                        .p_4()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(cx.theme().border)
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .child("Select a proposal from Agent Home"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("No sensitive financial details are mounted until you open an authorized review."),
-                                        ),
-                                )
-                                .child(self.render_connected_apps_share_card(cx)),
+                        ))
+                        .child(
+                            Button::new("wallet-unlock-btn")
+                                .small()
+                                .primary()
+                                .label("Re-authenticate (Fresh Snapshot)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let _ = this.service.handle_lifecycle_event(
+                                        LifecycleEvent::UnlockWithFreshPresence,
+                                    );
+                                    this.refresh_all_stores(cx);
+                                    cx.notify();
+                                })),
                         ),
-                    }),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("agent-home-inbox-card")
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .child(div().text_sm().font_semibold().child("Agent Home Inbox"))
+                    .child(quiet_value(
+                        "Redacted references only; detail loads on open.",
+                        cx,
+                    ))
+                    .children(items.into_iter().map(|item| {
+                        let pid = item.proposal_id.clone();
+                        let pid_btn = format!("inbox-row-{}", item.proposal_id);
+                        v_flex()
+                            .id(format!("inbox-item-{}", item.proposal_id))
+                            .p_2()
+                            .gap_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(div().text_xs().font_medium().child(format!(
+                                "{} · {}",
+                                item.proposal_id,
+                                end_truncate(&item.summary_label, 34)
+                            )))
+                            .child(quiet_value(
+                                format!(
+                                    "rev {} · {} · {}",
+                                    item.revision, item.state, item.environment_badge
+                                ),
+                                cx,
+                            ))
+                            .child(
+                                Button::new(pid_btn)
+                                    .xsmall()
+                                    .label("Open review")
+                                    .disabled(sess.locked)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_proposal_review(&pid, window, cx);
+                                    })),
+                            )
+                    })),
             )
     }
 
@@ -449,33 +639,37 @@ impl WorkspaceWindow {
         v_flex()
             .id("wallet-review-surface")
             .size_full()
+            .min_w_0()
             .p_3()
             .gap_2()
-            .rounded_md()
+            .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
             .child(
                 h_flex()
                     .id("wallet-review-heading")
                     .track_focus(&self.review_heading_focus)
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_0p5()
                             .child(div().text_sm().font_semibold().child(plan.headline.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!(
-                                        "{} · rev {} · {} · {}",
-                                        plan.proposal_id,
-                                        plan.revision,
-                                        plan.chain_context.chain_name,
-                                        plan.chain_context.network_class.persistent_badge()
-                                    )),
-                            ),
+                            .child(quiet_value(
+                                format!(
+                                    "{} · rev {} · {} · {}",
+                                    plan.proposal_id,
+                                    plan.revision,
+                                    plan.chain_context.chain_name,
+                                    plan.chain_context.network_class.persistent_badge()
+                                ),
+                                cx,
+                            )),
                     )
                     .child(
                         Button::new("wallet-review-close")
@@ -492,6 +686,7 @@ impl WorkspaceWindow {
                     .id("wallet-review-details-scroll")
                     .flex_1()
                     .min_h_0()
+                    .min_w_0()
                     .gap_2()
                     .overflow_y_scroll()
                     .when(
@@ -538,22 +733,19 @@ impl WorkspaceWindow {
                                 "Account & signer: {} · {}",
                                 plan.account_role, plan.signer_route.signer_label
                             )))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(
+                            .child(quiet_value(
                                 format!(
                                     "Chain: {} · Instance: {}",
-                                    plan.chain_context.caip2, plan.chain_context.instance_generation
+                                    plan.chain_context.caip2,
+                                    plan.chain_context.instance_generation
                                 ),
+                                cx,
                             ))
                             .when_some(plan.caller.caller_note.as_ref(), |el, note| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "Untrusted caller text: {}",
-                                            note.sanitized_display()
-                                        )),
-                                )
+                                el.child(quiet_value(
+                                    format!("Untrusted caller text: {}", note.sanitized_display()),
+                                    cx,
+                                ))
                             }),
                     )
                     .child(
@@ -567,6 +759,7 @@ impl WorkspaceWindow {
                             .child(div().text_xs().child(format!("Maximum fee (separate asset): {fee_line}")))
                             .children(plan.effects.iter().map(|eff| {
                                 v_flex()
+                                    .min_w_0()
                                     .gap_0p5()
                                     .child(div().text_xs().font_medium().child(format!(
                                         "#{}: {} — {}",
@@ -587,12 +780,12 @@ impl WorkspaceWindow {
                                 |el, safe| {
                                     el.child(div().text_xs().child(format!(
                                         "Safe v1.4.1 {} · threshold {}/{} · nonce {} · executor {} · fee payer {}",
-                                        safe.safe_address,
+                                        middle_truncate(&safe.safe_address, 26),
                                         safe.threshold,
                                         safe.owner_count,
                                         safe.nonce,
-                                        safe.executor_account,
-                                        safe.fee_payer_account
+                                        middle_truncate(&safe.executor_account, 22),
+                                        middle_truncate(&safe.fee_payer_account, 22),
                                     )))
                                 },
                             )
@@ -601,6 +794,7 @@ impl WorkspaceWindow {
                                     .pt_1()
                                     .gap_2()
                                     .items_center()
+                                    .flex_wrap()
                                     .child(
                                         Input::new(&self.amount_input)
                                             .id("wallet-amount-input")
@@ -633,9 +827,7 @@ impl WorkspaceWindow {
                                     RiskSeverity::Warning => "Notice",
                                     RiskSeverity::Info => "Info",
                                 };
-                                div()
-                                    .text_xs()
-                                    .child(format!("[{sev}] {}: {}", r.title, r.detail))
+                                div().text_xs().child(format!("[{sev}] {}: {}", r.title, r.detail))
                             })),
                     )
                     .child(
@@ -646,8 +838,14 @@ impl WorkspaceWindow {
                             .bg(cx.theme().secondary)
                             .child(div().text_xs().font_semibold().child("4. Who Can See This?"))
                             .child(div().text_xs().child(format!("Caller receives: {}", plan.disclosure.caller_receives)))
-                            .child(div().text_xs().child(format!("Network services see: {}", plan.disclosure.network_services_see)))
-                            .child(div().text_xs().child(format!("Public ledger: {}", plan.disclosure.becomes_public))),
+                            .child(div().text_xs().child(format!(
+                                "Network services see: {}",
+                                plan.disclosure.network_services_see
+                            )))
+                            .child(div().text_xs().child(format!(
+                                "Public ledger: {}",
+                                plan.disclosure.becomes_public
+                            ))),
                     )
                     .child(
                         v_flex()
@@ -669,15 +867,13 @@ impl WorkspaceWindow {
                                     })),
                             )
                             .when(review.show_technical_details, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "Plan JCS SHA-256: {} · Challenge: {}",
-                                            proj.plan_digest_sha256, proj.challenge_nonce
-                                        )),
-                                )
+                                el.child(quiet_value(
+                                    format!(
+                                        "Plan JCS SHA-256: {} · Challenge: {}",
+                                        proj.plan_digest_sha256, proj.challenge_nonce
+                                    ),
+                                    cx,
+                                ))
                             }),
                     ),
             )
@@ -713,12 +909,7 @@ impl WorkspaceWindow {
                                 .gap_0p5()
                                 .child(div().text_xs().font_medium().child(reason))
                                 .when_some(proj.blocked_remedy.clone(), |el, rem| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(rem),
-                                    )
+                                    el.child(quiet_value(rem, cx))
                                 }),
                         )
                     })
