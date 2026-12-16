@@ -155,7 +155,9 @@ ln -s /Applications "$work/volume/Applications"
 mkdir "$work/volume/.background"
 cp app/install-window.tiff "$work/volume/.background/"
 cp app/AppIcon.icns "$work/volume/.VolumeIcon.icns"
-xcrun SetFile -a C "$work/volume"
+# Set kHasCustomIcon (0x0400) in com.apple.FinderInfo directly via xattr;
+# deprecated Carbon SetFile (-a C) can deadlock in __setattrlist on macOS APFS DMGs.
+xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$work/volume"
 PYTHONDONTWRITEBYTECODE=1 uv run app/install-window.py "$work/volume"
 trap - EXIT
 diskutil eject "$work/volume"
