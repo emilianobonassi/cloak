@@ -2,7 +2,176 @@
 //! Radial Command Wheel, HUD controllers, and typed `CloakDestination` routing contract.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Wire-compatible security profile representation for `cloak-platform` shell commands
+/// and radial wheel gating (`"localOnly"`, `"anonCloud"`, `"privateCloud"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShellSecurityProfile {
+    LocalOnly,
+    AnonCloud,
+    PrivateCloud,
+}
+
+impl ShellSecurityProfile {
+    pub const ALL: [Self; 3] = [Self::LocalOnly, Self::AnonCloud, Self::PrivateCloud];
+
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "localOnly",
+            Self::AnonCloud => "anonCloud",
+            Self::PrivateCloud => "privateCloud",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "localOnly" => Some(Self::LocalOnly),
+            "anonCloud" => Some(Self::AnonCloud),
+            "privateCloud" => Some(Self::PrivateCloud),
+            _ => None,
+        }
+    }
+
+    pub fn from_alias(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "localonly" | "local_only" | "local-only" | "profilelocalonly" => Some(Self::LocalOnly),
+            "anoncloud" | "anon_cloud" | "anon-cloud" | "anonprivatecloud" | "anononly"
+            | "anon_only" | "anon-only" | "profileanononly" => Some(Self::AnonCloud),
+            "privatecloud" | "private_cloud" | "private-cloud" | "allmodes" | "all_modes"
+            | "all-modes" | "profileallmodes" => Some(Self::PrivateCloud),
+            _ => None,
+        }
+    }
+
+    pub const fn allows_any_cloud(self) -> bool {
+        !matches!(self, Self::LocalOnly)
+    }
+
+    pub const fn allows_full_cloud(self) -> bool {
+        matches!(self, Self::PrivateCloud)
+    }
+}
+
+/// Typed desktop shell command explicitly distinguishing operational commands from
+/// `CloakDestination` sphere navigation routes (never collapses Quick Bar or New Chat into `Chat`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "camelCase")]
+pub enum ShellCommand {
+    Navigate(CloakDestination),
+    ToggleCommandWheel,
+    ToggleQuickBar,
+    NewLocalChat,
+    NewCloudChat,
+    SetSecurityProfile(ShellSecurityProfile),
+    TogglePauseApps,
+    ScrubClipboard,
+    LockNow,
+    CheckUpdates,
+    Quit,
+}
+
+impl ShellCommand {
+    /// Parses any `0.11.5` Command Wheel action ID or legacy alias into a typed `ShellCommand`.
+    pub fn from_wheel_action(action_id: &str) -> Option<Self> {
+        let norm = action_id.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "togglecommandwheel"
+            | "toggle_command_wheel"
+            | "commandwheel"
+            | "command_wheel"
+            | "command-wheel" => Some(Self::ToggleCommandWheel),
+            "quickbar" | "quick_bar" | "quick-bar" | "togglequickbar" | "toggle_quick_bar" => {
+                Some(Self::ToggleQuickBar)
+            }
+            "newlocalchat" | "new_local_chat" | "new-local-chat" => Some(Self::NewLocalChat),
+            "newcloudchat" | "new_cloud_chat" | "new-cloud-chat" => Some(Self::NewCloudChat),
+            "profilelocalonly" | "profile_local_only" | "localonly" | "local_only"
+            | "local-only" => Some(Self::SetSecurityProfile(ShellSecurityProfile::LocalOnly)),
+            "profileanononly" | "profile_anon_only" | "anononly" | "anon_only" | "anon-only"
+            | "anoncloud" | "anon_cloud" => {
+                Some(Self::SetSecurityProfile(ShellSecurityProfile::AnonCloud))
+            }
+            "profileallmodes" | "profile_all_modes" | "allmodes" | "all_modes" | "all-modes"
+            | "privatecloud" | "private_cloud" => {
+                Some(Self::SetSecurityProfile(ShellSecurityProfile::PrivateCloud))
+            }
+            "togglepauseapps" | "toggle_pause_apps" | "pauseapps" | "pause_apps" | "pause-apps"
+            | "resumeapps" | "resume_apps" => Some(Self::TogglePauseApps),
+            "scrubclipboard"
+            | "scrub_clipboard"
+            | "scrub-clipboard"
+            | "scrubclipboardsecrets"
+            | "scrub_clipboard_secrets" => Some(Self::ScrubClipboard),
+            "locknow" | "lock_now" | "lock-now" | "privatelocknow" | "private_lock_now" => {
+                Some(Self::LockNow)
+            }
+            "checkupdates" | "check_updates" | "check-updates" => Some(Self::CheckUpdates),
+            "quit" => Some(Self::Quit),
+            _ => CloakDestination::from_wheel_action(action_id).map(Self::Navigate),
+        }
+    }
+
+    /// Parses a `cloak://` or `cloak-dev://` URL into a typed `ShellCommand`, preserving
+    /// non-navigation command routes (`wheel`, `quick-bar`, `scrub-clipboard`) without collapsing
+    /// them into `CloakDestination::Chat`.
+    pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > crate::MAX_DEEP_LINK_BYTES
+            || trimmed.chars().any(|c| c.is_control())
+            || trimmed.contains("..")
+        {
+            return Err("Invalid or oversized deep link URL.".into());
+        }
+        let rest = strip_ascii_prefix_ci(trimmed, "cloak://")
+            .or_else(|| strip_ascii_prefix_ci(trimmed, "cloak-dev://"))
+            .ok_or_else(|| "Only cloak:// and cloak-dev:// schemes are accepted.".to_owned())?;
+        let route = rest
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .trim_matches('/');
+        let parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+        let host = parts
+            .first()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let sub = parts.get(1).map(|s| s.to_ascii_lowercase());
+        match host.as_str() {
+            "wheel" | "command-wheel" => match sub.as_deref() {
+                None => Ok(Self::ToggleCommandWheel),
+                Some("ask") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
+                    WheelSector::Ask,
+                ))),
+                Some("local") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
+                    WheelSector::Local,
+                ))),
+                Some("cloud") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
+                    WheelSector::Cloud,
+                ))),
+                Some("private") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
+                    WheelSector::Private,
+                ))),
+                Some("work") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
+                    WheelSector::Work,
+                ))),
+                Some("regents") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
+                    WheelSector::Regents,
+                ))),
+                Some(action) => Self::from_wheel_action(action)
+                    .ok_or_else(|| format!("Unsupported command wheel target '{action}'.")),
+            },
+            "quick-bar" | "quickbar" | "quick_bar" => Ok(Self::ToggleQuickBar),
+            "scrub-clipboard" | "scrubclipboard" | "scrub_clipboard" => Ok(Self::ScrubClipboard),
+            _ => CloakDestination::parse_cloak_url(trimmed).map(Self::Navigate),
+        }
+    }
+}
 
 /// Typed cross-sphere destination covering every sphere and nested sub-view so `router.rs`
 /// never drops nested deep-link routes.
@@ -271,82 +440,108 @@ impl CloakDestination {
         }
     }
 
-    /// Maps a Command Wheel ring-2 action ID into its lossless typed destination.
-    /// Returns `None` for non-navigation control actions (e.g. `private_lock_now`).
+    /// Maps a Command Wheel navigation action ID into its lossless typed destination.
+    /// Returns `None` for non-navigation shell commands (`quickBar`, `newLocalChat`,
+    /// `newCloudChat`, `togglePauseApps`, `scrubClipboard`, profile switches, `lockNow`, etc.).
+    /// Use [`ShellCommand::from_wheel_action`] to parse every Command Wheel action cleanly.
     pub fn from_wheel_action(action_id: &str) -> Option<Self> {
         let norm = action_id.trim().to_ascii_lowercase();
         match norm.as_str() {
-            "quick_bar" | "quickbar" | "new_local_chat" | "newlocalchat" | "new_cloud_chat"
-            | "newcloudchat" => Some(Self::Chat { item_id: None }),
-            "voice_note" | "local_voice_notes" | "localvoicenotes" => Some(Self::Local {
+            "openchat" | "open_chat" | "open-chat" | "chat" => Some(Self::Chat { item_id: None }),
+            "voice_note" | "voicenote" | "local_voice_notes" | "localvoicenotes"
+            | "local_translate" | "localtranslate" => Some(Self::Local {
                 sub: LocalSubRoute::Voice,
             }),
             "local_models" | "localmodels" => Some(Self::Local {
                 sub: LocalSubRoute::Models,
             }),
-            "local_files" | "local_library" | "locallibrary" => Some(Self::Local {
+            "local_files" | "localfiles" | "local_library" | "locallibrary" => Some(Self::Local {
                 sub: LocalSubRoute::Files,
+            }),
+            "local_notebooks" | "localnotebooks" => Some(Self::Local {
+                sub: LocalSubRoute::Notebooks,
             }),
             "local_memory" | "localmemory" => Some(Self::Local {
                 sub: LocalSubRoute::MemoryProjects,
             }),
-            "local_profile" | "localprofile" => Some(Self::Local {
+            "local_swarm" | "localswarm" => Some(Self::Local {
+                sub: LocalSubRoute::Swarm,
+            }),
+            "local_profile" | "localprofile" | "local_ai_profile" => Some(Self::Local {
                 sub: LocalSubRoute::AiProfile,
             }),
             "local_secrets" | "localsecrets" => Some(Self::Local {
                 sub: LocalSubRoute::SecretsBroker,
             }),
-            "cloud_overview" | "cloud_providers" | "cloudproviders" => Some(Self::Cloud {
+            "cloud_overview" | "cloudoverview" | "cloud_providers" | "cloudproviders"
+            | "cloud_ai" | "cloudai" => Some(Self::Cloud {
                 sub: CloudSubRoute::Overview,
             }),
-            "cloud_zkapi" => Some(Self::Cloud {
+            "cloud_zkapi" | "cloudzkapi" => Some(Self::Cloud {
                 sub: CloudSubRoute::ZkApi,
             }),
-            "cloud_near" => Some(Self::Cloud {
+            "cloud_near" | "cloudnear" => Some(Self::Cloud {
                 sub: CloudSubRoute::Near,
             }),
-            "cloud_venice" => Some(Self::Cloud {
+            "cloud_venice" | "cloudvenice" => Some(Self::Cloud {
                 sub: CloudSubRoute::Venice,
             }),
-            "connectedapps" | "connected_apps" => Some(Self::Apps {
-                sub: AppsSubRoute::AppsAndRules,
+            "connectedapps" | "connected_apps" | "externalapps" | "external_apps" => {
+                Some(Self::Apps {
+                    sub: AppsSubRoute::AppsAndRules,
+                })
+            }
+            "agenthome" | "agent_home" => Some(Self::Apps {
+                sub: AppsSubRoute::AgentHome,
             }),
             "liveactivity" | "live_activity" => Some(Self::Apps {
                 sub: AppsSubRoute::LiveActivity,
             }),
-            "trustproofs" | "trust_proofs" => Some(Self::Settings {
-                sub: SettingsSubRoute::StatusAndProofs,
-            }),
+            "trustproofs" | "trust_proofs" | "statusproofs" | "status_proofs" => {
+                Some(Self::Settings {
+                    sub: SettingsSubRoute::StatusAndProofs,
+                })
+            }
             "settings" => Some(Self::Settings {
                 sub: SettingsSubRoute::General,
             }),
             "private_wallet" | "privatewallet" => Some(Self::PrivateFunds {
                 sub: PrivateFundsSubRoute::Overview,
             }),
-            "private_ppv2" => Some(Self::PrivateFunds {
+            "private_ppv2" | "privateppv2" => Some(Self::PrivateFunds {
                 sub: PrivateFundsSubRoute::PrivacyPools,
             }),
-            "private_railgun" => Some(Self::PrivateFunds {
+            "private_railgun" | "privaterailgun" => Some(Self::PrivateFunds {
                 sub: PrivateFundsSubRoute::Railgun,
             }),
-            "private_zcash" => Some(Self::PrivateFunds {
+            "private_zcash" | "privatezcash" => Some(Self::PrivateFunds {
                 sub: PrivateFundsSubRoute::Zcash,
             }),
-            "work_overview" | "workoverview" => Some(Self::work(WorkSubRoute::Overview)),
+            "work_overview" | "workoverview" | "all_work" | "allwork" => {
+                Some(Self::work(WorkSubRoute::Overview))
+            }
             "work_taskmarket" => Some(Self::work(WorkSubRoute::Taskmarket)),
             "work_arkhai" => Some(Self::work(WorkSubRoute::Arkhai)),
             "work_yukon" => Some(Self::work(WorkSubRoute::Yukon)),
             "work_bio" => Some(Self::work(WorkSubRoute::Bio)),
-            "regents_home" | "regentshome" => Some(Self::regents(RegentsSubRoute::Gallery)),
-            "regents_today" => Some(Self::regents(RegentsSubRoute::Today)),
+            "regents_home" | "regentshome" | "all_apps" | "allapps" => {
+                Some(Self::regents(RegentsSubRoute::Gallery))
+            }
+            "regents_today" | "regentstoday" => Some(Self::regents(RegentsSubRoute::Today)),
             "regents_keyfleet" => Some(Self::regents(RegentsSubRoute::Keyfleet)),
             "regents_patchbay" => Some(Self::regents(RegentsSubRoute::Patchbay)),
             "regents_pairing" => Some(Self::regents(RegentsSubRoute::Companion)),
             _ => {
-                if let Some(slug) = norm.strip_prefix("workapp:") {
+                if let Some(slug) = norm
+                    .strip_prefix("workapp:")
+                    .or_else(|| norm.strip_prefix("work_app:"))
+                {
                     return WorkSubRoute::from_alias(slug).map(Self::work);
                 }
-                if let Some(slug) = norm.strip_prefix("regentsapp:") {
+                if let Some(slug) = norm
+                    .strip_prefix("regentsapp:")
+                    .or_else(|| norm.strip_prefix("regents_app:"))
+                {
                     return RegentsSubRoute::from_alias(slug).map(Self::regents);
                 }
                 None
@@ -818,19 +1013,29 @@ impl Default for QuickBarModel {
 }
 
 impl QuickBarModel {
-    pub fn clamp_route(&mut self, profile_wire: &str, offline: bool) {
+    pub const fn allowed_routes(
+        profile: ShellSecurityProfile,
+        offline: bool,
+    ) -> &'static [&'static str] {
         if offline {
-            self.selected_route = "local".into();
-            return;
+            return &["local"];
         }
-        match profile_wire {
-            "privateCloud" => {}
-            "anonCloud" => {
-                if !matches!(self.selected_route.as_str(), "local" | "zkapi") {
-                    self.selected_route = "local".into();
-                }
-            }
-            _ => self.selected_route = "local".into(),
+        match profile {
+            ShellSecurityProfile::LocalOnly => &["local"],
+            ShellSecurityProfile::AnonCloud => &["local", "zkapi"],
+            ShellSecurityProfile::PrivateCloud => &["local", "zkapi", "near"],
+        }
+    }
+
+    pub fn route_allowed(route: &str, profile: ShellSecurityProfile, offline: bool) -> bool {
+        Self::allowed_routes(profile, offline).contains(&route)
+    }
+
+    pub fn clamp_route(&mut self, profile_wire: &str, offline: bool) {
+        let profile = ShellSecurityProfile::from_alias(profile_wire)
+            .unwrap_or(ShellSecurityProfile::LocalOnly);
+        if !Self::route_allowed(&self.selected_route, profile, offline) {
+            self.selected_route = "local".into();
         }
     }
 
@@ -852,7 +1057,52 @@ impl QuickBarModel {
     }
 }
 
-/// 6 operational sectors of Cloak's Apps Radial Command Wheel (`Cloak-GPUI-Parity-Seed.json`).
+/// Semantic accent tint matching `0.11.5` `CommandWheelTint` (macOS Swift & Windows/Linux TS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WheelTint {
+    None,
+    Accent,
+    Green,
+    Amber,
+    Purple,
+}
+
+/// Host platform selector for platform-accurate Command Wheel copy and Local ring-2 slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WheelPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl WheelPlatform {
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+
+    pub const fn device_noun(self) -> &'static str {
+        match self {
+            Self::MacOs => "Mac",
+            Self::Windows => "PC",
+            Self::Linux => "device",
+        }
+    }
+}
+
+/// 6 operational sectors of Cloak's Apps Radial Command Wheel (`0.11.5` parity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WheelSector {
@@ -874,6 +1124,17 @@ impl WheelSector {
         Self::Regents,
     ];
 
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+            Self::Private => "private",
+            Self::Work => "work",
+            Self::Regents => "regents",
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::Ask => "Ask",
@@ -883,6 +1144,33 @@ impl WheelSector {
             Self::Work => "Work",
             Self::Regents => "Regents",
         }
+    }
+
+    pub const fn mnemonic(self) -> char {
+        match self {
+            Self::Ask => 'a',
+            Self::Local => 'l',
+            Self::Cloud => 'c',
+            Self::Private => 'p',
+            Self::Work => 'w',
+            Self::Regents => 'r',
+        }
+    }
+
+    pub fn from_mnemonic(ch: char) -> Option<Self> {
+        match ch.to_ascii_lowercase() {
+            'a' => Some(Self::Ask),
+            'l' => Some(Self::Local),
+            'c' => Some(Self::Cloud),
+            'p' => Some(Self::Private),
+            'w' => Some(Self::Work),
+            'r' => Some(Self::Regents),
+            _ => None,
+        }
+    }
+
+    pub const fn uses_regents_logo(self) -> bool {
+        matches!(self, Self::Regents)
     }
 
     pub const fn center_degrees(self) -> f64 {
@@ -895,16 +1183,109 @@ impl WheelSector {
             Self::Regents => -150.0,
         }
     }
+
+    pub fn ring1_range_degrees(self) -> (f64, f64) {
+        let half = RadialCommandWheelGeometry::RING1_SECTOR_SPAN_DEGREES / 2.0;
+        (self.center_degrees() - half, self.center_degrees() + half)
+    }
+
+    pub fn stepped(self, delta: isize) -> Self {
+        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as isize;
+        let n = Self::ALL.len() as isize;
+        Self::ALL[(((idx + delta) % n + n) % n) as usize]
+    }
 }
 
+/// Ring-1 display metadata for a single Command Wheel sector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WheelSectorState {
+    pub sector: WheelSector,
+    pub subtitle: String,
+    pub badge_tint: WheelTint,
+    pub badge_count: usize,
+    pub primary_action_id: String,
+    pub primary_command: ShellCommand,
+    pub is_hidden_in_sidebar: bool,
+}
+
+/// Ring-2 display metadata & typed command for a single Command Wheel wedge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WheelActionItem {
     pub id: String,
     pub sector: WheelSector,
+    pub command: ShellCommand,
     pub title: String,
+    pub detail: Option<String>,
+    pub is_active: bool,
     pub enabled: bool,
     pub disabled_reason: Option<String>,
+}
+
+/// Curated Work or Regents integration surfaced inside Ring 2 (pinned first, max 4 slots).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WheelAppDescriptor {
+    pub slug: String,
+    pub title: String,
+    pub detail: String,
+    pub is_pinned: bool,
+}
+
+/// Live inputs used to construct an immutable `0.11.5` `RadialCommandWheelSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandWheelContext {
+    pub profile: ShellSecurityProfile,
+    pub offline_session_enforced: bool,
+    pub local_ready: bool,
+    pub connected_apps_count: usize,
+    pub apps_paused: bool,
+    pub pending_proposals_count: usize,
+    pub balance_summary: Option<String>,
+    pub platform: WheelPlatform,
+    pub local_visible: bool,
+    pub cloud_visible: bool,
+    pub private_visible: bool,
+    pub work_visible: bool,
+    pub regents_visible: bool,
+    pub pinned_sphere_apps: BTreeSet<String>,
+    pub darkbloom_available: bool,
+}
+
+impl Default for CommandWheelContext {
+    fn default() -> Self {
+        let platform = WheelPlatform::current();
+        Self {
+            profile: ShellSecurityProfile::PrivateCloud,
+            offline_session_enforced: false,
+            local_ready: true,
+            connected_apps_count: 0,
+            apps_paused: false,
+            pending_proposals_count: 0,
+            balance_summary: None,
+            platform,
+            local_visible: true,
+            cloud_visible: true,
+            private_visible: true,
+            work_visible: true,
+            regents_visible: true,
+            pinned_sphere_apps: BTreeSet::new(),
+            darkbloom_available: platform == WheelPlatform::MacOs,
+        }
+    }
+}
+
+impl CommandWheelContext {
+    /// Applies Settings -> Interface `hidden_spheres` IDs (`"sphere-local"`, etc.).
+    pub fn with_hidden_spheres(mut self, hidden: &BTreeSet<String>) -> Self {
+        self.local_visible = !hidden.contains("sphere-local");
+        self.cloud_visible = !hidden.contains("sphere-cloud");
+        self.private_visible = !hidden.contains("sphere-private-funds");
+        self.work_visible = !hidden.contains("sphere-work");
+        self.regents_visible = !hidden.contains("sphere-regents");
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,110 +1293,686 @@ pub struct WheelActionItem {
 pub struct RadialCommandWheelSnapshot {
     pub hub_title: String,
     pub hub_subtitle: String,
+    pub hub_tint: WheelTint,
     pub offline_session_enforced: bool,
+    pub sector_states: BTreeMap<WheelSector, WheelSectorState>,
     pub sectors: BTreeMap<WheelSector, Vec<WheelActionItem>>,
 }
 
+const WORK_CATALOG_MAC: &[(&str, &str, &str)] = &[
+    ("taskmarket", "Taskmarket", "Verifiable USDC agent tasks"),
+    ("yukon", "Yukon", "Benchmarks & leaderboards"),
+    ("bio", "Bio", "Bio Protocol & BioEmu2-MLX"),
+    ("pearl", "Pearl", "Prepaid USD & EU inference"),
+    ("poidh", "POIDH", "On-chain proof bounties"),
+    ("arkhai", "Arkhai", "GPU escrow & quotes"),
+    ("malibu", "Malibu", "Host Apple Silicon MLX"),
+    ("antseed", "Antseed", "P2P compute marketplace"),
+    ("imd", "IMD", "Swarm workers & jobs"),
+];
+
+const WORK_CATALOG_DESKTOP: &[(&str, &str, &str)] = &[
+    ("taskmarket", "Taskmarket", "Verifiable USDC agent tasks"),
+    ("yukon", "Yukon", "Benchmarks & leaderboards"),
+    ("arkhai", "Arkhai", "GPU escrow & quotes"),
+    ("antseed", "Antseed", "P2P compute marketplace"),
+    ("bio", "Bio", "Bio Protocol & notebooks"),
+    ("pearl", "Pearl", "Prepaid USD & EU inference"),
+    ("poidh", "POIDH", "On-chain proof bounties"),
+    ("malibu", "Malibu", "Apple Silicon pool"),
+    ("imd", "IMD", "Swarm workers & jobs"),
+];
+
+const REGENTS_CATALOG: &[(&str, &str, &str)] = &[
+    ("keyfleet", "Keyfleet", "Rooms & shared notebooks"),
+    ("patchbay", "Patchbay", "Agent updates & threads"),
+    ("siwa", "SIWA", "Agent identity & keys"),
+    ("autolaunch", "Autolaunch", "Read-only launch telemetry"),
+    ("techtree", "Techtree", "Research graph & claims"),
+    ("chainagent", "ChainAgent", "On-chain agent workflows"),
+    ("defend", "Defend", "Security checks & defense"),
+    ("protocol", "Protocol", "Regents protocol registry"),
+    ("mobile", "Mobile", "iOS & Android Companion"),
+];
+
+fn select_wheel_apps(
+    catalog: &[(&str, &str, &str)],
+    is_pinned: impl Fn(&str) -> bool,
+) -> Vec<WheelAppDescriptor> {
+    let mut ordered: Vec<&(&str, &str, &str)> = catalog
+        .iter()
+        .filter(|(slug, _, _)| is_pinned(slug))
+        .collect();
+    ordered.extend(catalog.iter().filter(|(slug, _, _)| !is_pinned(slug)));
+    ordered
+        .into_iter()
+        .take(4)
+        .map(|&(slug, title, detail)| WheelAppDescriptor {
+            slug: slug.to_owned(),
+            title: title.to_owned(),
+            detail: detail.to_owned(),
+            is_pinned: is_pinned(slug),
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct WheelItemFlags<'a> {
+    is_active: bool,
+    visible: bool,
+    is_enabled: bool,
+    disabled_reason: Option<&'a str>,
+}
+
+impl Default for WheelItemFlags<'_> {
+    fn default() -> Self {
+        Self {
+            is_active: false,
+            visible: true,
+            is_enabled: true,
+            disabled_reason: None,
+        }
+    }
+}
+
+fn make_wheel_item(
+    sector: WheelSector,
+    id: impl Into<String>,
+    title: impl Into<String>,
+    detail: impl Into<String>,
+    flags: WheelItemFlags<'_>,
+) -> WheelActionItem {
+    let id_str = id.into();
+    let command = ShellCommand::from_wheel_action(&id_str)
+        .unwrap_or_else(|| ShellCommand::Navigate(CloakDestination::from_wheel_sector(sector)));
+    let enabled = flags.visible && flags.is_enabled;
+    let reason = if !flags.visible {
+        Some("Hidden in Sidebar".to_owned())
+    } else if !flags.is_enabled {
+        flags.disabled_reason.map(ToOwned::to_owned)
+    } else {
+        None
+    };
+    WheelActionItem {
+        id: id_str,
+        sector,
+        command,
+        title: title.into(),
+        detail: Some(detail.into()),
+        is_active: flags.is_active,
+        enabled,
+        disabled_reason: reason,
+    }
+}
+
+fn make_sector_state(
+    sector: WheelSector,
+    subtitle: impl Into<String>,
+    primary_action_id: &str,
+    badge_tint: WheelTint,
+    badge_count: usize,
+    is_hidden_in_sidebar: bool,
+) -> (WheelSector, WheelSectorState) {
+    let primary_command = ShellCommand::from_wheel_action(primary_action_id)
+        .unwrap_or_else(|| ShellCommand::Navigate(CloakDestination::from_wheel_sector(sector)));
+    (
+        sector,
+        WheelSectorState {
+            sector,
+            subtitle: subtitle.into(),
+            badge_tint,
+            badge_count,
+            primary_action_id: primary_action_id.to_owned(),
+            primary_command,
+            is_hidden_in_sidebar,
+        },
+    )
+}
+
 impl RadialCommandWheelSnapshot {
-    pub fn build(
-        profile_wire: &str,
-        offline: bool,
-        local_ready: bool,
-        connected_apps_count: usize,
-        apps_paused: bool,
-    ) -> Self {
-        let effective = if offline {
-            "localOnly"
+    pub fn item(&self, sector: WheelSector, slice_index: usize) -> Option<&WheelActionItem> {
+        self.sectors.get(&sector)?.get(slice_index)
+    }
+
+    pub fn slice_count(&self, sector: WheelSector) -> usize {
+        self.sectors.get(&sector).map_or(1, |v| v.len().max(1))
+    }
+
+    pub fn find_item(&self, id: &str) -> Option<&WheelActionItem> {
+        self.sectors
+            .values()
+            .flat_map(|v| v.iter())
+            .find(|item| item.id == id)
+    }
+
+    pub fn sector_state(&self, sector: WheelSector) -> Option<&WheelSectorState> {
+        self.sector_states.get(&sector)
+    }
+
+    /// Selects up to 4 pinned-first Work integrations beside `All Work` (`Darkbloom` availability gated).
+    pub fn select_work_apps(
+        pinned_keys: &BTreeSet<String>,
+        darkbloom_available: bool,
+        platform: WheelPlatform,
+    ) -> Vec<WheelAppDescriptor> {
+        let base = if platform == WheelPlatform::MacOs {
+            WORK_CATALOG_MAC
         } else {
-            match profile_wire {
-                "localOnly" | "anonCloud" | "privateCloud" => profile_wire,
-                _ => "localOnly",
+            WORK_CATALOG_DESKTOP
+        };
+        let mut catalog: Vec<(&str, &str, &str)> = Vec::with_capacity(base.len() + 1);
+        if darkbloom_available {
+            let db_detail = if platform == WheelPlatform::MacOs {
+                "Serve idle Mac compute"
+            } else {
+                "Serve idle compute"
+            };
+            catalog.push(("darkbloom", "Darkbloom", db_detail));
+        }
+        catalog.extend_from_slice(base);
+        select_wheel_apps(&catalog, |slug| {
+            pinned_keys.contains(&format!("work.{slug}"))
+                || (slug == "arkhai" && pinned_keys.contains("work.arkhai scm"))
+        })
+    }
+
+    /// Selects up to 4 pinned-first Regents integrations beside `All Apps`.
+    pub fn select_regents_apps(pinned_keys: &BTreeSet<String>) -> Vec<WheelAppDescriptor> {
+        select_wheel_apps(REGENTS_CATALOG, |slug| {
+            pinned_keys.contains(&format!("regents.{slug}"))
+        })
+    }
+
+    /// Builds the `0.11.5`-parity 6-sector 2-ring Radial Command Wheel snapshot.
+    pub fn build(ctx: &CommandWheelContext) -> Self {
+        let offline = ctx.offline_session_enforced;
+        let effective = if offline {
+            ShellSecurityProfile::LocalOnly
+        } else {
+            ctx.profile
+        };
+        let cloud_allowed = effective.allows_any_cloud();
+        let hub_title = if offline {
+            "Offline"
+        } else {
+            match effective {
+                ShellSecurityProfile::LocalOnly => "Local only",
+                ShellSecurityProfile::AnonCloud => "Anon only",
+                ShellSecurityProfile::PrivateCloud => "All modes",
+            }
+        }
+        .to_owned();
+        let hub_tint = if offline {
+            WheelTint::Amber
+        } else {
+            match effective {
+                ShellSecurityProfile::LocalOnly => WheelTint::Green,
+                ShellSecurityProfile::AnonCloud => WheelTint::Purple,
+                ShellSecurityProfile::PrivateCloud => WheelTint::Accent,
             }
         };
-        let any_cloud = matches!(effective, "anonCloud" | "privateCloud");
-        let full_cloud = effective == "privateCloud";
-        let reason_cloud = if offline {
-            "Paused while Offline Session is active"
+        let app_part = if ctx.apps_paused {
+            "Apps paused".to_owned()
+        } else if ctx.connected_apps_count == 1 {
+            "1 app".to_owned()
+        } else if ctx.connected_apps_count > 1 {
+            format!("{} apps", ctx.connected_apps_count)
+        } else if ctx.local_ready {
+            "Local ready".to_owned()
         } else {
-            "Disabled under Local only"
+            "Ready".to_owned()
         };
-        let reason_all = if offline {
-            "Paused while Offline Session is active"
+        let hub_subtitle =
+            if let Some(bal) = ctx.balance_summary.as_deref().filter(|_| cloud_allowed) {
+                format!("{app_part} · {bal}")
+            } else if ctx.local_ready && ctx.connected_apps_count > 0 && !ctx.apps_paused {
+                format!("Local ready · {app_part}")
+            } else {
+                app_part
+            };
+
+        let work_apps = Self::select_work_apps(
+            &ctx.pinned_sphere_apps,
+            ctx.darkbloom_available,
+            ctx.platform,
+        );
+        let regents_apps = Self::select_regents_apps(&ctx.pinned_sphere_apps);
+        let pinned_work = work_apps.iter().filter(|a| a.is_pinned).count();
+        let pinned_regents = regents_apps.iter().filter(|a| a.is_pinned).count();
+
+        let cloud_blocked_reason = if offline {
+            Some("Off in Offline Session")
+        } else if !cloud_allowed {
+            Some("Off in Local only")
         } else {
-            "Requires Private cloud in Settings -> General"
+            None
         };
-        // Gate levels: 0 = always available, 1 = any cloud (anon/private), 2 = private cloud.
-        const WHEEL_SPEC: &[(WheelSector, &str, &str, u8)] = &[
-            (WheelSector::Ask, "quick_bar", "Quick Bar", 0),
-            (WheelSector::Ask, "new_local_chat", "Local Chat", 0),
-            (WheelSector::Ask, "new_cloud_chat", "Cloud Chat", 1),
-            (WheelSector::Ask, "voice_note", "Voice Note", 0),
-            (WheelSector::Local, "local_models", "Local Models", 0),
-            (WheelSector::Local, "local_files", "Files & Search", 0),
-            (WheelSector::Local, "local_profile", "AI Profile", 0),
-            (WheelSector::Local, "local_secrets", "Secrets & SSH", 0),
-            (WheelSector::Cloud, "cloud_overview", "Cloud Overview", 1),
-            (WheelSector::Cloud, "cloud_zkapi", "Anon Inference", 1),
-            (WheelSector::Cloud, "cloud_near", "NEAR AI", 2),
-            (WheelSector::Cloud, "cloud_venice", "Venice", 2),
-            (WheelSector::Private, "private_ppv2", "Privacy Pools v2", 1),
-            (WheelSector::Private, "private_railgun", "RAILGUN", 1),
-            (WheelSector::Private, "private_zcash", "Zcash Shielded", 1),
-            (
-                WheelSector::Private,
-                "private_lock_now",
-                "Lock Private Funds",
-                0,
+        let offline_reason = offline.then_some("Off in Offline Session");
+
+        let def = WheelItemFlags::default();
+        let vis = |visible: bool| WheelItemFlags { visible, ..def };
+        let active = |is_active: bool| WheelItemFlags { is_active, ..def };
+        let off_gate = |is_active: bool| WheelItemFlags {
+            is_active,
+            is_enabled: !offline,
+            disabled_reason: offline_reason,
+            ..def
+        };
+
+        let ask_items = vec![
+            make_wheel_item(
+                WheelSector::Ask,
+                "quickBar",
+                "Quick Bar",
+                "Ask Cloak anywhere",
+                def,
             ),
-            (WheelSector::Work, "work_taskmarket", "Taskmarket", 2),
-            (WheelSector::Work, "work_arkhai", "Arkhai SCM", 2),
-            (WheelSector::Work, "work_yukon", "Yukon", 2),
-            (WheelSector::Work, "work_bio", "Bio & marimo", 0),
-            (WheelSector::Regents, "regents_today", "Today", 2),
-            (WheelSector::Regents, "regents_keyfleet", "Keyfleet", 2),
-            (WheelSector::Regents, "regents_patchbay", "Patchbay", 2),
-            (WheelSector::Regents, "regents_pairing", "Device Pairing", 2),
+            make_wheel_item(
+                WheelSector::Ask,
+                "newLocalChat",
+                "Local Chat",
+                if ctx.local_ready {
+                    format!("Free · on this {}", ctx.platform.device_noun())
+                } else {
+                    "Choose a local model".into()
+                },
+                active(ctx.local_ready),
+            ),
+            make_wheel_item(
+                WheelSector::Ask,
+                "newCloudChat",
+                "Cloud Chat",
+                if effective == ShellSecurityProfile::AnonCloud {
+                    "Anon Inference via Tor"
+                } else {
+                    "Private cloud chat"
+                },
+                WheelItemFlags {
+                    is_enabled: cloud_allowed,
+                    disabled_reason: cloud_blocked_reason,
+                    ..def
+                },
+            ),
+            make_wheel_item(
+                WheelSector::Ask,
+                "openChat",
+                "Open Chat",
+                "Resume active thread",
+                def,
+            ),
+            make_wheel_item(
+                WheelSector::Ask,
+                "settings",
+                "Settings",
+                "Preferences, Tor & hotkeys",
+                def,
+            ),
         ];
 
-        let mut sectors: BTreeMap<WheelSector, Vec<WheelActionItem>> = BTreeMap::new();
-        for &(sector, id, title, gate) in WHEEL_SPEC {
-            let (enabled, reason) = match gate {
-                0 => (true, ""),
-                1 => (any_cloud, reason_cloud),
-                _ => (full_cloud, reason_all),
-            };
-            sectors.entry(sector).or_default().push(WheelActionItem {
-                id: id.into(),
-                sector,
-                title: title.into(),
-                enabled,
-                disabled_reason: (!enabled).then(|| reason.into()),
-            });
+        let lv = vis(ctx.local_visible);
+        let mut local_items = vec![
+            make_wheel_item(
+                WheelSector::Local,
+                "localModels",
+                "Models",
+                if ctx.local_ready {
+                    "Installed & ready"
+                } else {
+                    "Download local models"
+                },
+                WheelItemFlags {
+                    is_active: ctx.local_ready,
+                    visible: ctx.local_visible,
+                    ..def
+                },
+            ),
+            make_wheel_item(
+                WheelSector::Local,
+                "localLibrary",
+                "Files",
+                "Search folders & Obsidian",
+                lv,
+            ),
+        ];
+        match ctx.platform {
+            WheelPlatform::MacOs => {
+                local_items.extend([
+                    make_wheel_item(
+                        WheelSector::Local,
+                        "localNotebooks",
+                        "Notebooks",
+                        "Local Marimo notebooks",
+                        lv,
+                    ),
+                    make_wheel_item(
+                        WheelSector::Local,
+                        "localVoiceNotes",
+                        "Voice Notes",
+                        "Offline record & transcribe",
+                        lv,
+                    ),
+                    make_wheel_item(
+                        WheelSector::Local,
+                        "localMemory",
+                        "Memory",
+                        "AI profile, memory & Swarm",
+                        lv,
+                    ),
+                ]);
+            }
+            WheelPlatform::Windows | WheelPlatform::Linux => {
+                let (voice_title, voice_detail) = if ctx.platform == WheelPlatform::Linux {
+                    ("Translate", "Offline translation")
+                } else {
+                    ("Voice & Media", "Offline voice & media")
+                };
+                local_items.extend([
+                    make_wheel_item(
+                        WheelSector::Local,
+                        "localVoiceNotes",
+                        voice_title,
+                        voice_detail,
+                        lv,
+                    ),
+                    make_wheel_item(
+                        WheelSector::Local,
+                        "localMemory",
+                        "Memory",
+                        "AI profile, memory & projects",
+                        lv,
+                    ),
+                    make_wheel_item(
+                        WheelSector::Local,
+                        "localSecrets",
+                        "Secrets & SSH",
+                        "Local secrets broker",
+                        lv,
+                    ),
+                ]);
+            }
         }
 
-        Self {
-            hub_title: if offline {
-                "Offline Session"
+        let cloud_detail = ctx
+            .balance_summary
+            .as_deref()
+            .filter(|_| cloud_allowed)
+            .unwrap_or("Providers & credits");
+        let cloud_items = vec![
+            make_wheel_item(
+                WheelSector::Cloud,
+                "cloudProviders",
+                "Cloud AI",
+                cloud_detail,
+                vis(ctx.cloud_visible),
+            ),
+            make_wheel_item(
+                WheelSector::Cloud,
+                "connectedApps",
+                "External Apps",
+                if ctx.connected_apps_count == 0 {
+                    "Wire coding agents".into()
+                } else {
+                    format!("{} connected", ctx.connected_apps_count)
+                },
+                active(ctx.connected_apps_count > 0 && !ctx.apps_paused),
+            ),
+            make_wheel_item(
+                WheelSector::Cloud,
+                "togglePauseApps",
+                if ctx.apps_paused {
+                    "Resume Apps"
+                } else {
+                    "Pause Apps"
+                },
+                if ctx.apps_paused {
+                    "Allow connected app traffic"
+                } else {
+                    "Pause all connected apps"
+                },
+                active(ctx.apps_paused),
+            ),
+            make_wheel_item(
+                WheelSector::Cloud,
+                "liveActivity",
+                "Live Activity",
+                "Requests, masks & receipts",
+                def,
+            ),
+            make_wheel_item(
+                WheelSector::Cloud,
+                "trustProofs",
+                "Trust & Proofs",
+                if ctx.pending_proposals_count > 0 {
+                    format!("{} awaiting review", ctx.pending_proposals_count)
+                } else {
+                    "Enclave & Tor checks".into()
+                },
+                active(ctx.pending_proposals_count > 0),
+            ),
+        ];
+
+        let private_items = vec![
+            make_wheel_item(
+                WheelSector::Private,
+                "privateWallet",
+                "Private Wallet",
+                "Shielded EVM & Zcash",
+                vis(ctx.private_visible),
+            ),
+            make_wheel_item(
+                WheelSector::Private,
+                "profileLocalOnly",
+                "Local Only",
+                if offline {
+                    "Offline Session active"
+                } else {
+                    "Zero cloud traffic"
+                },
+                active(offline || ctx.profile == ShellSecurityProfile::LocalOnly),
+            ),
+            make_wheel_item(
+                WheelSector::Private,
+                "profileAnonOnly",
+                "Anon Only",
+                "Tor + Anon Inference",
+                off_gate(!offline && ctx.profile == ShellSecurityProfile::AnonCloud),
+            ),
+            make_wheel_item(
+                WheelSector::Private,
+                "profileAllModes",
+                "All Modes",
+                "Local + private cloud",
+                off_gate(!offline && ctx.profile == ShellSecurityProfile::PrivateCloud),
+            ),
+            make_wheel_item(
+                WheelSector::Private,
+                "scrubClipboard",
+                "Scrub Clipboard",
+                "Strip leaked keys now",
+                def,
+            ),
+        ];
+
+        let mut work_items = vec![make_wheel_item(
+            WheelSector::Work,
+            "workOverview",
+            "All Work",
+            "Browse earning & research apps",
+            vis(ctx.work_visible),
+        )];
+        work_items.extend(work_apps.into_iter().map(|app| {
+            make_wheel_item(
+                WheelSector::Work,
+                format!("workApp:{}", app.slug),
+                app.title,
+                app.detail,
+                WheelItemFlags {
+                    is_active: app.is_pinned,
+                    visible: ctx.work_visible,
+                    ..def
+                },
+            )
+        }));
+
+        let mut regents_items = vec![make_wheel_item(
+            WheelSector::Regents,
+            "regentsHome",
+            "All Apps",
+            "Regents apps & overview",
+            vis(ctx.regents_visible),
+        )];
+        regents_items.extend(regents_apps.into_iter().map(|app| {
+            make_wheel_item(
+                WheelSector::Regents,
+                format!("regentsApp:{}", app.slug),
+                app.title,
+                app.detail,
+                WheelItemFlags {
+                    is_active: app.is_pinned,
+                    visible: ctx.regents_visible,
+                    ..def
+                },
+            )
+        }));
+
+        let cloud_tint = if ctx.apps_paused || ctx.pending_proposals_count > 0 {
+            WheelTint::Amber
+        } else if ctx.connected_apps_count > 0 {
+            WheelTint::Green
+        } else {
+            WheelTint::None
+        };
+        let local_sub = if !ctx.local_visible {
+            "Hidden in Sidebar"
+        } else if ctx.platform == WheelPlatform::MacOs {
+            if ctx.local_ready {
+                "Models ready · files & notebooks"
             } else {
-                match effective {
-                    "privateCloud" => "Private cloud",
-                    "anonCloud" => "Anonymous cloud",
-                    _ => "Local only",
-                }
+                "Models, files & notebooks"
             }
-            .into(),
-            hub_subtitle: if apps_paused {
-                "Apps paused".into()
-            } else if connected_apps_count == 1 {
-                "1 app".into()
-            } else if connected_apps_count > 1 {
-                format!("{connected_apps_count} apps")
-            } else if local_ready {
-                "Local ready".into()
-            } else {
-                "Ready".into()
-            },
+        } else if ctx.local_ready {
+            "Models ready · files & voice"
+        } else {
+            "Models, files & memory"
+        };
+        let cloud_sub = if ctx.apps_paused {
+            "External apps paused".to_owned()
+        } else if ctx.pending_proposals_count > 0 {
+            format!("{} awaiting review", ctx.pending_proposals_count)
+        } else {
+            ctx.balance_summary
+                .as_deref()
+                .filter(|_| cloud_allowed)
+                .unwrap_or("Cloud AI & external apps")
+                .to_owned()
+        };
+        let work_sub = if !ctx.work_visible {
+            "Hidden in Sidebar".to_owned()
+        } else if pinned_work > 0 {
+            format!("{pinned_work} pinned · Work apps")
+        } else if ctx.platform == WheelPlatform::MacOs {
+            "Taskmarket, Yukon, Bio & Pearl".to_owned()
+        } else {
+            "Taskmarket, Yukon & Arkhai".to_owned()
+        };
+        let regents_sub = if !ctx.regents_visible {
+            "Hidden in Sidebar".to_owned()
+        } else if pinned_regents > 0 {
+            format!("{pinned_regents} pinned · Regents apps")
+        } else {
+            "All Apps, Keyfleet, Patchbay & SIWA".to_owned()
+        };
+
+        let sector_states = BTreeMap::from([
+            make_sector_state(
+                WheelSector::Ask,
+                "Quick Bar, Chat & Settings",
+                "quickBar",
+                WheelTint::None,
+                0,
+                false,
+            ),
+            make_sector_state(
+                WheelSector::Local,
+                local_sub,
+                "localModels",
+                if ctx.local_visible && ctx.local_ready {
+                    WheelTint::Green
+                } else {
+                    WheelTint::None
+                },
+                0,
+                !ctx.local_visible,
+            ),
+            make_sector_state(
+                WheelSector::Cloud,
+                cloud_sub,
+                if ctx.cloud_visible {
+                    "cloudProviders"
+                } else {
+                    "connectedApps"
+                },
+                cloud_tint,
+                ctx.pending_proposals_count,
+                !ctx.cloud_visible,
+            ),
+            make_sector_state(
+                WheelSector::Private,
+                if ctx.private_visible {
+                    "Wallet, posture & scrub"
+                } else {
+                    "Posture & clipboard scrub"
+                },
+                if ctx.private_visible {
+                    "privateWallet"
+                } else {
+                    "scrubClipboard"
+                },
+                hub_tint,
+                0,
+                false,
+            ),
+            make_sector_state(
+                WheelSector::Work,
+                work_sub,
+                "workOverview",
+                if ctx.work_visible && pinned_work > 0 {
+                    WheelTint::Accent
+                } else {
+                    WheelTint::None
+                },
+                0,
+                !ctx.work_visible,
+            ),
+            make_sector_state(
+                WheelSector::Regents,
+                regents_sub,
+                "regentsHome",
+                if ctx.regents_visible && pinned_regents > 0 {
+                    WheelTint::Accent
+                } else {
+                    WheelTint::None
+                },
+                0,
+                !ctx.regents_visible,
+            ),
+        ]);
+
+        let sectors = BTreeMap::from([
+            (WheelSector::Ask, ask_items),
+            (WheelSector::Local, local_items),
+            (WheelSector::Cloud, cloud_items),
+            (WheelSector::Private, private_items),
+            (WheelSector::Work, work_items),
+            (WheelSector::Regents, regents_items),
+        ]);
+
+        Self {
+            hub_title,
+            hub_subtitle,
+            hub_tint,
             offline_session_enforced: offline,
+            sector_states,
             sectors,
         }
     }
@@ -1028,14 +1985,91 @@ pub enum WheelHit {
     Ring2(WheelSector, usize),
 }
 
+impl WheelHit {
+    pub const fn active_sector(self) -> Option<WheelSector> {
+        match self {
+            Self::Center => None,
+            Self::Ring1(sector) | Self::Ring2(sector, _) => Some(sector),
+        }
+    }
+
+    pub const fn ring2_slice_index(self) -> Option<usize> {
+        match self {
+            Self::Ring2(_, idx) => Some(idx),
+            _ => None,
+        }
+    }
+}
+
+/// Exact `0.11.5` 2-ring polar geometry (`504px` diameter, `60px` hub, `66..136` Ring 1,
+/// `142..236` Ring 2, `8°` sector hysteresis, and bottom-hemisphere reversed reading order).
 pub struct RadialCommandWheelGeometry;
 
 impl RadialCommandWheelGeometry {
-    pub const PANEL_DIAMETER: f64 = 480.0;
-    pub const HUB_RADIUS: f64 = 54.0;
-    pub const RING1_OUTER_RADIUS: f64 = 128.0;
+    pub const PANEL_DIAMETER: f64 = 504.0;
+    pub const HUB_RADIUS: f64 = 60.0;
+    pub const RING1_INNER_RADIUS: f64 = 66.0;
+    pub const RING1_OUTER_RADIUS: f64 = 136.0;
+    pub const RING2_INNER_RADIUS: f64 = 142.0;
+    pub const RING2_OUTER_RADIUS: f64 = 236.0;
+    pub const RING1_SECTOR_SPAN_DEGREES: f64 = 60.0;
+    pub const RING2_SLICE_STEP_DEGREES: f64 = 34.0;
+    pub const RING2_MAX_SPAN_DEGREES: f64 = 176.0;
+    pub const RING2_HYSTERESIS_DEGREES: f64 = 8.0;
 
-    pub fn hit_test(dx: f64, dy: f64, locked: Option<WheelSector>) -> WheelHit {
+    pub fn ring2_span_degrees(count: usize) -> f64 {
+        let n = count.max(1);
+        if n == 1 {
+            52.0
+        } else {
+            Self::RING2_MAX_SPAN_DEGREES.min((n as f64) * Self::RING2_SLICE_STEP_DEGREES)
+        }
+    }
+
+    pub const fn reverses_reading_order(sector: WheelSector) -> bool {
+        matches!(
+            sector,
+            WheelSector::Private | WheelSector::Work | WheelSector::Regents
+        )
+    }
+
+    pub fn ring2_slice_angles(sector: WheelSector, count: usize) -> Vec<(f64, f64)> {
+        let n = count.max(1);
+        let span = Self::ring2_span_degrees(n);
+        let half = span / 2.0;
+        let step = span / (n as f64);
+        let reverses = Self::reverses_reading_order(sector);
+        (0..n)
+            .map(|idx| {
+                let visual_slot = if reverses { n - 1 - idx } else { idx };
+                let start = sector.center_degrees() - half + (visual_slot as f64) * step;
+                (start, start + step)
+            })
+            .collect()
+    }
+
+    pub fn ring2_slice_index(degrees: f64, sector: WheelSector, count: usize) -> usize {
+        let n = count.max(1);
+        let span = Self::ring2_span_degrees(n);
+        let half = span / 2.0;
+        let clamped =
+            Self::signed_delta(sector.center_degrees(), degrees).clamp(-half, half - 0.0001);
+        let raw = (((clamped + half) / span) * (n as f64))
+            .floor()
+            .clamp(0.0, (n - 1) as f64) as usize;
+        if Self::reverses_reading_order(sector) {
+            n - 1 - raw
+        } else {
+            raw
+        }
+    }
+
+    pub fn hit_test_with_counts(
+        dx: f64,
+        dy: f64,
+        active_sector: Option<WheelSector>,
+        slice_count: impl Fn(WheelSector) -> usize,
+    ) -> WheelHit {
         if !dx.is_finite() || !dy.is_finite() {
             return WheelHit::Center;
         }
@@ -1044,17 +2078,47 @@ impl RadialCommandWheelGeometry {
             return WheelHit::Center;
         }
         let deg = dy.atan2(dx).to_degrees();
-        let sector = Self::sector_for_degrees(deg);
         if dist <= Self::RING1_OUTER_RADIUS {
-            return WheelHit::Ring1(sector);
+            return WheelHit::Ring1(Self::sector_for_degrees(deg));
         }
-        let target = match locked {
-            Some(prev) if Self::signed_delta(prev.center_degrees(), deg).abs() <= 38.0 => prev,
-            _ => sector,
+        let target = match active_sector {
+            Some(prev)
+                if Self::signed_delta(prev.center_degrees(), deg).abs()
+                    <= (Self::ring2_span_degrees(slice_count(prev)) / 2.0
+                        + Self::RING2_HYSTERESIS_DEGREES) =>
+            {
+                prev
+            }
+            _ => Self::sector_for_degrees(deg),
         };
-        let delta = Self::signed_delta(target.center_degrees(), deg).clamp(-30.0, 29.999);
-        let idx = (((delta + 30.0) / 60.0) * 4.0).floor() as usize;
-        WheelHit::Ring2(target, idx.min(3))
+        let idx = Self::ring2_slice_index(deg, target, slice_count(target));
+        WheelHit::Ring2(target, idx)
+    }
+
+    pub fn hit_test(dx: f64, dy: f64, locked: Option<WheelSector>) -> WheelHit {
+        Self::hit_test_with_counts(dx, dy, locked, |_| 5)
+    }
+
+    pub fn polar_point(radius: f64, degrees: f64) -> (f64, f64) {
+        let rad = degrees.to_radians();
+        (radius * rad.cos(), radius * rad.sin())
+    }
+
+    pub fn clamped_panel_origin(
+        cursor: (f64, f64),
+        panel_size: (f64, f64),
+        frame: (f64, f64, f64, f64),
+        margin: f64,
+    ) -> (f64, f64) {
+        let (fx, fy, fw, fh) = frame;
+        let min_x = fx + margin;
+        let max_x = min_x.max(fx + fw - panel_size.0 - margin);
+        let min_y = fy + margin;
+        let max_y = min_y.max(fy + fh - panel_size.1 - margin);
+        (
+            (cursor.0 - panel_size.0 / 2.0).clamp(min_x, max_x),
+            (cursor.1 - panel_size.1 / 2.0).clamp(min_y, max_y),
+        )
     }
 
     pub fn sector_for_degrees(deg: f64) -> WheelSector {
@@ -1074,7 +2138,7 @@ impl RadialCommandWheelGeometry {
         }
     }
 
-    fn norm_deg(deg: f64) -> f64 {
+    pub fn norm_deg(deg: f64) -> f64 {
         let mut v = deg % 360.0;
         if v >= 180.0 {
             v -= 360.0;
@@ -1082,10 +2146,10 @@ impl RadialCommandWheelGeometry {
         if v < -180.0 {
             v += 360.0;
         }
-        v
+        if v == 0.0 { 0.0 } else { v }
     }
 
-    fn signed_delta(from: f64, to: f64) -> f64 {
+    pub fn signed_delta(from: f64, to: f64) -> f64 {
         Self::norm_deg(to - from)
     }
 }
@@ -1412,5 +2476,241 @@ impl PopOutChatState {
             TransientSurfaceKind::PopOutChat,
             Some(self.visibility_generation),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_command_distinguishes_commands_from_destinations() {
+        assert_eq!(CloakDestination::from_wheel_action("quickBar"), None);
+        assert_eq!(CloakDestination::from_wheel_action("quick_bar"), None);
+        assert_eq!(CloakDestination::from_wheel_action("newLocalChat"), None);
+        assert_eq!(CloakDestination::from_wheel_action("new_local_chat"), None);
+        assert_eq!(CloakDestination::from_wheel_action("newCloudChat"), None);
+        assert_eq!(CloakDestination::from_wheel_action("new_cloud_chat"), None);
+
+        assert_eq!(
+            ShellCommand::from_wheel_action("quickBar"),
+            Some(ShellCommand::ToggleQuickBar)
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("newLocalChat"),
+            Some(ShellCommand::NewLocalChat)
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("newCloudChat"),
+            Some(ShellCommand::NewCloudChat)
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("openChat"),
+            Some(ShellCommand::Navigate(CloakDestination::Chat {
+                item_id: None
+            }))
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("settings"),
+            Some(ShellCommand::Navigate(CloakDestination::Settings {
+                sub: SettingsSubRoute::General
+            }))
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("workApp:yukon"),
+            Some(ShellCommand::Navigate(CloakDestination::work(
+                WorkSubRoute::Yukon
+            )))
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("regentsApp:keyfleet"),
+            Some(ShellCommand::Navigate(CloakDestination::regents(
+                RegentsSubRoute::Keyfleet
+            )))
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("pauseApps"),
+            Some(ShellCommand::TogglePauseApps)
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("scrubClipboard"),
+            Some(ShellCommand::ScrubClipboard)
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("localOnly"),
+            Some(ShellCommand::SetSecurityProfile(
+                ShellSecurityProfile::LocalOnly
+            ))
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("anonOnly"),
+            Some(ShellCommand::SetSecurityProfile(
+                ShellSecurityProfile::AnonCloud
+            ))
+        );
+        assert_eq!(
+            ShellCommand::from_wheel_action("allModes"),
+            Some(ShellCommand::SetSecurityProfile(
+                ShellSecurityProfile::PrivateCloud
+            ))
+        );
+        assert_eq!(
+            ShellCommand::parse_cloak_url("cloak://wheel/quickBar").unwrap(),
+            ShellCommand::ToggleQuickBar
+        );
+        assert_eq!(
+            ShellCommand::parse_cloak_url("cloak://wheel").unwrap(),
+            ShellCommand::ToggleCommandWheel
+        );
+    }
+
+    #[test]
+    fn radial_wheel_snapshot_matches_0115_platforms_pins_and_gating() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert("sphere-work".to_owned());
+        let mut pinned = BTreeSet::new();
+        pinned.insert("work.poidh".to_owned());
+        pinned.insert("regents.techtree".to_owned());
+
+        let mac = RadialCommandWheelSnapshot::build(
+            &CommandWheelContext {
+                profile: ShellSecurityProfile::LocalOnly,
+                offline_session_enforced: false,
+                local_ready: true,
+                connected_apps_count: 2,
+                apps_paused: false,
+                pending_proposals_count: 3,
+                platform: WheelPlatform::MacOs,
+                pinned_sphere_apps: pinned.clone(),
+                darkbloom_available: true,
+                ..CommandWheelContext::default()
+            }
+            .with_hidden_spheres(&hidden),
+        );
+        assert_eq!(mac.hub_title, "Local only");
+        assert_eq!(mac.hub_tint, WheelTint::Green);
+        assert_eq!(mac.sectors[&WheelSector::Ask].len(), 5);
+        let cloud_chat = mac.find_item("newCloudChat").unwrap();
+        assert!(!cloud_chat.enabled);
+        assert_eq!(
+            cloud_chat.disabled_reason.as_deref(),
+            Some("Off in Local only")
+        );
+        assert!(mac.find_item("localNotebooks").is_some());
+        assert_eq!(mac.sector_state(WheelSector::Cloud).unwrap().badge_count, 3);
+        let work_items = &mac.sectors[&WheelSector::Work];
+        assert_eq!(work_items[0].id, "workOverview");
+        assert_eq!(work_items[1].id, "workApp:poidh");
+        assert_eq!(work_items[2].id, "workApp:darkbloom");
+        assert!(!work_items[0].enabled);
+        assert_eq!(
+            work_items[0].disabled_reason.as_deref(),
+            Some("Hidden in Sidebar")
+        );
+        assert_eq!(
+            mac.sectors[&WheelSector::Regents][1].id,
+            "regentsApp:techtree"
+        );
+
+        let linux = RadialCommandWheelSnapshot::build(&CommandWheelContext {
+            profile: ShellSecurityProfile::PrivateCloud,
+            offline_session_enforced: true,
+            platform: WheelPlatform::Linux,
+            darkbloom_available: false,
+            ..CommandWheelContext::default()
+        });
+        assert_eq!(linux.hub_title, "Offline");
+        assert_eq!(linux.hub_tint, WheelTint::Amber);
+        assert_eq!(
+            linux.find_item("localVoiceNotes").unwrap().title,
+            "Translate"
+        );
+        assert!(linux.find_item("localSecrets").is_some());
+        assert!(!linux.find_item("profileAnonOnly").unwrap().enabled);
+        assert!(!linux.find_item("profileAllModes").unwrap().enabled);
+        assert!(linux.find_item("workApp:darkbloom").is_none());
+
+        let win = RadialCommandWheelSnapshot::build(&CommandWheelContext {
+            platform: WheelPlatform::Windows,
+            ..CommandWheelContext::default()
+        });
+        assert_eq!(
+            win.find_item("localVoiceNotes").unwrap().title,
+            "Voice & Media"
+        );
+        assert!(win.find_item("localSecrets").is_some());
+
+        for snap in [&mac, &linux, &win] {
+            for items in snap.sectors.values() {
+                for item in items {
+                    assert_eq!(
+                        ShellCommand::from_wheel_action(&item.id),
+                        Some(item.command.clone()),
+                        "wheel item '{}' must parse via ShellCommand::from_wheel_action",
+                        item.id
+                    );
+                }
+            }
+            for meta in snap.sector_states.values() {
+                assert_eq!(
+                    ShellCommand::from_wheel_action(&meta.primary_action_id),
+                    Some(meta.primary_command.clone()),
+                    "primary action '{}' must parse via ShellCommand::from_wheel_action",
+                    meta.primary_action_id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn radial_geometry_matches_0115_radii_hysteresis_and_hemisphere_order() {
+        assert_eq!(RadialCommandWheelGeometry::PANEL_DIAMETER, 504.0);
+        assert_eq!(RadialCommandWheelGeometry::HUB_RADIUS, 60.0);
+        assert_eq!(RadialCommandWheelGeometry::RING1_INNER_RADIUS, 66.0);
+        assert_eq!(RadialCommandWheelGeometry::RING1_OUTER_RADIUS, 136.0);
+        assert_eq!(RadialCommandWheelGeometry::RING2_INNER_RADIUS, 142.0);
+        assert_eq!(RadialCommandWheelGeometry::RING2_OUTER_RADIUS, 236.0);
+        assert_eq!(RadialCommandWheelGeometry::ring2_span_degrees(1), 52.0);
+        assert_eq!(RadialCommandWheelGeometry::ring2_span_degrees(4), 136.0);
+        assert_eq!(RadialCommandWheelGeometry::ring2_span_degrees(5), 170.0);
+        assert_eq!(RadialCommandWheelGeometry::ring2_span_degrees(6), 176.0);
+
+        assert!(!RadialCommandWheelGeometry::reverses_reading_order(
+            WheelSector::Ask
+        ));
+        assert!(RadialCommandWheelGeometry::reverses_reading_order(
+            WheelSector::Private
+        ));
+        assert!(RadialCommandWheelGeometry::reverses_reading_order(
+            WheelSector::Work
+        ));
+        assert!(RadialCommandWheelGeometry::reverses_reading_order(
+            WheelSector::Regents
+        ));
+
+        // Top hemisphere (`Ask`, center -90°): slice 0 is left (-175°), slice 4 is right (-5°).
+        let ask_angles = RadialCommandWheelGeometry::ring2_slice_angles(WheelSector::Ask, 5);
+        assert!(ask_angles[0].0 < ask_angles[4].0);
+        // Bottom hemisphere (`Private`, center +90°): reversed reading order puts slice 0 on right/larger deg.
+        let priv_angles = RadialCommandWheelGeometry::ring2_slice_angles(WheelSector::Private, 5);
+        assert!(priv_angles[0].0 > priv_angles[4].0);
+
+        // 8° hysteresis keeps active sector `Ask` (-90°, half-span 85°, +8° = 93° from -90° -> +3°)
+        let (dx, dy) = RadialCommandWheelGeometry::polar_point(180.0, 2.0);
+        assert_eq!(
+            RadialCommandWheelGeometry::hit_test_with_counts(dx, dy, Some(WheelSector::Ask), |_| 5),
+            WheelHit::Ring2(WheelSector::Ask, 4)
+        );
+        // Beyond 8° hysteresis (+10° is 100° away from -90°): switches to `Cloud` (+30°).
+        let (dx2, dy2) = RadialCommandWheelGeometry::polar_point(180.0, 10.0);
+        assert!(matches!(
+            RadialCommandWheelGeometry::hit_test_with_counts(
+                dx2,
+                dy2,
+                Some(WheelSector::Ask),
+                |_| 5
+            ),
+            WheelHit::Ring2(WheelSector::Cloud, _)
+        ));
     }
 }

@@ -8,13 +8,15 @@ use super::{
     BtnStyle, InputSubmitSpec, enum_seg_btns, group_rows, md_preview_row, row, seg_btns,
     settings_pane, text_note_row, virtual_two_line_row, wide_row,
 };
+use crate::router::from_core_profile;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::trust_bundle::formal_verification_catalog;
 use cloak_platform::chrome::{
-    DoorStatusKind, LocalModelTraySlot, RadialCommandWheelSnapshot, TransientSurfaceKind,
-    TrayPanelInput, TrayPanelModel, TripwireDecision, TripwirePrompt, WheelSector,
+    CommandWheelContext, DoorStatusKind, LocalModelTraySlot, RadialCommandWheelSnapshot,
+    ShellCommand, TransientSurfaceKind, TrayPanelInput, TrayPanelModel, TripwireDecision,
+    TripwirePrompt, WheelPlatform, WheelSector,
 };
 use cloak_platform::linux::{LinuxConfinementAdapter, LinuxKsniTrayModel};
 use cloak_platform::macos::{
@@ -555,6 +557,7 @@ impl WorkspaceWindow {
         let mig_simulated = st.d.migration_report_is_simulated;
         let mig_report = st.d.migration_report.clone();
         let door_port = prefs.door_port;
+        let hidden_spheres = prefs.hidden_spheres.clone();
         let chrome_slots = st.d.chrome_manager.all_slots();
         let tripwire_active = (!sess.locked)
             .then(|| st.d.tripwire_hud.active().cloned())
@@ -562,6 +565,7 @@ impl WorkspaceWindow {
         let tripwire_gen = st.d.tripwire_hud.generation();
         let chrome_notice = st.d.chrome_preview_notice.clone();
 
+        let pending_proposals = self.inbox.read(cx).pending_count();
         let tray_preview = TrayPanelModel::build(TrayPanelInput {
             door_paused: sess.apps_paused,
             door_status: DoorStatusKind::Open,
@@ -571,7 +575,7 @@ impl WorkspaceWindow {
             needs_attention: sess.locked,
             live_grant_count: usize::from(break_mode == BreakUiMode::One),
             offline_session_enforced: sess.offline_session_enforced,
-            pending_proposals: self.inbox.read(cx).pending_count(),
+            pending_proposals,
             local_model: LocalModelTraySlot::Loaded {
                 name: if break_mode == BreakUiMode::WorstCase {
                     "DeepSeek-V4.1-Flash-1214-UD-IQ1_M (64GB+ Workstation Quant)".into()
@@ -581,13 +585,20 @@ impl WorkspaceWindow {
                 detail: "~5.4 GB in memory".into(),
             },
         });
-        let wheel_snapshot = RadialCommandWheelSnapshot::build(
-            profile_wire_str(sess.security_profile),
-            sess.offline_session_enforced,
-            true,
-            if break_mode == BreakUiMode::One { 1 } else { 3 },
-            sess.apps_paused,
-        );
+        let wheel_platform = WheelPlatform::current();
+        let wheel_ctx = CommandWheelContext {
+            profile: from_core_profile(sess.security_profile),
+            offline_session_enforced: sess.offline_session_enforced,
+            local_ready: true,
+            connected_apps_count: if break_mode == BreakUiMode::One { 1 } else { 3 },
+            apps_paused: sess.apps_paused,
+            pending_proposals_count: pending_proposals,
+            platform: wheel_platform,
+            darkbloom_available: wheel_platform == WheelPlatform::MacOs,
+            ..CommandWheelContext::default()
+        }
+        .with_hidden_spheres(&hidden_spheres);
+        let wheel_snapshot = RadialCommandWheelSnapshot::build(&wheel_ctx);
         let ksni_tray = LinuxKsniTrayModel::build(
             &wheel_snapshot.hub_title,
             sess.apps_paused,
@@ -855,10 +866,50 @@ impl WorkspaceWindow {
             v_flex()
                 .p_3()
                 .gap_2()
-                .child(div().text_xs().font_semibold().child(format!(
-                    "6-Sector Apps Radial Command Wheel · Hub: {} ({})",
-                    wheel_snapshot.hub_title, wheel_snapshot.hub_subtitle
-                )))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(div().text_xs().font_semibold().child(format!(
+                            "6-Sector Apps Radial Command Wheel · Hub: {} ({})",
+                            wheel_snapshot.hub_title, wheel_snapshot.hub_subtitle
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(self.action_btn(
+                                    "dev-toggle-command-wheel",
+                                    "Command Wheel",
+                                    BtnStyle::Default,
+                                    false,
+                                    |this, window, cx| {
+                                        let _ = this.dispatch_shell_command(
+                                            ShellCommand::ToggleCommandWheel,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                ))
+                                .child(self.action_btn(
+                                    "dev-toggle-quick-bar",
+                                    "Quick Bar",
+                                    BtnStyle::Ghost,
+                                    false,
+                                    |this, window, cx| {
+                                        let _ = this.dispatch_shell_command(
+                                            ShellCommand::ToggleQuickBar,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )),
+                        ),
+                )
                 .child(h_flex().w_full().gap_2().flex_wrap().children(
                     WheelSector::ALL.into_iter().map(|sector| {
                         let items = wheel_snapshot
@@ -883,7 +934,7 @@ impl WorkspaceWindow {
                                 items.len()
                             )))
                             .children(items.into_iter().map(|it| {
-                                let action_id = it.id.clone();
+                                let cmd = it.command.clone();
                                 self.action_btn(
                                     format!("wheel-preview-{}", it.id),
                                     if it.enabled {
@@ -894,7 +945,8 @@ impl WorkspaceWindow {
                                     BtnStyle::Ghost,
                                     !it.enabled,
                                     move |this, window, cx| {
-                                        let _ = this.dispatch_wheel_action(&action_id, window, cx);
+                                        let _ =
+                                            this.dispatch_shell_command(cmd.clone(), window, cx);
                                     },
                                     cx,
                                 )

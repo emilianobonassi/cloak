@@ -1,16 +1,36 @@
 //! Sphere navigation router, single typed `CloakDestination` dispatch, keyboard shortcuts,
 //! Command Wheel dispatch, tray actions, and single-instance activation signal handling.
 
+pub mod command_wheel;
+pub use command_wheel::{CommandWheelOverlayState, QuickBarOverlayState};
+
 use crate::spheres::settings::ExternalConfirmOrigin;
 use crate::state::{CloakSphere, HostReadOnlyStore, LocalSubTab};
 use crate::workspace::WorkspaceWindow;
+use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{LifecycleEvent, TrayMenuAction, build_redacted_notification};
 use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute,
-    RegentsSubRoute, SettingsSubRoute, WorkSubRoute,
+    RegentsSubRoute, SettingsSubRoute, ShellCommand, ShellSecurityProfile, WorkSubRoute,
 };
 use gpui_kit::*;
 use std::collections::BTreeMap;
+
+pub fn to_core_profile(profile: ShellSecurityProfile) -> SecurityProfile {
+    match profile {
+        ShellSecurityProfile::LocalOnly => SecurityProfile::LocalOnly,
+        ShellSecurityProfile::AnonCloud => SecurityProfile::AnonCloud,
+        ShellSecurityProfile::PrivateCloud => SecurityProfile::PrivateCloud,
+    }
+}
+
+pub fn from_core_profile(profile: SecurityProfile) -> ShellSecurityProfile {
+    match profile {
+        SecurityProfile::LocalOnly => ShellSecurityProfile::LocalOnly,
+        SecurityProfile::AnonCloud => ShellSecurityProfile::AnonCloud,
+        SecurityProfile::PrivateCloud => ShellSecurityProfile::PrivateCloud,
+    }
+}
 
 struct RouterWindowState {
     last_destination: Option<(u64, CloakDestination)>,
@@ -186,14 +206,19 @@ impl WorkspaceWindow {
         true
     }
 
-    /// Dispatches a `cloak://` or `cloak-dev://` deep link via the single typed `CloakDestination`
-    /// contract without echoing secrets or writing host files.
+    /// Dispatches a `cloak://` or `cloak-dev://` deep link via typed `ShellCommand` /
+    /// `CloakDestination` without echoing secrets or writing host files.
     pub fn apply_deep_link(
         &mut self,
         raw_url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Ok(cmd) = ShellCommand::parse_cloak_url(raw_url)
+            && !matches!(cmd, ShellCommand::Navigate(_))
+        {
+            return self.dispatch_shell_command(cmd, window, cx);
+        }
         let dest = match CloakDestination::parse_cloak_url(raw_url) {
             Ok(d) => d,
             Err(err) => {
@@ -378,26 +403,93 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Dispatches a 6-sector Radial Command Wheel action via typed `CloakDestination` or control hook.
+    /// Dispatches any typed [`ShellCommand`] from the Radial Command Wheel, Quick Bar, shortcuts,
+    /// Settings Developer preview, or deep links cleanly without conflating commands and routes.
+    pub fn dispatch_shell_command(
+        &mut self,
+        cmd: ShellCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
+            ShellCommand::Navigate(dest) => {
+                self.dismiss_command_wheel(window, cx);
+                self.dismiss_quick_bar(window, cx);
+                self.navigate_destination(dest, window, cx)
+            }
+            ShellCommand::ToggleCommandWheel => {
+                self.toggle_command_wheel(window, cx);
+                true
+            }
+            ShellCommand::ToggleQuickBar => {
+                self.toggle_quick_bar(window, cx);
+                true
+            }
+            ShellCommand::NewLocalChat => self.exec_new_local_chat(window, cx),
+            ShellCommand::NewCloudChat => self.exec_new_cloud_chat(window, cx),
+            ShellCommand::SetSecurityProfile(profile) => {
+                self.dismiss_command_wheel(window, cx);
+                let offline = self
+                    .service
+                    .snapshot()
+                    .map(|s| s.offline_session_enforced)
+                    .unwrap_or_else(|_| self.session.read(cx).offline_session_enforced);
+                if offline && profile != ShellSecurityProfile::LocalOnly {
+                    self.record_shell_hud_notice(
+                        "cloak.profile.offline_blocked",
+                        "privacy",
+                        "Offline Session active",
+                        "Offline Session is active — disable Offline Session in Settings -> General before enabling cloud profiles.",
+                        cx,
+                    );
+                    return false;
+                }
+                let core_profile = to_core_profile(profile);
+                let _ = self
+                    .service
+                    .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(core_profile));
+                self.close_review(window, cx);
+                self.on_settings_hard_lock(cx);
+                self.refresh_all_stores(cx);
+                self.refresh_host_readonly_store(cx);
+                self.clamp_overlays_for_posture(cx);
+                cx.notify();
+                true
+            }
+            ShellCommand::TogglePauseApps => {
+                self.dismiss_command_wheel(window, cx);
+                self.execute_tray_action(TrayMenuAction::TogglePause, window, cx);
+                true
+            }
+            ShellCommand::ScrubClipboard => self.exec_scrub_clipboard(window, cx),
+            ShellCommand::LockNow => {
+                self.close_shell_overlays_for_lock(window, cx);
+                self.execute_tray_action(TrayMenuAction::LockNow, window, cx);
+                true
+            }
+            ShellCommand::CheckUpdates => {
+                self.dismiss_command_wheel(window, cx);
+                self.execute_tray_action(TrayMenuAction::CheckUpdates, window, cx);
+                true
+            }
+            ShellCommand::Quit => {
+                self.close_shell_overlays_for_lock(window, cx);
+                self.execute_tray_action(TrayMenuAction::Quit, window, cx);
+                true
+            }
+        }
+    }
+
+    /// Dispatches a 6-sector Radial Command Wheel action ID via typed [`ShellCommand`].
     pub fn dispatch_wheel_action(
         &mut self,
         action_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match action_id.trim().to_ascii_lowercase().as_str() {
-            "private_lock_now" => {
-                self.execute_tray_action(TrayMenuAction::LockNow, window, cx);
-                true
-            }
-            "togglepauseapps" | "toggle_pause_apps" => {
-                self.execute_tray_action(TrayMenuAction::TogglePause, window, cx);
-                true
-            }
-            _ => match CloakDestination::from_wheel_action(action_id) {
-                Some(dest) => self.navigate_destination(dest, window, cx),
-                None => false,
-            },
+        match ShellCommand::from_wheel_action(action_id) {
+            Some(cmd) => self.dispatch_shell_command(cmd, window, cx),
+            None => false,
         }
     }
 
@@ -434,6 +526,7 @@ impl WorkspaceWindow {
                 let _ = self
                     .service
                     .handle_lifecycle_event(LifecycleEvent::SessionLock);
+                self.close_shell_overlays_for_lock(window, cx);
                 self.close_review(window, cx);
                 self.on_settings_hard_lock(cx);
                 self.refresh_all_stores(cx);
@@ -468,6 +561,7 @@ impl WorkspaceWindow {
                 let _ = self
                     .service
                     .handle_lifecycle_event(LifecycleEvent::WindowClosed);
+                self.close_shell_overlays_for_lock(window, cx);
                 self.close_review(window, cx);
                 self.on_settings_hard_lock(cx);
                 self.refresh_all_stores(cx);
@@ -478,13 +572,16 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    /// Global Cloak sphere shortcuts (`⌘⌥1`..`⌘⌥7` / `Ctrl+Alt+1`..`7`, `⌘,` / `Ctrl+,`).
+    /// Global Cloak shortcuts (Command Wheel / Quick Bar / sphere `⌘⌥1`..`⌘⌥7` / `⌘,`).
     pub(crate) fn try_handle_sphere_shortcut(
         &mut self,
         ev: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.handle_shell_shortcut(&ev.keystroke, window, cx) {
+            return true;
+        }
         let mods = ev.keystroke.modifiers;
         let primary = mods.platform || mods.control;
         if primary && mods.alt && !mods.shift {
