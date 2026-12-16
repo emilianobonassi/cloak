@@ -738,13 +738,13 @@ fn unavailable_host_footer_note(host_os: &str, apple_silicon_host: bool) -> &'st
         "Use a signed Cloak app bundle with Apple Silicon Virtualization helpers to run isolated \
          checks. Reading, diff review, applying changes, and undo stay fully available."
     } else if host_os.eq_ignore_ascii_case("linux") {
-        "Linux runs isolated checks via KVM (/dev/kvm) and a pinned Firecracker VM with network \
-         off (no host shell fallback). Reading, diff review, applying changes, and undo stay \
-         fully available."
+        "Linux (x86_64/aarch64) runs isolated checks via KVM (/dev/kvm) and a pinned Firecracker \
+         VM with network off (no host shell fallback). Reading, diff review, applying changes, \
+         and undo stay fully available."
     } else if host_os.eq_ignore_ascii_case("windows") {
-        "Windows runs isolated checks via Hyper-V HCS (computecore.dll) and AF_HYPERV using a \
-         verified helper with network off (no host shell fallback; WSL2 untouched). Reading, diff \
-         review, applying changes, and undo stay fully available."
+        "Windows (x64) runs isolated checks via Hyper-V HCS (computecore.dll) and AF_HYPERV using \
+         a verified helper with network off (no host shell fallback; WSL2 untouched). Reading, \
+         diff review, applying changes, and undo stay fully available."
     } else if host_os.eq_ignore_ascii_case("macos") {
         "On macOS, isolated Linux checks require Apple Silicon (arm64) Virtualization support. \
          Reading, diff review, applying changes, and undo stay fully available."

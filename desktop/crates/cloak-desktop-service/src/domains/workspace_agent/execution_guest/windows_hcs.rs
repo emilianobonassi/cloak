@@ -3,6 +3,9 @@
 //! Security & lifecycle invariants:
 //! - Launches only a verified `cloak-check-host.exe` (or `cloak-hcs-exec.exe`) helper matching
 //!   the exact 4-byte big-endian length-prefixed JSON stdio relay contract used on macOS.
+//!   Args: `<kernel> initrd --hcs-config <hcs-config.json>`, with `TEMP`/`TMP` pointed at the
+//!   isolated owner-only staging dir. Because `vmcompute` runs as `SYSTEM`, the helper generates
+//!   `vm_id` and grants `HcsGrantVmAccess` (plus `SYSTEM` RX if copying boot files) before boot.
 //! - Uses Hyper-V Host Compute Service (`computecore.dll`) and `AF_HYPERV` directly; never runs
 //!   `cmd.exe`, `powershell.exe`, or a host shell, and never modifies or relies on WSL2.
 //! - Supplies a structurally networkless HCS v2 (`SchemaVersion 2.1`) ComputeSystem JSON document
@@ -99,7 +102,6 @@ mod imp {
     use cloak_core::sidecar_integrity::locate_installed_sidecar;
     use cloak_core::storage;
     use std::ffi::CStr;
-    use std::io::Write;
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::ptr;
@@ -113,10 +115,12 @@ mod imp {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::build_hcs_exec_compute_system_json;
-    use crate::domains::workspace_agent::execution_guest::manifest::verify_helper_binary_strict;
+    use crate::domains::workspace_agent::execution_guest::manifest::{
+        resolve_non_symlink_path, verify_helper_binary_strict,
+    };
     use crate::domains::workspace_agent::execution_guest::{
         CheckReceipt, GuestJob, PreparedGuestImage, ProbePrereqKind, ResolvedHostLauncher,
-        exchange_child_stdio,
+        exchange_child_stdio, write_staged_owner_only,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -148,7 +152,7 @@ mod imp {
             &[],
             false,
         )
-        .filter(|p| storage::reject_symlink_path(p).is_ok())
+        .and_then(|p| resolve_non_symlink_path(&p).ok())
     }
 
     struct HandleGuard(HANDLE);
@@ -174,25 +178,23 @@ mod imp {
         unsafe {
             GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
         }
-        if needed == 0 {
+        if (needed as usize) < size_of::<TOKEN_USER>() {
             return None;
         }
-        let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+        let cap = needed;
+        let mut buf = vec![0usize; (cap as usize).div_ceil(size_of::<usize>())];
         let got = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
+            GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), cap, &mut needed)
         };
-        if got == 0 {
+        if got == 0 || (needed as usize) < size_of::<TOKEN_USER>() {
             return None;
         }
         let sid: PSID = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        if sid.is_null() {
+            return None;
+        }
         let mut text = ptr::null_mut();
-        if unsafe { ConvertSidToStringSidA(sid, &mut text) } == 0 {
+        if unsafe { ConvertSidToStringSidA(sid, &mut text) } == 0 || text.is_null() {
             return None;
         }
         let out = unsafe { CStr::from_ptr(text.cast()) }
@@ -257,13 +259,7 @@ mod imp {
             sid.as_deref(),
         ))
         .map_err(|e| format!("Could not serialize HCS compute system config: {e}"))?;
-        let mut cfg_file = storage::create_new_owner_only_file(&cfg_path)
-            .map_err(|e| format!("Could not create HCS config file: {e}"))?;
-        cfg_file
-            .write_all(&cfg_bytes)
-            .and_then(|()| cfg_file.sync_all())
-            .map_err(|e| format!("Could not write HCS config file: {e}"))?;
-        drop(cfg_file);
+        write_staged_owner_only(&cfg_path, &cfg_bytes, "HCS config file")?;
 
         let mut command = Command::new(helper);
         command
@@ -281,6 +277,9 @@ mod imp {
                 command.env(key, val);
             }
         }
+        command
+            .env("TEMP", run_dir.path())
+            .env("TMP", run_dir.path());
         let mut child = command
             .spawn()
             .map_err(|e| format!("Could not start Windows Hyper-V check host: {e}"))?;

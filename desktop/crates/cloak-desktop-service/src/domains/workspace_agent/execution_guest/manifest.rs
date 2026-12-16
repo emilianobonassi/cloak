@@ -81,10 +81,43 @@ pub fn is_valid_sha256_hex(raw: &str) -> bool {
 pub fn is_safe_rel_path(rel: &str) -> bool {
     let path = Path::new(rel);
     !rel.trim().is_empty()
+        && !rel.contains('\0')
         && !path.is_absolute()
         && path
             .components()
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// Lexically resolves `.` and `..` segments in exe-relative bundle paths (such as
+/// `/usr/bin/../lib/regents-cloak/manifest.json` or `.../MacOS/../Resources/manifest.json`)
+/// while verifying via `storage::reject_symlink_path` and `symlink_metadata` before each `..`
+/// pop (and on the final path) that no traversed component is a symlink.
+pub fn resolve_non_symlink_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                clean.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                storage::reject_symlink_path(&clean).map_err(|e| e.to_string())?;
+                let is_real_dir = std::fs::symlink_metadata(&clean)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir());
+                if !is_real_dir || !clean.pop() {
+                    return Err(format!(
+                        "refusing parent traversal across non-directory or symlink: {}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+    storage::reject_symlink_path(&clean).map_err(|e| e.to_string())?;
+    Ok(clean)
 }
 
 pub fn normalize_arch(raw: &str) -> &'static str {
@@ -118,13 +151,30 @@ fn is_valid_https_url(raw: &str) -> bool {
         && !trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F)
 }
 
-fn is_macos_arm64_pin(sha_lower: &str) -> bool {
+pub fn is_macos_arm64_pin(sha_lower: &str) -> bool {
     sha_lower == PINNED_KERNEL_SHA256
         || sha_lower == PINNED_BASE_INITRD_SHA256
         || sha_lower == PINNED_SERVICE_SHA256
 }
 
-fn target_matches(
+fn service_path_matches_arch(rel: &str, norm_arch: &str) -> bool {
+    let base = rel
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(rel)
+        .to_ascii_lowercase();
+    if base.contains("arm64") || base.contains("aarch64") {
+        norm_arch == "aarch64"
+    } else if base.contains("amd64") || base.contains("x86_64") || base.contains("x64") {
+        norm_arch == "x86_64"
+    } else {
+        true
+    }
+}
+
+/// Checks whether optional manifest `(declared_os, declared_arch)` values are compatible with
+/// `(target_os, target_arch)`, returning `(compatible, explicit_both_matched)`.
+pub fn target_matches(
     declared_os: Option<&str>,
     declared_arch: Option<&str>,
     target_os: &str,
@@ -165,6 +215,7 @@ pub fn parse_manifest_guest_pins(
         return None;
     }
 
+    let is_macos_arm64 = target_os.eq_ignore_ascii_case("macos") && norm_arch == "aarch64";
     let vm_pack = doc.runtime_packs.iter().find(|p| p.id == "linux_vm");
     let mut pack_explicit = false;
     let mut has_published_pack_archive = false;
@@ -181,7 +232,7 @@ pub fn parse_manifest_guest_pins(
         pack_explicit = explicit;
         let has_core_parts =
             pack.parts.iter().any(|p| p == "kernel") && pack.parts.iter().any(|p| p == "initrd");
-        let target_authorized = explicit || target_os.eq_ignore_ascii_case("macos");
+        let target_authorized = explicit || is_macos_arm64;
         has_published_pack_archive = target_authorized
             && has_core_parts
             && is_valid_https_url(&pack.archive_url)
@@ -196,32 +247,31 @@ pub fn parse_manifest_guest_pins(
     };
     let (kernel_rel, kernel_sha) = find_pin("kernel")?;
     let (initrd_rel, initrd_sha) = find_pin("initrd")?;
-    let (service_rel, service_sha) = find_pin("check_service").or_else(|| {
-        doc.pins
-            .iter()
-            .find(|p| {
-                is_safe_rel_path(&p.path)
-                    && is_valid_sha256_hex(&p.sha256)
-                    && p.path
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .is_some_and(|base| base.eq_ignore_ascii_case(service_name))
-            })
-            .map(|p| (p.path.as_str(), p.sha256.trim().to_ascii_lowercase()))
-    })?;
+    let (service_rel, service_sha) = find_pin("check_service")
+        .filter(|(rel, _)| service_path_matches_arch(rel, norm_arch))
+        .or_else(|| {
+            doc.pins
+                .iter()
+                .find(|p| {
+                    is_safe_rel_path(&p.path)
+                        && is_valid_sha256_hex(&p.sha256)
+                        && p.path
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .is_some_and(|base| base.eq_ignore_ascii_case(service_name))
+                })
+                .map(|p| (p.path.as_str(), p.sha256.trim().to_ascii_lowercase()))
+        })?;
     let notebook_sha = find_pin("notebook").map(|(_, sha)| sha).unwrap_or_default();
 
     let explicit_target = root_explicit || pack_explicit;
+    if !is_macos_arm64 && !explicit_target {
+        return None;
+    }
     if norm_arch == "x86_64"
         && (is_macos_arm64_pin(&kernel_sha)
             || is_macos_arm64_pin(&initrd_sha)
             || is_macos_arm64_pin(&service_sha))
-    {
-        return None;
-    }
-    if !target_os.eq_ignore_ascii_case("macos")
-        && !explicit_target
-        && is_macos_arm64_pin(&kernel_sha)
     {
         return None;
     }
@@ -248,8 +298,27 @@ fn read_manifest_if_safe(path: &Path) -> Option<ExecutionManifestDoc> {
         .flatten()
 }
 
+enum BundledManifest {
+    Absent,
+    Invalid,
+    Loaded(PathBuf, ExecutionManifestDoc),
+}
+
+fn load_bundled_manifest_doc() -> BundledManifest {
+    let Some(raw) = locate_bundled_manifest(std::env::current_exe().ok().as_deref()) else {
+        return BundledManifest::Absent;
+    };
+    let Ok(clean) = resolve_non_symlink_path(&raw) else {
+        return BundledManifest::Invalid;
+    };
+    match read_manifest_if_safe(&clean) {
+        Some(doc) => BundledManifest::Loaded(clean, doc),
+        None => BundledManifest::Invalid,
+    }
+}
+
 /// Locates and loads `linux_vm` guest pins from the bundled `manifest.json` (and in debug builds,
-/// `<data_dir>/manifest.json` if no bundled manifest exists).
+/// `<data_dir>/manifest.json` only when no bundled manifest file exists at all).
 #[cfg(any(
     all(
         target_os = "linux",
@@ -262,19 +331,24 @@ pub(super) fn load_manifest_guest_pins(
     target_os: &str,
     target_arch: &str,
 ) -> Option<ResolvedManifestGuestPins> {
-    #[cfg(not(debug_assertions))]
-    let _ = data_dir;
-    let candidates = [
-        locate_bundled_manifest(std::env::current_exe().ok().as_deref()),
-        #[cfg(debug_assertions)]
-        Some(data_dir.join("manifest.json")),
-    ];
-    for path in candidates.into_iter().flatten() {
-        if let Some(doc) = read_manifest_if_safe(&path) {
+    match load_bundled_manifest_doc() {
+        BundledManifest::Loaded(path, doc) => {
             return parse_manifest_guest_pins(&doc, path, target_os, target_arch);
         }
+        BundledManifest::Invalid => return None,
+        BundledManifest::Absent => {}
     }
-    None
+    #[cfg(debug_assertions)]
+    {
+        let dev_path = data_dir.join("manifest.json");
+        let doc = read_manifest_if_safe(&dev_path)?;
+        parse_manifest_guest_pins(&doc, dev_path, target_os, target_arch)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = data_dir;
+        None
+    }
 }
 
 /// Returns `true` when the read-only bundled `manifest.json` adjacent to `current_exe()` publishes
@@ -283,10 +357,7 @@ pub(super) fn load_manifest_guest_pins(
 pub fn bundled_manifest_has_matching_linux_vm_pack() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        let Some(path) = locate_bundled_manifest(std::env::current_exe().ok().as_deref()) else {
-            return false;
-        };
-        let Some(doc) = read_manifest_if_safe(&path) else {
+        let BundledManifest::Loaded(path, doc) = load_bundled_manifest_doc() else {
             return false;
         };
         parse_manifest_guest_pins(&doc, path, std::env::consts::OS, std::env::consts::ARCH)

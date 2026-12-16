@@ -1122,6 +1122,20 @@ const MAX_INITRD_ENTRIES: usize = 65_536;
 const MAX_INITRD_SINGLE_ENTRY_BYTES: u64 = 160 << 20;
 const MAX_INITRD_TOTAL_BYTES: usize = 256 << 20;
 
+pub(super) fn write_staged_owner_only(
+    path: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = storage::create_new_owner_only_file(path)
+        .map_err(|e| format!("Could not create {label}: {e}"))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("Could not write {label}: {e}"))?;
+    Ok(())
+}
+
 /// Verified minimal kernel + assembled newc cpio initrd staged in a private `TempDir`.
 pub struct PreparedGuestImage {
     folder: tempfile::TempDir,
@@ -1298,8 +1312,10 @@ impl PreparedGuestImage {
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
         if spec.kernel_file_name.is_empty()
+            || matches!(spec.kernel_file_name, "." | "..")
             || spec.kernel_file_name.contains(['/', '\\', '\0'])
             || spec.initrd_file_name.is_empty()
+            || matches!(spec.initrd_file_name, "." | "..")
             || spec.initrd_file_name.contains(['/', '\\', '\0'])
         {
             return Err("Refused unsafe guest artifact filename. No command ran.".into());
@@ -1328,9 +1344,7 @@ impl PreparedGuestImage {
         }
         let kernel_sha = sha256_hex(&kernel);
         let staged_kernel = folder.path().join(spec.kernel_file_name);
-        std::fs::write(&staged_kernel, &kernel)
-            .map_err(|e| format!("Could not stage kernel image: {e}"))?;
-        let _ = storage::set_owner_only_file_permissions(&staged_kernel);
+        write_staged_owner_only(&staged_kernel, &kernel, "staged kernel image")?;
         drop(kernel);
         if cancel.load(Ordering::Relaxed) {
             return Err("Check stopped".into());
@@ -1508,9 +1522,7 @@ impl PreparedGuestImage {
         }
         let digest = sha256_hex(&bytes);
         let staged_initrd = folder.path().join("initrd");
-        std::fs::write(&staged_initrd, bytes)
-            .map_err(|e| format!("Could not stage guest initrd: {e}"))?;
-        let _ = storage::set_owner_only_file_permissions(&staged_initrd);
+        write_staged_owner_only(&staged_initrd, &bytes, "staged guest initrd")?;
         Ok(Self {
             folder,
             kernel_file_name: spec.kernel_file_name.to_owned(),
@@ -1747,6 +1759,7 @@ fn locate_guest_pack_dir_for(
     let app_data = platform_app_data_dir()?;
     for subdir in [
         "Regents Cloak/runtimes/guest",
+        "Regents/Cloak/runtimes/guest",
         "regents-cloak/runtimes/guest",
     ] {
         let shared = app_data.join(subdir);
@@ -1789,12 +1802,12 @@ fn locate_service_binary(manifest_leaf: &str, default_name: &str) -> Option<Path
     cloak_core::sidecar_integrity::locate_installed_sidecar(
         "CLOAK_CHECK_SERVICE_BIN",
         &names,
-        &["", "binaries", "../Resources", "../Helpers"],
+        &["", "binaries", "guest", "../Resources", "../Helpers"],
         &["", "binaries", "guest"],
         &[],
         false,
     )
-    .filter(|p| storage::reject_symlink_path(p).is_ok())
+    .and_then(|p| manifest::resolve_non_symlink_path(&p).ok())
 }
 
 /// Locates a bundled helper (`cloak-check-host`, `cloak-check-linux-arm64`, etc.).
@@ -2185,18 +2198,18 @@ pub fn classify_availability(
                 ))
             }
             ProbePrereqKind::HostHelperMissing => {
-                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(
-                    "firecracker binary not staged in this build.".into(),
-                )
+                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                    "firecracker binary not staged in this build.{pack_note}"
+                ))
             }
             ProbePrereqKind::HostHelperUnverified => {
-                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(
-                    "firecracker binary failed manifest SHA-256 verification.".into(),
-                )
+                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                    "firecracker binary failed manifest SHA-256 verification.{pack_note}"
+                ))
             }
             ProbePrereqKind::ServiceMissing => {
                 HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
-                    "Linux guest check service ({svc}) not staged in this build."
+                    "Linux guest check service ({svc}) not staged in this build.{pack_note}"
                 ))
             }
             ProbePrereqKind::PackNotPublished => {
@@ -2207,9 +2220,13 @@ pub fn classify_availability(
             _ if has_pack && has_host && has_service => {
                 HostIsolatedCheckAvailability::SupportedReady
             }
-            _ if has_published_pack && has_host && has_service => {
-                HostIsolatedCheckAvailability::SupportedNeedsPack
-            }
+            _ if !has_host => HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                "firecracker binary not staged in this build.{pack_note}"
+            )),
+            _ if !has_service => HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                "Linux guest check service ({svc}) not staged in this build.{pack_note}"
+            )),
+            _ if has_published_pack => HostIsolatedCheckAvailability::SupportedNeedsPack,
             _ => HostIsolatedCheckAvailability::PackNotPublishedYet(format!(
                 "Linux guest pack not yet published for {arch}."
             )),
@@ -2248,21 +2265,19 @@ pub fn classify_availability(
                 ))
             }
             ProbePrereqKind::HostHelperMissing => {
-                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(
-                    "cloak-check-host.exe Hyper-V HCS helper not staged in this build.".into(),
-                )
+                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                    "cloak-check-host.exe Hyper-V HCS helper not staged in this build.{pack_note}"
+                ))
             }
             ProbePrereqKind::HostHelperUnverified => {
-                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(
-                    "cloak-check-host.exe failed manifest SHA-256 or Authenticode verification."
-                        .into(),
-                )
+                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                    "cloak-check-host.exe failed manifest SHA-256 or Authenticode verification.{pack_note}"
+                ))
             }
             ProbePrereqKind::ServiceMissing => {
-                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(
-                    "Linux guest check service (cloak-check-linux-amd64) not staged in this build."
-                        .into(),
-                )
+                HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                    "Linux guest check service (cloak-check-linux-amd64) not staged in this build.{pack_note}"
+                ))
             }
             ProbePrereqKind::PackNotPublished => {
                 HostIsolatedCheckAvailability::PackNotPublishedYet(
@@ -2272,9 +2287,13 @@ pub fn classify_availability(
             _ if has_pack && has_host && has_service => {
                 HostIsolatedCheckAvailability::SupportedReady
             }
-            _ if has_published_pack && has_host && has_service => {
-                HostIsolatedCheckAvailability::SupportedNeedsPack
-            }
+            _ if !has_host => HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                "cloak-check-host.exe Hyper-V HCS helper not staged in this build.{pack_note}"
+            )),
+            _ if !has_service => HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(format!(
+                "Linux guest check service (cloak-check-linux-amd64) not staged in this build.{pack_note}"
+            )),
+            _ if has_published_pack => HostIsolatedCheckAvailability::SupportedNeedsPack,
             _ => HostIsolatedCheckAvailability::PackNotPublishedYet(
                 "Windows x64 guest pack not yet published.".into(),
             ),
@@ -2334,7 +2353,7 @@ impl ExecutionGuestController {
         Ok(())
     }
 
-    /// Probes whether the Apple Silicon macOS Virtualization helper + pinned guest pack exist.
+    /// Probes whether the current host's isolated Linux guest backend and pinned pack are ready.
     pub(crate) fn refresh_runtime_availability(&mut self, data_dir: &Path) -> Result<(), String> {
         self.apply_probe(GuestRuntimeProbe::probe(data_dir))
     }
