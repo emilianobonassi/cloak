@@ -1,12 +1,16 @@
 //! Local Models 4-category catalog (`cloak-core`), hardware-matched recommendations,
 //! categorized Offline Packs, loopback server probing, and offline-first Local PQC Audit.
 
+use crate::runtime_packs::{
+    RELEASES_FALLBACK_URL, RuntimePackGroup, RuntimePackStatus, catalog as runtime_pack_catalog,
+    pack_cards_meta_readonly,
+};
 use cloak_core::models::{
     DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, OFFLINE_DATASETS_JSON,
     TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
 };
 use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry, OfflinePackStatus};
-use cloak_ui_kit::human_plural;
+use cloak_ui_kit::{format_bytes, human_plural};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -220,33 +224,25 @@ pub(crate) fn build_local_model_catalog(
 
     if let Ok(raw_list) = serde_json::from_str::<Vec<RawTestedModel>>(TESTED_LOCAL_MODELS_JSON) {
         for raw in raw_list {
-            let curated_match = curated_by_manifest.get(&raw.id).copied().or_else(|| {
-                raw.built_in_model_name
-                    .as_deref()
-                    .and_then(|bn| curated_by_manifest.get(bn).copied())
-            });
+            let bn = raw.built_in_model_name.as_deref();
+            let curated_match = curated_by_manifest
+                .get(&raw.id)
+                .copied()
+                .or_else(|| bn.and_then(|b| curated_by_manifest.get(b).copied()));
+            let cid = curated_match.map(|c| c.id.as_str());
             let match_inv = host_installed.iter().find(|m| {
-                m.id == raw.id
-                    || raw.built_in_model_name.as_deref() == Some(m.id.as_str())
-                    || curated_match.is_some_and(|c| c.id == m.id)
+                m.id == raw.id || bn == Some(m.id.as_str()) || cid == Some(m.id.as_str())
             });
-            let observed = find_observed(
-                &raw.id,
-                raw.built_in_model_name.as_deref(),
-                curated_match.map(|c| c.id.as_str()),
-            );
-            let (installed, has_partials, partial_bytes) = resolve_disk_flags(match_inv, observed);
-            let url = curated_match
+            let (installed, has_partials, partial_bytes) =
+                resolve_disk_flags(match_inv, find_observed(&raw.id, bn, cid));
+            let download_url = curated_match
                 .and_then(|spec| spec.files.first())
                 .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
                 .unwrap_or_else(|| hf_tree_url(&raw.repo, &raw.revision));
             seen_keys.insert(raw.id.clone());
-            if let Some(bn) = &raw.built_in_model_name {
-                seen_keys.insert(bn.clone());
-            }
+            seen_keys.extend(raw.built_in_model_name);
             if let Some(c) = curated_match {
-                seen_keys.insert(c.id.clone());
-                seen_keys.insert(c.manifest_name.clone());
+                seen_keys.extend([c.id.clone(), c.manifest_name.clone()]);
             }
             entries.push(LocalModelEntry {
                 category: map_tested_role(&raw.id, &raw.role, raw.min_ram_gib),
@@ -256,7 +252,7 @@ pub(crate) fn build_local_model_catalog(
                 engine: raw.engine,
                 repo: raw.repo,
                 revision: raw.revision,
-                download_url: url,
+                download_url,
                 license: raw.license,
                 summary: raw.used_for,
                 download_gb: raw.download_gb,
@@ -279,13 +275,14 @@ pub(crate) fn build_local_model_catalog(
         if seen_keys.contains(&spec.id) || seen_keys.contains(&spec.manifest_name) {
             continue;
         }
-        seen_keys.insert(spec.id.clone());
-        seen_keys.insert(spec.manifest_name.clone());
+        seen_keys.extend([spec.id.clone(), spec.manifest_name.clone()]);
         let match_inv = host_installed
             .iter()
             .find(|m| m.id == spec.id || m.id == spec.manifest_name);
-        let observed = find_observed(&spec.id, Some(&spec.manifest_name), Some(&spec.id));
-        let (installed, has_partials, partial_bytes) = resolve_disk_flags(match_inv, observed);
+        let (installed, has_partials, partial_bytes) = resolve_disk_flags(
+            match_inv,
+            find_observed(&spec.id, Some(&spec.manifest_name), Some(&spec.id)),
+        );
         let download_url = spec
             .files
             .first()
@@ -501,115 +498,79 @@ struct RawOfflineDataset {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawOfflineFile {
+    #[serde(default)]
+    installed_name: String,
     bytes: u64,
+}
+
+fn map_runtime_pack_group(group: RuntimePackGroup) -> OfflinePackGroup {
+    match group {
+        RuntimePackGroup::LocalAi => OfflinePackGroup::LocalAi,
+        RuntimePackGroup::PrivateCloudSandbox => OfflinePackGroup::PrivateCloudSandbox,
+        RuntimePackGroup::PrivateMoney => OfflinePackGroup::PrivateMoneyTor,
+    }
 }
 
 pub(crate) fn build_categorized_offline_packs(
     host_packs: &[OfflinePackStatus],
+    data_dir: &Path,
+    runtime_statuses: &BTreeMap<&'static str, RuntimePackStatus>,
 ) -> Vec<CategorizedOfflinePack> {
-    const RELEASES_URL: &str = "https://github.com/regents-ai/cloak/releases";
     let mut out = Vec::new();
-    let vmlx_live = host_packs.iter().find(|p| p.id == "runtime-vmlx");
-    out.push(CategorizedOfflinePack {
-        id: "runtime-vmlx".into(),
-        group: OfflinePackGroup::LocalAi,
-        name: "Local AI Engine Pack (llama.cpp / MLX)".into(),
-        summary: "Verified sandboxed local inference runtime binaries pinned by SHA-256.".into(),
-        source_url: RELEASES_URL.into(),
-        installed_files: vmlx_live.map_or(0, |p| p.installed_files),
-        total_files: vmlx_live.map_or(1, |p| p.total_files.max(1)),
-        size_label: "142 MB".into(),
-        requires_tor: false,
-        searchable: false,
-    });
+    let card_meta = pack_cards_meta_readonly(data_dir);
+    for &spec in runtime_pack_catalog() {
+        let meta = card_meta.get(spec.id);
+        let size_bytes = runtime_statuses
+            .get(spec.id)
+            .and_then(RuntimePackStatus::bytes_on_disk)
+            .unwrap_or(spec.size_bytes);
+        out.push(CategorizedOfflinePack {
+            id: spec.id.to_owned(),
+            group: map_runtime_pack_group(spec.group),
+            name: spec.title.to_owned(),
+            summary: spec.note.to_owned(),
+            source_url: meta.map_or_else(
+                || RELEASES_FALLBACK_URL.to_owned(),
+                |m| m.source_url.clone(),
+            ),
+            installed_files: meta.map_or(0, |m| m.installed_files),
+            total_files: meta.map_or(0, |m| m.total_files),
+            size_label: format_bytes(size_bytes),
+            requires_tor: spec.requires_tor,
+            searchable: false,
+        });
+    }
+    let offline_root = data_dir.join("offline-data");
     if let Ok(datasets) = serde_json::from_str::<Vec<RawOfflineDataset>>(OFFLINE_DATASETS_JSON) {
         for ds in datasets {
             let live = host_packs.iter().find(|p| p.id == ds.id);
             let total_bytes: u64 = ds.files.iter().map(|f| f.bytes).sum();
+            let local_installed = ds
+                .files
+                .iter()
+                .filter(|f| {
+                    !f.installed_name.is_empty()
+                        && !f.installed_name.contains("..")
+                        && fs::symlink_metadata(offline_root.join(&ds.id).join(&f.installed_name))
+                            .is_ok_and(|m| !m.file_type().is_symlink())
+                })
+                .count();
             out.push(CategorizedOfflinePack {
                 id: ds.id,
                 group: OfflinePackGroup::LocalAi,
                 name: ds.name,
                 summary: ds.subtitle_pc,
                 source_url: ds.website_url,
-                installed_files: live.map_or(0, |p| p.installed_files),
+                installed_files: live
+                    .map_or(local_installed, |p| p.installed_files.max(local_installed)),
                 total_files: live.map_or(ds.files.len(), |p| p.total_files),
-                size_label: cloak_ui_kit::format_bytes(total_bytes),
+                size_label: format_bytes(total_bytes),
                 requires_tor: false,
                 searchable: ds.searchable,
             });
         }
-    }
-    const STATIC_PACKS: &[(&str, OfflinePackGroup, &str, &str, usize, &str, bool)] = &[
-        (
-            "linux_vm",
-            OfflinePackGroup::PrivateCloudSandbox,
-            "Execution-Only & Sealed Linux Guest VM Pack",
-            "Signed networkless Linux kernel + initramfs for isolated project checks (runs offline in Local only once installed).",
-            3,
-            "318 MB",
-            false,
-        ),
-        (
-            "orbio_incognito",
-            OfflinePackGroup::PrivateCloudSandbox,
-            "Orbio Incognito Runtime Pack",
-            "Optional attested cloud tunnel worker for Private Cloud routes.",
-            2,
-            "48 MB",
-            false,
-        ),
-        (
-            "anon_funds_ppv2",
-            OfflinePackGroup::PrivateMoneyTor,
-            "Privacy Pools v2 Prover Pack",
-            "Zero-knowledge withdrawal circuit keys for Private Funds. Opt-in · Tor only.",
-            2,
-            "118 MB",
-            true,
-        ),
-        (
-            "anon_funds_zcash",
-            OfflinePackGroup::PrivateMoneyTor,
-            "Zcash Sapling & Orchard Pack",
-            "Shielded Zcash spend/output proving parameters. Opt-in · Tor only.",
-            3,
-            "62 MB",
-            true,
-        ),
-        (
-            "anon_funds_aztec",
-            OfflinePackGroup::PrivateMoneyTor,
-            "Aztec zk.money Prover & CRS Pack",
-            "On-demand Aztec client proving keys and CRS. Opt-in · Tor only.",
-            3,
-            "244 MB",
-            true,
-        ),
-        (
-            "anon_funds_zama",
-            OfflinePackGroup::PrivateMoneyTor,
-            "Zama FHE Runtime Pack",
-            "Optional Zama confidential EVM helper runtime. Opt-in · Tor only.",
-            2,
-            "54 MB",
-            true,
-        ),
-    ];
-    for &(id, group, name, summary, files, size_label, requires_tor) in STATIC_PACKS {
-        out.push(CategorizedOfflinePack {
-            id: id.into(),
-            group,
-            name: name.into(),
-            summary: summary.into(),
-            source_url: RELEASES_URL.into(),
-            installed_files: 0,
-            total_files: files,
-            size_label: size_label.into(),
-            requires_tor,
-            searchable: false,
-        });
     }
     out
 }

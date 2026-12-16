@@ -46,6 +46,12 @@ pub const PINNED_SERVICE_SHA256: &str =
 pub const PINNED_NOTEBOOK_SHA256: &str =
     "61ca36981e2dce79c17c7ba78b2a864e24a7f7a8baf970054c0da7d2efd42b49";
 
+/// Returns `true` only on hosts with a real implemented isolated Linux guest launcher
+/// (Apple Silicon macOS `Virtualization.framework`).
+pub const fn current_host_supports_isolated_checks() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
 const MISSING_PACK_MSG: &str = concat!(
     "Install the matching ARM Linux execution pack and signed check host to run isolated checks. ",
     "No command ran — you can still review and apply files."
@@ -82,61 +88,82 @@ pub struct ExecutionBackendDescriptor {
 }
 
 impl ExecutionBackendDescriptor {
-    pub const ALL: &'static [Self] = &[
+    const fn isolated(
+        kind: ExecutionHostBackendKind,
+        host_os: &'static str,
+        display_name: &'static str,
+        helper_binary: &'static str,
+        transport: &'static str,
+        assets: (&'static str, &'static str, &'static str, &'static str),
+        prerequisite_note: &'static str,
+    ) -> Self {
         Self {
-            kind: ExecutionHostBackendKind::MacOsVirtualizationFramework,
-            host_os: "macos",
-            display_name: "Apple Virtualization.framework (arm64 Linux guest)",
-            helper_binary: "cloak-check-host",
-            transport: "virtio-vsock",
-            initramfs_asset: "initrd.gz",
-            kernel_asset: "Image",
-            immutable_base_image: "cloak-check-linux-arm64",
-            writable_layer_mode: "disposable tmpfs /work (destroyed on exit)",
+            kind,
+            host_os,
+            display_name,
+            helper_binary,
+            transport,
+            initramfs_asset: assets.0,
+            kernel_asset: assets.1,
+            immutable_base_image: assets.2,
+            writable_layer_mode: assets.3,
             nic_attached: false,
             runs_offline_in_local_only: true,
             separate_from_sealed_guest: true,
             host_shell_fallback_allowed: false,
-            prerequisite_note: concat!(
+            prerequisite_note,
+        }
+    }
+
+    pub const ALL: &'static [Self] = &[
+        Self::isolated(
+            ExecutionHostBackendKind::MacOsVirtualizationFramework,
+            "macos",
+            "Apple Virtualization.framework (arm64 Linux guest)",
+            "cloak-check-host",
+            "virtio-vsock",
+            (
+                "initrd.gz",
+                "Image",
+                "cloak-check-linux-arm64",
+                "disposable tmpfs /work (destroyed on exit)",
+            ),
+            concat!(
                 "Requires Apple Silicon macOS with signed Virtualization entitlement ",
                 "and verified arm64 Linux execution pack."
             ),
-        },
-        Self {
-            kind: ExecutionHostBackendKind::WindowsHyperVHcs,
-            host_os: "windows",
-            display_name: "Windows 11 Hyper-V HCS + AF_HYPERV (x64 Linux guest)",
-            helper_binary: "cloak-hcs-exec.exe",
-            transport: "AF_HYPERV socket",
-            initramfs_asset: "cloak-exec-amd64-hyperv-initrd.cpio.zst",
-            kernel_asset: "cloak-exec-amd64-vmlinuz",
-            immutable_base_image: "cloak-exec-amd64-rootfs.squashfs",
-            writable_layer_mode: "disposable ephemeral VHDX diff (destroyed on exit)",
-            nic_attached: false,
-            runs_offline_in_local_only: true,
-            separate_from_sealed_guest: true,
-            host_shell_fallback_allowed: false,
-            prerequisite_note: concat!(
+        ),
+        Self::isolated(
+            ExecutionHostBackendKind::WindowsHyperVHcs,
+            "windows",
+            "Windows 11 Hyper-V HCS + AF_HYPERV (x64 Linux guest)",
+            "cloak-hcs-exec.exe",
+            "AF_HYPERV socket",
+            (
+                "cloak-exec-amd64-hyperv-initrd.cpio.zst",
+                "cloak-exec-amd64-vmlinuz",
+                "cloak-exec-amd64-rootfs.squashfs",
+                "disposable ephemeral VHDX diff (destroyed on exit)",
+            ),
+            concat!(
                 "Requires Windows 11 x64 Pro/Enterprise with Hyper-V HCS enabled ",
                 "(offline setup guide in Cloak Guide)."
             ),
-        },
-        Self {
-            kind: ExecutionHostBackendKind::LinuxKvmFirecracker,
-            host_os: "linux",
-            display_name: "Linux KVM + pinned Firecracker (virtio Linux guest)",
-            helper_binary: "cloak-firecracker-pinned",
-            transport: "virtio-vsock",
-            initramfs_asset: "cloak-exec-linux-virtio-initrd.cpio.zst",
-            kernel_asset: "cloak-exec-linux-vmlinux",
-            immutable_base_image: "cloak-exec-linux-rootfs.squashfs",
-            writable_layer_mode: "disposable virtio-blk overlay (destroyed on exit)",
-            nic_attached: false,
-            runs_offline_in_local_only: true,
-            separate_from_sealed_guest: true,
-            host_shell_fallback_allowed: false,
-            prerequisite_note: "Requires /dev/kvm read/write access and verified Linux virtio execution pack.",
-        },
+        ),
+        Self::isolated(
+            ExecutionHostBackendKind::LinuxKvmFirecracker,
+            "linux",
+            "Linux KVM + pinned Firecracker (virtio Linux guest)",
+            "cloak-firecracker-pinned",
+            "virtio-vsock",
+            (
+                "cloak-exec-linux-virtio-initrd.cpio.zst",
+                "cloak-exec-linux-vmlinux",
+                "cloak-exec-linux-rootfs.squashfs",
+                "disposable virtio-blk overlay (destroyed on exit)",
+            ),
+            "Requires /dev/kvm read/write access and verified Linux virtio execution pack.",
+        ),
     ];
 
     pub fn current() -> &'static Self {
@@ -605,42 +632,37 @@ impl CheckPlan {
         out
     }
 
-    pub fn unavailable_report(&self, reason: String) -> CheckReport {
+    fn empty_report(&self, outcome: CheckOutcome) -> CheckReport {
         CheckReport {
             binding: self.binding.clone(),
             recipe: self.recipe,
             scope: self.scope.clone(),
             original: None,
             proposed_argv: self.proposed_argv.clone(),
-            outcome: CheckOutcome::Unavailable(reason),
+            outcome,
             sources_changed: false,
             fingerprints: self.fingerprints(),
             completed_at: Utc::now().to_rfc3339(),
         }
     }
 
+    pub fn unavailable_report(&self, reason: String) -> CheckReport {
+        self.empty_report(CheckOutcome::Unavailable(reason))
+    }
+
     /// Executes `Original` (if enabled) and `Proposed` snapshots inside disposable networkless
     /// Linux guests, then verifies post-check whether any source files drifted on disk.
     pub async fn execute_with_progress(
         self,
+        data_dir: PathBuf,
         cancel_flag: Arc<AtomicBool>,
         cancel_rx: smol::channel::Receiver<()>,
         on_step: Arc<dyn Fn(String) + Send + Sync>,
     ) -> CheckReport {
-        let mut report = CheckReport {
-            binding: self.binding.clone(),
-            recipe: self.recipe,
-            scope: self.scope.clone(),
-            original: None,
-            proposed_argv: self.proposed_argv.clone(),
-            outcome: CheckOutcome::Stopped,
-            sources_changed: false,
-            fingerprints: self.fingerprints(),
-            completed_at: Utc::now().to_rfc3339(),
-        };
+        let mut report = self.empty_report(CheckOutcome::Stopped);
 
         let outcome = self
-            .run_stages(&mut report, &cancel_flag, &cancel_rx, &on_step)
+            .run_stages(&data_dir, &mut report, &cancel_flag, &cancel_rx, &on_step)
             .await
             .unwrap_or_else(|err| {
                 if cancel_flag.load(Ordering::Relaxed) {
@@ -653,15 +675,16 @@ impl CheckPlan {
         report.completed_at = Utc::now().to_rfc3339();
 
         if matches!(report.outcome, CheckOutcome::Complete(_)) {
-            let root = self.project_root.clone();
-            let ident = self.project_identity.clone();
-            let excluded = self.excluded.clone();
-            let changes = self.changes.clone();
+            let (root, ident, excluded, changes) = (
+                self.project_root.clone(),
+                self.project_identity.clone(),
+                self.excluded.clone(),
+                self.changes.clone(),
+            );
             report.sources_changed = tokio::task::spawn_blocking(move || {
-                let Ok(project) = ProjectRoot::open_verified(root, &ident, false, excluded) else {
-                    return true;
-                };
-                changes.iter().any(|c| project.preflight(c).is_err())
+                ProjectRoot::open_verified(root, &ident, false, excluded)
+                    .map(|project| changes.iter().any(|c| project.preflight(c).is_err()))
+                    .unwrap_or(true)
             })
             .await
             .unwrap_or(true);
@@ -669,8 +692,40 @@ impl CheckPlan {
         report
     }
 
+    async fn run_one_stage(
+        &self,
+        image: &PreparedGuestImage,
+        helper: &Path,
+        before: bool,
+        cancel: (&Arc<AtomicBool>, &smol::channel::Receiver<()>),
+        on_step: &Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Option<CheckReceipt>, String> {
+        if cancel.0.load(Ordering::Relaxed) || !cancel.1.is_empty() {
+            return Ok(None);
+        }
+        let (step, label, argv) = if before {
+            (
+                "Starting isolated Linux for original files",
+                "the original files",
+                self.original_argv.clone(),
+            )
+        } else {
+            (
+                "Starting isolated Linux for proposed files",
+                "the proposed files",
+                self.proposed_argv.clone(),
+            )
+        };
+        on_step(step.into());
+        let job = GuestJob::from_changes_for_recipe(self.recipe, &self.changes, before, argv)?;
+        image
+            .execute(job, helper, label, cancel.1, on_step.as_ref())
+            .await
+    }
+
     async fn run_stages(
         &self,
+        data_dir: &Path,
         report: &mut CheckReport,
         cancel_flag: &Arc<AtomicBool>,
         cancel_rx: &smol::channel::Receiver<()>,
@@ -680,72 +735,43 @@ impl CheckPlan {
             return Ok(CheckOutcome::Stopped);
         }
         self.validate()?;
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        if !current_host_supports_isolated_checks() {
             return Err(PLATFORM_UNSUPPORTED_MSG.to_owned());
         }
         on_step("Verifying files and pinned Linux guest image".into());
         let helper =
             locate_helper_binary("cloak-check-host").ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
-        let root = self.project_root.clone();
-        let ident = self.project_identity.clone();
-        let excluded = self.excluded.clone();
-        let changes = self.changes.clone();
-        let recipe = self.recipe;
-        let cancel_prep = Arc::clone(cancel_flag);
+        let (data_dir_prep, root, ident, excluded, changes, recipe, cancel_prep) = (
+            data_dir.to_path_buf(),
+            self.project_root.clone(),
+            self.project_identity.clone(),
+            self.excluded.clone(),
+            self.changes.clone(),
+            self.recipe,
+            Arc::clone(cancel_flag),
+        );
         let image = tokio::task::spawn_blocking(move || -> Result<PreparedGuestImage, String> {
             let project = ProjectRoot::open_verified(root, &ident, false, excluded)?;
             for c in &changes {
                 project.preflight(c)?;
             }
-            PreparedGuestImage::prepare(recipe, &cancel_prep)
+            PreparedGuestImage::prepare(&data_dir_prep, recipe, &cancel_prep)
         })
         .await
         .map_err(|_| "Could not prepare isolated Linux guest.".to_owned())??;
 
+        let cancel = (cancel_flag, cancel_rx);
         if self.compare_original {
-            if cancel_flag.load(Ordering::Relaxed) || !cancel_rx.is_empty() {
-                return Ok(CheckOutcome::Stopped);
-            }
-            on_step("Starting isolated Linux for original files".into());
-            let job = GuestJob::from_changes_for_recipe(
-                self.recipe,
-                &self.changes,
-                true,
-                self.original_argv.clone(),
-            )?;
-            let Some(baseline) = image
-                .execute(
-                    job,
-                    &helper,
-                    "the original files",
-                    cancel_rx,
-                    on_step.as_ref(),
-                )
+            let Some(baseline) = self
+                .run_one_stage(&image, &helper, true, cancel, on_step)
                 .await?
             else {
                 return Ok(CheckOutcome::Stopped);
             };
             report.original = Some((self.original_argv.clone(), baseline));
         }
-
-        if cancel_flag.load(Ordering::Relaxed) || !cancel_rx.is_empty() {
-            return Ok(CheckOutcome::Stopped);
-        }
-        on_step("Starting isolated Linux for proposed files".into());
-        let job = GuestJob::from_changes_for_recipe(
-            self.recipe,
-            &self.changes,
-            false,
-            self.proposed_argv.clone(),
-        )?;
-        match image
-            .execute(
-                job,
-                &helper,
-                "the proposed files",
-                cancel_rx,
-                on_step.as_ref(),
-            )
+        match self
+            .run_one_stage(&image, &helper, false, cancel, on_step)
             .await?
         {
             Some(receipt) => Ok(CheckOutcome::Complete(receipt)),
@@ -771,9 +797,21 @@ pub struct GuestJob {
 }
 
 impl GuestJob {
+    fn from_files(argv: Vec<String>, files: Vec<GuestJobFile>) -> Result<Self, String> {
+        let snapshot_bytes =
+            serde_json::to_vec(&files).map_err(|e| format!("Could not hash snapshot: {e}"))?;
+        Ok(Self {
+            version: 1,
+            run: Uuid::new_v4().simple().to_string(),
+            snapshot: sha256_hex(&snapshot_bytes),
+            argv,
+            files,
+        })
+    }
+
     pub fn notebook(source: String, inputs: Vec<(String, String)>) -> Result<Self, String> {
         let session_py = include_str!("../../../../../helpers/macos-check-host/session.py");
-        let files: Vec<GuestJobFile> = [
+        let files = [
             ("session.py".to_owned(), session_py.to_owned()),
             ("notebook.py".to_owned(), source),
         ]
@@ -785,15 +823,7 @@ impl GuestJob {
             text,
         })
         .collect();
-        let snapshot_bytes = serde_json::to_vec(&files)
-            .map_err(|e| format!("Could not hash notebook snapshot: {e}"))?;
-        Ok(Self {
-            version: 1,
-            run: Uuid::new_v4().simple().to_string(),
-            snapshot: sha256_hex(&snapshot_bytes),
-            argv: CheckRecipe::Notebook.command("", &[]),
-            files,
-        })
+        Self::from_files(CheckRecipe::Notebook.command("", &[]), files)
     }
 
     pub fn from_changes(
@@ -842,15 +872,7 @@ impl GuestJob {
                 },
             );
         }
-        let snapshot_bytes =
-            serde_json::to_vec(&files).map_err(|e| format!("Could not hash snapshot: {e}"))?;
-        Ok(Self {
-            version: 1,
-            run: Uuid::new_v4().simple().to_string(),
-            snapshot: sha256_hex(&snapshot_bytes),
-            argv,
-            files,
-        })
+        Self::from_files(argv, files)
     }
 }
 
@@ -883,11 +905,16 @@ impl PreparedGuestImage {
         self.folder.path()
     }
 
-    pub fn prepare(recipe: CheckRecipe, cancel: &AtomicBool) -> Result<Self, String> {
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    pub fn prepare(
+        data_dir: &Path,
+        recipe: CheckRecipe,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        if !current_host_supports_isolated_checks() {
             return Err(PLATFORM_UNSUPPORTED_MSG.to_owned());
         }
-        let pack_dir = locate_guest_pack_dir().ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
+        let pack_dir =
+            locate_guest_pack_dir(data_dir).ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
         let service_path = locate_helper_binary("cloak-check-linux-arm64")
             .ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
         let notebook_path = (recipe == CheckRecipe::Notebook)
@@ -1203,16 +1230,37 @@ async fn read_guest_packet(pipe: &mut tokio::process::ChildStdout) -> Result<Gue
     Ok(reply)
 }
 
+fn has_guest_pack_files(dir: &Path) -> bool {
+    ["Image", "initrd.gz"].into_iter().all(|name| {
+        let p = dir.join(name);
+        storage::reject_symlink_path(&p).is_ok()
+            && std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+    })
+}
+
 /// Locates the installed guest runtime pack directory containing `Image` and `initrd.gz`.
-pub fn locate_guest_pack_dir() -> Option<PathBuf> {
+///
+/// Search order:
+/// 1. Explicit `CLOAK_GUEST_PACK_DIR` env override.
+/// 2. Active service data directory `<data_dir>/runtimes/guest` (matching `runtime_packs.rs`
+///    `linux_vm` installs and keeping dev channels isolated).
+/// 3. Read-only fallback to shared `<app_data>/Regents Cloak/runtimes/guest`.
+pub fn locate_guest_pack_dir(data_dir: &Path) -> Option<PathBuf> {
     if let Ok(override_dir) = std::env::var("CLOAK_GUEST_PACK_DIR") {
-        let candidate = PathBuf::from(override_dir.trim());
-        if candidate.join("Image").is_file() && candidate.join("initrd.gz").is_file() {
-            return Some(candidate);
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if has_guest_pack_files(&candidate) {
+                return Some(candidate);
+            }
         }
     }
-    let base = platform_app_data_dir()?.join("Regents Cloak/runtimes/guest");
-    (base.join("Image").is_file() && base.join("initrd.gz").is_file()).then_some(base)
+    let active = data_dir.join("runtimes/guest");
+    if has_guest_pack_files(&active) {
+        return Some(active);
+    }
+    let shared = platform_app_data_dir()?.join("Regents Cloak/runtimes/guest");
+    (shared != active && has_guest_pack_files(&shared)).then_some(shared)
 }
 
 /// Locates a bundled helper (`cloak-check-host`, `cloak-check-linux-arm64`, etc.).
@@ -1307,6 +1355,34 @@ pub enum GuestLaunchOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuestRuntimeProbe {
+    pub has_pack: bool,
+    pub has_host: bool,
+    pub has_service: bool,
+}
+
+impl GuestRuntimeProbe {
+    pub(crate) fn probe(data_dir: &Path) -> Self {
+        if !current_host_supports_isolated_checks() {
+            return Self {
+                has_pack: false,
+                has_host: false,
+                has_service: false,
+            };
+        }
+        Self {
+            has_pack: locate_guest_pack_dir(data_dir).is_some(),
+            has_host: locate_helper_binary("cloak-check-host").is_some(),
+            has_service: locate_helper_binary("cloak-check-linux-arm64").is_some(),
+        }
+    }
+
+    pub(crate) const fn is_ready(self) -> bool {
+        self.has_pack && self.has_host && self.has_service
+    }
+}
+
 pub(crate) struct ExecutionGuestController {
     backend: &'static ExecutionBackendDescriptor,
     pack: ExecutionPackManifest,
@@ -1346,33 +1422,42 @@ impl ExecutionGuestController {
         self.pack.installed && self.pack.signature_verified
     }
 
-    /// Probes whether the Apple Silicon macOS Virtualization helper + pinned guest pack exist.
-    pub(crate) fn refresh_runtime_availability(&mut self) -> Result<(), String> {
-        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    pub(crate) fn apply_probe(&mut self, probe: GuestRuntimeProbe) -> Result<(), String> {
+        if !current_host_supports_isolated_checks() {
             self.pack.installed = false;
             self.pack.signature_verified = false;
             return Err(format!(
-                "{} {}",
+                "{} No Linux check ran — original files remain untouched. \
+                 Reading, diff review, applying changes, and undo remain available.",
                 self.backend.prerequisite_note,
-                "No Linux check ran — original files remain untouched. Reading, diff review, and applying changes remain available."
             ));
         }
-        let has_pack = locate_guest_pack_dir().is_some();
-        let has_host = locate_helper_binary("cloak-check-host").is_some();
-        let has_service = locate_helper_binary("cloak-check-linux-arm64").is_some();
-        self.pack.installed = has_pack && has_host && has_service;
+        self.pack.installed = probe.is_ready();
         if !self.pack.installed {
             self.pack.signature_verified = false;
+            let lead = if probe.has_pack {
+                format!(
+                    "The Linux guest pack is installed, but the signed check helpers \
+                     ({} / cloak-check-linux-arm64) are missing from this build.",
+                    self.backend.helper_binary
+                )
+            } else {
+                format!(
+                    "No verified execution-only Linux guest pack ({}) is installed yet.",
+                    self.backend.display_name
+                )
+            };
             return Err(format!(
-                concat!(
-                    "No verified execution-only Linux guest pack ({}) is installed yet. ",
-                    "No Linux check ran — original files remain untouched. ",
-                    "Reading, diff review, and applying changes remain available."
-                ),
-                self.backend.display_name
+                "{lead} No Linux check ran — original files remain untouched. \
+                 Reading, diff review, and applying changes remain available."
             ));
         }
         Ok(())
+    }
+
+    /// Probes whether the Apple Silicon macOS Virtualization helper + pinned guest pack exist.
+    pub(crate) fn refresh_runtime_availability(&mut self, data_dir: &Path) -> Result<(), String> {
+        self.apply_probe(GuestRuntimeProbe::probe(data_dir))
     }
 
     pub(crate) fn status(&self) -> ExecutionGuestStatus {
@@ -1422,6 +1507,7 @@ impl ExecutionGuestController {
 
     pub(crate) fn stage_and_launch(
         &mut self,
+        data_dir: &Path,
         thread_id: &str,
         candidate_digest: &str,
         operation_id: &str,
@@ -1440,11 +1526,16 @@ impl ExecutionGuestController {
             hasher.update(b"\0");
             hasher.update(body.as_bytes());
         }
-        if let Err(reason) = self.refresh_runtime_availability() {
+        if let Err(reason) = self.refresh_runtime_availability(data_dir) {
+            let setup_link = if current_host_supports_isolated_checks() {
+                "cloak://local/offline".into()
+            } else {
+                String::new()
+            };
             return Ok(GuestLaunchOutcome::Unavailable {
                 host_os: self.backend.host_os.to_owned(),
                 reason,
-                setup_link: "cloak://local/offline".into(),
+                setup_link,
             });
         }
         if self.active_session_id.is_some() {
