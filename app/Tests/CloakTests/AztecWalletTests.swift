@@ -710,6 +710,118 @@ struct AztecWalletTests {
         #expect(Darwin.kill(pid2, 0) != 0)
     }
 
+    @Test("SandboxedLinePipe reaps overflowing and EOF children and invokes onTerminate exactly once")
+    func sandboxedLinePipeOverflowAndEofTerminateOnceAndReapChild() async throws {
+        let root = URL(filePath: "/tmp/cloak-linepipe-p1-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func writeScript(named: String, body: String) throws -> URL {
+            let url = root.appending(path: named)
+            try Data(body.utf8).write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+            return url
+        }
+
+        func waitForPID(at pidURL: URL) async throws -> pid_t {
+            for _ in 0..<60 {
+                if let raw = try? String(contentsOf: pidURL, encoding: .utf8),
+                   let pid = pid_t(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   pid > 0 {
+                    return pid
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            throw AztecWalletError.stopped
+        }
+
+        let policy = SandboxedWalletProcess.sandboxPolicy(tunnelPort: nil)
+
+        // Case 1: Child overflows maxLineBytes while ignoring SIGTERM -> throws lineTooLarge,
+        // runs onTerminate exactly once, and SIGKILL-reaps the child.
+        let overflowPIDFile = root.appending(path: "overflow.pid")
+        let overflowScript = try writeScript(
+            named: "overflow.py",
+            body: """
+            #!/usr/bin/python3
+            import os, signal, sys, time
+
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _ = sys.stdin.readline()
+            with open(os.environ["PID_FILE"], "w") as fp:
+                fp.write(str(os.getpid()))
+                fp.flush()
+            sys.stdout.write("x" * 2048)
+            sys.stdout.flush()
+            time.sleep(30)
+            """
+        )
+        let overflowCount = OSAllocatedUnfairLock(initialState: 0)
+        let overflowSpawned = try SandboxedWalletProcess.spawn(
+            binaryPath: overflowScript.path,
+            policy: policy,
+            env: ["PID_FILE": overflowPIDFile.path]
+        )
+        let overflowPipe = try SandboxedLinePipe(
+            spawned: overflowSpawned,
+            queueLabel: "sh.regents.cloak.test.linepipe.overflow",
+            maxLineBytes: 512,
+            onTerminate: { overflowCount.withLock { $0 += 1 } }
+        )
+        var sawLineTooLarge = false
+        do {
+            _ = try await overflowPipe.exchange(Data("{}".utf8)) { .finished($0) }
+            Issue.record("Expected PipeError.lineTooLarge on oversized stdout line")
+        } catch SandboxedLinePipe.PipeError.lineTooLarge {
+            sawLineTooLarge = true
+        }
+        #expect(sawLineTooLarge)
+        let overflowPID = try await waitForPID(at: overflowPIDFile)
+        await overflowPipe.stop()
+        #expect(overflowCount.withLock { $0 } == 1)
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(Darwin.kill(overflowPID, 0) != 0)
+
+        // Case 2: Child closes stdout while still alive outside any active exchange() ->
+        // reader defer terminates immediately, runs onTerminate once, and SIGKILL-reaps child.
+        let eofPIDFile = root.appending(path: "eof.pid")
+        let eofScript = try writeScript(
+            named: "eof.py",
+            body: """
+            #!/usr/bin/python3
+            import os, signal, time
+
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            with open(os.environ["PID_FILE"], "w") as fp:
+                fp.write(str(os.getpid()))
+                fp.flush()
+            os.close(1)
+            time.sleep(30)
+            """
+        )
+        let eofCount = OSAllocatedUnfairLock(initialState: 0)
+        let eofSpawned = try SandboxedWalletProcess.spawn(
+            binaryPath: eofScript.path,
+            policy: policy,
+            env: ["PID_FILE": eofPIDFile.path]
+        )
+        let eofPipe = try SandboxedLinePipe(
+            spawned: eofSpawned,
+            queueLabel: "sh.regents.cloak.test.linepipe.eof",
+            maxLineBytes: 512,
+            onTerminate: { eofCount.withLock { $0 += 1 } }
+        )
+        let eofPID = try await waitForPID(at: eofPIDFile)
+        for _ in 0..<40 {
+            if eofCount.withLock({ $0 }) == 1 && Darwin.kill(eofPID, 0) != 0 { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(eofCount.withLock { $0 } == 1)
+        #expect(Darwin.kill(eofPID, 0) != 0)
+        await eofPipe.stop()
+        #expect(eofCount.withLock { $0 } == 1)
+    }
+
     @Test("Aztec broker sandbox and Tor URLSessions attach CloakNoRedirectDelegate and never follow HTTP 302 redirects")
     func brokerSessionsBlock302RedirectsOnSandboxAndTor() async throws {
         let trapServer = try LoopbackHTTPFixtureServer(

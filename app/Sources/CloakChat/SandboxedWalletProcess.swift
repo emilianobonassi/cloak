@@ -57,7 +57,7 @@ public enum SandboxedWalletProcess {
     public static func reserveLoopbackPort() -> UInt16? { VerifiedScriptEnvelope.reserveLoopbackPort() }
 }
 
-/// Shared zeroizing stdio line-pipe actor for sandboxed JSON-RPC wallet helpers (`Aztec` & `Zama`).
+/// Shared zeroizing stdio line-pipe actor for sandboxed JSON-RPC wallet helpers (`Aztec`, `Zama`, & `Zcash`).
 internal actor SandboxedLinePipe {
     private struct ReaderHandles: @unchecked Sendable {
         let stdout: FileHandle
@@ -75,6 +75,7 @@ internal actor SandboxedLinePipe {
         let onTerminate: (@Sendable () -> Void)?
         private struct QueueState {
             var closed = false
+            var terminated = false
             var lineTooLarge = false
             var buffered: [Data] = []
             var readers: [CheckedContinuation<Data?, Never>] = []
@@ -133,13 +134,14 @@ internal actor SandboxedLinePipe {
 
         func terminate() {
             let (first, readers): (Bool, [CheckedContinuation<Data?, Never>]) = state.withLock { s in
-                if s.closed { return (false, []) }
+                let first = !s.terminated
                 s.closed = true
+                s.terminated = true
                 for i in s.buffered.indices { Places.zeroize(&s.buffered[i]) }
                 s.buffered.removeAll()
                 let pending = s.readers
                 s.readers.removeAll()
-                return (true, pending)
+                return (first, pending)
             }
             readers.forEach { $0.resume(returning: nil) }
             guard first else { return }
@@ -203,6 +205,7 @@ internal actor SandboxedLinePipe {
                 try? handles.stdout.close()
                 try? handles.wakeRead.close()
                 res.finishLines(overflowed: overflowed)
+                res.terminate()
             }
             let outFD = handles.stdout.fileDescriptor
             let wakeFD = handles.wakeRead.fileDescriptor
