@@ -6,9 +6,56 @@ use cloak_core::security_profile::SecurityProfile;
 use std::time::Instant;
 
 use crate::domains::types::{
-    LifecycleEvent, ProverLeaseHandle, ServiceError, ServiceEvent, ServiceEventKind, TeardownAck,
+    LifecycleEvent, PresenceEvidence, ProverLeaseHandle, ServiceError, ServiceEvent,
+    ServiceEventKind, TeardownAck,
 };
 use crate::service::{DesktopService, broadcast_event, profile_to_wire, wire_to_profile};
+use uuid::Uuid;
+
+struct OsAuthInProgressGuard<'a> {
+    service: &'a DesktopService,
+    armed: bool,
+}
+
+impl<'a> OsAuthInProgressGuard<'a> {
+    fn new(service: &'a DesktopService) -> Self {
+        Self {
+            service,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OsAuthInProgressGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut g) = self.service.inner.lock() {
+            g.os_auth_in_progress = false;
+            let seq = g.ledger.last_audit_seq().unwrap_or(0);
+            let sgen = g.meta.service_generation;
+            let locked = g.meta.locked;
+            let reason = g.meta.lock_reason.clone();
+            broadcast_event(
+                &mut g,
+                ServiceEvent {
+                    seq,
+                    service_generation: sgen,
+                    kind: ServiceEventKind::LifecycleChanged {
+                        locked,
+                        reason,
+                        os_auth_in_progress: false,
+                    },
+                },
+            );
+        }
+    }
+}
 
 impl DesktopService {
     pub fn set_owned_clipboard_secret(&self, token: Option<String>) -> Result<(), ServiceError> {
@@ -39,6 +86,163 @@ impl DesktopService {
             },
         );
         true
+    }
+
+    /// Runs OS owner presence verification off any service lock and issues a fresh,
+    /// generation-fenced `PresenceEvidence` token on success.
+    ///
+    /// Never blocks while holding `self.inner.lock()`, and discards stale verifications if the
+    /// session generation advances while the OS prompt is open.
+    pub fn request_owner_presence(
+        &self,
+        reason: &str,
+        expected_generation: u64,
+    ) -> Result<PresenceEvidence, ServiceError> {
+        let start_lock_epoch = {
+            let mut g = self.inner.lock().expect("service lock");
+            if g.os_auth_in_progress {
+                return Err(ServiceError::PresenceFailed(
+                    "Owner authentication is already in progress.".into(),
+                ));
+            }
+            if g.meta.service_generation != expected_generation {
+                return Err(ServiceError::PresenceFailed(format!(
+                    "Session changed before owner authentication started (expected gen {expected_generation}, live gen {}).",
+                    g.meta.service_generation
+                )));
+            }
+            #[cfg(any(test, feature = "fixture-pilot"))]
+            if g.fixture_mode {
+                return Ok(PresenceEvidence::simulated_verified(expected_generation));
+            }
+            g.os_auth_in_progress = true;
+            let seq = g.ledger.last_audit_seq().unwrap_or(0);
+            let sgen = g.meta.service_generation;
+            let locked = g.meta.locked;
+            let lock_reason = g.meta.lock_reason.clone();
+            broadcast_event(
+                &mut g,
+                ServiceEvent {
+                    seq,
+                    service_generation: sgen,
+                    kind: ServiceEventKind::LifecycleChanged {
+                        locked,
+                        reason: lock_reason,
+                        os_auth_in_progress: true,
+                    },
+                },
+            );
+            g.presence_lock_epoch
+        };
+
+        let mut panic_guard = OsAuthInProgressGuard::new(self);
+        let nonce = Uuid::new_v4().to_string();
+        let principal_str = self.owner_principal_id.to_string();
+        let auth_res = self.owner_presence_auth.verify_presence_evidence(
+            &principal_str,
+            &self.device_id,
+            reason,
+            expected_generation,
+            &nonce,
+        );
+        panic_guard.disarm();
+
+        let mut g = self.inner.lock().expect("service lock");
+        g.os_auth_in_progress = false;
+        let live_gen = g.meta.service_generation;
+        let live_lock_epoch = g.presence_lock_epoch;
+        let fixture_mode = g.fixture_mode;
+        let outcome = match auth_res {
+            Ok(payload) => {
+                if !payload.verified
+                    || payload.auth_generation != live_gen
+                    || live_lock_epoch != start_lock_epoch
+                    || payload.nonce != nonce
+                {
+                    let _ = g.ledger.record_audit(
+                        "system",
+                        0,
+                        "stale_os_auth_discarded",
+                        &format!(
+                            "Discarded stale OS presence for gen {} (live gen {live_gen}).",
+                            payload.auth_generation
+                        ),
+                    );
+                    Err(ServiceError::PresenceFailed(format!(
+                        "Owner authentication completed for stale session gen {} (live gen {live_gen}).",
+                        payload.auth_generation
+                    )))
+                } else {
+                    let ev = PresenceEvidence::from_platform_payload(
+                        self.owner_principal_id,
+                        &self.device_id,
+                        &nonce,
+                        live_lock_epoch,
+                        payload,
+                    );
+                    if ev.is_authorized_for(
+                        self.owner_principal_id,
+                        &self.device_id,
+                        live_gen,
+                        live_lock_epoch,
+                        fixture_mode,
+                    ) {
+                        if g.pending_presence_nonces.len() >= 32 {
+                            g.pending_presence_nonces.clear();
+                        }
+                        g.pending_presence_nonces.insert(ev.nonce.clone());
+                        Ok(ev)
+                    } else {
+                        Err(ServiceError::PresenceFailed(
+                            "Owner presence evidence was not valid for this session.".into(),
+                        ))
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = g.ledger.record_audit(
+                    "system",
+                    0,
+                    "os_presence_failed",
+                    &format!("Owner presence check did not verify: {err}"),
+                );
+                Err(ServiceError::PresenceFailed(err.to_string()))
+            }
+        };
+
+        let seq = g.ledger.last_audit_seq().unwrap_or(0);
+        let locked = g.meta.locked;
+        let lock_reason = g.meta.lock_reason.clone();
+        broadcast_event(
+            &mut g,
+            ServiceEvent {
+                seq,
+                service_generation: live_gen,
+                kind: ServiceEventKind::LifecycleChanged {
+                    locked,
+                    reason: lock_reason,
+                    os_auth_in_progress: false,
+                },
+            },
+        );
+        outcome
+    }
+
+    /// Launches OS owner presence verification on the background blocking pool and returns
+    /// a one-shot `smol::channel::Receiver` so GPUI callers never block the UI thread.
+    pub fn request_owner_presence_async(
+        &self,
+        reason: impl Into<String>,
+        expected_generation: u64,
+    ) -> smol::channel::Receiver<Result<PresenceEvidence, ServiceError>> {
+        let (tx, rx) = smol::channel::bounded(1);
+        let svc = self.clone();
+        let prompt = reason.into();
+        self.runtime_bridge().handle().spawn_blocking(move || {
+            let res = svc.request_owner_presence(&prompt, expected_generation);
+            let _ = tx.send_blocking(res);
+        });
+        rx
     }
 
     /// §6 Lifecycle handler preserving exact hard-lock vs. soft-deactivation vs. OS-auth semantics.
@@ -80,9 +284,27 @@ impl DesktopService {
                 }
             }
             LifecycleEvent::UnlockWithFreshPresence => {
+                #[cfg(any(test, feature = "fixture-pilot"))]
+                let allow_fixture_shortcut = g.fixture_mode;
+                #[cfg(not(any(test, feature = "fixture-pilot")))]
+                let allow_fixture_shortcut = false;
+
+                if !allow_fixture_shortcut {
+                    let _ = g.ledger.record_audit(
+                        "system",
+                        0,
+                        "unlock_rejected_unverified_presence",
+                        "Refused unverified unlock request without OS owner presence.",
+                    );
+                    return Err(ServiceError::PresenceFailed(
+                        "Unlock requires verified OS owner presence.".into(),
+                    ));
+                }
                 g.meta.locked = false;
                 g.meta.lock_reason = None;
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 let live_gen = g.meta.service_generation;
                 g.ledger.save_meta(&g.meta)?;
                 let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
@@ -90,6 +312,42 @@ impl DesktopService {
                     .ledger
                     .record_audit("system", 0, "session_unlocked", &unlock_msg);
                 message = "Unlocked with fresh authorized snapshot.".into();
+            }
+            LifecycleEvent::UnlockWithVerifiedPresence(presence) => {
+                let authorized = presence.is_authorized_for(
+                    self.owner_principal_id,
+                    &self.device_id,
+                    g.meta.service_generation,
+                    g.presence_lock_epoch,
+                    g.fixture_mode,
+                );
+                let nonce_ok = authorized
+                    && (presence.simulated || g.pending_presence_nonces.remove(&presence.nonce));
+                if !nonce_ok {
+                    let _ = g.ledger.record_audit(
+                        "system",
+                        0,
+                        "unlock_rejected_unverified_presence",
+                        "Refused unlock request with unverified, replayed, or stale owner presence.",
+                    );
+                    return Err(ServiceError::PresenceFailed(
+                        presence.reason.unwrap_or_else(|| {
+                            "Verified OS owner presence is required to unlock.".into()
+                        }),
+                    ));
+                }
+                g.meta.locked = false;
+                g.meta.lock_reason = None;
+                g.meta.service_generation = g.meta.service_generation.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
+                let live_gen = g.meta.service_generation;
+                g.ledger.save_meta(&g.meta)?;
+                let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
+                let _ = g
+                    .ledger
+                    .record_audit("system", 0, "session_unlocked", &unlock_msg);
+                message = "Unlocked with verified owner presence.".into();
             }
             LifecycleEvent::DoorPaused(paused) => {
                 g.meta.apps_paused = paused;
@@ -113,6 +371,8 @@ impl DesktopService {
             LifecycleEvent::ForkReset { new_instance_gen } => {
                 g.meta.chain_instance_gen = new_instance_gen.clone();
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 g.ledger.save_meta(&g.meta)?;
                 let _ = g.ledger.record_audit(
                     "system",
@@ -193,6 +453,8 @@ impl DesktopService {
                     clipboard_cleared = true;
                 }
                 g.meta.locked = true;
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 g.meta.lock_reason = Some(match event {
                     LifecycleEvent::LeavePrivateFunds => "Locked when leaving Private Funds".into(),
                     LifecycleEvent::RailChanged { ref new_rail } => {
@@ -248,6 +510,8 @@ impl DesktopService {
                 g.meta.lock_reason = Some(reason.clone());
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
+                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
+                g.pending_presence_nonces.clear();
                 g.ledger.save_meta(&g.meta)?;
                 #[cfg(any(test, feature = "fixture-pilot"))]
                 {

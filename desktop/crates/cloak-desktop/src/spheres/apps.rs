@@ -16,7 +16,7 @@ use self::state::{AppsPostureStamp, AppsSphereGlobal, AppsSubTab, AppsUiState};
 use crate::state::{CloakSphere, ReviewSession};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
-use cloak_desktop_service::{DispatchFaultInjector, LifecycleEvent, PresenceEvidence};
+use cloak_desktop_service::{DispatchFaultInjector, PresenceEvidence};
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, break_ui_toolbar, btn, card_box, choice_btn,
@@ -34,8 +34,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+#[cfg(any(test, feature = "fixture-pilot"))]
+use wallet_clear_sign_core::fixtures;
 use wallet_clear_sign_core::{
-    DecisionRequest, DisplayLocale, OwnerChoice, ReviewSemantics, RiskSeverity, TxStatus, fixtures,
+    DecisionRequest, DisplayLocale, OwnerChoice, ReviewSemantics, RiskSeverity, TxStatus,
     format_exact_decimal,
 };
 
@@ -65,6 +67,7 @@ impl WorkspaceWindow {
         let live_gen = self.session.read(cx).service_generation;
         match self.service.open_owner_review(proposal_id) {
             Ok(proj) => {
+                self.cancel_pending_presence_task(Some(cx));
                 let default_qty = match &proj.plan.semantics {
                     ReviewSemantics::EvmTransfer { amount, .. } => {
                         amount.format_exact().unwrap_or_default()
@@ -92,9 +95,35 @@ impl WorkspaceWindow {
 
     pub fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Closing a review NEVER implies approval or cancels a still-pending request.
+        self.cancel_pending_presence_task(Some(cx));
         self.active_review = None;
         window.focus(&self.window_focus, cx);
         cx.notify();
+    }
+
+    fn apply_decision_result(
+        &mut self,
+        res: Result<
+            wallet_clear_sign_core::OwnerReviewProjection,
+            cloak_desktop_service::ServiceError,
+        >,
+        success_notice: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        match res {
+            Ok(proj) => {
+                let live_gen = self.session.read(cx).service_generation;
+                if let Some(r) = self.active_review.as_mut() {
+                    r.replace_on_update(proj, live_gen, None);
+                }
+                self.set_session_notice(success_notice.into(), cx);
+                self.refresh_all_stores(cx);
+            }
+            Err(err) => {
+                self.set_session_notice(err.to_string(), cx);
+                self.refresh_all_stores(cx);
+            }
+        }
     }
 
     fn submit_review_choice(
@@ -120,23 +149,113 @@ impl WorkspaceWindow {
             choice,
             acknowledged_risk_ids: review.checked_acks.clone(),
         };
-        let pres = PresenceEvidence::simulated_verified(review.service_generation);
-        match self.service.submit_owner_decision(
-            &req,
-            &self.window_id,
-            &pres,
-            &DispatchFaultInjector::default(),
-        ) {
-            Ok(proj) => {
-                let live_gen = self.session.read(cx).service_generation;
-                if let Some(r) = self.active_review.as_mut() {
-                    r.replace_on_update(proj, live_gen, None);
-                }
-                self.set_session_notice(success_notice.into(), cx);
-                self.refresh_all_stores(cx);
+        if matches!(choice, OwnerChoice::Decline) {
+            if self.session.read(cx).os_auth_in_progress {
+                return;
             }
-            Err(err) => self.set_session_notice(err.to_string(), cx),
+            let pres = PresenceEvidence::unverified(
+                review.service_generation,
+                "decline does not require owner presence",
+            );
+            let res = self.service.submit_owner_decision(
+                &req,
+                &self.window_id,
+                &pres,
+                &DispatchFaultInjector::default(),
+            );
+            self.apply_decision_result(res, success_notice, cx);
+            return;
         }
+
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        if self.service.is_fixture_mode() {
+            let pres = PresenceEvidence::simulated_verified(review.service_generation);
+            let res = self.service.submit_owner_decision(
+                &req,
+                &self.window_id,
+                &pres,
+                &DispatchFaultInjector::default(),
+            );
+            self.apply_decision_result(res, success_notice, cx);
+            return;
+        }
+
+        if self.session.read(cx).os_auth_in_progress {
+            return;
+        }
+        if let Err(err) = self.service.ensure_custody_ready() {
+            self.set_session_notice(err.to_string(), cx);
+            return;
+        }
+        let expected_proposal = review.proposal_id.clone();
+        let expected_rev = review.revision;
+        let expected_gen = review.service_generation;
+        let expected_digest = review.projection.plan_digest_sha256.clone();
+        let prompt = format!(
+            "Confirm it is you to authorize {}",
+            review.projection.plan.headline
+        );
+        self.presence_request_gen = self.presence_request_gen.saturating_add(1);
+        let my_gen = self.presence_request_gen;
+        self.session.update(cx, |s, cx| {
+            s.os_auth_in_progress = true;
+            s.last_notice = Some("Confirm your identity to authorize this wallet action…".into());
+            cx.notify();
+        });
+        cx.notify();
+
+        let rx = self
+            .service
+            .request_owner_presence_async(prompt, expected_gen);
+        self.pending_presence_task = Some(cx.spawn(async move |weak_self, cx| {
+            let auth_res = rx.recv().await;
+            let _ = weak_self.update(cx, |this, cx| {
+                if this.presence_request_gen != my_gen {
+                    return;
+                }
+                this.pending_presence_task = None;
+                let still_matches = this.active_review.as_ref().is_some_and(|r| {
+                    r.proposal_id == expected_proposal
+                        && r.revision == expected_rev
+                        && r.service_generation == expected_gen
+                        && r.projection.plan_digest_sha256 == expected_digest
+                        && r.projection.challenge_nonce == req.challenge_nonce
+                        && r.all_required_acks_checked()
+                        && r.checked_acks == req.acknowledged_risk_ids
+                });
+                if !still_matches {
+                    this.set_session_notice(
+                        "Review changed or closed during authentication; action was not submitted."
+                            .into(),
+                        cx,
+                    );
+                    this.refresh_all_stores(cx);
+                    return;
+                }
+                match auth_res {
+                    Ok(Ok(presence)) => {
+                        let res = this.service.submit_owner_decision(
+                            &req,
+                            &this.window_id,
+                            &presence,
+                            &DispatchFaultInjector::default(),
+                        );
+                        this.apply_decision_result(res, success_notice, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.set_session_notice(err.to_string(), cx);
+                        this.refresh_all_stores(cx);
+                    }
+                    Err(_) => {
+                        this.set_session_notice(
+                            "Owner authentication did not complete.".into(),
+                            cx,
+                        );
+                        this.refresh_all_stores(cx);
+                    }
+                }
+            });
+        }));
     }
 
     pub fn decline_active_review(&mut self, cx: &mut Context<Self>) {
@@ -155,6 +274,7 @@ impl WorkspaceWindow {
         );
     }
 
+    #[cfg(any(test, feature = "fixture-pilot"))]
     fn apply_p1_mutation(
         &mut self,
         proj: wallet_clear_sign_core::OwnerReviewProjection,
@@ -172,9 +292,11 @@ impl WorkspaceWindow {
     }
 
     pub fn trigger_p1_mutation_amount(&mut self, cx: &mut Context<Self>) {
-        if let Ok(proj) = self
-            .service
-            .mutate_proposal("p1", fixtures::fixture_p1_rev8_amount())
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        if self.service.is_fixture_mode()
+            && let Ok(proj) = self
+                .service
+                .mutate_proposal("p1", fixtures::fixture_p1_rev8_amount())
         {
             self.apply_p1_mutation(
                 proj,
@@ -182,12 +304,16 @@ impl WorkspaceWindow {
                 cx,
             );
         }
+        #[cfg(not(any(test, feature = "fixture-pilot")))]
+        let _ = cx;
     }
 
+    #[cfg(any(test, feature = "fixture-pilot"))]
     pub fn trigger_p1_mutation_recipient(&mut self, cx: &mut Context<Self>) {
-        if let Ok(proj) = self
-            .service
-            .mutate_proposal("p1", fixtures::fixture_p1_rev8_recipient())
+        if self.service.is_fixture_mode()
+            && let Ok(proj) = self
+                .service
+                .mutate_proposal("p1", fixtures::fixture_p1_rev8_recipient())
         {
             self.apply_p1_mutation(
                 proj,
@@ -197,7 +323,11 @@ impl WorkspaceWindow {
         }
     }
 
+    #[cfg(any(test, feature = "fixture-pilot"))]
     pub fn trigger_stale_rev7_callback(&mut self, cx: &mut Context<Self>) {
+        if !self.service.is_fixture_mode() {
+            return;
+        }
         let stale = fixtures::fixture_p1_rev7();
         let req = DecisionRequest {
             proposal_id: "p1".into(),
@@ -499,13 +629,14 @@ impl WorkspaceWindow {
                             Button::new("wallet-unlock-btn")
                                 .small()
                                 .primary()
-                                .label("Re-authenticate (Fresh Snapshot)")
+                                .disabled(sess.os_auth_in_progress)
+                                .label(if sess.os_auth_in_progress {
+                                    "Authenticating…"
+                                } else {
+                                    "Re-authenticate (Fresh Snapshot)"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let _ = this.service.handle_lifecycle_event(
-                                        LifecycleEvent::UnlockWithFreshPresence,
-                                    );
-                                    this.refresh_all_stores(cx);
-                                    cx.notify();
+                                    this.request_verified_unlock(cx);
                                 })),
                         ),
                 )
@@ -542,7 +673,7 @@ impl WorkspaceWindow {
                                 format!("inbox-row-{}", item.proposal_id),
                                 "Open review",
                                 Btn::Ghost,
-                                sess.locked,
+                                sess.locked || sess.os_auth_in_progress,
                                 cx.listener(move |this, _, window, cx| {
                                     this.open_proposal_review(&pid, window, cx);
                                 }),
@@ -820,8 +951,8 @@ impl WorkspaceWindow {
                                 }),
                         )
                     })
-                    .child(
-                        h_flex()
+                    .child({
+                        let action_row = h_flex()
                             .gap_2()
                             .flex_wrap()
                             .child(
@@ -829,8 +960,15 @@ impl WorkspaceWindow {
                                     .small()
                                     .danger()
                                     .label("Decline")
-                                    .disabled(os_auth_in_progress || proj.review_state != "awaiting_review")
-                                    .on_click(cx.listener(|this, _, _, cx| this.decline_active_review(cx))),
+                                    .disabled(
+                                        os_auth_in_progress
+                                            || proj.review_state != "awaiting_review",
+                                    )
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.decline_active_review(cx)
+                                        }),
+                                    ),
                             )
                             .when(proj.can_execute, |el| {
                                 el.child(
@@ -839,30 +977,43 @@ impl WorkspaceWindow {
                                         .primary()
                                         .label("Confirm test transfer")
                                         .disabled(!confirm_enabled)
-                                        .on_click(cx.listener(|this, _, _, cx| this.confirm_active_review(cx))),
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_active_review(cx)
+                                        })),
                                 )
-                            })
-                            .when(plan.proposal_id == "p1", |el| {
+                            });
+                        #[cfg(any(test, feature = "fixture-pilot"))]
+                        let action_row = action_row.when(
+                            self.service.is_fixture_mode() && plan.proposal_id == "p1",
+                            |el| {
                                 el.child(act_btn(
                                     "wallet-mutate-p1-amount",
                                     "Simulate Rev 8 (+1 atomic unit)",
                                     Btn::Ghost,
-                                    cx.listener(|this, _, _, cx| this.trigger_p1_mutation_amount(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.trigger_p1_mutation_amount(cx)
+                                    }),
                                 ))
                                 .child(act_btn(
                                     "wallet-mutate-p1-recipient",
                                     "Simulate Rev 8 (Recipient)",
                                     Btn::Ghost,
-                                    cx.listener(|this, _, _, cx| this.trigger_p1_mutation_recipient(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.trigger_p1_mutation_recipient(cx)
+                                    }),
                                 ))
                                 .child(act_btn(
                                     "wallet-stale-rev7-callback",
                                     "Simulate Late Rev 7 Callback",
                                     Btn::Ghost,
-                                    cx.listener(|this, _, _, cx| this.trigger_stale_rev7_callback(cx)),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.trigger_stale_rev7_callback(cx)
+                                    }),
                                 ))
-                            }),
-                    ),
+                            },
+                        );
+                        action_row
+                    }),
             )
             .when_some(proj.operation.clone(), |el, op| {
                 el.child(
