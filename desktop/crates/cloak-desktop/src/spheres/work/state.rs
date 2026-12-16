@@ -6,6 +6,7 @@
 //! fabricated rows.
 
 use super::darkbloom::{DarkbloomState, darkbloom_model_to_work_row, is_apple_silicon_host};
+use super::gray::GrayWorkState;
 use super::schema::{
     ActionBlocker, ActionGraphInput, ArkhaiSubTab, IsolatedTaskmarketDraft, LiveLoadState,
     LivePosture, WorkItemRow, WorkProposalDrawer, WorkTabId, arkhai_stage_label, build_work_rows,
@@ -357,6 +358,7 @@ pub struct WorkWorkbenchView {
     pub(crate) imd_via_tor: bool,
     pub(crate) imd_draft_note: Option<(bool, String)>,
     pub(crate) malibu_state: LiveLoadState<MalibuLocalReadout>,
+    pub(crate) gray: GrayWorkState,
     pub(crate) taskmarket_via_tor: bool,
     pub(crate) status_notice: Option<String>,
     pub(crate) error_notice: Option<String>,
@@ -379,6 +381,7 @@ pub struct WorkWorkbenchView {
 impl Drop for WorkWorkbenchView {
     fn drop(&mut self) {
         self.darkbloom.cancel_in_flight();
+        self.gray.cancel_in_flight();
         if let Some(abort) = self.in_flight_abort.take() {
             abort();
         }
@@ -791,6 +794,7 @@ impl WorkWorkbenchView {
             imd_via_tor: true,
             imd_draft_note: None,
             malibu_state: LiveLoadState::NotLoaded,
+            gray: GrayWorkState::default(),
             taskmarket_via_tor: false,
             status_notice: None,
             error_notice: None,
@@ -1041,6 +1045,7 @@ impl WorkWorkbenchView {
         self.is_visible = now_visible;
         if !now_visible {
             self.invalidate_in_flight();
+            self.gray.cancel_in_flight();
             self.darkbloom.pending_external_url = None;
         } else {
             self.sync_deep_link(cx);
@@ -1071,6 +1076,8 @@ impl WorkWorkbenchView {
             self.invalidate_in_flight();
             self.darkbloom.on_posture_change(sess, downgraded, drifted);
             self.sync_tab_rows(WorkTabId::Darkbloom);
+            self.gray.on_posture_change(sess, downgraded, drifted);
+            self.sync_tab_rows(WorkTabId::Gray);
             if downgraded {
                 self.arkhai_orderbook = LiveLoadState::NotLoaded;
                 clear_live_orderbook_cache();
@@ -1360,6 +1367,16 @@ impl WorkWorkbenchView {
                     .map(WorkItemRow::from_malibu_proposal)
                     .collect()
             }),
+            WorkTabId::Gray => self
+                .gray
+                .market_catalog
+                .loaded()
+                .map_or_else(Vec::new, |snap| {
+                    snap.models
+                        .iter()
+                        .map(WorkItemRow::from_gray_market_model)
+                        .collect()
+                }),
             _ => Vec::new(),
         }
     }
@@ -1468,6 +1485,10 @@ impl WorkWorkbenchView {
             WorkTabId::Malibu => Some((
                 self.malibu_state.loaded().is_some(),
                 self.malibu_state.error(),
+            )),
+            WorkTabId::Gray => Some((
+                self.gray.market_catalog.loaded().is_some(),
+                self.gray.market_catalog.error(),
             )),
             _ => None,
         };
@@ -2024,6 +2045,7 @@ impl WorkWorkbenchView {
             WorkTabId::Poidh => return self.load_poidh_state(cx),
             WorkTabId::Imd => return self.load_imd_state(cx),
             WorkTabId::Malibu => return self.load_malibu_state(cx),
+            WorkTabId::Gray => return self.load_gray_work_state(cx),
             _ => {}
         }
         let spec = self.active_tab.spec();
@@ -2306,6 +2328,10 @@ impl WorkWorkbenchView {
                 WorkTabId::Malibu => Some((
                     self.malibu_state.loaded().is_some(),
                     self.malibu_state.error(),
+                )),
+                WorkTabId::Gray => Some((
+                    self.gray.market_catalog.loaded().is_some(),
+                    self.gray.market_catalog.error(),
                 )),
                 _ => None,
             };

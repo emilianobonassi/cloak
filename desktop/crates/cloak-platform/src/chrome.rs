@@ -308,6 +308,7 @@ sub_route_enum! {
         DeepInfra => "deepinfra" | ["deep-infra"],
         AkashMl => "akashml" | ["akash-ml", "akash"],
         Malibu => "malibu",
+        Gray => "gray" | ["gray-ai", "gray_ai", "megaeth-gray", "megaeth_gray"],
         Chutes => "chutes" | ["sn64"],
         Orbio => "orbio" | ["orbio_incognito", "orbio_gateway", "orbio-incognito", "orbio-gateway"],
         OpenGradient => "opengradient" | [
@@ -363,6 +364,7 @@ sub_route_enum! {
         Darkbloom => "darkbloom",
         Antseed => "antseed",
         Malibu => "malibu",
+        Gray => "gray" | ["gray-ai", "gray_ai", "megaeth-gray", "megaeth_gray"],
         Taskmarket => "taskmarket",
         Poidh => "poidh",
         Arkhai => "arkhai" | ["arkhai-scm"],
@@ -509,6 +511,9 @@ impl CloakDestination {
             "cloud_venice" | "cloudvenice" => Some(Self::Cloud {
                 sub: CloudSubRoute::Venice,
             }),
+            "cloud_gray" | "cloudgray" => Some(Self::Cloud {
+                sub: CloudSubRoute::Gray,
+            }),
             "connectedapps" | "connected_apps" | "externalapps" | "external_apps" => {
                 Some(Self::Apps {
                     sub: AppsSubRoute::AppsAndRules,
@@ -547,6 +552,7 @@ impl CloakDestination {
             "work_arkhai" => Some(Self::work(WorkSubRoute::Arkhai)),
             "work_yukon" => Some(Self::work(WorkSubRoute::Yukon)),
             "work_bio" => Some(Self::work(WorkSubRoute::Bio)),
+            "work_gray" => Some(Self::work(WorkSubRoute::Gray)),
             "regents_home" | "regentshome" | "all_apps" | "allapps" => {
                 Some(Self::regents(RegentsSubRoute::Gallery))
             }
@@ -1336,6 +1342,7 @@ const WORK_CATALOG_MAC: &[(&str, &str, &str)] = &[
     ("poidh", "POIDH", "On-chain proof bounties"),
     ("arkhai", "Arkhai", "GPU escrow & quotes"),
     ("malibu", "Malibu", "Host Apple Silicon MLX"),
+    ("gray", "Gray.ai", "Direct API & BYOC (MegaETH)"),
     ("antseed", "Antseed", "P2P compute marketplace"),
     ("imd", "IMD", "Swarm workers & jobs"),
 ];
@@ -1349,6 +1356,7 @@ const WORK_CATALOG_DESKTOP: &[(&str, &str, &str)] = &[
     ("pearl", "Pearl", "Prepaid USD & EU inference"),
     ("poidh", "POIDH", "On-chain proof bounties"),
     ("malibu", "Malibu", "Apple Silicon pool"),
+    ("gray", "Gray.ai", "Direct API & BYOC (MegaETH)"),
     ("imd", "IMD", "Swarm workers & jobs"),
 ];
 
@@ -2758,5 +2766,35 @@ mod tests {
             ),
             WheelHit::Ring2(WheelSector::Cloud, _)
         ));
+    }
+
+    #[test]
+    fn gray_ai_cloud_and_work_deep_links_and_wheel_actions_resolve() {
+        assert_eq!(
+            CloakDestination::parse_cloak_url("cloak://cloud/gray").unwrap(),
+            CloakDestination::Cloud {
+                sub: CloudSubRoute::Gray,
+            }
+        );
+        assert_eq!(
+            CloakDestination::parse_cloak_url("cloak://work/gray").unwrap(),
+            CloakDestination::work(WorkSubRoute::Gray)
+        );
+        assert_eq!(
+            CloakDestination::parse_cloak_url("cloak://megaeth-gray").unwrap(),
+            CloakDestination::Cloud {
+                sub: CloudSubRoute::Gray,
+            }
+        );
+        assert_eq!(
+            CloakDestination::from_wheel_action("cloud_gray"),
+            Some(CloakDestination::Cloud {
+                sub: CloudSubRoute::Gray,
+            })
+        );
+        assert_eq!(
+            CloakDestination::from_wheel_action("work_gray"),
+            Some(CloakDestination::work(WorkSubRoute::Gray))
+        );
     }
 }

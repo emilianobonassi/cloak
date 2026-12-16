@@ -6,6 +6,9 @@ use cloak_core::app_platform::MalibuHostProposal;
 use cloak_core::arkhai::{
     AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiProposalStatus, format_usd_cents,
 };
+use cloak_core::gray::{
+    GRAY_MEGAETH_CHAIN_ID, GrayCatalogModel, max_supplier_microusd_per_million,
+};
 use cloak_core::imd::CachedImdSnapshot;
 use cloak_core::imd::paid_flow::ImdRequestProposal;
 use cloak_core::notebooks::{NotebookDocument, NotebookPublishStatus};
@@ -32,6 +35,7 @@ pub enum WorkTabId {
     Darkbloom,
     Antseed,
     Malibu,
+    Gray,
     Taskmarket,
     Poidh,
     Arkhai,
@@ -48,6 +52,7 @@ impl WorkTabId {
         Self::Darkbloom,
         Self::Antseed,
         Self::Malibu,
+        Self::Gray,
         Self::Taskmarket,
         Self::Poidh,
         Self::Arkhai,
@@ -68,6 +73,7 @@ impl WorkTabId {
             "darkbloom" => Self::Darkbloom,
             "antseed" => Self::Antseed,
             "malibu" => Self::Malibu,
+            "gray" | "gray-ai" | "gray_ai" | "megaeth-gray" | "megaeth_gray" => Self::Gray,
             "taskmarket" => Self::Taskmarket,
             "poidh" => Self::Poidh,
             "arkhai" | "arkhai-scm" => Self::Arkhai,
@@ -168,7 +174,7 @@ const fn tab(
     }
 }
 
-pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
+pub const WORK_TAB_SPECS: [WorkTabSpec; 13] = [
     tab(
         WorkTabId::Overview,
         "overview",
@@ -228,6 +234,22 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
             "pool model or HF alias",
             ("pool model", "pool models"),
             "All|Online|HF Aliased|MLX Host",
+        ),
+    ),
+    tab(
+        WorkTabId::Gray,
+        "gray",
+        "MegaETH Gray.ai",
+        "Direct API Standard v2.9 pre-flight, BYOC, supplier pricing & @ref tester.",
+        (Earn, AllOs, 1),
+        (
+            "gray",
+            "cloak_gray_describe, cloak_gray_catalog_status, cloak_gray_validate_provider_endpoint, cloak_gray_agent_route_plan",
+        ),
+        (
+            "model ID, vendor, or protocol",
+            ("market model", "market models"),
+            "All|Thin Supply (1)|Model Checked|Confidential|Multi-Protocol",
         ),
     ),
     tab(
@@ -1133,6 +1155,92 @@ impl WorkItemRow {
             public_brief: None,
         }
     }
+
+    pub fn from_gray_market_model(m: &GrayCatalogModel) -> Self {
+        let buyer_in = m.pricing.input_microusd_per_million;
+        let buyer_out = m.pricing.output_microusd_per_million;
+        let sup_in = buyer_in.map(max_supplier_microusd_per_million);
+        let sup_out = buyer_out.map(max_supplier_microusd_per_million);
+        let has_conf = m.providers.iter().any(|p| p.confidential);
+        let facet = if m.provider_count <= 1 {
+            "Thin Supply (1)"
+        } else if has_conf {
+            "Confidential"
+        } else if m.protocols.len() > 1 {
+            "Multi-Protocol"
+        } else if m.model_checked {
+            "Model Checked"
+        } else {
+            "All"
+        };
+        let price_note = match (sup_in, sup_out) {
+            (Some(i), Some(o)) => format!(
+                "Max supplier {} / {} per 1M",
+                format_usd_micros(i),
+                format_usd_micros(o)
+            ),
+            (Some(i), None) => format!("Max supplier {} in / 1M", format_usd_micros(i)),
+            _ => "Set your own price (+5% buyer fee)".into(),
+        };
+        let protos = if m.protocols.is_empty() {
+            "open_ai_chat".into()
+        } else {
+            m.protocols.join(", ")
+        };
+        let mut notes = vec![
+            ("Gray Model ID".into(), m.id.clone()),
+            ("Protocols".into(), protos.clone()),
+            (
+                "Providers Live".into(),
+                human_plural(m.provider_count as usize, "provider", "providers"),
+            ),
+        ];
+        if let (Some(bi), Some(bo)) = (buyer_in, buyer_out) {
+            notes.push((
+                "Buyer Market Rate".into(),
+                format!(
+                    "{} / {} per 1M",
+                    format_usd_micros(bi),
+                    format_usd_micros(bo)
+                ),
+            ));
+        }
+        if let (Some(si), Some(so)) = (sup_in, sup_out) {
+            notes.push((
+                "Max Supplier Price (buyer / 1.05)".into(),
+                format!(
+                    "{} / {} per 1M",
+                    format_usd_micros(si),
+                    format_usd_micros(so)
+                ),
+            ));
+        }
+        if !m.capabilities.is_empty() {
+            notes.push(("Capabilities".into(), m.capabilities.join(", ")));
+        }
+        Self {
+            id: format!("gray-model-{}", m.id),
+            tab: WorkTabId::Gray,
+            title: format!("{} · {}", m.id, m.display_name),
+            subtitle: format!(
+                "{} · {} · {price_note}",
+                human_plural(m.provider_count as usize, "provider", "providers"),
+                protos
+            ),
+            identifier: m.id.clone(),
+            facet: facet.into(),
+            status_label: pick(m.model_checked, "Model Checked", "Live Route").into(),
+            amount_micro_usd: sup_in,
+            amount_display: sup_in.map(|v| format!("{}/1M in", format_usd_micros(v))),
+            chain_id: Some(GRAY_MEGAETH_CHAIN_ID),
+            needs_reconcile: false,
+            flagged_untrusted: false,
+            supports_isolated_draft: false,
+            proposal_operation_id: None,
+            detail_notes: notes,
+            public_brief: None,
+        }
+    }
 }
 
 pub fn parse_canonical_arkhai_quote_line(line: &str) -> Option<(u32, u32, u64, u64)> {
@@ -1608,6 +1716,17 @@ fn preview_one_row(tab: WorkTabId) -> WorkItemRow {
             Some(8453),
             1,
             Some("imd.checkout_paid_order.v3"),
+        ),
+        WorkTabId::Gray => (
+            "gray-model-deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash · 1 provider · Max supplier $0.165 / $0.66 per 1M",
+            "deepseek/deepseek-v4.1-flash",
+            "Model Checked",
+            Some(165_000),
+            Some("$0.165/1M in"),
+            Some(GRAY_MEGAETH_CHAIN_ID),
+            0,
+            None,
         ),
         _ => (
             "preview-01",

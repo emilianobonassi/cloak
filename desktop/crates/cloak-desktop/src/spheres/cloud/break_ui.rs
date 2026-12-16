@@ -194,6 +194,12 @@ pub fn build_cloud_activity_events(mode: BreakUiMode) -> Vec<CloudActivityEvent>
                     "Malibu Apple Silicon",
                     Acct,
                 ),
+                (
+                    "gray",
+                    "deepseek/deepseek-v4.1-flash",
+                    "MegaETH Gray.ai (gCREDIT)",
+                    Acct,
+                ),
                 ("antseed", "qwen3-32b-instruct", "Antseed P2P Buyer", Wal),
                 ("phala", "deepseek-v3-tee", "Phala ACI TEE", Acct),
             ];

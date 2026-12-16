@@ -414,6 +414,48 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
             true,
         )],
     ),
+    cloud_route(
+        ("gray", "Private Cloud"),
+        "MegaETH Gray.ai",
+        "Intel TDX Gateway (gCREDIT)",
+        "api.gray.ai",
+        "Zero-retention Intel TDX gateway settled in MegaETH gCREDIT; upstream hosts see plaintext.",
+        &["Standard"],
+        &[
+            m(
+                "gray:deepseek/deepseek-v4.1-flash",
+                "DeepSeek V4.1 Flash (Gray.ai)",
+                128,
+                173,
+                693,
+                true,
+            ),
+            m(
+                "gray:anthropic/claude-sonnet-5.5",
+                "Claude Sonnet 5.5 (Gray.ai)",
+                1000,
+                3_150,
+                15_750,
+                true,
+            ),
+            m(
+                "gray:anthropic/claude-opus-5.5",
+                "Claude Opus 5.5 (Gray.ai)",
+                1000,
+                5_250,
+                26_250,
+                true,
+            ),
+            m(
+                "gray:openai/gpt-6.3-astra",
+                "GPT-6.3 Astra (Gray.ai)",
+                1000,
+                2_625,
+                15_750,
+                true,
+            ),
+        ],
+    ),
     RouteCatalogDef {
         is_external_loopback: true,
         ..cloud_route(
@@ -637,4 +679,23 @@ pub fn route_by_id(route_id: &str) -> &'static RouteCatalogDef {
         .find(|r| r.route_id == route_id)
         .or_else(|| ROUTE_CATALOG.iter().find(|r| r.route_id == "local"))
         .expect("local route present in ROUTE_CATALOG")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domains::workspace_agent::runtime::map_route_to_door;
+    use cloak_core::DoorRoute;
+
+    #[test]
+    fn gray_ai_is_registered_in_route_catalog_and_door_mapping() {
+        let gray = route_by_id("gray");
+        assert_eq!(gray.route_id, "gray");
+        assert_eq!(gray.destination_host, "api.gray.ai");
+        assert!(gray.models.len() >= 4);
+        assert!(gray.is_allowed(SecurityProfile::PrivateCloud, false));
+        assert!(!gray.is_allowed(SecurityProfile::AnonCloud, false));
+        assert!(!gray.is_allowed(SecurityProfile::LocalOnly, false));
+        assert_eq!(map_route_to_door("gray"), Some(DoorRoute::Gray));
+    }
 }

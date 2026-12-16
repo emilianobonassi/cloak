@@ -835,6 +835,11 @@ pub struct CloudRouteSettings {
     pub pearl_residency: cloak_core::PearlResidency,
     pub pearl_custom_base_url: Option<String>,
     pub pearl_tor: bool,
+    pub gray_routing_mode: cloak_core::GrayRoutingMode,
+    pub gray_trusted_hosts: bool,
+    pub gray_exclude_relay_changes: bool,
+    pub gray_via_tor: bool,
+    pub gray_pin_ref: Option<String>,
     pub spend_policy: SpendPolicy,
     pub security_profile: cloak_core::SecurityProfile,
 }
@@ -846,7 +851,10 @@ impl Default for CloudRouteSettings {
             prime_show_gateway_models: true, openrouter_require_zdr: false, openrouter_allowed_hosts: Vec::new(),
             openrouter_attribution: false, malibu_attribution: false, engy_require_zdr: true, engy_allowed_regions: Vec::new(),
             engy_request_toploc: false, chutes_e2ee_enabled: false, orbio_tor: false, pearl_residency: cloak_core::PearlResidency::Global,
-            pearl_custom_base_url: None, pearl_tor: false, spend_policy: SpendPolicy::enabled_defaults(), security_profile: cloak_core::SecurityProfile::LocalOnly, } } }
+            pearl_custom_base_url: None, pearl_tor: false,
+            gray_routing_mode: cloak_core::GrayRoutingMode::Standard, gray_trusted_hosts: true,
+            gray_exclude_relay_changes: false, gray_via_tor: false, gray_pin_ref: None,
+            spend_policy: SpendPolicy::enabled_defaults(), security_profile: cloak_core::SecurityProfile::LocalOnly, } } }
 impl CloudRouteSettings {
     pub fn from_config(cfg: &CloakConfig) -> Self { Self { near_tor: cfg.firewall_snapshot.near_tor, near_require_signature: cfg.firewall_snapshot.near_require_signature,
             proof_age_secs: cfg.proof_freshness.seconds(), near_require_pq: false, token_tor: cfg.firewall_snapshot.token_tor, venice_all_tiers: cfg.venice_all_tiers,
@@ -857,6 +865,9 @@ impl CloudRouteSettings {
             openrouter_allowed_hosts: cfg.openrouter_allowed_hosts.clone(), openrouter_attribution: cfg.openrouter_attribution, malibu_attribution: cfg.malibu_attribution, engy_require_zdr: cfg.engy_require_zdr,
             engy_allowed_regions: cfg.engy_allowed_regions.clone(), engy_request_toploc: cfg.engy_request_toploc, chutes_e2ee_enabled: cfg.chutes_e2ee_enabled, orbio_tor: cfg.orbio_tor,
             pearl_residency: cfg.pearl_residency, pearl_custom_base_url: cfg.pearl_custom_base_url.clone(), pearl_tor: cfg.pearl_tor,
+            gray_routing_mode: cfg.gray_routing_mode, gray_trusted_hosts: cfg.gray_trusted_hosts,
+            gray_exclude_relay_changes: cfg.gray_exclude_relay_changes, gray_via_tor: cfg.gray_via_tor,
+            gray_pin_ref: cfg.gray_pin_ref.clone(),
             spend_policy: cfg.spend_policy.clone(), security_profile: cfg.security_profile(), } } }
 enum VenicePayer { Key(String), Wallet { address: String, key: WalletSigningKey } }
 /// The helper for `service` (NEAR or Phala), so a missing helper is named for the service asked.
@@ -958,6 +969,7 @@ impl CompositeUpstreamAdapter {
                 | DoorRoute::Chutes
                 | DoorRoute::OrbioGateway
                 | DoorRoute::Pearl
+                | DoorRoute::Gray
         )
     }
     fn map_orbio_err(e: cloak_core::OrbioError) -> DoorFailure {
@@ -982,7 +994,17 @@ impl CompositeUpstreamAdapter {
         if route == DoorRoute::Antseed {
             return crate::openai_compat::CompatTransport::direct();
         }
-        let via_tor = if route == DoorRoute::PrimeInference { s.prime_tor } else if route == DoorRoute::Pearl { s.pearl_tor } else if matches!(route, DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito) { s.orbio_tor } else { s.token_tor }; if via_tor {
+        let via_tor = if route == DoorRoute::PrimeInference {
+            s.prime_tor
+        } else if route == DoorRoute::Pearl {
+            s.pearl_tor
+        } else if route == DoorRoute::Gray {
+            s.gray_via_tor
+        } else if matches!(route, DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito) {
+            s.orbio_tor
+        } else {
+            s.token_tor
+        }; if via_tor {
             Ok(crate::openai_compat::CompatTransport::via_sender(self.venice_sender(true).await?, identity, true)) } else if let Ok(sender) = self.venice_sender(false).await {
             Ok(crate::openai_compat::CompatTransport::via_sender(sender, identity, false)) } else { crate::openai_compat::CompatTransport::direct() } } }
 impl UpstreamAdapter for CompositeUpstreamAdapter {

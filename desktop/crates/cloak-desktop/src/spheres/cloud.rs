@@ -6,6 +6,7 @@
 
 mod break_ui;
 mod detail;
+mod gray;
 mod overview;
 mod schema;
 mod state;

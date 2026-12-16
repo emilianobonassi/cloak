@@ -62,6 +62,7 @@ impl Render for WorkWorkbenchView {
                                 | WorkTabId::Poidh
                                 | WorkTabId::Imd
                                 | WorkTabId::Malibu
+                                | WorkTabId::Gray
                         )
                         && !self.is_network_allowed(&sess)),
                 cx.listener(|this, _, _, cx| this.trigger_refresh(cx)),

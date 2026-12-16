@@ -6,6 +6,7 @@
 //! `ApprovalBindingV3` clear-sign drawer, and dev-only `/break-ui` toggle.
 
 mod darkbloom;
+mod gray;
 mod panels;
 mod schema;
 mod shell;

@@ -5,6 +5,7 @@ pub mod antseed;
 pub mod chutes;
 pub mod deepinfra;
 pub mod engy;
+pub mod gray;
 pub mod malibu;
 pub mod opengradient;
 pub mod openrouter;
@@ -29,6 +30,7 @@ pub use chutes::{
 };
 pub use deepinfra::{DEEPINFRA_API_BASE, DeepInfraHooks};
 pub use engy::{ENGY_API_BASE, EngyHooks, TOPLOC_UNVERIFIED_NOTE, extract_toploc_evidence};
+pub use gray::{GrayHooks, extract_gray_receipt_evidence};
 pub use malibu::{MALIBU_API_BASE, MALIBU_DEFAULT_MODEL, MalibuHooks};
 pub use opengradient::{
     map_opengradient_error, opengradient_models_openai_json, shared_opengradient_service,
@@ -54,6 +56,7 @@ enum CompatProviderHooks {
     Chutes(ChutesStandardHttpsHooks),
     OrbioGateway(OrbioGatewayHooks),
     Pearl(PearlHooks),
+    Gray(GrayHooks),
 }
 
 impl CompatProviderHooks {
@@ -82,6 +85,12 @@ impl CompatProviderHooks {
             }
             DoorRoute::OrbioGateway => Self::OrbioGateway(OrbioGatewayHooks),
             DoorRoute::Pearl => Self::Pearl(PearlHooks { residency: s.pearl_residency, custom_base_url: s.pearl_custom_base_url.clone() }),
+            DoorRoute::Gray => Self::Gray(GrayHooks {
+                routing_mode: s.gray_routing_mode,
+                trusted_hosts: s.gray_trusted_hosts,
+                exclude_relay_changes: s.gray_exclude_relay_changes,
+                pin_ref: s.gray_pin_ref.clone(),
+            }),
             _ => return Err(DoorFailure::invalid_upstream()),
         })
     }
@@ -97,6 +106,7 @@ macro_rules! delegate_compat_hooks {
             Self::Antseed(h) => h.$method($($arg),*),
             Self::Chutes(h) => h.$method($($arg),*),
             Self::OrbioGateway(h) => h.$method($($arg),*), Self::Pearl(h) => h.$method($($arg),*),
+            Self::Gray(h) => h.$method($($arg),*),
         }
     };
 }
@@ -159,6 +169,8 @@ pub fn compat_postprocess_with_evidence(
     };
     let evidence = if !is_models && route == DoorRoute::Engy {
         extract_toploc_evidence(resp_headers, &out)
+    } else if !is_models && route == DoorRoute::Gray {
+        extract_gray_receipt_evidence(resp_headers)
     } else {
         cloak_core::EvidenceStatus::None
     };

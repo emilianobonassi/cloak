@@ -391,6 +391,23 @@ impl DesktopService {
             .unwrap_or_else(|| g.workspace_agent.workspace_root.clone())
     }
 
+    /// Strictly read-only lookup of a saved provider API key (never creates files or mutates RO host dir).
+    pub fn lookup_provider_api_key(&self, route_id: &str) -> Result<Option<String>, String> {
+        let (ws_root, ro_dir) = {
+            let g = self.inner.lock().expect("service lock");
+            (
+                g.workspace_agent.workspace_root.clone(),
+                g.readonly_host_dir.clone(),
+            )
+        };
+        crate::domains::workspace_agent::runtime::load_provider_api_key_readonly(
+            route_id,
+            &ws_root,
+            ro_dir.as_deref(),
+        )
+        .map(|opt| opt.map(|(key, _)| key))
+    }
+
     pub fn subscribe(&self, capacity: usize) -> Arc<Mutex<EventSubscriber>> {
         let mut g = self.inner.lock().expect("service lock");
         let cursor = g.ledger.last_audit_seq().unwrap_or(0);

@@ -97,6 +97,7 @@ pub fn cloud_tabs_for_profile(profile: SecurityProfile) -> &'static [&'static st
             "Prime",
             "OpenRouter",
             "Malibu Client",
+            "MegaETH Gray.ai",
             "Activity",
         ],
     }
@@ -136,6 +137,12 @@ pub const LOCAL_WORK_INTEGRATIONS: &[LocalWorkIntegration] = &[
         label: "Malibu",
         category: "Earn & Compute",
         scope_note: "Client shared route pending; MLX Host macOS-only",
+    },
+    LocalWorkIntegration {
+        id: "gray",
+        label: "MegaETH Gray.ai",
+        category: "Earn & Compute",
+        scope_note: "Shared route (macOS / Win / Linux)",
     },
     LocalWorkIntegration {
         id: "taskmarket",

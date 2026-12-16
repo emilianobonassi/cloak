@@ -46,6 +46,7 @@ pub mod firewall;
 pub mod firewall_demo;
 pub mod gguf;
 pub mod gguf_scan;
+pub mod gray;
 pub mod hardware_policy;
 pub mod hermes;
 pub mod hyperv_guest;
@@ -255,6 +256,24 @@ pub use benchmarks::{
     score_tool_call_response, sign_payload, sign_payload_at_key_path, sign_payload_with_key,
     submission_endpoint_url, submit_envelope, submit_envelope_with_agent, suite_request_bodies,
     validate_payload, validate_strict_json_object, verify_envelope,
+};
+pub use gray::{
+    GRAY_ACTIVITY_CONSOLE_URL, GRAY_ANTHROPIC_BASE, GRAY_API_BASE, GRAY_API_ORIGIN,
+    GRAY_BRAND_MARK_SVG_PATH, GRAY_CATALOG_URL, GRAY_CONSOLE_ORIGIN, GRAY_CREDITS_CONSOLE_URL,
+    GRAY_DEFAULT_MODEL, GRAY_DOCS_URL, GRAY_GCREDIT_CONTRACT, GRAY_GEMINI_BASE,
+    GRAY_INCIDENTS_CONSOLE_URL, GRAY_INCIDENTS_URL, GRAY_KEY_URL, GRAY_KEYS_CONSOLE_URL,
+    GRAY_LANE_VERIFY_URL, GRAY_LANE_VERIFY_VERSION, GRAY_MEGAETH_CHAIN_ID,
+    GRAY_MEGAETH_USDM_ADDRESS, GRAY_MODELS_CONSOLE_URL, GRAY_MODELS_URL, GRAY_PROVIDE_SETUP_URL,
+    GRAY_PROVIDER_GUIDE_URL, GRAY_PROVIDER_STANDARD_URL, GrayAgentRoutePlan, GrayCatalogModel,
+    GrayCatalogSnapshot, GrayClauseCheck, GrayDisclosureFacts, GrayEndpointProbeResult,
+    GrayEndpointValidationInput, GrayEndpointValidationReport, GrayHarnessRecipe,
+    GrayIncidentSummary, GrayKeyStatus, GrayMatchedSelfRoute, GrayModelPricing,
+    GrayProviderAuthHeader, GrayProviderOffer, GrayProviderProtocol, GrayRoutePlanInput,
+    GrayRoutingHeaderConfig, GrayRoutingMode, build_gray_agent_route_plan, contains_gray_secret,
+    fetch_gray_catalog_snapshot, fetch_gray_key_status, find_routes_for_ref,
+    is_valid_gray_ref_hex, load_cached_gray_catalog_snapshot, max_supplier_microusd_per_million,
+    parse_gray_catalog_snapshot, probe_gray_provider_endpoint, save_cached_gray_catalog_snapshot,
+    validate_gray_provider_endpoint,
 };
 pub use bridge::{
     ArcBridgeJournal, ArcBridgeSnapshot, BAD_QUOTE_WORDS, BridgeAsset, BridgeExecutionKind,

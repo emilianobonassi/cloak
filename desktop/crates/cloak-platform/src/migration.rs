@@ -150,6 +150,13 @@ pub const MACOS_PROVIDER_KEYCHAIN_SERVICES: &[LegacyKeychainEntrySpec] = &[
         false,
     ),
     kc(
+        "gray",
+        "sh.regents.cloak.gray",
+        "gray",
+        "Cloud Provider",
+        false,
+    ),
+    kc(
         "marimohub",
         "sh.regents.cloak.marimohub",
         "marimohub",

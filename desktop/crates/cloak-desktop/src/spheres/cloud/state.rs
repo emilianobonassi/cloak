@@ -6,6 +6,10 @@ use super::schema::{CloudProviderKey, CloudTab, is_cloud_tab_allowed};
 use chrono::Utc;
 use cloak_core::bridge::BridgeAsset;
 use cloak_core::cloud_usage::ActivityRangeFilter;
+use cloak_core::gray::{
+    GRAY_DEFAULT_MODEL, GrayCatalogSnapshot, GrayKeyStatus, GrayRoutingHeaderConfig,
+    GrayRoutingMode,
+};
 use cloak_core::pearl::{
     PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency, StorePromptsPosture,
     validate_custom_base_url,
@@ -121,6 +125,22 @@ pub struct CloudUiState {
     pub malibu_selected_model: String,
     pub malibu_attribution: bool,
     pub malibu_agent_route_note: Option<StampedNote>,
+    pub gray_selected_model: String,
+    pub gray_routing_mode: GrayRoutingMode,
+    pub gray_trusted_hosts: bool,
+    pub gray_exclude_relay_changes: bool,
+    pub gray_via_tor: bool,
+    pub gray_pin_ref_draft: String,
+    pub gray_pin_ref_input: Option<Entity<InputState>>,
+    pub gray_model_filter: String,
+    pub gray_model_filter_input: Option<Entity<InputState>>,
+    pub gray_catalog: Option<GrayCatalogSnapshot>,
+    pub gray_catalog_loading: bool,
+    pub gray_catalog_error: Option<String>,
+    pub gray_key_status: Option<GrayKeyStatus>,
+    pub gray_key_loading: bool,
+    pub gray_key_error: Option<String>,
+    pub gray_agent_route_note: Option<StampedNote>,
     pub pearl_residency: PearlResidency,
     pub pearl_saved_custom_url: Option<String>,
     pub pearl_custom_url_draft: String,
@@ -190,6 +210,22 @@ impl Default for CloudUiState {
             malibu_selected_model: "glm-5.3-flash-uncensored".into(),
             malibu_attribution: false,
             malibu_agent_route_note: None,
+            gray_selected_model: GRAY_DEFAULT_MODEL.into(),
+            gray_routing_mode: GrayRoutingMode::Standard,
+            gray_trusted_hosts: true,
+            gray_exclude_relay_changes: false,
+            gray_via_tor: false,
+            gray_pin_ref_draft: String::new(),
+            gray_pin_ref_input: None,
+            gray_model_filter: String::new(),
+            gray_model_filter_input: None,
+            gray_catalog: None,
+            gray_catalog_loading: false,
+            gray_catalog_error: None,
+            gray_key_status: None,
+            gray_key_loading: false,
+            gray_key_error: None,
+            gray_agent_route_note: None,
             pearl_residency: PearlResidency::EnterpriseEu,
             pearl_saved_custom_url: None,
             pearl_custom_url_draft: String::new(),
@@ -252,6 +288,9 @@ impl CloudUiState {
             Some("deepinfra") => CloudTab::Provider(P::DeepInfra),
             Some("akash" | "akashml" | "akash_ml") => CloudTab::Provider(P::AkashMl),
             Some("malibu") => CloudTab::Provider(P::Malibu),
+            Some("gray" | "gray-ai" | "gray_ai" | "megaeth-gray" | "megaeth_gray") => {
+                CloudTab::Provider(P::Gray)
+            }
             Some("antseed" | "antseed_buyer") => CloudTab::Provider(P::Antseed),
             Some("chutes") => CloudTab::Provider(P::Chutes),
             Some("blackthorn" | "arcium") => CloudTab::Provider(P::Blackthorn),
@@ -279,6 +318,26 @@ impl CloudUiState {
             engy_require_zdr: self.engy_require_zdr,
             prime_show_gateway: self.prime_show_gateway,
             chutes_e2ee_enabled: self.chutes_e2ee_enabled,
+            gray_tor: self.gray_via_tor,
+            gray_trusted_hosts: self.gray_trusted_hosts,
+        }
+    }
+
+    pub fn gray_routing_config(&self) -> GrayRoutingHeaderConfig {
+        let pin = self.gray_pin_ref_draft.trim();
+        GrayRoutingHeaderConfig {
+            mode: self.gray_routing_mode,
+            trusted_hosts: self.gray_trusted_hosts,
+            exclude_relay_changes: self.gray_exclude_relay_changes,
+            allow_fallbacks: pin.is_empty(),
+            session_affinity: true,
+            only_refs: if pin.is_empty() {
+                Vec::new()
+            } else {
+                vec![pin.to_owned()]
+            },
+            max_input_microusd_per_million: None,
+            max_output_microusd_per_million: None,
         }
     }
 
@@ -307,12 +366,13 @@ impl CloudUiState {
         });
     }
 
-    fn note_slots(&self) -> [&Option<StampedNote>; 5] {
+    fn note_slots(&self) -> [&Option<StampedNote>; 6] {
         [
             &self.orbio_pkce_status,
             &self.openrouter_pkce_status,
             &self.bridge_status_note,
             &self.malibu_agent_route_note,
+            &self.gray_agent_route_note,
             &self.status_notice,
         ]
     }
@@ -393,11 +453,18 @@ impl CloudUiState {
             &mut self.openrouter_pkce_status,
             &mut self.bridge_status_note,
             &mut self.malibu_agent_route_note,
+            &mut self.gray_agent_route_note,
             &mut self.status_notice,
         ] {
             if clear || slot.as_ref().is_some_and(|n| n.stamp != stamp) {
                 *slot = None;
             }
+        }
+        if clear || (self.gray_via_tor && !tor) {
+            self.gray_catalog_loading = false;
+            self.gray_key_loading = false;
+            self.gray_key_status = None;
+            self.gray_key_error = None;
         }
         stamp
     }

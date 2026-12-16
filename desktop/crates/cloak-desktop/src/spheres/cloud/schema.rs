@@ -37,6 +37,7 @@ pub enum CloudProviderKey {
     DeepInfra,
     AkashMl,
     Malibu,
+    Gray,
     Antseed,
     Chutes,
     Blackthorn,
@@ -119,6 +120,11 @@ const PROVIDER_META: &[(&str, &str, &str)] = &[
         "Apple Silicon MLX inference pool with coding-agent routing.",
     ),
     (
+        "gray",
+        "Gray.ai",
+        "Intel TDX zero-retention gateway settled in MegaETH gCREDIT (USDm / Base USDC / cards).",
+    ),
+    (
         "antseed",
         "Antseed",
         "Local P2P buyer proxy (127.0.0.1:8377/v1, auth: none) over clearnet serving peers.",
@@ -152,6 +158,7 @@ impl CloudProviderKey {
         Self::DeepInfra,
         Self::AkashMl,
         Self::Malibu,
+        Self::Gray,
         Self::Antseed,
         Self::Chutes,
         Self::Blackthorn,

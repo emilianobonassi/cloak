@@ -65,6 +65,7 @@ impl WorkWorkbenchView {
             T::Darkbloom => self.render_darkbloom_panel(sess, cx),
             T::Antseed => self.render_antseed_panel(sess, cx).into_any_element(),
             T::Malibu => self.render_malibu_panel(sess, cx).into_any_element(),
+            T::Gray => self.render_gray_panel(sess, cx).into_any_element(),
             T::Taskmarket => self.render_taskmarket_panel(sess, cx).into_any_element(),
             T::Poidh => self.render_poidh_panel(sess, cx).into_any_element(),
             T::Arkhai => self.render_arkhai_panel(sess, cx).into_any_element(),

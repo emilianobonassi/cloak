@@ -5,7 +5,7 @@ export type FirewallRewriteMode = "review" | "automatic" | "off";
 export type DoorRoute =
   | "local" | "near" | "venice" | "tempo" | "surplus" | "zkapi"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
-  | "malibu" | "antseed" | "chutes" | "phala" | "pearl"
+  | "malibu" | "gray" | "antseed" | "chutes" | "phala" | "pearl"
   | "orbio_incognito" | "orbio_gateway"
   | "opengradient_private" | "opengradient_verified";
 export type TripwireDecision = "block" | "scrubAndSend" | "rerouteLocal";

@@ -55,7 +55,7 @@ fn attested_shell(
         .child(grouped_rows(group_id, rows, cx))
 }
 
-fn tor_blocked_banner(provider: &str, cx: &App) -> Div {
+pub(super) fn tor_blocked_banner(provider: &str, cx: &App) -> Div {
     banner(
         NoticeTone::SecurityOrange,
         format!("{provider} Tor routing enabled, but Tor is stopped"),
@@ -132,7 +132,11 @@ fn static_provider_rows(
 }
 
 impl WorkspaceWindow {
-    fn live_cloud_stamp(&self, st: &CloudUiState, cx: &Context<Self>) -> CloudPostureStamp {
+    pub(super) fn live_cloud_stamp(
+        &self,
+        st: &CloudUiState,
+        cx: &Context<Self>,
+    ) -> CloudPostureStamp {
         let s = self.session.read(cx);
         let eff = if s.offline_session_enforced {
             SecurityProfile::LocalOnly
@@ -148,7 +152,10 @@ impl WorkspaceWindow {
         )
     }
 
-    fn live_cloud_ctx(&self, cx: &mut Context<Self>) -> (CloudUiState, CloudPostureStamp) {
+    pub(super) fn live_cloud_ctx(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (CloudUiState, CloudPostureStamp) {
         let snap = cx
             .default_global::<CloudSphereGlobal>()
             .read_for(&self.window_id);
@@ -156,7 +163,7 @@ impl WorkspaceWindow {
         (snap, live)
     }
 
-    fn cloud_sw(
+    pub(super) fn cloud_sw(
         &self,
         id: &'static str,
         title: &'static str,
@@ -176,7 +183,7 @@ impl WorkspaceWindow {
         )
     }
 
-    fn cloud_tor_sw(
+    pub(super) fn cloud_tor_sw(
         &self,
         id: &'static str,
         title: &'static str,
@@ -199,7 +206,7 @@ impl WorkspaceWindow {
         )
     }
 
-    fn cloud_ch<T: Copy + PartialEq + 'static>(
+    pub(super) fn cloud_ch<T: Copy + PartialEq + 'static>(
         &self,
         title: &'static str,
         sub: impl Into<SharedString>,
@@ -522,6 +529,11 @@ impl WorkspaceWindow {
             K::Malibu => {
                 return self
                     .render_malibu_panel(schema, ui, stamp, cx)
+                    .into_any_element();
+            }
+            K::Gray => {
+                return self
+                    .render_gray_panel(schema, ui, stamp, cx)
                     .into_any_element();
             }
             K::Blackthorn => {

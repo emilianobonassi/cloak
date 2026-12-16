@@ -197,6 +197,7 @@ pub(crate) fn map_route_to_door(route_id: &str) -> Option<DoorRoute> {
         "opengradient_verified" => DoorRoute::OpenGradientVerified,
         "phala" => DoorRoute::Phala,
         "pearl" => DoorRoute::Pearl,
+        "gray" => DoorRoute::Gray,
         _ => return None,
     })
 }
@@ -858,7 +859,7 @@ fn with_readonly_credential_stores<T>(
 
 /// Reads an optional provider API key without ever mutating an external `readonly_host_dir`.
 /// Returns `(key, sourced_from_readonly_host_dir)`.
-fn load_provider_api_key_readonly(
+pub(crate) fn load_provider_api_key_readonly(
     route_id: &str,
     workspace_root: &Path,
     readonly_host_dir: Option<&Path>,
@@ -1037,6 +1038,7 @@ fn route_wants_tor(
     match door_route {
         DoorRoute::PrimeInference => settings.prime_tor,
         DoorRoute::Pearl => settings.pearl_tor,
+        DoorRoute::Gray => settings.gray_via_tor,
         DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito => settings.orbio_tor,
         DoorRoute::Near => settings.near_tor,
         _ => settings.token_tor,
@@ -1605,6 +1607,7 @@ pub(crate) fn prepare_ask_dispatch(
             | DoorRoute::Chutes
             | DoorRoute::OrbioGateway
             | DoorRoute::Pearl
+            | DoorRoute::Gray
     ) {
         let auth = if provider_def.auth_type == ProviderAuthType::None {
             CloudCompatAuth::None
