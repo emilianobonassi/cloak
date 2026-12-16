@@ -183,7 +183,7 @@ struct NearEnclavesBrokerHardeningTests {
             {"role": "user", "content": "hello", "extra_secret": "drop-me"}
           ],
           "tools": [
-            {"type": "function", "function": {"name": "search", "description": "Find docs", "parameters": {"type": "object"}, "strict": true}},
+            {"type": "function", "function": {"name": "search", "description": "Find docs", "parameters": {"type": "object"}, "strict": true, "extra_fn": 1}},
             {"type": "code_interpreter"}
           ],
           "tool_choice": {"type": "function", "function": {"name": "search", "bogus": 1}}
@@ -204,7 +204,8 @@ struct NearEnclavesBrokerHardeningTests {
         let tools = try #require(clean["tools"] as? [[String: Any]])
         #expect(tools.count == 1)
         let fn = try #require(tools[0]["function"] as? [String: Any])
-        #expect(fn["strict"] == nil)
+        #expect(fn["strict"] as? Bool == true)
+        #expect(fn["extra_fn"] == nil)
 
         // Empty messages must fail closed with sent == false.
         let emptyMessages = Data(#"{"model":"Qwen/Qwen3.8-27B","messages":[]}"#.utf8)

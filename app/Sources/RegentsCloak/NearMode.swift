@@ -128,6 +128,7 @@ final class NearMode: NearKeyedMode {
         return now.timeIntervalSince(p.passedAt) >= limit
     }
 
+    var currentCheckGeneration: UInt64 { checkGeneration }
     var route: NearRoute? { resolveRoute(allowed: settings.effectiveSecurityProfile.allowsNear, useTor: settings.nearTor) }
 
     func clearSensitiveState() {
@@ -147,7 +148,8 @@ final class NearMode: NearKeyedMode {
         hasLoadedLiveModels = false
         models = NearModel.defaultCatalog
     }
-    func recordVerifiedProof(_ proof: NearProof, model: String, route: NearRoute) {
+    func recordVerifiedProof(_ proof: NearProof, model: String, route: NearRoute, generation: UInt64) {
+        guard checkGeneration == generation, self.route == route, !settings.offlineSessionEnforced else { return }
         let target = allowedModelIDs.contains(model) ? model : selectedModelID
         proofsByModel[target] = proof
         recordCryptoSession(from: proof, route: route)
@@ -159,7 +161,10 @@ final class NearMode: NearKeyedMode {
         activeStreamTasks[turn]?.cancel()
     }
     func noteKeyVerified() { if hasKey == true { keyVerification = .verified } }
-    func noteKeyRejected() { if hasKey == true { keyVerification = .rejected } }
+    func noteKeyRejected(generation: UInt64? = nil) {
+        if let generation, checkGeneration != generation { return }
+        if hasKey == true { keyVerification = .rejected }
+    }
 
     func refreshModels(force: Bool = false) async {
         guard let route, (!loadingModels || force), (!hasLoadedLiveModels || force) else { return }

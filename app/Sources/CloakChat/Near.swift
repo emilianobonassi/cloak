@@ -298,6 +298,7 @@ public actor Near {
                 var cf: [String: Any] = ["name": name]
                 if let d = fn["description"] as? String { cf["description"] = d }
                 if let p = fn["parameters"], !(p is NSNull) { cf["parameters"] = p }
+                if let s = fn["strict"] as? Bool { cf["strict"] = s }
                 return ["type": "function", "function": cf]
             }
             if cleanTools.isEmpty { payload.removeValue(forKey: "tools"); payload.removeValue(forKey: "tool_choice") } else { payload["tools"] = cleanTools }

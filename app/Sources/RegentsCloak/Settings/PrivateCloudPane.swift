@@ -550,24 +550,44 @@ private struct CloudAPIKeyRow: View {
 
         static func forMode<M: KeyMode>(_ mode: M, id: String, label: String) -> Ops {
             Ops(
-                id: id, label: label, inlineLabel: false, confirmRemove: true,
-                route: nil, allowNetwork: false, torBlocked: false, chutesE2EE: false,
+                id: id,
+                label: label,
+                inlineLabel: false,
+                confirmRemove: true,
+                route: nil,
+                allowNetwork: false,
+                torBlocked: false,
+                chutesE2EE: false,
                 load: {
                     try await mode.find()
                     return mode.hasKey == true
                 },
-                save: { try await mode.save($0) }, remove: { try await mode.remove() }
+                save: { try await mode.save($0) },
+                remove: { try await mode.remove() }
             )
         }
 
         static func forCompat(
-            id: String, keychain: ProviderKeychain, route: Door.MacRoute, label: String,
-            allowNetwork: Bool, torBlocked: Bool, chutesE2EE: Bool
+            id: String,
+            keychain: ProviderKeychain,
+            route: Door.MacRoute,
+            label: String,
+            allowNetwork: Bool,
+            torBlocked: Bool,
+            chutesE2EE: Bool
         ) -> Ops {
             Ops(
-                id: id, label: label, inlineLabel: true, confirmRemove: false,
-                route: route, allowNetwork: allowNetwork, torBlocked: torBlocked, chutesE2EE: chutesE2EE,
-                load: { try await keychain.has() }, save: { try await keychain.store($0) }, remove: { try await keychain.remove() }
+                id: id,
+                label: label,
+                inlineLabel: true,
+                confirmRemove: false,
+                route: route,
+                allowNetwork: allowNetwork,
+                torBlocked: torBlocked,
+                chutesE2EE: chutesE2EE,
+                load: { try await keychain.has() },
+                save: { try await keychain.store($0) },
+                remove: { try await keychain.remove() }
             )
         }
     }

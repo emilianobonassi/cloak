@@ -50,9 +50,18 @@ impl NearRoute {
     pub tls_key_exchange: Option<String>, pub hybrid_pqc: bool, }
 impl NearAttestationProof {
     pub fn summary(&self) -> String {
-        let s = if self.model_servers == 1 { "1 server".into() } else { format!("{} servers", self.model_servers) };
-        let g = if self.gpus == 1 { "1 GPU".into() } else { format!("{} GPUs", self.gpus) };
-        format!("Intel TDX + GPU TEE ({s}, {g} · E2EE v4{})", if self.hybrid_pqc { " · PQ-TLS" } else { "" })
+        let s = if self.model_servers == 1 {
+            "1 server".into()
+        } else {
+            format!("{} servers", self.model_servers)
+        };
+        let g = if self.gpus == 1 {
+            "1 GPU".into()
+        } else {
+            format!("{} GPUs", self.gpus)
+        };
+        let pq = if self.hybrid_pqc { " · PQ-TLS" } else { "" };
+        format!("Intel TDX + GPU TEE ({s}, {g} · E2EE v4{pq})")
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct PhalaProof { pub passed_at: u64, pub keyset_digest: String,
@@ -787,69 +796,147 @@ fn phala_door_body(body: &[u8]) -> Result<Vec<u8>, DoorFailure> { let Ok(Value::
     if fields.get("model").and_then(Value::as_str).is_none_or(|m| m.trim().is_empty() || m == "cloak-local") { fields.insert("model".into(), json!(DEFAULT_PHALA_MODEL)); }
     Ok(Value::Object(fields).to_string().into_bytes()) }
 const NEAR_TOP_KEYS: &[&str] = &[
-    "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "seed", "stop",
-    "presence_penalty", "frequency_penalty", "parallel_tool_calls",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "n",
+    "seed",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "parallel_tool_calls",
 ];
+
 const NEAR_MSG_KEYS: &[&str] = &[
-    "role", "tool_call_id", "content", "name", "reasoning_content", "reasoning", "refusal", "tool_calls",
+    "role",
+    "tool_call_id",
+    "content",
+    "name",
+    "reasoning_content",
+    "reasoning",
+    "refusal",
+    "tool_calls",
 ];
+
 fn clean_near_tool_call(val: &Value) -> Option<Value> {
     let obj = val.as_object()?;
     let func = obj.get("function")?.as_object()?;
     let name = func.get("name")?.as_str()?;
-    let args = func.get("arguments").and_then(Value::as_str).unwrap_or("{}");
-    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("function");
+    let args = func
+        .get("arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("function");
     let mut tc = serde_json::Map::from_iter([
         ("type".into(), json!(kind)),
-        ("function".into(), json!({ "name": name, "arguments": args })),
+        (
+            "function".into(),
+            json!({ "name": name, "arguments": args }),
+        ),
     ]);
-    if let Some(id) = obj.get("id").and_then(Value::as_str) { tc.insert("id".into(), json!(id)); }
-    if let Some(idx) = obj.get("index").and_then(Value::as_u64) { tc.insert("index".into(), json!(idx)); }
+    if let Some(id) = obj.get("id").and_then(Value::as_str) {
+        tc.insert("id".into(), json!(id));
+    }
+    if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
+        tc.insert("index".into(), json!(idx));
+    }
     Some(Value::Object(tc))
 }
+
 fn clean_near_tool(val: &Value) -> Option<Value> {
     let obj = val.as_object()?;
-    if obj.get("type").and_then(Value::as_str) != Some("function") { return None; }
+    if obj.get("type").and_then(Value::as_str) != Some("function") {
+        return None;
+    }
     let func = obj.get("function")?.as_object()?;
-    let mut cf = serde_json::Map::from_iter([("name".into(), json!(func.get("name")?.as_str()?))]);
-    if let Some(d) = func.get("description").and_then(Value::as_str) { cf.insert("description".into(), json!(d)); }
-    if let Some(p) = func.get("parameters").filter(|p| !p.is_null()) { cf.insert("parameters".into(), p.clone()); }
-    if let Some(s) = func.get("strict").and_then(Value::as_bool) { cf.insert("strict".into(), json!(s)); }
+    let name = func.get("name")?.as_str()?;
+    let mut cf = serde_json::Map::from_iter([("name".into(), json!(name))]);
+    if let Some(d) = func.get("description").and_then(Value::as_str) {
+        cf.insert("description".into(), json!(d));
+    }
+    if let Some(p) = func.get("parameters").filter(|p| !p.is_null()) {
+        cf.insert("parameters".into(), p.clone());
+    }
+    if let Some(s) = func.get("strict").and_then(Value::as_bool) {
+        cf.insert("strict".into(), json!(s));
+    }
     Some(json!({ "type": "function", "function": Value::Object(cf) }))
 }
+
 /// Strips OpenAI client extensions rejected by `cloak-near`'s strict E2EE v4 schema.
-pub fn sanitize_near_door_body(body: &[u8], stream: bool) -> Result<(String, Vec<u8>), DoorFailure> {
+pub fn sanitize_near_door_body(
+    body: &[u8],
+    stream: bool,
+) -> Result<(String, Vec<u8>), DoorFailure> {
     let Ok(Value::Object(raw)) = serde_json::from_slice::<Value>(body) else {
         return Err(DoorFailure::invalid("The body must be a JSON object."));
     };
     let Some(raw_msgs) = raw.get("messages").and_then(Value::as_array) else {
-        return Err(DoorFailure::invalid("NEAR chat request must include a messages array."));
+        return Err(DoorFailure::invalid(
+            "NEAR chat request must include a nonempty messages array.",
+        ));
     };
-    let model = raw.get("model").and_then(Value::as_str).map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "cloak-local").unwrap_or(DEFAULT_NEAR_MODEL).to_string();
-    let mut out: serde_json::Map<String, Value> = raw.iter()
+    let model = raw
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "cloak-local")
+        .unwrap_or(DEFAULT_NEAR_MODEL)
+        .to_string();
+    let mut out: serde_json::Map<String, Value> = raw
+        .iter()
         .filter(|(k, v)| NEAR_TOP_KEYS.contains(&k.as_str()) && !v.is_null())
-        .map(|(k, v)| (k.clone(), v.clone())).collect();
-    let msgs = raw_msgs.iter().filter_map(Value::as_object).map(|msg| {
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut msgs = Vec::with_capacity(raw_msgs.len());
+    for item in raw_msgs {
+        let Some(msg) = item.as_object() else {
+            return Err(DoorFailure::invalid(
+                "Each NEAR chat message must be a JSON object.",
+            ));
+        };
         let mut cm = serde_json::Map::new();
-        for (k, v) in msg.iter().filter(|(k, v)| NEAR_MSG_KEYS.contains(&k.as_str()) && !v.is_null()) {
+        for (k, v) in msg
+            .iter()
+            .filter(|(k, v)| NEAR_MSG_KEYS.contains(&k.as_str()) && !v.is_null())
+        {
             if k == "tool_calls" {
                 if let Some(calls) = v.as_array() {
-                    cm.insert(k.clone(), Value::Array(calls.iter().filter_map(clean_near_tool_call).collect()));
+                    let cleaned = calls.iter().filter_map(clean_near_tool_call).collect();
+                    cm.insert(k.clone(), Value::Array(cleaned));
                 }
-            } else { cm.insert(k.clone(), v.clone()); }
+            } else {
+                cm.insert(k.clone(), v.clone());
+            }
         }
-        Value::Object(cm)
-    }).collect();
+        msgs.push(Value::Object(cm));
+    }
+    if msgs.is_empty() {
+        return Err(DoorFailure::invalid(
+            "NEAR chat request must include a nonempty messages array.",
+        ));
+    }
     out.insert("messages".into(), Value::Array(msgs));
     if let Some(tools) = raw.get("tools").and_then(Value::as_array) {
         let cleaned: Vec<Value> = tools.iter().filter_map(clean_near_tool).collect();
         if !cleaned.is_empty() {
             out.insert("tools".into(), Value::Array(cleaned));
             if let Some(tc) = raw.get("tool_choice") {
-                if tc.is_string() { out.insert("tool_choice".into(), tc.clone()); }
-                else if let Some(n) = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
-                    out.insert("tool_choice".into(), json!({ "type": "function", "function": { "name": n } }));
+                if tc.is_string() {
+                    out.insert("tool_choice".into(), tc.clone());
+                } else if let Some(n) = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    out.insert(
+                        "tool_choice".into(),
+                        json!({ "type": "function", "function": { "name": n } }),
+                    );
                 }
             }
         }
@@ -857,11 +944,20 @@ pub fn sanitize_near_door_body(body: &[u8], stream: bool) -> Result<(String, Vec
     out.insert("model".into(), Value::String(model.clone()));
     out.insert("stream".into(), Value::Bool(stream));
     if stream {
-        let inc = raw.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool).unwrap_or(true);
+        let inc = raw
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         out.insert("stream_options".into(), json!({ "include_usage": inc }));
     }
-    let bytes = serde_json::to_vec(&Value::Object(out))
-        .map_err(|e| DoorFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "near_encode_failed", e.to_string()))?;
+    let bytes = serde_json::to_vec(&Value::Object(out)).map_err(|e| {
+        DoorFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "near_encode_failed",
+            e.to_string(),
+        )
+    })?;
     Ok((model, bytes))
 }
 /// A helper stop before anything reached the provider is relabelled so the spend hold is released.
@@ -1680,6 +1776,14 @@ mod tests { use super::*;
 
         assert!(sanitize_near_door_body(b"not json", false).is_err());
         assert!(sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B"}"#, false).is_err());
+        assert!(
+            sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B","messages":[]}"#, false)
+                .is_err()
+        );
+        assert!(
+            sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B","messages":[123]}"#, false)
+                .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -1696,21 +1800,53 @@ mod tests { use super::*;
         );
         std::fs::write(&mock, script).unwrap();
         std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut creds = EncryptedCredentialStore::open(dir.path().join("creds.sealed"), SecretStore::new(dir.path())).unwrap();
+        let mut creds = EncryptedCredentialStore::open(
+            dir.path().join("creds.sealed"),
+            SecretStore::new(dir.path()),
+        )
+        .unwrap();
         creds.set_near_api_key(Some("near-live-key".into())).unwrap();
         let creds = Arc::new(Mutex::new(creds));
-        let settings = Arc::new(Mutex::new(CloudRouteSettings { near_tor: false, near_require_signature: true, ..Default::default() }));
+        let settings = Arc::new(Mutex::new(CloudRouteSettings {
+            near_tor: false,
+            near_require_signature: true,
+            ..Default::default()
+        }));
         let source = mock.clone();
-        let adapter = CompositeUpstreamAdapter::new(Arc::new(LoopbackUpstreamAdapter::new(None).unwrap()), creds, settings)
-            .with_near_client(Arc::new(move |_| { let m = source.clone(); Box::pin(async move { Ok(NearSidecarClient::new(m)) }) }));
+        let adapter = CompositeUpstreamAdapter::new(
+            Arc::new(LoopbackUpstreamAdapter::new(None).unwrap()),
+            creds,
+            settings,
+        )
+        .with_near_client(Arc::new(move |_| {
+            let m = source.clone();
+            Box::pin(async move { Ok(NearSidecarClient::new(m)) })
+        }));
         let coding_req = br#"{"model":"cloak-local","stream":true,"store":false,"user":"claude-code","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
-        let mut rx = adapter.complete_stream(DoorRoute::Near, coding_req, &fresh_64_hex_identity(), None).await.unwrap();
+        let mut rx = adapter
+            .complete_stream(
+                DoorRoute::Near,
+                coding_req,
+                &fresh_64_hex_identity(),
+                None,
+            )
+            .await
+            .unwrap();
         let mut out = String::new();
         while let Some(ev) = rx.recv().await {
-            if let crate::provider_stream::StreamEvent::TextDelta { text } = ev { out.push_str(&text); }
+            if let crate::provider_stream::StreamEvent::TextDelta { text } = ev {
+                out.push_str(&text);
+            }
         }
         assert_eq!(out, "Verified coding answer");
-        let sent_line: Value = serde_json::from_str(std::fs::read_to_string(&captured).unwrap().lines().next().unwrap()).unwrap();
+        let sent_line: Value = serde_json::from_str(
+            std::fs::read_to_string(&captured)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(sent_line["request"], json!("ask"));
         assert_eq!(sent_line["require_signature"], json!(true));
         assert_eq!(sent_line["body"]["stream"], json!(false));
