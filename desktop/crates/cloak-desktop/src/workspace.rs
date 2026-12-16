@@ -25,11 +25,20 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wallet_clear_sign_core::ReviewSemantics;
 
 const MAX_ACTIVATIONS_PER_WAKE: usize = 64;
+
+#[derive(Default)]
+struct StartupNativeHotkeysGlobal {
+    targets: BTreeMap<WindowId, (AnyWindowHandle, WeakEntity<WorkspaceWindow>)>,
+    task: Option<Task<()>>,
+}
+
+impl Global for StartupNativeHotkeysGlobal {}
 
 struct RailItemSpec {
     id: &'static str,
@@ -179,7 +188,8 @@ pub struct WorkspaceWindow {
     pub(crate) rail_peek_open: bool,
     pub(crate) return_link: Option<(String, CloakDestination)>,
     pub(crate) chat_sidebar_toggle_seq: u64,
-    last_seen_chat_chunks: u64,
+    has_unread_answer: bool,
+    last_seen_reply_seq: u64,
     entered_chat_on_first_click: bool,
     traffic_inspector_open: bool,
     agents_popover_open: bool,
@@ -205,6 +215,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let window_id: String = window_id.into();
         let snap = service.snapshot().expect("initial service snapshot");
         let subscriber = service.subscribe(64);
         let wakeup_rx = subscriber
@@ -287,9 +298,75 @@ impl WorkspaceWindow {
 
         let my_win_handle = window.window_handle();
         let my_win_id = my_win_handle.window_id();
+        if !cx.has_global::<StartupNativeHotkeysGlobal>() {
+            cx.set_global(StartupNativeHotkeysGlobal::default());
+        }
+        let my_weak_hotkey = cx.weak_entity();
+        cx.update_global::<StartupNativeHotkeysGlobal, _>(|g, _| {
+            g.targets.insert(my_win_id, (my_win_handle, my_weak_hotkey));
+        });
+        if !cfg!(test) && !service.is_fixture_mode() {
+            let db_path = service.db_path();
+            if let Some(rx) =
+                crate::spheres::settings::init_native_hotkeys(&window_id, &db_path, cx)
+            {
+                let hotkey_task = cx.spawn(async move |_weak_self, cx| {
+                    while let Ok(ev) = rx.recv().await {
+                        let action_id = ev.action_id;
+                        cx.update(|cx| {
+                            if crate::spheres::settings::handle_native_hotkey_while_recording(
+                                &action_id, cx,
+                            ) {
+                                return;
+                            }
+                            if action_id == "pop_out_chat"
+                                && crate::spheres::chat::popout::dock_focused_popout_if_active(cx)
+                            {
+                                return;
+                            }
+                            let Some(targets) = cx
+                                .try_global::<StartupNativeHotkeysGlobal>()
+                                .map(|g| g.targets.values().cloned().collect::<Vec<_>>())
+                            else {
+                                return;
+                            };
+                            let chosen = targets
+                                .iter()
+                                .find(|(h, _)| {
+                                    cx.update_window(*h, |_, w, _| w.is_window_active())
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| targets.first())
+                                .cloned();
+                            let Some((target_handle, target_ent)) = chosen else {
+                                return;
+                            };
+                            let _ = cx.update_window(target_handle, |_, window, cx| {
+                                cx.activate(true);
+                                window.activate_window();
+                                let _ = target_ent.update(cx, |this, cx| {
+                                    if !this.session.read(cx).locked {
+                                        let _ =
+                                            this.dispatch_shortcut_action(&action_id, window, cx);
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+                cx.update_global::<StartupNativeHotkeysGlobal, _>(|g, _| {
+                    g.task = Some(hotkey_task);
+                });
+            }
+        }
         let weak_close = cx.weak_entity();
         let close_sub = cx.on_window_closed(move |cx, closed_id| {
             if closed_id == my_win_id {
+                if cx.has_global::<StartupNativeHotkeysGlobal>() {
+                    cx.update_global::<StartupNativeHotkeysGlobal, _>(|g, _| {
+                        g.targets.remove(&closed_id);
+                    });
+                }
                 let weak = weak_close.clone();
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, _| {
@@ -334,10 +411,10 @@ impl WorkspaceWindow {
         let review_heading_focus = cx.focus_handle();
         window.focus(&window_focus, cx);
 
-        let initial_chat_chunks = chat.read(cx).replay.total_chunks_emitted;
+        let initial_reply_seq = service.workspace_completed_assistant_replies();
         Self {
             service,
-            window_id: window_id.into(),
+            window_id,
             window_focus,
             review_heading_focus,
             active_sphere: CloakSphere::Apps,
@@ -370,7 +447,8 @@ impl WorkspaceWindow {
             rail_peek_open: false,
             return_link: None,
             chat_sidebar_toggle_seq: 0,
-            last_seen_chat_chunks: initial_chat_chunks,
+            has_unread_answer: false,
+            last_seen_reply_seq: initial_reply_seq,
             entered_chat_on_first_click: false,
             traffic_inspector_open: false,
             agents_popover_open: false,
@@ -402,8 +480,72 @@ impl WorkspaceWindow {
         let Some((_, dest)) = self.return_link.take() else {
             return false;
         };
+        if let Some(sphere) = Self::destination_sphere(&dest)
+            && sphere != CloakSphere::Chat
+            && sphere != CloakSphere::Settings
+            && self.settings_hidden_spheres(cx).contains(sphere.id())
+        {
+            cx.notify();
+            return false;
+        }
         let _ = self.navigate_destination(dest, window, cx);
         true
+    }
+
+    fn destination_sphere(dest: &CloakDestination) -> Option<CloakSphere> {
+        match dest {
+            CloakDestination::Chat { .. } => Some(CloakSphere::Chat),
+            CloakDestination::Local { .. } => Some(CloakSphere::Local),
+            CloakDestination::Cloud { .. } => Some(CloakSphere::Cloud),
+            CloakDestination::Apps { .. } => Some(CloakSphere::Apps),
+            CloakDestination::PrivateFunds { .. } => Some(CloakSphere::PrivateFunds),
+            CloakDestination::Work { .. } => Some(CloakSphere::Work),
+            CloakDestination::Regents { .. } => Some(CloakSphere::Regents),
+            CloakDestination::Settings { .. } => Some(CloakSphere::Settings),
+            CloakDestination::Help { .. } | CloakDestination::OAuthCallbackRedacted { .. } => None,
+        }
+    }
+
+    /// Runs immediately when a workspace sphere is toggled hidden in Settings -> Interface:
+    /// clears stale return links and forces Private Funds teardown + QR eviction when hidden.
+    pub(crate) fn on_sphere_hidden(&mut self, sphere: CloakSphere, cx: &mut Context<Self>) {
+        if self
+            .return_link
+            .as_ref()
+            .is_some_and(|(_, dest)| Self::destination_sphere(dest) == Some(sphere))
+        {
+            self.return_link = None;
+        }
+        if sphere == CloakSphere::PrivateFunds {
+            if let Ok(ack) = self
+                .service
+                .handle_lifecycle_event(LifecycleEvent::LeavePrivateFunds)
+            {
+                self.funds.update(cx, |f, cx| {
+                    f.deactivated_message = Some(ack.message);
+                    cx.notify();
+                });
+            }
+            self.active_review = None;
+            self.evict_private_funds_qr_slot(cx);
+            self.refresh_all_stores(cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_chat_unread_state(&mut self, event_thread_id: Option<&str>, cx: &App) {
+        let reply_seq = self.service.workspace_completed_assistant_replies();
+        if self.active_sphere == CloakSphere::Chat && !self.help_open {
+            self.last_seen_reply_seq = reply_seq;
+            self.has_unread_answer = false;
+            return;
+        }
+        if reply_seq > self.last_seen_reply_seq {
+            self.last_seen_reply_seq = reply_seq;
+            if !crate::spheres::chat::popout::is_popout_chat_focused(event_thread_id, cx) {
+                self.has_unread_answer = true;
+            }
+        }
     }
 
     fn current_sphere_return_dest(&self) -> CloakDestination {
@@ -690,6 +832,7 @@ impl WorkspaceWindow {
                 }
                 self.clamp_overlays_for_posture(cx);
                 self.refresh_host_readonly_store(cx);
+                self.sync_chat_unread_state(None, cx);
             }
             ServiceEventKind::InboxUpdated { .. } => {
                 self.refresh_all_stores(cx);
@@ -790,7 +933,8 @@ impl WorkspaceWindow {
                 }
                 self.clamp_overlays_for_posture(cx);
             }
-            ServiceEventKind::WorkspaceUpdated { .. } => {
+            ServiceEventKind::WorkspaceUpdated { thread_id } => {
+                self.sync_chat_unread_state(thread_id.as_deref(), cx);
                 cx.notify();
             }
             ServiceEventKind::ProgressCoalesced { .. } => {}
@@ -906,7 +1050,6 @@ impl WorkspaceWindow {
             CloakSphere::Regents,
         ];
         let pending = self.inbox.read(cx).pending_count();
-        let chat_chunks = self.chat.read(cx).replay.total_chunks_emitted;
         let sess = self.session.read(cx).clone();
         let hidden = self.settings_hidden_spheres(cx);
         let compact = self.settings_pane_density_compact(cx);
@@ -942,9 +1085,7 @@ impl WorkspaceWindow {
                 };
                 let badge =
                     (sphere == CloakSphere::Apps && pending > 0).then_some((pending, 0xFF9500u32));
-                let unread_dot = sphere == CloakSphere::Chat
-                    && chat_chunks > self.last_seen_chat_chunks
-                    && self.active_sphere != CloakSphere::Chat;
+                let unread_dot = sphere == CloakSphere::Chat && self.has_unread_answer;
                 rail_item_button(
                     RailItemSpec {
                         id: sphere.id(),
@@ -1130,7 +1271,14 @@ impl WorkspaceWindow {
     }
 
     fn render_return_breadcrumb_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (label, _) = self.return_link.as_ref()?;
+        let (label, dest) = self.return_link.as_ref()?;
+        if let Some(sphere) = Self::destination_sphere(dest)
+            && sphere != CloakSphere::Chat
+            && sphere != CloakSphere::Settings
+            && self.settings_hidden_spheres(cx).contains(sphere.id())
+        {
+            return None;
+        }
         let text = format!("Return to {label}");
         Some(
             h_flex()
@@ -1654,9 +1802,7 @@ impl Render for WorkspaceWindow {
         if self.active_sphere == CloakSphere::Local {
             self.sync_candidate_input(window, cx);
         }
-        if self.active_sphere == CloakSphere::Chat && !self.help_open {
-            self.last_seen_chat_chunks = self.chat.read(cx).replay.total_chunks_emitted;
-        }
+        self.sync_chat_unread_state(None, cx);
         self.frame_count = self.frame_count.saturating_add(1);
         if self.frame_count == 1
             && let Some((start, slot)) = self.first_frame_probe.take()

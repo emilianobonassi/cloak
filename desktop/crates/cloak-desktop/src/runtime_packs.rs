@@ -18,6 +18,7 @@ use cloak_core::storage::{
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::trust_bundle::sha256_file_hex;
 use cloak_desktop_service::ServiceSnapshot;
+use cloak_desktop_service::domains::workspace_agent::execution_guest::current_host_supports_isolated_checks;
 use cloak_ui_kit::{
     Btn, NoticeTone, act_btn, banner, btn, format_bytes, middle_truncate, window_mount_hook,
 };
@@ -252,10 +253,15 @@ pub(crate) struct RuntimePackActionView {
     pub needs_reinstall: bool,
     pub is_busy: bool,
     pub can_act: bool,
+    pub can_remove: bool,
     pub button_label: &'static str,
     pub status_label: String,
     pub detail: String,
     pub summary_note: String,
+}
+
+pub(crate) fn pack_supported_on_host(pack_id: &str) -> bool {
+    pack_id != "linux_vm" || current_host_supports_isolated_checks()
 }
 
 pub(crate) fn pack_action_view(
@@ -263,15 +269,43 @@ pub(crate) fn pack_action_view(
     st: &RuntimePackStatus,
     policy: PackPolicy,
 ) -> RuntimePackActionView {
+    pack_action_view_for_host(pack, st, policy, pack_supported_on_host(pack.id))
+}
+
+pub(crate) fn pack_action_view_for_host(
+    pack: RuntimePackSpec,
+    st: &RuntimePackStatus,
+    policy: PackPolicy,
+    host_supported: bool,
+) -> RuntimePackActionView {
     let (on_disk, needs_reinstall) = (st.is_on_disk(), st.needs_reinstall());
+    let has_disk_files = on_disk || needs_reinstall;
+    let can_remove = !policy.locked && !st.is_busy() && has_disk_files;
     let (downloads_allowed, needs_tor_now) =
         (policy.downloads_allowed(), policy.requires_tor_for(pack));
-    let can_act = !policy.locked
-        && (on_disk || (downloads_allowed && (!needs_tor_now || policy.tor_available)));
-    let status_label = st.status_label();
+    let unsupported_linux_vm = pack.id == "linux_vm" && !host_supported;
+    let can_act = if unsupported_linux_vm {
+        !policy.locked && on_disk
+    } else {
+        !policy.locked
+            && (on_disk || (downloads_allowed && (!needs_tor_now || policy.tor_available)))
+    };
+    let status_label = if unsupported_linux_vm
+        && !has_disk_files
+        && !st.is_busy()
+        && !matches!(st, RuntimePackStatus::Error(_))
+    {
+        "Apple Silicon only".into()
+    } else {
+        st.status_label()
+    };
     let summary_note = match st {
         RuntimePackStatus::Error(err) => middle_truncate(err, 88),
         RuntimePackStatus::InstalledNeedsReinstall { reason, .. } => middle_truncate(reason, 88),
+        _ if unsupported_linux_vm => {
+            "Apple Silicon macOS only (arm64 guest). File review, apply, and undo stay available everywhere."
+                .into()
+        }
         RuntimePackStatus::InstalledVerified { .. }
         | RuntimePackStatus::InstalledUnverified { .. } => pack.note.to_owned(),
         _ => format!("~{} · {}", format_bytes(pack.size_bytes), pack.note),
@@ -279,6 +313,8 @@ pub(crate) fn pack_action_view(
     let detail = format!("{status_label} · {summary_note}");
     let button_label = if on_disk {
         "Verify Disk"
+    } else if unsupported_linux_vm {
+        "Apple Silicon only"
     } else if policy.offline {
         "Paused (Offline)"
     } else if !downloads_allowed {
@@ -296,6 +332,7 @@ pub(crate) fn pack_action_view(
         needs_reinstall,
         is_busy: st.is_busy(),
         can_act,
+        can_remove,
         button_label,
         status_label,
         detail,
@@ -1800,7 +1837,7 @@ impl WorkspaceWindow {
             .into_any_element()
         } else {
             let reinstall = view.needs_reinstall;
-            btn(
+            let primary_btn = btn(
                 format!("{idle_id_prefix}-{}", pack.id),
                 view.button_label,
                 idle_style,
@@ -1808,9 +1845,88 @@ impl WorkspaceWindow {
                 cx.listener(move |this, _, window, cx| {
                     this.start_runtime_pack_check_or_install(pack, reinstall, window, cx);
                 }),
-            )
-            .into_any_element()
+            );
+            if view.can_remove {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(primary_btn)
+                    .child(act_btn(
+                        format!("{idle_id_prefix}-remove-{}", pack.id),
+                        "Remove",
+                        Btn::Ghost,
+                        cx.listener(move |this, _, _, cx| {
+                            this.remove_runtime_pack_from_disk(pack, cx);
+                        }),
+                    ))
+                    .into_any_element()
+            } else {
+                primary_btn.into_any_element()
+            }
         }
+    }
+
+    pub(crate) fn remove_runtime_pack_from_disk(
+        &mut self,
+        pack: RuntimePackSpec,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session.read(cx).locked {
+            return self.emit_runtime_pack_notice(
+                Some("Unlock Cloak before removing runtime packs.".into()),
+                cx,
+            );
+        }
+        let data_dir = self.service.data_dir();
+        let manifest_pair = load_runtime_manifest_readonly(&data_dir);
+        let mut removed_any = false;
+        let mut remove_err: Option<String> = None;
+        if is_directory_pack(pack.id) {
+            let root = data_dir.join("runtime-packs");
+            let dir = root.join(pack.id);
+            if reject_symlink_path(&root).is_ok()
+                && reject_symlink_path(&dir).is_ok()
+                && dir.is_dir()
+            {
+                match fs::remove_dir_all(&dir) {
+                    Ok(()) => removed_any = true,
+                    Err(e) => remove_err = Some(e.to_string()),
+                }
+            }
+        } else {
+            let runtimes_root = data_dir.join("runtimes");
+            let parts = resolve_pack_part_specs(pack.id, manifest_pair.as_ref().map(|(_, m)| m));
+            if reject_symlink_path(&runtimes_root).is_ok() {
+                for (_, rel, _) in parts {
+                    if !is_safe_rel_path(&rel) {
+                        continue;
+                    }
+                    let path = runtimes_root.join(&rel);
+                    let parent_safe = path.parent().is_none_or(|p| reject_symlink_path(p).is_ok());
+                    if parent_safe && reject_symlink_path(&path).is_ok() && path.is_file() {
+                        match fs::remove_file(&path) {
+                            Ok(()) => removed_any = true,
+                            Err(e) => remove_err = Some(e.to_string()),
+                        }
+                    }
+                }
+            }
+        }
+        RuntimePacksGlobal::rescan_idle_packs(&self.window_id, &data_dir, cx);
+        if pack.id == "linux_vm" {
+            let _ = self.service.workspace_refresh_execution_guest();
+        }
+        let notice = if let Some(err) = remove_err {
+            format!("Could not remove '{}' from disk: {err}", pack.title)
+        } else if removed_any {
+            format!("Removed '{}' from user data directory.", pack.title)
+        } else {
+            format!(
+                "'{}' is bundled with the app or has no removable user files.",
+                pack.title
+            )
+        };
+        self.emit_runtime_pack_notice(Some(notice), cx);
     }
 
     fn emit_runtime_pack_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
@@ -1863,6 +1979,16 @@ impl WorkspaceWindow {
         }
         let is_network_download =
             force_reinstall || !inspect_single_pack_readonly(&data_dir, pack.id).is_on_disk();
+        if is_network_download && !pack_supported_on_host(pack.id) {
+            return self.emit_runtime_pack_notice(
+                Some(
+                    "Execution-Only Linux Guest Pack requires Apple Silicon macOS (arm64). \
+                     File review, apply, and undo stay available everywhere."
+                        .into(),
+                ),
+                cx,
+            );
+        }
         let must_use_tor = policy.requires_tor_for(pack);
         if is_network_download
             && let Err((msg, record_error)) = check_pack_download_policy(pack, &data_dir, policy)

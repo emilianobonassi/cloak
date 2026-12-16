@@ -18,6 +18,7 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::trust_bundle::formal_verification_catalog;
+use cloak_desktop_service::domains::kv_cache::KvCacheMode;
 use cloak_platform::chrome::{
     CommandWheelContext, DoorStatusKind, LocalModelTraySlot, RadialCommandWheelSnapshot,
     ShellCommand, TransientSurfaceKind, TrayPanelInput, TrayPanelModel, TripwireDecision,
@@ -31,14 +32,63 @@ use cloak_platform::migration::LegacySourcePlatform;
 use cloak_platform::windows::WindowsConfinementAdapter;
 use cloak_platform::{ConfinementAdapter, PlatformCapabilities};
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, banner, btn_pair, col, format_usd_micros, human_plural,
-    metrics_rows, middle_truncate, pick, quiet_value, row_wrap, section_heading_xs, section_sub,
-    settings_group, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, banner, btn_pair, col, format_bytes, format_usd_micros,
+    human_plural, metrics_rows, middle_truncate, pick, quiet_value, row_wrap, section_heading_xs,
+    section_sub, settings_group, wrap_bar,
 };
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Theme, ThemeMode, h_flex, switch::Switch, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeMap;
 use std::rc::Rc;
+
+#[derive(Default)]
+struct SettingsKvToggleGlobal {
+    gen_by_window: BTreeMap<String, u64>,
+    pending_by_window: BTreeMap<String, bool>,
+}
+
+impl Global for SettingsKvToggleGlobal {}
+
+impl SettingsKvToggleGlobal {
+    fn bump_gen_and_mark_pending(window_id: &str, cx: &mut App) -> u64 {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+        cx.update_global::<Self, _>(|g, _| {
+            let next = g
+                .gen_by_window
+                .get(window_id)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(1);
+            g.gen_by_window.insert(window_id.to_owned(), next);
+            g.pending_by_window.insert(window_id.to_owned(), true);
+            next
+        })
+    }
+
+    fn clear_pending_if_current(window_id: &str, expected: u64, cx: &mut App) -> bool {
+        if !cx.has_global::<Self>() {
+            return false;
+        }
+        cx.update_global::<Self, _>(|g, _| {
+            if g.gen_by_window.get(window_id).copied() != Some(expected) {
+                return false;
+            }
+            g.pending_by_window.insert(window_id.to_owned(), false);
+            true
+        })
+    }
+
+    fn is_pending(window_id: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|g| g.pending_by_window.get(window_id).copied())
+            .unwrap_or(false)
+    }
+}
 
 const fn map_pack_group(group: RuntimePackGroup) -> SharedPackGroup {
     match group {
@@ -91,24 +141,14 @@ const WORST_CASE_FEEDBACK: &str = concat!(
     "with sk-ant-api03-secret1234567890abcdef1234567890abcdef"
 );
 
-const ADV_PRIVACY_TOGGLES: &[BoolPrefRow] = &[
-    BoolPrefRow {
-        id: "settings-show-agent-tooltips",
-        title: "Show Agent Tooltips",
-        subtitle: "Reveals copyable Element IDs, safety boundaries, and MCP tools for coding agents (off by default).",
-        a11y: "Show Agent Tooltips",
-        get: |p| p.show_agent_tooltips,
-        set: |p, v| p.show_agent_tooltips = v,
-    },
-    BoolPrefRow {
-        id: "settings-persist-kv",
-        title: "Persist Encrypted KV Cache",
-        subtitle: "Off by default; ephemeral prefix key is shredded on quit and lock.",
-        a11y: "Persist encrypted KV cache",
-        get: |p| p.persist_kv_cache,
-        set: |p, v| p.persist_kv_cache = v,
-    },
-];
+const ADV_PRIVACY_TOGGLES: &[BoolPrefRow] = &[BoolPrefRow {
+    id: "settings-show-agent-tooltips",
+    title: "Show Agent Tooltips",
+    subtitle: "Reveals copyable Element IDs, safety boundaries, and MCP tools for coding agents (off by default).",
+    a11y: "Show Agent Tooltips",
+    get: |p| p.show_agent_tooltips,
+    set: |p, v| p.show_agent_tooltips = v,
+}];
 
 const DEV_HELPER_SPECS: &[(&str, &str)] = &[
     ("cloak-agent", "Confined local project agent worker"),
@@ -165,6 +205,48 @@ fn run_dev_helper_probe() -> Vec<(&'static str, &'static str, Option<String>)> {
 impl WorkspaceWindow {
     pub(crate) const fn runtime_pack_catalog() -> &'static [SharedPackSpec] {
         &SHARED_RUNTIME_PACK_CATALOG
+    }
+
+    fn set_kv_cache_persist_from_settings(&mut self, persist: bool, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked {
+            return;
+        }
+        let win_id = self.window_id.clone();
+        let my_gen = SettingsKvToggleGlobal::bump_gen_and_mark_pending(&win_id, cx);
+        let svc = self.service.clone();
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.kv_cache_set_sealed_persist(persist) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if !SettingsKvToggleGlobal::clear_pending_if_current(&win_id, my_gen, cx) {
+                    return;
+                }
+                match res {
+                    Ok(snap) => {
+                        let req = snap.requested_sealed_persist;
+                        let mode_lbl = snap.active_mode.label();
+                        this.update_settings_prefs(cx, |p| p.persist_kv_cache = req);
+                        this.update_settings_ui(cx, |ui| {
+                            ui.d.status_banner = Some(format!(
+                                "Encrypted KV cache updated: {mode_lbl} ({}).",
+                                pick(req, "sealed persistence on", "ephemeral default")
+                            ));
+                        });
+                    }
+                    Err(err) => {
+                        let req = this.service.kv_cache_snapshot().requested_sealed_persist;
+                        this.update_settings_prefs(cx, |p| p.persist_kv_cache = req);
+                        this.update_settings_ui(cx, |ui| {
+                            ui.d.status_banner = Some(err);
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_tab_status_proofs(
@@ -481,7 +563,9 @@ impl WorkspaceWindow {
                         let (_, saved) = this
                             .update_settings_both_checked(cx, |ui, p| ((), ui.restore_defaults(p)));
                         if saved {
-                            this.set_sidebar_auto_collapse(true, cx);
+                            if this.service.kv_cache_snapshot().requested_sealed_persist {
+                                this.set_kv_cache_persist_from_settings(false, cx);
+                            }
                             Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);
                         }
                     },
@@ -515,7 +599,43 @@ impl WorkspaceWindow {
             cx,
         ));
 
-        let privacy_rows = self.toggle_rows(ADV_PRIVACY_TOGGLES, &prefs, narrow, false, cx);
+        let mut privacy_rows = self.toggle_rows(ADV_PRIVACY_TOGGLES, &prefs, narrow, false, cx);
+        let kv_snap = self.service.kv_cache_snapshot();
+        let kv_busy =
+            kv_snap.shred_in_flight || SettingsKvToggleGlobal::is_pending(&self.window_id, cx);
+        let kv_subtitle = if kv_snap.shred_in_flight {
+            "Shredding encrypted KV cache blobs…".to_owned()
+        } else if let Some(err) = &kv_snap.last_error {
+            format!("Active: {} · {err}", kv_snap.active_mode.label())
+        } else if kv_snap.requested_sealed_persist && kv_snap.active_mode == KvCacheMode::Sealed {
+            format!(
+                "Active: {} · {} cached ({}) · synced with Local -> Models -> KV Cache.",
+                kv_snap.active_mode.label(),
+                human_plural(kv_snap.entry_count, "prefix", "prefixes"),
+                format_bytes(kv_snap.used_bytes),
+            )
+        } else if kv_snap.requested_sealed_persist {
+            format!(
+                "Sealed persistence requested · currently active: {} until initialized.",
+                kv_snap.active_mode.label()
+            )
+        } else {
+            "Off by default; active with an ephemeral session key shredded on quit and lock."
+                .to_owned()
+        };
+        privacy_rows.push(row(
+            narrow,
+            "Persist Encrypted KV Cache",
+            &kv_subtitle,
+            Switch::new("settings-persist-kv")
+                .checked(kv_snap.requested_sealed_persist)
+                .disabled(sess.locked || kv_busy)
+                .accessibility_label("Persist encrypted KV cache")
+                .on_click(cx.listener(|this, val: &bool, _, cx| {
+                    this.set_kv_cache_persist_from_settings(*val, cx);
+                })),
+            cx,
+        ));
         let cover_configured = !policy.offline
             && (sess.security_profile == SecurityProfile::AnonCloud
                 || (prefs.cover_traffic && sess.security_profile == SecurityProfile::PrivateCloud));

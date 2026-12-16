@@ -795,6 +795,7 @@ pub struct WorkspaceAgentSnapshot {
     pub thread_summaries: Vec<ThreadSidebarSummary>,
     pub active_thread: Option<Arc<ConversationThread>>,
     pub search_revision: u64,
+    pub completed_assistant_replies: u64,
     pub grants: Vec<ProjectGrant>,
     pub active_policy_epoch: u64,
     pub host_execution_backend: String,
@@ -1133,6 +1134,7 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) cached_missing_model_guidance: MissingModelRecommendation,
     pub(crate) local_models_refresh_gen: u64,
     pub(crate) search_revision: u64,
+    pub(crate) completed_assistant_replies: u64,
 }
 
 fn env_local_server_url_ready() -> bool {
@@ -1400,6 +1402,7 @@ impl WorkspaceAgentState {
             cached_missing_model_guidance: initial_cache.guidance,
             local_models_refresh_gen: 1,
             search_revision: 1,
+            completed_assistant_replies: 0,
         };
         state.sync_worker_contract_for_active();
         state
@@ -1893,6 +1896,7 @@ impl WorkspaceAgentState {
                 .collect(),
             active_thread: active_arc,
             search_revision: self.effective_search_revision(),
+            completed_assistant_replies: self.completed_assistant_replies,
             grants: self.grants.values().cloned().collect(),
             active_policy_epoch: policy_epoch,
             host_execution_backend: self.execution_guest.backend().display_name.to_owned(),
@@ -2745,6 +2749,13 @@ impl DesktopService {
             && g.meta.offline_session_enforced
             && profile == SecurityProfile::LocalOnly;
         snap
+    }
+
+    /// Monotonic count of real completed assistant replies (O(1), zero clones).
+    pub fn workspace_completed_assistant_replies(&self) -> u64 {
+        self.lock_inner()
+            .workspace_agent
+            .completed_assistant_replies
     }
 
     pub fn workspace_new_thread(
@@ -3859,6 +3870,58 @@ impl DesktopService {
         finish_ws_update(&mut g, None)
     }
 
+    /// Cancels any pending Cloud Folder Disclosure, `AwaitingApproval` run/guest-check state,
+    /// or Ask -> Agent upgrade prompt on `thread_id` without switching `active_thread_id` and
+    /// without sending anything (restoring any pending cloud prompt back to `draft`).
+    pub fn workspace_cancel_pending_thread_review(
+        &self,
+        thread_id: &str,
+    ) -> Result<WorkspaceAgentSnapshot, String> {
+        let mut g = self.lock_inner();
+        if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
+            return Err(format!("Thread '{thread_id}' was deleted."));
+        }
+        let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) else {
+            return Err(format!("Thread '{thread_id}' not found."));
+        };
+        let mut changed = false;
+        if let Some(pending) = t.pending_cloud_prompt.take() {
+            restore_unsent_draft(t, &pending);
+            t.active_run_generation = t.active_run_generation.saturating_add(1);
+            changed = true;
+        }
+        if t.cloud_inspector.take().is_some() {
+            changed = true;
+        }
+        if t.pending_mode_upgrade_prompt.take().is_some() {
+            changed = true;
+        }
+        let guest_awaiting = t.staged_patch.as_ref().is_some_and(|p| {
+            matches!(
+                p.guest_check,
+                GuestCheckState::Running { .. } | GuestCheckState::AwaitingApproval { .. }
+            )
+        });
+        if guest_awaiting {
+            t.cancel_pending_guest_check(true);
+            changed = true;
+        }
+        if matches!(t.run_state, AgentRunState::AwaitingApproval { .. }) {
+            t.run_state = AgentRunState::Ready;
+            t.last_submission_rejected = None;
+            changed = true;
+        }
+        if changed {
+            t.log_event(
+                "disclosure",
+                "Pending review or disclosure cancelled cleanly. Nothing was sent.",
+            );
+            t.updated_at = short_now();
+            return Ok(finish_ws_update(&mut g, Some(thread_id.to_owned())));
+        }
+        Ok(g.workspace_agent.snapshot(g.meta.policy_epoch))
+    }
+
     /// Explicit owner decision on pre-flight Cloud Folder Disclosure (`PRD §4.2, §7.3`).
     pub fn workspace_resolve_cloud_disclosure(
         &self,
@@ -4332,6 +4395,7 @@ impl DesktopService {
             spawn_ask_turn(
                 self.runtime_bridge(),
                 AskTurnTask {
+                    service: self.clone(),
                     inner: Arc::downgrade(&self.inner),
                     data_dir,
                     thread_id: thread_id.to_owned(),
@@ -4426,6 +4490,7 @@ impl DesktopService {
                 spawn_agent_turn(
                     self.runtime_bridge(),
                     AgentTurnTask {
+                        service: self.clone(),
                         inner: Arc::downgrade(&self.inner),
                         thread_id: thread_id.to_owned(),
                         run_gen,

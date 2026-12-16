@@ -26,29 +26,17 @@ use cloak_ui_kit::{
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Theme, ThemeMode,
+    ActiveTheme as _, Disableable as _, Sizable as _, Theme, ThemeMode,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    switch::Switch,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use wallet_clear_sign_core::DisplayLocale;
-
-struct SidebarBehaviorPrefGlobal {
-    auto_collapse: bool,
-}
-
-impl Default for SidebarBehaviorPrefGlobal {
-    fn default() -> Self {
-        Self {
-            auto_collapse: true,
-        }
-    }
-}
-
-impl Global for SidebarBehaviorPrefGlobal {}
 
 /// Cross-sphere search entry matching Cloak Stable's `SettingsSearchIndex`.
 pub(crate) struct CrossSphereSearchEntry {
@@ -405,14 +393,15 @@ impl WorkspaceWindow {
             .door_port
     }
 
-    pub(crate) fn settings_sidebar_auto_collapse(&self, cx: &App) -> bool {
-        cx.try_global::<SidebarBehaviorPrefGlobal>()
-            .is_none_or(|g| g.auto_collapse)
+    pub(crate) fn settings_sidebar_auto_collapse(&self, cx: &mut App) -> bool {
+        let db_path = self.service.db_path();
+        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
+            .1
+            .sidebar_auto_collapse
     }
 
     pub(crate) fn set_sidebar_auto_collapse(&self, auto_collapse: bool, cx: &mut Context<Self>) {
-        cx.set_global(SidebarBehaviorPrefGlobal { auto_collapse });
-        cx.notify();
+        self.update_settings_prefs(cx, |p| p.sidebar_auto_collapse = auto_collapse);
     }
     pub(super) fn ext_link_row(
         &self,
@@ -1239,12 +1228,21 @@ impl WorkspaceWindow {
                 this.update_settings_prefs(cx, |p| p.pane_density = d);
             },
         );
-        let sphere_rows: Vec<AnyElement> = CloakSphere::ALL
+        const WORKSPACE_SPHERES: &[CloakSphere] = &[
+            CloakSphere::Chat,
+            CloakSphere::Local,
+            CloakSphere::Cloud,
+            CloakSphere::Apps,
+            CloakSphere::PrivateFunds,
+            CloakSphere::Work,
+            CloakSphere::Regents,
+        ];
+        let sphere_rows: Vec<AnyElement> = WORKSPACE_SPHERES
             .iter()
             .copied()
             .map(|sphere| {
                 let key = sphere.id().to_owned();
-                let always_on = matches!(sphere, CloakSphere::Chat | CloakSphere::Settings);
+                let always_on = sphere == CloakSphere::Chat;
                 let visible = always_on || !prefs.hidden_spheres.contains(&key);
                 let k = key.clone();
                 responsive_row(
@@ -1252,31 +1250,31 @@ impl WorkspaceWindow {
                     false,
                     sphere.full_title(),
                     always_on.then(|| "Always visible".into()),
-                    self.pref_switch(
-                        format!("sidebar-vis-{key}"),
-                        visible,
-                        always_on,
-                        format!("Show {}", sphere.full_title()),
-                        move |p, show| {
-                            if show {
-                                p.hidden_spheres.remove(&k);
-                            } else {
-                                p.hidden_spheres.insert(k.clone());
+                    Switch::new(format!("sidebar-vis-{key}"))
+                        .checked(visible)
+                        .disabled(always_on)
+                        .accessibility_label(format!("Show {}", sphere.full_title()))
+                        .on_click(cx.listener(move |this, val: &bool, _, cx| {
+                            let show = *val;
+                            let saved = this.update_settings_prefs(cx, |p| {
+                                if show {
+                                    p.hidden_spheres.remove(&k);
+                                } else {
+                                    p.hidden_spheres.insert(k.clone());
+                                }
+                            });
+                            if saved && !show {
+                                this.on_sphere_hidden(sphere, cx);
                             }
-                        },
-                        cx,
-                    ),
+                        })),
                     cx,
                 )
             })
             .collect();
 
-        let visible_sphere_count = CloakSphere::ALL
+        let visible_sphere_count = WORKSPACE_SPHERES
             .iter()
-            .filter(|s| {
-                matches!(s, CloakSphere::Chat | CloakSphere::Settings)
-                    || !prefs.hidden_spheres.contains(s.id())
-            })
+            .filter(|s| **s == CloakSphere::Chat || !prefs.hidden_spheres.contains(s.id()))
             .count();
         settings_pane("settings-pane-interface")
             .child(settings_pane_squircle_header(
@@ -1287,7 +1285,7 @@ impl WorkspaceWindow {
                     prefs.color_scheme.label(),
                     prefs.interface_style.label(),
                     prefs.pane_density.label(),
-                    CloakSphere::ALL.len(),
+                    WORKSPACE_SPHERES.len(),
                 ),
                 Some(pick(sidebar_auto, "Auto-collapse", "Pinned rail").into()),
                 cx,
@@ -1358,7 +1356,10 @@ impl WorkspaceWindow {
             .child(settings_section(
                 "settings-group-sidebar-spheres",
                 "Visible Spheres",
-                Some("Chat and Settings stay visible; hide workspaces you do not use.".into()),
+                Some(
+                    "Chat stays visible and Settings stays pinned at the bottom; hide workspaces you do not use."
+                        .into(),
+                ),
                 sphere_rows,
                 cx,
             ))
@@ -1578,6 +1579,30 @@ impl WorkspaceWindow {
             })
             .collect();
 
+        let live_popout_keys = shortcuts
+            .iter()
+            .find(|s| s.action_id == "pop_out_chat")
+            .map(|s| s.display_keys.as_str())
+            .unwrap_or("⌘⇧P / Ctrl+Shift+P");
+        let app_shortcut_rows: Vec<AnyElement> = APP_SHORTCUTS
+            .iter()
+            .map(|&(title, sub, default_keys)| {
+                let display_keys = if title == "Pop Out / Dock Active Chat" {
+                    live_popout_keys
+                } else {
+                    default_keys
+                };
+                responsive_row(
+                    narrow,
+                    false,
+                    title,
+                    sub.map(Into::into),
+                    quiet_value(display_keys, cx),
+                    cx,
+                )
+            })
+            .collect();
+
         settings_pane("settings-pane-shortcuts")
             .child(settings_pane_squircle_header(
                 "settings-tab-shortcuts",
@@ -1607,7 +1632,7 @@ impl WorkspaceWindow {
                 "settings-group-app-shortcuts",
                 "App & Navigation Shortcuts",
                 None,
-                kv_rows(narrow, APP_SHORTCUTS, cx),
+                app_shortcut_rows,
                 cx,
             ))
     }
