@@ -124,7 +124,11 @@ impl WorkspaceWindow {
                 hits,
                 (
                     "library-rag-empty",
-                    "No matching citations in approved local folders",
+                    if query.is_empty() {
+                        "No indexed local citations yet"
+                    } else {
+                        "No matching citations in approved local folders"
+                    },
                     "Grant a project folder in Memory & Projects or clear your search filter.",
                     Some(
                         act_btn(
