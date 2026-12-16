@@ -5,7 +5,9 @@ use super::schema::{
     ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS,
     WorkTabId, arkhai_stage_label, is_arkhai_deal_in_flight, parse_canonical_arkhai_quote_line,
 };
-use super::state::{AntseedOfferSort, AntseedSubTab, TaskDetailIntent, WorkWorkbenchView};
+use super::state::{
+    AntseedOfferSort, AntseedSubTab, ArkhaiDealStageParams, TaskDetailIntent, WorkWorkbenchView,
+};
 use crate::state::AppSession;
 use cloak_core::antseed_mcp::{ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS};
 use cloak_core::arkhai::{
@@ -27,7 +29,7 @@ use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_ui_kit::{
     Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, choice_btn, choice_strip, col,
     end_truncate, format_usd_micros, grouped_rows, human_plural, kv_sub, metrics_rows,
-    notice_banner, pick, quiet_value, section_header, section_kv, wrap_bar,
+    notice_banner, pick, quiet_value, section_header, wrap_bar,
 };
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -60,7 +62,7 @@ impl WorkWorkbenchView {
         use WorkTabId as T;
         match self.active_tab {
             T::Overview => self.render_overview_panel(sess, cx).into_any_element(),
-            T::Darkbloom => self.render_darkbloom_panel(sess, cx).into_any_element(),
+            T::Darkbloom => self.render_darkbloom_panel(sess, cx),
             T::Antseed => self.render_antseed_panel(sess, cx).into_any_element(),
             T::Malibu => self.render_malibu_panel(sess, cx).into_any_element(),
             T::Taskmarket => self.render_taskmarket_panel(sess, cx).into_any_element(),
@@ -164,50 +166,6 @@ impl WorkWorkbenchView {
                         }),
                 ),
             )
-    }
-
-    fn render_darkbloom_panel(
-        &self,
-        sess: &AppSession,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let caps = self.service.platform_capabilities();
-        let capable = caps.os == "macos" && caps.arch == "aarch64";
-        section_kv(
-            "darkbloom-status-group",
-            "Darkbloom Host Console & MemoryGovernor Lease",
-            Some("Loopback control API (127.0.0.1) via O_NOFOLLOW connection.json.".into()),
-            [
-                (
-                    "Apple Silicon Host",
-                    if capable {
-                        "Apple Silicon detected · Idle compute host supported".into()
-                    } else {
-                        format!(
-                            "Host requires macOS Apple Silicon (current: {}/{})",
-                            caps.os, caps.arch
-                        )
-                    },
-                    pick(capable, "Capable", "Host-only"),
-                ),
-                (
-                    "MemoryGovernor Lease",
-                    "Preemptible serving lease yields immediately to foreground Local Chat.".into(),
-                    "Awaiting daemon",
-                ),
-                (
-                    "Darkbloom MCP Domain",
-                    "cloak_darkbloom_status, models, hardware, earnings, switch_model, autopilot"
-                        .into(),
-                    pick(
-                        self.is_network_allowed(sess),
-                        "Network allowed",
-                        "Loopback only",
-                    ),
-                ),
-            ],
-            cx,
-        )
     }
 
     fn render_antseed_panel(&self, sess: &AppSession, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1317,7 +1275,17 @@ impl WorkWorkbenchView {
                         sess.locked,
                     ),
                     cx.listener(move |this, _, _, cx| {
-                        this.stage_arkhai_deal(rf.clone(), gpu, cnt, hrs, rate, fees, cx);
+                        this.stage_arkhai_deal(
+                            ArkhaiDealStageParams {
+                                reference: rf.clone(),
+                                gpu,
+                                gpu_count: cnt,
+                                hours: hrs,
+                                hourly_vm_cents: rate,
+                                fees_cents: fees,
+                            },
+                            cx,
+                        );
                     }),
                     cx,
                 ));
@@ -1466,7 +1434,17 @@ impl WorkWorkbenchView {
                         sess.locked,
                     ),
                     cx.listener(move |this, _, _, cx| {
-                        this.stage_arkhai_deal(rf.clone(), gpu, cnt, hrs, rate, fees, cx);
+                        this.stage_arkhai_deal(
+                            ArkhaiDealStageParams {
+                                reference: rf.clone(),
+                                gpu,
+                                gpu_count: cnt,
+                                hours: hrs,
+                                hourly_vm_cents: rate,
+                                fees_cents: fees,
+                            },
+                            cx,
+                        );
                     }),
                     cx,
                 ));
@@ -1815,7 +1793,17 @@ impl WorkWorkbenchView {
                     ("arkhai-sell-stage", "Stage Deal", Btn::Primary, sess.locked),
                     cx.listener(move |this, _, _, cx| {
                         let ref_label = format!("scm-{}-{}h", gpu.as_str().to_ascii_lowercase(), hours);
-                        this.stage_arkhai_deal(ref_label, gpu, 1, hours, rate, 0, cx);
+                        this.stage_arkhai_deal(
+                            ArkhaiDealStageParams {
+                                reference: ref_label,
+                                gpu,
+                                gpu_count: 1,
+                                hours,
+                                hourly_vm_cents: rate,
+                                fees_cents: 0,
+                            },
+                            cx,
+                        );
                     }),
                     cx,
                 ),

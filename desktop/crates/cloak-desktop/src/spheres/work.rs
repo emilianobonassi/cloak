@@ -5,6 +5,7 @@
 //! `WorkWorkbenchShell` with an Action-Graph readiness strip, native `v_virtual_list` scrolling,
 //! `ApprovalBindingV3` clear-sign drawer, and dev-only `/break-ui` toggle.
 
+mod darkbloom;
 mod panels;
 mod schema;
 mod shell;
@@ -49,6 +50,7 @@ impl WorkspaceWindow {
         let view = self.work_view(cx);
         view.update(cx, |v, cx| {
             v.apply_sub_route(sub, item_id);
+            v.maybe_auto_refresh_darkbloom_from_session(cx);
             cx.notify();
         });
     }
@@ -64,6 +66,7 @@ impl WorkspaceWindow {
         let view = self.work_view(cx);
         view.update(cx, |v, cx| {
             v.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref());
+            v.maybe_auto_refresh_darkbloom_from_session(cx);
             cx.notify();
         });
         true

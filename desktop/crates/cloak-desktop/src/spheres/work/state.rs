@@ -5,6 +5,7 @@
 //! detection (never hardcoding port 9050), Work -> Chat -> Work handoff, and zero `Normal`-mode
 //! fabricated rows.
 
+use super::darkbloom::{DarkbloomState, darkbloom_model_to_work_row, is_apple_silicon_host};
 use super::schema::{
     ActionBlocker, ActionGraphInput, ArkhaiSubTab, IsolatedTaskmarketDraft, LiveLoadState,
     LivePosture, WorkItemRow, WorkProposalDrawer, WorkTabId, arkhai_stage_label, build_work_rows,
@@ -289,6 +290,21 @@ struct ImdProposalsFile {
     proposals: Vec<ImdRequestProposal>,
 }
 
+pub(crate) struct ArkhaiDealStageParams {
+    pub reference: String,
+    pub gpu: ArkhaiGpu,
+    pub gpu_count: u32,
+    pub hours: u32,
+    pub hourly_vm_cents: u64,
+    pub fees_cents: u64,
+}
+
+struct PrivateCloudFetchMeta<'a> {
+    snap: &'a ServiceSnapshot,
+    loading_msg: String,
+    extra_abort: Option<Box<dyn FnOnce() + Send>>,
+}
+
 pub struct WorkWorkbenchView {
     pub(crate) workspace: WeakEntity<WorkspaceWindow>,
     pub(crate) workspace_entity_id: EntityId,
@@ -313,6 +329,7 @@ pub struct WorkWorkbenchView {
     pub(crate) proposal_drawer: Option<WorkProposalDrawer>,
     pub(crate) last_isolated_draft: Option<IsolatedTaskmarketDraft>,
     pub(crate) visa_active_tempo_tasks: BTreeSet<String>,
+    pub(crate) darkbloom: DarkbloomState,
     pub(crate) antseed_nav_by_project: BTreeMap<String, AntseedProjectNav>,
     pub(crate) arkhai_sub_tab: ArkhaiSubTab,
     pub(crate) arkhai_snapshot: LiveLoadState<ArkhaiSnapshot>,
@@ -360,6 +377,7 @@ pub struct WorkWorkbenchView {
 
 impl Drop for WorkWorkbenchView {
     fn drop(&mut self) {
+        self.darkbloom.cancel_in_flight();
         if let Some(abort) = self.in_flight_abort.take() {
             abort();
         }
@@ -696,6 +714,9 @@ impl WorkWorkbenchView {
             let now_vis = ws.active_sphere == CloakSphere::Work && !ws.help_open;
             let snap = this.session.read(cx).clone();
             this.on_visibility_changed(now_vis, &snap, cx);
+            if now_vis && this.active_tab == WorkTabId::Darkbloom {
+                cx.notify();
+            }
         });
 
         let mut view = Self {
@@ -722,6 +743,7 @@ impl WorkWorkbenchView {
             proposal_drawer: None,
             last_isolated_draft: None,
             visa_active_tempo_tasks: BTreeSet::new(),
+            darkbloom: DarkbloomState::default(),
             antseed_nav_by_project: BTreeMap::new(),
             arkhai_sub_tab: ArkhaiSubTab::Market,
             arkhai_snapshot: LiveLoadState::NotLoaded,
@@ -773,13 +795,13 @@ impl WorkWorkbenchView {
         view
     }
 
-    fn fail(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn fail(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.status_notice = None;
         self.error_notice = Some(msg.into());
         cx.notify();
     }
 
-    fn snapshot_or_fail(&mut self, cx: &mut Context<Self>) -> Option<ServiceSnapshot> {
+    pub(crate) fn snapshot_or_fail(&mut self, cx: &mut Context<Self>) -> Option<ServiceSnapshot> {
         match self.service.snapshot() {
             Ok(s) => Some(s),
             Err(err) => {
@@ -886,6 +908,10 @@ impl WorkWorkbenchView {
             self.error_notice = None;
             self.pending_detail_retry = None;
             self.arkhai_confirming_clear_deals = false;
+            self.darkbloom.pending_external_url = None;
+            if target == WorkTabId::Darkbloom {
+                self.darkbloom.needs_auto_refresh = true;
+            }
             self.reset_scroll();
         }
         self.proposal_drawer = None;
@@ -964,6 +990,7 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn invalidate_in_flight(&mut self) -> AsyncToken {
+        self.darkbloom.cancel_in_flight();
         if let Some(abort) = self.in_flight_abort.take() {
             abort();
         }
@@ -992,9 +1019,14 @@ impl WorkWorkbenchView {
         self.is_visible = now_visible;
         if !now_visible {
             self.invalidate_in_flight();
+            self.darkbloom.pending_external_url = None;
         } else {
             self.sync_deep_link(cx);
             self.on_session_changed(sess, cx);
+            if self.active_tab == WorkTabId::Darkbloom {
+                self.darkbloom.needs_auto_refresh = true;
+                self.maybe_auto_refresh_darkbloom(sess, cx);
+            }
         }
         cx.notify();
     }
@@ -1015,6 +1047,8 @@ impl WorkWorkbenchView {
         }
         if downgraded || drifted {
             self.invalidate_in_flight();
+            self.darkbloom.on_posture_change(sess, downgraded, drifted);
+            self.sync_tab_rows(WorkTabId::Darkbloom);
             if downgraded {
                 self.arkhai_orderbook = LiveLoadState::NotLoaded;
                 clear_live_orderbook_cache();
@@ -1124,6 +1158,7 @@ impl WorkWorkbenchView {
 
     pub(crate) fn on_session_changed(&mut self, sess: &AppSession, cx: &mut Context<Self>) {
         if self.sync_session_posture(sess) {
+            self.maybe_auto_refresh_darkbloom(sess, cx);
             cx.notify();
         }
     }
@@ -1143,6 +1178,7 @@ impl WorkWorkbenchView {
         {
             inp.update(cx, |s, cx| s.set_value(next_val, window, cx));
         }
+        self.maybe_auto_refresh_darkbloom_from_session(cx);
         cx.notify();
     }
 
@@ -1232,6 +1268,23 @@ impl WorkWorkbenchView {
 
     pub(crate) fn live_rows_for_tab(&self, tab: WorkTabId) -> Vec<WorkItemRow> {
         match tab {
+            WorkTabId::Darkbloom => {
+                if is_apple_silicon_host(self.service.platform_capabilities())
+                    && self
+                        .darkbloom
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| s.daemon_running)
+                {
+                    self.darkbloom
+                        .models
+                        .iter()
+                        .map(darkbloom_model_to_work_row)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
             WorkTabId::Taskmarket => self.live_taskmarket_rows.clone(),
             WorkTabId::Arkhai => self.arkhai_snapshot.loaded().map_or_else(Vec::new, |s| {
                 let mut rows: Vec<WorkItemRow> =
@@ -1306,6 +1359,44 @@ impl WorkWorkbenchView {
             return (
                 "No matching records",
                 format!("Try clearing filters ({}).", spec.filter_hint),
+            );
+        }
+        if self.active_tab == WorkTabId::Darkbloom {
+            if !is_apple_silicon_host(self.service.platform_capabilities()) {
+                return (
+                    "Apple Silicon Mac required",
+                    concat!(
+                        "Darkbloom Idle Earn host serving runs on Apple Silicon Macs. ",
+                        "Switch to Taskmarket for supervised local tasks on this computer."
+                    )
+                    .into(),
+                );
+            }
+            if self.darkbloom.busy {
+                return (
+                    "Checking local Darkbloom service",
+                    "Inspecting ~/.darkbloom/desktop/connection.json over loopback 127.0.0.1."
+                        .into(),
+                );
+            }
+            if let Some(reason) = &self.darkbloom.stale_reason {
+                return ("Darkbloom status stale", reason.clone());
+            }
+            if !self
+                .darkbloom
+                .status
+                .as_ref()
+                .is_some_and(|s| s.daemon_running)
+            {
+                return (
+                    "Darkbloom daemon not running",
+                    "Install Apple-signed Darkbloom or start the local control service, then click Check Again."
+                        .into(),
+                );
+            }
+            return (
+                "No serving models reported",
+                "Darkbloom connected cleanly with 0 serving models for the current RAM cap.".into(),
             );
         }
         if self.active_tab == WorkTabId::Taskmarket {
@@ -1882,6 +1973,7 @@ impl WorkWorkbenchView {
             return;
         }
         match self.active_tab {
+            WorkTabId::Darkbloom => return self.refresh_darkbloom_state(cx),
             WorkTabId::Arkhai => return self.load_arkhai_snapshot(cx),
             WorkTabId::Bio => return self.load_bio_state(cx),
             WorkTabId::Pearl => return self.load_pearl_state(cx),
@@ -2103,6 +2195,17 @@ impl WorkWorkbenchView {
                 "Unlock Cloak before inspecting pending Work operations.",
                 cx,
             );
+        }
+        if self.active_tab == WorkTabId::Darkbloom && self.break_ui_mode == BreakUiMode::Normal {
+            let lease = self.live_darkbloom_lease_state(cx);
+            self.status_notice = Some(format!(
+                "Darkbloom: {} — {}",
+                lease.badge().0,
+                lease.summary_detail()
+            ));
+            self.error_notice = None;
+            cx.notify();
+            return;
         }
         if self.active_tab == WorkTabId::Arkhai && self.break_ui_mode == BreakUiMode::Normal {
             match &self.arkhai_snapshot {
@@ -2381,9 +2484,11 @@ impl WorkWorkbenchView {
         Teardown: FnOnce(&mut Self) + 'static,
     {
         self.spawn_private_cloud_fetch_with_abort(
-            snap,
-            loading_msg,
-            None,
+            PrivateCloudFetchMeta {
+                snap,
+                loading_msg,
+                extra_abort: None,
+            },
             work,
             on_teardown,
             on_result,
@@ -2391,12 +2496,9 @@ impl WorkWorkbenchView {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn spawn_private_cloud_fetch_with_abort<T, Fut, Apply, Teardown>(
         &mut self,
-        snap: &ServiceSnapshot,
-        loading_msg: String,
-        extra_abort: Option<Box<dyn FnOnce() + Send>>,
+        meta: PrivateCloudFetchMeta<'_>,
         work: Fut,
         on_teardown: Teardown,
         on_result: Apply,
@@ -2407,6 +2509,11 @@ impl WorkWorkbenchView {
         Apply: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         Teardown: FnOnce(&mut Self) + 'static,
     {
+        let PrivateCloudFetchMeta {
+            snap,
+            loading_msg,
+            extra_abort,
+        } = meta;
         let token = self.invalidate_in_flight();
         self.refresh_busy = true;
         self.error_notice = None;
@@ -2616,17 +2723,19 @@ impl WorkWorkbenchView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_arkhai_deal(
         &mut self,
-        reference: String,
-        gpu: ArkhaiGpu,
-        gpu_count: u32,
-        hours: u32,
-        hourly_vm_cents: u64,
-        fees_cents: u64,
+        params: ArkhaiDealStageParams,
         cx: &mut Context<Self>,
     ) {
+        let ArkhaiDealStageParams {
+            reference,
+            gpu,
+            gpu_count,
+            hours,
+            hourly_vm_cents,
+            fees_cents,
+        } = params;
         if self.session.read(cx).locked {
             return self.fail("Unlock Cloak before staging an Arkhai deal.", cx);
         }
@@ -3842,9 +3951,11 @@ impl WorkWorkbenchView {
         let cancel_id = req_id.clone();
         let msg = format!("Loading live IMD {} snapshot…", route.cache_key());
         self.spawn_private_cloud_fetch_with_abort(
-            &snap,
-            msg,
-            Some(Box::new(move || ImdController::cancel(&cancel_id))),
+            PrivateCloudFetchMeta {
+                snap: &snap,
+                loading_msg: msg,
+                extra_abort: Some(Box::new(move || ImdController::cancel(&cancel_id))),
+            },
             async move {
                 ImdController::inspect_or_cached(&data_dir, &route, &policy, Some(&req_id))
                     .await
@@ -4071,6 +4182,10 @@ impl WorkWorkbenchView {
 
     fn antseed_mcp_ctx(&self, sess: &AppSession) -> DomainMcpCallContext {
         self.domain_mcp_ctx(sess, "cloak-desktop-work-antseed")
+    }
+
+    pub(crate) fn darkbloom_mcp_ctx(&self, sess: &AppSession) -> DomainMcpCallContext {
+        self.domain_mcp_ctx(sess, "cloak-desktop-work-darkbloom")
     }
 
     /// Side-effect-free Plane-A operational health readout via `cloak_core::antseed_mcp`.
