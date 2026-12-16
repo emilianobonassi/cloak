@@ -2127,7 +2127,7 @@ struct BreakUIToggleChrome: ViewModifier {
 @MainActor
 enum BreakUISnapshotRunner {
     private static func scrollBottom(_ v: NSView) { if let s = v as? NSScrollView, let d = s.documentView { d.scroll(NSPoint(x: 0, y: max(0, d.bounds.height - s.contentView.bounds.height))) }; for c in v.subviews { scrollBottom(c) } }
-    private static func snap<V: View>(_ name: String, _ out: URL, w: CGFloat, h: CGFloat, dir: LayoutDirection = .leftToRight, ts: DynamicTypeSize = .medium, scheme: ColorScheme = .dark, scrollEnd: Bool = false, _ view: V) {
+    static func snap<V: View>(_ name: String, _ out: URL, w: CGFloat, h: CGFloat, dir: LayoutDirection = .leftToRight, ts: DynamicTypeSize = .medium, scheme: ColorScheme = .dark, scrollEnd: Bool = false, _ view: V) {
         let prevDir = BreakUIStore.shared.direction; BreakUIStore.shared.direction = dir == .rightToLeft ? .rtl : .ltr; defer { BreakUIStore.shared.direction = prevDir }
         let host = NSHostingView(rootView: view.environment(\.layoutDirection, dir).environment(\.dynamicTypeSize, ts).environment(\.colorScheme, scheme).frame(width: w, height: h).background(Color(nsColor: .windowBackgroundColor)))
         let win = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: w, height: h), styleMask: [.borderless], backing: .buffered, defer: false)
@@ -2148,6 +2148,7 @@ enum BreakUISnapshotRunner {
         if CommandLine.arguments.contains("--only-taskmarket") { runTaskmarketBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
         if CommandLine.arguments.contains("--only-arkhai") { runArkhaiBreakUISnapshots(out: out, set: AppSettings.standard, store: s); return }
         if CommandLine.arguments.contains("--only-private-cards") { runPrivateCardsBreakUISnapshots(out: out, store: s); return }
+        if CommandLine.arguments.contains("--only-aztec") { runAztecBreakUISnapshots(out: out, store: s); return }
         let chat = app.conversations, set = AppSettings.standard
         var conv = Conversation(turns: [Turn(original: "Audit Qwen3.8 quant fit with @benachrichtigungseinstellungen-aleksandra-wisniewska-kowalczyk", reworded: nil, answer: "Verified.")]); conv.llama = true
         chat.conversations.insert(conv, at: 0); chat.selection = conv.id; chat.kind = .llama

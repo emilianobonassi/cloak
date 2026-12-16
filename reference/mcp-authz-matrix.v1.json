@@ -167,6 +167,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "antseed-wave1"
+    },
+    {
+      "domainId": "aztec_zkmoney",
+      "prefixes": ["cloak_aztec_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "aztec-action-graph"
     }
   ]
 }

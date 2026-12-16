@@ -763,6 +763,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             Task { @MainActor in
                                 await UnifiedAgentProposalsStore.shared.refresh(settings: AppSettings.standard)
                             }
+                        },
+                        aztecStatusProvider: { url, asset, amount in
+                            AztecWallet.readOnlyAgentActionGraphJSON(
+                                inspectUrl: url,
+                                fundingAsset: asset,
+                                fundingAmountDecimal: amount
+                            )
                         })
                 },
                 remoteMCPPolicy: {

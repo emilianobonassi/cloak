@@ -1080,6 +1080,103 @@ struct AztecWalletTests {
             Issue.record("Expected .registeredPendingMetadata for owned handle without metadata")
         }
     }
+
+    @Test("AztecActionGraph evaluates all 12 explicit workspace phases, sheet blockers, display formatters, and agent JSON cleanly")
+    func actionGraphStateMachineAndDisplayHelpers() throws {
+        // 1. Offline
+        let offline = AztecActionGraph.evaluate(.init(online: false, offlineSessionEnforced: true))
+        #expect(offline.phase == .offline)
+        #expect(offline.nodes.first(where: { $0.id == .zkMoneyInspectLink })?.state == .available)
+        #expect(offline.nodes.first(where: { $0.id == .zkMoneyLookupHandle })?.state == .blocked)
+
+        // 2. Runtime pack installing / unstaged / not installed
+        #expect(AztecActionGraph.evaluate(.init(online: true, packStaged: true, packBusy: true)).phase == .runtimePackInstalling)
+        #expect(AztecActionGraph.evaluate(.init(online: true, packStaged: false, hasLocalHelperBinary: false)).phase == .runtimePackNotStaged)
+        let notInstalled = AztecActionGraph.evaluate(.init(online: true, packStaged: true, hasLocalHelperBinary: false))
+        #expect(notInstalled.phase == .runtimePackNotInstalled)
+        #expect(notInstalled.recommendedActionId == .installRuntimePack)
+
+        // 3. Account not created vs locked
+        let noAcct = AztecActionGraph.evaluate(.init(online: true, hasLocalHelperBinary: true, hasWallet: false, accountOpen: false))
+        #expect(noAcct.phase == .accountNotCreated)
+        #expect(noAcct.recommendedActionId == .createAccount)
+        let locked = AztecActionGraph.evaluate(.init(online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: false))
+        #expect(locked.phase == .accountLocked)
+        #expect(locked.recommendedActionId == .unlockAccount)
+
+        // 4. Reconciliation required (including claiming bridge deposits — SM-BUG-4)
+        let claimingRec = AztecActionGraph.evaluate(.init(
+            online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: true, claimingBridgeCount: 1
+        ))
+        #expect(claimingRec.phase == .reconciliationRequired)
+        #expect(claimingRec.recommendedActionId == .reconcileAccount)
+
+        // 5. Missing P-256 hardware key -> read-only
+        let missingKey = AztecActionGraph.evaluate(.init(
+            online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: true, p256LocalKeyMissing: true
+        ))
+        #expect(missingKey.phase == .hardwareKeyMissing)
+        #expect(missingKey.nodes.first(where: { $0.id == .sendPrivate })?.state == .blocked)
+
+        // 6. Pending bridge claim, unfunded (0 spendable), prover inactive, ready
+        let pendingClaim = AztecActionGraph.evaluate(.init(
+            online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: true, pendingClaimCount: 1
+        ))
+        #expect(pendingClaim.phase == .pendingBridgeClaim)
+        let unfunded = AztecActionGraph.evaluate(.init(
+            online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: true,
+            hasVerifiedBridgeTokens: true, fundedTokenCount: 0
+        ))
+        #expect(unfunded.phase == .unfunded)
+        #expect(unfunded.recommendedActionId == .bridgeDeposit)
+        #expect(unfunded.nodes.first(where: { $0.id == .sendPrivate })?.blockers.contains(where: { $0.contains("0 spendable") }) == true)
+        let noProver = AztecActionGraph.evaluate(.init(
+            online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: true,
+            proverActive: false, fundedTokenCount: 1
+        ))
+        #expect(noProver.phase == .proverInactive)
+        let ready = AztecActionGraph.evaluate(.init(
+            online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: true,
+            proverActive: true, fundedTokenCount: 2
+        ))
+        #expect(ready.phase == .ready)
+        #expect(ready.recommendedActionId == .sendPrivate)
+
+        // 7. Sheet blockers
+        let sendReasons = AztecSheetBlockers.send(
+            online: false, hasInspected: true, inspectedValid: true, inspectedKind: "aztec_bare_address",
+            expired: false, networkMismatch: true, requiresPublicHandshake: true, allowPublicHandshake: false,
+            feeRail: "native_fee_juice", allowPublicFeeJuice: false, needsBareAmount: true,
+            bareAmountValid: false, maxFeeValid: false
+        )
+        #expect(sendReasons.count == 6)
+        #expect(AztecSheetBlockers.exportBackup(passphrase: "short", confirm: "short").count == 1)
+        #expect(AztecSheetBlockers.restoreBackup(envelope: "", passphrase: "short").count == 2)
+
+        // 8. Display formatters (1970 epoch guard, pluralization, grouped decimals, prover label)
+        #expect(AztecDisplayFormatter.pluralized(1, singular: "deposit", plural: "deposits") == "1 deposit")
+        #expect(AztecDisplayFormatter.pluralized(2, singular: "deposit", plural: "deposits") == "2 deposits")
+        #expect(AztecDisplayFormatter.formatGroupedDecimal("12345678.90 OXDAI") == "12,345,678.90 OXDAI")
+        #expect(AztecDisplayFormatter.formatGroupedDecimal("40.50 USDC") == "40.50 USDC")
+        let zeroExp = AztecDisplayFormatter.formatGrantExpiry(0, nowUnix: 1_800_000_000)
+        #expect(zeroExp.text == "No expiry set" && !zeroExp.isExpired)
+        let pastExp = AztecDisplayFormatter.formatGrantExpiry(1_700_000_000, nowUnix: 1_800_000_000)
+        #expect(pastExp.isExpired && pastExp.text.hasPrefix("Expired "))
+        #expect(AztecDisplayFormatter.humanProverEngine("native_bb") == "Local ZK prover")
+        #expect(AztecDisplayFormatter.humanProverEngine("bb") == "Local ZK prover")
+
+        // 9. Agent JSON never leaks raw bearer secrets
+        let agentJSON = ready.toAgentJSON(
+            input: .init(online: true, hasLocalHelperBinary: true, hasWallet: true, accountOpen: true, proverActive: true, fundedTokenCount: 2),
+            inspectUrl: "https://evil.example/request#bad",
+            fundingAsset: "DAI",
+            fundingAmountDecimal: "2499.50"
+        )
+        #expect(agentJSON["readOnly"] as? Bool == true)
+        #expect(agentJSON["canSign"] as? Bool == false)
+        #expect((agentJSON["inspectedLink"] as? [String: Any])?["valid"] as? Bool == false)
+        #expect((agentJSON["fundingQuote"] as? [String: Any])?["withinEarlyLaunchCap"] as? Bool == true)
+    }
 }
 
 private final class LoopbackHTTPFixtureServer: @unchecked Sendable {

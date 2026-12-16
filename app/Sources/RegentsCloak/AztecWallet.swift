@@ -155,7 +155,9 @@ final class AztecWallet {
     private(set) var p256LocalKeyMissing = false
     private(set) var torBootstrapping = false
     private(set) var cachedDebugHelperReady = false
-    private(set) var zkMoneyBusy = false
+    private(set) var zkMoneyHandleBusy = false
+    private(set) var zkMoneyOxideBusy = false
+    var zkMoneyBusy: Bool { zkMoneyHandleBusy || zkMoneyOxideBusy }
     private(set) var zkMoneyHandleLookup: ZkMoneyHandleLookup?
     private(set) var zkMoneyOxideStatus: ZkMoneyOxideVerification?
     private(set) var zkMoneyInspectedLink: ZkMoneyInspectedLink?
@@ -167,22 +169,100 @@ final class AztecWallet {
     @ObservationIgnored private let torLauncher = SingleFlightTorLauncher()
     @ObservationIgnored private var engine: AztecWalletEngine?
     @ObservationIgnored private var sessionGen: UInt64 = 0
+    @ObservationIgnored private var lockGen: UInt64 = 0
     @ObservationIgnored private var routeEpoch = UUID().uuidString
     @ObservationIgnored private var activeOpID: UUID?
-    @ObservationIgnored private var zkMoneyTask: Task<Void, Never>?
-    @ObservationIgnored private var zkMoneySessionCleanups: [UUID: () -> Void] = [:]
+    @ObservationIgnored private var zkMoneyHandleOpID: UUID?
+    @ObservationIgnored private var zkMoneyOxideOpID: UUID?
+    @ObservationIgnored private var zkMoneyHandleTask: Task<Void, Never>?
+    @ObservationIgnored private var zkMoneyOxideTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSessionCleanups: [UUID: @Sendable () -> Void] = [:]
     @ObservationIgnored private lazy var idleMonitor = PrivateWalletIdleSleepMonitor { [weak self] _ in
         self?.lock()
     }
+
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @ObservationIgnored private var isBreakUIFixture = false
+    private var breakUIOnlineOverride: Bool?
+    private var breakUIOfflineEnforcedOverride: Bool?
+    private var breakUIPackStagedOverride: Bool?
+    private var breakUIPackInstalledOverride: Bool?
+    private var breakUIPackBusyOverride: Bool?
+    private var breakUIHasHelperOverride: Bool?
+    #endif
 
     private init() {
         refreshLocalPresence()
     }
 
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    init(breakUIFixture: Bool) {
+        self.isBreakUIFixture = breakUIFixture
+    }
+
+    func applyBreakUIFixture(
+        network: AztecNetwork = .testnet,
+        online: Bool = true,
+        offlineSessionEnforced: Bool = false,
+        packStaged: Bool = true,
+        packInstalled: Bool = true,
+        packBusy: Bool = false,
+        hasLocalHelper: Bool = true,
+        hasWallet: Bool = true,
+        account: AztecAccountSummary? = nil,
+        balances: AztecBalancesSnapshot? = nil,
+        authWits: [AztecAuthWitGrant] = [],
+        p256HardwareBacked: Bool = false,
+        p256LocalKeyMissing: Bool = false,
+        torBootstrapping: Bool = false,
+        proving: Bool = false,
+        provingStageLabel: String? = nil,
+        lastProvingSummary: String? = nil,
+        zkMoneyHandleLookup: ZkMoneyHandleLookup? = nil,
+        zkMoneyOxideStatus: ZkMoneyOxideVerification? = nil,
+        zkMoneyInspectedLink: ZkMoneyInspectedLink? = nil,
+        zkMoneyRequestLink: String? = nil,
+        zkMoneyError: String? = nil,
+        lastError: String? = nil
+    ) {
+        self.network = network
+        self.breakUIOnlineOverride = online
+        self.breakUIOfflineEnforcedOverride = offlineSessionEnforced
+        self.breakUIPackStagedOverride = packStaged
+        self.breakUIPackInstalledOverride = packInstalled
+        self.breakUIPackBusyOverride = packBusy
+        self.breakUIHasHelperOverride = hasLocalHelper
+        self.hasWallet = hasWallet
+        self.account = account
+        self.balances = balances
+        self.authWits = authWits
+        self.p256HardwareBacked = p256HardwareBacked
+        self.p256LocalKeyMissing = p256LocalKeyMissing
+        self.torBootstrapping = torBootstrapping
+        self.proving = proving
+        self.provingStageLabel = provingStageLabel
+        self.lastProvingSummary = lastProvingSummary
+        self.zkMoneyHandleLookup = zkMoneyHandleLookup
+        self.zkMoneyOxideStatus = zkMoneyOxideStatus
+        self.zkMoneyInspectedLink = zkMoneyInspectedLink
+        self.zkMoneyRequestLink = zkMoneyRequestLink
+        self.zkMoneyError = zkMoneyError
+        self.lastError = lastError
+    }
+    #endif
+
     var securityProfile: SecurityProfile { AppSettings.standard.effectiveSecurityProfile }
-    var offlineSessionEnforced: Bool { AppSettings.standard.offlineSessionEnforced }
+    var offlineSessionEnforced: Bool {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let ov = breakUIOfflineEnforcedOverride { return ov }
+        #endif
+        return AppSettings.standard.offlineSessionEnforced
+    }
     var transportDecision: ShieldedWalletTransportDecision {
-        AztecBrokerPolicy.decide(profile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let ov = breakUIOnlineOverride { return ov ? .torRequired : .offline }
+        #endif
+        return AztecBrokerPolicy.decide(profile: securityProfile, offlineSessionEnforced: offlineSessionEnforced)
     }
     var online: Bool { transportDecision != .offline }
     var torPID: pid_t? { torLauncher.pid }
@@ -198,10 +278,105 @@ final class AztecWallet {
     }
 
     var hasLocalHelperBinary: Bool {
-        if Launch.supervisor.manifest.pack(.aztec) != nil {
-            return Launch.supervisor.runtimePacks.state(for: .aztec).isReady
-        }
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let ov = breakUIHasHelperOverride { return ov }
+        #endif
+        if Launch.supervisor.runtimePacks.state(for: .aztec).isReady { return true }
         return cachedDebugHelperReady
+    }
+
+    var fundedTokenCount: Int {
+        (balances?.spendablePrivate ?? []).filter { bal in
+            bal.amountAtomic.contains { $0.isASCII && $0.isNumber && $0 != "0" }
+        }.count
+    }
+
+    var pendingBridgeClaimCount: Int {
+        (balances?.pendingBridgeClaims ?? []).filter { $0.status != "claimed" }.count
+    }
+
+    var claimingBridgeCount: Int {
+        (balances?.pendingBridgeClaims ?? []).filter { $0.status == "claiming" }.count
+    }
+
+    var actionGraphInput: AztecActionGraphInput {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        let packStaged = breakUIPackStagedOverride ?? (Launch.supervisor.manifest.pack(.aztec) != nil)
+        let packInstalled = breakUIPackInstalledOverride ?? Launch.supervisor.runtimePacks.state(for: .aztec).isReady
+        let packBusy = breakUIPackBusyOverride ?? Launch.supervisor.runtimePacks.state(for: .aztec).isBusy
+        #else
+        let packStaged = Launch.supervisor.manifest.pack(.aztec) != nil
+        let packInstalled = Launch.supervisor.runtimePacks.state(for: .aztec).isReady
+        let packBusy = Launch.supervisor.runtimePacks.state(for: .aztec).isBusy
+        #endif
+        return AztecActionGraphInput(
+            network: network,
+            online: online,
+            offlineSessionEnforced: offlineSessionEnforced,
+            packStaged: packStaged,
+            packInstalled: packInstalled,
+            packBusy: packBusy,
+            hasLocalHelperBinary: hasLocalHelperBinary,
+            hasWallet: hasWallet,
+            accountOpen: account != nil,
+            needsReconcile: needsReconcile,
+            p256LocalKeyMissing: p256LocalKeyMissing,
+            proverActive: balances?.proverActive == true,
+            hasVerifiedBridgeTokens: hasVerifiedBridgeTokens,
+            fundedTokenCount: fundedTokenCount,
+            pendingClaimCount: pendingBridgeClaimCount,
+            claimingBridgeCount: claimingBridgeCount,
+            activeAuthWitCount: activeAuthWitCount,
+            recentTxCount: balances?.recentTransactions.count ?? 0,
+            busy: busy,
+            proving: proving,
+            oxideVerified: zkMoneyOxideStatus?.pcr0MatchesOnChain == true
+        )
+    }
+
+    var actionGraph: AztecActionGraph {
+        AztecActionGraph.evaluate(actionGraphInput)
+    }
+
+    /// Side-effect-free read-only Action Graph JSON for local agent MCP (`cloak_aztec_status`).
+    static func readOnlyAgentActionGraphJSON(
+        inspectUrl: String? = nil,
+        fundingAsset: String? = nil,
+        fundingAmountDecimal: String? = nil
+    ) -> [String: Any] {
+        let input: AztecActionGraphInput
+        if let existing = _shared {
+            input = existing.actionGraphInput
+        } else {
+            let settings = AppSettings.standard
+            let decision = AztecBrokerPolicy.decide(
+                profile: settings.effectiveSecurityProfile,
+                offlineSessionEnforced: settings.offlineSessionEnforced
+            )
+            let packStaged = Launch.supervisor.manifest.pack(.aztec) != nil
+            let packState = Launch.supervisor.runtimePacks.state(for: .aztec)
+            let defaultNetwork: AztecNetwork = .testnet
+            let dbPath = Places.support.appending(path: "Aztec Wallet/\(defaultNetwork.rawValue)/custody.sqlite").path
+            let hasDB = FileManager.default.fileExists(atPath: dbPath)
+            let hasKey = (try? AztecWalletVault().exists(network: defaultNetwork)) ?? false
+            input = AztecActionGraphInput(
+                network: defaultNetwork,
+                online: decision != .offline,
+                offlineSessionEnforced: settings.offlineSessionEnforced,
+                packStaged: packStaged,
+                packInstalled: packState.isReady,
+                packBusy: packState.isBusy,
+                hasLocalHelperBinary: packState.isReady,
+                hasWallet: hasKey && hasDB,
+                accountOpen: false
+            )
+        }
+        return AztecActionGraph.evaluate(input).toAgentJSON(
+            input: input,
+            inspectUrl: inspectUrl,
+            fundingAsset: fundingAsset,
+            fundingAmountDecimal: fundingAmountDecimal
+        )
     }
 
     var availableTokens: [AztecCuratedToken] {
@@ -230,7 +405,7 @@ final class AztecWallet {
     }
 
     var proverStatusLabel: String {
-        balances?.proverActive == true ? "Active (native bb)" : "Not installed (custody shell only)"
+        balances?.proverActive == true ? "Active (local ZK prover)" : "Not installed (custody shell only)"
     }
 
     var activeAuthWitCount: Int {
@@ -241,6 +416,9 @@ final class AztecWallet {
         let currentStatus = balances?.status ?? account?.status
         if currentStatus == "reconciling" || currentStatus == "outcome_unknown" { return true }
         if let snap = balances {
+            if snap.pendingBridgeClaims?.contains(where: { $0.status == "claiming" }) == true {
+                return true
+            }
             return snap.recentTransactions.contains {
                 $0.status == "persisted" || $0.status == "submitted" || $0.status == "outcome_unknown"
             }
@@ -264,6 +442,9 @@ final class AztecWallet {
     }
 
     func refreshLocalPresence() {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if isBreakUIFixture { return }
+        #endif
         let hasKey = (try? vault.exists(network: network)) ?? false
         let hasDB = FileManager.default.fileExists(atPath: custodyDatabaseURL.path)
         hasWallet = hasKey && hasDB
@@ -304,7 +485,10 @@ final class AztecWallet {
 
     func lock() {
         sessionGen += 1
+        lockGen += 1
         activeOpID = nil
+        zkMoneyHandleOpID = nil
+        zkMoneyOxideOpID = nil
         idleMonitor.cancelTimer()
         torBootstrapping = false
         proving = false
@@ -321,13 +505,14 @@ final class AztecWallet {
         balances = nil
         authWits = []
         paymentRequest = nil
-        zkMoneyBusy = false
+        zkMoneyHandleBusy = false
+        zkMoneyOxideBusy = false
         zkMoneyHandleLookup = nil
         zkMoneyOxideStatus = nil
         zkMoneyInspectedLink = nil
         zkMoneyRequestLink = nil
         zkMoneyError = nil
-        cancelActiveZkMoneyWork()
+        cancelActiveNetworkWork()
         ShieldedWalletClipboard.shared.clearNowIfOwned()
         if let eng = engine {
             engine = nil
@@ -336,12 +521,30 @@ final class AztecWallet {
         torLauncher.stop()
     }
 
-    private func cancelActiveZkMoneyWork() {
-        zkMoneyTask?.cancel()
-        zkMoneyTask = nil
-        let cleanups = Array(zkMoneySessionCleanups.values)
-        zkMoneySessionCleanups.removeAll()
+    private func cancelActiveNetworkWork() {
+        zkMoneyHandleTask?.cancel()
+        zkMoneyHandleTask = nil
+        zkMoneyOxideTask?.cancel()
+        zkMoneyOxideTask = nil
+        let cleanups = Array(activeSessionCleanups.values)
+        activeSessionCleanups.removeAll()
         for cleanup in cleanups { cleanup() }
+    }
+
+    private func registerActiveSessionCleanup(_ cleanup: @escaping @Sendable () -> Void) -> @Sendable () -> Void {
+        let token = UUID()
+        activeSessionCleanups[token] = cleanup
+        return { [weak self] in
+            Task { @MainActor in
+                if let self {
+                    if let fn = self.activeSessionCleanups.removeValue(forKey: token) {
+                        fn()
+                    }
+                } else {
+                    cleanup()
+                }
+            }
+        }
     }
 
     func runtimePackTransport(allowTorAutoStart: Bool = true) async throws -> PackDownloadTransport {
@@ -350,13 +553,13 @@ final class AztecWallet {
         guard allowTorAutoStart else {
             return .torRequiredUnavailable("Downloads over Tor so GitHub and your ISP don’t log Private Money opt-in.")
         }
-        let gen = sessionGen
+        let expectedLock = lockGen
         let tor = try await torLauncher.ensureRunning(
             dataDirectory: Places.support.appending(path: "Aztec Wallet/tor"),
             onStart: { [weak self] in self?.torBootstrapping = true },
             stillValid: { [weak self] in
                 guard let self else { return false }
-                return self.transportDecision == .torRequired && self.sessionGen == gen
+                return self.transportDecision == .torRequired && self.lockGen == expectedLock
                     && (self.busy || self.zkMoneyBusy || self.engine != nil || Launch.supervisor.runtimePacks.state(for: .aztec).isBusy)
             },
             onConnected: { [weak self] in self?.torBootstrapping = false },
@@ -425,21 +628,24 @@ final class AztecWallet {
     }
 
     func resolveZkMoneyHandle(_ raw: String) async {
-        guard !zkMoneyBusy else { return }
+        guard !zkMoneyHandleBusy else { return }
         zkMoneyError = nil
         zkMoneyHandleLookup = nil
         guard online else {
             zkMoneyError = AztecWalletError.offline.localizedDescription
             return
         }
-        let gen = sessionGen
-        zkMoneyBusy = true
+        let expectedLock = lockGen
+        let opID = UUID()
+        zkMoneyHandleOpID = opID
+        zkMoneyHandleBusy = true
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.sessionGen == gen {
-                    self.zkMoneyBusy = false
-                    self.zkMoneyTask = nil
+                if self.zkMoneyHandleOpID == opID {
+                    self.zkMoneyHandleOpID = nil
+                    self.zkMoneyHandleBusy = false
+                    self.zkMoneyHandleTask = nil
                 }
                 self.stopTemporaryPackTorIfIdle()
             }
@@ -448,35 +654,38 @@ final class AztecWallet {
                 defer { cleanup() }
                 try Task.checkCancellation()
                 let lookup = try await ZkMoneyL1Client.resolveHandle(raw, rpcURL: rpcURL, session: session)
-                guard self.sessionGen == gen, !Task.isCancelled else { return }
+                guard self.lockGen == expectedLock, self.zkMoneyHandleOpID == opID, !Task.isCancelled else { return }
                 self.zkMoneyHandleLookup = lookup
             } catch is CancellationError {
                 return
             } catch {
-                if self.sessionGen == gen, !Task.isCancelled {
+                if self.lockGen == expectedLock, self.zkMoneyHandleOpID == opID, !Task.isCancelled {
                     self.zkMoneyError = error.localizedDescription
                 }
             }
         }
-        zkMoneyTask = task
+        zkMoneyHandleTask = task
         await task.value
     }
 
     func verifyOxideEnclaveAndPortal() async {
-        guard !zkMoneyBusy else { return }
+        guard !zkMoneyOxideBusy else { return }
         zkMoneyError = nil
         guard online else {
             zkMoneyError = AztecWalletError.offline.localizedDescription
             return
         }
-        let gen = sessionGen
-        zkMoneyBusy = true
+        let expectedLock = lockGen
+        let opID = UUID()
+        zkMoneyOxideOpID = opID
+        zkMoneyOxideBusy = true
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.sessionGen == gen {
-                    self.zkMoneyBusy = false
-                    self.zkMoneyTask = nil
+                if self.zkMoneyOxideOpID == opID {
+                    self.zkMoneyOxideOpID = nil
+                    self.zkMoneyOxideBusy = false
+                    self.zkMoneyOxideTask = nil
                 }
                 self.stopTemporaryPackTorIfIdle()
             }
@@ -485,46 +694,36 @@ final class AztecWallet {
                 defer { cleanup() }
                 try Task.checkCancellation()
                 let status = try await ZkMoneyL1Client.verifyOxideEnclaveAndPortal(rpcURL: rpcURL, session: session)
-                guard self.sessionGen == gen, !Task.isCancelled else { return }
+                guard self.lockGen == expectedLock, self.zkMoneyOxideOpID == opID, !Task.isCancelled else { return }
                 self.zkMoneyOxideStatus = status
             } catch is CancellationError {
                 return
             } catch {
-                if self.sessionGen == gen, !Task.isCancelled {
+                if self.lockGen == expectedLock, self.zkMoneyOxideOpID == opID, !Task.isCancelled {
                     self.zkMoneyError = error.localizedDescription
                 }
             }
         }
-        zkMoneyTask = task
+        zkMoneyOxideTask = task
         await task.value
     }
 
-    private func makeZkMoneyTorL1Session() async throws -> (URLSession, @MainActor () -> Void, URL) {
-        let gen = sessionGen
+    private func makeZkMoneyTorL1Session() async throws -> (URLSession, @Sendable () -> Void, URL) {
+        let expectedLock = lockGen
         guard let rpcURL = AztecBrokerPolicy.allowsBrokerURL(
             ZkMoneyProfile.defaultMainnetL1RpcURL, network: .testnet, decision: transportDecision
         ) else {
             throw AztecWalletError.offline
         }
         let torRoute = try await runtimePackTransport()
-        guard sessionGen == gen, !Task.isCancelled else { throw CancellationError() }
+        guard lockGen == expectedLock, !Task.isCancelled else { throw CancellationError() }
         guard case .torUnixSocket = torRoute else { throw AztecWalletError.offline }
         let built = try await RuntimePackManager.makeSessionAsync(for: torRoute, delegate: CloakNoRedirectDelegate.shared)
-        if sessionGen != gen || Task.isCancelled {
+        if lockGen != expectedLock || Task.isCancelled {
             built.cleanup()
             throw CancellationError()
         }
-        let token = UUID()
-        zkMoneySessionCleanups[token] = built.cleanup
-        let trackedCleanup: @MainActor () -> Void = { [weak self] in
-            if let self {
-                if let fn = self.zkMoneySessionCleanups.removeValue(forKey: token) {
-                    fn()
-                }
-            } else {
-                built.cleanup()
-            }
-        }
+        let trackedCleanup = registerActiveSessionCleanup(built.cleanup)
         return (built.session, trackedCleanup, rpcURL)
     }
 
@@ -618,7 +817,6 @@ final class AztecWallet {
                 throw Self.fail("invalid_params", "Payment link exceeds the 16 KiB limit.")
             }
             if let zkLink = ZkMoneyLinkCodec.inspect(urlString: candidate) {
-                zkMoneyInspectedLink = zkLink
                 switch zkLink {
                 case .paylink(let pl):
                     guard activeOpID == opID else { return }
@@ -657,11 +855,19 @@ final class AztecWallet {
                     }
                     if let addr = req.requesterAddress, addr.count == 66 {
                         candidate = addr
-                    } else if online {
+                    } else {
+                        guard online else { throw AztecWalletError.offline }
                         let (session, cleanup, rpcURL) = try await makeZkMoneyTorL1Session()
                         defer { cleanup() }
-                        if case .resolved(_, _, _, let l2, _, _, true) = try await ZkMoneyL1Client.resolveHandle(req.requesterTag, rpcURL: rpcURL, session: session) {
+                        switch try await ZkMoneyL1Client.resolveHandle(req.requesterTag, rpcURL: rpcURL, session: session) {
+                        case .resolved(_, _, _, let l2, _, _, true):
                             candidate = l2
+                        case .resolved(_, let handle, _, _, _, _, false):
+                            throw Self.fail("stale_rollup", "\(handle) is registered on an older Aztec rollup.")
+                        case .registeredPendingMetadata(_, let handle, _, _):
+                            throw Self.fail("handle_pending_metadata", "\(handle) has not published an Aztec L2 address yet.")
+                        case .available(_, let handle, _):
+                            throw Self.fail("handle_not_found", "\(handle) is not registered on zk.money yet.")
                         }
                     }
                 }
@@ -1085,6 +1291,17 @@ final class AztecWallet {
         return try await runtimePackTransport()
     }
 
+    private func registerBrokerSessionCleanup(
+        expectedGen: UInt64,
+        cleanup: @escaping @Sendable () -> Void
+    ) -> (@Sendable () -> Void)? {
+        guard sessionGen == expectedGen else {
+            cleanup()
+            return nil
+        }
+        return registerActiveSessionCleanup(cleanup)
+    }
+
     private nonisolated static func executeBrokerRequest(
         _ req: AztecBrokerRequest,
         wallet: AztecWallet?,
@@ -1105,11 +1322,11 @@ final class AztecWallet {
                 return .failure(id: req.id, code: "invalid_url", message: "Blocked disallowed Aztec broker URL.")
             }
             let session: URLSession
-            let cleanup: @Sendable () -> Void
+            let rawCleanup: @Sendable () -> Void
             if network == .sandbox && url.scheme?.lowercased() == "http" && url.host?.lowercased() == "127.0.0.1" {
                 let localSession = AztecBrokerHTTP.makeSandboxLoopbackSession()
                 session = localSession
-                cleanup = { localSession.invalidateAndCancel() }
+                rawCleanup = { localSession.invalidateAndCancel() }
             } else {
                 guard let torRoute = try await wallet?.brokerTorTransport(expectedGen: expectedGen) else {
                     return .failure(id: req.id, code: "stopped", message: "Aztec wallet locked.")
@@ -1121,7 +1338,13 @@ final class AztecWallet {
                     for: torRoute, delegate: CloakNoRedirectDelegate.shared
                 )
                 session = built.session
-                cleanup = built.cleanup
+                rawCleanup = built.cleanup
+            }
+            guard let cleanup = await wallet?.registerBrokerSessionCleanup(
+                expectedGen: expectedGen,
+                cleanup: rawCleanup
+            ) else {
+                return .failure(id: req.id, code: "stopped", message: "Aztec wallet locked.")
             }
             defer { cleanup() }
             return await AztecBrokerHTTP.perform(req, url: url, session: session)

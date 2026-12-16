@@ -4,7 +4,7 @@ import CloakSupervisor
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
-private enum AztecTab: String, CaseIterable, Identifiable {
+enum AztecTab: String, CaseIterable, Identifiable {
     case zkMoney = "zk.money"
     case assets = "Assets"
     case permissions = "Permissions"
@@ -75,15 +75,42 @@ struct AztecWalletView: View {
     private static let minBackupPassphraseLength = 12
     private static let customTokenTag = "__custom__"
 
-    @Bindable var wallet: AztecWallet = .shared
+    var previewWallet: AztecWallet? = nil
     var onOpenEvmWallet: (() -> Void)? = nil
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    @State private var breakUI = BreakUIStore.shared
+    #endif
     @State private var selectedTab: AztecTab = .zkMoney
     @State private var selectedAccountType: AztecAccountType = .schnorr
+    @State private var showActionReadiness = false
     @State private var showTechnicalDetails = false
     @State private var showOxideDetails = false
     @State private var showAdvancedFees = false
-    @State private var historyLimit = 25
+    @State private var activityQuery = ""
+    @State private var permissionsQuery = ""
     @State private var activeSheet: AztecWalletSheet?
+
+    init(
+        previewWallet: AztecWallet? = nil,
+        onOpenEvmWallet: (() -> Void)? = nil,
+        initialTab: AztecTab = .zkMoney
+    ) {
+        self.previewWallet = previewWallet
+        self.onOpenEvmWallet = onOpenEvmWallet
+        _selectedTab = State(initialValue: initialTab)
+        let firstAddr = (previewWallet ?? AztecWallet.shared).availableTokens.first?.l2TokenAddress ?? ""
+        _receiveTokenTag = State(initialValue: firstAddr)
+        _sendTokenTag = State(initialValue: firstAddr)
+        _bridgeTokenTag = State(initialValue: firstAddr)
+    }
+
+    private var wallet: AztecWallet {
+        #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+        if let previewWallet { return previewWallet }
+        if let breakWallet = breakUI.aztecWallet { return breakWallet }
+        #endif
+        return AztecWallet.shared
+    }
 
     @State private var zkHandleInput = ""
     @State private var zkLinkInput = ""
@@ -210,21 +237,33 @@ struct AztecWalletView: View {
         let pack = Launch.supervisor.manifest.pack(.aztec)
         let packState = Launch.supervisor.runtimePacks.state(for: .aztec)
         let needsReconcile = wallet.needsReconcile
+        let graph = wallet.actionGraph
         let busyNote = wallet.torBootstrapping ? "Starting isolated Tor circuit…" : nil
 
         Form {
             Section {
-                headerRow(needsReconcile: needsReconcile)
+                headerRow(needsReconcile: needsReconcile, graph: graph)
                 if wallet.account != nil {
-                    Picker("Section", selection: $selectedTab) {
-                        Text("zk.money").tag(AztecTab.zkMoney)
-                        Text("Assets").tag(AztecTab.assets)
-                        Text(wallet.activeAuthWitCount > 0 ? "Permissions (\(wallet.activeAuthWitCount))" : "Permissions")
-                            .tag(AztecTab.permissions)
-                        Text("Activity").tag(AztecTab.activity)
+                    let permTitle = wallet.activeAuthWitCount > 0
+                        ? "Permissions (\(wallet.activeAuthWitCount.formatted()))"
+                        : "Permissions"
+                    ViewThatFits(in: .horizontal) {
+                        Picker("Section", selection: $selectedTab) {
+                            Text("zk.money").tag(AztecTab.zkMoney)
+                            Text("Assets").tag(AztecTab.assets)
+                            Text(permTitle).tag(AztecTab.permissions)
+                            Text("Activity").tag(AztecTab.activity)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        Picker("Section", selection: $selectedTab) {
+                            Text("zk.money").tag(AztecTab.zkMoney)
+                            Text("Assets").tag(AztecTab.assets)
+                            Text(permTitle).tag(AztecTab.permissions)
+                            Text("Activity").tag(AztecTab.activity)
+                        }
+                        .pickerStyle(.menu)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
                 }
             }
 
@@ -238,6 +277,8 @@ struct AztecWalletView: View {
                     )
                 }
             }
+
+            actionGraphSection(graph: graph)
 
             if !wallet.hasLocalHelperBinary || packState.isBusy {
                 Section("Local Proving Runtime") {
@@ -257,11 +298,12 @@ struct AztecWalletView: View {
                             "Local private account proving uses the optional Aztec proving runtime pack. zk.money handle lookup, paylink inspection, Oxide enclave checks, and EVM funding below work right now.",
                             title: "Optional Proving Pack Not Yet Staged", tone: .working, symbol: "shippingbox"
                         )
-                        HStack {
+                        AdaptiveSplitRow {
                             Text("Install the signed Aztec proving runtime pack once released to unlock local Aztec accounts.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Spacer()
+                                .fixedSize(horizontal: false, vertical: true)
+                        } trailing: {
                             Button {
                                 activeSheet = .externalURL(Self.releasesURL)
                             } label: {
@@ -270,6 +312,7 @@ struct AztecWalletView: View {
                             .buttonStyle(.borderless)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                         }
                     }
                 }
@@ -311,7 +354,7 @@ struct AztecWalletView: View {
         .onChange(of: wallet.account == nil) { _, isLocked in
             if isLocked {
                 resetDrafts(includeReceive: true)
-                selectedTab = .assets
+                selectedTab = .zkMoney
                 if case .externalURL = activeSheet {} else if case .restoreBackup = activeSheet {} else {
                     activeSheet = nil
                 }
@@ -340,13 +383,18 @@ struct AztecWalletView: View {
         }
     }
 
-    private func headerRow(needsReconcile: Bool) -> some View {
-        let dotColor: Color = needsReconcile ? .orange : (wallet.account == nil ? .secondary : .green)
+    private func headerRow(needsReconcile: Bool, graph: AztecActionGraph) -> some View {
+        let dotColor: Color = {
+            if !wallet.online { return .secondary }
+            if needsReconcile || wallet.p256LocalKeyMissing { return .orange }
+            if wallet.account == nil { return .secondary }
+            return graph.phase == .ready ? .green : .blue
+        }()
         let statusLabel: String? = {
             if wallet.torBootstrapping { return "Connecting over Tor…" }
             if wallet.proving { return wallet.provingStageLabel ?? "Generating proof…" }
             if needsReconcile { return nil }
-            return wallet.account == nil ? "Locked" : "Ready"
+            return graph.phaseTitle
         }()
 
         return AdaptiveSplitRow {
@@ -358,7 +406,7 @@ struct AztecWalletView: View {
                 Text("Aztec Private")
                     .font(.headline)
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.tail)
                 if let statusLabel {
                     Text(verbatim: "· \(statusLabel)")
                         .font(.subheadline)
@@ -371,7 +419,7 @@ struct AztecWalletView: View {
                 }
             }
         } trailing: {
-            HStack(spacing: 8) {
+            TMFlowLayout(spacing: 8) {
                 Picker(
                     "Aztec Network",
                     selection: Binding(get: { wallet.network }, set: { wallet.selectNetwork($0) })
@@ -394,6 +442,185 @@ struct AztecWalletView: View {
     }
 
     @ViewBuilder
+    private func actionGraphSection(graph: AztecActionGraph) -> some View {
+        let toneColor: Color = switch graph.phaseTone {
+        case "ready": .green
+        case "working": .blue
+        case "attention": .orange
+        default: .secondary
+        }
+        let ctaDisabled = isRecommendedActionDisabled(graph.recommendedActionId)
+        Section("Next Step & Action Readiness") {
+            AdaptiveSplitRow {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Circle().fill(toneColor).frame(width: 7, height: 7)
+                        Text(verbatim: graph.recommendedTitle)
+                            .font(.callout.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text(verbatim: graph.recommendedSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            } trailing: {
+                Button(graph.recommendedCTA) {
+                    runRecommendedAction(graph.recommendedActionId)
+                }
+                .buttonStyle(.cloakProminent)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(ctaDisabled)
+            }
+            DisclosureGroup(isExpanded: $showActionReadiness) {
+                ForEach(graph.nodes) { node in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: actionNodeSymbol(node.state))
+                            .font(.caption)
+                            .foregroundStyle(actionNodeColor(node.state))
+                            .frame(width: 14, alignment: .center)
+                            .padding(.top, 2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: node.title)
+                                .font(.caption.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: node.unblockHint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } label: {
+                Text(
+                    verbatim: "Action readiness (\(graph.availableCount.formatted()) ready · \(graph.blockedCount.formatted()) blocked)"
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private func actionNodeSymbol(_ state: AztecActionState) -> String {
+        switch state {
+        case .available: "checkmark.circle.fill"
+        case .needsHumanApproval: "hand.raised.circle.fill"
+        case .blocked: "nosign"
+        }
+    }
+
+    private func actionNodeColor(_ state: AztecActionState) -> Color {
+        switch state {
+        case .available: .green
+        case .needsHumanApproval: .blue
+        case .blocked: .secondary
+        }
+    }
+
+    private func isRecommendedActionDisabled(_ id: AztecActionID) -> Bool {
+        switch id {
+        case .zkMoneyInspectLink:
+            return false
+        case .zkMoneyVerifyOxide:
+            if wallet.zkMoneyOxideStatus?.pcr0MatchesOnChain == true && onOpenEvmWallet != nil { return false }
+            return !wallet.online || wallet.zkMoneyOxideBusy
+        case .zkMoneyFundFromEvm:
+            return onOpenEvmWallet == nil
+        case .installRuntimePack:
+            return !wallet.online || wallet.busy || wallet.proving
+        case .createAccount, .unlockAccount:
+            return wallet.busy || wallet.proving || !wallet.hasLocalHelperBinary
+        case .reconcileAccount:
+            return !wallet.online || wallet.busy || wallet.proving
+        case .claimBridgeNotes:
+            return wallet.busy || wallet.proving || wallet.p256LocalKeyMissing
+                || (wallet.balances?.pendingBridgeClaims?.isEmpty ?? true)
+        case .receivePrivate:
+            return wallet.busy || wallet.proving || wallet.needsReconcile
+        case .bridgeDeposit:
+            return wallet.busy || wallet.proving || wallet.needsReconcile || wallet.p256LocalKeyMissing
+        case .sendPrivate:
+            return !wallet.online || wallet.busy || wallet.proving || wallet.needsReconcile || wallet.p256LocalKeyMissing
+        case .exportBackup:
+            return wallet.busy || wallet.proving || wallet.account == nil
+        default:
+            return false
+        }
+    }
+
+    private func runRecommendedAction(_ id: AztecActionID) {
+        switch id {
+        case .zkMoneyInspectLink:
+            selectedTab = .zkMoney
+        case .zkMoneyVerifyOxide:
+            selectedTab = .zkMoney
+            if wallet.zkMoneyOxideStatus?.pcr0MatchesOnChain == true, let onOpenEvmWallet {
+                onOpenEvmWallet()
+            } else {
+                Task { await wallet.verifyOxideEnclaveAndPortal() }
+            }
+        case .zkMoneyFundFromEvm:
+            onOpenEvmWallet?()
+        case .installRuntimePack:
+            Task { await wallet.installRuntimePack() }
+        case .createAccount:
+            Task { await wallet.openOrCreateAccount(create: true, accountType: selectedAccountType) }
+        case .unlockAccount:
+            Task { await wallet.openOrCreateAccount(create: false, accountType: selectedAccountType) }
+        case .reconcileAccount:
+            Task { await wallet.syncAndReconcile() }
+        case .claimBridgeNotes:
+            selectedTab = .assets
+            if let firstClaim = wallet.balances?.pendingBridgeClaims?.first(where: { $0.status != "claimed" }) {
+                wallet.lastError = nil
+                activeSheet = .claimBridge(firstClaim)
+            }
+        case .receivePrivate:
+            syncDefaultTokenTags()
+            wallet.lastError = nil
+            activeSheet = .receive
+        case .bridgeDeposit:
+            resetDrafts()
+            syncDefaultTokenTags()
+            wallet.clearBridgeDrafts()
+            wallet.lastError = nil
+            activeSheet = .bridge
+        case .sendPrivate:
+            resetDrafts()
+            syncDefaultTokenTags()
+            wallet.clearInspectedRequest()
+            wallet.lastError = nil
+            activeSheet = .send
+        case .exportBackup:
+            resetDrafts()
+            wallet.clearExportedBackup()
+            wallet.lastError = nil
+            activeSheet = .exportBackup
+        default:
+            break
+        }
+    }
+
+    @ViewBuilder
+    private func blockerHintView(_ reasons: [String]) -> some View {
+        if !reasons.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(reasons.prefix(2), id: \.self) { reason in
+                    Label(reason, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
     private func zkMoneySections(unlocked: Bool) -> some View {
         if let err = wallet.zkMoneyError {
             Section { ShieldedWalletProblemText(message: err) }
@@ -407,14 +634,23 @@ struct AztecWalletView: View {
             AdaptiveSplitRow {
                 TextField("Handle", text: $zkHandleInput, prompt: Text("alice.zk.money or @alice"))
                     .textFieldStyle(.roundedBorder)
-                    .disabled(wallet.zkMoneyBusy)
+                    .disabled(wallet.zkMoneyHandleBusy)
             } trailing: {
-                Button(wallet.zkMoneyBusy ? "Checking…" : "Look Up") {
+                Button(wallet.zkMoneyHandleBusy ? "Checking…" : "Look Up") {
                     Task { await wallet.resolveZkMoneyHandle(zkHandleInput) }
                 }
                 .buttonStyle(.cloakProminent)
                 .fixedSize()
-                .disabled(!wallet.online || wallet.zkMoneyBusy || zkHandleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(
+                    !wallet.online || wallet.zkMoneyHandleBusy
+                        || zkHandleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+            if !wallet.online {
+                Text("Offline mode blocks Tor handle lookups.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let lookup = wallet.zkMoneyHandleLookup {
                 switch lookup {
@@ -509,8 +745,12 @@ struct AztecWalletView: View {
                     let sym = req.tokenSymbol ?? "DAI"
                     LabeledContent("Requester") { Text(verbatim: "\(req.requesterTag).zk.money").font(.callout.weight(.medium)) }
                     LabeledContent("Amount") {
-                        Text(verbatim: AztecAmountFormatter.format(atomic: req.amountAtomic, decimals: req.tokenDecimals, symbol: sym))
-                            .monospacedDigit()
+                        Text(
+                            verbatim: AztecDisplayFormatter.formatGroupedDecimal(
+                                AztecAmountFormatter.format(atomic: req.amountAtomic, decimals: req.tokenDecimals, symbol: sym)
+                            )
+                        )
+                        .monospacedDigit()
                     }
                     if let note = req.sanitizedNote {
                         LabeledContent("Note") { Text(verbatim: note).fixedSize(horizontal: false, vertical: true) }
@@ -589,12 +829,20 @@ struct AztecWalletView: View {
         }
 
         Section("Fund Private DAI (Ethereum → Oxide DAI)") {
-            Picker("Funding Asset", selection: $zkFundAsset) {
-                Text("DAI").tag(ZkMoneyFundingAsset.dai)
-                Text("USDC → DAI").tag(ZkMoneyFundingAsset.usdc)
-                Text("USDT → DAI").tag(ZkMoneyFundingAsset.usdt)
+            ViewThatFits(in: .horizontal) {
+                Picker("Funding Asset", selection: $zkFundAsset) {
+                    Text("DAI").tag(ZkMoneyFundingAsset.dai)
+                    Text("USDC → DAI").tag(ZkMoneyFundingAsset.usdc)
+                    Text("USDT → DAI").tag(ZkMoneyFundingAsset.usdt)
+                }
+                .pickerStyle(.segmented)
+                Picker("Funding Asset", selection: $zkFundAsset) {
+                    Text("DAI").tag(ZkMoneyFundingAsset.dai)
+                    Text("USDC → DAI").tag(ZkMoneyFundingAsset.usdc)
+                    Text("USDT → DAI").tag(ZkMoneyFundingAsset.usdt)
+                }
+                .pickerStyle(.menu)
             }
-            .pickerStyle(.segmented)
             TextField("Deposit Amount (\(zkFundAsset.rawValue))", text: $zkFundAmountInput, prompt: Text("Under 2,500 recommended"))
                 .monospacedDigit()
             if let quote = ZkMoneyFundingQuote.evaluate(
@@ -654,24 +902,40 @@ struct AztecWalletView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             } trailing: {
-                Button(wallet.zkMoneyBusy ? "Verifying…" : "Verify over Tor") {
+                Button(wallet.zkMoneyOxideBusy ? "Verifying…" : "Verify over Tor") {
                     Task { await wallet.verifyOxideEnclaveAndPortal() }
                 }
                 .controlSize(.small)
                 .fixedSize()
-                .disabled(!wallet.online || wallet.zkMoneyBusy)
+                .disabled(!wallet.online || wallet.zkMoneyOxideBusy)
+            }
+            if !wallet.online {
+                Text("Offline mode blocks Tor enclave verification.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let status {
                 if let avail = status.portalAvailableAtomic {
                     LabeledContent("Portal Available Capacity") {
-                        Text(verbatim: AztecAmountFormatter.format(atomic: avail, decimals: 18, symbol: "DAI"))
-                            .monospacedDigit().foregroundStyle(.secondary)
+                        Text(
+                            verbatim: AztecDisplayFormatter.formatGroupedDecimal(
+                                AztecAmountFormatter.format(atomic: avail, decimals: 18, symbol: "DAI")
+                            )
+                        )
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                     }
                 }
                 if let cap = status.portalTxCapAtomic {
                     LabeledContent("Portal Max Single Tx") {
-                        Text(verbatim: AztecAmountFormatter.format(atomic: cap, decimals: 18, symbol: "DAI"))
-                            .monospacedDigit().foregroundStyle(.secondary)
+                        Text(
+                            verbatim: AztecDisplayFormatter.formatGroupedDecimal(
+                                AztecAmountFormatter.format(atomic: cap, decimals: 18, symbol: "DAI")
+                            )
+                        )
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -714,7 +978,7 @@ struct AztecWalletView: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 8) {
+            TMFlowLayout(spacing: 8) {
                 Button(wallet.hasWallet ? "Unlock Aztec Account" : "Create Aztec Account") {
                     Task { await wallet.openOrCreateAccount(create: !wallet.hasWallet, accountType: selectedAccountType) }
                 }
@@ -729,6 +993,12 @@ struct AztecWalletView: View {
                     }
                     .disabled(wallet.busy || wallet.proving || !wallet.hasLocalHelperBinary)
                 }
+            }
+            if !wallet.hasLocalHelperBinary {
+                Text("Requires the verified local Aztec proving runtime pack before creating or unlocking an account.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -754,25 +1024,39 @@ struct AztecWalletView: View {
         }
 
         Section("Quick Actions") {
-            AdaptiveSplitRow {
-                HStack(spacing: 8) {
-                    if needsReconcile {
-                        Button(wallet.busy ? "Reconciling…" : "Reconcile Now") {
-                            Task { await wallet.syncAndReconcile() }
-                        }
-                        .buttonStyle(.cloakProminent)
-                        .disabled(!wallet.online || wallet.busy || wallet.proving)
-                    } else {
-                        Button("Send…") {
-                            resetDrafts()
-                            syncDefaultTokenTags()
-                            wallet.clearInspectedRequest()
-                            wallet.lastError = nil
-                            activeSheet = .send
-                        }
-                        .buttonStyle(.cloakProminent)
-                        .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.p256LocalKeyMissing)
+            TMFlowLayout(spacing: 8) {
+                if needsReconcile {
+                    Button(wallet.busy ? "Reconciling…" : "Reconcile Now") {
+                        Task { await wallet.syncAndReconcile() }
                     }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(!wallet.online || wallet.busy || wallet.proving)
+                } else if wallet.fundedTokenCount == 0 {
+                    Button("Receive…") {
+                        syncDefaultTokenTags()
+                        wallet.lastError = nil
+                        activeSheet = .receive
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(wallet.busy || wallet.proving)
+                    Button("Send…") {
+                        resetDrafts()
+                        syncDefaultTokenTags()
+                        wallet.clearInspectedRequest()
+                        wallet.lastError = nil
+                        activeSheet = .send
+                    }
+                    .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.p256LocalKeyMissing)
+                } else {
+                    Button("Send…") {
+                        resetDrafts()
+                        syncDefaultTokenTags()
+                        wallet.clearInspectedRequest()
+                        wallet.lastError = nil
+                        activeSheet = .send
+                    }
+                    .buttonStyle(.cloakProminent)
+                    .disabled(!wallet.online || wallet.busy || wallet.proving || wallet.p256LocalKeyMissing)
                     Button("Receive…") {
                         syncDefaultTokenTags()
                         wallet.lastError = nil
@@ -780,23 +1064,28 @@ struct AztecWalletView: View {
                     }
                     .disabled(wallet.busy || wallet.proving || needsReconcile)
                 }
-            } trailing: {
-                HStack(spacing: 8) {
-                    Button("Bridge…") {
-                        resetDrafts()
+                if needsReconcile {
+                    Button("Receive…") {
                         syncDefaultTokenTags()
-                        wallet.clearBridgeDrafts()
                         wallet.lastError = nil
-                        activeSheet = .bridge
+                        activeSheet = .receive
                     }
-                    .disabled(wallet.busy || wallet.proving || needsReconcile || wallet.p256LocalKeyMissing)
-                    if !needsReconcile {
-                        Button(wallet.busy ? "Syncing…" : "Sync") {
-                            Task { await wallet.syncAndReconcile() }
-                        }
-                        .controlSize(.small)
-                        .disabled(!wallet.online || wallet.busy || wallet.proving)
+                    .disabled(wallet.busy || wallet.proving || needsReconcile)
+                }
+                Button("Bridge…") {
+                    resetDrafts()
+                    syncDefaultTokenTags()
+                    wallet.clearBridgeDrafts()
+                    wallet.lastError = nil
+                    activeSheet = .bridge
+                }
+                .disabled(wallet.busy || wallet.proving || needsReconcile || wallet.p256LocalKeyMissing)
+                if !needsReconcile {
+                    Button(wallet.busy ? "Syncing…" : "Sync") {
+                        Task { await wallet.syncAndReconcile() }
                     }
+                    .controlSize(.small)
+                    .disabled(!wallet.online || wallet.busy || wallet.proving)
                 }
             }
             if let summary = wallet.lastProvingSummary {
@@ -829,7 +1118,9 @@ struct AztecWalletView: View {
             }
             ForEach(wallet.availableTokens) { token in
                 let rawAtomic = balanceMap[token.l2TokenAddress.lowercased()] ?? "0"
-                let formatted = AztecAmountFormatter.format(atomic: rawAtomic, decimals: token.decimals, symbol: token.symbol)
+                let formatted = AztecDisplayFormatter.formatGroupedDecimal(
+                    AztecAmountFormatter.format(atomic: rawAtomic, decimals: token.decimals, symbol: token.symbol)
+                )
                 AdaptiveSplitRow(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: token.symbol)
@@ -853,7 +1144,7 @@ struct AztecWalletView: View {
             }
             ForEach(extraBalances) { bal in
                 LabeledContent(bal.symbol ?? "Custom Token") {
-                    Text(verbatim: "\(bal.amountAtomic) units")
+                    Text(verbatim: "\(AztecDisplayFormatter.formatGroupedDecimal(bal.amountAtomic)) units")
                         .monospacedDigit()
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -864,16 +1155,24 @@ struct AztecWalletView: View {
 
         let pendingClaims = wallet.balances?.pendingBridgeClaims ?? []
         if !pendingClaims.isEmpty {
-            Section("Pending L1 → L2 Bridge Claims") {
+            let claimHeader = "Pending L1 → L2 Bridge Claims (\(AztecDisplayFormatter.pluralized(pendingClaims.count, singular: "deposit", plural: "deposits")))"
+            Section(claimHeader) {
                 ForEach(pendingClaims) { claim in
                     AdaptiveSplitRow {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: wallet.formatAmount(atomic: claim.amountAtomic, tokenAddress: claim.tokenAddress, isL1: true))
-                                .font(.callout.weight(.medium).monospacedDigit())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                                .truncationMode(.middle)
-                            Text(verbatim: "Deposit #\(claim.depositNonce) · \(claim.status)")
+                            Text(
+                                verbatim: AztecDisplayFormatter.formatGroupedDecimal(
+                                    wallet.formatAmount(atomic: claim.amountAtomic, tokenAddress: claim.tokenAddress, isL1: true)
+                                )
+                            )
+                            .font(.callout.weight(.medium).monospacedDigit())
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .truncationMode(.middle)
+                            let claimStatus = claim.status == "awaiting_claim"
+                                ? "Ready to claim"
+                                : claim.status.replacingOccurrences(of: "_", with: " ").capitalized
+                            Text(verbatim: "Deposit #\(claim.depositNonce.formatted()) · \(claimStatus)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -899,7 +1198,7 @@ struct AztecWalletView: View {
                 Text(verbatim: wallet.signingProtectionLabel)
                     .foregroundStyle(wallet.p256LocalKeyMissing ? Color.orange : Color.secondary)
             }
-            HStack(spacing: 8) {
+            AdaptiveSplitRow {
                 Button("Export Encrypted Backup…") {
                     resetDrafts()
                     wallet.clearExportedBackup()
@@ -907,7 +1206,7 @@ struct AztecWalletView: View {
                     activeSheet = .exportBackup
                 }
                 .disabled(wallet.busy || wallet.proving)
-                Spacer()
+            } trailing: {
                 Button {
                     activeSheet = .externalURL(Self.docsURL)
                 } label: {
@@ -916,6 +1215,7 @@ struct AztecWalletView: View {
                 .buttonStyle(.borderless)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize()
             }
             DisclosureGroup(isExpanded: $showTechnicalDetails) {
                 LabeledContent("Synced Block") {
@@ -952,13 +1252,38 @@ struct AztecWalletView: View {
 
     @ViewBuilder
     private var permissionsTabSections: some View {
+        let grants = wallet.authWits
+        let query = permissionsQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = query.isEmpty ? grants : grants.filter { g in
+            g.callerLabel.lowercased().contains(query)
+                || g.scopeSummary.lowercased().contains(query)
+                || g.status.lowercased().contains(query)
+        }
         Section("App Permissions (AuthWit)") {
             Text("Apps and contracts you explicitly authorize to act on your private account. Permissions are contract-scoped and time-limited.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if wallet.authWits.isEmpty {
+            if grants.count > 5 {
+                AdaptiveSplitRow {
+                    TextField("Filter permissions", text: $permissionsQuery, prompt: Text("Filter by app, scope, or status…"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                } trailing: {
+                    Text(
+                        verbatim: AztecDisplayFormatter.pluralized(
+                            filtered.count, singular: "permission", plural: "permissions"
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .fixedSize()
+                }
+            }
+
+            if grants.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("No active permissions")
                         .font(.callout.weight(.medium))
@@ -968,48 +1293,61 @@ struct AztecWalletView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.vertical, 4)
+            } else if filtered.isEmpty {
+                Text("No permissions match “\(permissionsQuery)”.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
-                ForEach(wallet.authWits) { grant in
-                    HStack(alignment: .top, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(verbatim: grant.callerLabel)
-                                    .font(.callout.weight(.medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Text(verbatim: grant.visibility == "private" ? "Private" : "Public")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                            }
-                            Text(verbatim: grant.scopeSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(3)
-                                .truncationMode(.tail)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(filtered) { grant in
+                            let expiry = AztecDisplayFormatter.formatGrantExpiry(grant.expiresAtUnix)
+                            HStack(alignment: .top, spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(verbatim: grant.callerLabel.isEmpty ? "Unnamed App" : grant.callerLabel)
+                                            .font(.callout.weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text(verbatim: grant.visibility == "private" ? "Private" : "Public")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize()
+                                    }
+                                    if !grant.scopeSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                        Text(verbatim: grant.scopeSummary)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(3)
+                                            .truncationMode(.tail)
+                                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Text(verbatim: expiry.text)
+                                        .font(.caption2)
+                                        .foregroundStyle(expiry.isExpired ? Color.orange : Color.secondary)
+                                        .lineLimit(1)
+                                }
                                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text(verbatim: "Expires \(Date(timeIntervalSince1970: TimeInterval(grant.expiresAtUnix)).formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                        if grant.status == "active" {
-                            Button("Revoke") {
-                                Task { await wallet.revokeAuthWit(grant.authwitId) }
+                                if grant.status == "active" && !expiry.isExpired {
+                                    Button("Revoke") {
+                                        Task { await wallet.revokeAuthWit(grant.authwitId) }
+                                    }
+                                    .controlSize(.small)
+                                    .fixedSize()
+                                    .disabled(wallet.busy || wallet.proving || wallet.p256LocalKeyMissing)
+                                } else {
+                                    Text(verbatim: expiry.isExpired ? "Expired" : grant.status.capitalized)
+                                        .font(.caption)
+                                        .foregroundStyle(expiry.isExpired ? Color.orange : Color.secondary)
+                                        .fixedSize()
+                                }
                             }
-                            .controlSize(.small)
-                            .fixedSize()
-                            .disabled(wallet.busy || wallet.proving || wallet.p256LocalKeyMissing)
-                        } else {
-                            Text(verbatim: grant.status.capitalized)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize()
                         }
                     }
+                    .padding(.vertical, 2)
                 }
+                .frame(maxHeight: filtered.count > 8 ? 360 : nil)
             }
         }
     }
@@ -1017,51 +1355,87 @@ struct AztecWalletView: View {
     @ViewBuilder
     private func activityTabSections(needsReconcile: Bool) -> some View {
         let txs = wallet.balances?.recentTransactions ?? []
+        let query = activityQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = query.isEmpty ? txs : txs.filter { tx in
+            humanActionTitle(tx.actionKind).lowercased().contains(query)
+                || humanTxStatus(tx.status).lowercased().contains(query)
+                || tx.txHash.lowercased().contains(query)
+        }
         Section("Transactions") {
+            if txs.count > 5 {
+                AdaptiveSplitRow {
+                    TextField("Filter transactions", text: $activityQuery, prompt: Text("Filter by action, status, or hash…"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                } trailing: {
+                    Text(
+                        verbatim: AztecDisplayFormatter.pluralized(
+                            filtered.count, singular: "transaction", plural: "transactions"
+                        )
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .fixedSize()
+                }
+            }
             if txs.isEmpty {
                 Text("No Aztec transactions yet.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else if filtered.isEmpty {
+                Text("No transactions match “\(activityQuery)”.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } else {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(txs.prefix(historyLimit))) { tx in
-                        AdaptiveSplitRow {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: humanActionTitle(tx.actionKind))
-                                    .font(.callout.weight(.medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                HStack(spacing: 6) {
-                                    if let tok = tx.tokenAddress, let amt = tx.amountAtomic {
-                                        Text(verbatim: wallet.formatAmount(atomic: amt, tokenAddress: tok))
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        ForEach(filtered) { tx in
+                            AdaptiveSplitRow {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: humanActionTitle(tx.actionKind))
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    HStack(spacing: 6) {
+                                        if let tok = tx.tokenAddress, let amt = tx.amountAtomic {
+                                            Text(
+                                                verbatim: AztecDisplayFormatter.formatGroupedDecimal(
+                                                    wallet.formatAmount(atomic: amt, tokenAddress: tok)
+                                                )
+                                            )
                                             .font(.caption.monospacedDigit())
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                             .privacySensitive()
+                                        }
+                                        ShieldedWalletAddress(address: tx.txHash, sensitive: false)
                                     }
-                                    ShieldedWalletAddress(address: tx.txHash, sensitive: false)
                                 }
-                            }
-                            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                        } trailing: {
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text(verbatim: humanTxStatus(tx.status))
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(tx.status == "finalized" ? .green : .orange)
-                                    .lineLimit(1)
-                                if let ms = tx.provingDurationMs, ms > 0 {
-                                    Text(verbatim: String(format: "%.1fs · %@", Double(ms) / 1_000.0, tx.proverEngine ?? "bb"))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                            } trailing: {
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text(verbatim: humanTxStatus(tx.status))
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(txStatusColor(tx.status))
                                         .lineLimit(1)
-                                        .truncationMode(.tail)
+                                    if let ms = tx.provingDurationMs, ms > 0 {
+                                        let secs = String(format: "%.1fs", Double(ms) / 1_000.0)
+                                        let eng = AztecDisplayFormatter.humanProverEngine(tx.proverEngine)
+                                        Text(verbatim: "\(secs) · \(eng)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
                                 }
+                                .fixedSize(horizontal: true, vertical: false)
                             }
-                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-                PagedListFooter(total: txs.count, visible: $historyLimit, step: 25, style: .pushFullWidth)
+                .frame(maxHeight: filtered.count > 8 ? 380 : nil)
             }
             HStack {
                 Spacer()
@@ -1071,6 +1445,14 @@ struct AztecWalletView: View {
                 .controlSize(.small)
                 .disabled(!wallet.online || wallet.busy || wallet.proving)
             }
+        }
+    }
+
+    private func txStatusColor(_ status: String) -> Color {
+        switch status {
+        case "finalized": .green
+        case "failed", "reverted": .red
+        default: .orange
         }
     }
 
@@ -1243,12 +1625,47 @@ struct AztecWalletView: View {
                 .disabled(wallet.proving || !wallet.online)
             }
         } else {
+            let sendBlockers = AztecSheetBlockers.send(
+                online: wallet.online,
+                hasInspected: wallet.inspectedRequest != nil,
+                inspectedValid: wallet.inspectedRequest?.valid == true,
+                inspectedKind: wallet.inspectedRequest?.kind,
+                expired: wallet.inspectedRequest?.expired == true,
+                networkMismatch: wallet.inspectedRequest?.networkMismatch == true,
+                requiresPublicHandshake: wallet.inspectedRequest?.requiresPublicHandshake == true,
+                allowPublicHandshake: allowPublicHandshake,
+                feeRail: sendFeeRail,
+                allowPublicFeeJuice: allowPublicFeeJuice,
+                needsBareAmount: wallet.inspectedRequest?.kind == "aztec_bare_address",
+                bareAmountValid: sendBareAtomicAmount != nil,
+                maxFeeValid: Self.isValidNonNegativeAtomic(sendMaxFeeAtomic)
+            )
             aztecSheet(
                 title: "Send Private Transfer",
                 subtitle: "Paste a private payment link or an Aztec address.",
                 symbol: "paperplane",
                 width: 540
             ) {
+                if wallet.fundedTokenCount == 0 {
+                    Section {
+                        InlineNoticeBanner(
+                            "Your \(wallet.network.title) account currently has 0 spendable private balance. Receive a payment or bridge funds first.",
+                            title: "Account Unfunded", tone: .attention, symbol: "tray.and.arrow.down"
+                        )
+                        TMFlowLayout(spacing: 8) {
+                            Button("Open Receive…") {
+                                activeSheet = .receive
+                            }
+                            .controlSize(.small)
+                            if wallet.hasVerifiedBridgeTokens {
+                                Button("Open Bridge…") {
+                                    activeSheet = .bridge
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
                 Section("Recipient, zk.money Handle, or Link") {
                     TextField(
                         "Handle, Payment Link, or Address", text: $sendRawInput,
@@ -1343,6 +1760,9 @@ struct AztecWalletView: View {
                         }
                     }
                 }
+                if !sendBlockers.isEmpty {
+                    Section { blockerHintView(sendBlockers) }
+                }
             } footer: {
                 Button("Cancel") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
                 Spacer()
@@ -1369,7 +1789,15 @@ struct AztecWalletView: View {
     }
 
     private var bridgeSheet: some View {
-        aztecSheet(
+        let bridgeBlockers = AztecSheetBlockers.bridge(
+            hasVerifiedBridgeTokens: wallet.hasVerifiedBridgeTokens,
+            isDeposit: bridgeMode == .deposit,
+            amountValid: bridgeAtomicAmount != nil,
+            l1RecipientValid: Self.isHex(withdrawRecipientL1, digits: 40),
+            permissionlessRelayer: withdrawPermissionlessRelayer,
+            pinnedCallerValid: Self.isHex(withdrawPinnedCallerL1, digits: 40)
+        )
+        return aztecSheet(
             title: "Ethereum ↔ Aztec Bridge",
             subtitle: "Move tokens into or out of confidential Aztec notes with deterministic recovery.",
             symbol: "arrow.left.arrow.right.circle",
@@ -1393,7 +1821,8 @@ struct AztecWalletView: View {
                 } else {
                     Picker("Token", selection: $bridgeTokenTag) {
                         ForEach(wallet.availableTokens) { tok in
-                            Text("\(tok.symbol) — \(tok.name)").tag(tok.l2TokenAddress)
+                            let label = tok.name.count > 36 ? "\(tok.symbol) — \(tok.name.prefix(34))…" : "\(tok.symbol) — \(tok.name)"
+                            Text(verbatim: label).tag(tok.l2TokenAddress)
                         }
                     }
                     .onChange(of: bridgeTokenTag) { _, _ in wallet.clearBridgeDrafts() }
@@ -1424,8 +1853,12 @@ struct AztecWalletView: View {
                 Section("Prepared Deposit (Durable)") {
                     LabeledContent("Deposit Nonce") { Text(verbatim: "#\(dep.depositNonce)").monospacedDigit() }
                     LabeledContent("Exact Approve") {
-                        Text(verbatim: wallet.formatAmount(atomic: dep.exactErc20ApproveAmountAtomic, tokenAddress: dep.tokenAddress, isL1: true))
-                            .monospacedDigit()
+                        Text(
+                            verbatim: AztecDisplayFormatter.formatGroupedDecimal(
+                                wallet.formatAmount(atomic: dep.exactErc20ApproveAmountAtomic, tokenAddress: dep.tokenAddress, isL1: true)
+                            )
+                        )
+                        .monospacedDigit()
                     }
                     LabeledContent(wallet.network == .sandbox ? "Sandbox Portal" : "Pinned Portal") {
                         ShieldedWalletAddress(address: dep.portalAddress, sensitive: false)
@@ -1441,6 +1874,9 @@ struct AztecWalletView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            if !bridgeBlockers.isEmpty {
+                Section { blockerHintView(bridgeBlockers) }
             }
         } footer: {
             Button("Close") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
@@ -1551,11 +1987,18 @@ struct AztecWalletView: View {
                     }
                 }
             } else {
+                let exportBlockers = AztecSheetBlockers.exportBackup(
+                    passphrase: backupPassphrase,
+                    confirm: backupConfirmPassphrase,
+                    minLength: Self.minBackupPassphraseLength
+                )
                 Section("Backup Passphrase") {
                     SecureField("Passphrase (12+ characters)", text: $backupPassphrase).disabled(wallet.busy)
                     SecureField("Confirm Passphrase", text: $backupConfirmPassphrase).disabled(wallet.busy)
                     if !backupConfirmPassphrase.isEmpty && backupPassphrase != backupConfirmPassphrase {
                         Text("Passphrases do not match.").font(.caption).foregroundStyle(.red)
+                    } else {
+                        blockerHintView(exportBlockers)
                     }
                 }
             }
@@ -1577,7 +2020,12 @@ struct AztecWalletView: View {
     }
 
     private var restoreBackupSheet: some View {
-        aztecSheet(
+        let restoreBlockers = AztecSheetBlockers.restoreBackup(
+            envelope: restoreEnvelopeInput,
+            passphrase: restorePassphrase,
+            minLength: Self.minBackupPassphraseLength
+        )
+        return aztecSheet(
             title: "Restore Aztec Backup (.cloakaztec)",
             subtitle: "Restored accounts stay in reconciling state until L1 bridge gap-limit scan completes.",
             symbol: "arrow.counterclockwise.circle",
@@ -1590,6 +2038,7 @@ struct AztecWalletView: View {
                 )
                 .lineLimit(3...5).monospaced().disabled(wallet.busy)
                 SecureField("Backup Passphrase (12+ characters)", text: $restorePassphrase).disabled(wallet.busy)
+                blockerHintView(restoreBlockers)
             }
         } footer: {
             Button("Cancel") { activeSheet = nil }.keyboardShortcut(.cancelAction).disabled(wallet.busy)
@@ -1619,7 +2068,8 @@ struct AztecWalletView: View {
     ) -> some View {
         Picker("Token", selection: tag) {
             ForEach(wallet.availableTokens) { tok in
-                Text("\(tok.symbol) — \(tok.name)").tag(tok.l2TokenAddress)
+                let label = tok.name.count > 36 ? "\(tok.symbol) — \(tok.name.prefix(34))…" : "\(tok.symbol) — \(tok.name)"
+                Text(verbatim: label).tag(tok.l2TokenAddress)
             }
             Text("Custom token contract…").tag(Self.customTokenTag)
         }
@@ -1709,4 +2159,26 @@ struct AztecWalletView: View {
         restoreEnvelopeInput = ""
         restorePassphrase = ""
     }
+
+    #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+    static func breakUIView(wallet: AztecWallet, tab: AztecTab = .zkMoney) -> AnyView {
+        AnyView(AztecWalletView(previewWallet: wallet, onOpenEvmWallet: {}, initialTab: tab))
+    }
+
+    static func breakUISendSheet(wallet: AztecWallet) -> AnyView {
+        AnyView(AztecWalletView(previewWallet: wallet, initialTab: .assets).sendOrReviewSheet)
+    }
+
+    static func breakUIBridgeSheet(wallet: AztecWallet) -> AnyView {
+        AnyView(AztecWalletView(previewWallet: wallet, initialTab: .assets).bridgeSheet)
+    }
+
+    static func breakUIClaimSheet(wallet: AztecWallet, claim: AztecBalancesSnapshot.PendingBridgeClaim) -> AnyView {
+        AnyView(AztecWalletView(previewWallet: wallet, initialTab: .assets).claimBridgeSheet(claim))
+    }
+
+    static func breakUIExportSheet(wallet: AztecWallet) -> AnyView {
+        AnyView(AztecWalletView(previewWallet: wallet, initialTab: .assets).exportBackupSheet)
+    }
+    #endif
 }

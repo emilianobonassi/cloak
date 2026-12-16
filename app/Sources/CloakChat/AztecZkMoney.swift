@@ -682,6 +682,26 @@ public struct ZkMoneyOxideVerification: Equatable, Sendable {
     public let portalTxCapAtomic: String?
     public let portalAvailableAtomic: String?
     public let portalGlobalLimitAtomic: String?
+
+    public init(
+        verifiedAtUnix: Int64,
+        pcr0MatchesOnChain: Bool,
+        onChainPCR0HashHex: String,
+        expectedPCR0HashHex: String,
+        portalRollupVersion: UInt64?,
+        portalTxCapAtomic: String?,
+        portalAvailableAtomic: String?,
+        portalGlobalLimitAtomic: String?
+    ) {
+        self.verifiedAtUnix = verifiedAtUnix
+        self.pcr0MatchesOnChain = pcr0MatchesOnChain
+        self.onChainPCR0HashHex = onChainPCR0HashHex
+        self.expectedPCR0HashHex = expectedPCR0HashHex
+        self.portalRollupVersion = portalRollupVersion
+        self.portalTxCapAtomic = portalTxCapAtomic
+        self.portalAvailableAtomic = portalAvailableAtomic
+        self.portalGlobalLimitAtomic = portalGlobalLimitAtomic
+    }
 }
 
 /// Read-only L1 Ethereum verifier for `zk.money` handles (`NameRegistry` + `AccountMetadataRegistry`),

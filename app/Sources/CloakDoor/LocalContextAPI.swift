@@ -22,6 +22,7 @@ public struct LocalContextSnapshot: Sendable {
     public let taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)?
     public let onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)?
     public let onDomainProposal: (@MainActor @Sendable (String) -> Void)?
+    public let aztecStatusProvider: (@MainActor @Sendable (String?, String?, String?) -> [String: Any])?
 
     public init(
         approvedFolders: [String] = [], profile: PortableAIProfile = .empty,
@@ -35,7 +36,8 @@ public struct LocalContextSnapshot: Sendable {
         securityProfile: String? = nil, pearlHasAPIKey: Bool = false, pearlDataDir: String? = nil,
         taskmarketTorSocketProvider: (@MainActor @Sendable () -> String?)? = nil,
         onTaskmarketProposal: (@MainActor @Sendable ([String: Any]) -> Void)? = nil,
-        onDomainProposal: (@MainActor @Sendable (String) -> Void)? = nil
+        onDomainProposal: (@MainActor @Sendable (String) -> Void)? = nil,
+        aztecStatusProvider: (@MainActor @Sendable (String?, String?, String?) -> [String: Any])? = nil
     ) {
         self.approvedFolders = approvedFolders.map(LocalFolderRAGIndex.canonicalPath).filter { !$0.isEmpty }
         self.profile = profile; self.sharedProfileCategories = sharedProfileCategories
@@ -54,6 +56,7 @@ public struct LocalContextSnapshot: Sendable {
         self.taskmarketTorSocketProvider = taskmarketTorSocketProvider
         self.onTaskmarketProposal = onTaskmarketProposal
         self.onDomainProposal = onDomainProposal
+        self.aztecStatusProvider = aztecStatusProvider
     }
 
     public static let empty = LocalContextSnapshot()
@@ -354,6 +357,50 @@ enum LocalContextAPI {
                         code: "invalid_path",
                         message: "Choose Pay, STARFISH, Prove, or PQ (case-insensitive)."
                     ))
+                }
+            case "cloak_aztec_status" where remoteLease == nil && allowedTools == nil:
+                let aztecPurpose = purpose
+                    ?? "Read Aztec Private & zk.money action-graph readiness and optional offline link/quote check"
+                switch await pc.authorize(
+                    appID: app.id,
+                    appName: app.name,
+                    scope: .readProjects,
+                    endpoint: endpoint,
+                    purpose: aztecPurpose
+                ) {
+                case .denied(let c, let m):
+                    outcome = .failure(APIError(status: 403, code: c, message: m))
+                case .allowed:
+                    let inspectUrl = (args["inspectUrl"] as? String) ?? (args["inspect_url"] as? String)
+                    let fundAsset = (args["fundingAsset"] as? String) ?? (args["funding_asset"] as? String)
+                    let fundAmt = (args["fundingAmountDecimal"] as? String)
+                        ?? (args["funding_amount_decimal"] as? String)
+                    let report: [String: Any]
+                    if let provider = snapshot.aztecStatusProvider {
+                        report = provider(inspectUrl, fundAsset, fundAmt)
+                    } else {
+                        let online = !snapshot.offlineSessionEnforced && snapshot.securityProfile != "localOnly"
+                        let fallbackInput = AztecActionGraphInput(
+                            network: .testnet,
+                            online: online,
+                            offlineSessionEnforced: snapshot.offlineSessionEnforced
+                        )
+                        report = AztecActionGraph.evaluate(fallbackInput).toAgentJSON(
+                            input: fallbackInput,
+                            inspectUrl: inspectUrl,
+                            fundingAsset: fundAsset,
+                            fundingAmountDecimal: fundAmt
+                        )
+                    }
+                    pc.appendOutcomeAudit(
+                        appID: app.id,
+                        appName: app.name,
+                        endpoint: endpoint,
+                        scope: .readProjects,
+                        purpose: purpose,
+                        detail: "Returned read-only Aztec Private & zk.money action-graph status."
+                    )
+                    outcome = .success(report)
                 }
             case "cloak_tacit_registry" where remoteLease == nil && allowedTools == nil:
                 let regPurpose = purpose
@@ -850,6 +897,17 @@ enum LocalContextAPI {
     private static func allMcpToolDefinitions(includeLocalOnly: Bool = true) -> [[String: Any]] {
         var list = mcpToolDefinitions
         if includeLocalOnly {
+            list.append(mcpTool(
+                "cloak_aztec_status",
+                "Read Aztec Private & zk.money workspace phase, structured human/agent actionGraph unblock preconditions, "
+                    + "pinned Oxide/zk.money v6 contracts, and optionally decode a wallet.zk.money link or quote DAI/USDC/USDT funding caps offline. "
+                    + "Zero wallet keys, zero decrypted balances, zero bearer secrets.",
+                props: [
+                    "inspectUrl": ["type": "string", "description": "Optional wallet.zk.money/request# or /paylink# URL to inspect offline."],
+                    "fundingAsset": ["type": "string", "enum": ["DAI", "USDC", "USDT"]],
+                    "fundingAmountDecimal": ["type": "string", "description": "Optional positive decimal amount to check against zk.money caps."],
+                ]
+            ))
             list.append(mcpTool(
                 "cloak_tacit_review",
                 "Save an offline Tacit/STARFISH/Prove/PQ review checklist in Private Inbox with draft permission. No wallet access.",
